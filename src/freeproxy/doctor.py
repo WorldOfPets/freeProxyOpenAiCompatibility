@@ -787,6 +787,19 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
             )
         )
 
+    for provider in enabled:
+        if provider.demo:
+            findings.append(
+                Finding(
+                    WARN,
+                    "providers",
+                    f"Demo provider `{provider.id}` is enabled: prompts leave the machine "
+                    "and go to a public best-effort service that may log or cache them.",
+                    "Use it only for a short installation check; unset FP_DEMO_PROVIDER "
+                    "or set enabled=false in config/providers.json to disable it.",
+                )
+            )
+
     if default_alias not in config.aliases:
         findings.append(
             Finding(

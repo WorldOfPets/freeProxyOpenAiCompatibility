@@ -280,6 +280,7 @@ class ProviderRuntime:
             "models": self.known_models,
             "default_model": self.config.default_model,
             "supports_tools": self.config.supports_tools,
+            "demo": self.config.demo,
             "health": {
                 "ok": self._health.ok,
                 "status_code": self._health.status_code,

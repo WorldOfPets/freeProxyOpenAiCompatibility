@@ -91,14 +91,18 @@ def test_default_provider_config_is_native_and_valid():
             "qwen",
             "deepseek",
             "giga",
+            "pollinations",
         }
-        assert {provider.native for provider in config.providers} == {
+        native_providers = [provider for provider in config.providers if not provider.demo]
+        assert {provider.native for provider in native_providers} == {
             "glm",
             "qwen",
             "deepseek",
             "giga",
         }
-        assert all(provider.base_url.endswith(".native") for provider in config.providers)
+        assert all(provider.base_url.endswith(".native") for provider in native_providers)
+        demo = config.provider_map["pollinations"]
+        assert demo.demo and not demo.enabled and demo.auth_mode == "none"
         assert set(config.aliases) == {
             "auto",
             "fast",

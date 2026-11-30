@@ -337,6 +337,7 @@ class ProxyService:
                                     request_id,
                                     limits,
                                     target_index,
+                                    retry_after=retry_after,
                                 )
                             if upstream.status_code == 429:
                                 break
@@ -602,6 +603,8 @@ class ProxyService:
         request_id: str,
         limits: ClientLimitResult,
         target_index: int,
+        *,
+        retry_after: int | None = None,
     ) -> JSONResponse:
         payload: Any = None
         try:
@@ -639,6 +642,14 @@ class ProxyService:
                 hint = MODEL_NOT_FOUND_HINT
             if hint is not None:
                 error.setdefault("hint", hint)
+        if status_code == 402 and isinstance(error, dict):
+            error.setdefault(
+                "hint",
+                "The upstream free quota is exhausted or a paid tier is required. "
+                "Retry after Retry-After, or disable the demo provider.",
+            )
         headers = self._response_headers(target, request_id, limits, target_index, stream=False)
         headers["X-FreeProxy-Upstream-Status"] = str(status_code)
+        if retry_after is not None:
+            headers["Retry-After"] = str(max(1, retry_after))
         return JSONResponse(content=content, status_code=status_code, headers=headers)

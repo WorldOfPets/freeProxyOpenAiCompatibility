@@ -125,6 +125,32 @@
       "supports_tools": true,
       "inject_max_tokens": true,
       "extra_headers": {}
+    },
+    {
+      "id": "pollinations",
+      "name": "Pollinations Classic (demo, no auth)",
+      "base_url": "https://text.pollinations.ai",
+      "api_key": "",
+      "auth_mode": "none",
+      "auth_required": false,
+      "demo": true,
+      "prefix": "pollinations",
+      "enabled": false,
+      "models": ["openai-fast"],
+      "default_model": "openai-fast",
+      "models_path": "/models",
+      "chat_path": "/openai",
+      "health_url": "https://text.pollinations.ai/models",
+      "max_rpm": 1,
+      "max_requests_per_day": 10,
+      "max_concurrency": 1,
+      "queue_timeout_seconds": 70,
+      "timeout_seconds": 120,
+      "max_retries": 0,
+      "extra_headers": {},
+      "session_header": false,
+      "supports_tools": false,
+      "inject_max_tokens": false
     }
   ],
   "aliases": {

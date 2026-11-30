@@ -340,6 +340,7 @@ Exit codes:
 | `qwen/qwen3.8-max`, `qwen/qwen3.7-plus`, ... | Qwen |
 | `deepseek/deepseek-chat`, `deepseek/deepseek-reasoner`, ... | DeepSeek |
 | `giga/GigaChat-3-Ultra`, `giga/GigaChat-3-Pro`, ... | GigaChat |
+| `pollinations/openai-fast` | Pollinations Classic (только при `FP_DEMO_PROVIDER=true`) |
 
 Alias'ы из `config/providers.json`:
 
@@ -354,6 +355,21 @@ Alias'ы из `config/providers.json`:
 Любую модель можно вызвать и напрямую: `"model": "qwen/qwen3.7-max"`.
 Заголовок `X-FreeProxy-Provider: qwen` принудительно сужает alias до одного
 провайдера.
+
+### Демо-провайдер без авторизации
+
+Для короткой проверки установки можно явно включить Pollinations Classic:
+
+```dotenv
+FP_DEMO_PROVIDER=true
+```
+
+Модель `pollinations/openai-fast` тогда доступна напрямую; она **не входит** в
+alias `auto`. Лимит шлюза — 10 запросов/день и 1 запрос/мин, без upstream-ключей
+и без браузерного входа. Это публичный best-effort сервис: промпты уходят
+третьей стороне и могут логироваться, поэтому используйте его только для демо.
+Подробности и причины, почему остальные кандидаты не интегрированы:
+[docs/providers/demo-research.md](docs/providers/demo-research.md).
 
 ### Смотреть модели: `freeproxy-models`
 
@@ -522,6 +538,7 @@ print(response.choices[0].message.content)
 | `FP_DEFAULT_MAX_TOKENS` | `4096` | подставляется, если клиент не указал |
 | `FP_STRICT_MODELS` | `false` | запрещать неизвестные bare-модели |
 | `FP_PROVIDERS_FILE` | `config/providers.json` | реестр провайдеров |
+| `FP_DEMO_PROVIDER` | `false` | включает демо-провайдера Pollinations (без ключа, 10 запросов/день) |
 | `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище захваченных токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
 | `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
 | `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |

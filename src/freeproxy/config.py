@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Mapping
@@ -22,6 +23,8 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .errors import ConfigurationError
+
+logger = logging.getLogger("freeproxy.config")
 
 DEFAULT_AUTH_STORE_PATH = Path("secrets/tokens.json")
 DEFAULT_GIGA_SCOPE = "GIGACHAT_API_PERS"
@@ -96,6 +99,9 @@ class ProviderConfig(BaseModel):
     inject_max_tokens: bool = True
     auth_required: bool = True
     native: Literal["deepseek", "qwen", "glm", "giga"] | None = None
+    # Marks a best-effort third-party demo provider. It stays disabled unless
+    # the operator opts in explicitly with FP_DEMO_PROVIDER=true.
+    demo: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -600,7 +606,7 @@ def load_proxy_config(
         )
 
     try:
-        return ProxyConfig.model_validate(data)
+        config = ProxyConfig.model_validate(data)
     except ValidationError as exc:
         details = []
         for error in exc.errors()[:5]:
@@ -609,3 +615,23 @@ def load_proxy_config(
         raise ConfigurationError(
             f"Invalid providers config {config_path}: " + "; ".join(details)
         ) from None
+
+    # Demo providers are never enabled by accident: the registry ships them
+    # disabled and only an explicit opt-in flips them on. A custom registry
+    # that enables one deliberately is left untouched.
+    opt_in = str(env_values.get("FP_DEMO_PROVIDER", "")).strip().lower()
+    if opt_in in {"1", "true", "yes", "on"}:
+        for provider in config.providers:
+            if provider.demo:
+                provider.enabled = True
+
+    enabled_demos = [
+        provider.id for provider in config.providers if provider.demo and provider.enabled
+    ]
+    if enabled_demos:
+        logger.warning(
+            "demo provider(s) enabled: %s; prompts are sent to a public third-party "
+            "service that may log or cache them and has no uptime guarantee",
+            ", ".join(enabled_demos),
+        )
+    return config
