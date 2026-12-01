@@ -1,6 +1,8 @@
 # Arena.ai — исследование провайдера
 
-- **Статус:** `not planned` (не планируется)
+- **Статус:** `not planned` (не планируется) для upstream-проекта
+- **В этом форке:** добавлен экспериментальный провайдер, см.
+  [arena-experimental.md](arena-experimental.md)
 - **Дата исследования:** 2026-12-01
 - **Задача:** [#14](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/14)
 - **Связанный трекер:** [#2](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/2)
@@ -174,10 +176,15 @@ issue:
 
 ## Решение
 
-**`not planned` (не планируется).**
+**`not planned` (не планируется) для upstream.**
 
-Провайдер `arena` не добавляется в `config/providers.json`, нативный адаптер не
-создаётся, тесты не добавляются: критерии приёмки для реализации не применяются.
+В upstream-проекте провайдер `arena` не добавляется в `config/providers.json`,
+нативный адаптер не создаётся, тесты не добавляются: критерии приёмки для
+реализации не применяются.
+
+В этом форке по отдельному запросу добавлен экспериментальный браузерный
+провайдер, выключенный по умолчанию: [arena-experimental.md](arena-experimental.md).
+Это не меняет решение для upstream.
 
 ### Альтернатива без кода Arena в репозитории
 

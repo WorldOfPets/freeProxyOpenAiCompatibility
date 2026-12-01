@@ -1,0 +1,1129 @@
+"""Experimental native provider for Arena.ai (browser-driven, cookie auth).
+
+Arena.ai is an evaluation platform, not an official inference API. This adapter
+exists only as an opt-in experiment in this fork; it relies on a real signed-in
+browser session and is disabled by default in ``config/providers.json``.
+
+The implementation intentionally mirrors the Qwen browser transport: Playwright
+keeps one page inside ``arena.ai`` and every upstream call is executed with
+``page.evaluate(fetch(...))`` so Cloudflare cookies and the page origin are
+preserved. It does not bypass an interactive challenge: the user completes any
+Cloudflare/reCAPTCHA challenge manually during ``freeproxy-auth login arena``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import math
+import re
+import secrets
+import time
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from ..auth.paths import AuthPaths
+from ..auth.store import AuthStoreError, TokenStore, has_arena_cookies
+from .common import (
+    NativeError,
+    format_prompt,
+    openai_chunk,
+    openai_error_event,
+    openai_response,
+)
+
+logger = logging.getLogger(__name__)
+
+BASE_URL = "https://arena.ai"
+DIRECT_URL = BASE_URL + "/?mode=direct"
+MODEL_CATALOG_PATH = "/nextjs-api/model-catalog"
+CREATE_EVALUATION_PATH = "/nextjs-api/stream/create-evaluation"
+POST_EVALUATION_PATH = "/nextjs-api/stream/post-to-evaluation"
+
+RECAPTCHA_SITEKEY = "6LeTGMcsAAAAALuIlkVwIxaAuZA8VledA6d3Nnb0"
+RECAPTCHA_ACTION = "chat_submit"
+
+MODEL_CACHE_TTL_SECONDS = 300.0
+FIRST_RESPONSE_TIMEOUT_SECONDS = 60.0
+CLEANUP_TIMEOUT_SECONDS = 5.0
+MAX_PROMPT_CHARS = 80_000
+DEFAULT_MODEL = "gemini-4-argon-high"
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# Static fallback. The live list is read from /nextjs-api/model-catalog.
+MODELS: tuple[str, ...] = (
+    "gemini-4-argon-high",
+    "gemini-3.8-flash-high",
+    "claude-sonnet-5-5-high",
+    "claude-haiku-5.5-high",
+    "deepseek-v4.1-flash-max",
+    "deepseek-v4.1-flash-high",
+    "gpt-6-luna-max",
+    "gpt-6-luna-search-max",
+    "grok-4.6",
+    "kimi-k3",
+    "qwen3.8-27b",
+    "mimo-v2.6-pro",
+    "mimo-v2.6-flash",
+)
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+@dataclass(frozen=True)
+class ArenaModel:
+    id: str
+    name: str
+    arena: str
+
+
+def parse_model_catalog(payload: Any) -> list[ArenaModel]:
+    """Parse Arena's public model catalog, keeping text/code/search models."""
+    if not isinstance(payload, list):
+        return []
+    models: dict[str, ArenaModel] = {}
+    for section in payload:
+        if not isinstance(section, dict):
+            continue
+        arena = str(section.get("arena") or "")
+        if arena not in {"text", "code", "search"}:
+            continue
+        entries = section.get("models")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            model_id = str(entry.get("id") or "").strip()
+            name = str(entry.get("publicName") or entry.get("name") or "").strip()
+            if not model_id or not name:
+                continue
+            models.setdefault(name, ArenaModel(id=model_id, name=name, arena=arena))
+    return list(models.values())
+
+
+def uuid7() -> str:
+    """Return a RFC 9562 UUIDv7 string (Arena uses time-ordered ids)."""
+    timestamp = int(time.time() * 1000) & ((1 << 48) - 1)
+    rand_a = secrets.randbits(12)
+    rand_b = secrets.randbits(62)
+    value = (timestamp << 80) | (0x7 << 76) | (rand_a << 64) | (0b10 << 62) | rand_b
+    return str(uuid.UUID(int=value))
+
+
+def build_evaluation_payload(
+    prompt: str,
+    model_id: str,
+    recaptcha_token: str = "",
+    *,
+    conversation_id: str | None = None,
+    user_message_id: str | None = None,
+    model_message_id: str | None = None,
+) -> dict[str, Any]:
+    """Build the payload accepted by /nextjs-api/stream/create-evaluation."""
+    new_conversation = conversation_id is None
+    payload: dict[str, Any] = {
+        "id": conversation_id or uuid7(),
+        "modelAId": model_id,
+        "userMessageId": user_message_id or uuid7(),
+        "modelAMessageId": model_message_id or uuid7(),
+        "userMessage": {
+            "content": prompt,
+            "experimental_attachments": [],
+            "metadata": {},
+        },
+        "modality": "text",
+        "recaptchaV3Token": recaptcha_token,
+    }
+    if new_conversation:
+        payload["mode"] = "direct-battle"
+    return payload
+
+
+def _finish_reason(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if text in {"length", "content_filter"}:
+        return text
+    if text in {"error", "failed"}:
+        return "error"
+    return "stop"
+
+
+class ArenaStreamParser:
+    """Parse Arena's Vercel AI SDK data stream (``a0:``, ``ag:``, ``ad:``)."""
+
+    def __init__(self) -> None:
+        self.content = ""
+        self.reasoning = ""
+        self.finish_reason = "stop"
+        self.error: str | None = None
+
+    def handle_line(self, line: Any) -> tuple[str, str]:
+        text = str(line or "").strip()
+        if text.startswith("data:"):
+            text = text[5:].lstrip()
+        if not text:
+            return "", ""
+        if text == "[DONE]":
+            return "", ""
+
+        try:
+            if text.startswith("ag:"):
+                value = json.loads(text[3:])
+                if isinstance(value, str):
+                    self.reasoning += value
+                    return "", value
+            elif text.startswith("a0:"):
+                value = json.loads(text[3:])
+                if isinstance(value, str):
+                    self.content += value
+                    return value, ""
+            elif text.startswith("ad:"):
+                value = json.loads(text[3:])
+                if isinstance(value, dict):
+                    self.finish_reason = _finish_reason(value.get("finishReason"))
+            elif text.startswith("a3:"):
+                value = json.loads(text[3:])
+                if isinstance(value, dict):
+                    self.error = str(value.get("message") or value.get("detail") or value)
+                else:
+                    self.error = str(value)
+            elif text.startswith("{"):
+                value = json.loads(text)
+                if isinstance(value, dict):
+                    choices = value.get("choices")
+                    if isinstance(choices, list) and choices:
+                        choice = choices[0] if isinstance(choices[0], dict) else {}
+                        delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                        content = str(delta.get("content") or "")
+                        reasoning = str(delta.get("reasoning_content") or "")
+                        if content:
+                            self.content += content
+                        if reasoning:
+                            self.reasoning += reasoning
+                        if choice.get("finish_reason"):
+                            self.finish_reason = _finish_reason(choice["finish_reason"])
+                        return content, reasoning
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return "", ""
+        return "", ""
+
+    def finalize(self) -> str:
+        if self.error and not self.content:
+            return "error"
+        return self.finish_reason
+
+
+class ArenaCompletion(Protocol):
+    parser: ArenaStreamParser
+
+    def deltas(self) -> AsyncIterator[tuple[str, str]]: ...
+
+    async def aclose(self) -> None: ...
+
+
+class ArenaCatalog:
+    """Caches the public Arena model catalog (no auth required)."""
+
+    def __init__(
+        self,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        ttl_seconds: float = MODEL_CACHE_TTL_SECONDS,
+    ) -> None:
+        ttl = float(ttl_seconds)
+        self.ttl_seconds = ttl if math.isfinite(ttl) and ttl > 0 else MODEL_CACHE_TTL_SECONDS
+        self._client = httpx.AsyncClient(
+            base_url=BASE_URL,
+            transport=transport,
+            timeout=15.0,
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+            trust_env=False,
+        )
+        self._models: list[ArenaModel] | None = None
+        self._expires_at = 0.0
+        self._lock = asyncio.Lock()
+
+    async def models(self) -> list[ArenaModel] | None:
+        now = time.monotonic()
+        if self._models is not None and now < self._expires_at:
+            return list(self._models)
+        async with self._lock:
+            now = time.monotonic()
+            if self._models is not None and now < self._expires_at:
+                return list(self._models)
+            try:
+                response = await self._client.get(MODEL_CATALOG_PATH)
+                response.raise_for_status()
+                parsed = parse_model_catalog(response.json())
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                logger.warning("Arena model catalog is unavailable: %s", type(exc).__name__)
+                return list(self._models) if self._models is not None else None
+            if parsed:
+                self._models = parsed
+                self._expires_at = time.monotonic() + self.ttl_seconds
+            return list(self._models) if self._models is not None else None
+
+    async def model_id(self, name: str) -> str:
+        if _UUID_RE.fullmatch(name):
+            return name
+        models = await self.models()
+        for model in models or []:
+            if model.name == name:
+                return model.id
+        return name
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+
+class ArenaBrowserCompletion:
+    def __init__(
+        self,
+        transport: ArenaBrowserTransport,
+        task: asyncio.Task[Any],
+        queue: asyncio.Queue[dict[str, Any]],
+        request_id: str,
+        parser: ArenaStreamParser,
+        *,
+        idle_seconds: float,
+    ) -> None:
+        self.transport = transport
+        self.task = task
+        self.queue = queue
+        self.request_id = request_id
+        self.parser = parser
+        self.idle_seconds = idle_seconds
+        self._aborted = False
+
+    async def deltas(self) -> AsyncIterator[tuple[str, str]]:
+        while True:
+            try:
+                item = await asyncio.wait_for(self.queue.get(), timeout=self.idle_seconds)
+            except TimeoutError as exc:
+                self._aborted = True
+                await self.transport.abort_request(self.request_id, self.task)
+                raise NativeError(
+                    503,
+                    "Arena stream stalled (timeout waiting for the next chunk)",
+                    "upstream_unavailable",
+                ) from exc
+            if item.get("done"):
+                if item.get("error"):
+                    raise NativeError(
+                        502,
+                        f"Arena stream failed: {str(item.get('error'))[:300]}",
+                        "upstream_error",
+                    )
+                break
+            content, reasoning = self.parser.handle_line(item.get("line"))
+            if self.parser.error:
+                raise NativeError(
+                    502, f"Arena stream error: {self.parser.error[:300]}", "upstream_error"
+                )
+            if content or reasoning:
+                yield content, reasoning
+
+    async def aclose(self) -> None:
+        if not self.task.done():
+            self.task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(
+                self.task,
+                timeout=self.transport._cleanup_timeout_seconds,
+            )
+        if not self._aborted:
+            await self.transport.finish_request(self.request_id)
+
+
+class ArenaBrowserTransport:
+    """Runs Arena requests inside a real signed-in browser page."""
+
+    def __init__(
+        self,
+        store_path: Path,
+        *,
+        headless: bool = True,
+        channel: str = "chrome",
+        timeout_ms: int = 600_000,
+        first_response_timeout_ms: int = 60_000,
+        profile_dir: Path | None = None,
+    ) -> None:
+        self.store_path = Path(store_path)
+        self.headless = headless
+        self.channel = channel
+        self.timeout_ms = timeout_ms
+        self.first_response_timeout_ms = first_response_timeout_ms
+        self.profile_dir = Path(profile_dir) if profile_dir else None
+        self._playwright: Any | None = None
+        self._browser: Any | None = None
+        self._context: Any | None = None
+        self._page: Any | None = None
+        self._start_lock = asyncio.Lock()
+        self._request_lock = asyncio.Lock()
+        self._queue: asyncio.Queue[dict[str, Any]] | None = None
+        self._active_id: str | None = None
+        self._closed = False
+
+    def _auth(self) -> dict[str, Any]:
+        try:
+            data = TokenStore(self.store_path).provider("arena") or {}
+        except AuthStoreError as exc:
+            raise NativeError(
+                503,
+                f"Arena auth store is unreadable: {exc}",
+                "provider_not_configured",
+            ) from exc
+        if not has_arena_cookies(data):
+            raise NativeError(
+                503,
+                "Arena session cookies are not configured. "
+                "Run `uv run freeproxy-auth login arena`.",
+                "provider_not_configured",
+            )
+        return data
+
+    async def _auth_async(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._auth)
+
+    @property
+    def _timeout_seconds(self) -> float:
+        return max(self.timeout_ms / 1000.0, 0.001)
+
+    @property
+    def _cleanup_timeout_seconds(self) -> float:
+        return min(self._timeout_seconds, CLEANUP_TIMEOUT_SECONDS)
+
+    @property
+    def _first_response_timeout_seconds(self) -> float:
+        return min(self._timeout_seconds, FIRST_RESPONSE_TIMEOUT_SECONDS)
+
+    def _timeout_error(self, action: str, seconds: float | None = None) -> NativeError:
+        effective = self._timeout_seconds if seconds is None else max(seconds, 0.001)
+        rounded = max(1, round(effective))
+        return NativeError(
+            503,
+            f"Arena {action} timed out after {rounded}s (Cloudflare challenge or stalled upstream)",
+            "upstream_unavailable",
+        )
+
+    async def _bounded_evaluate(
+        self,
+        page: Any,
+        script: str,
+        arg: dict[str, Any],
+        *,
+        action: str,
+        timeout_seconds: float | None = None,
+    ) -> Any:
+        effective = self._timeout_seconds if timeout_seconds is None else timeout_seconds
+        try:
+            return await asyncio.wait_for(page.evaluate(script, arg), timeout=effective)
+        except TimeoutError as exc:
+            raise self._timeout_error(action, effective) from exc
+
+    async def _drop_response_handle(self, request_id: str) -> None:
+        page = self._page
+        if page is None or not request_id:
+            return
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await asyncio.wait_for(
+                page.evaluate(
+                    """({id}) => {
+                        try {
+                            const responses = window.__fp_arena_responses || {};
+                            delete responses[id];
+                        } catch (e) {}
+                    }""",
+                    {"id": request_id},
+                ),
+                timeout=self._cleanup_timeout_seconds,
+            )
+
+    async def abort_request(self, request_id: str, task: asyncio.Task[Any]) -> None:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(task, timeout=self._cleanup_timeout_seconds)
+        if self._active_id != request_id:
+            return
+        self._queue = None
+        self._active_id = None
+        await self._drop_response_handle(request_id)
+        if self._request_lock.locked():
+            self._request_lock.release()
+
+    async def _emit(self, payload: dict[str, Any]) -> None:
+        if not isinstance(payload, dict) or self._queue is None:
+            return
+        if payload.get("id") != self._active_id:
+            return
+        await self._queue.put(payload)
+
+    async def _close_context(self) -> None:
+        context, browser = self._context, self._browser
+        self._page = None
+        self._context = None
+        self._browser = None
+        if context is not None:
+            with contextlib.suppress(Exception):
+                await context.close()
+        if browser is not None and browser is not context:
+            with contextlib.suppress(Exception):
+                await browser.close()
+
+    async def _close_browser(self) -> None:
+        context, browser, playwright = self._context, self._browser, self._playwright
+        self._page = None
+        self._context = None
+        self._browser = None
+        self._playwright = None
+        if context is not None:
+            with contextlib.suppress(Exception):
+                await context.close()
+        if browser is not None and browser is not context:
+            with contextlib.suppress(Exception):
+                await browser.close()
+        if playwright is not None:
+            with contextlib.suppress(Exception):
+                await playwright.stop()
+
+    async def _ensure_started(self) -> None:
+        if self._closed:
+            raise NativeError(503, "Arena browser transport is closed", "native_closed")
+        if self._page is not None and not self._page.is_closed():
+            return
+        async with self._start_lock:
+            if self._page is not None and not self._page.is_closed():
+                return
+            auth = await self._auth_async()
+            cookies = self._normalize_cookies(auth.get("cookies"))
+            from playwright.async_api import async_playwright
+
+            try:
+                self._playwright = await async_playwright().start()
+                launch_args = ["--disable-blink-features=AutomationControlled"]
+
+                if self.profile_dir is not None and self.profile_dir.is_dir():
+                    try:
+                        self._context = await self._playwright.chromium.launch_persistent_context(
+                            user_data_dir=str(self.profile_dir),
+                            channel=self.channel,
+                            headless=self.headless,
+                            args=launch_args,
+                            user_agent=USER_AGENT,
+                            locale="en-US",
+                            viewport={"width": 1920, "height": 1080},
+                        )
+                        self._browser = self._context.browser
+                        if cookies:
+                            with contextlib.suppress(Exception):
+                                await self._context.add_cookies(cookies)
+                        page = (
+                            self._context.pages[0]
+                            if self._context.pages
+                            else await self._context.new_page()
+                        )
+                        await page.goto(
+                            DIRECT_URL,
+                            wait_until="domcontentloaded",
+                            timeout=self.timeout_ms,
+                        )
+                        await page.expose_function("__fp_arena_emit", self._emit)
+                        self._page = page
+                        return
+                    except Exception:
+                        logger.warning(
+                            "Arena: persistent profile %s is unusable; using an isolated context",
+                            self.profile_dir,
+                            exc_info=True,
+                        )
+                        await self._close_context()
+
+                try:
+                    self._browser = await self._playwright.chromium.launch(
+                        channel=self.channel,
+                        headless=self.headless,
+                        args=launch_args,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Arena: Chrome channel %s is unavailable; falling back to Chromium",
+                        self.channel,
+                    )
+                    self._browser = await self._playwright.chromium.launch(
+                        headless=self.headless,
+                        args=launch_args,
+                    )
+                self._context = await self._browser.new_context(
+                    user_agent=USER_AGENT,
+                    locale="en-US",
+                    viewport={"width": 1920, "height": 1080},
+                )
+                if cookies:
+                    with contextlib.suppress(Exception):
+                        await self._context.add_cookies(cookies)
+                page = await self._context.new_page()
+                await page.goto(
+                    DIRECT_URL,
+                    wait_until="domcontentloaded",
+                    timeout=self.timeout_ms,
+                )
+                await page.expose_function("__fp_arena_emit", self._emit)
+                self._page = page
+            except BaseException:
+                await self._close_browser()
+                raise
+
+    @staticmethod
+    def _normalize_cookies(raw: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            value = item.get("value")
+            if not name or value is None:
+                continue
+            cookie: dict[str, Any] = {
+                "name": str(name),
+                "value": str(value),
+                "domain": str(item.get("domain") or ".arena.ai"),
+                "path": str(item.get("path") or "/"),
+            }
+            expires = item.get("expires")
+            if isinstance(expires, (int, float)) and expires > 0:
+                cookie["expires"] = float(expires)
+            same_site = item.get("sameSite")
+            if same_site in {"Strict", "Lax", "None"}:
+                cookie["sameSite"] = same_site
+            if isinstance(item.get("httpOnly"), bool):
+                cookie["httpOnly"] = item["httpOnly"]
+            if isinstance(item.get("secure"), bool):
+                cookie["secure"] = item["secure"]
+            out.append(cookie)
+        return out
+
+    async def _recaptcha_token(self) -> str:
+        page = self._page
+        if page is None:
+            return ""
+        try:
+            token = await asyncio.wait_for(
+                page.evaluate(
+                    """async ({sitekey, action}) => {
+                        try {
+                            const g = window.grecaptcha && (window.grecaptcha.enterprise || window.grecaptcha);
+                            if (!g || typeof g.execute !== 'function') return '';
+                            await Promise.race([
+                                new Promise((resolve) => { try { g.ready(resolve); } catch (e) { resolve(); } }),
+                                new Promise((resolve) => setTimeout(resolve, 5000)),
+                            ]);
+                            return await g.execute(sitekey, {action});
+                        } catch (e) {
+                            return '';
+                        }
+                    }""",
+                    {"sitekey": RECAPTCHA_SITEKEY, "action": RECAPTCHA_ACTION},
+                ),
+                timeout=self._first_response_timeout_seconds,
+            )
+        except Exception:
+            logger.debug("Arena: reCAPTCHA token was not available", exc_info=True)
+            return ""
+        return str(token or "")
+
+    async def open_completion(self, prompt: str, model_id: str) -> ArenaCompletion:
+        await self._ensure_started()
+        await self._request_lock.acquire()
+        committed = False
+        request_id: str | None = None
+        try:
+            recaptcha_token = await self._recaptcha_token()
+            payload = build_evaluation_payload(prompt, model_id, recaptcha_token)
+            request_id = uuid.uuid4().hex
+            page = self._page
+            assert page is not None
+            started = await self._bounded_evaluate(
+                page,
+                """async ({id, url, payload, headers}) => {
+                    try {
+                        const res = await fetch(url, {
+                            method: 'POST',
+                            credentials: 'include',
+                            headers,
+                            body: JSON.stringify(payload),
+                        });
+                        const contentType = res.headers.get('content-type') || '';
+                        const retryAfter = res.headers.get('retry-after');
+                        if (!res.ok) {
+                            const text = await res.text();
+                            return {
+                                status: res.status,
+                                contentType,
+                                retryAfter,
+                                errorText: text.slice(0, 4000),
+                            };
+                        }
+                        if (!res.body) {
+                            const text = await res.text();
+                            return {status: res.status, contentType, nonStream: text.slice(0, 8000)};
+                        }
+                        window.__fp_arena_responses = window.__fp_arena_responses || {};
+                        window.__fp_arena_responses[id] = res;
+                        return {status: res.status, contentType, ok: true};
+                    } catch (error) {
+                        return {status: 0, error: String(error)};
+                    }
+                }""",
+                {
+                    "id": request_id,
+                    "url": BASE_URL + CREATE_EVALUATION_PATH,
+                    "payload": payload,
+                    "headers": {
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                    },
+                },
+                action="completion",
+                timeout_seconds=self._first_response_timeout_seconds,
+            )
+            status = int(started.get("status") or 0)
+            if status == 0:
+                raise NativeError(
+                    503,
+                    f"Arena browser request failed: {str(started.get('error'))[:300]}",
+                    "upstream_unavailable",
+                )
+            error_text = str(started.get("errorText") or "")
+            retry_after = _retry_after(started.get("retryAfter"))
+            if status in {401, 403}:
+                hint = (
+                    "Arena rejected the session (Cloudflare or reCAPTCHA). "
+                    "Run `uv run freeproxy-auth login arena` and set FP_ARENA_HEADLESS=false "
+                    "to pass the challenge manually."
+                )
+                raise NativeError(
+                    401,
+                    hint,
+                    "captcha_failed" if status == 403 else "upstream_auth_error",
+                    retry_after=retry_after,
+                )
+            if status == 429:
+                raise NativeError(
+                    429,
+                    f"Arena rate limit: {error_text[:300] or 'slow down'}",
+                    "upstream_rate_limited",
+                    retry_after=retry_after,
+                )
+            if status >= 400:
+                raise NativeError(
+                    502,
+                    f"Arena completion failed (HTTP {status}): {error_text[:300]}",
+                    "upstream_error",
+                    retry_after=retry_after,
+                )
+            if started.get("nonStream") is not None:
+                raise NativeError(
+                    502,
+                    "Arena returned a non-streaming response",
+                    "upstream_error",
+                )
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            self._queue = queue
+            self._active_id = request_id
+            task = asyncio.create_task(self._read_stream(page, request_id))
+            completion = ArenaBrowserCompletion(
+                self,
+                task,
+                queue,
+                request_id,
+                ArenaStreamParser(),
+                idle_seconds=self._timeout_seconds,
+            )
+            committed = True
+            return completion
+        finally:
+            if not committed:
+                self._queue = None
+                self._active_id = None
+                if request_id is not None:
+                    await self._drop_response_handle(request_id)
+                if self._request_lock.locked():
+                    self._request_lock.release()
+
+    async def _read_stream(self, page: Any, request_id: str) -> None:
+        await page.evaluate(
+            """async ({id}) => {
+                const emit = (data) => window.__fp_arena_emit({id, ...data});
+                try {
+                    const responses = window.__fp_arena_responses || {};
+                    const res = responses[id];
+                    delete responses[id];
+                    if (!res) {
+                        emit({done: true, error: 'Arena response handle is missing'});
+                        return;
+                    }
+                    const reader = res.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buffer = '';
+                    while (true) {
+                        const {done, value} = await reader.read();
+                        if (done) break;
+                        buffer += decoder.decode(value, {stream: true});
+                        let index;
+                        while ((index = buffer.indexOf('\\n')) >= 0) {
+                            let line = buffer.slice(0, index);
+                            buffer = buffer.slice(index + 1);
+                            if (line.endsWith('\\r')) line = line.slice(0, -1);
+                            emit({line});
+                        }
+                    }
+                    if (buffer) emit({line: buffer});
+                    emit({done: true, status: res.status});
+                } catch (error) {
+                    emit({done: true, error: String(error)});
+                }
+            }""",
+            {"id": request_id},
+        )
+
+    async def _bounded_cleanup(self, awaitable: Any, label: str) -> Any:
+        try:
+            return await asyncio.wait_for(awaitable, timeout=self._cleanup_timeout_seconds)
+        except Exception:
+            logger.debug("Arena cleanup step '%s' failed", label, exc_info=True)
+            return None
+
+    async def finish_request(self, request_id: str) -> None:
+        owned = self._active_id == request_id
+        try:
+            if owned:
+                self._queue = None
+                self._active_id = None
+            await self._bounded_cleanup(self._drop_response_handle(request_id), "response handle")
+        finally:
+            if owned and self._request_lock.locked():
+                self._request_lock.release()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await self._close_browser()
+
+
+def _retry_after(raw: Any) -> int | None:
+    try:
+        value = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+class ArenaService:
+    def __init__(
+        self,
+        store_path: Path,
+        transport: Any,
+        catalog: ArenaCatalog,
+        *,
+        model_ttl_seconds: float = MODEL_CACHE_TTL_SECONDS,
+    ) -> None:
+        self.store_path = Path(store_path)
+        self.transport = transport
+        self.catalog = catalog
+        self.model_ttl_seconds = model_ttl_seconds
+        self._models: list[str] | None = None
+        self._models_expires_at = 0.0
+        self._models_lock = asyncio.Lock()
+
+    def configured(self) -> bool:
+        try:
+            data = TokenStore(self.store_path).provider("arena") or {}
+        except AuthStoreError:
+            return False
+        return has_arena_cookies(data)
+
+    async def models(self) -> list[str]:
+        now = time.monotonic()
+        if self._models is not None and now < self._models_expires_at:
+            return list(self._models)
+        async with self._models_lock:
+            now = time.monotonic()
+            if self._models is not None and now < self._models_expires_at:
+                return list(self._models)
+            discovered = await self.catalog.models()
+            names = [model.name for model in discovered] if discovered else list(MODELS)
+            if names:
+                self._models = names
+                self._models_expires_at = now + max(float(self.model_ttl_seconds), 1.0)
+            return list(self._models or MODELS)
+
+    def _model(self, payload: dict[str, Any]) -> str:
+        model = str(payload.get("model") or DEFAULT_MODEL).strip()
+        if model.startswith("arena/"):
+            model = model[6:]
+        return model or DEFAULT_MODEL
+
+    async def open_stream(self, payload: dict[str, Any]) -> ArenaCompletion:
+        model = self._model(payload)
+        catalog_models = await self.catalog.models()
+        if (
+            catalog_models
+            and not _UUID_RE.fullmatch(model)
+            and not any(item.name == model for item in catalog_models)
+        ):
+            raise NativeError(
+                404,
+                f"Arena model '{model}' is not available in the public catalog",
+                "model_not_found",
+            )
+        prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
+        model_id = await self.catalog.model_id(model)
+        return await self.transport.open_completion(prompt, model_id)
+
+    async def _read(self, payload: dict[str, Any]) -> tuple[str, str, ArenaStreamParser]:
+        model = self._model(payload)
+        prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
+        completion = await self.open_stream(payload)
+        try:
+            async for _content, _reasoning in completion.deltas():
+                pass
+        finally:
+            await completion.aclose()
+        return model, prompt, completion.parser
+
+    async def chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        model, prompt, parser = await self._read(payload)
+        if parser.error and not parser.content:
+            raise NativeError(502, f"Arena error: {parser.error[:300]}", "upstream_error")
+        if not parser.content.strip() and not parser.reasoning.strip():
+            raise NativeError(502, "Arena returned an empty response", "upstream_error")
+        return openai_response(
+            model,
+            parser.content,
+            parser.reasoning,
+            None,
+            parser.finalize(),
+            prompt,
+        )
+
+    async def stream_chat(
+        self, payload: dict[str, Any], completion: ArenaCompletion
+    ) -> AsyncIterator[bytes]:
+        model = self._model(payload)
+        prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
+        parser = completion.parser
+        response_id = f"chatcmpl-{uuid.uuid4().hex}"
+        created = int(time.time())
+        yield openai_chunk(response_id, created, model, {"role": "assistant"})
+
+        failure: NativeError | None = None
+        try:
+            async for content_delta, reasoning_delta in completion.deltas():
+                if reasoning_delta:
+                    yield openai_chunk(
+                        response_id, created, model, {"reasoning_content": reasoning_delta}
+                    )
+                if content_delta:
+                    yield openai_chunk(response_id, created, model, {"content": content_delta})
+        except NativeError as exc:
+            failure = exc
+        except httpx.HTTPError as exc:
+            failure = NativeError(
+                503,
+                f"Arena network error: {type(exc).__name__}",
+                "upstream_unavailable",
+            )
+        finally:
+            await completion.aclose()
+
+        if failure is not None:
+            yield openai_error_event(failure.message, failure.code)
+            yield b"data: [DONE]\n\n"
+            return
+
+        content = parser.content
+        reasoning = parser.reasoning
+        finish_reason = parser.finalize()
+        yield openai_chunk(
+            response_id,
+            created,
+            model,
+            {},
+            finish_reason=finish_reason,
+            usage={
+                "prompt_tokens": max(1, len(prompt) // 4),
+                "completion_tokens": max(0, (len(content) + len(reasoning)) // 4),
+                "total_tokens": max(1, len(prompt) // 4)
+                + max(0, (len(content) + len(reasoning)) // 4),
+            },
+        )
+        yield b"data: [DONE]\n\n"
+
+    async def aclose(self) -> None:
+        await self.transport.aclose()
+        await self.catalog.aclose()
+
+
+def create_arena_app(
+    store_path: Path | str | None = None,
+    *,
+    transport: Any | None = None,
+    catalog: ArenaCatalog | None = None,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+    headless: bool = True,
+    model_ttl_seconds: float = MODEL_CACHE_TTL_SECONDS,
+) -> FastAPI:
+    paths = AuthPaths.from_env()
+    resolved_store = Path(store_path or paths.store)
+    if transport is None:
+        transport = ArenaBrowserTransport(
+            resolved_store,
+            headless=headless,
+            channel=paths.browser_channel,
+            timeout_ms=paths.timeout_seconds * 1000,
+            profile_dir=paths.browser_profile("arena"),
+        )
+    if catalog is None:
+        catalog = ArenaCatalog(
+            transport=http_transport,
+            ttl_seconds=model_ttl_seconds,
+        )
+    service = ArenaService(
+        resolved_store,
+        transport,
+        catalog,
+        model_ttl_seconds=model_ttl_seconds,
+    )
+    app = FastAPI()
+
+    async def close() -> None:
+        await service.aclose()
+
+    app.state.service = service
+    app.state.close = close
+
+    @app.get("/health")
+    async def health() -> JSONResponse:
+        configured = await asyncio.to_thread(service.configured)
+        return JSONResponse(
+            status_code=200 if configured else 503,
+            content={"healthy": configured, "mode": "native-arena"},
+        )
+
+    @app.get("/v1/models")
+    async def models() -> dict[str, Any]:
+        available = await service.models()
+        return {
+            "object": "list",
+            "data": [
+                {"id": model, "object": "model", "created": 0, "owned_by": "arena"}
+                for model in available
+            ],
+        }
+
+    @app.post("/v1/chat/completions")
+    async def chat(request: Request) -> Any:
+        try:
+            payload = await request.json()
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "Invalid JSON", "type": "invalid_request_error"}},
+            )
+        if not isinstance(payload, dict):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "message": "Request body must be an object",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        if not isinstance(payload.get("messages"), list) or not payload["messages"]:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "message": "messages must be a non-empty array",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        try:
+            if not await asyncio.to_thread(service.configured):
+                raise NativeError(
+                    503,
+                    "Arena session cookies are not configured. "
+                    "Run `uv run freeproxy-auth login arena`.",
+                    "provider_not_configured",
+                )
+            if payload.get("stream") is True:
+                completion = await service.open_stream(payload)
+                return StreamingResponse(
+                    service.stream_chat(payload, completion),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+            return await service.chat(payload)
+        except NativeError as exc:
+            headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={
+                    "error": {
+                        "message": exc.message,
+                        "type": "upstream_error",
+                        "code": exc.code,
+                        "param": None,
+                    }
+                },
+                headers=headers,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("native Arena network error: %s", type(exc).__name__)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "message": f"Arena network error: {type(exc).__name__}",
+                        "type": "upstream_error",
+                        "code": "upstream_unavailable",
+                        "param": None,
+                    }
+                },
+            )
+        except Exception as exc:
+            logger.exception("native Arena error")
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": f"Native Arena error: {exc}",
+                        "type": "upstream_error",
+                        "code": "native_error",
+                        "param": None,
+                    }
+                },
+            )
+
+    return app

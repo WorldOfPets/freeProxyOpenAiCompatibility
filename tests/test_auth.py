@@ -109,6 +109,9 @@ async def test_admin_auth_status_redacts_token(tmp_path, monkeypatch):
     store = TokenStore(tmp_path / "tokens.json")
     store.upsert("deepseek", {"token": "super-secret-token", "cookie": "a=b"})
     monkeypatch.setenv("FP_AUTH_STORE", str(store.path))
+    # ``FP_AUTH_STORE_PATH`` wins over the legacy name; set both so a local
+    # .env cannot override the path selected by this test.
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(store.path))
 
     async def handler(request):
         raise AssertionError(f"unexpected upstream call: {request.url}")

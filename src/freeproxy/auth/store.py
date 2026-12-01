@@ -9,6 +9,26 @@ from pathlib import Path
 from typing import Any
 
 _STORE_VERSION = 1
+_PROVIDERS = ("deepseek", "qwen", "glm", "arena")
+_ARENA_COOKIE_PREFIX = "arena-auth-prod-v1"
+
+
+def has_arena_cookies(value: dict[str, Any] | None) -> bool:
+    """Return True when the store contains a complete Arena session."""
+    if not isinstance(value, dict):
+        return False
+    cookies = value.get("cookies")
+    if not isinstance(cookies, list):
+        return False
+    names = {
+        str(cookie.get("name") or "").lower()
+        for cookie in cookies
+        if isinstance(cookie, dict) and cookie.get("value")
+    }
+    if _ARENA_COOKIE_PREFIX in names:
+        return True
+    chunks = [name for name in names if name.startswith(_ARENA_COOKIE_PREFIX + ".")]
+    return len(chunks) >= 2
 
 
 class AuthStoreError(RuntimeError):
@@ -79,7 +99,7 @@ class TokenStore:
         return value if isinstance(value, dict) else None
 
     def upsert(self, provider: str, values: dict[str, Any]) -> dict[str, Any]:
-        if provider not in {"deepseek", "qwen", "glm"}:
+        if provider not in _PROVIDERS:
             raise AuthStoreError(f"Unknown provider: {provider}")
         data = self.load()
         provider_data = dict(data["providers"].get(provider) or {})
@@ -100,7 +120,7 @@ class TokenStore:
         data = self.load()["providers"]
         now = int(time.time())
         result: dict[str, Any] = {}
-        for provider in ("deepseek", "qwen", "glm"):
+        for provider in _PROVIDERS:
             value = data.get(provider)
             if not isinstance(value, dict):
                 result[provider] = {"configured": False}
@@ -111,7 +131,7 @@ class TokenStore:
                 expires_at = decode_jwt_expiry(token) if token else None
             expires_int = int(expires_at) if isinstance(expires_at, (int, float)) else None
             result[provider] = {
-                "configured": bool(token),
+                "configured": bool(token) or (provider == "arena" and has_arena_cookies(value)),
                 "token_length": len(token),
                 "updated_at": value.get("updated_at"),
                 "expires_at": expires_int,

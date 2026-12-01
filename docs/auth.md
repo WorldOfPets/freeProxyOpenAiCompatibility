@@ -34,9 +34,14 @@ FP_AUTH_CHROME_PATH=D:/Apps/Chrome/chrome.exe
 uv run freeproxy-auth login deepseek
 uv run freeproxy-auth login qwen
 uv run freeproxy-auth login glm
-# или все сразу:
+uv run freeproxy-auth login arena   # экспериментальный Arena.ai
+# или три основных сразу:
 uv run freeproxy-auth login all
 ```
+
+Для Arena нужны только cookies `arena-auth-prod-v1.0`/`.1`; токена в
+`localStorage` нет. Cloudflare/reCAPTCHA проходится вручную в открытом окне.
+Подробности: [providers/arena-experimental.md](providers/arena-experimental.md).
 
 Что происходит:
 
@@ -86,7 +91,8 @@ uv run freeproxy-auth login qwen --cdp-url http://127.0.0.1:9222
   "providers": {
     "deepseek": {"token": "...", "cookie": "...", "hif_dliq": "...", "wasm_url": "..."},
     "qwen": {"token": "...", "cookies": [], "baxia_headers": {}},
-    "glm": {"token": "...", "zai_token": "..."}
+    "glm": {"token": "...", "zai_token": "..."},
+    "arena": {"token": "", "cookies": [{"name": "arena-auth-prod-v1.0", "value": "..."}, {"name": "arena-auth-prod-v1.1", "value": "..."}]}
   }
 }
 ```
@@ -151,9 +157,10 @@ Auth store: secrets/tokens.json
 | `freeproxy-auth clear --provider glm` | запись `glm` в token store, `secrets/browser/glm`, `secrets/exports/glm`, `secrets/upstream.env` |
 | `freeproxy-auth clear --provider qwen` | запись `qwen`, браузерный профиль и экспорты Qwen |
 | `freeproxy-auth clear --provider deepseek` | запись `deepseek`, браузерный профиль и экспорты DeepSeek |
+| `freeproxy-auth clear --provider arena` | запись `arena`, браузерный профиль и экспорты Arena |
 | `freeproxy-auth clear --provider giga` | `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID`, `GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` из `.env` (или `--env-file`) |
 | `freeproxy-auth clear --provider giga --include-ca` | дополнительно файл, на который указывает `GIGA_CA_BUNDLE` |
-| `freeproxy-auth clear --provider all` | всё для `glm`/`qwen`/`deepseek` плюс `GIGA_*` из `.env`; GigaChat в token store не хранится |
+| `freeproxy-auth clear --provider all` | всё для `glm`/`qwen`/`deepseek`/`arena` плюс `GIGA_*` из `.env`; GigaChat в token store не хранится |
 | `freeproxy-auth clear ... --dry-run` | ничего; только показывает, что было бы удалено |
 | `freeproxy-auth clear ... --yes` | без интерактивного подтверждения |
 

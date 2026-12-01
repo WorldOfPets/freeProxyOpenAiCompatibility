@@ -95,7 +95,7 @@ class ProviderConfig(BaseModel):
     supports_tools: bool = True
     inject_max_tokens: bool = True
     auth_required: bool = True
-    native: Literal["deepseek", "qwen", "glm", "giga"] | None = None
+    native: Literal["deepseek", "qwen", "glm", "giga", "arena"] | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -302,6 +302,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices(*AUTH_STORE_ENV_NAMES),
     )
     qwen_headless: bool = True
+    arena_headless: bool = True
     aliyun_captcha_access_key: SecretStr = SecretStr("")
     aliyun_captcha_secret_key: SecretStr = SecretStr("")
     # Optional harvested GLM device-token database. Empty/unset means "fall

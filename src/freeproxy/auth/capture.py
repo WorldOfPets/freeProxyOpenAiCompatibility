@@ -39,6 +39,7 @@ class ProviderSpec:
     cookie_domains: tuple[str, ...]
     token_keys: tuple[str, ...]
     grace_seconds: float
+    token_required: bool = True
 
 
 SPECS: dict[str, ProviderSpec] = {
@@ -78,7 +79,28 @@ SPECS: dict[str, ProviderSpec] = {
         token_keys=("token", "auth_token", "access_token", "accessToken"),
         grace_seconds=2.0,
     ),
+    "arena": ProviderSpec(
+        provider="arena",
+        name="Arena.ai",
+        url="https://arena.ai/?mode=direct",
+        instructions=(
+            "Войдите в Arena.ai, пройдите Cloudflare/reCAPTCHA вручную и отправьте "
+            "тестовое сообщение. Нужны cookies сессии arena-auth-prod-v1.0/.1."
+        ),
+        cookie_domains=("arena.ai",),
+        token_keys=(),
+        grace_seconds=3.0,
+        token_required=False,
+    ),
 }
+
+
+def _has_arena_cookie(cookies: list[dict[str, Any]]) -> bool:
+    names = {str(cookie.get("name") or "").lower() for cookie in cookies if cookie.get("value")}
+    if "arena-auth-prod-v1" in names:
+        return True
+    chunks = [name for name in names if name.startswith("arena-auth-prod-v1.")]
+    return len(chunks) >= 2
 
 
 def _active_page(context: BrowserContext) -> Page:
@@ -448,6 +470,30 @@ async def capture(
                 if confirm is not None:
                     await confirm()
                     print(f"[{spec.name}] Подтверждение получено; проверяю токен...")
+
+                if not spec.token_required:
+                    deadline = time.monotonic() + paths.timeout_seconds
+                    last_notice = 0.0
+                    while time.monotonic() < deadline:
+                        _active_page(context)
+                        try:
+                            state = await _read_context(context, spec)
+                        except PlaywrightError:
+                            await asyncio.sleep(1)
+                            continue
+                        cookies = state.get("cookies") or []
+                        if _has_arena_cookie(cookies):
+                            print(f"[{spec.name}] Cookies Arena найдены.")
+                            return {"token": "", "cookies": cookies, "expires_at": None}
+                        now = time.monotonic()
+                        if now - last_notice > 15:
+                            print(f"[{spec.name}] Жду cookies Arena после входа...")
+                            last_notice = now
+                        await asyncio.sleep(1)
+                    raise AuthCaptureError(
+                        f"{spec.name}: cookies arena-auth-prod-v1 не появились за "
+                        f"{paths.timeout_seconds} секунд. Проверьте вход в браузере."
+                    )
 
                 deadline = time.monotonic() + paths.timeout_seconds
                 last_notice = 0.0

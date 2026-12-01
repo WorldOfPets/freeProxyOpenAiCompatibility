@@ -8,7 +8,7 @@ from freeproxy.auth import capture
 from freeproxy.auth.capture import SPECS, ProviderSpec
 
 
-@pytest.mark.parametrize("provider", ["deepseek", "qwen", "glm"])
+@pytest.mark.parametrize("provider", ["deepseek", "qwen", "glm", "arena"])
 def test_specs_are_complete(provider: str):
     spec = SPECS[provider]
     assert isinstance(spec, ProviderSpec)
@@ -17,12 +17,13 @@ def test_specs_are_complete(provider: str):
     assert spec.url.startswith("https://")
     assert spec.instructions
     assert spec.cookie_domains and all(spec.cookie_domains)
-    assert spec.token_keys and all(spec.token_keys)
+    if spec.token_required:
+        assert spec.token_keys and all(spec.token_keys)
     assert spec.grace_seconds > 0
 
 
 def test_specs_registry_keys_match_provider_ids():
-    assert set(SPECS) == {"deepseek", "qwen", "glm"}
+    assert set(SPECS) == {"deepseek", "qwen", "glm", "arena"}
     for key, spec in SPECS.items():
         assert spec.provider == key
 

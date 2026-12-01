@@ -9,6 +9,7 @@ Node.js и Go в runtime не нужны.
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
+| Arena.ai (эксперим.) | браузер Playwright + cookies | — | `freeproxy-auth login arena`, включить в `providers.json`; нарушает ToS |
 
 ## Быстрый старт
 
@@ -342,13 +343,17 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
 
 ## Исследованные кандидаты
 
-### Arena.ai — `not planned`
+### Arena.ai — экспериментальный провайдер
 
-Arena.ai — платформа сравнения и рейтинга моделей, а не inference-провайдер.
-Публичного API нет, а ToS запрещают автоматизированный доступ, scraping и
-коммерческое использование Output. Подключение не реализуется.
+Arena.ai — платформа сравнения и рейтинга моделей, а не официальный
+inference-провайдер. В upstream-проекте решение по issue #14 — `not planned`:
+ToS запрещают автоматизированный доступ. В этом форке добавлен выключенный по
+умолчанию экспериментальный браузерный провайдер `native: "arena"`.
 
-Подробности и ссылки: [providers/arena-research.md](providers/arena-research.md).
+- [providers/arena-experimental.md](providers/arena-experimental.md) — запуск,
+  ограничения и предупреждение о ToS.
+- [providers/arena-research.md](providers/arena-research.md) — исследование,
+  ссылки и обоснование решения для upstream.
 
 ## Конфигурация
 

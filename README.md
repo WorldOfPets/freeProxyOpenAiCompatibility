@@ -528,6 +528,7 @@ print(response.choices[0].message.content)
 | `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
 | `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа |
 | `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
+| `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна (`false` — пройти Cloudflare/reCAPTCHA вручную) |
 | `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; значение из `.env` применяется к gateway и важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
 | `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для встроенного GLM captcha |
 | `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для встроенного GLM captcha |
@@ -743,7 +744,8 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
 - [docs/providers.md](docs/providers.md) — запуск и настройка четырёх upstream'ов.
-- [docs/providers/arena-research.md](docs/providers/arena-research.md) — исследование Arena.ai: решение `not planned` (не планируется).
+- [docs/providers/arena-research.md](docs/providers/arena-research.md) — исследование Arena.ai: решение `not planned` (не планируется) для upstream.
+- [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena в этом форке.
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.

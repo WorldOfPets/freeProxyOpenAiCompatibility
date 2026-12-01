@@ -40,7 +40,7 @@ def _read_line() -> str:
 def _print_status(store: TokenStore) -> None:
     print(f"Auth store: {store.path}")
     status = store.status()
-    for provider in ("deepseek", "qwen", "glm"):
+    for provider in ("deepseek", "qwen", "glm", "arena"):
         item = status[provider]
         if not item.get("configured"):
             print(f"  {provider:9} : not configured")
@@ -50,6 +50,9 @@ def _print_status(store: TokenStore) -> None:
         if expiry:
             expiry_text = datetime.fromtimestamp(int(expiry), tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
         state = "EXPIRED" if item.get("expired") else "ok"
+        if provider == "arena":
+            print(f"  {provider:9} : {state}, session cookies={item.get('has_cookies')}")
+            continue
         print(
             f"  {provider:9} : {state}, token={item.get('token_length')} chars, "
             f"expires={expiry_text}, cookies={item.get('has_cookies')}"
@@ -86,7 +89,10 @@ async def _login_one(
         cdp_url=cdp_url,
     )
     store.upsert(provider, data)
-    print(f"[{provider}] Сохранено в {store.path} (token {len(data.get('token', ''))} chars).")
+    if provider == "arena":
+        print(f"[{provider}] Сохранено в {store.path} (cookies {len(data.get('cookies', []))}).")
+    else:
+        print(f"[{provider}] Сохранено в {store.path} (token {len(data.get('token', ''))} chars).")
     if not export_files:
         return
     from .exporters import export_provider
@@ -129,7 +135,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     login = sub.add_parser("login", help="Capture a token for one provider")
-    login.add_argument("provider", choices=("deepseek", "qwen", "glm", "all"))
+    login.add_argument("provider", choices=("deepseek", "qwen", "glm", "arena", "all"))
     login.add_argument(
         "--headless",
         action="store_true",

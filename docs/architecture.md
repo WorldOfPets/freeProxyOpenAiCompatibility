@@ -2,12 +2,16 @@
 
 ## Почему один процесс
 
-Все четыре upstream-протокола работают внутри одного FastAPI-сервиса:
+Четыре основных upstream-протокола работают внутри одного FastAPI-сервиса:
 
 - GLM: подпись, Aliyun captcha/device-token pool, WAF-ошибки, SSE;
 - Qwen: встроенный Playwright-page для WAF-защищённых запросов, SSE;
 - DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim;
 - GigaChat: OAuth-токен и проброс OpenAI-compatible JSON/SSE без разбора.
+
+Дополнительно в форке есть экспериментальный браузерный провайдер Arena.ai
+(выключен по умолчанию, нарушает ToS): cookie-сессия, `page.evaluate(fetch)`,
+парсер Vercel AI SDK.
 
 Внешние bridge-процессы, Node.js и Go в runtime не используются. Стабильный
 контракт (OpenAI Chat Completions) остаётся прежним, а хрупкая часть изолирована
@@ -53,6 +57,7 @@ POST /v1/chat/completions
 | `native/qwen.py` | Qwen: Playwright page context, chat/SSE, tools |
 | `native/glm.py` | GLM: подпись, captcha, completion, edit-SSE, tools |
 | `native/giga.py` | GigaChat: OAuth-токен, tools→legacy functions, JSON/SSE translation, маппинг ошибок |
+| `native/arena.py` | Arena.ai experimental: cookie-сессия, Playwright page fetch, Vercel-поток |
 | `native/glm_captcha/` | порт Aliyun device-token/captcha (MIT) |
 | `middleware.py` | request ID, security headers, structured access log |
 | `metrics.py` | счётчики попыток/ошибок/токенов |
@@ -68,7 +73,8 @@ POST /v1/chat/completions
 3. CLI опрашивает localStorage/cookies/заголовки, пока не появится валидный токен.
 4. Токен пишется в `secrets/tokens.json` (0600).
 5. Нативные провайдеры читают store напрямую: DeepSeek — PoW/сессии, Qwen —
-   cookies/Baxia для встроенного browser-page, GLM — JWT и HTTP-подпись.
+   cookies/Baxia для встроенного browser-page, GLM — JWT и HTTP-подпись,
+   Arena — cookies `arena-auth-prod-v1.*`.
    GigaChat — исключение: он не использует store, а получает OAuth-токен по
    `GIGA_AUTH_KEY` / `GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` (TTL 30 минут).
 6. `scripts/run_upstreams.py` оставлен как совместимый алиас и просто запускает

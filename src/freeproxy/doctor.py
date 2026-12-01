@@ -37,7 +37,7 @@ ERROR: Level = "error"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
-PROVIDERS = ("glm", "qwen", "deepseek")
+PROVIDERS = ("glm", "qwen", "deepseek", "arena")
 PLACEHOLDER_PREFIXES = (
     "replace-with",
     "replace_with",
@@ -483,7 +483,8 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
                 WARN,
                 "auth-store",
                 f"Auth store not found: {store.path}.",
-                "Run `uv run freeproxy-auth login glm` (or qwen / deepseek) from the project root.",
+                "Run `uv run freeproxy-auth login glm` (or qwen / deepseek / arena) "
+                "from the project root.",
             )
         )
         return findings

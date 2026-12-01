@@ -8,7 +8,7 @@ from dotenv import dotenv_values
 
 from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path
 
-_PROVIDERS = ("deepseek", "qwen", "glm")
+_PROVIDERS = ("deepseek", "qwen", "glm", "arena")
 
 
 def _env() -> dict[str, str]:
@@ -83,6 +83,7 @@ class AuthPaths:
             "deepseek": self.deepseek_repo,
             "qwen": self.qwen_repo,
             "glm": self.glm_repo,
+            "arena": Path("."),
         }[provider]
 
     @staticmethod
