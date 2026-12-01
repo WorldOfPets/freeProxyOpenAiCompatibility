@@ -743,6 +743,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
 - [docs/providers.md](docs/providers.md) — запуск и настройка четырёх upstream'ов.
+- [docs/providers/arena-research.md](docs/providers/arena-research.md) — исследование Arena.ai: решение `not planned` (не планируется).
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
