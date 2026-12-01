@@ -82,11 +82,21 @@ Use `uv add` / `uv remove` for dependencies and commit the updated `uv.lock`.
 Project skills live in `.opencode/skills/` and review subagents in
 `.opencode/agents/`. Use them when relevant:
 
-- `fastapi-patterns`, `python-patterns`, `api-design`, `error-handling`;
+- Core: `fastapi-patterns`, `python-patterns`, `api-design`, `error-handling`;
+- testing: `python-testing`, `tdd-workflow`, `e2e-testing`;
+- ops: `docker-patterns`, `deployment-patterns`, `production-audit`,
+  `web-perimeter-owasp-2025-audit`;
+- hygiene: `coding-standards`, `git-workflow`, `github-ops`,
+  `conventional-commit-review`;
+- design: `contract-first`, `architecture-decision-records`,
+  `latency-critical-systems`;
 - `security-review` for auth/headers/SSRF/secrets changes;
-- `verification-loop` before finishing a feature;
-- `fastapi-reviewer`, `python-reviewer`, `security-reviewer` as read-only
-  subagents.
+- `verification-loop` before finishing a feature.
+
+Read-only subagents: `fastapi-reviewer`, `python-reviewer`,
+`security-reviewer`, `code-reviewer`, `silent-failure-hunter`,
+`pr-test-analyzer`, `performance-optimizer`, `code-simplifier`,
+`type-design-analyzer`, `tdd-guide`, `planner`, `architect`.
 
 Ask the user before installing the full ECC OpenCode plugin or changing global
 OpenCode configuration.
