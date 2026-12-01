@@ -243,6 +243,54 @@ class ProxyService:
         limits: ClientLimitResult,
         request_id: str,
     ) -> Response:
+        return await self._forward(
+            request,
+            payload,
+            identity_id=identity_id,
+            limits=limits,
+            request_id=request_id,
+            transform_response=None,
+            transform_stream=None,
+        )
+
+    async def forward_translated(
+        self,
+        request: Request,
+        payload: dict[str, Any],
+        *,
+        identity_id: str,
+        limits: ClientLimitResult,
+        request_id: str,
+        transform_response: Callable[[dict[str, Any]], dict[str, Any]],
+        transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]],
+    ) -> Response:
+        """Forward a chat payload and translate the upstream response.
+
+        Reuses every routing, retry, slot and cleanup guarantee of
+        :meth:`chat`; only the response body (JSON or SSE) is passed through
+        the supplied translation callbacks.  Used by the Responses API router.
+        """
+        return await self._forward(
+            request,
+            payload,
+            identity_id=identity_id,
+            limits=limits,
+            request_id=request_id,
+            transform_response=transform_response,
+            transform_stream=transform_stream,
+        )
+
+    async def _forward(
+        self,
+        request: Request,
+        payload: dict[str, Any],
+        *,
+        identity_id: str,
+        limits: ClientLimitResult,
+        request_id: str,
+        transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
+        transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
+    ) -> Response:
         self.metrics.gateway_requests += 1
         stream = bool(payload.get("stream", False))
         requested_model = str(payload.get("model") or self.settings.default_alias)
@@ -413,6 +461,8 @@ class ProxyService:
                             headers_out = self._response_headers(
                                 target, request_id, limits, target_index, stream=True
                             )
+                            if transform_stream is not None:
+                                headers_out["Content-Type"] = "text/event-stream; charset=utf-8"
                             generator = self._stream_body(
                                 upstream,
                                 runtime,
@@ -421,8 +471,11 @@ class ProxyService:
                                 request_id,
                                 self.settings.max_upstream_bytes,
                             )
+                            content: AsyncIterator[bytes] = generator
+                            if transform_stream is not None:
+                                content = transform_stream(generator)
                             streaming_response = ProxyStreamingResponse(
-                                generator,
+                                content,
                                 upstream=upstream,
                                 slot=slot,
                                 release_global=self._release_global,
@@ -466,6 +519,8 @@ class ProxyService:
                         runtime.record_success()
                         self.metrics.record_success(target.provider_id, latency_ms)
                         self._record_usage(target.provider_id, response_payload)
+                        if transform_response is not None:
+                            response_payload = transform_response(response_payload)
                         return JSONResponse(
                             content=response_payload,
                             status_code=upstream.status_code,

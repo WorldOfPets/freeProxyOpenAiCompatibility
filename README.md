@@ -28,6 +28,9 @@ GigaChat. Все провайдеры работают **внутри одног
 ## Возможности
 
 - OpenAI-compatible `POST /v1/chat/completions` (JSON и SSE streaming).
+- OpenAI Responses API `POST /v1/responses` (JSON и SSE streaming, function
+  calling) для современного Codex CLI — stateless-подмножество поверх того же
+  chat-стека.
 - Проброс `tools`, `tool_calls` и reasoning-полей без потери структуры.
   Vision-части пока не загружаются нативными провайдерами и заменяются на
   `[image]` (см. `docs/native-port.md`).
@@ -220,10 +223,10 @@ opencode
 
 Другие агенты (Codex, Continue, Cline, Roo, Cursor) настраиваются командой
 `uv run freeproxy-setup --agent <name>`; матрица поддержки и ограничения —
-[docs/agents.md](docs/agents.md). Для Codex CLI актуальна версия ≤ 0.80.x
-(проверено на 0.80.0): в 0.84+ удалён `wire_api = "chat"`, поэтому нужен
-`npx -y @openai/codex@0.80.0` или мост Responses → Chat; CLI предупредит об
-этом после генерации конфига.
+[docs/agents.md](docs/agents.md). Для Codex CLI `freeproxy-setup` выбирает
+wire-протокол по версии: современные версии (0.81+) получают
+`wire_api = "responses"` и работают через нативный `POST /v1/responses`; старые
+(≤ 0.80.x) — совместимый `wire_api = "chat"`.
 
 Гайды по агентам: [OpenCode](docs/agents/opencode.md),
 [Codex](docs/agents/codex.md), [Continue](docs/agents/continue.md),
@@ -567,6 +570,7 @@ Retry-After: 60          # только при 429/503
 | `GET` | `/readyz` | нет | проверка upstream'ов |
 | `GET` | `/v1/models` | да | список моделей |
 | `POST` | `/v1/chat/completions` | да | чат, JSON или SSE |
+| `POST` | `/v1/responses` | да | Responses API (Codex), JSON или SSE |
 | `GET` | `/admin/status` | admin | состояние провайдеров |
 | `GET` | `/admin/stats` | admin | счётчики |
 | `GET` | `/admin/limits` | admin | использование лимитов |

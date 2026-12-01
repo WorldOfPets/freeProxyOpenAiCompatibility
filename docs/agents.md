@@ -21,7 +21,7 @@ uv run freeproxy-setup --agent all --yes
 | Агент | Режим | Проверка | Гайд |
 | --- | --- | --- | --- |
 | OpenCode | `auto` | 2.3.2: чат, streaming, alias'ы | [opencode.md](agents/opencode.md) |
-| Codex CLI | `auto` (≤ 0.80.x) | 0.80.0: `exec`; 0.172.0 несовместим | [codex.md](agents/codex.md) |
+| Codex CLI | `auto` | 0.80.0: `exec`; 0.81+ через Responses API (`/v1/responses`) | [codex.md](agents/codex.md) |
 | Continue | `auto` | CLI 1.5.47: headless-проверка (`continue-ok`) | [continue.md](agents/continue.md) |
 | Cline | `manual` | проверено вручную в UI, 2026-11-28 | [cline.md](agents/cline.md) |
 | Roo Code | `manual` | проверено вручную в UI, 2026-11-28 | [roo.md](agents/roo.md) |
@@ -32,7 +32,8 @@ uv run freeproxy-setup --agent all --yes
 
 - [OpenCode](agents/opencode.md) — проверено вживую; `opencode.jsonc` и
   мульти-агентный пример `examples/opencode-multi-agent.jsonc`.
-- [Codex CLI](agents/codex.md) — проверено на 0.80.0; версии 0.84+ и мосты.
+- [Codex CLI](agents/codex.md) — проверено на 0.80.0 (`chat`), современные
+  версии — через нативный Responses API.
 - [Continue](agents/continue.md) — проверено через Continue CLI (`continue-ok`).
 - [Cline](agents/cline.md) — проверено вручную в UI.
 - [Roo Code](agents/roo.md) — проверено вручную в UI.
@@ -70,33 +71,28 @@ uv run freeproxy-setup --agent all --yes
 
 ## Codex CLI и версии
 
-Сгенерированный конфиг использует `wire_api = "chat"`. Он работает с Codex
-CLI до 0.80.x включительно: конфиг проверен вживую на 0.80.0 (вызов
-инструментов пока не проверялся). В 0.81–0.83 chat wire API считается
-устаревшим, а с 0.84 удалён — Codex перешёл на Responses API. Поэтому
-`freeproxy-setup` после генерации/слияния конфига (включая `--dry-run` и
-`--print`) ищет установленный `codex`, запускает `codex --version` с таймаутом
-~2 с и печатает предупреждение в выводе CLI:
+`freeproxy-setup` определяет версию установленного `codex` (`codex --version`)
+и выбирает wire-протокол:
 
-- `<= 0.80.x` — предупреждения нет;
-- `0.81–0.83` — предупреждение об устаревании;
-- `>= 0.84` — предупреждение, что конфиг не заработает с этой версией.
+- **0.81+** (современные версии) → `wire_api = "responses"`. Шлюз нативно
+  обслуживает `POST /v1/responses` (JSON и SSE, function calling), поэтому мост
+  не нужен.
+- **≤ 0.80.x** → `wire_api = "chat"`. Проверенный путь на
+  `POST /v1/chat/completions`.
+- **версия неизвестна** (Codex не в `PATH` или вывод не разобран) → по
+  умолчанию `wire_api = "responses"`.
 
-CLI не отказывается писать конфиг и не меняет код выхода (остаётся `0`):
-конфиг можно сохранить для закреплённой версии. Для новых Codex используйте
-закреплённый запуск:
+Предупреждение печатается только для версий, которые старше Responses API
+(то есть всё ещё поддерживают `chat`): они получат `wire_api = "chat"` и
+подсказку обновиться до 0.84+. Код выхода не меняется. Проверка смотрит только
+на `codex` из `PATH`; при запуске закреплённой версии через `npx` ориентируйтесь
+на реальную версию запуска.
 
-```bash
-npx -y @openai/codex@0.80.0
-```
-
-или мост Responses → Chat (cliproxy-rs, codex-proxy, LiteLLM). Если `codex`
-не установлен или версию не удалось разобрать, проверка молчит.
-
-Проверка смотрит только на `codex`, найденный в `PATH`: если вы запускаете
-закреплённую старую версию через `npx`, а в `PATH` стоит более новый `codex`,
-предупреждение может появиться, хотя запуск через `npx` корректен — считайте
-его консервативным.
+Stateless-подмножество Responses API: `input` (строка/items), `instructions`,
+`tools` (`function`/`custom`), `tool_choice`, `max_output_tokens`,
+`text.format`, `stream: true`. Не поддерживаются `store`, `previous_response_id`,
+`conversation`, `background`, встроенные инструменты, image/audio input и
+encrypted reasoning — они дают `400` с понятным кодом.
 
 ## Поведение
 
