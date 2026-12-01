@@ -110,6 +110,67 @@ def derive_session_id(
     return "fp-" + hashlib.sha256(basis).hexdigest()[:32]
 
 
+DEMO_MAX_PROMPT_CHARS = 12000
+DEMO_MAX_MESSAGE_CHARS = 2000
+
+
+def trim_demo_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep a public no-auth request inside Pollinations' prompt limit.
+
+    Heavy OpenCode agents send tool schemas and long system prompts. The free
+    Classic endpoint rejects those with ``413`` before generation, so the demo
+    route strips tool metadata and keeps only recent plain-text messages.
+    """
+    result = dict(payload)
+    for key in ("tools", "tool_choice", "functions", "function_call"):
+        result.pop(key, None)
+
+    messages: list[dict[str, str]] = []
+    for message in payload.get("messages", []):
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "")
+        if role not in {"system", "developer", "user", "assistant"}:
+            continue
+        text = _extract_text(message.get("content"))
+        if not text:
+            continue
+        messages.append({"role": role, "content": text[:DEMO_MAX_MESSAGE_CHARS]})
+
+    selected: list[dict[str, str]] = []
+    total = 0
+    for message in reversed(messages):
+        length = len(message["content"])
+        if total + length > DEMO_MAX_PROMPT_CHARS:
+            if selected:
+                break
+            message = {
+                "role": message["role"],
+                "content": message["content"][:DEMO_MAX_PROMPT_CHARS],
+            }
+            length = len(message["content"])
+        selected.append(message)
+        total += length
+    selected.reverse()
+
+    if not any(message["role"] == "user" for message in selected):
+        last_user = next((m for m in reversed(messages) if m["role"] == "user"), None)
+        if last_user is not None:
+            selected = [last_user]
+
+    result["messages"] = selected or [
+        {"role": "user", "content": "Привет!"[:DEMO_MAX_PROMPT_CHARS]}
+    ]
+    requested_max = result.get("max_tokens")
+    result["max_tokens"] = (
+        min(int(requested_max), 1024)
+        if isinstance(requested_max, int) and not isinstance(requested_max, bool)
+        else 1024
+    )
+    result.pop("max_completion_tokens", None)
+    return result
+
+
 def validate_chat_payload(payload: Any, settings: Settings) -> None:
     if not isinstance(payload, dict):
         raise InvalidRequest("Request body must be a JSON object")
@@ -213,6 +274,8 @@ class ProxyService:
                     and "max_completion_tokens" not in upstream_payload
                 ):
                     upstream_payload["max_tokens"] = self.settings.default_max_tokens
+                if runtime.config.demo:
+                    upstream_payload = trim_demo_payload(upstream_payload)
 
                 headers = runtime.http.chat_headers(
                     stream=stream,

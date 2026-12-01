@@ -156,6 +156,33 @@
           "limit": { "context": 128000, "output": 8192 }
         }
       }
+    },
+    "freeproxy-demo": {
+      "name": "FreeProxyAPI Demo (no auth)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "demo",
+        "headerTimeout": 660000,
+        "chunkTimeout": 660000
+      },
+      "compatibility": {
+        "maxTokensField": "max_tokens",
+        "streamUsage": false
+      },
+      "models": {
+        "pollinations-demo": {
+          "name": "Pollinations Classic (demo, no account)",
+          "modelID": "pollinations/openai-fast",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 8192, "output": 1024 }
+        }
+      }
     }
   }
 }

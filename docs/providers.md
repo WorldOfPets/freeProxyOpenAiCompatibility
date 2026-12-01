@@ -9,7 +9,7 @@ Node.js и Go в runtime не нужны.
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
-| Pollinations Classic | обычный HTTP-провайдер, OpenAI-compatible | — | **только opt-in**: `FP_DEMO_PROVIDER=true`, без ключа, 10 запросов/день |
+| Pollinations Classic | обычный HTTP-провайдер, OpenAI-compatible | — | **только opt-in**: `FP_DEMO_PROVIDER=true`, без ключа; локальный лимит 60/мин, 1000/день |
 
 ## Быстрый старт
 

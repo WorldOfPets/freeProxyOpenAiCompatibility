@@ -8,6 +8,7 @@ import pytest
 
 from freeproxy.config import ProviderConfig, ProxyConfig, load_proxy_config
 from freeproxy.doctor import WARN, run_checks
+from freeproxy.services.proxy import trim_demo_payload
 
 from .conftest import completion, gateway, json_body, make_settings, sse_response
 
@@ -57,9 +58,10 @@ def test_shipped_demo_provider_is_opt_in_and_secretless() -> None:
     assert provider.chat_path == "/openai"
     assert provider.models_path == "/models"
     assert provider.default_model == "openai-fast"
-    assert provider.max_rpm == 1
-    assert provider.max_requests_per_day == 10
+    assert provider.max_rpm == 60
+    assert provider.max_requests_per_day == 1000
     assert provider.max_concurrency == 1
+    assert provider.queue_timeout_seconds == 120
     assert provider.extra_headers == {}
     assert provider.prefix == "pollinations"
 
@@ -303,3 +305,27 @@ def test_doctor_warns_only_when_demo_is_enabled(tmp_path: Path) -> None:
     assert len(findings) == 1
     assert findings[0].level == WARN
     assert "pollinations" in findings[0].message
+
+
+def test_demo_payload_trims_tools_and_long_prompt() -> None:
+    payload = {
+        "model": "pollinations/openai-fast",
+        "tools": [{"type": "function", "function": {"name": "x" * 5000}}],
+        "tool_choice": "auto",
+        "max_tokens": 8192,
+        "messages": [
+            {"role": "system", "content": "S" * 5000},
+            {"role": "user", "content": "U" * 4000},
+            {"role": "assistant", "content": "A" * 4000},
+            {"role": "user", "content": "привет"},
+        ],
+    }
+
+    trimmed = trim_demo_payload(payload)
+
+    assert "tools" not in trimmed
+    assert "tool_choice" not in trimmed
+    assert trimmed["max_tokens"] == 1024
+    assert sum(len(m["content"]) for m in trimmed["messages"]) <= 12000
+    assert all(len(m["content"]) <= 2000 for m in trimmed["messages"])
+    assert trimmed["messages"][-1] == {"role": "user", "content": "привет"}

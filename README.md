@@ -156,6 +156,15 @@ uv run freeproxy
 `scripts/run_upstreams.py` оставлен только как совместимый алиас и просто
 запускает `freeproxy`.
 
+Для запуска без набора команд используйте лаунчер из корня репозитория:
+
+- Windows: двойной клик по `Запустить_шлюз.cmd`;
+- Linux/macOS: `./start-gateway.sh` (или `sh start-gateway.sh`, если бит
+  исполнения не сохранился).
+
+Оба лаунчера просто вызывают `uv run freeproxy` из папки репозитория; если `uv`
+не установлен, shell-скрипт fallback'ится на `python3 -m freeproxy`.
+
 Проверка:
 
 ```bash
@@ -365,11 +374,35 @@ FP_DEMO_PROVIDER=true
 ```
 
 Модель `pollinations/openai-fast` тогда доступна напрямую; она **не входит** в
-alias `auto`. Лимит шлюза — 10 запросов/день и 1 запрос/мин, без upstream-ключей
-и без браузерного входа. Это публичный best-effort сервис: промпты уходят
-третьей стороне и могут логироваться, поэтому используйте его только для демо.
+alias `auto`. Локальный предохранитель шлюза для демо — 60 запросов/мин и
+1000 запросов/день, чтобы не превращать короткую проверку в ожидание локального
+`429`. Сам upstream бесплатный и best-effort: практический лимит — примерно один
+текстовый запрос в 45 секунд. Upstream-ключи и браузерный вход не нужны.
+Промпты уходят третьей стороне и могут логироваться, поэтому используйте модель
+только для короткой проверки.
+
+Анонимный клиент без ключа получает **5 запросов в сутки** на все модели
+(`FP_CLIENT_DAILY_REQUESTS=5`). Перед отправкой в Pollinations шлюз автоматически
+убирает `tools` и обрезает длинные системные промпты/историю демо-запроса, чтобы
+не получать `413` от публичного API с лимитом 16 000 символов. Готовый конфиг OpenCode для демо —
+[`examples/opencode.demo.jsonc`](examples/opencode.demo.jsonc): скопируйте его в
+корень репозитория как `opencode.jsonc`, откройте папку в OpenCode и просто
+напишите сообщение — модель `freeproxy-demo/pollinations-demo` выбрана по
+умолчанию, а агент настроен на короткие ответы без инструментов. В обычном
+конфиге [`examples/opencode.jsonc`](examples/opencode.jsonc) демо также доступно
+через `/models` → `FreeProxyAPI Demo (no auth)`.
+
+В демо-конфиге есть отдельные пункты `glm-demo`, `qwen-demo`, `deepseek-demo` и
+`giga-demo`. Они нужны только для проверки установки без входа в аккаунт: все
+четыре посылают запрос в один и тот же публичный Pollinations и помечены как
+демо. Настоящие GLM/Qwen/DeepSeek/GigaChat требуют соответственно вход в
+свои сервисы и токены (`freeproxy-auth login ...`, `GIGA_AUTH_KEY`); шлюз не может
+выдать их работы без авторизации upstream.
 Подробности и причины, почему остальные кандидаты не интегрированы:
 [docs/providers/demo-research.md](docs/providers/demo-research.md).
+
+Пошаговая инструкция для десктопного OpenCode без входа и ключа:
+[docs/opencode-demo-desktop.md](docs/opencode-demo-desktop.md).
 
 ### Смотреть модели: `freeproxy-models`
 
@@ -538,7 +571,7 @@ print(response.choices[0].message.content)
 | `FP_DEFAULT_MAX_TOKENS` | `4096` | подставляется, если клиент не указал |
 | `FP_STRICT_MODELS` | `false` | запрещать неизвестные bare-модели |
 | `FP_PROVIDERS_FILE` | `config/providers.json` | реестр провайдеров |
-| `FP_DEMO_PROVIDER` | `false` | включает демо-провайдера Pollinations (без ключа, 10 запросов/день) |
+| `FP_DEMO_PROVIDER` | `false` | включает демо-провайдера Pollinations (без ключа; локальный лимит 60/мин, 1000/день) |
 | `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище захваченных токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
 | `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
 | `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
