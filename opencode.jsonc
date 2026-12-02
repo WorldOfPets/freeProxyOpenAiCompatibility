@@ -234,8 +234,8 @@
           },
           "limit": { "context": 8192, "output": 1024 }
         },
-        "glm-demo": {
-          "name": "GLM (демо без входа → Pollinations)",
+        "demo-glm": {
+          "name": "Demo: GLM (not real GLM; Pollinations)",
           "modelID": "pollinations/openai-fast",
           "capabilities": {
             "tools": false,
@@ -245,8 +245,8 @@
           },
           "limit": { "context": 8192, "output": 1024 }
         },
-        "qwen-demo": {
-          "name": "Qwen (демо без входа → Pollinations)",
+        "demo-qwen": {
+          "name": "Demo: Qwen (not real Qwen; Pollinations)",
           "modelID": "pollinations/openai-fast",
           "capabilities": {
             "tools": false,
@@ -256,8 +256,8 @@
           },
           "limit": { "context": 8192, "output": 1024 }
         },
-        "deepseek-demo": {
-          "name": "DeepSeek (демо без входа → Pollinations)",
+        "demo-deepseek": {
+          "name": "Demo: DeepSeek (not real DeepSeek; Pollinations)",
           "modelID": "pollinations/openai-fast",
           "capabilities": {
             "tools": false,
@@ -267,8 +267,8 @@
           },
           "limit": { "context": 8192, "output": 1024 }
         },
-        "giga-demo": {
-          "name": "GigaChat (демо без входа → Pollinations)",
+        "demo-giga": {
+          "name": "Demo: GigaChat (not real GigaChat; Pollinations)",
           "modelID": "pollinations/openai-fast",
           "capabilities": {
             "tools": false,

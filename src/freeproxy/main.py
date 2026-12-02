@@ -181,6 +181,7 @@ def create_app(
         client_limiter = ClientLimiter(
             client_rpm=settings.client_rpm,
             daily_requests=settings.client_daily_requests,
+            anonymous_daily_requests=settings.anonymous_daily_requests,
             global_rpm=settings.global_rpm,
             max_concurrency=settings.client_max_concurrency,
         )

@@ -381,6 +381,7 @@ class Settings(BaseSettings):
 
     client_rpm: int = Field(default=30, ge=1, le=6000)
     client_daily_requests: int = Field(default=1000, ge=0, le=1_000_000)
+    anonymous_daily_requests: int = Field(default=1000, ge=0, le=1_000_000)
     client_max_concurrency: int = Field(default=2, ge=1, le=64)
     global_rpm: int = Field(default=60, ge=1, le=10_000)
     global_max_concurrency: int = Field(default=8, ge=1, le=256)

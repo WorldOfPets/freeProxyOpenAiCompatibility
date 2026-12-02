@@ -2,6 +2,7 @@
   // OpenCode V2 demo config: ready for the no-auth Pollinations model.
   // Copy this file to the project root as `opencode.jsonc`.
   // Requires the gateway to be started with FP_DEMO_PROVIDER=true.
+  // Demo models are not real GLM/Qwen/DeepSeek/GigaChat; never use secrets here.
   "$schema": "https://opencode.ai/config.json",
   "model": "freeproxy-demo/pollinations-demo",
   "default_agent": "demo",
@@ -197,8 +198,8 @@
           },
           "limit": { "context": 8192, "output": 1024 }
         },
-        "glm-demo": {
-          "name": "GLM (демо без входа → Pollinations)",
+        "demo-glm": {
+          "name": "Demo: GLM (not real GLM; Pollinations)",
           "modelID": "pollinations/openai-fast",
           "capabilities": {
             "tools": false,
@@ -208,8 +209,8 @@
           },
           "limit": { "context": 8192, "output": 1024 }
         },
-        "qwen-demo": {
-          "name": "Qwen (демо без входа → Pollinations)",
+        "demo-qwen": {
+          "name": "Demo: Qwen (not real Qwen; Pollinations)",
           "modelID": "pollinations/openai-fast",
           "capabilities": {
             "tools": false,
@@ -219,8 +220,8 @@
           },
           "limit": { "context": 8192, "output": 1024 }
         },
-        "deepseek-demo": {
-          "name": "DeepSeek (демо без входа → Pollinations)",
+        "demo-deepseek": {
+          "name": "Demo: DeepSeek (not real DeepSeek; Pollinations)",
           "modelID": "pollinations/openai-fast",
           "capabilities": {
             "tools": false,
@@ -230,8 +231,8 @@
           },
           "limit": { "context": 8192, "output": 1024 }
         },
-        "giga-demo": {
-          "name": "GigaChat (демо без входа → Pollinations)",
+        "demo-giga": {
+          "name": "Demo: GigaChat (not real GigaChat; Pollinations)",
           "modelID": "pollinations/openai-fast",
           "capabilities": {
             "tools": false,

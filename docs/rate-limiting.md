@@ -13,6 +13,7 @@
 | Клиентский RPM | `FP_CLIENT_RPM` | 30 | запросы/мин на API-ключ |
 | Клиентская concurrency | `FP_CLIENT_MAX_CONCURRENCY` | 2 | одновременные запросы на ключ |
 | Клиентская суточная квота | `FP_CLIENT_DAILY_REQUESTS` | 1000 | запросы/UTC-сутки на ключ |
+| Анонимная суточная квота | `FP_ANONYMOUS_DAILY_REQUESTS` | 1000 | запросы/UTC-сутки без ключа |
 | Общий RPM шлюза | `FP_GLOBAL_RPM` | 60 | все клиенты вместе |
 | Общая concurrency | `FP_GLOBAL_MAX_CONCURRENCY` | 8 | одновременные запросы |
 | RPM провайдера | `max_rpm` в `providers.json` | 6/6/10 | запросы/мин к конкретному провайдеру |
@@ -26,6 +27,9 @@
 Клиентский RPM и суточная квота используют API-ключ. В анонимном режиме
 идентификатор — IP-адрес (без доверия `X-Forwarded-For`). За reverse proxy
 анонимные клиенты будут считаться одним клиентом; используйте ключи.
+Суточная квота анонимных клиентов задаётся отдельно через
+`FP_ANONYMOUS_DAILY_REQUESTS` и не меняет `FP_CLIENT_DAILY_REQUESTS` для
+клиентов с ключом. Демо-лаунчеры выставляют `FP_ANONYMOUS_DAILY_REQUESTS=5`.
 
 Демо-провайдер Pollinations (включается только `FP_DEMO_PROVIDER=true`) имеет
 локальный предохранитель **60 запросов/мин, 1000 запросов/сутки, concurrency 1**.
@@ -112,6 +116,7 @@ Content-Type: application/json
 ```dotenv
 FP_CLIENT_RPM=20
 FP_CLIENT_DAILY_REQUESTS=800
+FP_ANONYMOUS_DAILY_REQUESTS=5
 FP_GLOBAL_RPM=45
 FP_GLOBAL_MAX_CONCURRENCY=6
 ```

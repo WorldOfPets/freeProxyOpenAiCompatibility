@@ -85,7 +85,7 @@ def test_client_limiter_does_not_consume_when_rejected():
 
 def test_default_provider_config_is_native_and_valid():
     for path in ("config/providers.json", "config/providers.docker.json"):
-        config = load_proxy_config(path)
+        config = load_proxy_config(path, env={})
         assert {provider.id for provider in config.providers} == {
             "glm",
             "qwen",

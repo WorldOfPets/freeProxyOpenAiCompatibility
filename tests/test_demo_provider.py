@@ -5,8 +5,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
-from freeproxy.config import ProviderConfig, ProxyConfig, load_proxy_config
+from freeproxy.config import ProviderConfig, ProxyConfig, Settings, load_proxy_config
 from freeproxy.doctor import WARN, run_checks
 from freeproxy.services.proxy import trim_demo_payload
 
@@ -117,19 +118,28 @@ async def test_demo_request_sends_no_client_credentials_upstream(auth_headers) -
         "model": "pollinations/openai-fast",
         "messages": [{"role": "user", "content": "ping"}],
     }
+    client_headers = {
+        **auth_headers,
+        "Cookie": "session=must-not-leak",
+        "X-Custom-Client": "must-not-leak",
+    }
     async with gateway(make_settings(), _demo_config(), handler) as (app, client):
-        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+        response = await client.post("/v1/chat/completions", json=payload, headers=client_headers)
 
     assert response.status_code == 200
     assert response.json()["choices"][0]["message"]["content"] == "pong"
     assert response.headers["x-freeproxy-provider"] == "pollinations"
-    assert app.state.runtimes["pollinations"].status()["demo"] is True
+    runtime = app.state.runtimes["pollinations"]
+    assert runtime.status()["demo"] is True
+    assert runtime.http.client.trust_env is False
     assert len(seen) == 1
     request = seen[0]
     assert request.url == httpx.URL("https://text.pollinations.ai/openai")
     assert "authorization" not in request.headers
     assert "x-api-key" not in request.headers
     assert "x-agent-session" not in request.headers
+    assert "cookie" not in request.headers
+    assert "x-custom-client" not in request.headers
     assert json_body(request)["model"] == "openai-fast"
 
 
@@ -245,6 +255,100 @@ async def test_demo_daily_quota_stops_after_ten_requests(auth_headers) -> None:
     assert daily["remaining"] == 0
 
 
+@pytest.mark.asyncio
+async def test_anonymous_daily_quota_is_separate_from_keyed_quota() -> None:
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return completion(model="openai-fast")
+
+    payload = {
+        "model": "pollinations/openai-fast",
+        "messages": [{"role": "user", "content": "ping"}],
+    }
+    settings = make_settings(
+        api_keys="",
+        allow_anonymous=True,
+        client_daily_requests=1000,
+        anonymous_daily_requests=2,
+    )
+    async with gateway(settings, _demo_config(), handler) as (app, client):
+        for _ in range(2):
+            response = await client.post("/v1/chat/completions", json=payload)
+            assert response.status_code == 200
+        limited = await client.post("/v1/chat/completions", json=payload)
+        snapshot = app.state.client_limiter.snapshot()
+
+    assert calls == 2
+    assert limited.status_code == 429
+    assert limited.headers["x-ratelimit-daily-limit"] == "2"
+    # The anonymous quota is separate; the keyed client quota stays at 1000.
+    assert snapshot["clients_daily"] == []
+    assert snapshot["anonymous_daily"][0]["limit"] == 2
+
+
+@pytest.mark.asyncio
+async def test_keyed_client_keeps_client_daily_quota(auth_headers) -> None:
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return completion(model="openai-fast")
+
+    payload = {
+        "model": "pollinations/openai-fast",
+        "messages": [{"role": "user", "content": "ping"}],
+    }
+    settings = make_settings(
+        client_daily_requests=2,
+        anonymous_daily_requests=1,
+    )
+    async with gateway(settings, _demo_config(), handler) as (app, client):
+        for _ in range(2):
+            response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+            assert response.status_code == 200
+        limited = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+        snapshot = app.state.client_limiter.snapshot()
+
+    assert calls == 2
+    assert limited.status_code == 429
+    assert limited.headers["x-ratelimit-daily-limit"] == "2"
+    assert snapshot["clients_daily"][0]["limit"] == 2
+    assert snapshot["anonymous_daily"] == []
+
+
+def test_anonymous_mode_rejects_non_loopback_host() -> None:
+    with pytest.raises(ValidationError, match="loopback"):
+        Settings(_env_file=None, api_keys="", allow_anonymous=True, host="0.0.0.0")
+
+    settings = Settings(
+        _env_file=None,
+        api_keys="",
+        allow_anonymous=True,
+        host="127.0.0.1",
+        anonymous_daily_requests=5,
+    )
+    assert settings.allow_anonymous is True
+    assert settings.anonymous_daily_requests == 5
+
+
+def test_demo_launchers_use_loopback_and_separate_anonymous_quota() -> None:
+    cmd = (ROOT / "Запустить_шлюз.cmd").read_text(encoding="utf-8")
+    shell = (ROOT / "start-gateway.sh").read_text(encoding="utf-8")
+
+    for script in (cmd, shell):
+        assert "FP_HOST=127.0.0.1" in script or "FP_HOST:=127.0.0.1" in script
+        assert "0.0.0.0" not in script
+        assert (
+            "FP_ANONYMOUS_DAILY_REQUESTS=5" in script or "FP_ANONYMOUS_DAILY_REQUESTS:=5" in script
+        )
+        assert "FP_CLIENT_DAILY_REQUESTS=5" not in script
+        assert "FP_CLIENT_DAILY_REQUESTS:=5" not in script
+
+
 def _write_doctor_setup(tmp_path: Path, *, demo_opt_in: bool = False) -> None:
     registry = tmp_path / "config" / "providers.json"
     registry.parent.mkdir(parents=True, exist_ok=True)
@@ -296,7 +400,10 @@ def _demo_findings(tmp_path: Path) -> list:
     ]
 
 
-def test_doctor_warns_only_when_demo_is_enabled(tmp_path: Path) -> None:
+def test_doctor_warns_only_when_demo_is_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FP_DEMO_PROVIDER", raising=False)
     _write_doctor_setup(tmp_path)
     assert not _demo_findings(tmp_path)
 

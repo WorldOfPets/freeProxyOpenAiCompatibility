@@ -30,8 +30,9 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 
 Сам шлюз можно поднять без ручного ввода команд: `Запустить_шлюз.cmd` на
 Windows или `./start-gateway.sh` на Linux/macOS. Оба лаунчера работают из корня
-репозитория, включают демо-режим без ключа (5 анонимных запросов в сутки) и
-запускают `uv run freeproxy` (fallback — `python3 -m freeproxy`).
+репозитория, включают демо-режим без ключа (5 анонимных запросов в сутки через
+отдельный `FP_ANONYMOUS_DAILY_REQUESTS`) и запускают `uv run freeproxy`
+(fallback — `python3 -m freeproxy`).
 
 Инструкция рассчитана на **OpenCode V2** (конфигурация `opencode.jsonc`,
 провайдеры в `providers`, модели в `models`). Для V1 используйте
@@ -231,12 +232,13 @@ alias автоматически уйдёт в GLM 4.7 или DeepSeek Chat. В 
 `build` для реальной работы с кодом.
 
 Анонимный клиент без ключа получает 5 запросов в сутки
-(`FP_CLIENT_DAILY_REQUESTS=5`). Помимо `pollinations-demo`, в демо-конфиге есть
-`glm-demo`, `qwen-demo`, `deepseek-demo` и `giga-demo` — это честно помеченные
-пункты для проверки без входа, которые все отвечают через Pollinations.
-Настоящие GLM/Qwen/DeepSeek/GigaChat требуют авторизации upstream: без токенов
-или ключей шлюз не может получить от них ответ, поэтому для реальной работы
-нужны `freeproxy-auth login ...` или `GIGA_AUTH_KEY`.
+(`FP_ANONYMOUS_DAILY_REQUESTS=5`). Это отдельная настройка: клиенты с ключом
+сохраняют обычную квоту `FP_CLIENT_DAILY_REQUESTS`. Помимо `pollinations-demo`,
+в демо-конфиге есть `demo-glm`, `demo-qwen`, `demo-deepseek` и `demo-giga` —
+это **не настоящие модели этих сетей**, а демо-пункты, которые все отвечают
+через Pollinations. Настоящие GLM/Qwen/DeepSeek/GigaChat требуют авторизации
+upstream: без токенов или ключей шлюз не может получить от них ответ, поэтому
+для реальной работы нужны `freeproxy-auth login ...` или `GIGA_AUTH_KEY`.
 
 ## 6. Tool calling
 
