@@ -52,7 +52,7 @@ def main() -> None:
     settings = Settings()
     auth = TokenStore(settings.auth_store_path)
     healthy = 0
-    with httpx.Client(timeout=args.timeout, follow_redirects=False) as client:
+    with httpx.Client(timeout=args.timeout, follow_redirects=False, trust_env=False) as client:
         for provider in config.providers:
             if not provider.enabled:
                 print(f"SKIP {provider.id}: disabled")

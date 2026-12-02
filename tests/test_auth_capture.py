@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -154,6 +155,25 @@ def test_clean_headers_glm_keeps_nothing():
 def test_page_needs_navigation_compares_hosts(url: str, expected: bool):
     page = SimpleNamespace(url=url)
     assert capture._page_needs_navigation(page, SPECS["qwen"]) is expected
+
+
+def test_launch_chrome_disables_env_proxy(tmp_path, monkeypatch):
+    captured: dict[str, Any] = {}
+
+    class FakePopen:
+        def __init__(self, args: list[str], **kwargs: Any) -> None:
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(capture.subprocess, "Popen", FakePopen)
+    capture._launch_chrome(
+        "/usr/bin/google-chrome",
+        tmp_path / "profile",
+        9222,
+        "https://chat.deepseek.com/",
+    )
+
+    assert "--no-proxy-server" in captured["args"]
 
 
 def test_find_browser_prefers_existing_env_override(tmp_path, monkeypatch):

@@ -166,6 +166,8 @@ def test_tool_definitions_renders_function_tool_with_markers():
     )
     assert "TOOL REQUEST SYSTEM" in text
     assert "END TOOL REQUEST SYSTEM" in text
+    assert "The client application executes the function" in text
+    assert "The local gateway executes" not in text
     assert "## read_file" in text
     assert "Read a file fast" in text
     assert '"path":{"type":"string"}' in text

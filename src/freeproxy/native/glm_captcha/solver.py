@@ -294,7 +294,7 @@ def generate_captcha_param(
 ) -> str:
     """Synchronously mint one accepted `captcha_verify_param` value."""
     access_key, secret_key = _credentials(access_key, secret_key)
-    with httpx.Client(timeout=40, follow_redirects=True) as client:
+    with httpx.Client(timeout=40, follow_redirects=True, trust_env=False) as client:
         token_db = _token_db_path(tokens_db)
         if token_db is not None:
             device_token = take_device_token(token_db)

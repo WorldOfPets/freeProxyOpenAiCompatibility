@@ -47,6 +47,7 @@ GigaChat. Все провайдеры работают **внутри одног
 - JSON-логи с `X-Request-ID`, без логирования промптов и секретов.
 - Docker/Compose, smoke-скрипты, pytest-тесты, ruff.
 - Готовый конфиг OpenCode V2 в `examples/opencode.jsonc`.
+- Пример мульти-агентной схемы OpenCode V2 в `examples/opencode-multi-agent.jsonc`.
 
 ## Архитектура
 
@@ -79,14 +80,19 @@ uv run freeproxy-up
 
 `freeproxy-up` создаёт `.env` с client/admin ключами (0600, значения не
 печатаются), прогоняет `freeproxy-doctor`, при необходимости ставит CA
-Минцифры для GigaChat, запускает gateway и открывает OpenCode. Если у уже
-существующего `.env` были права шире `0600`, `up` ужимает их до `0600` и
+Минцифры для GigaChat и запускает gateway. OpenCode по умолчанию **не**
+запускается: добавьте `--opencode` или стартуйте `opencode` отдельно. Если у
+уже существующего `.env` были права шире `0600`, `up` ужимает их до `0600` и
 сообщает об этом. Невалидный `GIGA_CA_BUNDLE` переустанавливается и
 заменяется; загружаемый существующий путь сохраняется. Полезные
-режимы: `--dry-run` (только план), `--no-opencode`, `--no-start`, `--yes`
+режимы: `--dry-run` (только план), `--opencode` (запустить OpenCode),
+`--no-opencode` (совместимый синоним пропуска), `--no-start`, `--yes`
 (без вопросов), `--force-env` (пересоздать `.env` с бэкапом). Бэкап `.env`
 создаётся с правами `0600`; если бэкап не удался, `up` не перезаписывает
-`.env`. Ручной путь — ниже.
+`.env`. В не-TTY терминале (захват вывода, запуск из другого приложения)
+OpenCode не запускается даже с `--opencode`: `up` печатает сводку и
+подсказывает запустить `opencode` отдельно.
+Ручной путь — ниже.
 
 ### 1. Требования
 
@@ -200,6 +206,11 @@ opencode
 Затем `/models` → `FreeProxyAPI` → `auto` или `coding`. Подробная инструкция:
 [docs/opencode.md](docs/opencode.md).
 
+Для распределения нагрузки между провайдерами есть готовый пример
+`examples/opencode-multi-agent.jsonc`: primary работает на `auto`, а субагенты
+`explore`, `review` и `docs` — на `fast`, `reasoning` и `glm-flash`. Как это
+сочетается с fallback и лимитами: [docs/agents/opencode.md](docs/agents/opencode.md).
+
 Другие агенты (Codex, Continue, Cline, Roo, Cursor) настраиваются командой
 `uv run freeproxy-setup --agent <name>`; матрица поддержки и ограничения —
 [docs/agents.md](docs/agents.md). Для Codex CLI актуальна версия ≤ 0.80.x
@@ -276,6 +287,29 @@ query и fragment в нём отклоняются. Ошибки чтения `.
 `config/providers.json` (права доступа, не-UTF-8) выводятся как ERROR-секции
 `settings` / `config` и не прерывают остальные проверки.
 
+### Сквозная проверка: `freeproxy-check`
+
+`freeproxy-status` показывает состояние, но не отправляет запрос. `freeproxy-check`
+проходит весь путь клиента: `/health` → `/readyz` → `/v1/models` → реальный
+`POST /v1/chat/completions` (по умолчанию через alias `auto`). Каждая строка
+`OK`/`FAIL`/`SKIP` сопровождается подсказкой с конкретной командой исправления.
+
+```bash
+uv run freeproxy-check              # health, readyz, models + короткий чат
+uv run freeproxy-check --no-chat    # без обращения к провайдеру
+uv run freeproxy-check --json       # машиночитаемый вывод
+uv run freeproxy-check --model auto --timeout 10
+```
+
+Ключ берётся из `FP_API_KEYS` в `.env`; его можно передать через `--api-key`
+или через переменную, заданную в `--api-key-env` (по умолчанию
+`FREEPROXY_API_KEY`). Адрес берётся из `FP_HOST`/`FP_PORT` или `--base-url`.
+Секреты не печатаются: только наличие ключа и HTTP-статусы. Exit code `0` —
+все проверки прошли, `1` — есть `FAIL`. Если провайдеры ещё не авторизованы,
+`/readyz` вернёт `503`, и команда подскажет `freeproxy-auth login ...`. Когда
+гейтвей ответил ошибкой, в отчёт попадают его собственные `message` и `hint`
+(например, `glm=503, qwen=401`), поэтому не нужно отдельно читать лог.
+
 ### CA bundle для GigaChat
 
 GigaChat отдаёт TLS с цепочкой Russian Trusted Root/Sub CA, которой нет в
@@ -286,7 +320,16 @@ uv run freeproxy-ca install                 # secrets/certs или катало�
 uv run freeproxy-ca install --dir secrets/certs --force
 uv run freeproxy-ca check                   # проверить существующий bundle
 uv run freeproxy-ca check --json
+uv run freeproxy-ca remove --dry-run        # показать, что будет удалено
+uv run freeproxy-ca remove --yes            # удалить bundle
+uv run freeproxy-ca remove --all --yes      # ещё root/sub в том же каталоге
 ```
+
+`remove` берёт `--path`, затем `GIGA_CA_BUNDLE` из `.env`, затем из
+окружения, иначе `secrets/certs/giga-ca-bundle.pem`. Без `--yes` она
+спрашивает `y/N`; каталоги, `.env`, token store и auth-файлы не удаляются,
+отсутствующие файлы отмечаются как `not found` с кодом `0`. `--all` удаляет
+только три известных CA-файла, не каталог.
 
 `install` скачивает оба сертификата, валидирует их через `ssl`, атомарно
 пишет `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem` и
@@ -555,7 +598,7 @@ print(response.choices[0].message.content)
 | `FP_PORT` | `8080` | порт |
 | `FP_SERVER_LIMIT_CONCURRENCY` | `128` | лимит соединений uvicorn |
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
-| `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа, только если `FP_API_KEYS` пуст |
+| `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
 | `FP_ADMIN_API_KEY` | пусто | ключ для `/admin/*`; без него админка только с loopback |
 | `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |
 | `FP_CLIENT_MAX_CONCURRENCY` | `2` | одновременных запросов на клиента |
@@ -687,6 +730,7 @@ tests/                   # pytest + mock upstream transport
 scripts/                 # smoke, check_upstreams, run_upstreams
 config/                  # реестр провайдеров
 examples/opencode.jsonc  # готовый provider для OpenCode V2
+examples/opencode-multi-agent.jsonc  # primary + субагенты на разных моделях
 ```
 
 ## Участие в разработке

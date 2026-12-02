@@ -695,7 +695,10 @@ class QwenBrowserTransport:
 
             try:
                 self._playwright = await async_playwright().start()
-                launch_args = ["--disable-blink-features=AutomationControlled"]
+                launch_args = [
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-proxy-server",
+                ]
 
                 if self.profile_dir is not None and self.profile_dir.is_dir():
                     try:

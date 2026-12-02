@@ -304,11 +304,21 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 3. **Удалите CA bundle**, если он больше не нужен:
 
    ```bash
-   uv run freeproxy-auth clear --provider giga --include-ca --yes
+   uv run freeproxy-ca remove --dry-run   # что будет удалено
+   uv run freeproxy-ca remove --yes       # удалить bundle
+   uv run freeproxy-ca remove --all --yes # bundle + root/sub в том же каталоге
    ```
 
-   Удаляется ровно файл, на который указывает `GIGA_CA_BUNDLE`. Общие
-   root/sub-сертификаты и каталог `secrets/certs/` остаются на месте.
+   Без `--yes` команда печатает пути и спрашивает подтверждение (`y/N`);
+   `EOF` или любой другой ответ отменяет операцию без изменений. `--all`
+   удаляет только известные `russian_trusted_root_ca.pem`,
+   `russian_trusted_sub_ca.pem` и bundle, но не каталог и не чужие файлы.
+   Отсутствующие файлы отмечаются как `not found` (код `0`). Каталоги,
+   `.env`, token store и auth-файлы команда не удаляет.
+
+   `freeproxy-auth clear --provider giga --include-ca` делает то же самое для
+   файла из `GIGA_CA_BUNDLE`; для очистки CA предпочтительнее
+   `freeproxy-ca remove`.
 4. **Проверьте результат**:
 
    ```bash

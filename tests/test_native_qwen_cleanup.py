@@ -259,6 +259,33 @@ async def test_retry_after_failed_startup_succeeds(tmp_path, monkeypatch):
     assert fake.stop_count == 1
 
 
+async def test_launch_args_disable_env_proxy(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    install_playwright(monkeypatch, chromium)
+    transport = make_transport(tmp_path)
+
+    await transport._ensure_started()
+
+    assert chromium.launch_count == 1
+    assert "--no-proxy-server" in chromium.launch_kwargs[0]["args"]
+    await transport.aclose()
+
+
+async def test_persistent_launch_args_disable_env_proxy(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    chromium = FakeChromium()
+    chromium.persistent_context = FakeContext(FakeBrowser())
+    install_playwright(monkeypatch, chromium)
+    transport = make_transport(tmp_path, profile_dir=profile)
+
+    await transport._ensure_started()
+
+    assert chromium.persistent_count == 1
+    assert "--no-proxy-server" in chromium.persistent_kwargs[0]["args"]
+    await transport.aclose()
+
+
 async def test_persistent_launch_failure_falls_back_without_stopping_playwright(
     tmp_path, monkeypatch
 ):

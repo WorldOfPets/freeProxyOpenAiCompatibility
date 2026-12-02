@@ -51,7 +51,7 @@ def main() -> None:
     base_url = args.base_url.rstrip("/")
     headers = _headers(args.api_key)
 
-    with httpx.Client(timeout=120.0) as client:
+    with httpx.Client(timeout=120.0, trust_env=False) as client:
         health = client.get(f"{base_url}/health")
         if health.status_code != 200:
             _fail(f"/health returned {health.status_code}: {health.text[:500]}")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -12,6 +13,7 @@ from freeproxy.opencode import KEY_ENV_NAME, main, normalise_base_url
 
 KEY = "client-key-0123456789abcdef"
 EXAMPLE_TEXT = '{\n  // example config\n  "model": "freeproxy/auto"\n}\n'
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
@@ -334,3 +336,72 @@ def test_example_path_finds_repo_example() -> None:
     path = opencode._example_path()
     assert path is not None
     assert path.name == "opencode.jsonc"
+
+
+# ---------------------------------------------------------------------------
+# GigaChat models
+
+
+def _load_jsonc(path: Path) -> dict[str, object]:
+    """Parse the subset of JSONC used by the tracked OpenCode configs.
+
+    Only full-line ``//`` comments appear in these files, so stripping them
+    is enough and keeps the test dependency-free.
+    """
+    lines = [
+        line
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("//")
+    ]
+    return json.loads("\n".join(lines))
+
+
+def _giga_models() -> list[str]:
+    config = json.loads((REPO_ROOT / "config" / "providers.json").read_text(encoding="utf-8"))
+    providers = config["providers"]
+    giga = next(provider for provider in providers if provider["id"] == "giga")
+    return list(giga["models"])
+
+
+@pytest.mark.parametrize("config_name", ["opencode.jsonc", "examples/opencode.jsonc"])
+def test_opencode_configs_include_giga_models(config_name: str) -> None:
+    config = _load_jsonc(REPO_ROOT / config_name)
+    models = config["providers"]["freeproxy"]["models"]  # type: ignore[index]
+
+    expected = {
+        "giga-ultra": "GigaChat-3-Ultra",
+        "giga-3-pro": "GigaChat-3-Pro",
+        "giga-3-lightning": "GigaChat-3-Lightning",
+        "giga-2-max": "GigaChat-2-Max",
+        "giga-2-pro": "GigaChat-2-Pro",
+        "giga-2": "GigaChat-2",
+    }
+    assert sorted(expected.values()) == sorted(_giga_models())
+
+    for key, provider_model in expected.items():
+        entry = models[key]
+        assert entry["modelID"] == f"giga/{provider_model}"
+        assert entry["capabilities"]["tools"] is True
+
+
+@pytest.mark.parametrize("config_name", ["opencode.jsonc", "examples/opencode.jsonc"])
+def test_opencode_configs_keep_existing_models(config_name: str) -> None:
+    config = _load_jsonc(REPO_ROOT / config_name)
+    models = config["providers"]["freeproxy"]["models"]  # type: ignore[index]
+
+    for key in ("auto", "fast", "coding", "reasoning"):
+        assert key in models
+
+    prefixes = {entry["modelID"].split("/", 1)[0] for entry in models.values()}
+    assert prefixes & {"glm", "qwen", "deepseek"}
+
+
+@pytest.mark.parametrize("config_name", ["opencode.jsonc", "examples/opencode.jsonc"])
+def test_opencode_configs_use_env_key_only(config_name: str) -> None:
+    path = REPO_ROOT / config_name
+    config = _load_jsonc(path)
+    provider = config["providers"]["freeproxy"]  # type: ignore[index]
+
+    assert "FREEPROXY_API_KEY" in provider["env"]
+    assert "secrets/opencode-key.txt" not in path.read_text(encoding="utf-8")
+    assert "apiKey" not in provider["settings"]

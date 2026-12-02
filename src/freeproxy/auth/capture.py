@@ -259,6 +259,7 @@ def _launch_chrome(
         f"--user-data-dir={profile_dir}",
         "--no-first-run",
         "--no-default-browser-check",
+        "--no-proxy-server",
         "--start-maximized",
         url,
     ]
@@ -280,7 +281,7 @@ def _terminate_process(process: subprocess.Popen[bytes] | None) -> None:
 
 
 async def _wait_for_cdp(port: int, process: subprocess.Popen[bytes]) -> None:
-    async with httpx.AsyncClient(timeout=1.0) as client:
+    async with httpx.AsyncClient(timeout=1.0, trust_env=False) as client:
         for _ in range(120):
             if process.poll() is not None:
                 raise AuthCaptureError(
@@ -412,7 +413,10 @@ async def capture(
                     "user_data_dir": str(profile_dir),
                     "headless": headless,
                     "viewport": {"width": 1440, "height": 900},
-                    "args": ["--disable-blink-features=AutomationControlled"],
+                    "args": [
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-proxy-server",
+                    ],
                 }
                 try:
                     context = await playwright.chromium.launch_persistent_context(

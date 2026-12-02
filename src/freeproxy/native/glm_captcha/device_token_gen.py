@@ -203,12 +203,18 @@ def fetch_device_config(
     app_key: str = LIVE_APP_KEY,
     endpoint: str = INIT_ENDPOINT,
     timeout: int = 30,
+    client: Optional[httpx.Client] = None,
 ) -> Dict[str, Any]:
     """POST a signed InitCaptchaV3 request and return the parsed JSON response.
 
     Tries the primary endpoint, then the '-b' fallback on connection-level failure.
     Returns the full response dict (incl. DeviceConfig and CertifyId on success).
     Raises RuntimeError when the server reports a non-Success code.
+
+    Ambient ``HTTP_PROXY``/``HTTPS_PROXY`` are deliberately ignored
+    (``trust_env=False``): Aliyun captcha credentials must never travel through
+    an operator's shell proxy. Pass ``client`` to reuse a prepared transport;
+    the caller then owns it and we do not close it.
     """
     params = generate_init_params(access_key, secret, scene_id, region=region,
                                   prefix=prefix, app_key=app_key)
@@ -221,21 +227,27 @@ def fetch_device_config(
         "Pragma": "no-cache",
     }
 
+    owns_client = client is None
+    http = client if client is not None else httpx.Client(timeout=timeout, trust_env=False)
     last_exc: Optional[Exception] = None
     urls = [endpoint]
     if endpoint == INIT_ENDPOINT:
         urls.append(INIT_ENDPOINT_FALLBACK)
-    for url in urls:
-        try:
-            resp = httpx.post(url, headers=headers, data=body, timeout=timeout)
-            result = json.loads(resp.text)
-            if not result.get("Success") and result.get("Code") not in (None, "Success"):
-                raise RuntimeError(f"InitCaptchaV3 error response: {result}")
-            return result
-        except (httpx.HTTPError, json.JSONDecodeError) as exc:
-            last_exc = exc
-            continue
-    raise RuntimeError(f"InitCaptchaV3 failed on both endpoints: {last_exc}")
+    try:
+        for url in urls:
+            try:
+                resp = http.post(url, headers=headers, content=body)
+                result = json.loads(resp.text)
+                if not result.get("Success") and result.get("Code") not in (None, "Success"):
+                    raise RuntimeError(f"InitCaptchaV3 error response: {result}")
+                return result
+            except (httpx.HTTPError, json.JSONDecodeError) as exc:
+                last_exc = exc
+                continue
+        raise RuntimeError(f"InitCaptchaV3 failed on both endpoints: {last_exc}")
+    finally:
+        if owns_client:
+            http.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

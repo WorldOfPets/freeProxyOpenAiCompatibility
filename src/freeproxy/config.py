@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -68,6 +69,18 @@ def resolve_auth_store_path(
 
 def is_safe_model_id(value: str) -> bool:
     return bool(MODEL_ID_PATTERN.fullmatch(value))
+
+
+def _is_loopback_host(value: str) -> bool:
+    host = value.strip().lower()
+    if host == "localhost":
+        return True
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class ProviderConfig(BaseModel):
@@ -492,6 +505,11 @@ class Settings(BaseSettings):
     def _validate_limits(self) -> Settings:
         if self.default_max_tokens > self.max_output_tokens:
             raise ValueError("FP_DEFAULT_MAX_TOKENS must be <= FP_MAX_OUTPUT_TOKENS")
+        if self.allow_anonymous and not self.api_key_list and not _is_loopback_host(self.host):
+            raise ValueError(
+                "FP_ALLOW_ANONYMOUS=true requires FP_HOST to be a loopback address "
+                "(127.0.0.1, ::1 or localhost). Use FP_API_KEYS for a network-accessible host."
+            )
         if not self.api_key_list and not self.allow_anonymous:
             raise ValueError(
                 "Client authentication is not configured: FP_API_KEYS is empty and "
