@@ -49,24 +49,26 @@ def _write_env(root: Path, values: dict[str, str]) -> Path:
     return path
 
 
-def _write_providers(root: Path, *, enabled: bool = True) -> Path:
+def _write_providers(root: Path, *, enabled: bool = True, native: str = "deepseek") -> Path:
+    provider_id = native
+    model = f"{provider_id}-chat"
     config = {
         "version": 1,
         "providers": [
             {
-                "id": "deepseek",
-                "name": "DeepSeek native",
-                "base_url": "http://deepseek.native",
+                "id": provider_id,
+                "name": f"{provider_id} native",
+                "base_url": f"http://{provider_id}.native",
                 "auth_mode": "none",
                 "auth_required": False,
-                "native": "deepseek",
-                "prefix": "deepseek",
+                "native": native,
+                "prefix": provider_id,
                 "enabled": enabled,
-                "models": ["deepseek-chat"],
-                "default_model": "deepseek-chat",
+                "models": [model],
+                "default_model": model,
             }
         ],
-        "aliases": {"auto": ["deepseek/deepseek-chat"]},
+        "aliases": {"auto": [f"{provider_id}/{model}"]},
     }
     path = root / "config" / "providers.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,6 +247,76 @@ def test_gigachat_verify_disabled_warns_not_errors(
     findings = _run(tmp_path)
     assert not [item for item in findings if item.level == ERROR and item.check == "gigachat"]
     assert "verification is disabled" in _messages(findings, WARN)
+
+
+def test_gigachat_auth_key_with_partial_client_pair_is_not_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.setenv("GIGA_AUTH_KEY", "fake-giga-auth-key")
+    monkeypatch.setenv("GIGA_CLIENT_ID", "fake-client-id")
+    findings = _run(tmp_path)
+    assert "credentials are incomplete" not in _messages(findings)
+    assert any(
+        item.level == OK and item.check == "gigachat" and "client_secret=MISSING" in item.message
+        for item in findings
+    )
+
+
+def test_gigachat_partial_client_pair_without_auth_key_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.setenv("GIGA_CLIENT_ID", "fake-client-id")
+    findings = _run(tmp_path)
+    assert any(
+        item.level == WARN
+        and item.check == "gigachat"
+        and "credentials are incomplete" in item.message
+        for item in findings
+    )
+
+
+def test_giga_enabled_with_auth_key_has_no_token_store_warn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    _write_providers(tmp_path, native="giga")
+    ca_path = tmp_path / "sber-ca.pem"
+    ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setenv("GIGA_AUTH_KEY", "fake-giga-auth-key")
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(ca_path))
+
+    findings = _run(tmp_path)
+    messages = _messages(findings)
+    assert "no usable token" not in messages
+    assert not [item for item in findings if item.level == ERROR and item.check == "providers"]
+    assert not [item for item in findings if item.level == WARN and item.check == "gigachat"]
+
+
+def test_giga_enabled_without_credentials_warns_missing_gigachat_creds(tmp_path: Path) -> None:
+    _setup(tmp_path)
+    _write_providers(tmp_path, native="giga")
+
+    findings = _run(tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "GigaChat provider is enabled" in warnings
+    assert "GIGA_AUTH_KEY" in warnings
+    assert "disable the giga provider" in warnings
+    assert "no usable token" not in _messages(findings)
+
+
+def test_giga_disabled_without_credentials_is_not_configured_ok(tmp_path: Path) -> None:
+    _setup(tmp_path)
+    _write_providers(tmp_path, native="giga", enabled=False)
+
+    findings = _run(tmp_path)
+    messages = _messages(findings)
+    assert "GigaChat provider is enabled" not in messages
+    assert any(
+        item.level == OK and item.check == "gigachat" and "not configured" in item.message
+        for item in findings
+    )
 
 
 def test_browser_missing_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
