@@ -222,6 +222,10 @@ opencode
 ключ из `FP_API_KEYS` в `FREEPROXY_API_KEY` и запускает `opencode --standalone`.
 Значение ключа нигде не печатается.
 
+TUI запускается только из интерактивного терминала: stdin и stdout должны быть
+TTY. В неинтерактивном окружении (CI, pipe) без `--dry-run` команда завершится
+с кодом `1` и подсказкой; `--dry-run` работает и без TTY.
+
 ```bash
 uv run freeproxy-opencode                  # проверить шлюз и запустить OpenCode
 uv run freeproxy-opencode --dry-run        # показать команду и имя env-переменной
@@ -234,9 +238,10 @@ uv run freeproxy-opencode --force          # перезаписать opencode.j
 `uv run freeproxy`. Существующий `opencode.jsonc` не перезаписывается без
 `--force`; при `--force` рядом остаётся `opencode.jsonc.bak-YYYYmmdd-HHMMSS`.
 Аргументы после `--` передаются OpenCode как есть. Exit code: `0` — запуск или
-`--dry-run`, `1` — ошибка конфигурации/шлюза/бинарника, `2` — неверные
-аргументы. Полная генерация конфига остаётся за `freeproxy-setup --agent
-opencode`; этот лаунчер только использует готовый пример.
+`--dry-run`, `1` — ошибка конфигурации/шлюза/бинарника или неинтерактивный
+терминал, `2` — неверные аргументы. Полная генерация конфига остаётся за
+`freeproxy-setup --agent opencode`; этот лаунчер только использует готовый
+пример.
 
 ## Диагностика
 

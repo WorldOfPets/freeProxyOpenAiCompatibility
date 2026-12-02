@@ -28,6 +28,11 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 остаётся за `freeproxy-setup --agent opencode`. Ниже — ручная
 настройка и объяснение полей.
 
+> TUI OpenCode требует интерактивный терминал: `freeproxy-opencode` запускает
+> его, только если stdin и stdout — TTY. В неинтерактивном окружении (CI, pipe,
+> захваченный вывод) команда завершится с кодом `1` — используйте `--dry-run`,
+> он печатает команду и не запускает OpenCode.
+
 Инструкция рассчитана на **OpenCode V2** (конфигурация `opencode.jsonc`,
 провайдеры в `providers`, модели в `models`). Для V1 используйте
 [гайд миграции](https://opencode.ai/docs/migrate-v1); этот провайдер в V1 не

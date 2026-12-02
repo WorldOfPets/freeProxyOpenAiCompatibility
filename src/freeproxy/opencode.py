@@ -23,6 +23,7 @@ import httpx
 from pydantic import ValidationError
 
 from .config import Settings
+from .tty import can_launch_tui
 
 CONFIG_NAME = "opencode.jsonc"
 EXAMPLE_RELATIVE = Path("examples") / CONFIG_NAME
@@ -308,6 +309,11 @@ def prepare(
     ), notes
 
 
+def _can_launch_tui() -> bool:
+    """True only when both stdin and stdout are real terminals."""
+    return can_launch_tui()
+
+
 def _print_error(error: OpenCodeError) -> None:
     print(f"freeproxy-opencode: error: {error.message}", file=sys.stderr)
     if error.hint:
@@ -354,6 +360,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="do not pass --standalone to OpenCode",
     )
     args = parser.parse_args(own_args)
+
+    if not args.dry_run and not _can_launch_tui():
+        _print_error(
+            OpenCodeError(
+                "the OpenCode TUI needs an interactive terminal "
+                "(stdin and stdout must both be TTYs).",
+                "Run `freeproxy-opencode` from a real terminal, or use "
+                "`--dry-run` to print the launch command without starting OpenCode.",
+            )
+        )
+        return 1
 
     try:
         plan, notes = prepare(

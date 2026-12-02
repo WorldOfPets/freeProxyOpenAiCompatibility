@@ -47,6 +47,7 @@ from .ca import CAError, resolve_install_dir
 from .ca import install as install_ca
 from .config import ConfigurationError, load_proxy_config
 from .doctor import ERROR, Finding, render, run_checks
+from .tty import can_launch_tui
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -694,10 +695,7 @@ def _can_launch_opencode() -> bool:
     Spawning the OpenCode TUI without a TTY floods captured output with ANSI
     and Unicode redraw spam, so fall back to a manual launch instead.
     """
-    return bool(
-        getattr(sys.stdin, "isatty", lambda: False)()
-        and getattr(sys.stdout, "isatty", lambda: False)()
-    )
+    return can_launch_tui()
 
 
 # ---------------------------------------------------------------------------
