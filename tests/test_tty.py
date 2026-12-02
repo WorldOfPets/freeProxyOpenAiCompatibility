@@ -23,6 +23,12 @@ class _RaisingStream:
         raise self._error
 
 
+class _BrokenPropertyStream:
+    @property
+    def isatty(self) -> bool:
+        raise RuntimeError("isatty getter failed")
+
+
 def _patch_streams(monkeypatch: pytest.MonkeyPatch, stdin: object, stdout: object) -> None:
     monkeypatch.setattr(tty.sys, "stdin", stdin)
     monkeypatch.setattr(tty.sys, "stdout", stdout)
@@ -44,6 +50,24 @@ def test_can_launch_tui_tolerates_missing_isatty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_streams(monkeypatch, object(), object())
+
+    assert tty.can_launch_tui() is False
+
+
+def test_can_launch_tui_tolerates_none_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_streams(monkeypatch, None, None)
+
+    assert tty.can_launch_tui() is False
+
+
+@pytest.mark.parametrize("stream_name", ["stdin", "stdout"])
+def test_can_launch_tui_tolerates_raising_isatty_property(
+    monkeypatch: pytest.MonkeyPatch, stream_name: str
+) -> None:
+    _patch_streams(monkeypatch, _Stream(True), _Stream(True))
+    monkeypatch.setattr(tty.sys, stream_name, _BrokenPropertyStream())
 
     assert tty.can_launch_tui() is False
 

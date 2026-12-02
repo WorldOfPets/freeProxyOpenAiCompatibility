@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -225,6 +227,24 @@ def test_dry_run_works_without_tty(
     assert "dry run" in output
     assert "command: /usr/bin/opencode --standalone" in output
     assert KEY not in output
+
+
+def test_module_entrypoint_refuses_without_tty(tmp_path: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "freeproxy.opencode"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 1
+    assert "interactive terminal" in result.stderr
+    assert "TTY" in result.stderr
+    assert "--dry-run" in result.stderr
+    assert KEY not in result.stdout + result.stderr
+    assert not (tmp_path / "opencode.jsonc").exists()
 
 
 # ---------------------------------------------------------------------------

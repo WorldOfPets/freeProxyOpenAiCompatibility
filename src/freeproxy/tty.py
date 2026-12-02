@@ -7,12 +7,14 @@ import sys
 
 def _is_tty(stream: object) -> bool:
     """Return True when *stream* reports itself as a terminal."""
-    isatty = getattr(stream, "isatty", None)
-    if not callable(isatty):
-        return False
     try:
+        isatty = getattr(stream, "isatty", None)
+        if not callable(isatty):
+            return False
         return bool(isatty())
-    except (OSError, ValueError, TypeError):
+    except Exception:
+        # A capability probe must never crash the launcher: closed files,
+        # broken descriptors and property getters all mean "not a terminal".
         return False
 
 
