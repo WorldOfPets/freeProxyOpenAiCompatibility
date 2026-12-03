@@ -102,6 +102,11 @@ COMMANDS: tuple[Command, ...] = (
         module="freeproxy.demo",
     ),
     Command(
+        "freeproxy-init",
+        "Интерактивный мастер установки, настройки и восстановления.",
+        module="freeproxy.initializer.cli",
+    ),
+    Command(
         "freeproxy-help",
         "Офлайн-справка по всем командам.",
         module="freeproxy.help",

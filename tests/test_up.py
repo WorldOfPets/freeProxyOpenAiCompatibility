@@ -76,6 +76,7 @@ def _handler(
     health: int | None = 200,
     models: int = 200,
     expected_key: str | None = KEY,
+    anonymous: bool = False,
 ) -> Callable[[httpx.Request], httpx.Response]:
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/health":
@@ -83,7 +84,9 @@ def _handler(
                 raise httpx.ConnectError("connection refused")
             return httpx.Response(health, json={"status": "ok"})
         if request.url.path == "/v1/models":
-            if expected_key is not None:
+            if anonymous:
+                assert request.headers.get("Authorization") is None
+            elif expected_key is not None:
                 assert request.headers.get("Authorization") == f"Bearer {expected_key}"
             else:
                 assert request.headers.get("Authorization", "").startswith("Bearer ")
@@ -204,6 +207,75 @@ def test_existing_env_is_not_rewritten(
     assert code == 0
     assert env_file.read_bytes() == before
     assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_existing_anonymous_env_stays_keyless(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    _serve(monkeypatch, _handler(anonymous=True))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = capsys.readouterr().out
+    assert "anonymous access accepted" in output
+    assert "auth      anonymous" in output
+
+
+def test_anonymous_env_rejected_by_gateway_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n",
+        encoding="utf-8",
+    )
+    _serve(monkeypatch, _handler(anonymous=True, models=401))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    assert "rejected anonymous access" in capsys.readouterr().err
+
+
+def test_anonymous_env_skips_opencode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n",
+        encoding="utf-8",
+    )
+    _serve(monkeypatch, _handler(anonymous=True))
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
+    monkeypatch.setattr(
+        up,
+        "launch_opencode",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("OpenCode must be skipped")),
+    )
+
+    code = up.main(["--opencode"])
+
+    assert code == 0
+    assert "OpenCode: skipped (anonymous gateway" in capsys.readouterr().out
 
 
 def test_existing_env_with_placeholder_key_is_repaired(tmp_path: Path) -> None:

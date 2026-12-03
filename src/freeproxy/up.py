@@ -58,7 +58,13 @@ STOP_TIMEOUT_SECONDS = 5.0
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
 _FALSE_VALUES = {"0", "false", "f", "no", "n", "off"}
+_TRUE_VALUES = {"1", "true", "t", "yes", "y", "on"}
 _LOCAL_HOSTS = _WILDCARD_HOSTS | {"localhost", "127.0.0.1", "::1"}
+
+
+def _flag(value: str | None) -> bool:
+    return (value or "").strip().lower() in _TRUE_VALUES
+
 
 FALLBACK_ENV = """\
 # FreeProxyAPI gateway settings (created by freeproxy-up).
@@ -266,17 +272,24 @@ def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> En
     A copied ``.env.example`` keeps a public placeholder that every reader of
     the repository knows. Treat it as absent: generate a fresh client key (and a
     fresh admin key when that one is a placeholder too), back up the file and
-    write it atomically with mode 0600. Real keys are never touched.
+    write it atomically with mode 0600. Real keys are never touched. An existing
+    explicit ``FP_ALLOW_ANONYMOUS=true`` with an empty key stays keyless.
     """
     raw_keys = _key_list(values.get("FP_API_KEYS") or "")
     usable = [key for key in raw_keys if not is_placeholder_key(key)]
     admin_key = (values.get("FP_ADMIN_API_KEY") or "").strip()
     admin_is_placeholder = bool(admin_key) and is_placeholder_key(admin_key)
+    anonymous = _flag(values.get("FP_ALLOW_ANONYMOUS"))
 
     updates: dict[str, str] = {}
     if not usable:
-        client_key = secrets.token_urlsafe(32)
-        updates["FP_API_KEYS"] = client_key
+        if anonymous and not raw_keys:
+            # Explicit anonymous mode: keep it keyless instead of silently
+            # turning an open loopback gateway into a key-protected one.
+            client_key = ""
+        else:
+            client_key = secrets.token_urlsafe(32)
+            updates["FP_API_KEYS"] = client_key
     else:
         client_key = usable[0]
         if usable != raw_keys:
@@ -686,18 +699,23 @@ def _tail(path: Path, lines: int = LOG_TAIL_LINES) -> str:
 
 
 def check_models(client: httpx.Client, origin: str, key: str) -> None:
-    """Verify ``/v1/models`` with the configured client key."""
+    """Verify ``/v1/models`` with the configured client key (or anonymously)."""
+    headers = {"Authorization": f"Bearer {key}"} if key else None
     try:
-        response = client.get(
-            f"{origin}/v1/models",
-            headers={"Authorization": f"Bearer {key}"},
-        )
+        response = client.get(f"{origin}/v1/models", headers=headers)
     except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError, UnicodeError):
         raise UpError(
             f"GET {origin}/v1/models failed.",
             "Check the gateway log.",
         ) from None
     if response.status_code in {401, 403}:
+        if not key:
+            raise UpError(
+                f"GET {origin}/v1/models -> {response.status_code}: the gateway "
+                "rejected anonymous access.",
+                "Set FP_ALLOW_ANONYMOUS=true on a loopback host, or configure a "
+                "client key with FP_API_KEYS and restart freeproxy.",
+            )
         raise UpError(
             f"GET {origin}/v1/models -> {response.status_code}: the running gateway "
             "does not accept the key from .env.",
@@ -843,6 +861,7 @@ def _run(args: argparse.Namespace) -> UpResult:
     raw = merged_env(cwd)
     ca_pending = ca_needed(raw)
     origin, host, port = _resolve_target(args, raw)
+    anonymous = _flag(raw.get("FP_ALLOW_ANONYMOUS"))
 
     if args.dry_run:
         print()
@@ -852,12 +871,20 @@ def _run(args: argparse.Namespace) -> UpResult:
     # 1b. Effective key ----------------------------------------------------
     # The process environment wins over .env (pydantic-settings), so a stale
     # placeholder exported in the shell would otherwise reach the gateway even
-    # after .env was repaired. Refuse to start with a public key.
-    if not _first_client_key(raw):
+    # after .env was repaired. Refuse to start with a public key. An explicitly
+    # anonymous loopback gateway is the one supported keyless mode.
+    effective_key = _first_client_key(raw)
+    raw_keys = _key_list(raw.get("FP_API_KEYS") or "")
+    if not effective_key and raw_keys:
         raise UpError(
-            "the effective client API key is missing or is a public placeholder.",
+            "the effective client API key is a public placeholder.",
             "Remove FP_API_KEYS from the process environment or set it to a generated "
             "key, then re-run. .env itself was checked and repaired.",
+        )
+    if not effective_key and not anonymous:
+        raise UpError(
+            "no client API key is configured in .env.",
+            "Set FP_API_KEYS, or set FP_ALLOW_ANONYMOUS=true on a loopback host.",
         )
 
     # 2. Doctor -------------------------------------------------------------
@@ -956,14 +983,13 @@ def _run(args: argparse.Namespace) -> UpResult:
                 )
             print(f"Gateway is up at {origin}.")
 
-        key = _first_client_key(merged_env(cwd)) or env_plan.client_key
-        if not key:
-            raise UpError(
-                "no client API key is configured in .env.",
-                "Set FP_API_KEYS (freeproxy-up fills it when it creates .env).",
-            )
+        key = effective_key or env_plan.client_key
+        anonymous_mode = not key and anonymous
         check_models(client, origin, key)
-        print("GET /v1/models -> 200 (client key accepted).")
+        if anonymous_mode:
+            print("GET /v1/models -> 200 (anonymous access accepted).")
+        else:
+            print("GET /v1/models -> 200 (client key accepted).")
     finally:
         client.close()
 
@@ -977,6 +1003,12 @@ def _run(args: argparse.Namespace) -> UpResult:
     elif not args.opencode:
         opencode_state = "skipped"
         print("OpenCode: skipped (default; use --opencode to launch).")
+    elif not key:
+        opencode_state = "skipped"
+        print(
+            "OpenCode: skipped (anonymous gateway has no client key to pass; "
+            "set FP_API_KEYS or launch OpenCode with its own base URL)."
+        )
     elif not _can_launch_opencode():
         opencode_state = "skipped"
         print("OpenCode: skipped (non-interactive terminal); run `opencode` manually.")
@@ -988,6 +1020,8 @@ def _run(args: argparse.Namespace) -> UpResult:
     print("FreeProxyAPI ready")
     print(f"  gateway   {origin}")
     print(f"  log       {gateway_log or 'not started by freeproxy-up'}")
+    if not key:
+        print("  auth      anonymous (FP_ALLOW_ANONYMOUS=true)")
     if provider_count is None:
         print("  providers unknown")
     else:

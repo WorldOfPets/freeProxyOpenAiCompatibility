@@ -141,7 +141,7 @@ class Wizard:
 
         env_state = inspect_env(self.cwd, raw)
         verify_ok = True
-        if not env_state.has_client_key:
+        if not env_state.has_client_key and not env_state.allow_anonymous:
             self.console.line()
             self.console.error(
                 "Клиентский ключ не задан или является публичной заглушкой.",
@@ -152,6 +152,10 @@ class Wizard:
             self.console.skip("Сквозной тест пропущен: в .env нет надёжного клиентского ключа.")
             verify_ok = False
         else:
+            if not env_state.has_client_key:
+                self.console.info(
+                    "Анонимный режим: клиентский ключ не требуется (FP_ALLOW_ANONYMOUS=true)."
+                )
             outcome = verify_gateway(
                 self.cwd,
                 raw,
@@ -218,14 +222,19 @@ class Wizard:
             self.console.ok(f".env: {action_text}.")
             self.console.info(env_state.summary())
             if not env_state.has_client_key:
-                self.console.line()
-                self.console.error(
-                    "В .env нет надёжного клиентского ключа: значение пустое или "
-                    "похоже на публичную заглушку.",
-                    "Мастер не запускает шлюз с публичным ключом. Удалите .env и "
-                    "запустите мастер снова либо задайте FP_API_KEYS вручную.",
-                )
-                return 1
+                if env_state.allow_anonymous:
+                    self.console.warn(
+                        "Анонимный режим (FP_ALLOW_ANONYMOUS=true): ключ не генерируется."
+                    )
+                else:
+                    self.console.line()
+                    self.console.error(
+                        "В .env нет надёжного клиентского ключа: значение пустое или "
+                        "похоже на публичную заглушку.",
+                        "Мастер не запускает шлюз с публичным ключом. Удалите .env и "
+                        "запустите мастер снова либо задайте FP_API_KEYS вручную.",
+                    )
+                    return 1
 
         # Stage 3 ------------------------------------------------------
         self.console.stage(3, TOTAL_STAGES, STAGE_TITLES[2])
@@ -367,6 +376,14 @@ class Wizard:
                     "Не-интерактивный режим: настройка клиентов пропущена. "
                     "Выполните `uv run freeproxy-setup --agent <name>` позже."
                 )
+            return False
+
+        env_state = inspect_env(self.cwd, merged_env(self.cwd))
+        if not env_state.has_client_key and env_state.allow_anonymous:
+            self.console.skip(
+                "Анонимный режим: настройка AI-клиентов пропущена — клиенту нужен ключ. "
+                "Настройте FP_API_KEYS или клиент вручную."
+            )
             return False
 
         self.console.line()
@@ -556,7 +573,8 @@ class Wizard:
 
     def _menu_api(self) -> None:
         raw = merged_env(self.cwd)
-        if not inspect_env(self.cwd, raw).has_client_key:
+        env_state = inspect_env(self.cwd, raw)
+        if not env_state.has_client_key and not env_state.allow_anonymous:
             self.console.warn("В .env нет клиентского ключа — проверка API невозможна.")
             return
         outcome = verify_gateway(self.cwd, raw, gateway_origin(raw), transport=self.transport)

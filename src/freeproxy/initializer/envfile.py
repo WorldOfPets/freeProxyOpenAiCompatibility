@@ -31,13 +31,15 @@ class EnvState:
     host: str
     port: int
     giga_configured: bool
+    allow_anonymous: bool = False
 
     def summary(self) -> str:
-        key_state = (
-            f"клиентский ключ задан ({self.client_key_length} символов)"
-            if self.has_client_key
-            else "клиентский ключ НЕ задан"
-        )
+        if self.has_client_key:
+            key_state = f"клиентский ключ задан ({self.client_key_length} символов)"
+        elif self.allow_anonymous:
+            key_state = "анонимный режим (FP_ALLOW_ANONYMOUS=true, ключ не требуется)"
+        else:
+            key_state = "клиентский ключ НЕ задан"
         admin_state = "admin-ключ задан" if self.has_admin_key else "admin-ключ не задан"
         giga_state = "GigaChat настроен" if self.giga_configured else "GigaChat не настроен"
         return (
@@ -59,6 +61,10 @@ def giga_configured(values: dict[str, str]) -> bool:
     client_id = (values.get("GIGA_CLIENT_ID") or "").strip()
     client_secret = (values.get("GIGA_CLIENT_SECRET") or "").strip()
     return bool(auth_key) or bool(client_id and client_secret)
+
+
+def _flag(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "t", "yes", "y", "on"}
 
 
 def _host_port(values: dict[str, str]) -> tuple[str, int]:
@@ -86,6 +92,7 @@ def inspect_env(cwd: Path, values: dict[str, str]) -> EnvState:
         host=host,
         port=port,
         giga_configured=giga_configured(values),
+        allow_anonymous=_flag(values.get("FP_ALLOW_ANONYMOUS")),
     )
 
 

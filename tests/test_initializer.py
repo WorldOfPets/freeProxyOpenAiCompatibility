@@ -116,7 +116,7 @@ def _patch_happy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, first_run: 
     monkeypatch.setattr(
         wizard,
         "run_preflight",
-        lambda cwd=None, include_network=True: PreflightReport(
+        lambda cwd=None, include_network=True, **kwargs: PreflightReport(
             [Finding(OK, "python", "Python 3.12")]
         ),
     )
@@ -614,6 +614,31 @@ def test_first_time_eof_in_the_middle_cancels(
     rc = wizard.run_setup(cwd=tmp_path, console=console, interactive=True, input_fn=feed())
     assert rc == 130
     assert (tmp_path / ".env").is_file()
+
+
+def test_first_time_keeps_explicit_anonymous_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+    assert wiz.run() == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    assert "Анонимный режим" in stream.getvalue()
+
+    monkeypatch.setattr(
+        wizard, "verify_gateway", lambda cwd, raw, origin, **kw: VerifyOutcome(_ok_report())
+    )
+    console, stream = _console()
+    assert wizard.run_check(cwd=tmp_path, console=console) == 0
+    assert "Анонимный режим" in stream.getvalue()
 
 
 def test_stage2_blocks_placeholder_client_key(
