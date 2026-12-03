@@ -179,13 +179,15 @@ def test_parent_repo_env_warns_with_path(tmp_path: Path, monkeypatch: pytest.Mon
     assert "current working directory" in warnings
 
 
-def test_placeholder_key_warns(tmp_path: Path) -> None:
+def test_placeholder_key_is_error(tmp_path: Path) -> None:
     _setup(tmp_path, api_keys="replace-with-a-long-random-key-0123456789")
     findings = _run(tmp_path)
-    assert "placeholder" in _messages(findings, WARN)
+    errors = [item for item in findings if item.level == ERROR and item.check == "client-auth"]
+    assert errors
+    assert "public placeholder" in errors[0].message
 
 
-def test_placeholder_key_with_remote_bind_is_error(tmp_path: Path) -> None:
+def test_placeholder_key_with_remote_bind_mentions_exposure(tmp_path: Path) -> None:
     _setup(
         tmp_path,
         api_keys="replace-with-a-long-random-key-0123456789",
@@ -197,14 +199,15 @@ def test_placeholder_key_with_remote_bind_is_error(tmp_path: Path) -> None:
     assert "beyond loopback" in errors[0].message
 
 
-def test_placeholder_key_on_loopback_is_not_error(tmp_path: Path) -> None:
+def test_placeholder_key_with_anonymous_is_warning(tmp_path: Path) -> None:
     _setup(
         tmp_path,
         api_keys="replace-with-a-long-random-key-0123456789",
-        extra={"FP_HOST": "127.0.0.1"},
+        extra={"FP_ALLOW_ANONYMOUS": "true"},
     )
     findings = _run(tmp_path)
     assert not [item for item in findings if item.level == ERROR and item.check == "client-auth"]
+    assert "public placeholder" in _messages(findings, WARN)
 
 
 def test_short_key_warns_even_when_settings_fails(tmp_path: Path) -> None:

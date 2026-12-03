@@ -66,15 +66,17 @@ def configure_client(
     api_key_env: str = DEFAULT_API_KEY_ENV,
     dry_run: bool = False,
     yes: bool = True,
+    force: bool = False,
     no_verify: bool = True,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
     """Run ``freeproxy-setup --agent <name>`` and return its exit code.
 
     ``yes=True`` skips the CLI's own confirmation because the wizard already
-    confirmed with the user. ``no_verify=True`` avoids a duplicate gateway probe
-    (the wizard verifies the gateway in its own final stage). ``freeproxy-setup``
-    itself backs up and refuses to overwrite existing files unless forced.
+    confirmed with the user. ``force=True`` backs up and updates an existing
+    config (``freeproxy-setup`` refuses it otherwise). ``no_verify=True`` avoids
+    a duplicate gateway probe (the wizard verifies the gateway in its own final
+    stage).
     """
     if not is_known_client(name):
         raise ValueError(f"unknown AI client: {name!r}")
@@ -83,6 +85,8 @@ def configure_client(
         argv.append("--dry-run")
     if yes:
         argv.append("--yes")
+    if force:
+        argv.append("--force")
     if no_verify:
         argv.append("--no-verify")
     try:

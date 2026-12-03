@@ -15,7 +15,7 @@ from pathlib import Path
 from ..auth import cli as auth_cli
 from ..auth.store import AuthStoreError, TokenStore
 from ..config import resolve_auth_store_path
-from .envfile import _giga_configured
+from .envfile import giga_configured
 
 PROVIDER_LABELS = {
     "deepseek": "DeepSeek",
@@ -44,7 +44,7 @@ class ProviderStatus:
     detail: str
 
 
-def _store_path(cwd: Path, raw: dict[str, str]) -> Path:
+def store_path(cwd: Path, raw: dict[str, str]) -> Path:
     resolved = resolve_auth_store_path(raw)
     return resolved if resolved.is_absolute() else cwd / resolved
 
@@ -58,13 +58,13 @@ def _load_store_status(store: TokenStore) -> dict[str, dict[str, object]]:
 
 def provider_statuses(cwd: Path, raw: dict[str, str]) -> list[ProviderStatus]:
     """Return per-provider status for the four supported upstreams."""
-    store = TokenStore(_store_path(cwd, raw))
+    store = TokenStore(store_path(cwd, raw))
     status = _load_store_status(store)
     result: list[ProviderStatus] = []
     for name in ALL_PROVIDERS:
         label = PROVIDER_LABELS[name]
         if name == "giga":
-            configured = _giga_configured(raw)
+            configured = giga_configured(raw)
             detail = (
                 "учётные данные GigaChat заданы в .env"
                 if configured

@@ -54,7 +54,7 @@ def _first_key(values: dict[str, str]) -> str:
     return ""
 
 
-def _giga_configured(values: dict[str, str]) -> bool:
+def giga_configured(values: dict[str, str]) -> bool:
     auth_key = (values.get("GIGA_AUTH_KEY") or "").strip()
     client_id = (values.get("GIGA_CLIENT_ID") or "").strip()
     client_secret = (values.get("GIGA_CLIENT_SECRET") or "").strip()
@@ -85,7 +85,7 @@ def inspect_env(cwd: Path, values: dict[str, str]) -> EnvState:
         has_admin_key=bool((values.get("FP_ADMIN_API_KEY") or "").strip()),
         host=host,
         port=port,
-        giga_configured=_giga_configured(values),
+        giga_configured=giga_configured(values),
     )
 
 

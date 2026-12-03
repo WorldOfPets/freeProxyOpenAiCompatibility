@@ -416,6 +416,16 @@ def test_missing_env_example_uses_fallback_template(tmp_path: Path) -> None:
     assert plan.client_key in content
 
 
+def test_env_example_ships_no_public_client_key() -> None:
+    root = Path(__file__).resolve().parents[1]
+    lines = [
+        line
+        for line in (root / ".env.example").read_text(encoding="utf-8").splitlines()
+        if line.startswith("FP_API_KEYS=")
+    ]
+    assert lines == ["FP_API_KEYS="]
+
+
 def test_secrets_never_appear_in_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

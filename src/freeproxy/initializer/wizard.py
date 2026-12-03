@@ -54,6 +54,19 @@ def _print_findings(
             console.ok(text)
 
 
+def _is_repairable_placeholder(item: Finding) -> bool:
+    """A public client key that stage 2 will replace with a generated one.
+
+    The doctor is strict about placeholders, but the first-run wizard repairs
+    them in the next stage, so this specific ERROR must not block stage 1.
+    """
+    return (
+        item.level == ERROR
+        and item.check == "client-auth"
+        and "placeholder" in item.message.lower()
+    )
+
+
 class Wizard:
     """Drives the six-stage setup and the recovery menu."""
 
@@ -85,9 +98,13 @@ class Wizard:
             raise WizardCancelled() from None
 
     def _confirm(self, text: str, *, default: bool = False) -> bool:
-        if self.assume_yes:
-            return True
-        if not self.interactive:
+        """Resolve a yes/no question without prompting when non-interactive.
+
+        ``--yes`` means "use safe defaults", never "approve everything": a
+        destructive action must be gated by its own explicit opt-in (for
+        example ``--force``), not by this helper.
+        """
+        if self.assume_yes or not self.interactive:
             return default
         answer = self._prompt(f"{text} [{'Y/n' if default else 'y/N'}] ")
         if not answer:
@@ -162,9 +179,13 @@ class Wizard:
         self.console.stage(1, TOTAL_STAGES, STAGE_TITLES[0])
         self.console.progress(1, TOTAL_STAGES)
         preflight = run_preflight(self.cwd, include_network=True)
-        _print_findings(self.console, preflight.findings)
-        counts = preflight.counts()
-        if counts["error"]:
+        repairable = [item for item in preflight.findings if _is_repairable_placeholder(item)]
+        displayed = [item for item in preflight.findings if item not in repairable]
+        _print_findings(self.console, displayed)
+        for _item in repairable:
+            self.console.warn("Публичный ключ-заглушка будет заменён на этапе 2 (с бэкапом .env).")
+        blocking = [item for item in preflight.errors if item not in repairable]
+        if blocking:
             self.console.line()
             self.console.error(
                 "Найдены блокирующие проблемы. Исправьте их и запустите мастер снова."
@@ -308,7 +329,8 @@ class Wizard:
 
     def _auth_login(self, name: str) -> int:
         try:
-            return providers.run_auth_login(name)
+            raw = merged_env(self.cwd)
+            return providers.run_auth_login(name, store=providers.store_path(self.cwd, raw))
         except WizardCancelled:
             raise
         except Exception as exc:  # pragma: no cover - defensive
@@ -368,10 +390,17 @@ class Wizard:
             return False
 
         base_url = gateway_origin(merged_env(self.cwd)) + "/v1"
+        configured_names = {client.name for client in configured}
         any_ok = False
         for name in known:
+            if name in configured_names:
+                self.console.info(f"{name}: уже настроен — обновляю с бэкапом.")
             code = clients.configure_client(
-                name, base_url=base_url, api_key_env=DEFAULT_API_KEY_ENV, yes=True
+                name,
+                base_url=base_url,
+                api_key_env=DEFAULT_API_KEY_ENV,
+                yes=True,
+                force=name in configured_names,
             )
             if code == 0:
                 self.console.ok(f"{name}: настроен.")

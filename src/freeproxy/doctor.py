@@ -369,6 +369,9 @@ def _client_auth_findings(
     keys = _raw_keys(raw)
     unique = list(dict.fromkeys(keys))
     remote_bind = not is_loopback_host(host)
+    anonymous = (
+        settings.allow_anonymous if settings is not None else _flag(raw.get("FP_ALLOW_ANONYMOUS"))
+    )
 
     if not keys:
         findings.append(
@@ -391,7 +394,17 @@ def _client_auth_findings(
         )
         for index, key in enumerate(keys, start=1):
             if is_placeholder_key(key):
-                if remote_bind:
+                if anonymous:
+                    findings.append(
+                        Finding(
+                            WARN,
+                            "client-auth",
+                            f"Client API key #{index} is a public placeholder, but "
+                            "anonymous access is enabled anyway.",
+                            "Replace it with a generated random key and restart freeproxy.",
+                        )
+                    )
+                elif remote_bind:
                     findings.append(
                         Finding(
                             ERROR,
@@ -405,10 +418,12 @@ def _client_auth_findings(
                 else:
                     findings.append(
                         Finding(
-                            WARN,
+                            ERROR,
                             "client-auth",
-                            f"Client API key #{index} looks like a placeholder (length {len(key)}).",
-                            "Replace it with a generated random key and restart freeproxy.",
+                            f"Client API key #{index} is a public placeholder; anyone who "
+                            "knows it can authenticate.",
+                            "Replace it with a generated random key and restart freeproxy; "
+                            "run `uv run freeproxy-up` to replace it automatically.",
                         )
                     )
             if len(key) < 16:
@@ -431,9 +446,6 @@ def _client_auth_findings(
                 )
             )
 
-    anonymous = (
-        settings.allow_anonymous if settings is not None else _flag(raw.get("FP_ALLOW_ANONYMOUS"))
-    )
     if anonymous:
         findings.append(
             Finding(

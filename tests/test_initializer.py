@@ -350,6 +350,12 @@ def test_configure_client_builds_argv(monkeypatch: pytest.MonkeyPatch) -> None:
     argv, _ = captured[0]
     assert argv[:2] == ["--agent", "codex"]
     assert "--yes" in argv and "--no-verify" in argv
+    assert "--force" not in argv
+
+    rc = clients.configure_client("codex", base_url="http://127.0.0.1:8080/v1", force=True)
+    assert rc == 0
+    argv, _ = captured[1]
+    assert "--force" in argv
 
 
 def test_configure_client_rejects_unknown() -> None:
@@ -563,6 +569,53 @@ def test_first_time_skips_providers_when_noninteractive(
     assert "вход в браузере пропущен" in stream.getvalue()
 
 
+def test_first_time_repairs_placeholder_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport(
+            [
+                Finding(OK, "python", "Python 3.12"),
+                Finding(
+                    ERROR,
+                    "client-auth",
+                    "Client API key #1 is a public placeholder; anyone who knows it "
+                    "can authenticate.",
+                ),
+            ]
+        ),
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\nFP_API_KEYS=replace-with-a-long-random-key-0123456789\n",
+        encoding="utf-8",
+    )
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+    assert wiz.run() == 0
+    content = env_file.read_text(encoding="utf-8")
+    assert "replace-with" not in content
+    assert list(tmp_path.glob(".env.bak-*"))
+    output = stream.getvalue()
+    assert "будет заменён на этапе 2" in output
+    assert "ключи в существующем .env исправлены" in output
+    if os.name == "posix":
+        assert (env_file.stat().st_mode & 0o777) == 0o600
+
+
+def test_first_time_eof_in_the_middle_cancels(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    console, _ = _console()
+    rc = wizard.run_setup(cwd=tmp_path, console=console, interactive=True, input_fn=feed())
+    assert rc == 130
+    assert (tmp_path / ".env").is_file()
+
+
 def test_stage2_blocks_placeholder_client_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -646,6 +699,22 @@ def test_yes_skips_client_prompt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     assert "Режим --yes" in stream.getvalue()
 
 
+def test_confirm_with_yes_uses_safe_defaults(tmp_path: Path) -> None:
+    def _no_prompt(_text: str = "") -> str:
+        raise AssertionError("--yes must not prompt")
+
+    console, _ = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=True,
+        assume_yes=True,
+        input_fn=_no_prompt,
+    )
+    assert wiz._confirm("Удалить всё?", default=False) is False
+    assert wiz._confirm("Продолжить установку?", default=True) is True
+
+
 def test_recovery_menu_unavailable_noninteractive(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -711,12 +780,18 @@ def test_stage_providers_delegates_login(monkeypatch: pytest.MonkeyPatch, tmp_pa
         ("giga", "GigaChat", False, "нет"),
     ]
     monkeypatch.setattr(recovery, "provider_overview", lambda cwd, raw: overview)
-    logins: list[str] = []
-    monkeypatch.setattr(providers, "run_auth_login", lambda name: logins.append(name) or 0)
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def fake_login(name: str, **kwargs: object) -> int:
+        calls.append((name, kwargs))
+        return 0
+
+    monkeypatch.setattr(providers, "run_auth_login", fake_login)
     console, _ = _console()
     wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=True, input_fn=feed("1"))
     assert wiz._stage_providers() is True
-    assert logins == ["deepseek"]
+    assert [name for name, _kwargs in calls] == ["deepseek"]
+    assert calls[0][1]["store"] == tmp_path / "secrets" / "tokens.json"
 
 
 def test_stage_providers_handles_failed_login(
@@ -724,7 +799,7 @@ def test_stage_providers_handles_failed_login(
 ) -> None:
     overview = [("deepseek", "DeepSeek", False, "нет"), ("giga", "GigaChat", False, "нет")]
     monkeypatch.setattr(recovery, "provider_overview", lambda cwd, raw: overview)
-    monkeypatch.setattr(providers, "run_auth_login", lambda name: 1)
+    monkeypatch.setattr(providers, "run_auth_login", lambda name, **kwargs: 1)
     console, stream = _console()
     wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=True, input_fn=feed("1"))
     assert wiz._stage_providers() is False
@@ -747,6 +822,33 @@ def test_stage_clients_delegates_setup(monkeypatch: pytest.MonkeyPatch, tmp_path
     )
     assert wiz._stage_clients(dry_run=False) is True
     assert called == ["codex"]
+
+
+def test_stage_clients_forces_update_for_configured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("FP_API_KEYS=" + "a" * 40 + "\n", encoding="utf-8")
+    target = tmp_path / "codex.toml"
+    target.write_text("[existing]\n", encoding="utf-8")
+    monkeypatch.setattr(
+        clients,
+        "client_choices",
+        lambda: [ClientInfo("codex", "Codex CLI", "auto", target)],
+    )
+    monkeypatch.setattr(clients, "is_known_client", lambda name: name == "codex")
+    calls: list[dict[str, object]] = []
+
+    def fake_configure(name: str, **kwargs: object) -> int:
+        calls.append({"name": name, **kwargs})
+        return 0
+
+    monkeypatch.setattr(clients, "configure_client", fake_configure)
+    console, _ = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path, console=console, interactive=True, input_fn=feed("codex", "y")
+    )
+    assert wiz._stage_clients(dry_run=False) is True
+    assert calls and calls[0]["force"] is True
 
 
 def test_stage_clients_skips_unknown(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
