@@ -9,6 +9,7 @@ gateway, installs the demo OpenCode config and then runs
 
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
@@ -173,6 +174,17 @@ def _print_notice() -> None:
     print("  - only the demo provider is reachable")
     print("  - prompts go to a public third-party service and may be logged")
     print("Overridden for this process only: " + ", ".join(FORCED_ENV))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Describe the launcher for ``freeproxy-help`` without starting anything."""
+    return argparse.ArgumentParser(
+        prog="freeproxy-demo",
+        description=(
+            "Start FreeProxyAPI in demo mode: loopback only, anonymous clients, "
+            "5 requests per UTC day, only the demo provider."
+        ),
+    )
 
 
 def main() -> int:

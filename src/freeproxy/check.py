@@ -325,11 +325,7 @@ def render(report: CheckReport) -> str:
     return "\n".join(lines)
 
 
-def main(
-    argv: Sequence[str] | None = None,
-    *,
-    transport: httpx.BaseTransport | None = None,
-) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-check",
         description="Send real smoke requests to a running FreeProxyAPI gateway.",
@@ -365,6 +361,15 @@ def main(
         help="skip the real chat request and only probe health/readiness/models",
     )
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.timeout <= 0:

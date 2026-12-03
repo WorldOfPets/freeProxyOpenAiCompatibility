@@ -156,6 +156,12 @@ uv run python scripts/check_upstreams.py
 печатает строку `native giga`: `OK` при настроенных креденшелах и читаемом CA
 bundle, иначе `FAIL` с detail.
 
+`freeproxy-doctor` не ждёт токена GigaChat в token store: он проверяет
+`GIGA_AUTH_KEY` (или полную пару `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`) и CA
+bundle. Если провайдер `giga` включён в `config/providers.json`, а креденшелов
+нет, doctor выдаёт WARN с подсказкой задать их или выключить провайдер; при
+выключенном провайдере это информационное `not configured`, без WARN.
+
 Обычный chat-запрос:
 
 ```bash

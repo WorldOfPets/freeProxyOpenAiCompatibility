@@ -464,6 +464,11 @@ OAuth-креденшелы из окружения (`GIGA_*`) и не испол
 `auth_mode`: `bearer`, `x-api-key` или `none`. Секреты храните через
 `${ENV_VAR}` / `${ENV_VAR:-default}`, не в JSON.
 
+## Research
+
+- [arena.ai](providers/arena-research.md) — not planned: нет публичного API,
+  ToS запрещает автоматизацию и прокси-доступ третьих лиц.
+
 ## Проверка
 
 ```bash

@@ -802,7 +802,7 @@ def _strict_failure(data: dict[str, Any]) -> bool:
     return not any(provider["enabled"] for provider in data["providers"])
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-status",
         description="Read-only status of a FreeProxyAPI installation.",
@@ -823,7 +823,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=_base_url_argument,
         help="gateway base URL override (default: settings host/port)",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     data = collect(
         include_network=not args.no_network,

@@ -23,6 +23,7 @@ import httpx
 from pydantic import ValidationError
 
 from .config import Settings
+from .tty import can_launch_tui
 
 CONFIG_NAME = "opencode.jsonc"
 EXAMPLE_RELATIVE = Path("examples") / CONFIG_NAME
@@ -308,6 +309,11 @@ def prepare(
     ), notes
 
 
+def _can_launch_tui() -> bool:
+    """True only when both stdin and stdout are real terminals."""
+    return can_launch_tui()
+
+
 def _print_error(error: OpenCodeError) -> None:
     print(f"freeproxy-opencode: error: {error.message}", file=sys.stderr)
     if error.hint:
@@ -324,10 +330,7 @@ def _render_dry_run(command: Sequence[str], base_url: str) -> str:
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args_list = list(sys.argv[1:] if argv is None else argv)
-    own_args, passthrough = _split_passthrough(args_list)
-
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-opencode",
         description="Launch OpenCode against a running FreeProxyAPI gateway.",
@@ -353,7 +356,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="do not pass --standalone to OpenCode",
     )
-    args = parser.parse_args(own_args)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    own_args, passthrough = _split_passthrough(args_list)
+    args = build_parser().parse_args(own_args)
+
+    if not args.dry_run and not _can_launch_tui():
+        _print_error(
+            OpenCodeError(
+                "the OpenCode TUI needs an interactive terminal "
+                "(stdin and stdout must both be TTYs).",
+                "Run `freeproxy-opencode` from a real terminal, or use "
+                "`--dry-run` to print the launch command without starting OpenCode.",
+            )
+        )
+        return 1
 
     try:
         plan, notes = prepare(

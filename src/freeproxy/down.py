@@ -445,7 +445,7 @@ def _exit_code(result: DownResult) -> int:
     return 0 if result.stopped else 1
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-down",
         description="Stop the background gateway started by freeproxy-up.",
@@ -469,7 +469,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
         result, code = _run(args)
     except DownError as error:
