@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,14 @@ def _cookie(name: str, value: str = "session") -> dict[str, str]:
     return {"name": name, "value": value, "domain": ".arena.ai", "path": "/"}
 
 
+def _jwt(payload: dict[str, Any]) -> str:
+    def encode(value: dict[str, Any]) -> str:
+        raw = json.dumps(value, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    return f"{encode({'alg': 'none'})}.{encode(payload)}.signature"
+
+
 @pytest.mark.parametrize(
     ("cookies", "expected"),
     [
@@ -38,6 +48,8 @@ def _cookie(name: str, value: str = "session") -> dict[str, str]:
         ([_cookie("Arena-Auth-Prod-V1.0"), _cookie("ARENA-AUTH-PROD-V1.1")], True),
         ([_cookie("ARENA-AUTH-PROD-V1")], True),
         ([_cookie("arena-auth-prod-v1.foo"), _cookie("arena-auth-prod-v1.bar")], False),
+        ([_cookie("arena-auth-prod-v1.٠"), _cookie("arena-auth-prod-v1.١")], False),
+        ([_cookie("arena-auth-prod-v1.0"), _cookie("arena-auth-prod-v1.1")], True),
         ([_cookie("arena-auth-prod-v1.0")], False),
         ([_cookie("arena-auth-prod-v1.0", ""), _cookie("arena-auth-prod-v1.1")], False),
         ([], False),
@@ -144,3 +156,29 @@ def test_arena_status_accepts_cookies_with_stale_token(tmp_path: Path):
     status = store.status()["arena"]
     assert status["configured"] is True
     assert status["has_cookies"] is True
+
+
+def test_arena_status_ignores_expired_jwt_when_cookies_are_valid(tmp_path: Path):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert(
+        "arena",
+        {
+            "token": _jwt({"exp": 1}),
+            "cookies": [_cookie("arena-auth-prod-v1.0"), _cookie("arena-auth-prod-v1.1")],
+        },
+    )
+    status = store.status()["arena"]
+    assert status["configured"] is True
+    assert status["expired"] is False
+    assert status["expires_at"] is None
+
+
+@pytest.mark.parametrize("provider", ["qwen", "arena"])
+def test_upsert_empty_token_clears_legacy_expiry(tmp_path: Path, provider: str):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert(provider, {"token": _jwt({"exp": 1})})
+    assert (store.provider(provider) or {})["expires_at"] == 1
+
+    store.upsert(provider, {"token": ""})
+
+    assert "expires_at" not in (store.provider(provider) or {})

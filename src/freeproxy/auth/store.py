@@ -25,11 +25,13 @@ def has_arena_cookie_list(cookies: Any) -> bool:
     if _ARENA_COOKIE_PREFIX in names:
         return True
     chunk_prefix = _ARENA_COOKIE_PREFIX + "."
-    chunks = [
-        name
-        for name in names
-        if name.startswith(chunk_prefix) and name[len(chunk_prefix) :].isdigit()
-    ]
+    chunks = []
+    for name in names:
+        if not name.startswith(chunk_prefix):
+            continue
+        suffix = name[len(chunk_prefix) :]
+        if suffix.isascii() and suffix.isdigit():
+            chunks.append(name)
     return len(chunks) >= 2
 
 
@@ -121,6 +123,9 @@ class TokenStore:
                 provider_data["expires_at"] = expiry
             else:
                 provider_data.pop("expires_at", None)
+        else:
+            # A cleared token must not leave a legacy expiry behind.
+            provider_data.pop("expires_at", None)
         data["providers"][provider] = provider_data
         self.save(data)
         return provider_data
@@ -135,10 +140,15 @@ class TokenStore:
                 result[provider] = {"configured": False}
                 continue
             token = str(value.get("token") or "")
-            expires_at = value.get("expires_at")
-            if not isinstance(expires_at, (int, float)):
-                expires_at = decode_jwt_expiry(token) if token else None
-            expires_int = int(expires_at) if isinstance(expires_at, (int, float)) else None
+            if provider == "arena":
+                # Arena validity is defined by cookies; the JWT (when present)
+                # is legacy state and must not gate the session.
+                expires_int = None
+            else:
+                expires_at = value.get("expires_at")
+                if not isinstance(expires_at, (int, float)):
+                    expires_at = decode_jwt_expiry(token) if token else None
+                expires_int = int(expires_at) if isinstance(expires_at, (int, float)) else None
             configured = has_arena_cookies(value) if provider == "arena" else bool(token)
             result[provider] = {
                 "configured": configured,
