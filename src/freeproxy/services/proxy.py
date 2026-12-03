@@ -706,11 +706,14 @@ class ProxyService:
             if hint is not None:
                 error.setdefault("hint", hint)
         if status_code == 402 and isinstance(error, dict):
-            error.setdefault(
-                "hint",
+            hint = (
                 "The upstream free quota is exhausted or a paid tier is required. "
-                "Retry after Retry-After, or disable the demo provider.",
+                "Retry after Retry-After."
             )
+            runtime = self.runtimes.get(target.provider_id)
+            if runtime is not None and runtime.config.demo:
+                hint += " Or disable the demo provider."
+            error.setdefault("hint", hint)
         headers = self._response_headers(target, request_id, limits, target_index, stream=False)
         headers["X-FreeProxy-Upstream-Status"] = str(status_code)
         if retry_after is not None:

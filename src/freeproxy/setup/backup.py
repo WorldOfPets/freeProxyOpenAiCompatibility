@@ -26,15 +26,16 @@ def backup_file(path: Path) -> Path | None:
     return backup
 
 
-def atomic_write(path: Path, content: str) -> None:
-    """Write ``content`` via a same-directory temp file and ``os.replace``."""
+def _atomic_replace(path: Path, payload: bytes, *, mode: int | None = None) -> None:
+    """Write bytes via a same-directory temp file and ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
+    if mode is None:
+        mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, mode)
@@ -43,3 +44,13 @@ def atomic_write(path: Path, content: str) -> None:
         with suppress(OSError):
             tmp_path.unlink()
         raise
+
+
+def atomic_write(path: Path, content: str) -> None:
+    """Write ``content`` via a same-directory temp file and ``os.replace``."""
+    _atomic_replace(path, content.encode("utf-8"))
+
+
+def atomic_write_bytes(path: Path, content: bytes) -> None:
+    """Write ``content`` bytes via a same-directory temp file and ``os.replace``."""
+    _atomic_replace(path, content)

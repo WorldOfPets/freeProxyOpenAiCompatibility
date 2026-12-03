@@ -1,0 +1,222 @@
+"""Start FreeProxyAPI in demo mode from a FreeProxyAPI checkout.
+
+The launcher reads ``.env`` exactly like the gateway (python-dotenv, real
+environment wins), refuses when demo mode is explicitly not enabled, forces a
+loopback-only anonymous configuration for the child gateway, installs the demo
+OpenCode config and then runs ``python -m freeproxy`` in-process.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from collections.abc import Mapping
+from contextlib import suppress
+from pathlib import Path
+from types import MappingProxyType
+
+from .config import _load_env, env_flag, env_value
+from .errors import ConfigurationError
+from .opencode import CONFIG_NAME
+from .setup.backup import atomic_write_bytes
+
+DEMO_RELATIVE = Path("examples") / "opencode.demo.jsonc"
+
+# Forced only for the gateway process started by this launcher. Values loaded
+# from `.env` by the child process still apply everywhere else.
+FORCED_ENV: Mapping[str, str] = MappingProxyType(
+    {
+        "FP_HOST": "127.0.0.1",
+        "FP_DEMO_PROVIDER": "true",
+        "FP_ALLOW_ANONYMOUS": "true",
+        "FP_ANONYMOUS_DAILY_REQUESTS": "5",
+        "FP_API_KEYS": "",
+        "FP_DEMO_ONLY": "1",
+        "FP_CORS_ORIGINS": "",
+    }
+)
+MISSING_TEMPLATE_HINT = (
+    "Run this launcher from the FreeProxyAPI checkout (the folder that contains "
+    "examples/opencode.demo.jsonc), or use `uv run freeproxy-demo` there."
+)
+IO_HINT = "Check the file permissions and that .env is UTF-8 text."
+
+
+class DemoError(Exception):
+    """A launcher problem with a user-facing message and optional hint."""
+
+    def __init__(self, message: str, hint: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+
+
+def _candidate_roots() -> list[Path]:
+    """Checkout candidates above the current directory, then above the package."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    starts = (Path.cwd().resolve(), Path(__file__).resolve().parent)
+    for start in starts:
+        for parent in (start, *start.parents):
+            if parent in seen:
+                continue
+            seen.add(parent)
+            roots.append(parent)
+    return roots
+
+
+def _checkout_root() -> Path:
+    """Find the checkout that contains the demo template."""
+    roots = _candidate_roots()
+    for root in roots:
+        if (root / DEMO_RELATIVE).is_file():
+            return root
+    for root in roots:
+        if (root / CONFIG_NAME).is_file() or (root / "examples").is_dir():
+            return root
+    return Path.cwd().resolve()
+
+
+def _read_regular_bytes(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise DemoError(
+            f"Refusing to use {path}: it is not a regular file.",
+            "Move it away and run the demo launcher again.",
+        )
+    return path.read_bytes()
+
+
+def _free_backup_path(target: Path) -> Path:
+    index = 1
+    while True:
+        candidate = target.with_name(f"{target.name}.normal-backup-{index}")
+        if not os.path.lexists(candidate):
+            return candidate
+        index += 1
+
+
+def _write_exclusive(path: Path, payload: bytes) -> None:
+    """Create ``path`` exclusively with mode 0600 (never follow a symlink)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(path, 0o600)
+    except BaseException:
+        with suppress(OSError):
+            path.unlink()
+        raise
+
+
+def install_demo_config(root: Path | None = None) -> None:
+    """Install the demo OpenCode config, keeping numbered backups of user files."""
+    base = root if root is not None else _checkout_root()
+    demo_config = base / DEMO_RELATIVE
+    root_config = base / CONFIG_NAME
+
+    if not demo_config.exists() and not demo_config.is_symlink():
+        raise DemoError(f"Demo OpenCode config not found: {demo_config}", MISSING_TEMPLATE_HINT)
+
+    template = _read_regular_bytes(demo_config)
+    if root_config.is_symlink() or (root_config.exists() and not root_config.is_file()):
+        raise DemoError(
+            f"Refusing to replace {root_config}: it is not a regular file.",
+            "Move it away and run the demo launcher again.",
+        )
+
+    backup: Path | None = None
+    if root_config.is_file():
+        current = _read_regular_bytes(root_config)
+        if current == template:
+            return
+        try:
+            current.decode("utf-8")
+        except UnicodeDecodeError:
+            raise DemoError(
+                f"cannot read {root_config}: it is not UTF-8 text.",
+                "Fix the file encoding or move it away, then try again.",
+            ) from None
+        while True:
+            backup = _free_backup_path(root_config)
+            try:
+                _write_exclusive(backup, current)
+            except FileExistsError:
+                continue
+            break
+        print(f"Backed up the current OpenCode config to {backup}")
+
+    try:
+        atomic_write_bytes(root_config, template)
+    except BaseException:
+        if backup is not None and backup.is_file() and not backup.is_symlink():
+            with suppress(OSError):
+                backup.unlink()
+        raise
+    print(f"Installed the demo OpenCode config as {root_config}")
+
+
+def _demo_is_disabled(env_values: Mapping[str, str]) -> bool:
+    value = env_value(env_values, "FP_DEMO_PROVIDER")
+    return value is not None and not env_flag(env_values, "FP_DEMO_PROVIDER")
+
+
+def _print_notice() -> None:
+    print("Starting FreeProxyAPI in demo mode (loopback only):")
+    print("  - the gateway listens on 127.0.0.1")
+    print("  - anonymous clients get 5 requests per UTC day")
+    print("  - client API keys are cleared for this process")
+    print("  - only the demo provider is reachable")
+    print("  - prompts go to a public third-party service and may be logged")
+    print("Overridden for this process only: " + ", ".join(FORCED_ENV))
+
+
+def main() -> int:
+    """Start the demo gateway and return its exit code (or 1/130 on failure)."""
+    try:
+        root = _checkout_root()
+        env_path = root / ".env"
+        if os.path.lexists(env_path) and not env_path.is_file():
+            raise DemoError(
+                "Cannot read .env: it is not a regular file.",
+                "Move it away or replace it with a normal .env file.",
+            )
+        env_values = _load_env()
+        if _demo_is_disabled(env_values):
+            print(
+                "Demo mode is disabled in .env: FP_DEMO_PROVIDER is set to something "
+                "other than 1/true/yes/on. Change or remove FP_DEMO_PROVIDER to use "
+                "this launcher.",
+                file=sys.stderr,
+            )
+            return 1
+
+        install_demo_config(root)
+        _print_notice()
+
+        child_env = dict(os.environ)
+        child_env.update(FORCED_ENV)
+        return subprocess.call([sys.executable, "-m", "freeproxy"], env=child_env)
+    except KeyboardInterrupt:
+        print("demo interrupted.", file=sys.stderr)
+        return 130
+    except DemoError as exc:
+        print(exc.message, file=sys.stderr)
+        if exc.hint:
+            print(f"hint: {exc.hint}", file=sys.stderr)
+        return 1
+    except ConfigurationError as exc:
+        print(f"cannot load .env: {exc}", file=sys.stderr)
+        print(f"hint: {IO_HINT}", file=sys.stderr)
+        return 1
+    except (OSError, UnicodeError) as exc:
+        print(f"cannot prepare the demo ({type(exc).__name__}: {exc}).", file=sys.stderr)
+        print(f"hint: {IO_HINT}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

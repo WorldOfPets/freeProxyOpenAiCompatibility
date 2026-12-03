@@ -41,6 +41,7 @@ freeproxy-ca = "freeproxy.ca:main"
 freeproxy-up = "freeproxy.up:main"
 freeproxy-down = "freeproxy.down:main"
 freeproxy-logs = "freeproxy.logs:main"
+freeproxy-demo = "freeproxy.demo:main"
 
 [build-system]
 requires = ["hatchling>=1.26"]
