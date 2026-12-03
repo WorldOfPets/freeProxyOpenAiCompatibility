@@ -48,7 +48,8 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 
 ## 1. Что должно работать
 
-1. Все три провайдера авторизованы: `uv run freeproxy-auth login all`.
+1. Все четыре store-провайдера авторизованы: `uv run freeproxy-auth login all`
+   (Arena — только при локальном opt-in; `login all --headless` её пропускает).
 2. Запущен FreeProxyAPI на `http://127.0.0.1:8080`.
 3. Есть клиентский ключ из `FP_API_KEYS`.
 
@@ -255,15 +256,19 @@ upstream: без токенов или ключей шлюз не может п�
 
 ## 6. Tool calling
 
-Все провайдеры нативные, но tools по-прежнему эмулируются prompt-shim'ом:
+Все провайдеры нативные, но tools эмулируются prompt-shim'ом, кроме Arena:
 
 - **GLM**: нативный `glm.py` разбирает tool-call JSON и отдаёт `tool_calls`.
 - **Qwen**: нативный `qwen.py` делает то же через встроенный browser-page.
 - **DeepSeek**: нативный `deepseek.py` использует prompt-shim и защиту от
   утечки сломанной разметки.
+- **Arena**: `supports_tools: false`; при `tools` шлюз её не выбирает, поэтому
+  prompt-shim ей не нужен. Демо-провайдер Pollinations, наоборот, допускается к
+  tools-запросам и сам вычищает `tools`/`tool_choice` из payload.
 
 В OpenCode у моделей выставлено `capabilities.tools: true`, кроме `arena-ai`:
-у неё `tools: false`, потому что Arena не поддерживает нативный tool calling.
+у неё `tools: false`, потому что Arena не поддерживает нативный tool calling и
+не маршрутизируется для запросов с `tools`.
 Arena выключена по умолчанию; чтобы использовать `arena-ai`, включите её
 локально через `config/providers.local.json` (см.
 [providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in)).

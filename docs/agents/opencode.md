@@ -123,6 +123,9 @@ streaming; переключайте модели через `/models` → `FreeP
 - `arena-ai` — Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat.
   Arena experimental (ToS/аккаунт risk), `tools: false`.
 
+Arena в цепочках `auto`/`fast`/`coding` — local opt-in. Пока она выключена,
+эти alias'ы идут в GLM/Qwen/DeepSeek, а `arena-ai` начинается с Qwen.
+
 Модели провайдеров напрямую доступны через шлюз, но сгенерированный конфиг их
 не перечисляет. Добавьте запись, у которой `modelID` — namespaced ID, например:
 
@@ -159,6 +162,10 @@ Primary-агент (встроенный `build`) работает на `freepro
 | `explore` | `freeproxy/fast` | GLM 5.3 Flash → Qwen 3.7 Plus → DeepSeek Chat | `subagent`, read-only |
 | `review` | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen 3.7 Max | `subagent`, read-only |
 | `docs` | `freeproxy/glm-flash` | GLM 5.3 Flash (напрямую) | `subagent`, только `docs/**` |
+
+Arena не входит в `auto`/`fast`/`coding`, пока она выключена; после локального
+opt-in она становится последним кандидатом этих alias'ов (для `reasoning`/
+`vision` — нет), но `build`/`explore` по-прежнему начинают с GLM.
 
 `model` у субагента обязателен: без него OpenCode наследует модель родительской
 сессии, и вся схема снова упирается в один лимит. `explore` — встроенный
@@ -226,7 +233,8 @@ PowerShell: `$env:FREEPROXY_API_KEY = "<client key>"` (значение не п�
 - Нативные провайдеры не загружают изображения; части с изображениями
   заменяются на `[image]`. Alias `vision` выбирает модели с поддержкой
   изображений, но не восстанавливает пиксели.
-- Tool calling шлюз пересылает; нативные провайдеры используют prompt shim.
+- Tool calling шлюз пересылает; нативные провайдеры используют prompt shim,
+  кроме Arena: с `tools` она не выбирается, а демо-провайдер вычищает tools.
   Вызовы инструментов не входили в живую проверку OpenCode, поэтому если
   модель ломает JSON tool calls, начните с `coding`.
 - `reasoning_content` появляется, только когда upstream-модель его возвращает

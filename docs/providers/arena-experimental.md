@@ -131,7 +131,9 @@ uv run python scripts/check_upstreams.py --config config/providers.local.json
 `freeproxy-auth status` показывает `arena: ok, session cookies=True`, а
 checker проверяет cookies (точное имя `arena-auth-prod-v1` или числовые
 чанки `arena-auth-prod-v1.0`, `.1`, ...) и печатает
-`OK arena: native (session cookies configured)`.
+`OK arena: native (session cookies configured)`. Валидность сессии checker не
+проверяет (в detail — `validity not checked`); у Arena нет JWT, поэтому
+`expires_at` остаётся `None` и stale cookies не отображаются как `expired`.
 
 ## Ограничения
 
@@ -144,19 +146,30 @@ checker проверяет cookies (точное имя `arena-auth-prod-v1` и�
   `undefined`. Для ручного прохождения проверки запускайте шлюз с
   `FP_ARENA_HEADLESS=false`; автоматического обхода captcha нет.
   `freeproxy-doctor` предупреждает, если Arena включена при headless.
-- **Нет нативных tools.** `tools` и `tool_choice` не поддерживаются; модель
-  получает только текстовое описание инструментов и не обязана отвечать
-  JSON-вызовом.
+- **Нет нативных tools.** `supports_tools: false`; запросы с `tools` в Arena не
+  маршрутизируются (gateway исключает её из target'ов, как и при выключенном
+  провайдере). Если вызвать `arena/...` напрямую с tools, шлюз вернёт
+  `503 provider_unavailable`, а не отправит описание инструментов в Arena.
+  Демо-провайдер Pollinations, наоборот, tools получает и сам вычищает их.
 - **Нет `max_tokens`/`reasoning_effort`.** Эти параметры не передаются в Arena.
 - **История.** Провайдер собирает один prompt из сообщений и создаёт новый
   диалог на каждый запрос; история не переиспользуется между запросами.
+- **Idle timeout.** Если события SSE не приходят 90 секунд, стрим обрывается с
+  `503 upstream_unavailable` (это отдельный лимит, не `timeout_seconds`).
+  Пустой или HTML-ответ `200` превращается в SSE-событие `error`.
+- **Health.** `/health` и `/readyz` проверяют только наличие cookies
+  `arena-auth-prod-v1.*`; валидность сессии не проверяется, поэтому
+  просроченные cookies обнаруживаются только на запросе (`401`/`403`).
 - **Лимиты.** Создание новых диалогов в Arena лимитируется агрессивно;
   `Retry-After` может достигать десятков минут. В конфиге стоит
   `max_rpm: 2`, `max_concurrency: 1`.
 - **Хрупкость.** Внутренний API, cookies и Cloudflare могут меняться без
   предупреждения.
-- **Модели.** Публичные имена и UUID берутся из каталога; если каталог
-  недоступен, используется статический список из `native/arena.py`.
+- **Модели.** Публичные имена и UUID берутся из каталога. Если каталог
+  недоступен, `/v1/models` отдаёт статический список, но запрос с публичным
+  именем модели получает `503 upstream_unavailable`; UUID можно передать
+  напрямую. Если публичного имени нет в доступном каталоге — `404
+  model_not_found`, и alias до первого байта фолбэкается на следующий target.
 
 ## Ошибки
 
@@ -164,9 +177,14 @@ checker проверяет cookies (точное имя `arena-auth-prod-v1` и�
   Повторите `uv run freeproxy-auth login arena`, при работе шлюза используйте
   `FP_ARENA_HEADLESS=false` и пройдите проверку вручную.
 - `429` — лимит Arena; подождите `Retry-After`.
+- `404 model_not_found` — публичной модели нет в каталоге; alias до первого
+  байта уходит на следующий target (Qwen/DeepSeek).
 - `503 provider_not_configured` — в `secrets/tokens.json` нет cookies Arena.
-- Пустой ответ или «Arena stream failed» — вероятно, изменился формат потока;
-  проверьте `docs/providers/arena-research.md` и исходники мостов.
+- `503 upstream_unavailable` — каталог недоступен для публичного имени или
+  стрим молчал 90 секунд.
+- Пустой/HTML-ответ `200` — SSE-событие `error`; «Arena stream failed» —
+  вероятно, изменился формат потока. Проверьте
+  `docs/providers/arena-research.md` и исходники мостов.
 
 ## Отключение и очистка
 

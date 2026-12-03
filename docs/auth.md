@@ -10,6 +10,7 @@ FreeProxyAPI не хранит пароли и не обходит captcha. `fre
 | DeepSeek | `token`, cookies, `x-hif-dliq`/`x-hif-leim`, wasm URL | `secrets/tokens.json` |
 | Qwen | JWT из `localStorage.token`, cookies, Baxia-заголовки | `secrets/tokens.json` |
 | GLM / Z.AI | `ZAI_TOKEN` (JWT из `localStorage.token`), `user_id` из JWT | `secrets/tokens.json` |
+| Arena.ai (эксперим.) | только cookies `arena-auth-prod-v1.*`; токена в `localStorage` нет | `secrets/tokens.json` |
 
 ## 1. Подготовка
 
@@ -32,6 +33,12 @@ FP_AUTH_CHROME_PATH=D:/Apps/Chrome/chrome.exe
 `FP_AUTH_CHROME_PATH`; кэш bundled Chromium он берёт из
 `PLAYWRIGHT_BROWSERS_PATH`, а по умолчанию — из `~/Library/Caches/ms-playwright`
 (macOS) или `~/.cache/ms-playwright` (Linux).
+
+Оба пути читает общий `AuthPaths` из `.env` и окружения процесса: для
+`freeproxy-auth` найденный `PLAYWRIGHT_BROWSERS_PATH` экспортируется в процесс
+перед запуском Playwright. Gateway и Docker должны получить
+`PLAYWRIGHT_BROWSERS_PATH` как переменную процесса (в образе она задана в
+`Dockerfile`), иначе Playwright будет искать кэш по умолчанию.
 
 ## 2. Вход
 
@@ -109,6 +116,8 @@ uv run freeproxy-auth login qwen --cdp-url http://127.0.0.1:9222
 - **DeepSeek:** нативный PoW/SSE читает этот файл при каждом запросе.
 - **Qwen:** нативный Playwright-сеанс подставляет cookies и `localStorage.token`.
 - **GLM:** нативный HTTP читает токен и декодирует `user_id` из JWT.
+- **Arena:** нативный Playwright читает только cookies `arena-auth-prod-v1.*`;
+  токена в store нет, поэтому `expires_at` не выставляется.
 
 Старые файлы `deepseek-auth.json`, `session/`, `upstream.env` нужны только для
 `freeproxy-auth export`; нативные провайдеры их не используют.
@@ -127,6 +136,7 @@ Auth store: secrets/tokens.json
   deepseek  : ok, token=1234 chars, expires=2026-12-01 10:00 UTC, cookies=True
   qwen      : ok, token=987 chars, expires=2026-11-22 12:30 UTC, cookies=True
   glm       : ok, token=1100 chars, expires=2026-12-01 10:00 UTC, cookies=True
+  arena     : ok, session cookies=True
 ```
 
 ## 5. Обновление токенов

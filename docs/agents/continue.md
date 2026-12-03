@@ -108,6 +108,8 @@ Reply with exactly: continue-ok
 | `arena-ai` | Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat |
 
 `arena-ai` — experimental Arena (ToS/аккаунт risk), `tools: false`.
+Arena в цепочках `auto`/`fast`/`coding` — local opt-in: пока она выключена,
+эти alias'ы идут в GLM/Qwen/DeepSeek, а `arena-ai` начинается с Qwen.
 
 Namespaced ID, например `glm/glm-4.7` и `deepseek/deepseek-chat`, шлюз
 принимает, и они обходят alias-fallback.
@@ -117,7 +119,8 @@ Namespaced ID, например `glm/glm-4.7` и `deepseek/deepseek-chat`, шл�
 - Проверено через Continue CLI в headless-режиме (`-p`) 2026-11-28; расширение
   VS Code/JetBrains отдельно не проверялось.
 - Edit, apply и цикл агента/инструментов не проверялись.
-- Tool calling шлюз пересылает; нативные провайдеры используют prompt shim.
+- Tool calling шлюз пересылает; нативные провайдеры используют prompt shim,
+  кроме Arena: с `tools` она не выбирается, а демо-провайдер вычищает tools.
   Цикл инструментов/агента Continue не тестировался.
 - Нативные провайдеры понижают изображения до `[image]`.
 - CLI пишет один полный YAML-файл; он не умеет объединяться с существующим

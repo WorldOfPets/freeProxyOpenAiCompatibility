@@ -64,7 +64,7 @@ OpenAI-совместимый chat completions. Поддерживаются JSO
 | `messages` | array | обязательно, непустой массив OpenAI-сообщений |
 | `stream` | bool | `true` → `text/event-stream` |
 | `max_tokens` / `max_completion_tokens` | int | не больше `FP_MAX_OUTPUT_TOKENS`; если не указано, подставляется `FP_DEFAULT_MAX_TOKENS` |
-| `tools`, `tool_choice` | array/object | принимаются; нативные провайдеры используют prompt-shim |
+| `tools`, `tool_choice` | array/object | принимаются; нативные провайдеры используют prompt-shim, **кроме Arena** — с `tools` она не выбирается; демо-провайдер сам вычищает tools |
 | `temperature`, `top_p`, `stop`, ... | любые | пробрасываются без изменения |
 
 Шлюз не ограничивает набор полей: неизвестные поля уходят в upstream. Он
@@ -164,8 +164,12 @@ Cache-Control: no-cache
 X-Accel-Buffering: no
 ```
 
-`X-FreeProxy-Fallback: true` означает, что первый кандидат alias'а не сработал
-и ответ пришёл от следующего.
+`X-FreeProxy-Fallback: true` означает, что ответ пришёл не от первого
+кандидата alias'а. Заголовки `X-FreeProxy-Fallback` и `X-FreeProxy-Provider`
+считаются по фактическому списку target'ов после фильтрации: например, при
+`tools` Arena исключается, а `arena-ai` начинается с Qwen. Если provider
+вернул `404 model_not_found` (например, Arena не нашла модель в каталоге),
+шлюз переходит к следующему target'у, пока не начал стрим.
 
 ## `GET /v1/models`
 

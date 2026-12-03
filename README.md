@@ -37,14 +37,15 @@ GigaChat. Все провайдеры работают **внутри одног
   провайдерами до первого байта ответа; `arena-ai` — fallback-цепочка
   Arena → Qwen Max → DeepSeek Chat (ToS/аккаунт risk). Arena выключена по
   умолчанию и включается только локальным opt-in; при запросах с `tools`
-  провайдеры с `supports_tools: false` пропускаются.
+  провайдеры с `supports_tools: false` (Arena) пропускаются, а демо-провайдер
+  остаётся доступен и сам вычищает `tools` из payload.
 - Аутентификация клиентов по API-ключу (`Bearer` или `X-API-Key`).
 - Лимиты: общий RPM, RPM на клиента, суточная квота, RPM/сутки и concurrency
   на каждого провайдера, очередь и circuit breaker.
 - `429` с `Retry-After` и стандартными `X-RateLimit-*` заголовками.
 - Health/readiness и админ-статистика без утечки ключей.
-- Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm` сама
-  забирает токены из localStorage/cookies в `secrets/tokens.json`.
+- Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
+  забирает токены/cookies из localStorage в `secrets/tokens.json`.
 - `freeproxy-setup` подключает OpenCode, Codex и Continue (и печатает шаги для
   Cline/Roo/Cursor), не записывая API-ключи в конфиги.
 - JSON-логи с `X-Request-ID`, без логирования промптов и секретов.
@@ -145,7 +146,7 @@ uv run freeproxy-auth status
 ```
 
 Удалить сохранённые креденшелы можно командой
-`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|giga|all>` (см.
+`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|arena|giga|all>` (см.
 [docs/auth.md](docs/auth.md#7-отзыв-доступа-и-очистка)).
 
 ### 4. Настройте и запустите прокси
@@ -594,7 +595,7 @@ Retry-After: 60          # только при 429/503
 | `GET` | `/admin/status` | admin | состояние провайдеров |
 | `GET` | `/admin/stats` | admin | счётчики |
 | `GET` | `/admin/limits` | admin | использование лимитов |
-| `GET` | `/admin/auth` | admin | статус трёх захваченных токенов |
+| `GET` | `/admin/auth` | admin | статус захваченных токенов/cookies (`glm`, `qwen`, `deepseek`, `arena`) |
 | `POST` | `/admin/auth/export` | admin | повторный экспорт auth-файлов |
 | `POST` | `/admin/providers/{id}/reset` | admin | сброс breaker/лимитов |
 
@@ -749,7 +750,7 @@ upstream-ключей. GigaChat — официальный API, поэтому �
 ```bash
 cp .env.example .env
 # отредактируйте .env
-uv run freeproxy-auth login all   # токены попадут в secrets/tokens.json
+uv run freeproxy-auth login all   # токены/cookies попадут в secrets/tokens.json
 docker compose up --build -d
 docker compose logs -f gateway
 ```
@@ -761,6 +762,13 @@ Compose монтирует `./secrets` в контейнер: веб-прова�
 используете внешний `tokens.sqlite` для GLM, положите его в `secrets/` и задайте
 `FP_GLM_TOKENS_DB`. Прокси слушает только `127.0.0.1:8080`; не меняйте это без
 reverse proxy и TLS/аутентификации.
+
+Arena в `config/providers.docker.json` выключена (`"enabled": false`). Не
+включайте её в Docker по умолчанию: в контейнере нет видимого Chrome, а
+Cloudflare/reCAPTCHA требует ручного прохождения, поэтому headless-запросы
+скорее всего получат challenge. Docker-путь не рекомендуется для Arena;
+локальный opt-in с видимым браузером описан в
+[docs/providers/arena-experimental.md](docs/providers/arena-experimental.md#локальный-opt-in).
 
 ## Разработка
 
@@ -894,7 +902,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 
 ## Документация
 
-- [docs/auth.md](docs/auth.md) — вход в браузере, захват трёх токенов и экспорт.
+- [docs/auth.md](docs/auth.md) — вход в браузере, захват токенов/cookies и экспорт.
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
 - [docs/providers.md](docs/providers.md) — запуск и настройка четырёх upstream'ов.

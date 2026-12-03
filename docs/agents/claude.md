@@ -90,6 +90,9 @@ Claude Code не устанавливались в среде проверки.
 - `arena-ai` — Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat.
   Arena experimental (ToS/аккаунт risk), `tools: false`.
 
+Arena в цепочках `auto`/`fast`/`coding` — local opt-in. Пока она выключена,
+эти alias'ы идут в GLM/Qwen/DeepSeek, а `arena-ai` начинается с Qwen.
+
 Namespaced ID, например `deepseek/deepseek-reasoner`, обходят alias-fallback.
 Точный синтаксис сопоставления задаёт сам мост.
 

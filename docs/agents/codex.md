@@ -89,6 +89,9 @@ npx -y @openai/codex@0.80.0 exec --skip-git-repo-check \
 - `arena-ai` — Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat.
   Arena experimental (ToS/аккаунт risk), `tools: false`.
 
+Arena в цепочках `auto`/`fast`/`coding` — local opt-in. Пока она выключена,
+эти alias'ы идут в GLM/Qwen/DeepSeek, а `arena-ai` начинается с Qwen.
+
 Namespaced ID, например `glm/glm-4.7`, `qwen/qwen3.7-plus` и
 `deepseek/deepseek-chat`, шлюз тоже принимает. Они обходят alias-fallback.
 

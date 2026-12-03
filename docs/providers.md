@@ -23,7 +23,7 @@ uv run freeproxy
 ```
 
 `freeproxy-auth` открывает обычный Chrome, ждёт вашего входа и **Enter** как
-подтверждения, затем сохраняет токены в `secrets/tokens.json`. Подробно:
+подтверждения, затем сохраняет токены/cookies в `secrets/tokens.json`. Подробно:
 [auth.md](auth.md).
 
 ## Модели и alias'ы
@@ -411,6 +411,9 @@ ToS запрещают автоматизированный доступ. В э�
 Локальный opt-in — через gitignored `config/providers.local.json`
 (`FP_PROVIDERS_FILE`); подробности в
 [providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in).
+При `tools`/`tool_choice` Arena исключается из target'ов и не выбирается даже
+после opt-in; демо-провайдер tools принимает и вычищает сам. `/health` и
+`/readyz` Arena проверяют только наличие cookies, без проверки валидности.
 
 - [providers/arena-experimental.md](providers/arena-experimental.md) — запуск,
   ограничения и предупреждение о ToS.

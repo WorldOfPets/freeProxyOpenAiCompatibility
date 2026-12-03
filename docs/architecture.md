@@ -9,9 +9,12 @@
 - DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim;
 - GigaChat: OAuth-токен и проброс OpenAI-compatible JSON/SSE без разбора.
 
-Дополнительно в форке есть экспериментальный браузерный провайдер Arena.ai
-(включается через `enabled` в конфиге, нарушает ToS): cookie-сессия,
-`page.evaluate(fetch)`, парсер Vercel AI SDK.
+Дополнительно в форке есть экспериментальный браузерный провайдер Arena.ai:
+в общих конфигах он выключен (`enabled: false`) и включается только локальным
+opt-in (`config/providers.local.json`); нарушает ToS. Cookie-сессия,
+`page.evaluate(fetch)`, парсер Vercel AI SDK. Запросы с `tools` в Arena не
+маршрутизируются: gateway исключает провайдеров с `supports_tools: false`,
+кроме демо-провайдера, который вычищает tools сам.
 
 Внешние bridge-процессы, Node.js и Go в runtime не используются. Стабильный
 контракт (OpenAI Chat Completions) остаётся прежним, а хрупкая часть изолирована
@@ -119,7 +122,7 @@ Fallback возможен только **до** отправки первого 
 
 `config/providers.json` — единственный реестр провайдеров. Он загружается один
 раз при старте. Чтобы применить изменения, перезапустите шлюз. Провайдер с
-native-полем (`"native": "deepseek"`, `"giga"`, `"qwen"`, `"glm"`)
+native-полем (`"native": "deepseek"`, `"giga"`, `"qwen"`, `"glm"`, `"arena"`)
 обслуживается внутри процесса; для него `base_url` — синтетический хост
 (`http://deepseek.native`, `http://giga.native`), а не сетевой адрес.
 
@@ -148,6 +151,8 @@ JSON: используются `${ENV_VAR}` / `${ENV_VAR:-default}`. При от
 - Все провайдеры работают внутри процесса; портов `3001/3264/9655` больше нет.
 - Для Docker используйте `config/providers.docker.json` и mount `./secrets`
   (writable: GLM consumes device tokens); образ содержит Chromium для Qwen.
+  Arena в Docker-конфиге выключена: без видимого Chrome Cloudflare/reCAPTCHA
+  блокирует запросы, поэтому Docker не рекомендуется для её opt-in.
   См. `docker-compose.yml`.
 - Для удалённого доступа ставьте reverse proxy с TLS и отдельной
   аутентификацией; не открывайте порт шлюза напрямую.

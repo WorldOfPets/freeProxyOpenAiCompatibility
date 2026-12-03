@@ -60,7 +60,7 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/status
 токен провайдера. Без него сервис не стартует при
 `FP_ALLOW_ANONYMOUS=false`. Для локальной проверки можно либо задать
 `FP_API_KEYS=<длинный-ключ>`, либо поставить `FP_ALLOW_ANONYMOUS=true`.
-Наличие одного, двух или трёх провайдерских токенов на это не влияет: сервис
+Наличие одного или нескольких провайдерских токенов на это не влияет: сервис
 работает и с одним провайдером, `/readyz` станет `200`, если хотя бы один
 провайдер здоров.
 
@@ -244,6 +244,25 @@ Upstream вернул `200`, но не JSON (или сломанный JSON). С
   Провайдер различает истечение сессии (`unauthorized` / `Token has expired`)
   и отдаёт `401 upstream_auth_error` с подсказкой про повторный вход; для
   клиента шлюза это по-прежнему `503`.
+- Arena: `401`/`403` — истекли cookies или сработал Cloudflare/reCAPTCHA.
+  Повторите `uv run freeproxy-auth login arena`, для запросов держите
+  `FP_ARENA_HEADLESS=false` и пройдите challenge вручную. `404 model_not_found`
+  (модели нет в каталоге) до первого байта фолбэкается на следующий target,
+  поэтому `arena-ai` уходит в Qwen/DeepSeek.
+
+### Arena
+
+- Провайдер экспериментальный и по умолчанию выключен; включается только через
+  gitignored `config/providers.local.json` + `FP_PROVIDERS_FILE`. Пока Arena
+  выключена, `arena-ai` начинается с Qwen.
+- `freeproxy-doctor` предупреждает, если Arena включена при
+  `FP_ARENA_HEADLESS=true`: headless-Chrome часто получает Cloudflare challenge.
+- `/health` и `/readyz` для Arena проверяют только наличие cookies
+  `arena-auth-prod-v1.*`, а не их валидность; просроченные cookies дают `401`
+  уже на запросе.
+- Тишина в SSE дольше 90 секунд обрывает стрим с
+  `503 upstream_unavailable`; пустой/HTML-ответ `200` приходит как SSE-событие
+  `error`, а не как успешный пустой ответ.
 
 ## GigaChat
 
@@ -348,8 +367,9 @@ $env:FREEPROXY_API_KEY
 
 ### Модель отвечает, но tools не работают
 
-- Все провайдеры используют нативный prompt-shim для tools; сломанный JSON
-  возвращается как `malformed_tool_call`, а не как текст ответа.
+- Нативные провайдеры используют prompt-shim для tools; сломанный JSON
+  возвращается как `malformed_tool_call`, а не как текст ответа. Arena — исключение:
+  при `tools` она не выбирается; демо-провайдер вычищает tools из payload.
   Попробуйте `coding`/`qwen-coder`/`deepseek-chat`.
 - В OpenCode у модели должно быть `"tools": true`.
 
@@ -386,6 +406,9 @@ upstream (все три проекта обычно отправляют его)
 - Все провайдеры нативные; `127.0.0.1:3001/3264/9655` больше не нужны.
 - `config/providers.docker.json` использует синтетические хосты
   `glm.native`, `qwen.native`, `deepseek.native`.
+- Arena в Docker-конфиге выключена (`"enabled": false`). Не включайте её в
+  контейнере по умолчанию: без видимого Chrome Cloudflare/reCAPTCHA, скорее
+  всего, заблокирует запросы; local opt-in рассчитан на видимый браузер.
 - Образ содержит Chromium для Qwen; `secrets/` монтируется writable, потому что
   GLM удаляет израсходованные device-токены из `tokens.sqlite`; `.env` читается
   compose, а не образом.
