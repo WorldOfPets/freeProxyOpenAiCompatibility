@@ -28,11 +28,10 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 остаётся за `freeproxy-setup --agent opencode`. Ниже — ручная
 настройка и объяснение полей.
 
-Сам шлюз можно поднять без ручного ввода команд: `Запустить_шлюз.cmd` на
-Windows или `./start-gateway.sh` на Linux/macOS. Оба лаунчера работают из корня
-репозитория, включают демо-режим без ключа (5 анонимных запросов в сутки через
-отдельный `FP_ANONYMOUS_DAILY_REQUESTS`) и запускают `uv run freeproxy`
-(fallback — `python3 -m freeproxy`).
+Для демо без ключа есть отдельные лаунчеры: `Запустить_демо.cmd` на Windows или
+`./start-demo.sh` на Linux/macOS. Они явно включают демо-режим, слушают только
+`127.0.0.1` и ставят `FP_ANONYMOUS_DAILY_REQUESTS=5`; явные значения из `.env`
+не переопределяются. Обычный запуск — `uv run freeproxy`.
 
 Инструкция рассчитана на **OpenCode V2** (конфигурация `opencode.jsonc`,
 провайдеры в `providers`, модели в `models`). Для V1 используйте
@@ -216,9 +215,10 @@ alias автоматически уйдёт в GLM 4.7 или DeepSeek Chat. В 
 
 ### Демо без авторизации
 
-В примере конфига есть отдельный провайдер `freeproxy-demo`. Он появляется в
-`/models` как `FreeProxyAPI Demo (no auth)` → `pollinations-demo` и работает,
-только если шлюз запущен с `FP_DEMO_PROVIDER=true`. Браузерный вход и ключ upstream
+В [`examples/opencode.demo.jsonc`](../examples/opencode.demo.jsonc) есть отдельный
+провайдер `freeproxy-demo`. Он появляется в `/models` как
+`FreeProxyAPI Demo (no auth)` → `pollinations-demo` и работает, только если шлюз
+запущен с `FP_DEMO_PROVIDER=true`. Браузерный вход и ключ upstream
 не нужны: шлюз пропускает такие запросы анонимно. Это публичный best-effort
 сервис без SLA: промпты могут логироваться третьей стороной, поэтому модель
 предназначена только для короткой проверки установки.
@@ -231,9 +231,10 @@ alias автоматически уйдёт в GLM 4.7 или DeepSeek Chat. В 
 размер промпта. Обычный `examples/opencode.jsonc` сохраняет штатного агента
 `build` для реальной работы с кодом.
 
-Анонимный клиент без ключа получает 5 запросов в сутки
-(`FP_ANONYMOUS_DAILY_REQUESTS=5`). Это отдельная настройка: клиенты с ключом
-сохраняют обычную квоту `FP_CLIENT_DAILY_REQUESTS`. Помимо `pollinations-demo`,
+Демо-лаунчеры ставят `FP_ANONYMOUS_DAILY_REQUESTS=5`, поэтому анонимный клиент
+без ключа получает 5 запросов в сутки. Это отдельная настройка, её обычное
+значение по умолчанию — `1000`; клиенты с ключом сохраняют
+`FP_CLIENT_DAILY_REQUESTS`. Помимо `pollinations-demo`,
 в демо-конфиге есть `demo-glm`, `demo-qwen`, `demo-deepseek` и `demo-giga` —
 это **не настоящие модели этих сетей**, а демо-пункты, которые все отвечают
 через Pollinations. Настоящие GLM/Qwen/DeepSeek/GigaChat требуют авторизации

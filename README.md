@@ -47,6 +47,7 @@ GigaChat. Все провайдеры работают **внутри одног
 - JSON-логи с `X-Request-ID`, без логирования промптов и секретов.
 - Docker/Compose, smoke-скрипты, pytest-тесты, ruff.
 - Готовый конфиг OpenCode V2 в `examples/opencode.jsonc`.
+- Демо-конфиг OpenCode V2 без ключа в `examples/opencode.demo.jsonc`.
 - Пример мульти-агентной схемы OpenCode V2 в `examples/opencode-multi-agent.jsonc`.
 
 ## Архитектура
@@ -162,14 +163,9 @@ uv run freeproxy
 `scripts/run_upstreams.py` оставлен только как совместимый алиас и просто
 запускает `freeproxy`.
 
-Для запуска без набора команд используйте лаунчер из корня репозитория:
-
-- Windows: двойной клик по `Запустить_шлюз.cmd`;
-- Linux/macOS: `./start-gateway.sh` (или `sh start-gateway.sh`, если бит
-  исполнения не сохранился).
-
-Оба лаунчера просто вызывают `uv run freeproxy` из папки репозитория; если `uv`
-не установлен, shell-скрипт fallback'ится на `python3 -m freeproxy`.
+Для демо-проверки без ключа и без ручного ввода команд есть отдельные
+[демо-лаунчеры](#демо-провайдер-без-авторизации); обычный запуск оставляет
+демо-провайдера выключенным.
 
 Проверка:
 
@@ -410,7 +406,16 @@ Alias'ы из `config/providers.json`:
 
 ### Демо-провайдер без авторизации
 
-Для короткой проверки установки можно явно включить Pollinations Classic:
+Для короткой проверки установки есть отдельные демо-лаунчеры. Они включают
+Pollinations Classic, разрешают анонимные запросы и слушают только loopback:
+
+- Windows: двойной клик по `Запустить_демо.cmd`;
+- Linux/macOS: `./start-demo.sh` (или `sh start-demo.sh`).
+
+Лаунчеры не переопределяют явные значения из окружения или `.env`: если там
+указано `FP_DEMO_PROVIDER=false` или `FP_ALLOW_ANONYMOUS=false`, демо-режим не
+включится. Обычный запуск `uv run freeproxy` оставляет демо-провайдера
+выключенным; включить его вручную можно так:
 
 ```dotenv
 FP_DEMO_PROVIDER=true
@@ -425,18 +430,20 @@ alias `auto`. Локальный предохранитель шлюза для 
 только для короткой проверки. **Не отправляйте через демо секреты и персональные
 данные.**
 
-Анонимный клиент без ключа получает **5 запросов в сутки** на все модели
-(`FP_ANONYMOUS_DAILY_REQUESTS=5`). Это отдельная настройка: клиенты с ключом
-сохраняют обычную квоту `FP_CLIENT_DAILY_REQUESTS` (по умолчанию 1000).
+Демо-лаунчеры дополнительно ставят `FP_ANONYMOUS_DAILY_REQUESTS=5`: анонимный
+клиент без ключа получает **5 запросов в сутки** на все модели. Это отдельная
+настройка, её обычное значение по умолчанию — `1000`; клиенты с ключом сохраняют
+`FP_CLIENT_DAILY_REQUESTS` (по умолчанию 1000). При ручном запуске без лаунчера
+анонимная квота также остаётся `1000`, если не задать её явно.
 Перед отправкой в Pollinations шлюз автоматически
 убирает `tools` и обрезает длинные системные промпты/историю демо-запроса, чтобы
 не получать `413` от публичного API с лимитом 16 000 символов. Готовый конфиг OpenCode для демо —
 [`examples/opencode.demo.jsonc`](examples/opencode.demo.jsonc): скопируйте его в
 корень репозитория как `opencode.jsonc`, откройте папку в OpenCode и просто
 напишите сообщение — модель `freeproxy-demo/pollinations-demo` выбрана по
-умолчанию, а агент настроен на короткие ответы без инструментов. В обычном
-конфиге [`examples/opencode.jsonc`](examples/opencode.jsonc) демо также доступно
-через `/models` → `FreeProxyAPI Demo (no auth)`.
+умолчанию, а агент настроен на короткие ответы без инструментов. Обычные
+`opencode.jsonc` в корне и [`examples/opencode.jsonc`](examples/opencode.jsonc)
+демо-провайдера не содержат: он остаётся только в демо-конфиге.
 
 В демо-конфиге есть отдельные пункты `demo-glm`, `demo-qwen`, `demo-deepseek` и
 `demo-giga`. Это **не настоящие GLM/Qwen/DeepSeek/GigaChat**: все четыре
@@ -734,6 +741,7 @@ tests/                   # pytest + mock upstream transport
 scripts/                 # smoke, check_upstreams, run_upstreams
 config/                  # реестр провайдеров
 examples/opencode.jsonc  # готовый provider для OpenCode V2
+examples/opencode.demo.jsonc  # демо-конфиг без ключа (Pollinations)
 examples/opencode-multi-agent.jsonc  # primary + субагенты на разных моделях
 ```
 

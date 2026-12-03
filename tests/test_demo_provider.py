@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -104,6 +108,58 @@ async def test_demo_model_is_not_routable_without_opt_in(auth_headers) -> None:
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "model_not_found"
+
+
+@pytest.mark.asyncio
+async def test_models_endpoint_hides_demo_until_opt_in(auth_headers) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"discovery must not be requested: {request.url}")
+
+    async with gateway(make_settings(), _load_registry(), handler) as (_app, client):
+        disabled = await client.get("/v1/models", headers=auth_headers)
+    async with gateway(make_settings(), _load_registry(FP_DEMO_PROVIDER="true"), handler) as (
+        _app,
+        client,
+    ):
+        enabled = await client.get("/v1/models", headers=auth_headers)
+
+    assert disabled.status_code == 200
+    assert enabled.status_code == 200
+    disabled_ids = {item["id"] for item in disabled.json()["data"]}
+    enabled_ids = {item["id"] for item in enabled.json()["data"]}
+    assert "pollinations/openai-fast" not in disabled_ids
+    assert "pollinations/openai-fast" in enabled_ids
+
+
+@pytest.mark.asyncio
+async def test_disabled_demo_is_not_contacted_for_discovery() -> None:
+    requested: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request)
+        return httpx.Response(200, json={"data": [{"id": "openai-fast"}]})
+
+    config = _demo_config()
+    config.providers[0].enabled = False
+    async with gateway(make_settings(), config, handler, start_discovery=True):
+        await asyncio.sleep(0.05)
+
+    assert requested == []
+
+
+@pytest.mark.asyncio
+async def test_enabled_provider_is_contacted_for_discovery() -> None:
+    discovered = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/models"
+        discovered.set()
+        return httpx.Response(200, json={"data": [{"id": "openai-fast"}]})
+
+    async with gateway(make_settings(), _demo_config(), handler, start_discovery=True):
+        await asyncio.wait_for(discovered.wait(), timeout=1)
+
+    assert discovered.is_set()
 
 
 @pytest.mark.asyncio
@@ -336,17 +392,141 @@ def test_anonymous_mode_rejects_non_loopback_host() -> None:
 
 
 def test_demo_launchers_use_loopback_and_separate_anonymous_quota() -> None:
-    cmd = (ROOT / "Запустить_шлюз.cmd").read_text(encoding="utf-8")
-    shell = (ROOT / "start-gateway.sh").read_text(encoding="utf-8")
+    cmd = (ROOT / "Запустить_демо.cmd").read_text(encoding="utf-8")
+    shell = (ROOT / "start-demo.sh").read_text(encoding="utf-8")
 
     for script in (cmd, shell):
         assert "FP_HOST=127.0.0.1" in script or "FP_HOST:=127.0.0.1" in script
         assert "0.0.0.0" not in script
         assert (
-            "FP_ANONYMOUS_DAILY_REQUESTS=5" in script or "FP_ANONYMOUS_DAILY_REQUESTS:=5" in script
+            "FP_ANONYMOUS_DAILY_REQUESTS=5" in script
+            or "FP_ANONYMOUS_DAILY_REQUESTS:=5" in script
+            or "FP_ANONYMOUS_DAILY_REQUESTS 5" in script
         )
         assert "FP_CLIENT_DAILY_REQUESTS=5" not in script
         assert "FP_CLIENT_DAILY_REQUESTS:=5" not in script
+
+    # The Windows launcher must only set demo flags when neither the process
+    # environment nor .env already defines them.
+    assert 'if defined %~1 set "FP_DEFAULT_FOUND=1"' in cmd
+    assert 'findstr /R /C:"^[ ]*%~1[ ]*=" ".env"' in cmd
+    assert 'set "FP_ALLOW_ANONYMOUS=true"' not in cmd
+    # The shell launcher must treat explicit .env values as authoritative.
+    assert "env_has()" in shell
+    assert 'grep -Eq "^[[:space:]]*$1[[:space:]]*=" .env' in shell
+    assert ': "${FP_DEMO_PROVIDER:=true}"' not in shell
+
+
+def _fake_uv(tmp_path: Path) -> Path:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        (bin_dir / "uv.cmd").write_text(
+            "@echo off\r\n"
+            "echo UV_FP_DEMO_PROVIDER=%FP_DEMO_PROVIDER%\r\n"
+            "echo UV_FP_ALLOW_ANONYMOUS=%FP_ALLOW_ANONYMOUS%\r\n"
+            "echo UV_FP_ANONYMOUS_DAILY_REQUESTS=%FP_ANONYMOUS_DAILY_REQUESTS%\r\n",
+            encoding="utf-8",
+        )
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/usr/bin/env sh\n"
+        "echo UV_FP_DEMO_PROVIDER=$FP_DEMO_PROVIDER\n"
+        "echo UV_FP_ALLOW_ANONYMOUS=$FP_ALLOW_ANONYMOUS\n"
+        "echo UV_FP_ANONYMOUS_DAILY_REQUESTS=$FP_ANONYMOUS_DAILY_REQUESTS\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    return bin_dir
+
+
+def _launcher_output(stdout: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if line.startswith("UV_"):
+            name, _, value = line.partition("=")
+            values[name] = value
+    return values
+
+
+@pytest.mark.parametrize("launcher", ["start-demo.sh", "Запустить_демо.cmd"])
+def test_demo_launcher_honors_dotenv_false(tmp_path: Path, launcher: str) -> None:
+    if launcher.endswith(".sh") and os.name == "nt":
+        pytest.skip("POSIX launcher is covered on Linux/macOS")
+    if launcher.endswith(".cmd") and os.name != "nt":
+        pytest.skip("Windows launcher is covered on Windows")
+
+    shutil.copy2(ROOT / launcher, tmp_path / launcher)
+    (tmp_path / ".env").write_text("FP_DEMO_PROVIDER=false\n", encoding="utf-8")
+    bin_dir = _fake_uv(tmp_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FP_")}
+    env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+
+    if launcher.endswith(".sh"):
+        command = ["sh", str(tmp_path / launcher)]
+    else:
+        command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", str(tmp_path / launcher)]
+    proc = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    values = _launcher_output(proc.stdout)
+    # The launcher leaves the process variable unset; the gateway then reads
+    # the explicit `false` from .env. What matters is that demo was not forced.
+    assert values["UV_FP_DEMO_PROVIDER"] == ""
+    assert values["UV_FP_ALLOW_ANONYMOUS"] == ""
+    assert values["UV_FP_ANONYMOUS_DAILY_REQUESTS"] == ""
+
+
+@pytest.mark.parametrize("launcher", ["start-demo.sh", "Запустить_демо.cmd"])
+def test_demo_launcher_keeps_explicit_anonymous_false_from_dotenv(
+    tmp_path: Path, launcher: str
+) -> None:
+    if launcher.endswith(".sh") and os.name == "nt":
+        pytest.skip("POSIX launcher is covered on Linux/macOS")
+    if launcher.endswith(".cmd") and os.name != "nt":
+        pytest.skip("Windows launcher is covered on Windows")
+
+    shutil.copy2(ROOT / launcher, tmp_path / launcher)
+    (tmp_path / ".env").write_text("FP_ALLOW_ANONYMOUS=false\n", encoding="utf-8")
+    bin_dir = _fake_uv(tmp_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FP_")}
+    env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+
+    if launcher.endswith(".sh"):
+        command = ["sh", str(tmp_path / launcher)]
+    else:
+        command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", str(tmp_path / launcher)]
+    proc = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    values = _launcher_output(proc.stdout)
+    assert values["UV_FP_DEMO_PROVIDER"] == "true"
+    # Explicit `.env` values are not exported into the launcher process; they
+    # must simply win over the launcher's default when Settings loads .env.
+    assert values["UV_FP_ALLOW_ANONYMOUS"] == ""
+    assert values["UV_FP_ANONYMOUS_DAILY_REQUESTS"] == "5"
 
 
 def _write_doctor_setup(tmp_path: Path, *, demo_opt_in: bool = False) -> None:

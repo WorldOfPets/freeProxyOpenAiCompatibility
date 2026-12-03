@@ -396,6 +396,32 @@ def test_opencode_configs_keep_existing_models(config_name: str) -> None:
     assert prefixes & {"glm", "qwen", "deepseek"}
 
 
+def test_root_opencode_config_is_not_a_demo_config() -> None:
+    config = _load_jsonc(REPO_ROOT / "opencode.jsonc")
+
+    assert config["model"] == "freeproxy/auto"
+    providers = config["providers"]  # type: ignore[index]
+    assert "freeproxy" in providers
+    assert "freeproxy-demo" not in providers
+
+
+def test_demo_opencode_config_is_examples_only() -> None:
+    config = _load_jsonc(REPO_ROOT / "examples" / "opencode.demo.jsonc")
+
+    assert config["model"] == "freeproxy-demo/pollinations-demo"
+    assert config["default_agent"] == "demo"
+    providers = config["providers"]  # type: ignore[index]
+    demo = providers["freeproxy-demo"]
+    assert {
+        "pollinations-demo",
+        "demo-glm",
+        "demo-qwen",
+        "demo-deepseek",
+        "demo-giga",
+    } <= set(demo["models"])
+    assert all(model["modelID"] == "pollinations/openai-fast" for model in demo["models"].values())
+
+
 @pytest.mark.parametrize("config_name", ["opencode.jsonc", "examples/opencode.jsonc"])
 def test_opencode_configs_use_env_key_only(config_name: str) -> None:
     path = REPO_ROOT / config_name
