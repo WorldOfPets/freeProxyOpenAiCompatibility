@@ -167,6 +167,66 @@ X-Accel-Buffering: no
 `X-FreeProxy-Fallback: true` означает, что первый кандидат alias'а не сработал
 и ответ пришёл от следующего.
 
+## `POST /v1/responses`
+
+Stateless-совместимость с OpenAI Responses API. Используется современным Codex
+CLI (`wire_api = "responses"`). Шлюз преобразует запрос в chat completions,
+прогоняет через обычный routing/лимиты/retry и переводит ответ обратно в
+формат Responses. Поддерживаются JSON и SSE (`stream: true`).
+
+Минимальный запрос:
+
+```json
+{
+  "model": "auto",
+  "input": "Привет!"
+}
+```
+
+Поля:
+
+| Поле | Тип | Описание |
+|---|---|---|
+| `model` | string | alias или `provider/model`; по умолчанию `auto` |
+| `input` | string \| array | строка или массив items (`message`, `function_call`, `function_call_output`, `custom_tool_call`, `custom_tool_call_output`, `reasoning`) |
+| `instructions` | string | добавляется как ведущее system-сообщение |
+| `stream` | bool | `true` → SSE с событиями Responses |
+| `max_output_tokens` | int | маппится в `max_tokens`; не больше `FP_MAX_OUTPUT_TOKENS` |
+| `temperature`, `top_p` | number | пробрасываются |
+| `tools` | array | `function` и `custom` конвертируются в chat tools |
+| `tool_choice` | string \| object | `auto`/`none`/`required` или конкретная функция |
+| `text.format` | object | `json_schema`/`json_object` → `response_format` |
+
+Ответ — объект `response` (`object: "response"`, `status: "completed"`,
+`output[]` с `message`/`function_call`/`custom_tool_call`, `usage` с
+`input_tokens`/`output_tokens`/`total_tokens`).
+
+При `stream: true` шлюз отдаёт последовательность событий с монотонным
+`sequence_number`: `response.created`, `response.output_item.added`,
+`response.output_text.delta`, `response.output_text.done`,
+`response.output_item.done` (включая `function_call` и `custom_tool_call`) и
+терминальное `response.completed`. При ошибке апстрима отдаются событие
+`error` (flat-поля `code`/`message`/`param` плюс вложенный `error` для старых
+клиентов) и терминальное `response.failed` с `response.error`; после ошибки
+`response.completed` не отправляется.
+
+Поле `include` считается advisory: `reasoning.encrypted_content` и другие
+неизвестные значения принимаются и игнорируются — шлюз не производит и не
+хранит encrypted reasoning.
+
+### Ограничения stateless-режима
+
+Не поддерживаются и возвращают `400` с понятным `code`:
+
+- `store: true`, `previous_response_id`, `conversation`, `background` —
+  серверное состояние (`unsupported_store`, `unsupported_previous_response_id`,
+  …);
+- image/audio/file input (`unsupported_image_input`, …);
+- встроенные/серверные инструменты, кроме `function`/`custom`
+  (`unsupported_tool_type`).
+
+Всю историю передавайте в `input` (полный stateless-конверт).
+
 ## `GET /v1/models`
 
 ```bash
@@ -344,7 +404,10 @@ for chunk in client.chat.completions.create(
 
 ## Не поддерживается
 
-- Anthropic Messages `/v1/messages` и OpenAI Responses `/v1/responses`
-  (используйте `/v1/chat/completions`).
+- Anthropic Messages `/v1/messages` (используйте `/v1/chat/completions` или
+  `/v1/responses`).
+- Stateful-возможности Responses API (`store`, `previous_response_id`,
+  `conversation`, `background`) и встроенные инструменты — шлюз stateless,
+  обслуживает только подмножество `/v1/responses`.
 - Qwen image/video endpoints — они остаются на Qwen-прокси.
 - Эмбеддинги, аудио, батчи.

@@ -18,6 +18,7 @@ class SetupContext:
     force: bool = False
     dry_run: bool = False
     print_only: bool = False
+    wire_api: str = "responses"
 
 
 @dataclass(slots=True)

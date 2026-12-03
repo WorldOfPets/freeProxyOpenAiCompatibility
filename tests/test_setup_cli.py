@@ -15,6 +15,7 @@ from freeproxy.setup.agents.codex import (
     codex_version_warning,
     detect_codex_version,
     parse_codex_version,
+    select_wire_api,
 )
 from freeproxy.setup.verify import VerifyResult, verify_gateway
 
@@ -113,7 +114,7 @@ def test_codex_create_full_config(tmp_path: Path, home: Path):
     data = tomllib.loads(target.read_text(encoding="utf-8"))
     provider = data["model_providers"]["freeproxy"]
     assert provider["env_key"] == "FREEPROXY_API_KEY"
-    assert provider["wire_api"] == "chat"
+    assert provider["wire_api"] == "responses"
     assert provider["base_url"] == "http://127.0.0.1:8080/v1"
     assert data["profiles"]["freeproxy"]["model"] == "coding"
 
@@ -423,7 +424,7 @@ def test_codex_dotted_keys_are_detected_as_noop(
         'model_providers.freeproxy.name = "FreeProxyAPI"\n'
         'model_providers.freeproxy.base_url = "http://127.0.0.1:8080/v1"\n'
         'model_providers.freeproxy.env_key = "FREEPROXY_API_KEY"\n'
-        'model_providers.freeproxy.wire_api = "chat"\n'
+        'model_providers.freeproxy.wire_api = "responses"\n'
         '[profiles.freeproxy]\nmodel = "coding"\nmodel_provider = "freeproxy"\n'
     )
     target.write_text(original, encoding="utf-8")
@@ -657,26 +658,43 @@ def test_parse_codex_version(output, expected):
 
 
 @pytest.mark.parametrize(
-    ("version", "fragment"),
+    ("version", "expected"),
     [
-        ((0, 80, 0), None),
-        ((0, 80, 9), None),
-        ((0, 81, 0), "deprecates wire_api"),
-        ((0, 83, 2), "deprecates wire_api"),
-        ((0, 84, 0), "removed wire_api"),
-        ((0, 172, 0), "removed wire_api"),
-        ((1, 0, 0), "removed wire_api"),
-        (None, None),
+        ((0, 80, 0), "chat"),
+        ((0, 80, 9), "chat"),
+        ((0, 81, 0), "responses"),
+        ((0, 83, 2), "responses"),
+        ((0, 84, 0), "responses"),
+        ((0, 172, 0), "responses"),
+        ((1, 0, 0), "responses"),
+        (None, "responses"),
     ],
 )
-def test_codex_version_warning_classification(version, fragment):
+def test_select_wire_api(version, expected):
+    assert select_wire_api(version) == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "warns"),
+    [
+        ((0, 80, 0), True),
+        ((0, 80, 9), True),
+        ((0, 81, 0), False),
+        ((0, 83, 2), False),
+        ((0, 84, 0), False),
+        ((0, 172, 0), False),
+        ((1, 0, 0), False),
+        (None, False),
+    ],
+)
+def test_codex_version_warning_classification(version, warns):
     warning = codex_version_warning(version)
-    if fragment is None:
+    if not warns:
         assert warning is None
-    else:
-        assert warning is not None
-        assert fragment in warning
-        assert "npx -y @openai/codex@0.80.0" in warning
+        return
+    assert warning is not None
+    assert "predates the Responses API" in warning
+    assert 'wire_api = "chat"' in warning
 
 
 _CODEX_MODULE = "freeproxy.setup.agents.codex"
@@ -764,7 +782,7 @@ def test_detect_codex_version_parses_cli_output(
     assert calls[0][1]["text"] is True
 
 
-def test_codex_cli_warns_for_removed_chat_wire_api(
+def test_codex_cli_uses_responses_for_modern_version(
     tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     monkeypatch.setattr(
@@ -773,16 +791,30 @@ def test_codex_cli_warns_for_removed_chat_wire_api(
     target = tmp_path / "config.toml"
     assert cli.main(["--agent", "codex", "--path", str(target), "--no-verify"]) == 0
     out = capsys.readouterr().out
-    assert "warning: Codex CLI 0.172.0 removed wire_api" in out
-    assert "Responses->Chat bridge" in out
-    assert target.exists()
+    assert "warning:" not in out
+    data = tomllib.loads(target.read_text(encoding="utf-8"))
+    assert data["model_providers"]["freeproxy"]["wire_api"] == "responses"
 
 
-def test_codex_cli_silent_for_verified_version(
+def test_codex_cli_falls_back_to_chat_for_legacy_version(
     tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     monkeypatch.setattr(
         "freeproxy.setup.agents.codex.detect_codex_version", lambda **kwargs: (0, 80, 0)
+    )
+    target = tmp_path / "config.toml"
+    assert cli.main(["--agent", "codex", "--path", str(target), "--no-verify"]) == 0
+    out = capsys.readouterr().out
+    assert "warning: Codex CLI 0.80.0 predates the Responses API" in out
+    data = tomllib.loads(target.read_text(encoding="utf-8"))
+    assert data["model_providers"]["freeproxy"]["wire_api"] == "chat"
+
+
+def test_codex_cli_silent_for_modern_version(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(
+        "freeproxy.setup.agents.codex.detect_codex_version", lambda **kwargs: (0, 84, 0)
     )
     target = tmp_path / "config.toml"
     assert cli.main(["--agent", "codex", "--path", str(target), "--no-verify"]) == 0
@@ -793,7 +825,6 @@ def test_codex_generated_config_has_version_header(tmp_path: Path, home: Path):
     target = tmp_path / "config.toml"
     assert cli.main(["--agent", "codex", "--path", str(target), "--no-verify"]) == 0
     text = target.read_text(encoding="utf-8")
-    assert "Requires Codex CLI with chat/completions support" in text
-    assert "verified with 0.80.0" in text
-    assert "Codex >= 0.84" in text
-    assert "Responses->Chat bridge" in text
+    assert 'wire_api = "responses"' in text
+    assert "OpenAI Responses API" in text
+    assert "/v1/responses" in text
