@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +19,9 @@ from freeproxy.native.arena import (
     ArenaBrowserCompletion,
     ArenaCatalog,
     ArenaModel,
+    ArenaService,
     ArenaStreamParser,
+    _retry_after,
     build_evaluation_payload,
     create_arena_app,
     parse_model_catalog,
@@ -93,16 +97,22 @@ class FakeCompletion:
         self.closed = True
 
 
+class UnavailableCatalog(FakeCatalog):
+    async def models(self) -> None:
+        return None
+
+
 class FakeTransport:
-    def __init__(self) -> None:
+    def __init__(self, lines: list[str] | None = None) -> None:
         self.prompts: list[str] = []
         self.models: list[str] = []
+        self.lines = lines
         self.closed = False
 
     async def open_completion(self, prompt: str, model_id: str):
         self.prompts.append(prompt)
         self.models.append(model_id)
-        return FakeCompletion()
+        return FakeCompletion(self.lines)
 
     async def aclose(self) -> None:
         self.closed = True
@@ -123,6 +133,19 @@ def test_arena_parser_error_chunk():
     parser.handle_line('a3:{"message":"upstream boom"}')
     assert parser.error == "upstream boom"
     assert parser.finalize() == "error"
+
+
+def test_arena_retry_after_supports_numeric_and_http_date():
+    assert _retry_after("30") == 30
+    assert _retry_after(7.9) == 7
+    assert _retry_after(None) is None
+    assert _retry_after("0") is None
+    assert _retry_after("not-a-date") is None
+
+    retry_at = datetime.now(UTC) + timedelta(seconds=60)
+    parsed = _retry_after(format_datetime(retry_at, usegmt=True))
+    assert parsed is not None
+    assert 55 <= parsed <= 60
 
 
 def test_arena_parser_openai_chunk():
@@ -273,6 +296,75 @@ async def test_arena_native_stream(tmp_path):
     assert "hello " in response.text
     assert '"reasoning_content": "why"' in response.text
     assert "data: [DONE]" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["<html>Just a moment...</html>", ""],
+        ['a0:"   "', 'ad:{"finishReason":"stop"}'],
+    ],
+)
+async def test_arena_stream_empty_response_emits_error_event(tmp_path, lines):
+    service = ArenaService(_store(tmp_path), FakeTransport(), FakeCatalog())
+    payload = {"model": "model-one", "messages": [{"role": "user", "content": "hi"}]}
+    try:
+        body = b"".join(
+            [chunk async for chunk in service.stream_chat(payload, FakeCompletion(lines))]
+        )
+    finally:
+        await service.aclose()
+
+    assert b'"error"' in body
+    assert b"Arena returned an empty response" in body
+    assert b'"finish_reason": "stop"' not in body
+    assert b"data: [DONE]" in body
+
+
+@pytest.mark.asyncio
+async def test_arena_open_stream_requires_catalog_for_public_names(tmp_path):
+    service = ArenaService(_store(tmp_path), FakeTransport(), UnavailableCatalog())
+    with pytest.raises(NativeError) as exc_info:
+        await service.open_stream(
+            {"model": "model-one", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    await service.aclose()
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "upstream_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_arena_open_stream_accepts_uuid_without_catalog(tmp_path):
+    model_id = "12345678-1234-1234-1234-123456789abc"
+    transport = FakeTransport()
+    service = ArenaService(_store(tmp_path), transport, UnavailableCatalog())
+    completion = await service.open_stream(
+        {"model": model_id, "messages": [{"role": "user", "content": "hi"}]}
+    )
+    await completion.aclose()
+    await service.aclose()
+
+    assert transport.models == [model_id]
+
+
+@pytest.mark.asyncio
+async def test_arena_app_returns_503_when_catalog_unavailable(tmp_path):
+    app = create_arena_app(
+        _store(tmp_path),
+        transport=FakeTransport(),
+        catalog=UnavailableCatalog(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "model-one", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "upstream_unavailable"
 
 
 @pytest.mark.asyncio

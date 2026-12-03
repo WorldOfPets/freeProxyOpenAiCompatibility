@@ -34,6 +34,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore, has_arena_cookies
+from ..retry import parse_retry_after
 from .common import (
     NativeError,
     format_prompt,
@@ -883,10 +884,13 @@ class ArenaBrowserTransport:
 
 
 def _retry_after(raw: Any) -> int | None:
+    """Parse a browser ``Retry-After`` value (delta-seconds or HTTP-date)."""
+    if raw is None or isinstance(raw, bool):
+        return None
     try:
         value = int(float(str(raw).strip()))
     except (TypeError, ValueError):
-        return None
+        return parse_retry_after(str(raw))
     return value if value > 0 else None
 
 
@@ -937,19 +941,25 @@ class ArenaService:
 
     async def open_stream(self, payload: dict[str, Any]) -> ArenaCompletion:
         model = self._model(payload)
-        catalog_models = await self.catalog.models()
-        if (
-            catalog_models
-            and not _UUID_RE.fullmatch(model)
-            and not any(item.name == model for item in catalog_models)
-        ):
-            raise NativeError(
-                404,
-                f"Arena model '{model}' is not available in the public catalog",
-                "model_not_found",
-            )
+        if _UUID_RE.fullmatch(model):
+            model_id = model
+        else:
+            catalog_models = await self.catalog.models()
+            if catalog_models is None:
+                raise NativeError(
+                    503,
+                    "Arena model catalog is unavailable; retry later",
+                    "upstream_unavailable",
+                )
+            match = next((item for item in catalog_models if item.name == model), None)
+            if catalog_models and match is None:
+                raise NativeError(
+                    404,
+                    f"Arena model '{model}' is not available in the public catalog",
+                    "model_not_found",
+                )
+            model_id = match.id if match is not None else await self.catalog.model_id(model)
         prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
-        model_id = await self.catalog.model_id(model)
         return await self.transport.open_completion(prompt, model_id)
 
     async def _read(self, payload: dict[str, Any]) -> tuple[str, str, ArenaStreamParser]:
@@ -1015,6 +1025,10 @@ class ArenaService:
 
         content = parser.content
         reasoning = parser.reasoning
+        if not content.strip() and not reasoning.strip():
+            yield openai_error_event("Arena returned an empty response", "upstream_error")
+            yield b"data: [DONE]\n\n"
+            return
         finish_reason = parser.finalize()
         yield openai_chunk(
             response_id,
