@@ -45,19 +45,24 @@ if not defined FP_DEFAULT_FOUND set "%~1=%~2"
 exit /b
 
 :install_demo_config
-rem OpenCode reads opencode.jsonc from the project root. Keep the normal config
-rem as a backup and install the demo one for the "double-click -> /models" flow.
+rem OpenCode reads opencode.jsonc from the project root. Keep every config we
+rem replace under a numbered backup so edits between demo runs are never lost.
 if not exist "examples\opencode.demo.jsonc" (
     echo Demo OpenCode config not found: examples\opencode.demo.jsonc 1>&2
     exit /b 1
 )
 if not exist "opencode.jsonc" goto :copy_demo_config
-findstr /C:"freeproxy-demo" "opencode.jsonc" >nul 2>&1
+fc /B "examples\opencode.demo.jsonc" "opencode.jsonc" >nul 2>&1
 if not errorlevel 1 exit /b 0
-if not exist "opencode.jsonc.normal-backup" (
-    copy /Y "opencode.jsonc" "opencode.jsonc.normal-backup" >nul
-    echo Backed up the normal OpenCode config to opencode.jsonc.normal-backup
-)
+set /a FP_BACKUP_INDEX=1
+:find_backup
+if not exist "opencode.jsonc.normal-backup-%FP_BACKUP_INDEX%" goto :copy_backup
+set /a FP_BACKUP_INDEX+=1
+goto :find_backup
+:copy_backup
+copy /Y "opencode.jsonc" "opencode.jsonc.normal-backup-%FP_BACKUP_INDEX%" >nul
+if errorlevel 1 exit /b 1
+echo Backed up the current OpenCode config to opencode.jsonc.normal-backup-%FP_BACKUP_INDEX%
 :copy_demo_config
 copy /Y "examples\opencode.demo.jsonc" "opencode.jsonc" >nul
 if errorlevel 1 exit /b 1

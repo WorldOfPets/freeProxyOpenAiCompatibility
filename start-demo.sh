@@ -24,24 +24,31 @@ set_demo_default() {
     eval "export $name=\$value"
 }
 
-# OpenCode reads `opencode.jsonc` from the project root. Keep the normal config
-# as a backup and install the demo one so the `/models` list works after a
-# double-click / `./start-demo.sh` with no manual copying.
+# OpenCode reads `opencode.jsonc` from the project root. Keep every config we
+# replace under a numbered backup, so restoring/editing the normal config
+# between demo runs can never be silently overwritten.
 install_demo_config() {
     demo_config="examples/opencode.demo.jsonc"
     root_config="opencode.jsonc"
-    backup_config="opencode.jsonc.normal-backup"
 
     if [ ! -f "$demo_config" ]; then
         echo "Demo OpenCode config not found: $demo_config" >&2
         return 1
     fi
-    if [ -f "$root_config" ] && grep -q "freeproxy-demo" "$root_config"; then
+    # An exact comparison avoids mistaking a user config that merely mentions
+    # `freeproxy-demo` for the already-installed demo config.
+    if [ -f "$root_config" ] && cmp -s "$demo_config" "$root_config"; then
         return 0
     fi
-    if [ -f "$root_config" ] && [ ! -f "$backup_config" ]; then
+
+    if [ -f "$root_config" ]; then
+        index=1
+        while [ -e "opencode.jsonc.normal-backup-$index" ]; do
+            index=$((index + 1))
+        done
+        backup_config="opencode.jsonc.normal-backup-$index"
         cp "$root_config" "$backup_config"
-        echo "Backed up the normal OpenCode config to $backup_config"
+        echo "Backed up the current OpenCode config to $backup_config"
     fi
     cp "$demo_config" "$root_config"
     echo "Installed the demo OpenCode config as $root_config"

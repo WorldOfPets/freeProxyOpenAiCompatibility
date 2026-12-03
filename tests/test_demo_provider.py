@@ -406,7 +406,10 @@ def test_demo_launchers_use_loopback_and_separate_anonymous_quota() -> None:
         assert "FP_CLIENT_DAILY_REQUESTS=5" not in script
         assert "FP_CLIENT_DAILY_REQUESTS:=5" not in script
         assert "opencode.demo.jsonc" in script
-        assert "opencode.jsonc.normal-backup" in script
+        assert "opencode.jsonc.normal-backup-" in script
+
+    gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "opencode.jsonc.normal-backup-*" in gitignore
 
     # The Windows launcher must only set demo flags when neither the process
     # environment nor .env already defines them.
@@ -510,6 +513,7 @@ def test_demo_launcher_installs_and_restores_root_opencode_config(
     normal = tmp_path / "opencode.jsonc"
     shutil.copy2(ROOT / "examples" / "opencode.demo.jsonc", demo)
     shutil.copy2(ROOT / "opencode.jsonc", normal)
+    normal_original = normal.read_text(encoding="utf-8")
 
     bin_dir = _fake_uv(tmp_path)
     env = {k: v for k, v in os.environ.items() if not k.startswith("FP_")}
@@ -521,39 +525,41 @@ def test_demo_launcher_installs_and_restores_root_opencode_config(
         if launcher.endswith(".sh")
         else [os.environ.get("COMSPEC", "cmd.exe"), "/c", str(tmp_path / launcher)]
     )
-    proc = subprocess.run(
-        command,
-        cwd=tmp_path,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
 
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command,
+            cwd=tmp_path,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    proc = run()
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    backup = tmp_path / "opencode.jsonc.normal-backup"
-    assert "freeproxy-demo" in normal.read_text(encoding="utf-8")
-    assert backup.exists()
-    assert "freeproxy/auto" in backup.read_text(encoding="utf-8")
+    backups = sorted(tmp_path.glob("opencode.jsonc.normal-backup-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == normal_original
+    assert normal.read_bytes() == demo.read_bytes()
 
-    # Running again should not overwrite the preserved normal backup.
-    normal.write_text(
-        '{"model":"demo-again","providers":{"freeproxy-demo":{}}}\n', encoding="utf-8"
-    )
-    proc2 = subprocess.run(
-        command,
-        cwd=tmp_path,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert proc2.returncode == 0, proc2.stderr + proc2.stdout
-    assert "freeproxy/auto" in backup.read_text(encoding="utf-8")
+    # An exact match means another demo run must not create a new backup.
+    proc = run()
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert sorted(tmp_path.glob("opencode.jsonc.normal-backup-*")) == backups
+
+    # A freshly written normal config must be backed up before replacement.
+    normal_b = normal_original + "\n// user edit B\n"
+    normal.write_text(normal_b, encoding="utf-8")
+    proc = run()
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    backups = sorted(tmp_path.glob("opencode.jsonc.normal-backup-*"))
+    assert len(backups) == 2
+    assert backups[0].read_text(encoding="utf-8") == normal_original
+    assert backups[1].read_text(encoding="utf-8") == normal_b
+    assert normal.read_bytes() == demo.read_bytes()
 
 
 @pytest.mark.parametrize("launcher", ["start-demo.sh", "Запустить_демо.cmd"])
@@ -599,7 +605,7 @@ def test_demo_launcher_does_not_touch_opencode_config_when_demo_disabled(
 
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert normal.read_text(encoding="utf-8") == original
-    assert not (tmp_path / "opencode.jsonc.normal-backup").exists()
+    assert list(tmp_path.glob("opencode.jsonc.normal-backup-*")) == []
 
 
 @pytest.mark.parametrize("launcher", ["start-demo.sh", "Запустить_демо.cmd"])
