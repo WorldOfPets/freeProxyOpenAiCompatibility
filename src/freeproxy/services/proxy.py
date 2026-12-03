@@ -248,6 +248,18 @@ class ProxyService:
         requested_model = str(payload.get("model") or self.settings.default_alias)
         forced_provider = request.headers.get("x-freeproxy-provider")
         targets = self.router.resolve(requested_model, forced_provider)
+        tools = payload.get("tools")
+        if isinstance(tools, list) and tools:
+            targets = [
+                target
+                for target in targets
+                if self.runtimes[target.provider_id].config.supports_tools
+            ]
+            if not targets:
+                raise ProviderUnavailable(
+                    "No tool-capable provider is available for this request",
+                    provider="gateway",
+                )
         session_id = derive_session_id(identity_id, payload, request.headers, requested_model)
 
         try:

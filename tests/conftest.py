@@ -32,6 +32,7 @@ def make_provider(
     timeout_seconds: float = 30,
     max_retries: int = 0,
     session_header: bool = False,
+    supports_tools: bool = True,
 ) -> ProviderConfig:
     return ProviderConfig(
         id=provider_id,
@@ -49,6 +50,7 @@ def make_provider(
         timeout_seconds=timeout_seconds,
         max_retries=max_retries,
         session_header=session_header,
+        supports_tools=supports_tools,
     )
 
 

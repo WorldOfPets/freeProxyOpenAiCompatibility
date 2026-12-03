@@ -5,7 +5,16 @@ import json
 import httpx
 import pytest
 
-from .conftest import completion, gateway, json_body, make_config, make_settings
+from freeproxy.config import ProxyConfig
+
+from .conftest import (
+    completion,
+    gateway,
+    json_body,
+    make_config,
+    make_provider,
+    make_settings,
+)
 
 
 @pytest.mark.asyncio
@@ -295,6 +304,127 @@ async def test_deeply_nested_json_is_rejected_not_500(auth_headers):
         )
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "invalid_request_error"
+
+
+def _tools_config() -> ProxyConfig:
+    """GLM (tools) plus an Arena-like provider without tool support."""
+
+    base = make_config()
+    arena = make_provider(
+        "arena",
+        base_url="http://arena.test/v1",
+        prefix="arena",
+        models=["arena-model"],
+        default_model="arena-model",
+        auth_mode="none",
+        supports_tools=False,
+    )
+    return ProxyConfig(
+        providers=[*base.providers, arena],
+        aliases={
+            "auto": ["glm/glm-4.7", "arena/arena-model"],
+            "arena-ai": ["arena/arena-model"],
+        },
+    )
+
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Look something up",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+]
+
+
+@pytest.mark.asyncio
+async def test_tools_skip_provider_without_tool_support(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "glm.test":
+            return httpx.Response(500, text="glm exploded")
+        raise AssertionError("Arena must not be called for a request with tools")
+
+    payload = {
+        "model": "auto",
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": TOOLS,
+    }
+    async with gateway(make_settings(), _tools_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "provider_unavailable"
+    assert calls == ["glm.test"]
+
+
+@pytest.mark.asyncio
+async def test_tools_skip_non_tool_provider_and_fail_without_candidates(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected upstream call: {request.url}")
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": TOOLS,
+    }
+    async with gateway(make_settings(), _tools_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == "provider_unavailable"
+    assert error["message"] == "No tool-capable provider is available for this request"
+
+
+@pytest.mark.asyncio
+async def test_without_tools_arena_still_serves_requests(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "arena.test"
+        return completion(model="arena-model", content="from arena")
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+        # tool_choice alone is not a reason to filter providers.
+        "tool_choice": "auto",
+    }
+    async with gateway(make_settings(), _tools_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "from arena"
+    assert response.headers["x-freeproxy-provider"] == "arena"
+
+
+@pytest.mark.asyncio
+async def test_empty_tools_list_does_not_filter_providers(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "glm.test":
+            return httpx.Response(500, text="glm exploded")
+        assert request.url.host == "arena.test"
+        return completion(model="arena-model", content="fallback")
+
+    payload = {
+        "model": "auto",
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [],
+    }
+    async with gateway(make_settings(), _tools_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.headers["x-freeproxy-provider"] == "arena"
+    assert response.headers["x-freeproxy-fallback"] == "true"
+    assert calls == ["glm.test", "arena.test"]
 
 
 @pytest.mark.asyncio
