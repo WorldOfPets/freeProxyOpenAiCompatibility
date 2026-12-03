@@ -76,6 +76,7 @@ def _handler(
     health: int | None = 200,
     models: int = 200,
     expected_key: str | None = KEY,
+    anonymous: bool = False,
 ) -> Callable[[httpx.Request], httpx.Response]:
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/health":
@@ -83,7 +84,9 @@ def _handler(
                 raise httpx.ConnectError("connection refused")
             return httpx.Response(health, json={"status": "ok"})
         if request.url.path == "/v1/models":
-            if expected_key is not None:
+            if anonymous:
+                assert request.headers.get("Authorization") is None
+            elif expected_key is not None:
                 assert request.headers.get("Authorization") == f"Bearer {expected_key}"
             else:
                 assert request.headers.get("Authorization", "").startswith("Bearer ")
@@ -206,6 +209,187 @@ def test_existing_env_is_not_rewritten(
     assert not list(tmp_path.glob(".env.bak-*"))
 
 
+def test_existing_anonymous_env_stays_keyless(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    _serve(monkeypatch, _handler(anonymous=True))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = capsys.readouterr().out
+    assert "anonymous access accepted" in output
+    assert "auth      anonymous" in output
+
+
+def test_anonymous_env_rejected_by_gateway_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n",
+        encoding="utf-8",
+    )
+    _serve(monkeypatch, _handler(anonymous=True, models=401))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    assert "rejected anonymous access" in capsys.readouterr().err
+
+
+def test_anonymous_env_skips_opencode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n",
+        encoding="utf-8",
+    )
+    _serve(monkeypatch, _handler(anonymous=True))
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
+    monkeypatch.setattr(
+        up,
+        "launch_opencode",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("OpenCode must be skipped")),
+    )
+
+    code = up.main(["--opencode"])
+
+    assert code == 0
+    assert "OpenCode: skipped (anonymous gateway" in capsys.readouterr().out
+
+
+def test_existing_env_with_placeholder_key_is_repaired(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\n"
+        "FP_PORT=8080\n"
+        "FP_API_KEYS=replace-with-a-long-random-key-0123456789\n"
+        "FP_ADMIN_API_KEY=replace-with-an-admin-key-0123456789\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_text(encoding="utf-8")
+
+    plan = up.ensure_env(tmp_path)
+
+    assert plan.action == "repaired"
+    assert plan.client_key
+    assert "replace-with" not in plan.client_key
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_API_KEYS"] == plan.client_key
+    assert "replace-with" not in values["FP_ADMIN_API_KEY"]
+    backups = list(tmp_path.glob(".env.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == before
+    if os.name == "posix":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_existing_env_empty_key_is_repaired(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("FP_API_KEYS=\nFP_ALLOW_ANONYMOUS=false\n", encoding="utf-8")
+
+    plan = up.ensure_env(tmp_path)
+
+    assert plan.action == "repaired"
+    assert plan.client_key
+    assert f"FP_API_KEYS={plan.client_key}" in env_file.read_text(encoding="utf-8")
+
+
+def test_placeholder_is_dropped_when_a_real_key_exists(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_API_KEYS=replace-with-a-long-random-key-0123456789,{KEY}\n",
+        encoding="utf-8",
+    )
+
+    plan = up.ensure_env(tmp_path)
+
+    assert plan.action == "repaired"
+    assert plan.client_key == KEY
+    content = env_file.read_text(encoding="utf-8")
+    assert f"FP_API_KEYS={KEY}\n" in content
+    assert "replace-with" not in content
+
+
+def test_placeholder_key_is_repaired_in_dry_run(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("FP_API_KEYS=replace-with-a-long-random-key-0123456789\n", encoding="utf-8")
+    before = env_file.read_bytes()
+
+    plan = up.ensure_env(tmp_path, dry_run=True)
+
+    assert plan.action == "would-repair"
+    assert plan.client_key
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_up_refuses_public_key_from_process_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setenv("FP_API_KEYS", "replace-with-a-long-random-key-0123456789")
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    assert "public placeholder" in capsys.readouterr().err
+
+
+def test_up_repairs_placeholder_key_before_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\n"
+        "FP_PORT=8080\n"
+        "FP_API_KEYS=replace-with-a-long-random-key-0123456789\n"
+        "FP_ALLOW_ANONYMOUS=false\n",
+        encoding="utf-8",
+    )
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    content = env_file.read_text(encoding="utf-8")
+    assert "replace-with" not in content
+    assert list(tmp_path.glob(".env.bak-*"))
+    assert "missing or public keys replaced" in capsys.readouterr().out
+
+
 def test_existing_env_permissions_are_tightened(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -302,6 +486,16 @@ def test_missing_env_example_uses_fallback_template(tmp_path: Path) -> None:
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
     assert plan.client_key
     assert plan.client_key in content
+
+
+def test_env_example_ships_no_public_client_key() -> None:
+    root = Path(__file__).resolve().parents[1]
+    lines = [
+        line
+        for line in (root / ".env.example").read_text(encoding="utf-8").splitlines()
+        if line.startswith("FP_API_KEYS=")
+    ]
+    assert lines == ["FP_API_KEYS="]
 
 
 def test_secrets_never_appear_in_output(

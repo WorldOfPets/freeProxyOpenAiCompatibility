@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api import admin, chat, health, models
+from .api import admin, chat, health, models, responses
 from .config import ProviderConfig, ProxyConfig, Settings, load_proxy_config
 from .errors import ConfigurationError, ProxyError
 from .logging import configure_logging
@@ -385,6 +385,7 @@ def create_app(
 
     app.include_router(health.router)
     app.include_router(chat.router)
+    app.include_router(responses.router)
     app.include_router(models.router)
     app.include_router(admin.router)
 

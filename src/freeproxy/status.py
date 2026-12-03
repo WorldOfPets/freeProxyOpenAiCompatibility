@@ -27,6 +27,7 @@ from .config import (
     ConfigurationError,
     ProxyConfig,
     Settings,
+    is_placeholder_key,
     load_proxy_config,
     resolve_auth_store_path,
 )
@@ -221,10 +222,12 @@ def _admin_key(settings: Settings | None, raw: dict[str, str]) -> str:
 
 def _client_key(settings: Settings | None, raw: dict[str, str]) -> str:
     if settings is not None and settings.api_key_list:
-        return settings.api_key_list[0]
+        for key in settings.api_key_list:
+            if not is_placeholder_key(key):
+                return key
     for item in (raw.get("FP_API_KEYS") or "").split(","):
         key = item.strip()
-        if key:
+        if key and not is_placeholder_key(key):
             return key
     return ""
 

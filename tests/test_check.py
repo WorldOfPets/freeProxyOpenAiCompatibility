@@ -350,6 +350,31 @@ def test_main_reads_env_and_never_prints_the_key(
     assert KEY not in captured
 
 
+def test_main_ignores_a_placeholder_client_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(
+        tmp_path,
+        {
+            "FP_HOST": "127.0.0.1",
+            "FP_PORT": "9123",
+            "FP_API_KEYS": "replace-with-a-long-random-key-0123456789",
+        },
+    )
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(401, json={"error": {"message": "invalid key"}})
+
+    code = check.main(["--no-chat"], transport=httpx.MockTransport(handler))
+
+    assert code == 1
+    assert seen and all(value is None for value in seen)
+    assert "FAIL" in capsys.readouterr().out
+
+
 def test_main_prefers_the_api_key_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

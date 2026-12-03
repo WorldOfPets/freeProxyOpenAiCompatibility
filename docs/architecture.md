@@ -23,12 +23,13 @@ opt-in (`config/providers.local.json`); нарушает ToS. Cookie-сесси�
 ## Поток запроса
 
 ```text
-POST /v1/chat/completions
+POST /v1/chat/completions   (или /v1/responses)
   │
   ├─ RequestContextMiddleware: X-Request-ID, security headers, access log
   ├─ authenticate: Bearer/X-API-Key → client_id (hash)
   ├─ enforce_client_limits: global RPM → daily → client RPM
   ├─ read_limited_body + JSON validation
+  ├─ [/v1/responses] adapter: Responses → chat payload (input, tools, text.format)
   ├─ ModelRouter.resolve(model, forced_provider)
   │    ├─ alias → [glm/..., qwen/..., deepseek/...]
   │    ├─ namespace → provider + model
@@ -38,11 +39,17 @@ POST /v1/chat/completions
        ├─ acquire provider slot (breaker, daily, RPM, semaphore)
        ├─ build OpenAI request (model, max_tokens, session)
        ├─ send to native ASGI app (or external HTTP provider)
-       ├─ 2xx + stream → ProxyStreamingResponse
-       ├─ 2xx + JSON   → JSONResponse
+       ├─ 2xx + stream → ProxyStreamingResponse (+ Responses SSE translation)
+       ├─ 2xx + JSON   → JSONResponse (+ Responses object translation)
        ├─ 4xx client   → relay error
        └─ 429/5xx/net  → cooldown + next candidate
 ```
+
+`/v1/responses` не дублирует routing, лимиты, retry и cleanup: он лишь
+преобразует запрос в chat payload и передаёт его в тот же
+`ProxyService.forward_translated`, который использует `chat()`. Конвертация
+тела ответа (JSON и SSE) выполняется чистыми функциями в
+`services/responses.py`.
 
 ## Компоненты
 
@@ -166,6 +173,10 @@ JSON: используются `${ENV_VAR}` / `${ENV_VAR:-default}`. При от
 - Новый OpenAI-совместимый upstream — добавить объект в `providers`.
 - Другой алгоритм лимитов — заменить `ClientLimiter`/`ProviderRuntime`.
 - Redis/БД для квот — реализовать интерфейс `preview/consume`.
-- Anthropic/Responses — добавить отдельный роутер и конвертер, не трогая
-  текущий `/v1/chat/completions`.
+- Anthropic Messages — добавить отдельный роутер и конвертер по образцу
+  `api/responses.py` + `services/responses.py`, не трогая текущий
+  `/v1/chat/completions`.
+- Responses API — реализован в `api/responses.py` (роутер) и
+  `services/responses.py` (конвертация JSON/SSE); расширяйте там при поддержке
+  новых item-типов или событий.
 - Метрики Prometheus — добавить endpoint, читающий `Metrics.snapshot()`.

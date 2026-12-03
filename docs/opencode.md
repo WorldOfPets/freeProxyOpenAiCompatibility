@@ -361,8 +361,9 @@ for model in ("auto", "coding", "reasoning"):
 
 ## 12. Ограничения
 
-- OpenCode использует OpenAI Chat Completions; Anthropic `/v1/messages` и
-  OpenAI Responses `/v1/responses` шлюзом не предоставляются.
+- OpenCode использует OpenAI Chat Completions. Шлюз также предоставляет
+  stateless-подмножество OpenAI Responses API на `/v1/responses` (для Codex и
+  подобных клиентов); Anthropic `/v1/messages` не предоставляется.
 - Медиа-эндпоинты Qwen (`images`, `videos`) не объединены; для них используйте
   исходный Qwen-прокси напрямую.
 - Провайдеры неофициальные. OpenCode может ретраить запросы, а upstream — менять
