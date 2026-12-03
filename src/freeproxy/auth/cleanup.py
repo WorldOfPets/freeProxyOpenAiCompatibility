@@ -19,7 +19,7 @@ import re
 import shutil
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +39,7 @@ GIGA_ENV_KEYS: tuple[str, ...] = (
 GIGA_ALL_ENV_KEYS: tuple[str, ...] = tuple(
     key for base in GIGA_ENV_KEYS for key in (base, f"FP_{base}")
 )
+VAULT_ENV_KEYS: tuple[str, ...] = ("FP_AUTH_PASSPHRASE",)
 DEFAULT_ENV_FILE = Path(".env")
 
 _EXPORT_KEY_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
@@ -58,6 +59,12 @@ class CleanupPlan:
     store_entries: tuple[str, ...]
     profiles: tuple[Path, ...]
     exports: tuple[Path, ...]
+    profile_backups: tuple[Path, ...]
+    export_backups: tuple[Path, ...]
+    store_backups: tuple[Path, ...]
+    env_backups: tuple[Path, ...]
+    vaults: tuple[Path, ...]
+    staging_dirs: tuple[Path, ...]
     env_file: Path
     env_keys: tuple[str, ...]
     ca_bundle: Path | None
@@ -145,6 +152,55 @@ def _resolve_ca_bundle(
     return candidate
 
 
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def _unique_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in paths:
+        try:
+            key = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            key = path
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return tuple(unique)
+
+
+def _backup_candidates(
+    parent: Path, pattern: str, allowed_roots: Iterable[Path]
+) -> tuple[Path, ...]:
+    """Find credential backups only inside known secrets roots."""
+    if not parent.is_dir() or not any(_inside(parent, root) for root in allowed_roots):
+        return ()
+    return tuple(sorted(parent.glob(pattern)))
+
+
+def _staging_dirs(root: Path) -> tuple[Path, ...]:
+    if not root.is_dir():
+        return ()
+    found: list[Path] = []
+    for prefix in (".vault-export-", ".vault-import-"):
+        found.extend(path for path in root.glob(f"{prefix}*") if path.is_dir())
+    return tuple(sorted(found))
+
+
+def _vault_archives(root: Path) -> tuple[Path, ...]:
+    if not root.is_dir():
+        return ()
+    return tuple(
+        sorted(path for path in root.glob("*.vault") if path.is_file() or path.is_symlink())
+    )
+
+
 def plan(
     *,
     paths: AuthPaths,
@@ -170,8 +226,47 @@ def plan(
         # ``freeproxy-auth export`` writes GLM's ZAI_TOKEN here.
         exports.append(paths.upstream_env_path)
 
+    allowed_roots = _unique_paths([paths.secrets_dir, Path("secrets")])
+    browser_parents = _unique_paths(
+        [paths.browser_dir, paths.secrets_dir / "browser", Path("secrets/browser")]
+    )
+    export_parents = _unique_paths([paths.export_dir, Path("secrets/exports")])
+
+    profile_backups: list[Path] = []
+    export_backups: list[Path] = []
+    for item in store_entries:
+        for parent in browser_parents:
+            profile_backups.extend(_backup_candidates(parent, f"{item}.bak-*", allowed_roots))
+        for parent in export_parents:
+            export_backups.extend(_backup_candidates(parent, f"{item}.bak-*", allowed_roots))
+
+    store_backups: list[Path] = []
+    env_backups: list[Path] = []
+    vaults: tuple[Path, ...] = ()
+    staging_dirs: tuple[Path, ...] = ()
+    if provider == ALL_PROVIDERS:
+        store_backups.extend(
+            _backup_candidates(
+                paths.store.parent, f"{paths.store.name}.bak-*", [paths.store.parent]
+            )
+        )
+        env_backups.extend(
+            _backup_candidates(env_path.parent, f"{env_path.name}.bak-*", [env_path.parent])
+        )
+        vault_roots = _unique_paths([paths.secrets_dir, Path("secrets")])
+        vaults = _unique_paths(path for root in vault_roots for path in _vault_archives(root))
+        staging_roots = _unique_paths([paths.store.parent, Path("secrets")])
+        staging_dirs = _unique_paths(path for root in staging_roots for path in _staging_dirs(root))
+
+    profile_backups = list(_unique_paths(profile_backups))
+    export_backups = list(_unique_paths(export_backups))
+    store_backups = list(_unique_paths(store_backups))
+    env_backups = list(_unique_paths(env_backups))
+
     wants_giga = "giga" in selected
     env_keys = GIGA_ALL_ENV_KEYS if wants_giga else ()
+    if provider == ALL_PROVIDERS:
+        env_keys = (*env_keys, *VAULT_ENV_KEYS)
     notes: list[str] = []
     if include_ca and not wants_giga:
         notes.append("--include-ca only applies to --provider giga or all; ignored")
@@ -188,6 +283,12 @@ def plan(
         store_entries=store_entries,
         profiles=profiles,
         exports=tuple(exports),
+        profile_backups=tuple(profile_backups),
+        export_backups=tuple(export_backups),
+        store_backups=tuple(store_backups),
+        env_backups=tuple(env_backups),
+        vaults=vaults,
+        staging_dirs=staging_dirs,
         env_file=env_path,
         env_keys=env_keys,
         ca_bundle=ca_bundle,
@@ -223,6 +324,18 @@ def has_changes(cleanup_plan: CleanupPlan) -> bool:
         return True
     if any(path.exists() for path in cleanup_plan.exports):
         return True
+    if any(path.exists() or path.is_symlink() for path in cleanup_plan.profile_backups):
+        return True
+    if any(path.exists() or path.is_symlink() for path in cleanup_plan.export_backups):
+        return True
+    if any(path.exists() or path.is_symlink() for path in cleanup_plan.store_backups):
+        return True
+    if any(path.exists() or path.is_symlink() for path in cleanup_plan.env_backups):
+        return True
+    if any(path.is_file() or path.is_symlink() for path in cleanup_plan.vaults):
+        return True
+    if any(path.exists() or path.is_symlink() for path in cleanup_plan.staging_dirs):
+        return True
     if _env_keys_present(cleanup_plan):
         return True
     bundle = cleanup_plan.ca_bundle
@@ -244,6 +357,18 @@ def render_plan(cleanup_plan: CleanupPlan) -> str:
         lines.append(f"Browser profile {path}: {'exists' if path.exists() else 'not found'}")
     for path in cleanup_plan.exports:
         lines.append(f"Export {path}: {'exists' if path.exists() else 'not found'}")
+    for path in cleanup_plan.profile_backups:
+        lines.append(f"Profile backup {path}: exists")
+    for path in cleanup_plan.export_backups:
+        lines.append(f"Export backup {path}: exists")
+    for path in cleanup_plan.store_backups:
+        lines.append(f"Token store backup {path}: exists")
+    for path in cleanup_plan.env_backups:
+        lines.append(f"Env backup {path}: exists")
+    for path in cleanup_plan.vaults:
+        lines.append(f"Encrypted archive {path}: exists")
+    for path in cleanup_plan.staging_dirs:
+        lines.append(f"Temporary vault staging {path}: exists")
     if cleanup_plan.env_keys:
         present = _env_keys_present(cleanup_plan)
         shown = ", ".join(present) if present else "none"
@@ -414,6 +539,23 @@ def _execute_ca(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
     outcome.ca_removed = path
 
 
+def _drop_success_backups(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
+    if cleanup_plan.provider != ALL_PROVIDERS or cleanup_plan.dry_run or outcome.errors:
+        return
+    kept: list[Path] = []
+    for backup in outcome.backups:
+        try:
+            backup.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            kept.append(backup)
+            outcome.warnings.append(
+                f"could not remove backup {backup}: {exc.strerror or exc.__class__.__name__}"
+            )
+    outcome.backups = kept
+
+
 def execute(cleanup_plan: CleanupPlan) -> CleanupOutcome:
     """Apply *cleanup_plan* (or only describe it when it is a dry run)."""
     outcome = CleanupOutcome(dry_run=cleanup_plan.dry_run)
@@ -422,8 +564,21 @@ def execute(cleanup_plan: CleanupPlan) -> CleanupOutcome:
         _remove_target(path, cleanup_plan, outcome, "browser profile")
     for path in cleanup_plan.exports:
         _remove_target(path, cleanup_plan, outcome, "export")
+    for path in cleanup_plan.profile_backups:
+        _remove_target(path, cleanup_plan, outcome, "profile backup")
+    for path in cleanup_plan.export_backups:
+        _remove_target(path, cleanup_plan, outcome, "export backup")
+    for path in cleanup_plan.store_backups:
+        _remove_target(path, cleanup_plan, outcome, "token store backup")
+    for path in cleanup_plan.env_backups:
+        _remove_target(path, cleanup_plan, outcome, "env backup")
+    for path in cleanup_plan.vaults:
+        _remove_target(path, cleanup_plan, outcome, "encrypted archive")
+    for path in cleanup_plan.staging_dirs:
+        _remove_target(path, cleanup_plan, outcome, "temporary vault staging")
     _execute_env(cleanup_plan, outcome)
     _execute_ca(cleanup_plan, outcome)
+    _drop_success_backups(cleanup_plan, outcome)
     return outcome
 
 

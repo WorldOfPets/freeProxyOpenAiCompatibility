@@ -22,6 +22,11 @@ def _env() -> dict[str, str]:
     return values
 
 
+def auth_env() -> dict[str, str]:
+    """Return ``.env`` values overlaid with the process environment."""
+    return _env()
+
+
 @dataclass(frozen=True)
 class AuthPaths:
     """Filesystem locations for auth capture and native upstream exports."""
@@ -63,6 +68,10 @@ class AuthPaths:
     @property
     def export_dir(self) -> Path:
         return self.secrets_dir / "exports"
+
+    @property
+    def audit_log(self) -> Path:
+        return self.secrets_dir / "audit.log"
 
     @property
     def upstream_env_path(self) -> Path:

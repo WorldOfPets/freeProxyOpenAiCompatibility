@@ -32,9 +32,11 @@ def decode_jwt_expiry(token: str) -> int | None:
 
 
 def secure_write(path: Path, text: str, *, mode: int = 0o600) -> None:
+    existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with suppress(OSError):
-        path.parent.chmod(0o700)
+    if not existed:
+        with suppress(OSError):
+            path.parent.chmod(0o700)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
@@ -55,7 +57,7 @@ class TokenStore:
             return {"version": _STORE_VERSION, "providers": {}}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise AuthStoreError(f"Cannot read auth store {self.path}: {exc}") from exc
         if not isinstance(data, dict):
             raise AuthStoreError(f"Auth store {self.path} is not a JSON object")
