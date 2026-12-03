@@ -427,6 +427,166 @@ async def test_empty_tools_list_does_not_filter_providers(auth_headers):
     assert calls == ["glm.test", "arena.test"]
 
 
+def _demo_tools_config() -> ProxyConfig:
+    """A demo provider (no tools) plus an Arena-like provider (no tools)."""
+
+    demo = make_provider(
+        "pollinations",
+        base_url="http://pollinations.test/v1",
+        prefix="pollinations",
+        models=["openai-fast"],
+        default_model="openai-fast",
+        auth_mode="none",
+        supports_tools=False,
+        demo=True,
+    )
+    arena = make_provider(
+        "arena",
+        base_url="http://arena.test/v1",
+        prefix="arena",
+        models=["arena-model"],
+        default_model="arena-model",
+        auth_mode="none",
+        supports_tools=False,
+    )
+    return ProxyConfig(
+        providers=[demo, arena],
+        aliases={"auto": ["pollinations/openai-fast", "arena/arena-model"]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_tools_are_stripped_and_demo_provider_still_serves(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "pollinations.test":
+            body = json_body(request)
+            assert "tools" not in body
+            assert "tool_choice" not in body
+            return completion(model="openai-fast", content="demo answer")
+        raise AssertionError("Arena must not be called for a request with tools")
+
+    payload = {
+        "model": "auto",
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": TOOLS,
+        "tool_choice": "auto",
+    }
+    async with gateway(make_settings(), _demo_tools_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "demo answer"
+    assert response.headers["x-freeproxy-provider"] == "pollinations"
+    assert calls == ["pollinations.test"]
+
+
+def _fallback_config() -> ProxyConfig:
+    arena = make_provider(
+        "arena",
+        base_url="http://arena.test/v1",
+        prefix="arena",
+        models=["arena-model"],
+        default_model="arena-model",
+        auth_mode="none",
+        supports_tools=False,
+    )
+    qwen = make_provider(
+        "qwen",
+        base_url="http://qwen.test/api",
+        prefix="qwen",
+        models=["qwen3.7-max"],
+        default_model="qwen3.7-max",
+        auth_mode="none",
+    )
+    return ProxyConfig(
+        providers=[arena, qwen],
+        aliases={
+            "auto": ["arena/arena-model", "qwen/qwen3.7-max"],
+            "arena-ai": ["arena/arena-model", "qwen/qwen3.7-max"],
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["model_not_found", "invalid_model"])
+async def test_404_model_not_found_falls_back_to_next_target(auth_headers, code):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "arena.test":
+            return httpx.Response(
+                404,
+                json={"error": {"message": "model is gone", "code": code}},
+            )
+        assert request.url.host == "qwen.test"
+        return completion(model="qwen3.7-max", content="fallback")
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "fallback"
+    assert response.headers["x-freeproxy-provider"] == "qwen"
+    assert response.headers["x-freeproxy-fallback"] == "true"
+    assert calls == ["arena.test", "qwen.test"]
+    assert app.state.metrics.providers["arena"].errors == 1
+    assert app.state.metrics.providers["qwen"].successes == 1
+
+
+@pytest.mark.asyncio
+async def test_404_model_not_found_on_last_target_is_returned(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "arena.test"
+        return httpx.Response(
+            404,
+            json={"error": {"message": "model is gone", "code": "model_not_found"}},
+        )
+
+    payload = {
+        "model": "arena/arena-model",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "model_not_found"
+    assert response.headers["x-freeproxy-provider"] == "arena"
+    assert response.headers["x-freeproxy-fallback"] == "false"
+    assert response.headers["x-freeproxy-upstream-status"] == "404"
+
+
+@pytest.mark.asyncio
+async def test_non_model_404_does_not_fall_back(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(
+            404,
+            json={"error": {"message": "route not found", "code": "not_found"}},
+        )
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+    assert calls == ["arena.test"]
+
+
 @pytest.mark.asyncio
 async def test_invalid_payload_is_rejected(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:

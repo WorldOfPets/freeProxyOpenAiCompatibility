@@ -33,6 +33,7 @@ from .routing import ModelRouter, ModelTarget
 logger = logging.getLogger("freeproxy.proxy")
 stream_logger = logging.getLogger("freeproxy.stream")
 _MAX_ERROR_BODY_BYTES = 64 * 1024
+_MODEL_MISMATCH_CODES = frozenset({"model_not_found", "invalid_model"})
 
 
 class ProxyStreamingResponse(StreamingResponse):
@@ -65,6 +66,25 @@ class ProxyStreamingResponse(StreamingResponse):
                     await self._upstream.aclose()
                 except Exception:  # noqa: BLE001 - cleanup must not mask the response
                     stream_logger.debug("error closing upstream stream", exc_info=True)
+
+
+def _error_code_from_body(raw: bytes) -> str | None:
+    """Safely extract ``error.code`` from a bounded upstream JSON error body."""
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw[:_MAX_ERROR_BODY_BYTES])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        if isinstance(code, str) and code.strip():
+            return code.strip()
+    code = payload.get("code")
+    return code.strip() if isinstance(code, str) and code.strip() else None
 
 
 def _extract_text(content: Any, limit: int = 4000) -> str:
@@ -254,6 +274,7 @@ class ProxyService:
                 target
                 for target in targets
                 if self.runtimes[target.provider_id].config.supports_tools
+                or self.runtimes[target.provider_id].config.demo
             ]
             if not targets:
                 raise ProviderUnavailable(
@@ -405,6 +426,15 @@ class ProxyService:
                                 408,
                                 429,
                             }:
+                                if (
+                                    upstream.status_code == 404
+                                    and target_index + 1 < len(targets)
+                                    and _error_code_from_body(raw) in _MODEL_MISMATCH_CODES
+                                ):
+                                    # The alias listed a model this provider no
+                                    # longer has; try the next target instead of
+                                    # failing the whole request.
+                                    break
                                 return self._client_error_response(
                                     upstream.status_code,
                                     raw,
