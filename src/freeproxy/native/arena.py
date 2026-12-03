@@ -56,6 +56,9 @@ RECAPTCHA_ACTION = "chat_submit"
 MODEL_CACHE_TTL_SECONDS = 300.0
 FIRST_RESPONSE_TIMEOUT_SECONDS = 60.0
 CLEANUP_TIMEOUT_SECONDS = 5.0
+# Per-event idle timeout, independent of FP_AUTH_TIMEOUT_SECONDS: a silent
+# stream should fail before the browser session itself times out.
+ARENA_IDLE_TIMEOUT_SECONDS = 90.0
 MAX_PROMPT_CHARS = 80_000
 DEFAULT_MODEL = "gemini-3.8-flash-high"
 USER_AGENT = (
@@ -320,21 +323,58 @@ class ArenaBrowserCompletion:
         self.queue = queue
         self.request_id = request_id
         self.parser = parser
-        self.idle_seconds = idle_seconds
+        self.idle_seconds = max(idle_seconds, 0.001)
         self._aborted = False
 
-    async def deltas(self) -> AsyncIterator[tuple[str, str]]:
-        while True:
-            try:
-                item = await asyncio.wait_for(self.queue.get(), timeout=self.idle_seconds)
-            except TimeoutError as exc:
+    async def _next(self) -> dict[str, Any]:
+        getter = asyncio.create_task(self.queue.get())
+        try:
+            done, _ = await asyncio.wait(
+                {getter, self.task},
+                timeout=self.idle_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if getter in done:
+                return getter.result()
+            if not done:
+                getter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await getter
                 self._aborted = True
                 await self.transport.abort_request(self.request_id, self.task)
                 raise NativeError(
                     503,
                     "Arena stream stalled (timeout waiting for the next chunk)",
                     "upstream_unavailable",
-                ) from exc
+                )
+            getter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await getter
+            if self.task.cancelled():
+                raise NativeError(
+                    503,
+                    "Arena browser request was cancelled",
+                    "upstream_unavailable",
+                )
+            exc = self.task.exception()
+            if isinstance(exc, NativeError):
+                raise exc
+            if exc is not None:
+                raise NativeError(
+                    503,
+                    f"Arena browser request failed: {type(exc).__name__}",
+                    "upstream_unavailable",
+                )
+            return {"id": self.request_id, "done": True, "status": 200}
+        finally:
+            if not getter.done():
+                getter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await getter
+
+    async def deltas(self) -> AsyncIterator[tuple[str, str]]:
+        while True:
+            item = await self._next()
             if item.get("done"):
                 if item.get("error"):
                     raise NativeError(
@@ -768,7 +808,7 @@ class ArenaBrowserTransport:
                 queue,
                 request_id,
                 ArenaStreamParser(),
-                idle_seconds=self._timeout_seconds,
+                idle_seconds=min(self._timeout_seconds, ARENA_IDLE_TIMEOUT_SECONDS),
             )
             committed = True
             return completion

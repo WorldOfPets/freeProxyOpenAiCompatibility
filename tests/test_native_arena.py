@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -11,6 +14,7 @@ from freeproxy.config import load_proxy_config
 from freeproxy.native.arena import (
     DEFAULT_MODEL,
     MODELS,
+    ArenaBrowserCompletion,
     ArenaCatalog,
     ArenaModel,
     ArenaStreamParser,
@@ -19,6 +23,7 @@ from freeproxy.native.arena import (
     parse_model_catalog,
     uuid7,
 )
+from freeproxy.native.common import NativeError
 
 ARENA_MODALITIES = {"auto", "chat", "webdev", "search", "image", "p2l", "video", "audio"}
 
@@ -300,6 +305,130 @@ async def test_arena_unknown_model_returns_404(tmp_path):
         )
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "model_not_found"
+
+
+class FakeBrowserTransport:
+    """Minimal transport used by ArenaBrowserCompletion unit tests."""
+
+    def __init__(self) -> None:
+        self._cleanup_timeout_seconds = 0.5
+        self.aborted: list[str] = []
+        self.finished: list[str] = []
+
+    async def abort_request(self, request_id: str, task: asyncio.Task[Any]) -> None:
+        self.aborted.append(request_id)
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(task, timeout=self._cleanup_timeout_seconds)
+
+    async def finish_request(self, request_id: str) -> None:
+        self.finished.append(request_id)
+
+
+def _completion(
+    transport: FakeBrowserTransport,
+    task: asyncio.Task[Any],
+    queue: asyncio.Queue[dict[str, Any]],
+    *,
+    idle_seconds: float,
+) -> ArenaBrowserCompletion:
+    return ArenaBrowserCompletion(
+        transport,  # type: ignore[arg-type]
+        task,
+        queue,
+        "request-1",
+        ArenaStreamParser(),
+        idle_seconds=idle_seconds,
+    )
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_raises_when_browser_task_fails():
+    transport = FakeBrowserTransport()
+
+    async def crash() -> None:
+        raise RuntimeError("page crashed")
+
+    task = asyncio.create_task(crash())
+    completion = _completion(transport, task, asyncio.Queue(), idle_seconds=600.0)
+
+    async def collect() -> None:
+        async for _ in completion.deltas():
+            pass
+
+    with pytest.raises(NativeError) as exc_info:
+        await asyncio.wait_for(collect(), timeout=2)
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "upstream_unavailable"
+    assert "Arena browser request failed" in exc_info.value.message
+    await completion.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_idle_timeout_aborts_request():
+    transport = FakeBrowserTransport()
+    blocker = asyncio.Event()
+
+    async def idle() -> None:
+        await blocker.wait()
+
+    task = asyncio.create_task(idle())
+    completion = _completion(transport, task, asyncio.Queue(), idle_seconds=0.01)
+
+    async def collect() -> None:
+        async for _ in completion.deltas():
+            pass
+
+    with pytest.raises(NativeError) as exc_info:
+        await asyncio.wait_for(collect(), timeout=2)
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "upstream_unavailable"
+    assert "stalled" in exc_info.value.message
+    assert transport.aborted == ["request-1"]
+    await completion.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_processes_queue_until_done():
+    transport = FakeBrowserTransport()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def produce() -> None:
+        await queue.put({"line": 'a0:"hello"'})
+        await queue.put({"line": 'ag:"why"'})
+        await queue.put({"line": 'ad:{"finishReason":"length"}'})
+        await queue.put({"done": True, "status": 200})
+
+    task = asyncio.create_task(produce())
+    completion = _completion(transport, task, queue, idle_seconds=1.0)
+
+    items = [item async for item in completion.deltas()]
+
+    assert items == [("hello", ""), ("", "why")]
+    assert completion.parser.finalize() == "length"
+    await completion.aclose()
+    assert transport.finished == ["request-1"]
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_stops_when_task_finishes_without_done_marker():
+    transport = FakeBrowserTransport()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def produce() -> None:
+        await queue.put({"line": 'a0:"bye"'})
+
+    task = asyncio.create_task(produce())
+    completion = _completion(transport, task, queue, idle_seconds=1.0)
+
+    items = [item async for item in completion.deltas()]
+
+    assert items == [("bye", "")]
+    await completion.aclose()
+    assert transport.finished == ["request-1"]
 
 
 @pytest.mark.asyncio
