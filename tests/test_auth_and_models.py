@@ -48,6 +48,30 @@ def test_auth_cannot_be_disabled_without_keys():
         Settings(_env_file=None, api_keys="", allow_anonymous=False)
 
 
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.20", "proxy.example.com"])
+def test_anonymous_mode_requires_loopback_host(host: str):
+    with pytest.raises(ValidationError, match="requires FP_HOST to be a loopback address"):
+        Settings(_env_file=None, api_keys="", allow_anonymous=True, host=host)
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "::1", "[::1]"])
+def test_anonymous_mode_accepts_loopback_host(host: str):
+    settings = Settings(_env_file=None, api_keys="", allow_anonymous=True, host=host)
+
+    assert settings.host == host
+
+
+def test_client_key_allows_network_host_when_anonymous_flag_is_set():
+    settings = Settings(
+        _env_file=None,
+        api_keys="test-key-0123456789abcdef",
+        allow_anonymous=True,
+        host="0.0.0.0",
+    )
+
+    assert settings.host == "0.0.0.0"
+
+
 @pytest.mark.asyncio
 async def test_model_discovery_merges_upstream_models(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:

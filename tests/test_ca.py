@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import ssl
 from pathlib import Path
@@ -16,6 +17,7 @@ from freeproxy.ca import (
     check_bundle,
     install,
     main,
+    remove_ca,
 )
 from tests.test_doctor import TEST_CA_PEM
 
@@ -266,6 +268,8 @@ def test_dir_override_and_gigachat_default_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
     _ok_client(monkeypatch)
     explicit = tmp_path / "explicit"
     assert main(["install", "--dir", str(explicit)]) == 0
@@ -289,6 +293,7 @@ def test_check_default_path_from_gigachat_bundle(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     configured = tmp_path / "custom.pem"
     configured.write_bytes(ROOT_PEM)
     monkeypatch.setenv("GIGA_CA_BUNDLE", str(configured))
@@ -297,6 +302,152 @@ def test_check_default_path_from_gigachat_bundle(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["path"] == str(configured)
+
+
+def _write_dotenv(tmp_path: Path, content: str) -> None:
+    (tmp_path / ".env").write_text(content, encoding="utf-8")
+
+
+def test_check_reads_relative_bundle_from_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    bundle = tmp_path / "secrets" / "certs" / BUNDLE_NAME
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(ROOT_PEM)
+    _write_dotenv(tmp_path, f"GIGA_CA_BUNDLE={Path('secrets') / 'certs' / BUNDLE_NAME}\n")
+
+    assert main(["check", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["path"] == str(bundle)
+
+
+def test_check_dotenv_bundle_wins_over_process_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    from_env = tmp_path / "from-env.pem"
+    from_env.write_bytes(ROOT_PEM)
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(from_env))
+    local = tmp_path / "local.pem"
+    local.write_bytes(ROOT_PEM)
+    _write_dotenv(tmp_path, f"GIGA_CA_BUNDLE={local.name}\n")
+
+    assert main(["check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == str(local)
+
+
+def test_check_uses_process_env_when_dotenv_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    configured = tmp_path / "env-only.pem"
+    configured.write_bytes(ROOT_PEM)
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(configured))
+
+    assert main(["check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == str(configured)
+
+
+def test_check_falls_back_to_default_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    bundle = tmp_path / "secrets" / "certs" / BUNDLE_NAME
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(ROOT_PEM)
+
+    assert main(["check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == str(bundle)
+
+
+def test_install_uses_dotenv_parent_as_target_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    _ok_client(monkeypatch)
+    _write_dotenv(tmp_path, f"GIGA_CA_BUNDLE={Path('certs') / BUNDLE_NAME}\n")
+
+    assert main(["install"]) == 0
+    captured = capsys.readouterr()
+
+    target = tmp_path / "certs"
+    for name in (ROOT_NAME, SUB_NAME, BUNDLE_NAME):
+        assert (target / name).is_file()
+    assert f"GIGA_CA_BUNDLE={(target / BUNDLE_NAME).resolve()}" in captured.out
+    assert not (tmp_path / "secrets").exists()
+
+
+def test_path_and_dir_override_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    _ok_client(monkeypatch)
+    dotenv_bundle = tmp_path / "dotenv" / BUNDLE_NAME
+    dotenv_bundle.parent.mkdir()
+    dotenv_bundle.write_bytes(ROOT_PEM)
+    _write_dotenv(tmp_path, f"GIGA_CA_BUNDLE={Path('dotenv') / BUNDLE_NAME}\n")
+
+    explicit = tmp_path / "explicit.pem"
+    explicit.write_bytes(ROOT_PEM)
+    assert main(["check", "--path", str(explicit), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == str(explicit)
+
+    install_dir = tmp_path / "install-target"
+    assert main(["install", "--dir", str(install_dir)]) == 0
+    captured = capsys.readouterr()
+    assert (install_dir / BUNDLE_NAME).is_file()
+    assert f"GIGA_CA_BUNDLE={(install_dir / BUNDLE_NAME).resolve()}" in captured.out
+    assert not (tmp_path / "dotenv" / ROOT_NAME).exists()
+    assert dotenv_bundle.read_bytes() == ROOT_PEM
+
+
+def test_dotenv_unrelated_values_are_not_printed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    _ok_client(monkeypatch)
+    sentinel = "giga-auth-key-sentinel-0123456789"
+    bundle = tmp_path / "certs" / BUNDLE_NAME
+    bundle.parent.mkdir()
+    bundle.write_bytes(ROOT_PEM)
+    _write_dotenv(
+        tmp_path,
+        f"GIGA_AUTH_KEY={sentinel}\n"
+        f"GIGA_CLIENT_SECRET={sentinel}\n"
+        f"GIGA_CA_BUNDLE={Path('certs') / BUNDLE_NAME}\n",
+    )
+
+    assert main(["check", "--json"]) == 0
+    check_out = capsys.readouterr()
+    assert sentinel not in check_out.out + check_out.err
+
+    assert main(["install", "--force"]) == 0
+    install_out = capsys.readouterr()
+    assert sentinel not in install_out.out + install_out.err
+    assert "BEGIN CERTIFICATE" not in install_out.out
 
 
 def test_usage_errors_exit_two(tmp_path: Path) -> None:
@@ -331,3 +482,359 @@ def test_output_never_contains_environment_secrets(
     assert main(["check", "--json"]) == 0
     check_out = capsys.readouterr().out
     assert sentinel not in check_out
+
+
+# ---------------------------------------------------------------------------
+# freeproxy-ca remove
+
+
+def _ca_files(directory: Path) -> dict[str, Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for name in (ROOT_NAME, SUB_NAME, BUNDLE_NAME):
+        path = directory / name
+        path.write_bytes(ROOT_PEM)
+        paths[name] = path
+    return paths
+
+
+def _clear_bundle_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GIGA_CA_BUNDLE", raising=False)
+
+
+def test_remove_path_only_removes_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+
+    code = main(["remove", "--path", str(paths[BUNDLE_NAME]), "--yes"])
+    captured = capsys.readouterr()
+
+    assert code == 0
+    assert not paths[BUNDLE_NAME].exists()
+    assert paths[ROOT_NAME].is_file()
+    assert paths[SUB_NAME].is_file()
+    assert "removed" in captured.out
+    assert str(paths[BUNDLE_NAME]) in captured.out
+
+
+def test_remove_bundle_path_from_dotenv_wins_over_process_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(tmp_path / "from-env.pem"))
+    from_env = tmp_path / "from-env.pem"
+    from_env.write_bytes(ROOT_PEM)
+    local = tmp_path / "secrets" / "certs" / BUNDLE_NAME
+    local.parent.mkdir(parents=True)
+    local.write_bytes(ROOT_PEM)
+    (tmp_path / ".env").write_text(
+        f"GIGA_CA_BUNDLE={Path('secrets') / 'certs' / BUNDLE_NAME}\n",
+        encoding="utf-8",
+    )
+
+    assert main(["remove", "--yes"]) == 0
+
+    assert not local.exists()
+    assert from_env.is_file()
+
+
+def test_remove_falls_back_to_default_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    bundle = tmp_path / "secrets" / "certs" / BUNDLE_NAME
+    bundle.parent.mkdir(parents=True)
+    bundle.write_bytes(ROOT_PEM)
+
+    assert main(["remove", "--yes"]) == 0
+
+    assert not bundle.exists()
+
+
+def test_remove_dry_run_changes_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+
+    code = main(["remove", "--path", str(paths[BUNDLE_NAME]), "--all", "--dry-run", "--json"])
+    captured = capsys.readouterr()
+
+    assert code == 0
+    for path in paths.values():
+        assert path.is_file()
+    payload = json.loads(captured.out)
+    assert payload["dry_run"] is True
+    assert payload["removed"] == []
+    assert payload["root"] == str(paths[ROOT_NAME])
+    assert payload["sub"] == str(paths[SUB_NAME])
+
+    plain = main(["remove", "--path", str(paths[BUNDLE_NAME]), "--all", "--dry-run"])
+    assert plain == 0
+    assert "would remove" in capsys.readouterr().out
+    for path in paths.values():
+        assert path.is_file()
+
+
+def test_remove_all_removes_three_files_and_keeps_unrelated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+    unrelated = paths[BUNDLE_NAME].with_name("notes.txt")
+    unrelated.write_text("keep me", encoding="utf-8")
+
+    assert main(["remove", "--path", str(paths[BUNDLE_NAME]), "--all", "--yes"]) == 0
+
+    for path in paths.values():
+        assert not path.exists()
+    assert unrelated.read_text(encoding="utf-8") == "keep me"
+    assert (tmp_path / "certs").is_dir()
+
+
+def test_remove_missing_bundle_is_idempotent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    missing = tmp_path / "missing.pem"
+
+    assert main(["remove", "--path", str(missing), "--yes"]) == 0
+    assert "not found" in capsys.readouterr().out
+    assert main(["remove", "--path", str(missing), "--json", "--yes"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "dry_run": False,
+        "bundle": str(missing),
+        "removed": [],
+        "missing": [str(missing)],
+        "root": None,
+        "sub": None,
+    }
+
+
+def test_remove_confirmation_eof_aborts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+
+    code = main(["remove", "--path", str(paths[BUNDLE_NAME]), "--all"])
+    captured = capsys.readouterr()
+
+    assert code == 0
+    for path in paths.values():
+        assert path.is_file()
+    assert "aborted" in captured.err
+    assert str(paths[BUNDLE_NAME]) in captured.out
+    assert "CA removal (plan)" in captured.out
+    assert "(dry-run)" not in captured.out
+
+
+def test_remove_confirmation_yes_proceeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+
+    assert main(["remove", "--path", str(paths[BUNDLE_NAME])]) == 0
+
+    assert not paths[BUNDLE_NAME].exists()
+    assert paths[ROOT_NAME].is_file()
+    assert paths[SUB_NAME].is_file()
+    assert "removed 1 CA file" in capsys.readouterr().out
+
+
+def test_remove_refuses_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    target = tmp_path / "certs"
+    target.mkdir()
+
+    assert main(["remove", "--path", str(target), "--yes"]) == 1
+    assert "directory" in capsys.readouterr().err
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".env",
+        "tokens.json",
+        "tokens.sqlite",
+        "deepseek-auth.json",
+        "upstream.env",
+        "giga-auth.json",
+    ],
+)
+def test_remove_refuses_credential_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    target = tmp_path / name
+    target.write_text("secret-value-sentinel", encoding="utf-8")
+
+    assert main(["remove", "--path", str(target), "--yes"]) == 1
+    captured = capsys.readouterr()
+    assert "refusing" in captured.err
+    assert "secret-value-sentinel" not in captured.out + captured.err
+    assert target.is_file()
+    with pytest.raises(CAError, match="refusing"):
+        remove_ca(target)
+
+
+def test_remove_json_has_stable_shape_without_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel = "giga-auth-key-sentinel-0123456789"
+    monkeypatch.setenv("GIGA_AUTH_KEY", sentinel)
+    monkeypatch.setenv("GIGA_CLIENT_SECRET", sentinel)
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+
+    assert main(["remove", "--path", str(paths[BUNDLE_NAME]), "--all", "--json", "--yes"]) == 0
+    captured = capsys.readouterr()
+
+    payload = json.loads(captured.out)
+    assert set(payload) == {"dry_run", "bundle", "removed", "missing", "root", "sub"}
+    assert payload["removed"] == [
+        str(paths[BUNDLE_NAME]),
+        str(paths[ROOT_NAME]),
+        str(paths[SUB_NAME]),
+    ]
+    assert payload["missing"] == []
+    assert sentinel not in captured.out
+    assert sentinel not in captured.err
+    assert "BEGIN CERTIFICATE" not in captured.out
+
+
+def test_remove_uses_process_env_when_dotenv_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    bundle = tmp_path / "env-only.pem"
+    bundle.write_bytes(ROOT_PEM)
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(bundle))
+
+    assert main(["remove", "--yes"]) == 0
+    assert not bundle.exists()
+
+
+def test_remove_path_wins_over_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _clear_bundle_env(monkeypatch)
+    local = tmp_path / "from-dotenv.pem"
+    local.write_bytes(ROOT_PEM)
+    explicit = tmp_path / "explicit.pem"
+    explicit.write_bytes(ROOT_PEM)
+    (tmp_path / ".env").write_text(
+        f"GIGA_CA_BUNDLE={local.name}\n",
+        encoding="utf-8",
+    )
+
+    assert main(["remove", "--path", str(explicit), "--yes"]) == 0
+    assert not explicit.exists()
+    assert local.is_file()
+
+
+def test_remove_symlink_removes_link_not_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    target = tmp_path / "target.pem"
+    target.write_bytes(ROOT_PEM)
+    link = tmp_path / "bundle-link.pem"
+    link.symlink_to(target)
+
+    assert main(["remove", "--path", str(link), "--yes"]) == 0
+    assert not link.exists()
+    assert target.is_file()
+
+
+def test_remove_refuses_symlink_to_credential_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    secret = tmp_path / "tokens.json"
+    secret.write_text("sentinel", encoding="utf-8")
+    link = tmp_path / "bundle-link.pem"
+    link.symlink_to(secret)
+
+    assert main(["remove", "--path", str(link), "--yes"]) == 1
+    assert "refusing" in capsys.readouterr().err
+    assert link.is_symlink()
+    assert secret.is_file()
+
+
+def test_remove_all_is_all_or_nothing_on_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+    paths[ROOT_NAME].unlink()
+    paths[ROOT_NAME].mkdir()
+
+    assert main(["remove", "--path", str(paths[BUNDLE_NAME]), "--all", "--yes"]) == 1
+    assert "directory" in capsys.readouterr().err
+    assert paths[BUNDLE_NAME].is_file()
+    assert paths[SUB_NAME].is_file()
+    assert paths[ROOT_NAME].is_dir()
+
+
+def test_remove_unlink_error_exits_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+
+    def fail_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        raise OSError("unlink boom")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+
+    assert main(["remove", "--path", str(paths[BUNDLE_NAME]), "--yes"]) == 1
+    assert "cannot remove" in capsys.readouterr().err
+    assert paths[BUNDLE_NAME].is_file()
+
+
+def test_remove_usage_errors_exit_two(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as bad_flag:
+        main(["remove", "--nope"])
+    assert bad_flag.value.code == 2

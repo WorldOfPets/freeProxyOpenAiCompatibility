@@ -113,6 +113,7 @@ def make_settings(**overrides: Any) -> Settings:
         "admin_api_key": "admin-key-0123456789abcdef",
         "client_rpm": 1000,
         "client_daily_requests": 10_000,
+        "anonymous_daily_requests": 10_000,
         "global_rpm": 10_000,
         "global_max_concurrency": 10,
         "max_body_bytes": 1_000_000,

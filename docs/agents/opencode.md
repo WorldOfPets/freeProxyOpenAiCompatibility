@@ -144,6 +144,83 @@ streaming; переключайте модели через `/models` → `FreeP
 http://127.0.0.1:8080/v1/models`, чтобы получить актуальные namespaced ID.
 Прямая модель обходит alias-fallback.
 
+## Мульти-агентная схема
+
+Готовый пример — `examples/opencode-multi-agent.jsonc`. Скопируйте его в корень
+проекта как `opencode.jsonc` вместо базового `examples/opencode.jsonc`; ключ
+по-прежнему читается из `FREEPROXY_API_KEY` и в файл не попадает.
+
+Primary-агент (встроенный `build`) работает на `freeproxy/auto`, а субагенты
+получают собственные модели через блок `agents`:
+
+| Агент | Модель | Первый upstream | Режим |
+| --- | --- | --- | --- |
+| `build` (primary) | `freeproxy/auto` | GLM 5.3 Flash → Qwen 3.7 Max → DeepSeek Chat | primary |
+| `explore` | `freeproxy/fast` | GLM 5.3 Flash → Qwen 3.7 Plus → DeepSeek Chat | `subagent`, read-only |
+| `review` | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen 3.7 Max | `subagent`, read-only |
+| `docs` | `freeproxy/glm-flash` | GLM 5.3 Flash (напрямую) | `subagent`, только `docs/**` |
+
+`model` у субагента обязателен: без него OpenCode наследует модель родительской
+сессии, и вся схема снова упирается в один лимит. `explore` — встроенный
+субагент, переопределение по тому же ID допустимо; `review` и `docs` — новые.
+Поле верхнего уровня `model` задаёт модель для **новой** сессии: если сессия
+уже сохранила выбранную модель, выбор primary-агента её не перебивает —
+переключитесь через `/models`.
+
+Права в примере минимальны: `explore` и `review` не пишут файлы и не
+выполняют команды; `review` и `docs` не могут вызывать других субагентов — иначе
+через встроенного `general` можно было бы обойти запрет `edit`/`shell`; `docs`
+редактирует только `docs/**`. У `explore` запрет на вызов субагентов уже есть во
+встроенном определении OpenCode, поэтому его правила не дублируются.
+
+Каталог `models` в примере содержит только записи, нужные этой схеме. Тест
+сверяет с `examples/opencode.jsonc` лишь настройки подключения (`package`,
+`env`, `settings`, `compatibility`), а не весь список моделей: после добавления
+моделей GigaChat в PR #24 пример остаётся рабочим без дублирования каталога.
+
+### Как это сочетается с fallback
+
+- Alias (`auto`, `fast`, `reasoning`) перебирает провайдеров только **до первого
+  байта** ответа; после начала streaming fallback невозможен.
+- `glm-flash` — namespaced ID `glm/glm-5.3-flash`, он идёт напрямую в GLM и
+  обходит alias-fallback. Это детерминированный путь для `docs`, но при
+  недоступности GLM запрос не переедет на Qwen.
+- Каждая попытка alias'а считается отдельным запросом провайдера, при этом
+  клиентский лимит считает один клиентский запрос один раз
+  (см. `docs/rate-limiting.md`).
+
+### Лимиты, задержки и стоимость
+
+Все агенты идут через один шлюз и **делят клиентские лимиты**:
+`FP_CLIENT_RPM=30`, `FP_CLIENT_MAX_CONCURRENCY=2`,
+`FP_CLIENT_DAILY_REQUESTS=1000`. Циклы агента умножают запросы, поэтому
+одновременные `explore` + `review` + `docs` легко упираются в `429` с
+`Retry-After` и заголовками `X-RateLimit-*`.
+
+| Модель | Лимит провайдера из `config/providers.json` | Задержка |
+| --- | --- | --- |
+| `auto` / `fast` | GLM: 6 RPM, 300/сутки, concurrency 1 | минимальная (flash) |
+| `reasoning` | DeepSeek: 10 RPM, 400/сутки, concurrency 2 | выше: PoW и рассуждения |
+| `glm-flash` | GLM: 6 RPM, 300/сутки, concurrency 1 | минимальная, без очереди alias'а |
+
+Денежная стоимость запроса нулевая (бесплатные веб-чаты), ценой являются квоты
+и риск блокировки аккаунта. Значения в `config/providers.json` —
+консервативная стартовая точка, а не официальные лимиты провайдеров; не
+отключайте лимиты в расчёте «обойти» их. Подробнее: `docs/rate-limiting.md`.
+
+### Проверка
+
+```bash
+cp examples/opencode-multi-agent.jsonc ./opencode.jsonc
+opencode run --model freeproxy/reasoning "Reply with exactly: opencode-ok"
+```
+
+PowerShell: `$env:FREEPROXY_API_KEY = "<client key>"` (значение не попадает ни
+в конфиг, ни в логи). В интерактивной сессии попросите primary вызвать
+субагентов: `Use the explore subagent to ...`, `Use the review subagent to
+...`. Плагин, выбирающий провайдера по имени агента/задачи, в пример **не
+входит** — это отдельная опциональная задача из issue #6.
+
 ## Ограничения
 
 - Нативные провайдеры не загружают изображения; части с изображениями

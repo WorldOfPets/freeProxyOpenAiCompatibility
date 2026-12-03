@@ -137,6 +137,7 @@ def test_format_prompt_includes_tools_and_tool_results():
     )
     assert "be useful" in prompt
     assert "TOOL REQUEST SYSTEM" in prompt
+    assert "The client application executes the function" in prompt
     assert "read_file" in prompt
     assert "[Tool Result: read_file]" in prompt
     assert "contents" in prompt

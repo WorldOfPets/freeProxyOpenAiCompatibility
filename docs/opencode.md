@@ -2,11 +2,13 @@
 
 ## Быстрый запуск
 
-Самый простой путь — одна команда (готовит `.env`, gateway и запускает
-OpenCode):
+Самый простой путь — одна команда (готовит `.env` и gateway). OpenCode по
+умолчанию не запускается: добавьте `--opencode` или запустите его отдельно,
+как описано ниже.
 
 ```bash
 uv run freeproxy-up
+uv run freeproxy-up --opencode
 ```
 
 Если шлюз уже запущен и в `.env` задан `FP_API_KEYS`:
@@ -25,6 +27,16 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 `--force` (с бэкапом `.bak-YYYYmmdd-HHMMSS`). Полная генерация конфига
 остаётся за `freeproxy-setup --agent opencode`. Ниже — ручная
 настройка и объяснение полей.
+
+> TUI OpenCode требует интерактивный терминал: `freeproxy-opencode` запускает
+> его, только если stdin и stdout — TTY. В неинтерактивном окружении (CI, pipe,
+> захваченный вывод) команда завершится с кодом `1` — используйте `--dry-run`,
+> он печатает команду и не запускает OpenCode.
+
+Для демо без ключа есть отдельные лаунчеры: `Запустить_демо.cmd` на Windows или
+`./start-demo.sh` на Linux/macOS. Они явно включают демо-режим, слушают только
+`127.0.0.1` и ставят `FP_ANONYMOUS_DAILY_REQUESTS=5`; явные значения из `.env`
+не переопределяются. Обычный запуск — `uv run freeproxy`.
 
 Инструкция рассчитана на **OpenCode V2** (конфигурация `opencode.jsonc`,
 провайдеры в `providers`, модели в `models`). Для V1 используйте
@@ -116,7 +128,9 @@ cp examples/opencode.jsonc ./opencode.jsonc
 
 Полный список моделей (`auto`, `fast`, `coding`, `reasoning`, `vision`,
 `arena-ai`, `glm-flash`, `glm`, `qwen-max`, `qwen-plus`, `deepseek-chat`,
-`deepseek-reasoner`) — в [examples/opencode.jsonc](../examples/opencode.jsonc).
+`deepseek-reasoner`, `giga-ultra`, `giga-3-pro`, `giga-3-lightning`,
+`giga-2-max`, `giga-2-pro`, `giga-2`) — в
+[examples/opencode.jsonc](../examples/opencode.jsonc).
 
 Если OpenCode запускается не на той же машине, где шлюз, замените
 `http://127.0.0.1:8080/v1` на доступный адрес (например,
@@ -197,12 +211,44 @@ opencode run --model freeproxy/coding "Напиши тест для rate limiter
 | Сложные рассуждения | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max |
 | Картинки | `freeproxy/vision` | Qwen 3.8 Max → GLM-5v |
 | Arena (экспериментально) | `freeproxy/arena-ai` | Arena → Qwen Max → DeepSeek Chat; tools не поддерживаются |
+| GigaChat (Сбер) | `freeproxy/giga-ultra` | GigaChat 3 Ultra (есть также `giga-3-pro`, `giga-2`) |
 | Конкретный провайдер | `freeproxy/glm` и т.п. | без fallback |
+| Демо без входа | `freeproxy-demo/pollinations-demo` | Pollinations Classic, только при `FP_DEMO_PROVIDER=true` |
 
 Для агентной работы (Build) начните с `coding`. Если Qwen 3.7 Plus перегружен,
 alias автоматически уйдёт в GLM 4.7 или DeepSeek Chat. В примере заголовок
 `X-FreeProxy-Provider` не задан; для принудительного провайдера выбирайте
 конкретную модель, например `glm`.
+
+### Демо без авторизации
+
+В [`examples/opencode.demo.jsonc`](../examples/opencode.demo.jsonc) есть отдельный
+провайдер `freeproxy-demo`. Он появляется в `/models` как
+`FreeProxyAPI Demo (no auth)` → `pollinations-demo` и работает, только если шлюз
+запущен с `FP_DEMO_PROVIDER=true`. Браузерный вход и ключ upstream
+не нужны: шлюз пропускает такие запросы анонимно. Это публичный best-effort
+сервис без SLA: промпты могут логироваться третьей стороной, поэтому модель
+предназначена только для короткой проверки установки.
+
+Для самого быстрого старта демо-лаунчеры (`Запустить_демо.cmd` /
+`./start-demo.sh`) сами скопируют
+[`examples/opencode.demo.jsonc`](../examples/opencode.demo.jsonc) в корень
+репозитория как `opencode.jsonc`, сохранив обычный конфиг как
+`opencode.jsonc.normal-backup-N`. При ручном запуске сделайте это вручную. В этом
+конфиге демо-модель уже выбрана по умолчанию, а агент `demo` отключает инструменты, заголовки и автоматическую
+компактацию — запрос остаётся маленьким и не упирается в лимит upstream на
+размер промпта. Обычный `examples/opencode.jsonc` сохраняет штатного агента
+`build` для реальной работы с кодом.
+
+Демо-лаунчеры ставят `FP_ANONYMOUS_DAILY_REQUESTS=5`, поэтому анонимный клиент
+без ключа получает 5 запросов в сутки. Это отдельная настройка, её обычное
+значение по умолчанию — `1000`; клиенты с ключом сохраняют
+`FP_CLIENT_DAILY_REQUESTS`. Помимо `pollinations-demo`,
+в демо-конфиге есть `demo-glm`, `demo-qwen`, `demo-deepseek` и `demo-giga` —
+это **не настоящие модели этих сетей**, а демо-пункты, которые все отвечают
+через Pollinations. Настоящие GLM/Qwen/DeepSeek/GigaChat требуют авторизации
+upstream: без токенов или ключей шлюз не может получить от них ответ, поэтому
+для реальной работы нужны `freeproxy-auth login ...` или `GIGA_AUTH_KEY`.
 
 ## 6. Tool calling
 
@@ -217,7 +263,7 @@ alias автоматически уйдёт в GLM 4.7 или DeepSeek Chat. В 
 у неё `tools: false`, потому что Arena не поддерживает нативный tool calling.
 Для агентных задач используйте `coding`, а не `arena-ai`. Если модель начинает
 «ломать» JSON tool call, попробуйте `coding` или конкретный
-`qwen-coder`/`deepseek-chat`, а не `auto`.
+`qwen-plus`/`deepseek-chat`, а не `auto`.
 
 Если в `auto`/`fast`/`coding` запрос с `tools` доходит до последнего кандидата
 Arena, tool calling может деградировать: у Arena `supports_tools: false`. Для

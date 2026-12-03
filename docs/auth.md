@@ -165,6 +165,7 @@ Auth store: secrets/tokens.json
 | `freeproxy-auth clear --provider arena` | запись `arena`, браузерный профиль и экспорты Arena |
 | `freeproxy-auth clear --provider giga` | `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID`, `GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` из `.env` (или `--env-file`) |
 | `freeproxy-auth clear --provider giga --include-ca` | дополнительно файл, на который указывает `GIGA_CA_BUNDLE` |
+| `freeproxy-ca remove` | CA bundle: `--path`, иначе `GIGA_CA_BUNDLE` из `.env`/окружения; `--all` — ещё root/sub; `--dry-run`, `--yes`, `--json` |
 | `freeproxy-auth clear --provider all` | всё для `glm`/`qwen`/`deepseek`/`arena` плюс `GIGA_*` из `.env`; GigaChat в token store не хранится |
 | `freeproxy-auth clear ... --dry-run` | ничего; только показывает, что было бы удалено |
 | `freeproxy-auth clear ... --yes` | без интерактивного подтверждения |
@@ -185,7 +186,9 @@ Auth store: secrets/tokens.json
 - занятый браузерный профиль (OSError/EBUSY) пропускается с предупреждением;
   команда не завершает браузер, шлюз и не удаляет чужие файлы;
 - CA bundle удаляется только с `--include-ca` и только сам файл: общие
-  root/sub-сертификаты и каталог остаются;
+  root/sub-сертификаты и каталог остаются; CA-часть эквивалентна
+  `freeproxy-ca remove` (с `--all` она дополнительно удаляет root/sub), но
+  `clear --include-ca` ещё и убирает GIGA-ключи из `.env`;
 - удаление файлов — best-effort: `rmtree`/`unlink` освобождают имена, но
   журналируемые ФС, снапшоты и SSD могут сохранять старые блоки. Для
   гарантированного уничтожения используйте шифрование диска или

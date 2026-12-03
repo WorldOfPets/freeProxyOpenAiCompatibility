@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from dotenv import dotenv_values
 
 ROOT_URL = "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
 SUB_URL = "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt"
@@ -39,6 +40,18 @@ BUNDLE_NAME = "giga-ca-bundle.pem"
 
 DEFAULT_DIR = Path("secrets") / "certs"
 DEFAULT_TIMEOUT = 20.0
+
+DOTENV_NAME = ".env"
+# Never delete credential stores or environment/auth files through this command.
+PROTECTED_NAMES = frozenset(
+    {
+        DOTENV_NAME,
+        "tokens.json",
+        "tokens.sqlite",
+        "upstream.env",
+        "deepseek-auth.json",
+    }
+)
 
 ClientFactory = Callable[[float, bool], httpx.Client]
 Warn = Callable[[str], None]
@@ -73,6 +86,31 @@ class InstallResult:
     bundle: Path
     backups: list[tuple[Path, Path]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RemoveResult:
+    """Outcome of a CA removal; paths only, never certificate contents."""
+
+    dry_run: bool
+    bundle: Path
+    removed: list[Path] = field(default_factory=list)
+    missing: list[Path] = field(default_factory=list)
+    root: Path | None = None
+    sub: Path | None = None
+    # Internal plan detail; deliberately absent from ``as_json`` so the JSON
+    # shape stays {dry_run, bundle, removed, missing, root, sub}.
+    would_remove: list[Path] = field(default_factory=list)
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "bundle": str(self.bundle),
+            "removed": [str(path) for path in self.removed],
+            "missing": [str(path) for path in self.missing],
+            "root": str(self.root) if self.root is not None else None,
+            "sub": str(self.sub) if self.sub is not None else None,
+        }
 
 
 def _warn(message: str) -> None:
@@ -252,6 +290,120 @@ def resolve_bundle_path(
     return resolve_install_dir(env=values, cwd=cwd) / BUNDLE_NAME
 
 
+def _dotenv_bundle(directory: Path) -> str:
+    """Return ``GIGA_CA_BUNDLE`` from ``directory/.env``, never other values."""
+    env_path = directory / DOTENV_NAME
+    if not env_path.is_file():
+        return ""
+    try:
+        values = dotenv_values(env_path)
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return (values.get("GIGA_CA_BUNDLE") or "").strip()
+
+
+def _env_with_dotenv(
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> tuple[Path, dict[str, str]]:
+    """Return ``(base, merged env)`` with ``GIGA_CA_BUNDLE`` from ``base/.env``.
+
+    Only that one key is read from ``.env``. A relative value resolves against
+    ``base`` (the process CWD by default) and wins over the process environment,
+    unlike ``_load_env``.
+    """
+    base = (cwd if cwd is not None else Path.cwd()).expanduser()
+    values = dict(env if env is not None else os.environ)
+    configured = _dotenv_bundle(base)
+    if configured:
+        candidate = Path(configured).expanduser()
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        values["GIGA_CA_BUNDLE"] = str(candidate)
+    return base, values
+
+
+def resolve_remove_path(
+    *,
+    path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Pick the bundle to remove: --path, then .env, then process env, then default."""
+    if path is not None:
+        return resolve_bundle_path(path=path)
+    base, values = _env_with_dotenv(env=env, cwd=cwd)
+    return resolve_bundle_path(env=values, cwd=base)
+
+
+def _is_protected_file(path: Path) -> bool:
+    names = {path.name.lower()}
+    with suppress(OSError):
+        names.add(path.resolve(strict=False).name.lower())
+    for name in names:
+        if name in PROTECTED_NAMES:
+            return True
+        if name.endswith("-auth.json") or name == "tokens.sqlite":
+            return True
+        if name.endswith(".sqlite") and "token" in name:
+            return True
+    return False
+
+
+def _ensure_removable(path: Path) -> None:
+    if path.is_dir():
+        raise CAError(f"refusing to remove a directory: {path}")
+    if _is_protected_file(path):
+        raise CAError(f"refusing to remove a protected credential file: {path}")
+
+
+def _removal_targets(bundle: Path, include_ca: bool) -> list[Path]:
+    targets = [bundle]
+    if include_ca:
+        targets.append(bundle.parent / ROOT_NAME)
+        targets.append(bundle.parent / SUB_NAME)
+    return targets
+
+
+def remove_ca(
+    path: str | Path,
+    *,
+    include_ca: bool = False,
+    dry_run: bool = False,
+) -> RemoveResult:
+    """Remove the CA bundle (and optionally root/sub) after safety checks.
+
+    Directories, credential stores and auth files are always refused. Missing
+    targets are reported, not treated as errors, so the command is idempotent.
+    """
+    bundle = Path(path).expanduser()
+    targets = _removal_targets(bundle, include_ca)
+    # Validate every target before deleting anything so --all is all-or-nothing.
+    for target in targets:
+        _ensure_removable(target)
+
+    result = RemoveResult(
+        dry_run=dry_run,
+        bundle=bundle,
+        root=bundle.parent / ROOT_NAME if include_ca else None,
+        sub=bundle.parent / SUB_NAME if include_ca else None,
+    )
+    for target in targets:
+        if not (target.is_symlink() or target.is_file()):
+            result.missing.append(target)
+            continue
+        if dry_run:
+            result.would_remove.append(target)
+            continue
+        try:
+            target.unlink()
+        except OSError as exc:
+            raise CAError(f"cannot remove {target}: {_describe(exc)}") from None
+        result.removed.append(target)
+    return result
+
+
 def install(
     target_dir: Path,
     *,
@@ -352,7 +504,8 @@ def _positive_timeout(value: str) -> float:
 
 
 def _install_command(args: argparse.Namespace) -> int:
-    target_dir = resolve_install_dir(directory=args.dir)
+    _, values = _env_with_dotenv()
+    target_dir = resolve_install_dir(directory=args.dir, env=values)
     try:
         result = install(target_dir, force=args.force, timeout=args.timeout)
     except CAError as exc:
@@ -382,7 +535,8 @@ def _install_command(args: argparse.Namespace) -> int:
 
 
 def _check_command(args: argparse.Namespace) -> int:
-    path = resolve_bundle_path(path=args.path)
+    _, values = _env_with_dotenv()
+    path = resolve_bundle_path(path=args.path, env=values)
     result = check_bundle(path)
     if args.json:
         print(json.dumps(result.as_json(), ensure_ascii=False))
@@ -393,7 +547,78 @@ def _check_command(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _render_remove(result: RemoveResult, *, preview: bool = False) -> str:
+    if preview:
+        heading = "FreeProxyAPI CA removal (plan)"
+    elif result.dry_run:
+        heading = "FreeProxyAPI CA removal (dry-run)"
+    else:
+        heading = "FreeProxyAPI CA removal"
+    lines = [heading]
+    entries: list[tuple[str, Path]] = [("bundle", result.bundle)]
+    if result.root is not None:
+        entries.append(("root", result.root))
+    if result.sub is not None:
+        entries.append(("sub", result.sub))
+    planned = result.dry_run or preview
+    removed = result.would_remove if planned else result.removed
+    for label, path in entries:
+        if path in removed:
+            status = "would remove" if planned else "removed"
+        elif path in result.missing:
+            status = "not found"
+        else:
+            status = "not removed"
+        lines.append(f"  {label:<6}  {path}  {status}")
+    return "\n".join(lines)
+
+
+def _confirm_removal() -> bool:
+    if sys.stdin is None:
+        return False
+    print("Remove the listed CA file(s)? [y/N] ", end="", file=sys.stderr, flush=True)
+    try:
+        answer = sys.stdin.readline()
+    except (OSError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
+def _remove_command(args: argparse.Namespace) -> int:
+    bundle = resolve_remove_path(path=args.path)
+    try:
+        plan = remove_ca(bundle, include_ca=args.all, dry_run=True)
+    except CAError as exc:
+        print(f"freeproxy-ca: error: {exc}", file=sys.stderr)
+        return 1
+
+    if not args.json and (args.dry_run or not args.yes):
+        print(_render_remove(plan, preview=not args.dry_run))
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(plan.as_json(), ensure_ascii=False))
+        return 0
+
+    if not args.yes and plan.would_remove and not _confirm_removal():
+        print("freeproxy-ca: aborted; nothing changed", file=sys.stderr)
+        return 0
+
+    try:
+        result = remove_ca(bundle, include_ca=args.all, dry_run=False)
+    except CAError as exc:
+        print(f"freeproxy-ca: error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result.as_json(), ensure_ascii=False))
+    elif args.yes:
+        print(_render_remove(result))
+    else:
+        print(f"freeproxy-ca: removed {len(result.removed)} CA file(s)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-ca",
         description="Install and validate the Russian Trusted CA bundle for GigaChat.",
@@ -423,13 +648,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_parser = subparsers.add_parser("check", help="validate an existing CA bundle")
     check_parser.add_argument(
         "--path",
-        help="bundle path (default: GIGA_CA_BUNDLE, then secrets/certs/giga-ca-bundle.pem)",
+        help="bundle path (default: .env GIGA_CA_BUNDLE, then env, "
+        "then secrets/certs/giga-ca-bundle.pem)",
     )
     check_parser.add_argument("--json", action="store_true", help="machine-readable output")
 
-    args = parser.parse_args(argv)
+    remove_parser = subparsers.add_parser(
+        "remove", help="remove CA files after explicit confirmation"
+    )
+    remove_parser.add_argument(
+        "--path",
+        help="bundle path (default: .env GIGA_CA_BUNDLE, then env, "
+        "then secrets/certs/giga-ca-bundle.pem)",
+    )
+    remove_parser.add_argument(
+        "--all",
+        action="store_true",
+        help=f"also remove {ROOT_NAME} and {SUB_NAME} in the bundle directory",
+    )
+    remove_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print what would be removed and change nothing",
+    )
+    remove_parser.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    remove_parser.add_argument("--json", action="store_true", help="machine-readable output")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     if args.command == "install":
         return _install_command(args)
+    if args.command == "remove":
+        return _remove_command(args)
     return _check_command(args)
 
 

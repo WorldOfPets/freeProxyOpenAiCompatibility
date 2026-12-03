@@ -26,6 +26,13 @@ credentials и пути.
 его PID и лог лежат в `~/.local/state/freeproxy`; `uv run freeproxy-logs`
 показывает хвост, `uv run freeproxy-down` останавливает процесс.
 
+## Прокси из окружения игнорируется
+
+Внутренние HTTP-клиенты провайдеров, auth/captcha и браузеры запускаются с
+`trust_env=False` / `--no-proxy-server` и **намеренно не используют**
+`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` из окружения. Так токены и cookies не
+уходят в чужой прокси. Явный egress-прокси — отдельная задача (issue #11).
+
 ## Дальше три проверки
 
 ```bash
@@ -170,8 +177,8 @@ curl -i -H "Authorization: Bearer <key>" \
 ```
 
 - `client_rpm` — подождите или поднимите `FP_CLIENT_RPM`.
-- `client_daily` — сброс в 00:00 UTC; поднимите
-  `FP_CLIENT_DAILY_REQUESTS`.
+- `client_daily` — сброс в 00:00 UTC; поднимите `FP_CLIENT_DAILY_REQUESTS`
+  для клиентов с ключом или `FP_ANONYMOUS_DAILY_REQUESTS` для анонимного демо.
 - `gateway_rpm` — конкурирующие клиенты; поднимите `FP_GLOBAL_RPM` или
   уменьшите параллелизм.
 - `provider:*` — upstream-квота/`max_rpm`; подождите, выберите другую модель
@@ -306,6 +313,15 @@ upstream_rate_limited`. Физлицам доступен один поток �
 Chat отвечает `503`, health — `503`. `uv run python scripts/check_upstreams.py`
 показывает строку `native giga` с detail об отсутствующих креденшелах.
 ## OpenCode
+
+### После `freeproxy-up` терминал заполняется буквами/символами
+
+`freeproxy-up` по умолчанию OpenCode не запускает — только gateway. Если вы
+добавили `--opencode`, но у терминала нет настоящего TTY (вывод захвачен
+другой программой или команда запущена изнутри OpenCode), запуск
+пропускается: `up` печатает сводку и подсказку. Стартуйте `opencode`
+отдельно в обычном терминале; `--no-opencode` остаётся совместимым
+синонимом пропуска.
 
 ### Провайдер не появился
 

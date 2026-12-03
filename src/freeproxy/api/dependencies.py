@@ -69,7 +69,7 @@ async def enforce_client_limits(
 ) -> ClientLimitResult:
     limiter = request.app.state.client_limiter
     try:
-        result = limiter.check(identity.id)
+        result = limiter.check(identity.id, anonymous=identity.anonymous)
     except RateLimitExceeded:
         request.app.state.metrics.record_client_rate_limit()
         raise

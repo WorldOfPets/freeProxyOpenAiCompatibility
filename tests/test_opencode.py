@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,6 +15,7 @@ from freeproxy.opencode import KEY_ENV_NAME, main, normalise_base_url
 
 KEY = "client-key-0123456789abcdef"
 EXAMPLE_TEXT = '{\n  // example config\n  "model": "freeproxy/auto"\n}\n'
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
@@ -78,11 +82,13 @@ def _prepare(
     handler: Callable[[httpx.Request], httpx.Response] | None = None,
     binary: str | None = "/usr/bin/opencode",
     example: bool = True,
+    tty: bool = True,
 ) -> dict[str, object]:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FP_API_KEYS", KEY)
     monkeypatch.setattr(opencode, "_new_client", lambda: _client_for(handler or _gateway_handler()))
     monkeypatch.setattr(opencode.shutil, "which", lambda name: binary)
+    monkeypatch.setattr(opencode, "_can_launch_tui", lambda: tty)
     if example:
         path = _example(tmp_path)
         monkeypatch.setattr(opencode, "_example_path", lambda: path)
@@ -182,6 +188,63 @@ def test_missing_binary_fails_without_exec(
     captured = capsys.readouterr()
     assert "opencode" in captured.err
     assert "PATH" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# TTY guard
+
+
+def test_non_tty_refuses_to_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch, tty=False)
+
+    code = main([])
+
+    assert code == 1
+    assert "args" not in calls
+    # prepare() must not run: it would validate settings/gateway and copy config.
+    assert not (tmp_path / "opencode.jsonc").exists()
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "interactive terminal" in captured.err
+    assert "TTY" in captured.err
+    assert "--dry-run" in captured.err
+    assert KEY not in output
+
+
+def test_dry_run_works_without_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch, tty=False)
+
+    code = main(["--dry-run"])
+
+    assert code == 0
+    assert "args" not in calls
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "dry run" in output
+    assert "command: /usr/bin/opencode --standalone" in output
+    assert KEY not in output
+
+
+def test_module_entrypoint_refuses_without_tty(tmp_path: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "freeproxy.opencode"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 1
+    assert "interactive terminal" in result.stderr
+    assert "TTY" in result.stderr
+    assert "--dry-run" in result.stderr
+    assert KEY not in result.stdout + result.stderr
+    assert not (tmp_path / "opencode.jsonc").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -334,3 +397,98 @@ def test_example_path_finds_repo_example() -> None:
     path = opencode._example_path()
     assert path is not None
     assert path.name == "opencode.jsonc"
+
+
+# ---------------------------------------------------------------------------
+# GigaChat models
+
+
+def _load_jsonc(path: Path) -> dict[str, object]:
+    """Parse the subset of JSONC used by the tracked OpenCode configs.
+
+    Only full-line ``//`` comments appear in these files, so stripping them
+    is enough and keeps the test dependency-free.
+    """
+    lines = [
+        line
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("//")
+    ]
+    return json.loads("\n".join(lines))
+
+
+def _giga_models() -> list[str]:
+    config = json.loads((REPO_ROOT / "config" / "providers.json").read_text(encoding="utf-8"))
+    providers = config["providers"]
+    giga = next(provider for provider in providers if provider["id"] == "giga")
+    return list(giga["models"])
+
+
+@pytest.mark.parametrize("config_name", ["opencode.jsonc", "examples/opencode.jsonc"])
+def test_opencode_configs_include_giga_models(config_name: str) -> None:
+    config = _load_jsonc(REPO_ROOT / config_name)
+    models = config["providers"]["freeproxy"]["models"]  # type: ignore[index]
+
+    expected = {
+        "giga-ultra": "GigaChat-3-Ultra",
+        "giga-3-pro": "GigaChat-3-Pro",
+        "giga-3-lightning": "GigaChat-3-Lightning",
+        "giga-2-max": "GigaChat-2-Max",
+        "giga-2-pro": "GigaChat-2-Pro",
+        "giga-2": "GigaChat-2",
+    }
+    assert sorted(expected.values()) == sorted(_giga_models())
+
+    for key, provider_model in expected.items():
+        entry = models[key]
+        assert entry["modelID"] == f"giga/{provider_model}"
+        assert entry["capabilities"]["tools"] is True
+
+
+@pytest.mark.parametrize("config_name", ["opencode.jsonc", "examples/opencode.jsonc"])
+def test_opencode_configs_keep_existing_models(config_name: str) -> None:
+    config = _load_jsonc(REPO_ROOT / config_name)
+    models = config["providers"]["freeproxy"]["models"]  # type: ignore[index]
+
+    for key in ("auto", "fast", "coding", "reasoning"):
+        assert key in models
+
+    prefixes = {entry["modelID"].split("/", 1)[0] for entry in models.values()}
+    assert prefixes & {"glm", "qwen", "deepseek"}
+
+
+def test_root_opencode_config_is_not_a_demo_config() -> None:
+    config = _load_jsonc(REPO_ROOT / "opencode.jsonc")
+
+    assert config["model"] == "freeproxy/auto"
+    providers = config["providers"]  # type: ignore[index]
+    assert "freeproxy" in providers
+    assert "freeproxy-demo" not in providers
+
+
+def test_demo_opencode_config_is_examples_only() -> None:
+    config = _load_jsonc(REPO_ROOT / "examples" / "opencode.demo.jsonc")
+
+    assert config["model"] == "freeproxy-demo/pollinations-demo"
+    assert config["default_agent"] == "demo"
+    providers = config["providers"]  # type: ignore[index]
+    demo = providers["freeproxy-demo"]
+    assert {
+        "pollinations-demo",
+        "demo-glm",
+        "demo-qwen",
+        "demo-deepseek",
+        "demo-giga",
+    } <= set(demo["models"])
+    assert all(model["modelID"] == "pollinations/openai-fast" for model in demo["models"].values())
+
+
+@pytest.mark.parametrize("config_name", ["opencode.jsonc", "examples/opencode.jsonc"])
+def test_opencode_configs_use_env_key_only(config_name: str) -> None:
+    path = REPO_ROOT / config_name
+    config = _load_jsonc(path)
+    provider = config["providers"]["freeproxy"]  # type: ignore[index]
+
+    assert "FREEPROXY_API_KEY" in provider["env"]
+    assert "secrets/opencode-key.txt" not in path.read_text(encoding="utf-8")
+    assert "apiKey" not in provider["settings"]

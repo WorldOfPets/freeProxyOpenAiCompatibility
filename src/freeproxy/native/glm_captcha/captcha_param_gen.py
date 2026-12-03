@@ -63,18 +63,20 @@ def make_captcha_request(access_key_id, secret_key, scene_id):
     body = "&".join(
         [f"{k}={urllib.parse.quote(str(v), safe='')}" for k, v in params.items()]
     )
-    response = httpx.post(
-        "https://no8xfe.captcha-open-southeast.aliyuncs.com/",
-        headers={
-            "Accept": "*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Cache-Control": "no-cache",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Pragma": "no-cache",
-        },
-        data=body,
-        timeout=30,
-    )
+    # trust_env=False: never relay Aliyun captcha credentials through an
+    # ambient HTTP(S)_PROXY configured in the operator's shell.
+    with httpx.Client(timeout=30, trust_env=False) as client:
+        response = client.post(
+            "https://no8xfe.captcha-open-southeast.aliyuncs.com/",
+            headers={
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Cache-Control": "no-cache",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Pragma": "no-cache",
+            },
+            data=body,
+        )
     return response
 
 
@@ -456,15 +458,15 @@ if __name__ == "__main__":
 
 # Make POST request
 if __name__ == "__main__":
-    response = httpx.post(
-        "https://no8xfe-verify.captcha-open-southeast.aliyuncs.com/",
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Referer": "",
-        },
-        data=body,
-        timeout=30,
-    )
+    with httpx.Client(timeout=30, trust_env=False) as _client:
+        response = _client.post(
+            "https://no8xfe-verify.captcha-open-southeast.aliyuncs.com/",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Referer": "",
+            },
+            data=body,
+        )
 
 if __name__ == "__main__":
     print(f"\n=== Response ===")

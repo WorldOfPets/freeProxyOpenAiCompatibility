@@ -30,7 +30,8 @@ uv run freeproxy-setup --agent all --yes
 
 ## Гайды по агентам
 
-- [OpenCode](agents/opencode.md) — проверено вживую; `opencode.jsonc`.
+- [OpenCode](agents/opencode.md) — проверено вживую; `opencode.jsonc` и
+  мульти-агентный пример `examples/opencode-multi-agent.jsonc`.
 - [Codex CLI](agents/codex.md) — проверено на 0.80.0; версии 0.84+ и мосты.
 - [Continue](agents/continue.md) — проверено через Continue CLI (`continue-ok`).
 - [Cline](agents/cline.md) — проверено вручную в UI.

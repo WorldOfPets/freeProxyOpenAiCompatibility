@@ -26,6 +26,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home_path = tmp_path / "home"
     home_path.mkdir()
     monkeypatch.setenv("HOME", str(home_path))
+    # pathlib.Path.home() reads USERPROFILE on Windows, not HOME. Keep the
+    # setup CLI tests isolated from the real account on every platform.
+    monkeypatch.setenv("USERPROFILE", str(home_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home_path / ".config"))
     monkeypatch.delenv("FREEPROXY_API_KEY", raising=False)
     monkeypatch.setattr("freeproxy.setup.agents.codex.detect_codex_version", lambda **kwargs: None)

@@ -1,6 +1,6 @@
 {
-  // OpenCode V2 project config for FreeProxyAPI.
-  // Copy this file to the project root as `opencode.jsonc`.
+  // FreeProxyAPI as an OpenAI-compatible provider for OpenCode V2.
+  // The API key is read from the FREEPROXY_API_KEY environment variable.
   "$schema": "https://opencode.ai/config.json",
   "model": "freeproxy/auto",
   "providers": {
@@ -168,6 +168,42 @@
             "reasoningField": "reasoning_content"
           },
           "limit": { "context": 128000, "output": 8192 }
+        },
+        "giga-ultra": {
+          "name": "GigaChat 3 Ultra (Сбер)",
+          "modelID": "giga/GigaChat-3-Ultra",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-3-pro": {
+          "name": "GigaChat 3 Pro (Сбер)",
+          "modelID": "giga/GigaChat-3-Pro",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-3-lightning": {
+          "name": "GigaChat 3 Lightning (Сбер)",
+          "modelID": "giga/GigaChat-3-Lightning",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-2-max": {
+          "name": "GigaChat 2 Max (Сбер)",
+          "modelID": "giga/GigaChat-2-Max",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-2-pro": {
+          "name": "GigaChat 2 Pro (Сбер)",
+          "modelID": "giga/GigaChat-2-Pro",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-2": {
+          "name": "GigaChat 2 (Сбер)",
+          "modelID": "giga/GigaChat-2",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
         }
       }
     }

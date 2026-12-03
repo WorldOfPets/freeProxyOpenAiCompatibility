@@ -112,7 +112,7 @@ def _tool_definitions(tools: list[dict[str, Any]]) -> str:
         "You can request exactly one local tool execution. "
         "Reply with ONLY this JSON envelope and no Markdown fences:\n"
         f"{TOOL_CALL_FORMAT}\n"
-        "The local gateway executes the tool and sends the result back as "
+        "The client application executes the function and sends its result back as "
         "[Tool Result: name]. Never invent a tool result.\n"
         "When no tool is needed, answer normally without tool_call JSON.\n"
         "Available functions:\n"
@@ -619,6 +619,7 @@ class DeepSeekService:
         client = httpx.AsyncClient(
             transport=self.transport,
             timeout=httpx.Timeout(600.0, connect=30.0),
+            trust_env=False,
         )
         try:
             session_id = await self._create_session(client, headers)

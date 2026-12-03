@@ -424,6 +424,7 @@ class GlmHttpTransport:
         client = httpx.AsyncClient(
             transport=self.transport,
             timeout=httpx.Timeout(self.timeout_seconds, connect=30.0),
+            trust_env=False,
         )
         try:
             request = client.build_request(

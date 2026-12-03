@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ipaddress
 import json
+import logging
 import os
 import re
 from collections.abc import Mapping
@@ -22,6 +24,8 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .errors import ConfigurationError
+
+logger = logging.getLogger("freeproxy.config")
 
 DEFAULT_AUTH_STORE_PATH = Path("secrets/tokens.json")
 DEFAULT_GIGA_SCOPE = "GIGACHAT_API_PERS"
@@ -67,6 +71,18 @@ def is_safe_model_id(value: str) -> bool:
     return bool(MODEL_ID_PATTERN.fullmatch(value))
 
 
+def _is_loopback_host(value: str) -> bool:
+    host = value.strip().lower()
+    if host == "localhost":
+        return True
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class ProviderConfig(BaseModel):
     """Configuration of one upstream OpenAI-compatible proxy."""
 
@@ -96,6 +112,9 @@ class ProviderConfig(BaseModel):
     inject_max_tokens: bool = True
     auth_required: bool = True
     native: Literal["deepseek", "qwen", "glm", "giga", "arena"] | None = None
+    # Marks a best-effort third-party demo provider. It stays disabled unless
+    # the operator opts in explicitly with FP_DEMO_PROVIDER=true.
+    demo: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -363,6 +382,7 @@ class Settings(BaseSettings):
 
     client_rpm: int = Field(default=30, ge=1, le=6000)
     client_daily_requests: int = Field(default=1000, ge=0, le=1_000_000)
+    anonymous_daily_requests: int = Field(default=1000, ge=0, le=1_000_000)
     client_max_concurrency: int = Field(default=2, ge=1, le=64)
     global_rpm: int = Field(default=60, ge=1, le=10_000)
     global_max_concurrency: int = Field(default=8, ge=1, le=256)
@@ -487,6 +507,11 @@ class Settings(BaseSettings):
     def _validate_limits(self) -> Settings:
         if self.default_max_tokens > self.max_output_tokens:
             raise ValueError("FP_DEFAULT_MAX_TOKENS must be <= FP_MAX_OUTPUT_TOKENS")
+        if self.allow_anonymous and not self.api_key_list and not _is_loopback_host(self.host):
+            raise ValueError(
+                "FP_ALLOW_ANONYMOUS=true requires FP_HOST to be a loopback address "
+                "(127.0.0.1, ::1 or localhost). Use FP_API_KEYS for a network-accessible host."
+            )
         if not self.api_key_list and not self.allow_anonymous:
             raise ValueError(
                 "Client authentication is not configured: FP_API_KEYS is empty and "
@@ -601,7 +626,7 @@ def load_proxy_config(
         )
 
     try:
-        return ProxyConfig.model_validate(data)
+        config = ProxyConfig.model_validate(data)
     except ValidationError as exc:
         details = []
         for error in exc.errors()[:5]:
@@ -610,3 +635,23 @@ def load_proxy_config(
         raise ConfigurationError(
             f"Invalid providers config {config_path}: " + "; ".join(details)
         ) from None
+
+    # Demo providers are never enabled by accident: the registry ships them
+    # disabled and only an explicit opt-in flips them on. A custom registry
+    # that enables one deliberately is left untouched.
+    opt_in = str(env_values.get("FP_DEMO_PROVIDER", "")).strip().lower()
+    if opt_in in {"1", "true", "yes", "on"}:
+        for provider in config.providers:
+            if provider.demo:
+                provider.enabled = True
+
+    enabled_demos = [
+        provider.id for provider in config.providers if provider.demo and provider.enabled
+    ]
+    if enabled_demos:
+        logger.warning(
+            "demo provider(s) enabled: %s; prompts are sent to a public third-party "
+            "service that may log or cache them and has no uptime guarantee",
+            ", ".join(enabled_demos),
+        )
+    return config

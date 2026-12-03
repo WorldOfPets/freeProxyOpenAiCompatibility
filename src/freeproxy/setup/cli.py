@@ -15,7 +15,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_API_KEY_ENV = "FREEPROXY_API_KEY"
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-setup",
         description=(
@@ -139,7 +139,7 @@ def main(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
-    parser = _build_parser()
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.list:

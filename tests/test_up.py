@@ -34,8 +34,9 @@ def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(up, "_port_is_free", lambda host, port: True)
     # Keep the doctor offline by default; individual tests override it.
     monkeypatch.setattr(up, "run_checks", lambda **kwargs: [])
-    # Default to a non-interactive terminal for the CA prompt.
+    # Default to a non-interactive terminal for the CA prompt and OpenCode.
     monkeypatch.setattr(up, "_is_interactive", lambda: False)
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: False)
 
 
 @pytest.fixture
@@ -886,11 +887,33 @@ def test_no_opencode_does_not_launch(
     monkeypatch.chdir(tmp_path)
     _write_env(tmp_path)
     _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
     monkeypatch.setattr(
         up, "launch_opencode", lambda **kwargs: (_ for _ in ()).throw(AssertionError)
     )
 
     assert up.main(["--no-opencode"]) == 0
+
+
+def test_default_does_not_launch_opencode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    # Even with a usable terminal, the default stays gateway-only.
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
+    monkeypatch.setattr(
+        up, "launch_opencode", lambda **kwargs: (_ for _ in ()).throw(AssertionError)
+    )
+
+    assert up.main([]) == 0
+    output = capsys.readouterr().out
+    assert "OpenCode: skipped (default; use --opencode to launch)." in output
+    assert "opencode  skipped" in output
 
 
 def test_opencode_is_launched(
@@ -899,13 +922,97 @@ def test_opencode_is_launched(
     monkeypatch.chdir(tmp_path)
     _write_env(tmp_path)
     _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
     launched: list[dict[str, object]] = []
     monkeypatch.setattr(up, "launch_opencode", lambda **kwargs: launched.append(kwargs))
 
-    code = up.main([])
+    code = up.main(["--opencode"])
 
     assert code == 0
     assert launched == [{"origin": "http://127.0.0.1:8080", "cwd": tmp_path}]
+
+
+def test_opencode_skipped_in_non_interactive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: False)
+    monkeypatch.setattr(
+        up, "launch_opencode", lambda **kwargs: (_ for _ in ()).throw(AssertionError)
+    )
+
+    code = up.main(["--opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "non-interactive" in output
+    assert "opencode" in output
+
+
+def test_summary_printed_before_opencode_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
+    monkeypatch.setattr(up, "launch_opencode", lambda **kwargs: print("LAUNCH-MARKER"))
+
+    code = up.main(["--opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" in output
+    assert "LAUNCH-MARKER" in output
+    assert output.index("FreeProxyAPI ready") < output.index("LAUNCH-MARKER")
+
+
+def test_opencode_flags_are_mutually_exclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as info:
+        up.main(["--opencode", "--no-opencode"])
+    assert info.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("argv", "terminal", "expected"),
+    [
+        ([], True, "skipped (default; use --opencode)"),
+        (["--opencode"], True, "would launch `opencode --standalone`"),
+        (["--opencode"], False, "skipped (non-interactive terminal)"),
+        (["--no-opencode"], True, "skipped (--no-opencode)"),
+    ],
+)
+def test_dry_run_opencode_variants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    terminal: bool,
+    expected: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: terminal)
+    monkeypatch.setattr(
+        up, "launch_opencode", lambda **kwargs: pytest.fail("dry run must not launch")
+    )
+
+    code = up.main(["--dry-run", *argv])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert f"  opencode     {expected}" in output
 
 
 # ---------------------------------------------------------------------------

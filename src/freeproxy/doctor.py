@@ -607,25 +607,38 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
     return findings
 
 
-def _gigachat_credentials_configured(raw: Mapping[str, str]) -> bool:
-    """GigaChat authenticates with an auth key or a client id/secret pair."""
-    auth_key = (raw.get("GIGA_AUTH_KEY") or "").strip()
-    client_id = (raw.get("GIGA_CLIENT_ID") or "").strip()
-    client_secret = (raw.get("GIGA_CLIENT_SECRET") or "").strip()
-    return bool(auth_key) or bool(client_id and client_secret)
-
-
-def _gigachat_findings(raw: dict[str, str]) -> list[Finding]:
+def _gigachat_findings(
+    raw: dict[str, str],
+    *,
+    giga_enabled: bool = False,
+    settings: Settings | None = None,
+) -> list[Finding]:
     findings: list[Finding] = []
-    auth_key = raw.get("GIGA_AUTH_KEY", "").strip()
-    client_id = raw.get("GIGA_CLIENT_ID", "").strip()
-    client_secret = raw.get("GIGA_CLIENT_SECRET", "").strip()
-    ca_bundle = raw.get("GIGA_CA_BUNDLE", "").strip()
-    verify_raw = raw.get("GIGA_VERIFY_SSL", "").strip()
-    verify_enabled = verify_raw.lower() not in _FALSE_VALUES if verify_raw else True
+    if settings is not None:
+        # Settings already resolves both GIGA_* and the FP_GIGA_* aliases.
+        auth_key = settings.giga_auth_key.get_secret_value().strip()
+        client_id = settings.giga_client_id.get_secret_value().strip()
+        client_secret = settings.giga_client_secret.get_secret_value().strip()
+        ca_bundle = str(settings.giga_ca_bundle).strip() if settings.giga_ca_bundle else ""
+        verify_enabled = settings.giga_verify_ssl
+    else:
+        # Fall back to raw values when Settings validation failed, still
+        # honouring the FP_GIGA_* aliases with canonical names taking priority
+        # (matching the AliasChoices order in Settings).
+        def _raw_alias(name: str) -> str:
+            canonical = (raw.get(name) or "").strip()
+            return canonical or (raw.get(f"FP_{name}") or "").strip()
 
-    has_credentials = _gigachat_credentials_configured(raw)
-    partial = bool(client_id) != bool(client_secret)
+        auth_key = _raw_alias("GIGA_AUTH_KEY")
+        client_id = _raw_alias("GIGA_CLIENT_ID")
+        client_secret = _raw_alias("GIGA_CLIENT_SECRET")
+        ca_bundle = _raw_alias("GIGA_CA_BUNDLE")
+        verify_raw = _raw_alias("GIGA_VERIFY_SSL")
+        verify_enabled = verify_raw.lower() not in _FALSE_VALUES if verify_raw else True
+
+    has_credentials = bool(auth_key) or bool(client_id and client_secret)
+    # A half client pair only matters when there is no auth key to fall back on.
+    partial = not auth_key and bool(client_id) != bool(client_secret)
     presence = (
         f"auth_key={'SET' if auth_key else 'MISSING'}, "
         f"client_id={'SET' if client_id else 'MISSING'}, "
@@ -642,6 +655,17 @@ def _gigachat_findings(raw: dict[str, str]) -> list[Finding]:
         )
     elif has_credentials:
         findings.append(Finding(OK, "gigachat", f"GigaChat credentials: {presence}."))
+    elif giga_enabled:
+        findings.append(
+            Finding(
+                WARN,
+                "gigachat",
+                "GigaChat provider is enabled but GIGA_AUTH_KEY / complete "
+                "GIGA_CLIENT_ID+GIGA_CLIENT_SECRET are missing.",
+                "Set GIGA_AUTH_KEY (or both GIGA_CLIENT_ID and GIGA_CLIENT_SECRET), "
+                "or disable the giga provider in config/providers.json.",
+            )
+        )
     else:
         findings.append(Finding(OK, "gigachat", "GigaChat is not configured (no credentials)."))
 
@@ -813,15 +837,32 @@ def _resolve_path(cwd: Path, value: Path | str) -> Path:
     return path if path.is_absolute() else cwd / path
 
 
+def _providers_file(ctx: _Context) -> Path:
+    """Resolve the providers registry path exactly like the settings loader."""
+    if ctx.settings is not None:
+        return _resolve_path(ctx.cwd, ctx.settings.providers_file)
+    return _resolve_path(ctx.cwd, ctx.raw.get("FP_PROVIDERS_FILE") or "config/providers.json")
+
+
+def _giga_provider_enabled(ctx: _Context) -> bool:
+    """Return True when the providers registry has an enabled native giga provider.
+
+    Config read/validation errors are reported by `_providers_findings`; here they
+    just mean we cannot tell, so the GigaChat check stays silent about enablement.
+    """
+    try:
+        config = load_proxy_config(_providers_file(ctx), env=ctx.raw)
+    except (ConfigurationError, OSError, UnicodeError):
+        return False
+    return any(provider.enabled and provider.native == "giga" for provider in config.providers)
+
+
 def _providers_findings(ctx: _Context) -> list[Finding]:
     findings: list[Finding] = []
+    providers_file = _providers_file(ctx)
     if ctx.settings is not None:
-        providers_file = _resolve_path(ctx.cwd, ctx.settings.providers_file)
         default_alias = ctx.settings.default_alias
     else:
-        providers_file = _resolve_path(
-            ctx.cwd, ctx.raw.get("FP_PROVIDERS_FILE") or "config/providers.json"
-        )
         default_alias = ctx.raw.get("FP_DEFAULT_ALIAS") or "auto"
 
     try:
@@ -872,6 +913,19 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
             )
         )
 
+    for provider in enabled:
+        if provider.demo:
+            findings.append(
+                Finding(
+                    WARN,
+                    "providers",
+                    f"Demo provider `{provider.id}` is enabled: prompts leave the machine "
+                    "and go to a public best-effort service that may log or cache them.",
+                    "Use it only for a short installation check; unset FP_DEMO_PROVIDER "
+                    "or set enabled=false in config/providers.json to disable it.",
+                )
+            )
+
     if default_alias not in config.aliases:
         findings.append(
             Finding(
@@ -886,17 +940,8 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
         if not provider.native:
             continue
         if provider.native == "giga":
-            if _gigachat_credentials_configured(ctx.raw):
-                continue
-            findings.append(
-                Finding(
-                    WARN,
-                    "providers",
-                    f"Native provider `{provider.id}` is enabled but GIGA_* credentials "
-                    "are missing.",
-                    "Set GIGA_AUTH_KEY or GIGA_CLIENT_ID/SECRET, or disable giga.",
-                )
-            )
+            # GigaChat credentials live in GIGA_* env vars, not the token store;
+            # _gigachat_findings reports their presence and CA state.
             continue
         if ctx.store_status is None:
             # The single auth-store finding already explains the missing store.
@@ -1177,7 +1222,13 @@ def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list
         target_ok=target_ok,
     )
     findings.extend(_auth_store_findings(ctx))
-    findings.extend(_gigachat_findings(raw))
+    findings.extend(
+        _gigachat_findings(
+            raw,
+            giga_enabled=_giga_provider_enabled(ctx),
+            settings=settings,
+        )
+    )
     findings.extend(_browser_findings(raw))
     findings.extend(_providers_findings(ctx))
     if include_network:
@@ -1220,7 +1271,7 @@ def render(findings: Sequence[Finding], *, color: bool = False) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-doctor",
         description="Read-only diagnostics for a FreeProxyAPI installation.",
@@ -1231,7 +1282,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="skip the gateway health/readiness probes",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     findings = run_checks(include_network=not args.no_network)
     counts = summarize(findings)
