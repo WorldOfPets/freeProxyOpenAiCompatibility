@@ -33,6 +33,11 @@ def _paths(args: argparse.Namespace) -> AuthPaths:
     )
 
 
+def _login_providers(provider: str) -> tuple[str, ...]:
+    """Return providers for `login <provider>`; `all` includes every store provider."""
+    return AuthPaths.providers() if provider == "all" else (provider,)
+
+
 def _read_line() -> str:
     return input("> ")
 
@@ -248,7 +253,7 @@ async def _run(args: argparse.Namespace) -> int:
         return 1 if outcome.errors else 0
 
     if args.command == "login":
-        providers = ("deepseek", "qwen", "glm") if args.provider == "all" else (args.provider,)
+        providers = _login_providers(args.provider)
         failures = 0
         for provider in providers:
             try:

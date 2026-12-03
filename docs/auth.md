@@ -40,13 +40,15 @@ uv run freeproxy-auth login deepseek
 uv run freeproxy-auth login qwen
 uv run freeproxy-auth login glm
 uv run freeproxy-auth login arena   # экспериментальный Arena.ai
-# или три основных сразу:
+# или все провайдеры сразу:
 uv run freeproxy-auth login all
 ```
 
-Для Arena нужны только cookies `arena-auth-prod-v1.0`/`.1`; токена в
-`localStorage` нет. Cloudflare/reCAPTCHA проходится вручную в открытом окне.
-Подробности: [providers/arena-experimental.md](providers/arena-experimental.md).
+`login all` включает DeepSeek, Qwen, GLM и Arena. Для Arena нужны только
+cookies `arena-auth-prod-v1.0`/`.1`; токена в `localStorage` нет. Cloudflare/
+reCAPTCHA проходится вручную в открытом окне; после входа отправьте тестовое
+сообщение и нажмите Enter в терминале. Подробности:
+[providers/arena-experimental.md](providers/arena-experimental.md).
 
 Что происходит:
 

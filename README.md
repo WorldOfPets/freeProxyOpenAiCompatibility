@@ -121,17 +121,19 @@ uv sync
 uv run playwright install chromium   # не нужно, если установлен Google Chrome
 ```
 
-### 3. Авторизуйте три сервиса в браузере
+### 3. Авторизуйте сервисы в браузере
 
 ```bash
 uv run freeproxy-auth login all
 ```
 
 CLI откроет обычный Chrome (без automation-флагов Playwright) для DeepSeek,
-Qwen и GLM. Войдите в аккаунт, при необходимости пройдите слайдер Access
+Qwen, GLM и Arena. Войдите в аккаунт, при необходимости пройдите слайдер Access
 Verification вручную, отправьте тестовое сообщение и **вернитесь в терминал —
-нажмите Enter** как подтверждение авторизации. Только после этого CLI забирает
-токен, cookies и заголовки. Подробно: [docs/auth.md](docs/auth.md).
+нажмите Enter** как подтверждение авторизации. Для Arena нужен ручной проход
+Cloudflare/reCAPTCHA и тестовое сообщение в чате. Только после этого CLI
+забирает креденшелы (токен, cookies, заголовки). Подробно:
+[docs/auth.md](docs/auth.md).
 
 Проверить захват:
 

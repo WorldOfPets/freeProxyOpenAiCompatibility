@@ -7,6 +7,19 @@ import pytest
 
 from freeproxy.auth import capture
 from freeproxy.auth.capture import SPECS, ProviderSpec
+from freeproxy.auth.cli import _login_providers
+from freeproxy.auth.paths import AuthPaths
+
+
+def test_login_all_includes_every_store_provider():
+    assert _login_providers("all") == ("deepseek", "qwen", "glm", "arena")
+    assert _login_providers("arena") == ("arena",)
+
+
+def test_login_all_matches_store_and_specs():
+    providers = _login_providers("all")
+    assert providers == AuthPaths.providers()
+    assert set(providers) == set(SPECS)
 
 
 @pytest.mark.parametrize("provider", ["deepseek", "qwen", "glm", "arena"])
