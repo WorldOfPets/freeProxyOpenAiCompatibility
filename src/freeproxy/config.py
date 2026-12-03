@@ -52,6 +52,9 @@ _ALIAS_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:/@+#-]{1,200}$")
 _HEADER_NAME_PATTERN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+# pydantic's bool parser also accepts the one-letter spellings.
+_BOOL_TRUE_VALUES = _TRUE_VALUES | {"t", "y"}
 
 
 def resolve_auth_store_path(
@@ -565,6 +568,33 @@ def _load_env(env_file: Path | None = None) -> dict[str, str]:
     return values
 
 
+def env_value(env: Mapping[str, str], name: str) -> str | None:
+    """Case-insensitive lookup matching pydantic-settings; last entry wins."""
+    wanted = name.upper()
+    found: str | None = None
+    for key, value in env.items():
+        if key.upper() == wanted:
+            found = value
+    return found
+
+
+def env_flag(env: Mapping[str, str], name: str) -> bool:
+    """Return True for the same spellings as pydantic bools (case-insensitive)."""
+    value = env_value(env, name)
+    return value is not None and value.strip().lower() in _BOOL_TRUE_VALUES
+
+
+def _provider_flag(value: object) -> bool:
+    """Match pydantic's bool coercion for raw registry values."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in _BOOL_TRUE_VALUES
+    return bool(value)
+
+
 def _expand_env(value: str, env: Mapping[str, str], missing: set[str]) -> str:
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
@@ -625,6 +655,27 @@ def load_proxy_config(
             "Set them in the environment or in .env."
         )
 
+    # Demo providers are never enabled by accident: the registry ships them
+    # disabled and only an explicit opt-in flips them on. A custom registry
+    # that enables one deliberately is left untouched. Apply both switches to
+    # the raw dict before validation so `_validate_secrets` sees the final
+    # `enabled` state.
+    opt_in = env_flag(env_values, "FP_DEMO_PROVIDER")
+    demo_only = env_flag(env_values, "FP_DEMO_ONLY")
+    demo_only_disabled: list[str] = []
+    if isinstance(data, dict) and isinstance(data.get("providers"), list):
+        for provider in data["providers"]:
+            if not isinstance(provider, dict):
+                continue
+            is_demo = _provider_flag(provider.get("demo", False))
+            if opt_in and is_demo:
+                provider["enabled"] = True
+            if demo_only and not is_demo:
+                provider["enabled"] = False
+                provider_id = provider.get("id")
+                if isinstance(provider_id, str):
+                    demo_only_disabled.append(provider_id)
+
     try:
         config = ProxyConfig.model_validate(data)
     except ValidationError as exc:
@@ -636,14 +687,16 @@ def load_proxy_config(
             f"Invalid providers config {config_path}: " + "; ".join(details)
         ) from None
 
-    # Demo providers are never enabled by accident: the registry ships them
-    # disabled and only an explicit opt-in flips them on. A custom registry
-    # that enables one deliberately is left untouched.
-    opt_in = str(env_values.get("FP_DEMO_PROVIDER", "")).strip().lower()
-    if opt_in in {"1", "true", "yes", "on"}:
-        for provider in config.providers:
-            if provider.demo:
-                provider.enabled = True
+    if demo_only_disabled:
+        logger.warning(
+            "FP_DEMO_ONLY disables non-demo provider(s): %s",
+            ", ".join(demo_only_disabled),
+        )
+    if demo_only and not any(provider.demo and provider.enabled for provider in config.providers):
+        raise ConfigurationError(
+            "FP_DEMO_ONLY requires at least one enabled demo provider; "
+            "set FP_DEMO_PROVIDER=true or enable a demo provider in the registry."
+        )
 
     enabled_demos = [
         provider.id for provider in config.providers if provider.demo and provider.enabled
