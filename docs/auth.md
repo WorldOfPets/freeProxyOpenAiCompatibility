@@ -28,6 +28,11 @@ Aliyun Access Verification: слайдер в automation-браузере мож
 FP_AUTH_CHROME_PATH=D:/Apps/Chrome/chrome.exe
 ```
 
+`freeproxy-doctor` ищет Chrome по стандартным путям macOS/Windows/Linux и в
+`FP_AUTH_CHROME_PATH`; кэш bundled Chromium он берёт из
+`PLAYWRIGHT_BROWSERS_PATH`, а по умолчанию — из `~/Library/Caches/ms-playwright`
+(macOS) или `~/.cache/ms-playwright` (Linux).
+
 ## 2. Вход
 
 ```bash

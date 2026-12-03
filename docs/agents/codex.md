@@ -81,11 +81,13 @@ npx -y @openai/codex@0.80.0 exec --skip-git-repo-check \
 Сгенерированный файл по умолчанию использует `coding`. Замените `model` (и
 `model` профиля) на любой alias шлюза:
 
-- `auto` — GLM Flash → Qwen Max → DeepSeek Chat.
-- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat.
-- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat.
+- `auto` — GLM Flash → Qwen Max → DeepSeek Chat → Arena.
+- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat → Arena.
+- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena.
 - `reasoning` — DeepSeek Reasoner → GLM 5.3 → Qwen Max.
 - `vision` — Qwen 3.8 Max → GLM-5v.
+- `arena-ai` — Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat.
+  Arena experimental (ToS/аккаунт risk), `tools: false`.
 
 Namespaced ID, например `glm/glm-4.7`, `qwen/qwen3.7-plus` и
 `deepseek/deepseek-chat`, шлюз тоже принимает. Они обходят alias-fallback.

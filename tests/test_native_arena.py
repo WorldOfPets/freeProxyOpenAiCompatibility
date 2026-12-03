@@ -7,7 +7,10 @@ import httpx
 import pytest
 
 from freeproxy.auth.store import TokenStore
+from freeproxy.config import load_proxy_config
 from freeproxy.native.arena import (
+    DEFAULT_MODEL,
+    MODELS,
     ArenaCatalog,
     ArenaModel,
     ArenaStreamParser,
@@ -16,6 +19,8 @@ from freeproxy.native.arena import (
     parse_model_catalog,
     uuid7,
 )
+
+ARENA_MODALITIES = {"auto", "chat", "webdev", "search", "image", "p2l", "video", "audio"}
 
 
 def _store(tmp_path: Path, *, configured: bool = True) -> Path:
@@ -163,11 +168,30 @@ def test_build_evaluation_payload_and_uuid7():
     payload = build_evaluation_payload("hi", "uuid-1", "captcha")
     assert payload["modelAId"] == "uuid-1"
     assert payload["userMessage"]["content"] == "hi"
-    assert payload["modality"] == "text"
+    assert payload["modality"] == "chat"
     assert payload["recaptchaV3Token"] == "captcha"
     assert payload["mode"] == "direct-battle"
     assert payload["id"] != payload["userMessageId"]
     assert len(uuid7()) == 36
+
+
+def test_arena_payload_modality_is_supported():
+    payload = build_evaluation_payload("hi", "uuid-1")
+    assert payload["modality"] in ARENA_MODALITIES
+    assert payload["modality"] != "text"
+
+
+def test_arena_default_model_is_in_static_models():
+    assert DEFAULT_MODEL in MODELS
+
+
+@pytest.mark.parametrize("path", ["config/providers.json", "config/providers.docker.json"])
+def test_arena_config_models_match_static_fallback(path):
+    config = load_proxy_config(Path(__file__).resolve().parents[1] / path, env={})
+    arena = config.provider_map["arena"]
+    assert arena.default_model == DEFAULT_MODEL
+    assert arena.default_model in arena.models
+    assert set(arena.models) == set(MODELS)
 
 
 def test_arena_store_counts_cookies_as_configured(tmp_path):

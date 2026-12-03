@@ -1,12 +1,14 @@
 # Arena.ai — экспериментальный провайдер
 
-> **Статус:** экспериментальный, только для этого форка.
+> **Статус:** экспериментальный, opt-in, только для этого форка.
 > В upstream-проекте решение по issue #14 остаётся `not planned`.
 >
-> **Важно:** Arena.ai запрещает автоматизированный доступ в своих Terms of
-> Use. Этот провайдер использует реальную браузерную сессию и внутренний
-> evaluation API, поэтому может нарушать ToS и привести к блокировке аккаунта.
-> Используйте только на свой риск и не включайте в публичный сервис.
+> **Риск:** остаточный риск для аккаунта — **высокий**. Arena.ai запрещает
+> автоматизированный доступ в Terms of Use; провайдер использует реальную
+> браузерную сессию и внутренний evaluation API, поэтому может нарушать ToS и
+> привести к блокировке аккаунта. Используйте только локально, на свой риск и
+> не включайте в публичный сервис. Risk register:
+> [arena-research.md#оценка-риска-для-аккаунтов](arena-research.md#оценка-риска-для-аккаунтов).
 
 ## Что это
 
@@ -20,8 +22,11 @@
   разбирается как поток Vercel AI SDK (`a0:`, `ag:`, `ad:`);
 - список моделей берётся из `GET /nextjs-api/model-catalog`.
 
-Провайдер **выключен по умолчанию** в `config/providers.json`
-(`"enabled": false`).
+В этом репозитории провайдер **включён** в `config/providers.json` и
+`config/providers.docker.json` (`"enabled": true`), default-модель —
+`arena/gemini-3.8-flash-high`, в конфиге и статическом fallback 25 моделей.
+Это осознанный opt-in текущего форка. Для дистрибутива или публикации
+провайдер следует поставлять с `"enabled": false`.
 
 ## Настройка
 
@@ -31,17 +36,18 @@
    uv run playwright install chromium
    ```
 
-2. Войдите в Arena в обычном окне:
+2. Войдите в Arena в обычном окне (CLI открывает видимое окно по умолчанию;
+   не передавайте `--headless`):
 
    ```bash
-   FP_ARENA_HEADLESS=false uv run freeproxy-auth login arena
+   uv run freeproxy-auth login arena
    ```
 
    Войдите в аккаунт, вручную пройдите Cloudflare/reCAPTCHA, отправьте тестовое
    сообщение и нажмите Enter в терминале. CLI сохранит cookies
    `arena-auth-prod-v1.*`.
 
-3. Включите провайдер в `config/providers.json`:
+3. Проверьте, что провайдер включён в `config/providers.json`:
 
    ```json
    {
@@ -65,7 +71,7 @@
      -H "Authorization: Bearer <ваш-ключ>" \
      -H "Content-Type: application/json" \
      -d '{
-       "model": "arena/gemini-4-argon-high",
+       "model": "arena/gemini-3.8-flash-high",
        "messages": [{"role": "user", "content": "Привет!"}],
        "stream": true
      }'
@@ -74,10 +80,43 @@
 Если Cloudflare снова просит проверку, запустите шлюз с
 `FP_ARENA_HEADLESS=false` и пройдите её в открывшемся окне.
 
+Короткий alias `arena-ai` — fallback-цепочка
+`arena/gemini-3.8-flash-high` → `qwen/qwen3.7-max` → `deepseek/deepseek-chat`:
+при сбое Arena до первого байта ответа запрос уходит на Qwen, затем на
+DeepSeek. Alias можно выбрать в OpenCode (`freeproxy/arena-ai`) или передать
+напрямую:
+
+```json
+{
+  "model": "arena-ai",
+  "messages": [{"role": "user", "content": "Привет!"}]
+}
+```
+
+## Проверка
+
+Arena должна быть включена в `config/providers.json` (`"enabled": true`),
+иначе checker покажет `SKIP arena: disabled`.
+
+```bash
+uv run freeproxy-auth status
+uv run python scripts/check_upstreams.py --config config/providers.json
+```
+
+`freeproxy-auth status` показывает `arena: ok, session cookies=True`, а
+checker проверяет cookies (точное имя `arena-auth-prod-v1` или числовые
+чанки `arena-auth-prod-v1.0`, `.1`, ...) и печатает
+`OK arena: native (session cookies configured)`.
+
 ## Ограничения
 
 - **ToS и аккаунт.** Автоматизированный доступ запрещён условиями Arena;
-  возможна блокировка аккаунта.
+  возможна блокировка аккаунта. Остаточный риск — высокий, подробнее:
+  [оценка риска](arena-research.md#оценка-риска-для-аккаунтов).
+- **Headless и Cloudflare.** `FP_ARENA_HEADLESS` по умолчанию `true`; в
+  headless-режиме Cloudflare может отдавать `Just a moment...`, а
+  `grecaptcha` — `undefined`. Для ручного прохождения проверки запускайте шлюз
+  с `FP_ARENA_HEADLESS=false`; автоматического обхода captcha нет.
 - **Нет нативных tools.** `tools` и `tool_choice` не поддерживаются; модель
   получает только текстовое описание инструментов и не обязана отвечать
   JSON-вызовом.
@@ -95,7 +134,8 @@
 ## Ошибки
 
 - `401`/`403` — сессия Arena истекла или сработала Cloudflare/reCAPTCHA.
-  Повторите `FP_ARENA_HEADLESS=false uv run freeproxy-auth login arena`.
+  Повторите `uv run freeproxy-auth login arena`, при работе шлюза используйте
+  `FP_ARENA_HEADLESS=false` и пройдите проверку вручную.
 - `429` — лимит Arena; подождите `Retry-After`.
 - `503 provider_not_configured` — в `secrets/tokens.json` нет cookies Arena.
 - Пустой ответ или «Arena stream failed» — вероятно, изменился формат потока;

@@ -13,11 +13,8 @@ _PROVIDERS = ("deepseek", "qwen", "glm", "arena")
 _ARENA_COOKIE_PREFIX = "arena-auth-prod-v1"
 
 
-def has_arena_cookies(value: dict[str, Any] | None) -> bool:
-    """Return True when the store contains a complete Arena session."""
-    if not isinstance(value, dict):
-        return False
-    cookies = value.get("cookies")
+def has_arena_cookie_list(cookies: Any) -> bool:
+    """Return True when a cookie list contains a complete Arena session."""
     if not isinstance(cookies, list):
         return False
     names = {
@@ -27,8 +24,20 @@ def has_arena_cookies(value: dict[str, Any] | None) -> bool:
     }
     if _ARENA_COOKIE_PREFIX in names:
         return True
-    chunks = [name for name in names if name.startswith(_ARENA_COOKIE_PREFIX + ".")]
+    chunk_prefix = _ARENA_COOKIE_PREFIX + "."
+    chunks = [
+        name
+        for name in names
+        if name.startswith(chunk_prefix) and name[len(chunk_prefix) :].isdigit()
+    ]
     return len(chunks) >= 2
+
+
+def has_arena_cookies(value: dict[str, Any] | None) -> bool:
+    """Return True when the store contains a complete Arena session."""
+    if not isinstance(value, dict):
+        return False
+    return has_arena_cookie_list(value.get("cookies"))
 
 
 class AuthStoreError(RuntimeError):
@@ -130,8 +139,9 @@ class TokenStore:
             if not isinstance(expires_at, (int, float)):
                 expires_at = decode_jwt_expiry(token) if token else None
             expires_int = int(expires_at) if isinstance(expires_at, (int, float)) else None
+            configured = has_arena_cookies(value) if provider == "arena" else bool(token)
             result[provider] = {
-                "configured": bool(token) or (provider == "arena" and has_arena_cookies(value)),
+                "configured": configured,
                 "token_length": len(token),
                 "updated_at": value.get("updated_at"),
                 "expires_at": expires_int,

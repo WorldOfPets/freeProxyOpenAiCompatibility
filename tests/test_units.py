@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ from freeproxy.errors import InvalidRequest, ModelNotFound, RateLimitExceeded
 from freeproxy.providers.http import ProviderHTTP
 from freeproxy.rate_limit import ClientLimiter, DailyQuota, SlidingWindowLimiter
 from freeproxy.services.proxy import derive_session_id
+from freeproxy.services.routing import ModelRouter
 
 from .conftest import gateway, make_config, make_provider, make_settings
 
@@ -85,7 +87,7 @@ def test_client_limiter_does_not_consume_when_rejected():
 
 def test_default_provider_config_is_native_and_valid():
     for path in ("config/providers.json", "config/providers.docker.json"):
-        config = load_proxy_config(path)
+        config = load_proxy_config(path, env={})
         assert {provider.id for provider in config.providers} == {
             "glm",
             "qwen",
@@ -107,12 +109,64 @@ def test_default_provider_config_is_native_and_valid():
             "coding",
             "reasoning",
             "vision",
+            "arena-ai",
         }
         for alias, targets in config.aliases.items():
             assert targets, alias
             for target in targets:
                 provider_id = target.partition("/")[0]
                 assert provider_id in config.provider_map
+
+        for alias in ("reasoning", "vision"):
+            assert all(not target.startswith("arena/") for target in config.aliases[alias]), alias
+        assert config.aliases["auto"] == [
+            "glm/glm-5.3-flash",
+            "qwen/qwen3.7-max",
+            "deepseek/deepseek-chat",
+            "arena/gemini-3.8-flash-high",
+        ]
+        assert config.aliases["fast"] == [
+            "glm/glm-5.3-flash",
+            "qwen/qwen3.7-plus",
+            "deepseek/deepseek-chat",
+            "arena/gemini-3.8-flash-high",
+        ]
+        assert config.aliases["coding"] == [
+            "qwen/qwen3.7-plus",
+            "glm/glm-4.7",
+            "deepseek/deepseek-chat",
+            "arena/gemini-3.8-flash-high",
+        ]
+
+
+def test_arena_ai_alias_falls_back_to_qwen_and_deepseek():
+    expected = [
+        "arena/gemini-3.8-flash-high",
+        "qwen/qwen3.7-max",
+        "deepseek/deepseek-chat",
+    ]
+    for path in ("config/providers.json", "config/providers.docker.json"):
+        config = load_proxy_config(path, env={})
+        assert config.aliases["arena-ai"] == expected
+
+        runtimes = {
+            provider.id: SimpleNamespace(
+                id=provider.id,
+                config=provider,
+                advertised_models=provider.models,
+            )
+            for provider in config.providers
+        }
+        router = ModelRouter(config, runtimes)
+        targets = router.resolve("arena-ai")
+        assert [(target.provider_id, target.model) for target in targets] == [
+            ("arena", "gemini-3.8-flash-high"),
+            ("qwen", "qwen3.7-max"),
+            ("deepseek", "deepseek-chat"),
+        ]
+
+        by_id = {model["id"]: model for model in router.available_models()}
+        assert by_id["arena-ai"]["routing"] == expected
 
 
 def test_env_expansion_and_missing_variable(tmp_path, monkeypatch):

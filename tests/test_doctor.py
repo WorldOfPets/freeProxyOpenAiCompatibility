@@ -40,6 +40,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith(("FP_", "GIGA_")):
             monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
 
 
 def _write_env(root: Path, values: dict[str, str]) -> Path:
@@ -69,6 +70,31 @@ def _write_providers(root: Path, *, enabled: bool = True) -> Path:
         "aliases": {"auto": ["deepseek/deepseek-chat"]},
     }
     path = root / "config" / "providers.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def _write_giga_providers(root: Path) -> Path:
+    config = {
+        "version": 1,
+        "providers": [
+            {
+                "id": "giga",
+                "name": "GigaChat native",
+                "base_url": "http://giga.native",
+                "auth_mode": "none",
+                "auth_required": False,
+                "native": "giga",
+                "prefix": "giga",
+                "enabled": True,
+                "models": ["GigaChat"],
+                "default_model": "GigaChat",
+            }
+        ],
+        "aliases": {"auto": ["giga/GigaChat"]},
+    }
+    path = root / "config" / "providers.giga.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config), encoding="utf-8")
     return path
@@ -247,10 +273,92 @@ def test_gigachat_verify_disabled_warns_not_errors(
     assert "verification is disabled" in _messages(findings, WARN)
 
 
+def test_playwright_cache_dir_is_platform_specific() -> None:
+    home = Path("/Users/example")
+    assert (
+        doctor._playwright_cache_dir("darwin", {}, home)
+        == home / "Library" / "Caches" / "ms-playwright"
+    )
+    assert doctor._playwright_cache_dir("linux", {}, home) == home / ".cache" / "ms-playwright"
+    assert (
+        doctor._playwright_cache_dir(
+            "win32", {"LOCALAPPDATA": r"C:\Users\example\AppData\Local"}, home
+        )
+        == Path(r"C:\Users\example\AppData\Local") / "ms-playwright"
+    )
+    assert (
+        doctor._playwright_cache_dir("win32", {}, home)
+        == home / "AppData" / "Local" / "ms-playwright"
+    )
+
+
+def test_playwright_cache_dir_env_override() -> None:
+    override = "/custom/playwright-browsers"
+    assert doctor._playwright_cache_dir(
+        "darwin", {"PLAYWRIGHT_BROWSERS_PATH": override}, Path("/Users/example")
+    ) == Path(override)
+    # Playwright treats "0" as "browsers live inside the package"; use the default.
+    assert doctor._playwright_cache_dir(
+        "linux", {"PLAYWRIGHT_BROWSERS_PATH": "0"}, Path("/home/example")
+    ) == Path("/home/example/.cache/ms-playwright")
+
+
+def test_chrome_candidates_are_platform_specific() -> None:
+    darwin = doctor._chrome_candidates("darwin", {})
+    assert darwin[0] == Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    linux = doctor._chrome_candidates("linux", {})
+    assert Path("/opt/google/chrome/chrome") in linux
+    assert Path("/usr/bin/google-chrome") in linux
+    assert Path("/usr/bin/google-chrome-stable") in linux
+    windows = doctor._chrome_candidates(
+        "win32",
+        {
+            "PROGRAMFILES": r"C:\Program Files",
+            "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
+            "LOCALAPPDATA": r"C:\Users\example\AppData\Local",
+        },
+    )
+    assert Path(r"C:\Program Files") / "Google" / "Chrome" / "Application" / "chrome.exe" in windows
+    assert len(windows) == 3
+
+
+def test_chrome_path_env_override_comes_first() -> None:
+    override = "/custom/chrome"
+    candidates = doctor._chrome_candidates("linux", {"FP_AUTH_CHROME_PATH": override})
+    assert candidates[0] == Path(override)
+    assert Path("/opt/google/chrome/chrome") in candidates
+    # `freeproxy-auth` also accepts the generic CHROME_PATH override.
+    assert doctor._chrome_candidates("linux", {"CHROME_PATH": override})[0] == Path(override)
+
+
+def test_giga_enabled_without_credentials_warns_about_giga_env(
+    tmp_path: Path,
+) -> None:
+    _setup(tmp_path, extra={"FP_PROVIDERS_FILE": str(_write_giga_providers(tmp_path))})
+    findings = _run(tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "GIGA_* credentials are missing" in warnings
+    assert "no usable token" not in warnings
+
+
+def test_giga_with_auth_key_and_verify_disabled_warns_only_about_tls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, extra={"FP_PROVIDERS_FILE": str(_write_giga_providers(tmp_path))})
+    monkeypatch.setenv("GIGA_AUTH_KEY", "fake-giga-auth-key")
+    monkeypatch.setenv("GIGA_VERIFY_SSL", "false")
+
+    findings = _run(tmp_path)
+    messages = _messages(findings)
+    assert "no usable token" not in messages
+    assert "GIGA_* credentials are missing" not in messages
+    assert "verification is disabled" in _messages(findings, WARN)
+
+
 def test_browser_missing_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup(tmp_path)
-    monkeypatch.setattr(doctor, "PLAYWRIGHT_CACHE_DIR", tmp_path / "pw-cache")
-    monkeypatch.setattr(doctor, "GOOGLE_CHROME_PATH", tmp_path / "missing-chrome")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda: tmp_path / "pw-cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda: [tmp_path / "missing-chrome"])
     monkeypatch.setattr(doctor, "_playwright_available", lambda: False)
     findings = _run(tmp_path)
     warnings = _messages(findings, WARN)
@@ -264,11 +372,32 @@ def test_chrome_channel_missing_warns_about_fallback(
     _setup(tmp_path, extra={"FP_AUTH_BROWSER_CHANNEL": "chrome"})
     cache = tmp_path / "pw-cache"
     (cache / "chromium-1234").mkdir(parents=True)
-    monkeypatch.setattr(doctor, "PLAYWRIGHT_CACHE_DIR", cache)
-    monkeypatch.setattr(doctor, "GOOGLE_CHROME_PATH", tmp_path / "missing-chrome")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda: cache)
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda: [tmp_path / "missing-chrome"])
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
     findings = _run(tmp_path)
-    assert "falls back to bundled Chromium" in _messages(findings, WARN)
+    warnings = _messages(findings, WARN)
+    assert "falls back to bundled Chromium" in warnings
+    assert str(cache / "chromium-1234") in warnings
+
+
+def test_chrome_channel_with_chrome_and_no_chromium_does_not_warn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, extra={"FP_AUTH_BROWSER_CHANNEL": "chrome"})
+    chrome = tmp_path / "Google Chrome"
+    chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda: tmp_path / "pw-cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda: [chrome])
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = _run(tmp_path)
+    browser_warnings = [item for item in findings if item.check == "browser" and item.level == WARN]
+    assert not browser_warnings
+    assert any(
+        item.level == OK and item.check == "browser" and str(chrome) in item.message
+        for item in findings
+    )
 
 
 def test_invalid_providers_config_is_error(tmp_path: Path) -> None:
@@ -403,7 +532,10 @@ def test_gateway_401_on_models_is_error(tmp_path: Path, monkeypatch: pytest.Monk
     findings = run_checks(include_network=True, cwd=tmp_path)
     errors = [item for item in findings if item.level == ERROR and item.check == "gateway"]
     assert errors
-    assert "FP_API_KEYS" in (errors[0].hint or "")
+    hint = errors[0].hint or ""
+    assert "FP_API_KEYS" in hint
+    assert "another checkout" in hint
+    assert "stale gateway" in hint
 
 
 def test_readyz_503_warns_with_secret_free_reason(

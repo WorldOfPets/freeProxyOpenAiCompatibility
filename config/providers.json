@@ -135,23 +135,35 @@
       "auth_required": false,
       "native": "arena",
       "prefix": "arena",
-      "enabled": false,
+      "enabled": true,
       "models": [
-        "gemini-4-argon-high",
-        "gemini-3.8-flash-high",
-        "claude-sonnet-5-5-high",
+        "Max",
+        "amazon-web-search-agent",
+        "anonymous-0825",
         "claude-haiku-5.5-high",
-        "deepseek-v4.1-flash-max",
+        "claude-sonnet-5-5-high",
+        "claude-sonnet-5-search",
         "deepseek-v4.1-flash-high",
+        "deepseek-v4.1-flash-max",
+        "ergo-1.0",
+        "ernie-5.5-flash-preview",
+        "gemini-3-flash-grounding",
+        "gemini-3.8-flash-high",
         "gpt-6-luna-max",
         "gpt-6-luna-search-max",
+        "gpt-6.1-terra-low",
+        "grok-4.5-search",
         "grok-4.6",
+        "inkling-medium",
         "kimi-k3",
-        "qwen3.8-27b",
+        "mimo-v2.6-flash",
         "mimo-v2.6-pro",
-        "mimo-v2.6-flash"
+        "muse-ember-max",
+        "muse-spark-1.3-xhigh",
+        "paisley",
+        "qwen3.8-27b"
       ],
-      "default_model": "gemini-4-argon-high",
+      "default_model": "gemini-3.8-flash-high",
       "models_path": "/v1/models",
       "chat_path": "/v1/chat/completions",
       "max_rpm": 2,
@@ -170,17 +182,20 @@
     "auto": [
       "glm/glm-5.3-flash",
       "qwen/qwen3.7-max",
-      "deepseek/deepseek-chat"
+      "deepseek/deepseek-chat",
+      "arena/gemini-3.8-flash-high"
     ],
     "fast": [
       "glm/glm-5.3-flash",
       "qwen/qwen3.7-plus",
-      "deepseek/deepseek-chat"
+      "deepseek/deepseek-chat",
+      "arena/gemini-3.8-flash-high"
     ],
     "coding": [
       "qwen/qwen3.7-plus",
       "glm/glm-4.7",
-      "deepseek/deepseek-chat"
+      "deepseek/deepseek-chat",
+      "arena/gemini-3.8-flash-high"
     ],
     "reasoning": [
       "deepseek/deepseek-reasoner",
@@ -190,6 +205,11 @@
     "vision": [
       "qwen/qwen3.8-max",
       "glm/GLM-5v-Turbo"
+    ],
+    "arena-ai": [
+      "arena/gemini-3.8-flash-high",
+      "qwen/qwen3.7-max",
+      "deepseek/deepseek-chat"
     ]
   }
 }

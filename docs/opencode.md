@@ -114,9 +114,9 @@ cp examples/opencode.jsonc ./opencode.jsonc
 }
 ```
 
-Полный список моделей (`fast`, `reasoning`, `vision`, `glm-flash`, `glm`,
-`qwen-max`, `qwen-coder`, `deepseek-chat`, `deepseek-reasoner`) — в
-[examples/opencode.jsonc](../examples/opencode.jsonc).
+Полный список моделей (`auto`, `fast`, `coding`, `reasoning`, `vision`,
+`arena-ai`, `glm-flash`, `glm`, `qwen-max`, `qwen-plus`, `deepseek-chat`,
+`deepseek-reasoner`) — в [examples/opencode.jsonc](../examples/opencode.jsonc).
 
 Если OpenCode запускается не на той же машине, где шлюз, замените
 `http://127.0.0.1:8080/v1` на доступный адрес (например,
@@ -191,11 +191,12 @@ opencode run --model freeproxy/coding "Напиши тест для rate limiter
 
 | Задача | Модель OpenCode | Что внутри |
 |---|---|---|
-| Обычный чат | `freeproxy/auto` | GLM Flash → Qwen Max → DeepSeek Chat |
-| Быстрые ответы | `freeproxy/fast` | GLM Flash → Qwen Plus → DeepSeek Chat |
-| Код, tool calling | `freeproxy/coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat |
+| Обычный чат | `freeproxy/auto` | GLM Flash → Qwen Max → DeepSeek Chat → Arena |
+| Быстрые ответы | `freeproxy/fast` | GLM Flash → Qwen Plus → DeepSeek Chat → Arena |
+| Код, tool calling | `freeproxy/coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena |
 | Сложные рассуждения | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max |
 | Картинки | `freeproxy/vision` | Qwen 3.8 Max → GLM-5v |
+| Arena (экспериментально) | `freeproxy/arena-ai` | Arena → Qwen Max → DeepSeek Chat; tools не поддерживаются |
 | Конкретный провайдер | `freeproxy/glm` и т.п. | без fallback |
 
 Для агентной работы (Build) начните с `coding`. Если Qwen 3.7 Plus перегружен,
@@ -212,9 +213,15 @@ alias автоматически уйдёт в GLM 4.7 или DeepSeek Chat. В 
 - **DeepSeek**: нативный `deepseek.py` использует prompt-shim и защиту от
   утечки сломанной разметки.
 
-В OpenCode у моделей выставлено `capabilities.tools: true`. Если модель
-начинает «ломать» JSON tool call, попробуйте `coding` или конкретный
+В OpenCode у моделей выставлено `capabilities.tools: true`, кроме `arena-ai`:
+у неё `tools: false`, потому что Arena не поддерживает нативный tool calling.
+Для агентных задач используйте `coding`, а не `arena-ai`. Если модель начинает
+«ломать» JSON tool call, попробуйте `coding` или конкретный
 `qwen-coder`/`deepseek-chat`, а не `auto`.
+
+Если в `auto`/`fast`/`coding` запрос с `tools` доходит до последнего кандидата
+Arena, tool calling может деградировать: у Arena `supports_tools: false`. Для
+агентных задач используйте `coding` с доступными основными провайдерами.
 
 ## 7. Streaming и reasoning
 

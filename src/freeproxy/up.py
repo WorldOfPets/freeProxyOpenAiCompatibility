@@ -635,7 +635,9 @@ def check_models(client: httpx.Client, origin: str, key: str) -> None:
             "does not accept the key from .env.",
             "Make FP_API_KEYS match the key the client sends and restart freeproxy "
             "(a running gateway keeps its old key); freeproxy-up will not recreate "
-            "an existing .env.",
+            "an existing .env. If the port is served by a stale gateway or a gateway "
+            "from another checkout, stop it and start `uv run freeproxy` from this "
+            "project root.",
         )
     if not 200 <= response.status_code < 300:
         raise UpError(

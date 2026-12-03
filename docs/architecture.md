@@ -10,8 +10,8 @@
 - GigaChat: OAuth-токен и проброс OpenAI-compatible JSON/SSE без разбора.
 
 Дополнительно в форке есть экспериментальный браузерный провайдер Arena.ai
-(выключен по умолчанию, нарушает ToS): cookie-сессия, `page.evaluate(fetch)`,
-парсер Vercel AI SDK.
+(включается через `enabled` в конфиге, нарушает ToS): cookie-сессия,
+`page.evaluate(fetch)`, парсер Vercel AI SDK.
 
 Внешние bridge-процессы, Node.js и Go в runtime не используются. Стабильный
 контракт (OpenAI Chat Completions) остаётся прежним, а хрупкая часть изолирована

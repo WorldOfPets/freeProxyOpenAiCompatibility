@@ -2,7 +2,8 @@
 
 Arena.ai is an evaluation platform, not an official inference API. This adapter
 exists only as an opt-in experiment in this fork; it relies on a real signed-in
-browser session and is disabled by default in ``config/providers.json``.
+browser session. It is controlled by ``enabled`` in ``config/providers.json``;
+the upstream project leaves it disabled.
 
 The implementation intentionally mirrors the Qwen browser transport: Playwright
 keeps one page inside ``arena.ai`` and every upstream call is executed with
@@ -56,7 +57,7 @@ MODEL_CACHE_TTL_SECONDS = 300.0
 FIRST_RESPONSE_TIMEOUT_SECONDS = 60.0
 CLEANUP_TIMEOUT_SECONDS = 5.0
 MAX_PROMPT_CHARS = 80_000
-DEFAULT_MODEL = "gemini-4-argon-high"
+DEFAULT_MODEL = "gemini-3.8-flash-high"
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -64,19 +65,31 @@ USER_AGENT = (
 
 # Static fallback. The live list is read from /nextjs-api/model-catalog.
 MODELS: tuple[str, ...] = (
-    "gemini-4-argon-high",
-    "gemini-3.8-flash-high",
-    "claude-sonnet-5-5-high",
+    "Max",
+    "amazon-web-search-agent",
+    "anonymous-0825",
     "claude-haiku-5.5-high",
-    "deepseek-v4.1-flash-max",
+    "claude-sonnet-5-5-high",
+    "claude-sonnet-5-search",
     "deepseek-v4.1-flash-high",
+    "deepseek-v4.1-flash-max",
+    "ergo-1.0",
+    "ernie-5.5-flash-preview",
+    "gemini-3-flash-grounding",
+    "gemini-3.8-flash-high",
     "gpt-6-luna-max",
     "gpt-6-luna-search-max",
+    "gpt-6.1-terra-low",
+    "grok-4.5-search",
     "grok-4.6",
+    "inkling-medium",
     "kimi-k3",
-    "qwen3.8-27b",
-    "mimo-v2.6-pro",
     "mimo-v2.6-flash",
+    "mimo-v2.6-pro",
+    "muse-ember-max",
+    "muse-spark-1.3-xhigh",
+    "paisley",
+    "qwen3.8-27b",
 )
 
 _UUID_RE = re.compile(
@@ -146,7 +159,7 @@ def build_evaluation_payload(
             "experimental_attachments": [],
             "metadata": {},
         },
-        "modality": "text",
+        "modality": "chat",
         "recaptchaV3Token": recaptcha_token,
     }
     if new_conversation:

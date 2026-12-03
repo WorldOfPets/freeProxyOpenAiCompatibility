@@ -97,6 +97,12 @@ uv run freeproxy-auth status
 потому что нативные провайдеры читают store при каждом запросе. Полная
 инструкция — [auth.md](auth.md).
 
+Arena использует cookies, а не token: `SKIP arena: disabled` в checker означает,
+что провайдер выключен в `config/providers.json`, а
+``FAIL arena: native (Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`)``
+— cookies не найдены или неполные, нужен повторный
+`uv run freeproxy-auth login arena`.
+
 GigaChat не использует token store и браузерный вход: задайте `GIGA_AUTH_KEY`
 или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET` в окружении и перезапустите
 шлюз. Пошаговая настройка — [gigachat.md](gigachat.md).
@@ -110,6 +116,28 @@ GigaChat не использует token store и браузерный вход:
   `curl.exe -H "Authorization: Bearer $env:FP_KEY" ...`.
 - OpenCode: `FREEPROXY_API_KEY` не задан в окружении процесса OpenCode.
   Перезапустите OpenCode после установки переменной.
+
+### `401` на `/v1/models`, но ключ верный
+
+На порту может отвечать старый шлюз из другого чекаута (или процесс,
+запущенный до изменения `.env`). Проверьте, кто слушает порт:
+
+```bash
+lsof -i :8080        # macOS/Linux
+```
+
+Остановите этот процесс и запустите шлюз из текущего каталога:
+
+```bash
+uv run freeproxy
+```
+
+Если `.env` в текущем каталоге отличается от того, с которым запущен старый
+процесс, `GET /v1/models` вернёт `401`. Убедитесь, что `.env` создан заново
+(например, `freeproxy-up`) и не является копией `.env.example` с
+плейсхолдерами; `uv run freeproxy-doctor` покажет WARN про placeholder и
+подскажет про чужой/старый шлюз на порту. На Windows порт ищется через
+`Get-NetTCPConnection -LocalPort 8080`.
 
 ### `403 admin_forbidden`
 

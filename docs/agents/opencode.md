@@ -23,7 +23,7 @@ CLI записывает `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запас�
 комментарии. Чтобы выбрать другой файл, используйте `--path`.
 
 Значения для ручной настройки (CLI также добавляет `fast`, `coding`,
-`reasoning`, `vision` и их возможности (`capabilities`)):
+`reasoning`, `vision`, `arena-ai` и их возможности (`capabilities`)):
 
 ```jsonc
 {
@@ -45,10 +45,21 @@ CLI записывает `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запас�
       },
       "models": {
         "auto": {
-          "name": "Auto (GLM → Qwen → DeepSeek)",
+          "name": "Auto (GLM → Qwen → DeepSeek → Arena)",
           "modelID": "auto",
           "capabilities": {
             "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "arena-ai": {
+          "name": "Arena AI (Gemini 3.8 Flash → Qwen → DeepSeek)",
+          "modelID": "arena-ai",
+          "capabilities": {
+            "tools": false,
             "input": ["text"],
             "output": ["text"],
             "freeform": []
@@ -70,6 +81,7 @@ CLI записывает `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запас�
 | `coding` | `coding` | текстовый ввод; `reasoningField` |
 | `reasoning` | `reasoning` | возможность reasoning; `reasoningField`, `requireReasoning` |
 | `vision` | `vision` | `input: ["text", "image"]` |
+| `arena-ai` | `arena-ai` | `tools: false` (Arena experimental, ToS risk) |
 
 Чтобы увидеть полный блок до записи, выполните
 `uv run freeproxy-setup --agent opencode --print`.
@@ -103,11 +115,13 @@ streaming; переключайте модели через `/models` → `FreeP
 
 ## Модели
 
-- `auto` — GLM Flash → Qwen Max → DeepSeek Chat.
-- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat.
-- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat.
+- `auto` — GLM Flash → Qwen Max → DeepSeek Chat → Arena.
+- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat → Arena.
+- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena.
 - `reasoning` — DeepSeek Reasoner → GLM 5.3 → Qwen Max.
 - `vision` — Qwen 3.8 Max → GLM-5v.
+- `arena-ai` — Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat.
+  Arena experimental (ToS/аккаунт risk), `tools: false`.
 
 Модели провайдеров напрямую доступны через шлюз, но сгенерированный конфиг их
 не перечисляет. Добавьте запись, у которой `modelID` — namespaced ID, например:

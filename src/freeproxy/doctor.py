@@ -17,7 +17,7 @@ import ssl
 import sys
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -52,12 +52,68 @@ _NETWORK_TIMEOUT_SECONDS = 3.0
 _FALSE_VALUES = {"0", "false", "no", "off"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
-# Overridable in tests; resolved lazily enough for normal CLI usage.
-PLAYWRIGHT_CACHE_DIR = Path.home() / ".cache" / "ms-playwright"
-GOOGLE_CHROME_PATH = Path("/opt/google/chrome/chrome")
-
 _LEVEL_COLORS = {OK: "\033[32m", WARN: "\033[33m", ERROR: "\033[31m"}
 _RESET = "\033[0m"
+
+
+def _playwright_cache_dir(
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Return the platform default Playwright browser cache directory.
+
+    ``PLAYWRIGHT_BROWSERS_PATH`` wins when it points at a user directory;
+    Playwright treats the special value ``0`` as "store browsers in the package",
+    which is not a location the doctor can inspect.
+    """
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else home
+
+    override = (env.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if override and override != "0":
+        return Path(override).expanduser()
+    if platform.startswith("darwin"):
+        return home / "Library" / "Caches" / "ms-playwright"
+    if platform.startswith("win"):
+        local_appdata = (env.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_appdata) if local_appdata else home / "AppData" / "Local"
+        return base / "ms-playwright"
+    return home / ".cache" / "ms-playwright"
+
+
+def _chrome_candidates(
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    """Return Chrome locations to probe, honouring the auth capture overrides."""
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+
+    candidates: list[Path] = []
+    override = (env.get("FP_AUTH_CHROME_PATH") or env.get("CHROME_PATH") or "").strip()
+    if override:
+        candidates.append(Path(override).expanduser())
+    if platform.startswith("darwin"):
+        candidates.append(Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+    elif platform.startswith("win"):
+        for root in (
+            env.get("PROGRAMFILES"),
+            env.get("PROGRAMFILES(X86)"),
+            env.get("LOCALAPPDATA"),
+        ):
+            if root and root.strip():
+                candidates.append(Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe")
+    else:
+        candidates.extend(
+            [
+                Path("/opt/google/chrome/chrome"),
+                Path("/usr/bin/google-chrome"),
+                Path("/usr/bin/google-chrome-stable"),
+            ]
+        )
+    return candidates
 
 
 @dataclass(frozen=True)
@@ -551,6 +607,14 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
     return findings
 
 
+def _gigachat_credentials_configured(raw: Mapping[str, str]) -> bool:
+    """GigaChat authenticates with an auth key or a client id/secret pair."""
+    auth_key = (raw.get("GIGA_AUTH_KEY") or "").strip()
+    client_id = (raw.get("GIGA_CLIENT_ID") or "").strip()
+    client_secret = (raw.get("GIGA_CLIENT_SECRET") or "").strip()
+    return bool(auth_key) or bool(client_id and client_secret)
+
+
 def _gigachat_findings(raw: dict[str, str]) -> list[Finding]:
     findings: list[Finding] = []
     auth_key = raw.get("GIGA_AUTH_KEY", "").strip()
@@ -560,7 +624,7 @@ def _gigachat_findings(raw: dict[str, str]) -> list[Finding]:
     verify_raw = raw.get("GIGA_VERIFY_SSL", "").strip()
     verify_enabled = verify_raw.lower() not in _FALSE_VALUES if verify_raw else True
 
-    has_credentials = bool(auth_key) or bool(client_id and client_secret)
+    has_credentials = _gigachat_credentials_configured(raw)
     partial = bool(client_id) != bool(client_secret)
     presence = (
         f"auth_key={'SET' if auth_key else 'MISSING'}, "
@@ -685,9 +749,46 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     else:
         findings.append(Finding(OK, "browser", "Package `playwright` is importable."))
 
-    cache_dir = PLAYWRIGHT_CACHE_DIR
+    cache_dir = _playwright_cache_dir()
     chromium_dirs = sorted(cache_dir.glob("chromium-*")) if cache_dir.is_dir() else []
-    if chromium_dirs:
+    chrome_candidates = _chrome_candidates()
+    chrome_path = next((path for path in chrome_candidates if path.is_file()), None)
+    channel = raw.get("FP_AUTH_BROWSER_CHANNEL", "").strip().lower()
+
+    if channel == "chrome":
+        if chrome_path is not None:
+            findings.append(
+                Finding(
+                    OK,
+                    "browser",
+                    f"Browser channel=chrome; Google Chrome found at {chrome_path}.",
+                )
+            )
+        elif chromium_dirs:
+            checked = ", ".join(str(path) for path in chrome_candidates) or "no candidates"
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"FP_AUTH_BROWSER_CHANNEL=chrome, but Google Chrome was not found "
+                    f"(checked: {checked}); login falls back to bundled Chromium at "
+                    f"{chromium_dirs[0]}.",
+                    "Install Google Chrome, or unset FP_AUTH_BROWSER_CHANNEL to use Chromium.",
+                )
+            )
+        else:
+            checked = ", ".join(str(path) for path in chrome_candidates) or "no candidates"
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"FP_AUTH_BROWSER_CHANNEL=chrome, but no Google Chrome was found "
+                    f"(checked: {checked}) and no chromium-* build exists in {cache_dir}.",
+                    "Install Google Chrome, or run `uv run playwright install chromium` "
+                    "and unset FP_AUTH_BROWSER_CHANNEL.",
+                )
+            )
+    elif chromium_dirs:
         findings.append(
             Finding(
                 OK,
@@ -704,23 +805,6 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                 "uv run playwright install chromium",
             )
         )
-
-    channel = raw.get("FP_AUTH_BROWSER_CHANNEL", "").strip().lower()
-    if channel == "chrome":
-        if GOOGLE_CHROME_PATH.is_file():
-            findings.append(
-                Finding(OK, "browser", f"Browser channel=chrome; {GOOGLE_CHROME_PATH} exists.")
-            )
-        else:
-            findings.append(
-                Finding(
-                    WARN,
-                    "browser",
-                    f"FP_AUTH_BROWSER_CHANNEL=chrome, but {GOOGLE_CHROME_PATH} is missing; "
-                    "login falls back to bundled Chromium.",
-                    "Install Google Chrome, or unset FP_AUTH_BROWSER_CHANNEL to use Chromium.",
-                )
-            )
     return findings
 
 
@@ -800,6 +884,19 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
 
     for provider in enabled:
         if not provider.native:
+            continue
+        if provider.native == "giga":
+            if _gigachat_credentials_configured(ctx.raw):
+                continue
+            findings.append(
+                Finding(
+                    WARN,
+                    "providers",
+                    f"Native provider `{provider.id}` is enabled but GIGA_* credentials "
+                    "are missing.",
+                    "Set GIGA_AUTH_KEY or GIGA_CLIENT_ID/SECRET, or disable giga.",
+                )
+            )
             continue
         if ctx.store_status is None:
             # The single auth-store finding already explains the missing store.
@@ -1014,7 +1111,10 @@ def _gateway_findings(ctx: _Context) -> list[Finding]:
                                 f"GET /v1/models -> {models.status_code}: the running gateway "
                                 "does not accept the configured client key.",
                                 "Make FP_API_KEYS match the value sent by the client and "
-                                "restart freeproxy (a running gateway keeps its old key).",
+                                "restart freeproxy (a running gateway keeps its old key). "
+                                f"If port {port} is served by a stale gateway or a gateway "
+                                "from another checkout, stop it and start "
+                                "`uv run freeproxy` from the current project root.",
                             )
                         )
                     elif 200 <= models.status_code < 300:

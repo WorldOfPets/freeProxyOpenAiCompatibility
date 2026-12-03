@@ -21,7 +21,7 @@ from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from .paths import AuthPaths
-from .store import decode_jwt_expiry
+from .store import decode_jwt_expiry, has_arena_cookie_list
 
 _DEEPSEEK_WASM = "https://fe-static.deepseek.com/chat/static/sha3_wasm_bg.7b9ca65ddd.wasm"
 
@@ -93,14 +93,6 @@ SPECS: dict[str, ProviderSpec] = {
         token_required=False,
     ),
 }
-
-
-def _has_arena_cookie(cookies: list[dict[str, Any]]) -> bool:
-    names = {str(cookie.get("name") or "").lower() for cookie in cookies if cookie.get("value")}
-    if "arena-auth-prod-v1" in names:
-        return True
-    chunks = [name for name in names if name.startswith("arena-auth-prod-v1.")]
-    return len(chunks) >= 2
 
 
 def _active_page(context: BrowserContext) -> Page:
@@ -482,7 +474,7 @@ async def capture(
                             await asyncio.sleep(1)
                             continue
                         cookies = state.get("cookies") or []
-                        if _has_arena_cookie(cookies):
+                        if has_arena_cookie_list(cookies):
                             print(f"[{spec.name}] Cookies Arena найдены.")
                             return {"token": "", "cookies": cookies, "expires_at": None}
                         now = time.monotonic()

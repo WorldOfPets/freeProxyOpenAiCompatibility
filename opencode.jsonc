@@ -1,6 +1,6 @@
 {
-  // FreeProxyAPI as an OpenAI-compatible provider for OpenCode V2.
-  // The API key is read from secrets/opencode-key.txt (gitignored).
+  // OpenCode V2 project config for FreeProxyAPI.
+  // Copy this file to the project root as `opencode.jsonc`.
   "$schema": "https://opencode.ai/config.json",
   "model": "freeproxy/auto",
   "providers": {
@@ -10,7 +10,6 @@
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://127.0.0.1:8080/v1",
-        "apiKey": "{file:./secrets/opencode-key.txt}",
         "headerTimeout": 660000,
         "chunkTimeout": 660000
       },
@@ -20,7 +19,7 @@
       },
       "models": {
         "auto": {
-          "name": "Auto (GLM → Qwen → DeepSeek)",
+          "name": "Auto (GLM → Qwen → DeepSeek → Arena)",
           "modelID": "auto",
           "capabilities": {
             "tools": true,
@@ -31,7 +30,7 @@
           "limit": { "context": 128000, "output": 8192 }
         },
         "fast": {
-          "name": "Fast (GLM Flash → Qwen Plus → DeepSeek)",
+          "name": "Fast (GLM Flash → Qwen Plus → DeepSeek → Arena)",
           "modelID": "fast",
           "capabilities": {
             "tools": true,
@@ -42,7 +41,7 @@
           "limit": { "context": 128000, "output": 8192 }
         },
         "coding": {
-          "name": "Coding (Qwen Coder → GLM → DeepSeek)",
+          "name": "Coding (Qwen Plus → GLM → DeepSeek → Arena)",
           "modelID": "coding",
           "capabilities": {
             "tools": true,
@@ -71,6 +70,17 @@
           },
           "limit": { "context": 128000, "output": 8192 }
         },
+        "vision": {
+          "name": "Vision (Qwen 3.8 Max → GLM V)",
+          "modelID": "vision",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
         "glm-flash": {
           "name": "GLM 5.3 Flash",
           "modelID": "glm/glm-5.3-flash",
@@ -83,8 +93,8 @@
           "limit": { "context": 128000, "output": 8192 }
         },
         "glm": {
-          "name": "GLM 5.3",
-          "modelID": "glm/glm-5.3",
+          "name": "GLM 4.7",
+          "modelID": "glm/glm-4.7",
           "capabilities": {
             "tools": true,
             "input": ["text"],
@@ -96,9 +106,20 @@
           },
           "limit": { "context": 128000, "output": 8192 }
         },
-        "deepseek-flash": {
-          "name": "DeepSeek V4.1 Flash",
-          "modelID": "deepseek/deepseek-v4.1-flash",
+        "qwen-max": {
+          "name": "Qwen 3.7 Max",
+          "modelID": "qwen/qwen3.7-max",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "qwen-plus": {
+          "name": "Qwen 3.7 Plus",
+          "modelID": "qwen/qwen3.7-plus",
           "capabilities": {
             "tools": true,
             "input": ["text"],
@@ -131,6 +152,20 @@
           "compatibility": {
             "reasoningField": "reasoning_content",
             "requireReasoning": true
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "arena-ai": {
+          "name": "Arena AI (Gemini 3.8 Flash → Qwen → DeepSeek)",
+          "modelID": "arena-ai",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
           },
           "limit": { "context": 128000, "output": 8192 }
         }

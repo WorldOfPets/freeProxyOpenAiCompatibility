@@ -1,8 +1,8 @@
-"""Check native provider token stores and external HTTP provider health.
+"""Check native provider auth stores and external HTTP provider health.
 
-Web-chat native providers are checked through the auth store; GigaChat is
-checked through its OAuth environment credentials; external providers are
-probed over HTTP.
+Web-chat native providers are checked through the auth store (tokens, or
+Arena session cookies); GigaChat is checked through its OAuth environment
+credentials; external providers are probed over HTTP.
 
 Usage:
     uv run python scripts/check_upstreams.py
@@ -15,10 +15,11 @@ import argparse
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 
-from freeproxy.auth.store import TokenStore
+from freeproxy.auth.store import TokenStore, has_arena_cookies
 from freeproxy.config import Settings, load_proxy_config
 from freeproxy.providers.http import build_auth_headers
 
@@ -40,6 +41,23 @@ def giga_status(settings: Settings) -> tuple[bool, str]:
     elif ok:
         detail += "; TLS verification disabled"
     return ok, detail
+
+
+def native_status(native: str, data: dict[str, Any]) -> tuple[bool, str]:
+    """Return (healthy, detail) for a native web-chat provider's auth store."""
+    if native == "arena":
+        ok = has_arena_cookies(data)
+        detail = (
+            "session cookies configured"
+            if ok
+            else "Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`"
+        )
+        return ok, detail
+    ok = bool(data.get("token") or data.get("zai_token"))
+    expires_at = data.get("expires_at")
+    if isinstance(expires_at, (int, float)) and expires_at <= time.time():
+        ok = False
+    return ok, "auth store ok" if ok else "token missing or expired"
 
 
 def main() -> None:
@@ -64,12 +82,7 @@ def main() -> None:
                     healthy += int(ok)
                     continue
                 data = auth.provider(provider.native) or {}
-                ok = bool(data.get("token") or data.get("zai_token"))
-                expires_at = data.get("expires_at")
-                expired = bool(isinstance(expires_at, (int, float)) and expires_at <= time.time())
-                if expired:
-                    ok = False
-                detail = "auth store ok" if ok else "token missing or expired"
+                ok, detail = native_status(provider.native, data)
                 print(f"{'OK  ' if ok else 'FAIL'} {provider.id}: native ({detail})")
                 healthy += int(ok)
                 continue

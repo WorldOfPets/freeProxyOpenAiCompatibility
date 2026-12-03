@@ -32,9 +32,10 @@ GigaChat. Все провайдеры работают **внутри одног
   Vision-части пока не загружаются нативными провайдерами и заменяются на
   `[image]` (см. `docs/native-port.md`).
 - Единый `GET /v1/models` с пространствами имён `glm/...`, `qwen/...`,
-  `deepseek/...`, `giga/...`.
+  `deepseek/...`, `giga/...`, `arena/...`.
 - Alias'ы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
-  провайдерами до первого байта ответа.
+  провайдерами до первого байта ответа; `arena-ai` — fallback-цепочка
+  Arena → Qwen Max → DeepSeek Chat (ToS/аккаунт risk).
 - Аутентификация клиентов по API-ключу (`Bearer` или `X-API-Key`).
 - Лимиты: общий RPM, RPM на клиента, суточная квота, RPM/сутки и concurrency
   на каждого провайдера, очередь и circuit breaker.
@@ -345,11 +346,12 @@ Alias'ы из `config/providers.json`:
 
 | Alias | Порядок fallback | Когда использовать |
 |---|---|---|
-| `auto` | GLM Flash → Qwen Max → DeepSeek Chat | обычный чат по умолчанию |
-| `fast` | GLM Flash → Qwen Plus → DeepSeek Chat | короткие ответы |
-| `coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat | код и tool calling |
+| `auto` | GLM Flash → Qwen Max → DeepSeek Chat → Arena | обычный чат по умолчанию |
+| `fast` | GLM Flash → Qwen Plus → DeepSeek Chat → Arena | короткие ответы |
+| `coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena | код и tool calling |
 | `reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max | сложные рассуждения |
 | `vision` | Qwen 3.8 Max → GLM-5v | изображения |
+| `arena-ai` | Arena → Qwen Max → DeepSeek Chat | экспериментальный Arena; ToS и риск блокировки аккаунта |
 
 Любую модель можно вызвать и напрямую: `"model": "qwen/qwen3.7-max"`.
 Заголовок `X-FreeProxy-Provider: qwen` принудительно сужает alias до одного
@@ -744,7 +746,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
 - [docs/providers.md](docs/providers.md) — запуск и настройка четырёх upstream'ов.
-- [docs/providers/arena-research.md](docs/providers/arena-research.md) — исследование Arena.ai: решение `not planned` (не планируется) для upstream.
+- [docs/providers/arena-research.md](docs/providers/arena-research.md) — исследование и оценка риска Arena.ai: upstream `not planned`, в этом форке — experimental opt-in.
 - [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena в этом форке.
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.

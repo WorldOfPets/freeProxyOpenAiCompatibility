@@ -82,11 +82,13 @@ Claude Code не устанавливались в среде проверки.
 
 Мост сопоставляет имена моделей Claude Code с моделями шлюза. Сопоставьте их с:
 
-- `auto` — GLM Flash → Qwen Max → DeepSeek Chat.
-- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat.
-- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat.
+- `auto` — GLM Flash → Qwen Max → DeepSeek Chat → Arena.
+- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat → Arena.
+- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena.
 - `reasoning` — DeepSeek Reasoner → GLM 5.3 → Qwen Max.
 - `vision` — Qwen 3.8 Max → GLM-5v.
+- `arena-ai` — Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat.
+  Arena experimental (ToS/аккаунт risk), `tools: false`.
 
 Namespaced ID, например `deepseek/deepseek-reasoner`, обходят alias-fallback.
 Точный синтаксис сопоставления задаёт сам мост.
