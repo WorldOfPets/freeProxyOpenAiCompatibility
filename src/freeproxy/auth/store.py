@@ -86,6 +86,8 @@ class TokenStore:
             return {"version": _STORE_VERSION, "providers": {}}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
+        except UnicodeError as exc:
+            raise AuthStoreError(f"Cannot read auth store {self.path}: not valid UTF-8") from exc
         except (OSError, json.JSONDecodeError) as exc:
             raise AuthStoreError(f"Cannot read auth store {self.path}: {exc}") from exc
         if not isinstance(data, dict):

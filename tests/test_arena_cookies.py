@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from freeproxy.auth.store import (
     has_arena_cookie_list,
     has_arena_cookies,
 )
+from scripts.check_upstreams import main as check_upstreams_main
 from scripts.check_upstreams import native_auth_status, native_status
 
 ARENA_COOKIE_DETAIL = "session cookies configured (validity not checked)"
@@ -144,6 +146,65 @@ def test_native_auth_status_reports_unreadable_store(tmp_path: Path):
 
     assert ok is False
     assert detail.startswith("auth store unreadable:")
+
+
+def test_native_auth_status_reports_non_utf8_store(tmp_path: Path):
+    path = tmp_path / "tokens.json"
+    path.write_bytes(b'{"providers": {"deepseek": {"token": "\xff"}}}')
+
+    ok, detail = native_auth_status(TokenStore(path), "deepseek")
+
+    assert ok is False
+    assert detail.startswith("auth store unreadable:")
+
+
+def test_checker_reports_non_utf8_store_without_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    config_path = tmp_path / "providers.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": [
+                    {
+                        "id": "deepseek",
+                        "name": "DeepSeek native",
+                        "base_url": "http://deepseek.native",
+                        "auth_mode": "none",
+                        "auth_required": False,
+                        "native": "deepseek",
+                        "prefix": "deepseek",
+                        "enabled": True,
+                        "models": ["deepseek-chat"],
+                        "default_model": "deepseek-chat",
+                    }
+                ],
+                "aliases": {"auto": ["deepseek/deepseek-chat"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    store_path = tmp_path / "tokens.json"
+    store_path.write_bytes(b'{"providers": {"deepseek": {"token": "\xff"}}}')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_API_KEYS", "client-key-0123456789abcdef")
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(store_path))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["check_upstreams.py", "--config", str(config_path)],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        check_upstreams_main()
+
+    output = capsys.readouterr().out
+    assert exc_info.value.code == 1
+    assert "FAIL deepseek: native (auth store unreadable:" in output
+    assert "Traceback" not in output
 
 
 def test_native_auth_status_reads_arena_cookies(tmp_path: Path):
