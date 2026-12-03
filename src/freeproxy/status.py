@@ -586,6 +586,7 @@ def collect(
         limits = {
             "client_rpm": settings.client_rpm,
             "client_daily_requests": settings.client_daily_requests,
+            "anonymous_daily_requests": settings.anonymous_daily_requests,
             "client_max_concurrency": settings.client_max_concurrency,
             "global_rpm": settings.global_rpm,
             "global_max_concurrency": settings.global_max_concurrency,
@@ -594,6 +595,7 @@ def collect(
         limits = {
             "client_rpm": _limit(raw, "client_rpm"),
             "client_daily_requests": _limit(raw, "client_daily_requests"),
+            "anonymous_daily_requests": _limit(raw, "anonymous_daily_requests"),
             "client_max_concurrency": _limit(raw, "client_max_concurrency"),
             "global_rpm": _limit(raw, "global_rpm"),
             "global_max_concurrency": _limit(raw, "global_max_concurrency"),
@@ -761,6 +763,7 @@ def render(data: dict[str, Any], *, color: bool = False) -> str:
     lines.extend(["", "Client limits"])
     lines.append(f"  requests/min       {limits['client_rpm']}")
     lines.append(f"  daily requests     {limits['client_daily_requests']}")
+    lines.append(f"  anonymous/day      {limits['anonymous_daily_requests']}")
     lines.append(f"  max concurrency    {limits['client_max_concurrency']}")
     lines.append(f"  global rpm         {limits['global_rpm']}")
     lines.append(f"  global concurrency {limits['global_max_concurrency']}")

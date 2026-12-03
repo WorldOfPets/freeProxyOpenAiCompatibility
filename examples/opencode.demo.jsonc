@@ -1,0 +1,284 @@
+{
+  // OpenCode V2 demo config for FreeProxyAPI.
+  // Use this file for the no-auth demo; keep the normal root config for real work.
+  // Start the gateway with `start-demo.sh` or `Запустить_демо.cmd`.
+  // Demo models are not real GLM/Qwen/DeepSeek/GigaChat; never use secrets here.
+  "$schema": "https://opencode.ai/config.json",
+  "model": "freeproxy-demo/pollinations-demo",
+  "default_agent": "demo",
+  "compaction": { "auto": false },
+  "agents": {
+    "title": { "disabled": true },
+    "summary": { "disabled": true },
+    "demo": {
+      "mode": "primary",
+      "system": "Answer briefly and directly.",
+      "steps": 1,
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" }
+      ]
+    }
+  },
+  "providers": {
+    "freeproxy": {
+      "name": "FreeProxyAPI",
+      "env": ["FREEPROXY_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "headerTimeout": 660000,
+        "chunkTimeout": 660000
+      },
+      "compatibility": {
+        "maxTokensField": "max_tokens",
+        "streamUsage": false
+      },
+      "models": {
+        "auto": {
+          "name": "Auto (GLM → Qwen → DeepSeek)",
+          "modelID": "auto",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "fast": {
+          "name": "Fast (GLM Flash → Qwen Plus)",
+          "modelID": "fast",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "coding": {
+          "name": "Coding (Qwen 3.7 Plus → GLM → DeepSeek)",
+          "modelID": "coding",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "reasoning": {
+          "name": "Reasoning (DeepSeek → GLM → Qwen)",
+          "modelID": "reasoning",
+          "capabilities": {
+            "tools": true,
+            "reasoning": { "supported": true },
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "requireReasoning": true
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "vision": {
+          "name": "Vision (Qwen 3.8 Max → GLM V)",
+          "modelID": "vision",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "glm-flash": {
+          "name": "GLM 5.3 Flash",
+          "modelID": "glm/glm-5.3-flash",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "glm": {
+          "name": "GLM 4.7",
+          "modelID": "glm/glm-4.7",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "qwen-max": {
+          "name": "Qwen 3.7 Max",
+          "modelID": "qwen/qwen3.7-max",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "qwen-plus": {
+          "name": "Qwen 3.7 Plus",
+          "modelID": "qwen/qwen3.7-plus",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "deepseek-chat": {
+          "name": "DeepSeek Chat",
+          "modelID": "deepseek/deepseek-chat",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "deepseek-reasoner": {
+          "name": "DeepSeek Reasoner",
+          "modelID": "deepseek/deepseek-reasoner",
+          "capabilities": {
+            "tools": true,
+            "reasoning": { "supported": true },
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "requireReasoning": true
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "giga-ultra": {
+          "name": "GigaChat 3 Ultra (Сбер)",
+          "modelID": "giga/GigaChat-3-Ultra",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-3-pro": {
+          "name": "GigaChat 3 Pro (Сбер)",
+          "modelID": "giga/GigaChat-3-Pro",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-3-lightning": {
+          "name": "GigaChat 3 Lightning (Сбер)",
+          "modelID": "giga/GigaChat-3-Lightning",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-2-max": {
+          "name": "GigaChat 2 Max (Сбер)",
+          "modelID": "giga/GigaChat-2-Max",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-2-pro": {
+          "name": "GigaChat 2 Pro (Сбер)",
+          "modelID": "giga/GigaChat-2-Pro",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        },
+        "giga-2": {
+          "name": "GigaChat 2 (Сбер)",
+          "modelID": "giga/GigaChat-2",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+          "limit": { "context": 32768, "output": 4096 }
+        }
+      }
+    },
+    "freeproxy-demo": {
+      "name": "FreeProxyAPI Demo (no auth)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "demo",
+        "headerTimeout": 660000,
+        "chunkTimeout": 660000
+      },
+      "compatibility": {
+        "maxTokensField": "max_tokens",
+        "streamUsage": false
+      },
+      "models": {
+        "pollinations-demo": {
+          "name": "Pollinations Classic (demo, no account)",
+          "modelID": "pollinations/openai-fast",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 8192, "output": 1024 }
+        },
+        "demo-glm": {
+          "name": "Demo: GLM (not real GLM; Pollinations)",
+          "modelID": "pollinations/openai-fast",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 8192, "output": 1024 }
+        },
+        "demo-qwen": {
+          "name": "Demo: Qwen (not real Qwen; Pollinations)",
+          "modelID": "pollinations/openai-fast",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 8192, "output": 1024 }
+        },
+        "demo-deepseek": {
+          "name": "Demo: DeepSeek (not real DeepSeek; Pollinations)",
+          "modelID": "pollinations/openai-fast",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 8192, "output": 1024 }
+        },
+        "demo-giga": {
+          "name": "Demo: GigaChat (not real GigaChat; Pollinations)",
+          "modelID": "pollinations/openai-fast",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 8192, "output": 1024 }
+        }
+      }
+    }
+  }
+}

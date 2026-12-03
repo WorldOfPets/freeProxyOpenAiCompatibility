@@ -30,6 +30,7 @@ async def admin_status(request: Request) -> dict[str, Any]:
         "client_limits": {
             "rpm": settings.client_rpm,
             "daily_requests": settings.client_daily_requests,
+            "anonymous_daily_requests": settings.anonymous_daily_requests,
             "global_rpm": settings.global_rpm,
             "global_max_concurrency": settings.global_max_concurrency,
         },

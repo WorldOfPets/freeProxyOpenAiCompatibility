@@ -9,6 +9,7 @@ Node.js и Go в runtime не нужны.
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
+| Pollinations Classic | обычный HTTP-провайдер, OpenAI-compatible | — | **только opt-in**: `FP_DEMO_PROVIDER=true`, без ключа; локальный лимит 60/мин, 1000/день |
 
 ## Быстрый старт
 
@@ -339,6 +340,55 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
 - Список моделей статический: адаптер не запрашивает каталог у upstream.
 - Vision/файлы не конвертируются: тело уходит как есть, поэтому поддержка
   зависит от модели и формата запроса.
+
+## Pollinations Classic (демо-провайдер)
+
+Опциональный провайдер **без авторизации** для проверки установки: 60 запросов
+в минуту, 1000 запросов в сутки на уровне провайдера и один одновременный
+запрос. Демо-лаунчеры дополнительно ограничивают анонимного клиента пятью
+запросами в сутки через `FP_ANONYMOUS_DAILY_REQUESTS` (при обычном запуске без
+явной настройки по умолчанию `1000`), не меняя квоту клиентов с ключом. В
+реестре провайдер сохранён с `"enabled": false`, поэтому обычный запуск шлюза
+его не использует.
+
+> [!WARNING]
+> Это публичный best-effort сервис без SLA. Промпты уходят третьей стороне и
+> могут логироваться или кэшироваться. **Не передавайте через него секреты,
+> пароли, ключи и персональные данные** и не используйте как основной провайдер.
+> ToS/privacy: https://pollinations.ai/terms и https://pollinations.ai/privacy.
+
+Включение — явный opt-in в `.env`:
+
+```dotenv
+FP_DEMO_PROVIDER=true
+```
+
+После перезапуска шлюза модель доступна как `pollinations/openai-fast`:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer <клиентский ключ>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"pollinations/openai-fast","messages":[{"role":"user","content":"ping"}]}'
+```
+
+Ключ в заголовке выше — **клиентский ключ шлюза** (`FP_API_KEYS`); на upstream
+он не пересылается. Настроек upstream-секретов нет: `api_key` пуст,
+`auth_mode: none`, `auth_required: false`.
+
+Endpoint upstream: `POST https://text.pollinations.ai/openai`, каталог моделей —
+`GET https://text.pollinations.ai/models`. Модель по умолчанию — `openai-fast`;
+`tools` и принудительный `max_tokens` для демо отключены.
+
+Ошибки: `402` (и `429`) приходят клиенту с сохранённым `Retry-After` и
+OpenAI-совместимым телом; `401` upstream не даёт утечки заголовков клиента и
+обрабатывается как недоступность провайдера с fallback. При включении демо
+`freeproxy-doctor` показывает отдельное предупреждение, а статус провайдера в
+`/admin/status` содержит `"demo": true`.
+
+Исследование кандидатов (DuckDuckGo AI Chat, AI Horde и другие):
+[demo-research.md](providers/demo-research.md).
+
 ## Конфигурация
 
 ```json
@@ -405,6 +455,11 @@ OAuth-креденшелы из окружения (`GIGA_*`) и не испол
 
 `auth_mode`: `bearer`, `x-api-key` или `none`. Секреты храните через
 `${ENV_VAR}` / `${ENV_VAR:-default}`, не в JSON.
+
+## Research
+
+- [arena.ai](providers/arena-research.md) — not planned: нет публичного API,
+  ToS запрещает автоматизацию и прокси-доступ третьих лиц.
 
 ## Проверка
 

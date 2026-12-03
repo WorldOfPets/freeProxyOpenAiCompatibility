@@ -43,8 +43,11 @@ async def _discover_loop(
     timeout_seconds: float,
 ) -> None:
     while True:
+        # Disabled providers (including the opt-in demo) must not be contacted
+        # for model discovery. Their config is still kept for status output.
+        enabled = [runtime for runtime in runtimes.values() if runtime.config.enabled]
         await asyncio.gather(
-            *(runtime.refresh_models(timeout_seconds) for runtime in runtimes.values()),
+            *(runtime.refresh_models(timeout_seconds) for runtime in enabled),
             return_exceptions=True,
         )
         await asyncio.sleep(ttl_seconds)
@@ -181,6 +184,7 @@ def create_app(
         client_limiter = ClientLimiter(
             client_rpm=settings.client_rpm,
             daily_requests=settings.client_daily_requests,
+            anonymous_daily_requests=settings.anonymous_daily_requests,
             global_rpm=settings.global_rpm,
             max_concurrency=settings.client_max_concurrency,
         )

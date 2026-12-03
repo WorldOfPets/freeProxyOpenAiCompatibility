@@ -149,8 +149,8 @@ curl -i -H "Authorization: Bearer <key>" \
 ```
 
 - `client_rpm` — подождите или поднимите `FP_CLIENT_RPM`.
-- `client_daily` — сброс в 00:00 UTC; поднимите
-  `FP_CLIENT_DAILY_REQUESTS`.
+- `client_daily` — сброс в 00:00 UTC; поднимите `FP_CLIENT_DAILY_REQUESTS`
+  для клиентов с ключом или `FP_ANONYMOUS_DAILY_REQUESTS` для анонимного демо.
 - `gateway_rpm` — конкурирующие клиенты; поднимите `FP_GLOBAL_RPM` или
   уменьшите параллелизм.
 - `provider:*` — upstream-квота/`max_rpm`; подождите, выберите другую модель

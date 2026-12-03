@@ -341,6 +341,7 @@ def test_client_limits_come_from_settings(tmp_path: Path, monkeypatch: pytest.Mo
         extra={
             "FP_CLIENT_RPM": "7",
             "FP_CLIENT_DAILY_REQUESTS": "70",
+            "FP_ANONYMOUS_DAILY_REQUESTS": "11",
             "FP_CLIENT_MAX_CONCURRENCY": "3",
             "FP_GLOBAL_RPM": "17",
             "FP_GLOBAL_MAX_CONCURRENCY": "9",
@@ -350,6 +351,7 @@ def test_client_limits_come_from_settings(tmp_path: Path, monkeypatch: pytest.Mo
     assert data["limits"] == {
         "client_rpm": 7,
         "client_daily_requests": 70,
+        "anonymous_daily_requests": 11,
         "client_max_concurrency": 3,
         "global_rpm": 17,
         "global_max_concurrency": 9,

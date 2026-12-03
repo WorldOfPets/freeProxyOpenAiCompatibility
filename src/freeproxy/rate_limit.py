@@ -271,9 +271,13 @@ class ClientLimiter:
         daily_requests: int,
         global_rpm: int,
         max_concurrency: int = 2,
+        anonymous_daily_requests: int | None = None,
     ) -> None:
         self.rpm = SlidingWindowLimiter(client_rpm)
         self.daily = DailyQuota(daily_requests)
+        self.anonymous_daily = DailyQuota(
+            daily_requests if anonymous_daily_requests is None else anonymous_daily_requests
+        )
         self.global_rpm = SlidingWindowLimiter(global_rpm)
         self.max_concurrency = max(1, max_concurrency)
         self._active: dict[str, int] = {}
@@ -299,9 +303,10 @@ class ClientLimiter:
         else:
             self._active[client_id] = active - 1
 
-    def check(self, client_id: str) -> ClientLimitResult:
+    def check(self, client_id: str, *, anonymous: bool = False) -> ClientLimitResult:
         rpm_preview = self.rpm.preview(client_id)
-        daily_preview = self.daily.preview(client_id)
+        daily_quota = self.anonymous_daily if anonymous else self.daily
+        daily_preview = daily_quota.preview(client_id)
         global_preview = self.global_rpm.preview("__global__")
 
         denied = [
@@ -320,7 +325,7 @@ class ClientLimiter:
             if scope == "gateway_rpm":
                 message = f"Gateway rate limit exceeded ({self.global_rpm.limit} requests/minute)"
             elif scope == "client_daily":
-                message = f"Daily request quota exceeded ({self.daily.limit} requests/day)"
+                message = f"Daily request quota exceeded ({daily_quota.limit} requests/day)"
             else:
                 message = f"Client rate limit exceeded ({self.rpm.limit} requests/minute)"
             raise RateLimitExceeded(
@@ -332,7 +337,7 @@ class ClientLimiter:
 
         # No await occurs between preview and consume, so these cannot race.
         rpm = self.rpm.consume(client_id)
-        daily = self.daily.consume(client_id)
+        daily = daily_quota.consume(client_id)
         global_rpm = self.global_rpm.consume("__global__")
         if not (rpm.allowed and daily.allowed and global_rpm.allowed):
             raise RateLimitExceeded(
@@ -372,6 +377,7 @@ class ClientLimiter:
         return {
             "clients_rpm": self.rpm.snapshot(),
             "clients_daily": self.daily.snapshot(),
+            "anonymous_daily": self.anonymous_daily.snapshot(),
             "global": self.global_rpm.snapshot(),
             "active_concurrency": [
                 {"key": key, "used": count, "limit": self.max_concurrency}
@@ -384,4 +390,5 @@ class ClientLimiter:
     def reset(self) -> None:
         self.rpm.reset()
         self.daily.reset()
+        self.anonymous_daily.reset()
         self.global_rpm.reset()

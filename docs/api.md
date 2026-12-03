@@ -298,6 +298,7 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 400 | `max_tokens_too_large` | `max_tokens` выше лимита шлюза |
 | 401 | `invalid_api_key` | ключ отсутствует/неверен |
 | 403 | `admin_forbidden` | нет доступа к `/admin/*` |
+| 402 | `quota_exhausted` | исчерпана бесплатная квота upstream (код upstream'а, обычно `quota_exhausted`) |
 | 404 | `model_not_found` | неизвестный namespace/model |
 | 404 | `provider_not_found` | неизвестный provider в admin reset |
 | 413 | `payload_too_large` | тело больше `FP_MAX_BODY_BYTES` |
@@ -310,7 +311,8 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 500 | `internal_error` | непредвиденная ошибка (детали только в логе) |
 
 При `4xx` от upstream (кроме 401/403/408/429) шлюз возвращает статус и тело
-ошибки upstream'а, чтобы клиент видел причину. При `401/403` upstream'а шлюз
+ошибки upstream'а, чтобы клиент видел причину. Для `402` и `429` заголовок
+`Retry-After` upstream сохраняется в ответе шлюза. При `401/403` upstream'а шлюз
 отдаёт `503`: клиент не может исправить авторизацию прокси.
 
 ## OpenAI SDK
