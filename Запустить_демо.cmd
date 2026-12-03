@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+set "FP_DEMO_WRAPPED=1"
 title FreeProxyAPI Gateway (demo)
 where uv >nul 2>&1
 if errorlevel 1 goto :try_python

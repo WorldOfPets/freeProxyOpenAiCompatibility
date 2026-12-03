@@ -863,6 +863,35 @@ def test_demo_launcher_reports_missing_template(
     assert "Traceback" not in err
 
 
+def test_demo_launcher_rejects_parent_without_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent = tmp_path / "project"
+    subdir = parent / "sub" / "dir"
+    subdir.mkdir(parents=True)
+    root = parent / "opencode.jsonc"
+    root.write_text("user config\n", encoding="utf-8")
+    (parent / ".env").write_text("FP_DEMO_PROVIDER=false\n", encoding="utf-8")
+    monkeypatch.chdir(subdir)
+    # Simulate an unrelated parent: no examples/opencode.demo.jsonc anywhere.
+    monkeypatch.setattr(
+        demo,
+        "_candidate_roots",
+        lambda: [subdir.resolve(), parent.resolve(), tmp_path.resolve()],
+    )
+    calls = _capture_gateway_call(monkeypatch)
+
+    assert demo.main() == 1
+
+    assert calls == []
+    assert root.read_text(encoding="utf-8") == "user config\n"
+    assert list(parent.glob("opencode.jsonc.normal-backup-*")) == []
+    err = capsys.readouterr().err
+    assert "Demo OpenCode config not found" in err
+    assert "checkout" in err.lower()
+    assert "FP_DEMO_PROVIDER" not in err
+
+
 def test_demo_launcher_reports_non_utf8_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -937,6 +966,105 @@ def test_demo_keyboard_interrupt_returns_130(
     assert demo.main() == 130
 
 
+def test_demo_launcher_prints_restore_hint_on_child_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    demo_config, root_config = _prepare_demo_tree(tmp_path)
+    # Identical config: install is a no-op and creates no extra backup.
+    root_config.write_bytes(demo_config.read_bytes())
+    older = tmp_path / "opencode.jsonc.normal-backup-9"
+    newer = tmp_path / "opencode.jsonc.normal-backup-1"
+    older.write_text("older\n", encoding="utf-8")
+    newer.write_text("newer\n", encoding="utf-8")
+    os.utime(older, (1_000_000, 1_000_000))
+    os.utime(newer, (2_000_000, 2_000_000))
+    _capture_gateway_call(monkeypatch, result=1)
+
+    assert demo.main() == 1
+
+    err = capsys.readouterr().err
+    assert "copy the newest backup" in err
+    assert os.fspath(newer) in err
+    assert os.fspath(root_config) in err
+    assert "normal-backup-9" not in err
+    assert "git status" not in err
+    assert "cp " not in err
+
+
+def test_demo_launcher_skips_restore_hint_when_wrapped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _prepare_demo_tree(tmp_path)
+    (tmp_path / "opencode.jsonc").write_text("user config\n", encoding="utf-8")
+    monkeypatch.setenv("FP_DEMO_WRAPPED", "1")
+    calls = _capture_gateway_call(monkeypatch, result=1)
+
+    assert demo.main() == 1
+
+    assert "FP_DEMO_WRAPPED" not in calls[0][1]
+    assert "copy the newest backup" not in capsys.readouterr().err
+
+
+def test_demo_restore_hint_skips_unreadable_backup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    readable = tmp_path / "opencode.jsonc.normal-backup-1"
+    unreadable = tmp_path / "opencode.jsonc.normal-backup-2"
+    readable.write_text("readable\n", encoding="utf-8")
+    unreadable.write_text("unreadable\n", encoding="utf-8")
+    real_stat = Path.stat
+
+    def fake_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        if self.name == unreadable.name:
+            raise OSError("simulated stat failure")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    demo._print_restore_hint(tmp_path)
+
+    err = capsys.readouterr().err
+    assert os.fspath(readable) in err
+    assert unreadable.name not in err
+
+
+def test_demo_launcher_prints_no_restore_hint_without_backup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _prepare_demo_tree(tmp_path)
+    _capture_gateway_call(monkeypatch, result=1)
+
+    assert demo.main() == 1
+
+    assert "normal-backup" not in capsys.readouterr().err
+
+
+def test_demo_launcher_prints_no_restore_hint_on_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _prepare_demo_tree(tmp_path)
+    (tmp_path / "opencode.jsonc").write_text("user config\n", encoding="utf-8")
+    _capture_gateway_call(monkeypatch)
+
+    assert demo.main() == 0
+
+    err = capsys.readouterr().err
+    assert "pick a backup by modification time" not in err
+
+
 def test_demo_launchers_are_thin_wrappers() -> None:
     cmd = (ROOT / "Запустить_демо.cmd").read_text(encoding="utf-8")
     shell = (ROOT / "start-demo.sh").read_text(encoding="utf-8")
@@ -960,6 +1088,8 @@ def test_demo_launchers_are_thin_wrappers() -> None:
     assert "ls -lt opencode.jsonc.normal-backup-*" in shell
     assert "cp <chosen-backup> opencode.jsonc" in shell
     assert "highest N" not in shell
+    assert "FP_DEMO_WRAPPED" in shell
+    assert "FP_DEMO_WRAPPED" in cmd
 
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "opencode.jsonc.normal-backup-*" in gitignore

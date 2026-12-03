@@ -70,14 +70,13 @@ def _candidate_roots() -> list[Path]:
 
 def _checkout_root() -> Path:
     """Find the checkout that contains the demo template."""
-    roots = _candidate_roots()
-    for root in roots:
+    for root in _candidate_roots():
         if (root / DEMO_RELATIVE).is_file():
             return root
-    for root in roots:
-        if (root / CONFIG_NAME).is_file() or (root / "examples").is_dir():
-            return root
-    return Path.cwd().resolve()
+    raise DemoError(
+        f"Demo OpenCode config not found in {Path.cwd()} or its parents.",
+        MISSING_TEMPLATE_HINT,
+    )
 
 
 def _read_regular_bytes(path: Path) -> bytes:
@@ -103,12 +102,15 @@ def _write_exclusive(path: Path, payload: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(path, 0o600)
     except BaseException:
+        with suppress(OSError):
+            os.close(fd)
         with suppress(OSError):
             path.unlink()
         raise
@@ -166,6 +168,24 @@ def _demo_is_disabled(env_values: Mapping[str, str]) -> bool:
     return value is not None and not env_flag(env_values, "FP_DEMO_PROVIDER")
 
 
+def _print_restore_hint(root: Path) -> None:
+    """Point at the newest normal OpenCode config backup, if one exists."""
+    if os.environ.get("FP_DEMO_WRAPPED"):
+        return
+    backups: list[tuple[float, Path]] = []
+    for path in root.glob(f"{CONFIG_NAME}.normal-backup-*"):
+        try:
+            backups.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    if not backups:
+        return
+    _, newest = max(backups, key=lambda item: item[0])
+    print("To restore your normal OpenCode config, copy the newest backup:", file=sys.stderr)
+    print(f"  {os.fspath(newest)}", file=sys.stderr)
+    print(f"over {os.fspath(root / CONFIG_NAME)} (pick by modification time).", file=sys.stderr)
+
+
 def _print_notice() -> None:
     print("Starting FreeProxyAPI in demo mode (loopback only):")
     print("  - the gateway listens on 127.0.0.1")
@@ -189,6 +209,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     """Start the demo gateway and return its exit code (or 1/130 on failure)."""
+    root: Path | None = None
     try:
         root = _checkout_root()
         env_path = root / ".env"
@@ -212,9 +233,15 @@ def main() -> int:
 
         child_env = dict(os.environ)
         child_env.update(FORCED_ENV)
-        return subprocess.call([sys.executable, "-m", "freeproxy"], env=child_env, cwd=root)
+        child_env.pop("FP_DEMO_WRAPPED", None)
+        exit_code = subprocess.call([sys.executable, "-m", "freeproxy"], env=child_env, cwd=root)
+        if exit_code != 0:
+            _print_restore_hint(root)
+        return exit_code
     except KeyboardInterrupt:
         print("demo interrupted.", file=sys.stderr)
+        if root is not None:
+            _print_restore_hint(root)
         return 130
     except DemoError as exc:
         print(exc.message, file=sys.stderr)

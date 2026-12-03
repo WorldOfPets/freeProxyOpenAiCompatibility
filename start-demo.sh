@@ -10,6 +10,7 @@
 set -eu
 
 cd "$(dirname "$0")"
+export FP_DEMO_WRAPPED=1
 
 if command -v uv >/dev/null 2>&1; then
     if uv run freeproxy-demo; then status=0; else status=$?; fi
