@@ -209,6 +209,52 @@ def test_find_browser_prefers_existing_env_override(tmp_path, monkeypatch):
     assert capture._find_browser("chrome") == str(chrome)
 
 
+def test_find_browser_explicit_override_beats_env(tmp_path, monkeypatch):
+    explicit = tmp_path / "explicit"
+    explicit.write_text("", encoding="utf-8")
+    env_chrome = tmp_path / "env-chrome"
+    env_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_CHROME_PATH", str(env_chrome))
+    monkeypatch.delenv("CHROME_PATH", raising=False)
+    monkeypatch.setattr(capture.shutil, "which", lambda name: pytest.fail("which called"))
+
+    assert capture._find_browser("chrome", str(explicit)) == str(explicit)
+
+
+def test_find_browser_falls_back_to_env_when_override_is_missing(tmp_path, monkeypatch):
+    env_chrome = tmp_path / "env-chrome"
+    env_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_CHROME_PATH", str(env_chrome))
+    monkeypatch.delenv("CHROME_PATH", raising=False)
+    monkeypatch.setattr(capture.shutil, "which", lambda name: pytest.fail("which called"))
+
+    assert capture._find_browser("chrome", str(tmp_path / "missing")) == str(env_chrome)
+
+
+def test_auth_paths_read_browser_paths_from_dotenv(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("FP_AUTH_CHROME_PATH", "CHROME_PATH", "PLAYWRIGHT_BROWSERS_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        "FP_AUTH_CHROME_PATH=/dotenv/chrome\nPLAYWRIGHT_BROWSERS_PATH=/dotenv/browsers\n",
+        encoding="utf-8",
+    )
+
+    paths = AuthPaths.from_env()
+
+    assert paths.chrome_path == "/dotenv/chrome"
+    assert paths.playwright_browsers_path == "/dotenv/browsers"
+
+
+def test_auth_paths_chrome_path_falls_back_to_chrome_env(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FP_AUTH_CHROME_PATH", raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.setenv("CHROME_PATH", "/generic/chrome")
+
+    assert AuthPaths.from_env().chrome_path == "/generic/chrome"
+
+
 def test_find_browser_ignores_missing_override_and_uses_path_lookup(tmp_path, monkeypatch):
     monkeypatch.setenv("FP_AUTH_CHROME_PATH", str(tmp_path / "missing"))
     monkeypatch.delenv("CHROME_PATH", raising=False)

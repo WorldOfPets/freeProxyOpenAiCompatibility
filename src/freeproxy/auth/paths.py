@@ -22,6 +22,14 @@ def _env() -> dict[str, str]:
     return values
 
 
+def _first_env(env: dict[str, str], *names: str) -> str | None:
+    for name in names:
+        value = (env.get(name) or "").strip()
+        if value:
+            return value
+    return None
+
+
 @dataclass(frozen=True)
 class AuthPaths:
     """Filesystem locations for auth capture and native upstream exports."""
@@ -32,6 +40,8 @@ class AuthPaths:
     qwen_repo: Path = Path("../FreeQwenApi")
     glm_repo: Path = Path("../GLM-Free-API")
     browser_channel: str = "chrome"
+    chrome_path: str | None = None
+    playwright_browsers_path: str | None = None
     timeout_seconds: int = 600
 
     @classmethod
@@ -43,6 +53,8 @@ class AuthPaths:
         qwen_repo: str | Path | None = None,
         glm_repo: str | Path | None = None,
         browser_channel: str | None = None,
+        chrome_path: str | None = None,
+        playwright_browsers_path: str | None = None,
         timeout_seconds: int | None = None,
     ) -> AuthPaths:
         env = _env()
@@ -53,6 +65,9 @@ class AuthPaths:
             qwen_repo=Path(qwen_repo or env.get("FP_QWEN_REPO", "../FreeQwenApi")),
             glm_repo=Path(glm_repo or env.get("FP_GLM_REPO", "../GLM-Free-API")),
             browser_channel=browser_channel or env.get("FP_AUTH_BROWSER_CHANNEL", "chrome"),
+            chrome_path=chrome_path or _first_env(env, "FP_AUTH_CHROME_PATH", "CHROME_PATH"),
+            playwright_browsers_path=playwright_browsers_path
+            or _first_env(env, "PLAYWRIGHT_BROWSERS_PATH"),
             timeout_seconds=timeout_seconds or int(env.get("FP_AUTH_TIMEOUT_SECONDS", "600")),
         )
 

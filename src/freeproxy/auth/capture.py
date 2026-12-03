@@ -215,10 +215,14 @@ def _clean_headers(headers: dict[str, str], spec: ProviderSpec) -> dict[str, str
     return cleaned
 
 
-def _find_browser(channel: str) -> str | None:
-    override = os.environ.get("FP_AUTH_CHROME_PATH") or os.environ.get("CHROME_PATH")
-    if override and Path(override).exists():
-        return override
+def _find_browser(channel: str, override: str | None = None) -> str | None:
+    for candidate in (
+        (override or "").strip(),
+        (os.environ.get("FP_AUTH_CHROME_PATH") or "").strip(),
+        (os.environ.get("CHROME_PATH") or "").strip(),
+    ):
+        if candidate and Path(candidate).exists():
+            return candidate
 
     if sys.platform == "win32":
         candidates = [
@@ -343,6 +347,10 @@ async def capture(
 
     print(f"\n[{spec.name}] Открываю браузер: {spec.url}")
     print(f"[{spec.name}] {spec.instructions}")
+    if paths.playwright_browsers_path:
+        # `.env` is not exported into the process environment, but Playwright
+        # reads the cache location from it when the driver starts.
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = paths.playwright_browsers_path
     if confirm is not None:
         print(
             f"[{spec.name}] После входа и тестового сообщения вернитесь в терминал "
@@ -383,7 +391,7 @@ async def capture(
                         f"{spec.name}: не удалось подключиться к CDP {cdp_url}: {exc}"
                     ) from exc
             elif not headless:
-                chrome_path = _find_browser(paths.browser_channel)
+                chrome_path = _find_browser(paths.browser_channel, paths.chrome_path)
                 if chrome_path:
                     port = _free_port()
                     print(f"[{spec.name}] Запускаю обычный Chrome: {chrome_path}")
@@ -416,7 +424,7 @@ async def capture(
 
             if context is None:
                 fallback_channel = paths.browser_channel
-                if _find_browser(paths.browser_channel) is None:
+                if _find_browser(paths.browser_channel, paths.chrome_path) is None:
                     fallback_channel = ""
                 channel = (
                     None
