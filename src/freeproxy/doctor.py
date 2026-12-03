@@ -550,14 +550,34 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
     return findings
 
 
-def _gigachat_findings(raw: dict[str, str], *, giga_enabled: bool = False) -> list[Finding]:
+def _gigachat_findings(
+    raw: dict[str, str],
+    *,
+    giga_enabled: bool = False,
+    settings: Settings | None = None,
+) -> list[Finding]:
     findings: list[Finding] = []
-    auth_key = raw.get("GIGA_AUTH_KEY", "").strip()
-    client_id = raw.get("GIGA_CLIENT_ID", "").strip()
-    client_secret = raw.get("GIGA_CLIENT_SECRET", "").strip()
-    ca_bundle = raw.get("GIGA_CA_BUNDLE", "").strip()
-    verify_raw = raw.get("GIGA_VERIFY_SSL", "").strip()
-    verify_enabled = verify_raw.lower() not in _FALSE_VALUES if verify_raw else True
+    if settings is not None:
+        # Settings already resolves both GIGA_* and the FP_GIGA_* aliases.
+        auth_key = settings.giga_auth_key.get_secret_value().strip()
+        client_id = settings.giga_client_id.get_secret_value().strip()
+        client_secret = settings.giga_client_secret.get_secret_value().strip()
+        ca_bundle = str(settings.giga_ca_bundle).strip() if settings.giga_ca_bundle else ""
+        verify_enabled = settings.giga_verify_ssl
+    else:
+        # Fall back to raw values when Settings validation failed, still
+        # honouring the FP_GIGA_* aliases with canonical names taking priority
+        # (matching the AliasChoices order in Settings).
+        def _raw_alias(name: str) -> str:
+            canonical = (raw.get(name) or "").strip()
+            return canonical or (raw.get(f"FP_{name}") or "").strip()
+
+        auth_key = _raw_alias("GIGA_AUTH_KEY")
+        client_id = _raw_alias("GIGA_CLIENT_ID")
+        client_secret = _raw_alias("GIGA_CLIENT_SECRET")
+        ca_bundle = _raw_alias("GIGA_CA_BUNDLE")
+        verify_raw = _raw_alias("GIGA_VERIFY_SSL")
+        verify_enabled = verify_raw.lower() not in _FALSE_VALUES if verify_raw else True
 
     has_credentials = bool(auth_key) or bool(client_id and client_secret)
     # A half client pair only matters when there is no auth key to fall back on.
@@ -1109,7 +1129,13 @@ def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list
         target_ok=target_ok,
     )
     findings.extend(_auth_store_findings(ctx))
-    findings.extend(_gigachat_findings(raw, giga_enabled=_giga_provider_enabled(ctx)))
+    findings.extend(
+        _gigachat_findings(
+            raw,
+            giga_enabled=_giga_provider_enabled(ctx),
+            settings=settings,
+        )
+    )
     findings.extend(_browser_findings(raw))
     findings.extend(_providers_findings(ctx))
     if include_network:
