@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -80,11 +82,13 @@ def _prepare(
     handler: Callable[[httpx.Request], httpx.Response] | None = None,
     binary: str | None = "/usr/bin/opencode",
     example: bool = True,
+    tty: bool = True,
 ) -> dict[str, object]:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FP_API_KEYS", KEY)
     monkeypatch.setattr(opencode, "_new_client", lambda: _client_for(handler or _gateway_handler()))
     monkeypatch.setattr(opencode.shutil, "which", lambda name: binary)
+    monkeypatch.setattr(opencode, "_can_launch_tui", lambda: tty)
     if example:
         path = _example(tmp_path)
         monkeypatch.setattr(opencode, "_example_path", lambda: path)
@@ -184,6 +188,63 @@ def test_missing_binary_fails_without_exec(
     captured = capsys.readouterr()
     assert "opencode" in captured.err
     assert "PATH" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# TTY guard
+
+
+def test_non_tty_refuses_to_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch, tty=False)
+
+    code = main([])
+
+    assert code == 1
+    assert "args" not in calls
+    # prepare() must not run: it would validate settings/gateway and copy config.
+    assert not (tmp_path / "opencode.jsonc").exists()
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "interactive terminal" in captured.err
+    assert "TTY" in captured.err
+    assert "--dry-run" in captured.err
+    assert KEY not in output
+
+
+def test_dry_run_works_without_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch, tty=False)
+
+    code = main(["--dry-run"])
+
+    assert code == 0
+    assert "args" not in calls
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "dry run" in output
+    assert "command: /usr/bin/opencode --standalone" in output
+    assert KEY not in output
+
+
+def test_module_entrypoint_refuses_without_tty(tmp_path: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "freeproxy.opencode"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 1
+    assert "interactive terminal" in result.stderr
+    assert "TTY" in result.stderr
+    assert "--dry-run" in result.stderr
+    assert KEY not in result.stdout + result.stderr
+    assert not (tmp_path / "opencode.jsonc").exists()
 
 
 # ---------------------------------------------------------------------------

@@ -28,6 +28,11 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 остаётся за `freeproxy-setup --agent opencode`. Ниже — ручная
 настройка и объяснение полей.
 
+> TUI OpenCode требует интерактивный терминал: `freeproxy-opencode` запускает
+> его, только если stdin и stdout — TTY. В неинтерактивном окружении (CI, pipe,
+> захваченный вывод) команда завершится с кодом `1` — используйте `--dry-run`,
+> он печатает команду и не запускает OpenCode.
+
 Для демо без ключа есть отдельные лаунчеры: `Запустить_демо.cmd` на Windows или
 `./start-demo.sh` на Linux/macOS. Они явно включают демо-режим, слушают только
 `127.0.0.1` и ставят `FP_ANONYMOUS_DAILY_REQUESTS=5`; явные значения из `.env`
