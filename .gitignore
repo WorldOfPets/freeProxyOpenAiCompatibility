@@ -21,6 +21,8 @@ sessions/
 auth*.json
 deepseek-auth.json
 tokens.sqlite
+opencode.jsonc.normal-backup
+opencode.jsonc.normal-backup-*
 
 # Upstream checkouts and local tooling
 .upstreams/

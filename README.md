@@ -47,6 +47,7 @@ GigaChat. Все провайдеры работают **внутри одног
 - JSON-логи с `X-Request-ID`, без логирования промптов и секретов.
 - Docker/Compose, smoke-скрипты, pytest-тесты, ruff.
 - Готовый конфиг OpenCode V2 в `examples/opencode.jsonc`.
+- Демо-конфиг OpenCode V2 без ключа в `examples/opencode.demo.jsonc`.
 - Пример мульти-агентной схемы OpenCode V2 в `examples/opencode-multi-agent.jsonc`.
 
 ## Архитектура
@@ -161,6 +162,10 @@ uv run freeproxy
 
 `scripts/run_upstreams.py` оставлен только как совместимый алиас и просто
 запускает `freeproxy`.
+
+Для демо-проверки без ключа и без ручного ввода команд есть отдельные
+[демо-лаунчеры](#демо-провайдер-без-авторизации); обычный запуск оставляет
+демо-провайдера выключенным.
 
 Проверка:
 
@@ -387,6 +392,7 @@ Exit codes:
 | `qwen/qwen3.8-max`, `qwen/qwen3.7-plus`, ... | Qwen |
 | `deepseek/deepseek-chat`, `deepseek/deepseek-reasoner`, ... | DeepSeek |
 | `giga/GigaChat-3-Ultra`, `giga/GigaChat-3-Pro`, ... | GigaChat |
+| `pollinations/openai-fast` | Pollinations Classic (только при `FP_DEMO_PROVIDER=true`) |
 
 Alias'ы из `config/providers.json`:
 
@@ -401,6 +407,62 @@ Alias'ы из `config/providers.json`:
 Любую модель можно вызвать и напрямую: `"model": "qwen/qwen3.7-max"`.
 Заголовок `X-FreeProxy-Provider: qwen` принудительно сужает alias до одного
 провайдера.
+
+### Демо-провайдер без авторизации
+
+Для короткой проверки установки есть отдельные демо-лаунчеры. Они включают
+Pollinations Classic, разрешают анонимные запросы и слушают только loopback:
+
+- Windows: двойной клик по `Запустить_демо.cmd`;
+- Linux/macOS: `./start-demo.sh` (или `sh start-demo.sh`).
+
+Лаунчеры не переопределяют явные значения из окружения или `.env`: если там
+указано `FP_DEMO_PROVIDER=false` или `FP_ALLOW_ANONYMOUS=false`, демо-режим не
+включится. Обычный запуск `uv run freeproxy` оставляет демо-провайдера
+выключенным; включить его вручную можно так:
+
+```dotenv
+FP_DEMO_PROVIDER=true
+```
+
+Модель `pollinations/openai-fast` тогда доступна напрямую; она **не входит** в
+alias `auto`. Локальный предохранитель шлюза для демо — 60 запросов/мин и
+1000 запросов/день, чтобы не превращать короткую проверку в ожидание локального
+`429`. Сам upstream бесплатный и best-effort: практический лимит — примерно один
+текстовый запрос в 45 секунд. Upstream-ключи и браузерный вход не нужны.
+Промпты уходят третьей стороне и могут логироваться, поэтому используйте модель
+только для короткой проверки. **Не отправляйте через демо секреты и персональные
+данные.**
+
+Демо-лаунчеры дополнительно ставят `FP_ANONYMOUS_DAILY_REQUESTS=5`: анонимный
+клиент без ключа получает **5 запросов в сутки** на все модели. Это отдельная
+настройка, её обычное значение по умолчанию — `1000`; клиенты с ключом сохраняют
+`FP_CLIENT_DAILY_REQUESTS` (по умолчанию 1000). При ручном запуске без лаунчера
+анонимная квота также остаётся `1000`, если не задать её явно.
+Перед отправкой в Pollinations шлюз автоматически
+убирает `tools` и обрезает длинные системные промпты/историю демо-запроса, чтобы
+не получать `413` от публичного API с лимитом 16 000 символов. Готовый конфиг OpenCode для демо —
+[`examples/opencode.demo.jsonc`](examples/opencode.demo.jsonc). Демо-лаунчеры
+устанавливают его в корень как `opencode.jsonc` сами и сохраняют каждый
+заменяемый конфиг как `opencode.jsonc.normal-backup-N`; при ручном запуске
+сделайте то же вручную.
+Откройте папку в OpenCode и просто напишите сообщение — модель
+`freeproxy-demo/pollinations-demo` выбрана по умолчанию, а агент настроен на
+короткие ответы без инструментов. В репозитории корневой `opencode.jsonc` и
+[`examples/opencode.jsonc`](examples/opencode.jsonc) демо-провайдера не содержат:
+он остаётся только в демо-конфиге.
+
+В демо-конфиге есть отдельные пункты `demo-glm`, `demo-qwen`, `demo-deepseek` и
+`demo-giga`. Это **не настоящие GLM/Qwen/DeepSeek/GigaChat**: все четыре
+посылают запрос в один и тот же публичный Pollinations и явно помечены как демо.
+Настоящие модели требуют соответственно вход в свои сервисы и токены
+(`freeproxy-auth login ...`, `GIGA_AUTH_KEY`); шлюз не может выдать их работы без
+авторизации upstream.
+Подробности и причины, почему остальные кандидаты не интегрированы:
+[docs/providers/demo-research.md](docs/providers/demo-research.md).
+
+Пошаговая инструкция для десктопного OpenCode без входа и ключа:
+[docs/opencode-demo-desktop.md](docs/opencode-demo-desktop.md).
 
 ### Смотреть модели: `freeproxy-models`
 
@@ -557,7 +619,8 @@ print(response.choices[0].message.content)
 | `FP_ADMIN_API_KEY` | пусто | ключ для `/admin/*`; без него админка только с loopback |
 | `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |
 | `FP_CLIENT_MAX_CONCURRENCY` | `2` | одновременных запросов на клиента |
-| `FP_CLIENT_DAILY_REQUESTS` | `1000` | запросов/сутки на клиента |
+| `FP_CLIENT_DAILY_REQUESTS` | `1000` | запросов/сутки на клиента с ключом |
+| `FP_ANONYMOUS_DAILY_REQUESTS` | `1000` | запросов/сутки на анонимного клиента (демо-лаунчеры ставят `5`) |
 | `FP_GLOBAL_RPM` | `60` | запросов/мин на весь шлюз |
 | `FP_GLOBAL_MAX_CONCURRENCY` | `8` | одновременных запросов |
 | `FP_GLOBAL_QUEUE_TIMEOUT_SECONDS` | `10` | сколько ждать общий слот |
@@ -569,6 +632,7 @@ print(response.choices[0].message.content)
 | `FP_DEFAULT_MAX_TOKENS` | `4096` | подставляется, если клиент не указал |
 | `FP_STRICT_MODELS` | `false` | запрещать неизвестные bare-модели |
 | `FP_PROVIDERS_FILE` | `config/providers.json` | реестр провайдеров |
+| `FP_DEMO_PROVIDER` | `false` | включает демо-провайдера Pollinations (без ключа; локальный лимит 60/мин, 1000/день) |
 | `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище захваченных токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
 | `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
 | `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
@@ -684,6 +748,7 @@ tests/                   # pytest + mock upstream transport
 scripts/                 # smoke, check_upstreams, run_upstreams
 config/                  # реестр провайдеров
 examples/opencode.jsonc  # готовый provider для OpenCode V2
+examples/opencode.demo.jsonc  # демо-конфиг без ключа (Pollinations)
 examples/opencode-multi-agent.jsonc  # primary + субагенты на разных моделях
 ```
 
