@@ -250,7 +250,7 @@ def render(data: Mapping[str, Any], *, aliases_only: bool = False) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-models",
         description="Show configured models, aliases and what the gateway advertises.",
@@ -271,7 +271,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="show aliases only (human output)",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     try:
         data = collect(include_network=not args.no_network, provider=args.provider)

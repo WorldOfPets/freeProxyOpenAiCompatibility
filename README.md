@@ -95,6 +95,17 @@ OpenCode не запускается даже с `--opencode`: `up` печата
 подсказывает запустить `opencode` отдельно.
 Ручной путь — ниже.
 
+### Справка по командам
+
+`freeproxy-help` — офлайн-справка по всем консольным скриптам из
+`pyproject.toml`: шлюз она не запускает и секретов не читает.
+
+```bash
+uv run freeproxy-help              # список всех команд с краткими описаниями
+uv run freeproxy-help doctor       # argparse-справка команды (можно freeproxy-doctor)
+uv run freeproxy-help --json       # стабильный реестр {"commands": [...]}
+```
+
 ### 1. Требования
 
 - Python **3.12+**

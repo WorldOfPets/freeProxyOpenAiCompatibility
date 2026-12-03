@@ -1132,7 +1132,7 @@ def render(findings: Sequence[Finding], *, color: bool = False) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-doctor",
         description="Read-only diagnostics for a FreeProxyAPI installation.",
@@ -1143,7 +1143,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="skip the gateway health/readiness probes",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     findings = run_checks(include_network=not args.no_network)
     counts = summarize(findings)

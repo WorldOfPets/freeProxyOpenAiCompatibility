@@ -618,7 +618,7 @@ def _remove_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-ca",
         description="Install and validate the Russian Trusted CA bundle for GigaChat.",
@@ -673,8 +673,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     remove_parser.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     remove_parser.add_argument("--json", action="store_true", help="machine-readable output")
+    return parser
 
-    args = parser.parse_args(argv)
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     if args.command == "install":
         return _install_command(args)
     if args.command == "remove":
