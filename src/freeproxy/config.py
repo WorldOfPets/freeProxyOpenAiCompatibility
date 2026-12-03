@@ -38,6 +38,19 @@ DEFAULT_GIGA_TOKEN_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 # canonical, more specific `FP_AUTH_STORE_PATH` wins when both are set.
 AUTH_STORE_ENV_NAMES: tuple[str, ...] = ("FP_AUTH_STORE_PATH", "FP_AUTH_STORE")
 
+# Values shipped in `.env.example` or pasted from documentation. They must never
+# be treated as real credentials: anyone can read them from the repository.
+PLACEHOLDER_PREFIXES = (
+    "replace-with",
+    "replace_with",
+    "replaceme",
+    "changeme",
+    "change-me",
+    "your-",
+    "your_",
+    "<",
+)
+
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _RESERVED_HEADERS = {
     "authorization",
@@ -74,7 +87,13 @@ def is_safe_model_id(value: str) -> bool:
     return bool(MODEL_ID_PATTERN.fullmatch(value))
 
 
-def _is_loopback_host(value: str) -> bool:
+def is_placeholder_key(value: str) -> bool:
+    """True for public example values such as ``replace-with-...``."""
+    lowered = value.strip().lower()
+    return any(lowered.startswith(prefix) for prefix in PLACEHOLDER_PREFIXES)
+
+
+def is_loopback_host(value: str) -> bool:
     host = value.strip().lower()
     if host == "localhost":
         return True
@@ -509,7 +528,7 @@ class Settings(BaseSettings):
     def _validate_limits(self) -> Settings:
         if self.default_max_tokens > self.max_output_tokens:
             raise ValueError("FP_DEFAULT_MAX_TOKENS must be <= FP_MAX_OUTPUT_TOKENS")
-        if self.allow_anonymous and not self.api_key_list and not _is_loopback_host(self.host):
+        if self.allow_anonymous and not self.api_key_list and not is_loopback_host(self.host):
             raise ValueError(
                 "FP_ALLOW_ANONYMOUS=true requires FP_HOST to be a loopback address "
                 "(127.0.0.1, ::1 or localhost). Use FP_API_KEYS for a network-accessible host."

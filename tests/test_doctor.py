@@ -185,6 +185,28 @@ def test_placeholder_key_warns(tmp_path: Path) -> None:
     assert "placeholder" in _messages(findings, WARN)
 
 
+def test_placeholder_key_with_remote_bind_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        api_keys="replace-with-a-long-random-key-0123456789",
+        extra={"FP_HOST": "0.0.0.0"},
+    )
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "client-auth"]
+    assert errors
+    assert "beyond loopback" in errors[0].message
+
+
+def test_placeholder_key_on_loopback_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        api_keys="replace-with-a-long-random-key-0123456789",
+        extra={"FP_HOST": "127.0.0.1"},
+    )
+    findings = _run(tmp_path)
+    assert not [item for item in findings if item.level == ERROR and item.check == "client-auth"]
+
+
 def test_short_key_warns_even_when_settings_fails(tmp_path: Path) -> None:
     _setup(tmp_path, api_keys="shortkey123")
     findings = _run(tmp_path)

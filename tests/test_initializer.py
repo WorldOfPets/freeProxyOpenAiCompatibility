@@ -199,6 +199,21 @@ def test_check_write_access_missing_root_is_error(tmp_path: Path) -> None:
     assert any(item.level == ERROR for item in findings)
 
 
+def test_check_write_access_without_probe_creates_no_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "config").mkdir()
+    monkeypatch.setattr(
+        checks.tempfile,
+        "mkstemp",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("probe file created")),
+    )
+    findings = checks.check_write_access(tmp_path, probe_writes=False)
+    assert all(item.level == OK for item in findings)
+    assert not list(tmp_path.rglob(".fp-write-*"))
+
+
 def test_check_ai_clients_reports_presence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     class _FakeAgent:
         name = "codex"
@@ -548,6 +563,89 @@ def test_first_time_skips_providers_when_noninteractive(
     assert "вход в браузере пропущен" in stream.getvalue()
 
 
+def test_stage2_blocks_placeholder_client_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    (tmp_path / ".env").write_text(
+        "FP_API_KEYS=replace-with-a-long-random-key-0123456789\n", encoding="utf-8"
+    )
+    started: list[object] = []
+    monkeypatch.setattr(wizard, "start_or_reuse_gateway", lambda **kwargs: started.append(kwargs))
+
+    from freeproxy.up import EnvPlan
+
+    monkeypatch.setattr(
+        wizard,
+        "ensure_environment",
+        lambda cwd, **kwargs: EnvPlan(
+            path=tmp_path / ".env",
+            action="existing",
+            values={"FP_API_KEYS": "replace-with-a-long-random-key-0123456789"},
+            client_key="",
+        ),
+    )
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+    assert wiz.run() == 1
+    assert not started
+    assert "клиентского ключа" in stream.getvalue()
+
+
+def test_yes_skips_provider_prompt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    overview = [
+        ("deepseek", "DeepSeek", False, "нет"),
+        ("qwen", "Qwen", True, "ок"),
+        ("glm", "GLM", True, "ок"),
+        ("giga", "GigaChat", False, "нет"),
+    ]
+    monkeypatch.setattr(recovery, "provider_overview", lambda cwd, raw: overview)
+    logins: list[str] = []
+    monkeypatch.setattr(providers, "run_auth_login", lambda name: logins.append(name) or 0)
+
+    def _no_prompt(_text: str = "") -> str:
+        raise AssertionError("--yes must not prompt")
+
+    console, stream = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=True,
+        assume_yes=True,
+        input_fn=_no_prompt,
+    )
+    assert wiz._stage_providers() is False
+    assert logins == []
+    assert "Режим --yes" in stream.getvalue()
+
+
+def test_yes_skips_client_prompt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(
+        clients,
+        "client_choices",
+        lambda: [ClientInfo("codex", "Codex CLI", "auto", tmp_path / "codex.toml")],
+    )
+    configured: list[object] = []
+    monkeypatch.setattr(
+        clients, "configure_client", lambda *args, **kwargs: configured.append(args)
+    )
+
+    def _no_prompt(_text: str = "") -> str:
+        raise AssertionError("--yes must not prompt")
+
+    console, stream = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=True,
+        assume_yes=True,
+        input_fn=_no_prompt,
+    )
+    assert wiz._stage_clients(dry_run=False) is False
+    assert configured == []
+    assert "Режим --yes" in stream.getvalue()
+
+
 def test_recovery_menu_unavailable_noninteractive(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -556,6 +654,24 @@ def test_recovery_menu_unavailable_noninteractive(
     wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
     assert wiz.run() == 0
     assert "Найдена существующая установка" in stream.getvalue()
+
+
+def test_recovery_yes_skips_menu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=False)
+
+    def _no_prompt(_text: str = "") -> str:
+        raise AssertionError("--yes must not prompt")
+
+    console, stream = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=True,
+        assume_yes=True,
+        input_fn=_no_prompt,
+    )
+    assert wiz.run() == 0
+    assert "меню восстановления пропущено" in stream.getvalue()
 
 
 def test_recovery_dry_run_skips_menu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -678,27 +794,96 @@ def test_run_check_passes_with_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     monkeypatch.setattr(
         wizard,
         "run_preflight",
-        lambda cwd=None, include_network=True: PreflightReport([Finding(OK, "python", "ok")]),
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
     )
-    monkeypatch.setattr(
-        wizard, "verify_gateway", lambda cwd, raw, origin, **kw: VerifyOutcome(_ok_report())
-    )
+    captured: dict[str, object] = {}
+
+    def fake_verify(cwd: Path, raw: dict[str, str], origin: str, **kw: object) -> VerifyOutcome:
+        captured.update(kw)
+        return VerifyOutcome(_ok_report())
+
+    monkeypatch.setattr(wizard, "verify_gateway", fake_verify)
     console, stream = _console()
     rc = wizard.run_check(cwd=tmp_path, console=console)
     assert rc == 0
     assert "Проверка пройдена" in stream.getvalue()
+    # `--check` must stay read-only: no real chat request unless opted in.
+    assert captured["include_chat"] is False
 
 
-def test_run_check_without_key_skips_smoke(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_run_check_chat_is_opt_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("FP_API_KEYS=" + "a" * 40 + "\n", encoding="utf-8")
     monkeypatch.setattr(
         wizard,
         "run_preflight",
-        lambda cwd=None, include_network=True: PreflightReport([Finding(OK, "python", "ok")]),
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    captured: dict[str, object] = {}
+
+    def fake_verify(cwd: Path, raw: dict[str, str], origin: str, **kw: object) -> VerifyOutcome:
+        captured.update(kw)
+        return VerifyOutcome(_ok_report())
+
+    monkeypatch.setattr(wizard, "verify_gateway", fake_verify)
+    console, _ = _console()
+    assert wizard.run_check(cwd=tmp_path, console=console, include_chat=True) == 0
+    assert captured["include_chat"] is True
+
+
+def test_run_check_does_not_probe_writes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("FP_API_KEYS=" + "a" * 40 + "\n", encoding="utf-8")
+    seen: dict[str, object] = {}
+
+    def fake_preflight(cwd: Path | None = None, **kw: object) -> PreflightReport:
+        seen.update(kw)
+        return PreflightReport([Finding(OK, "python", "ok")])
+
+    monkeypatch.setattr(wizard, "run_preflight", fake_preflight)
+    monkeypatch.setattr(
+        wizard, "verify_gateway", lambda cwd, raw, origin, **kw: VerifyOutcome(_ok_report())
+    )
+    console, _ = _console()
+    assert wizard.run_check(cwd=tmp_path, console=console) == 0
+    assert seen["probe_writes"] is False
+
+
+def test_run_check_without_key_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    monkeypatch.setattr(
+        wizard,
+        "verify_gateway",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("smoke test must be skipped")),
     )
     console, stream = _console()
     rc = wizard.run_check(cwd=tmp_path, console=console)
-    assert rc == 0
-    assert "Сквозной тест пропущен" in stream.getvalue()
+    assert rc == 1
+    output = stream.getvalue()
+    assert "Сквозной тест пропущен" in output
+    assert "заглушк" in output
+
+
+def test_run_check_placeholder_key_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "FP_API_KEYS=replace-with-a-long-random-key-0123456789\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    monkeypatch.setattr(
+        wizard,
+        "verify_gateway",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("smoke test must be skipped")),
+    )
+    console, stream = _console()
+    rc = wizard.run_check(cwd=tmp_path, console=console)
+    assert rc == 1
+    assert "Проверка не пройдена" in stream.getvalue() or "Есть проблемы" in stream.getvalue()
 
 
 # --------------------------------------------------------------------------- #
@@ -715,8 +900,37 @@ def test_cli_help_exits_zero() -> None:
 def test_cli_check_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
     from freeproxy.initializer import cli
 
-    monkeypatch.setattr(cli, "run_check", lambda **kw: 0)
+    captured: dict[str, object] = {}
+
+    def fake_run_check(**kwargs: object) -> int:
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "run_check", fake_run_check)
     assert cli.main(["--check"]) == 0
+    assert captured["include_chat"] is False
+
+
+def test_cli_check_chat_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    from freeproxy.initializer import cli
+
+    captured: dict[str, object] = {}
+
+    def fake_run_check(**kwargs: object) -> int:
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "run_check", fake_run_check)
+    assert cli.main(["--check", "--chat"]) == 0
+    assert captured["include_chat"] is True
+
+
+def test_cli_chat_without_check_is_usage_error() -> None:
+    from freeproxy.initializer import cli
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--chat"])
+    assert excinfo.value.code == 2
 
 
 def test_cli_dry_run_delegates(monkeypatch: pytest.MonkeyPatch) -> None:

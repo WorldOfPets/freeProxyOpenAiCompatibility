@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..doctor import PLACEHOLDER_PREFIXES
+from ..config import is_placeholder_key
 from ..up import EnvPlan, ensure_env
 
 
@@ -46,15 +46,10 @@ class EnvState:
         )
 
 
-def _is_placeholder(value: str) -> bool:
-    lowered = value.strip().lower()
-    return any(lowered.startswith(prefix) for prefix in PLACEHOLDER_PREFIXES)
-
-
 def _first_key(values: dict[str, str]) -> str:
     for item in (values.get("FP_API_KEYS") or "").split(","):
         key = item.strip()
-        if key and not _is_placeholder(key):
+        if key and not is_placeholder_key(key):
             return key
     return ""
 

@@ -33,7 +33,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="только проверить установку (окружение + smoke-тест), ничего не менять",
+        help="только проверить установку (ничего не менять, без запроса в чат)",
+    )
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="с --check: дополнительно отправить реальный запрос в чат",
     )
     parser.add_argument(
         "--dry-run",
@@ -71,7 +76,9 @@ def main(
 
     try:
         if args.check:
-            return run_check(console=console, transport=transport)
+            return run_check(console=console, transport=transport, include_chat=args.chat)
+        if args.chat:
+            parser.error("--chat можно использовать только вместе с --check")
         return run_setup(
             console=console,
             assume_yes=args.yes,

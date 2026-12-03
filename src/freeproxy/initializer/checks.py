@@ -124,7 +124,7 @@ def _writable(directory: Path) -> bool:
     return True
 
 
-def check_write_access(cwd: Path) -> list[Finding]:
+def check_write_access(cwd: Path, *, probe_writes: bool = True) -> list[Finding]:
     findings: list[Finding] = []
     targets = [cwd, *(cwd / name for name in WRITABLE_DIRS)]
     for target in targets:
@@ -149,8 +149,16 @@ def check_write_access(cwd: Path) -> list[Finding]:
                     )
                 )
             continue
-        if _writable(target):
-            findings.append(Finding(OK, "write", f"Запись в {target} разрешена."))
+        if probe_writes:
+            writable = _writable(target)
+            ok_message = f"Запись в {target} разрешена."
+        else:
+            # `--check` promises not to touch the project: ask the OS instead
+            # of creating and removing a probe file.
+            writable = os.access(target, os.W_OK)
+            ok_message = f"Запись в {target} разрешена (без создания файлов)."
+        if writable:
+            findings.append(Finding(OK, "write", ok_message))
         else:
             findings.append(
                 Finding(
@@ -199,6 +207,7 @@ def run_preflight(
     cwd: Path | None = None,
     *,
     include_network: bool = True,
+    probe_writes: bool = True,
 ) -> PreflightReport:
     """Run the full stage-1 check set and return ordered findings."""
     base = (cwd if cwd is not None else Path.cwd()).resolve()
@@ -206,7 +215,7 @@ def run_preflight(
     findings: list[Finding] = []
     findings.append(check_python())
     findings.extend(check_dependencies())
-    findings.extend(check_write_access(base))
+    findings.extend(check_write_access(base, probe_writes=probe_writes))
     findings.extend(run_checks(include_network=include_network, cwd=base))
     findings.extend(check_ai_clients(base))
     return PreflightReport(findings)

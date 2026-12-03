@@ -45,7 +45,7 @@ from dotenv import dotenv_values
 from . import opencode, state
 from .ca import CAError, resolve_install_dir
 from .ca import install as install_ca
-from .config import ConfigurationError, load_proxy_config
+from .config import ConfigurationError, is_placeholder_key, load_proxy_config
 from .doctor import ERROR, Finding, render, run_checks
 from .tty import can_launch_tui
 
@@ -248,12 +248,81 @@ def _tighten_env_permissions(path: Path) -> bool:
     return True
 
 
-def _first_key(values: Mapping[str, str], name: str) -> str:
-    for item in (values.get(name) or "").split(","):
-        key = item.strip()
-        if key:
+def _key_list(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _first_client_key(values: Mapping[str, str]) -> str:
+    """First configured key that is not a public placeholder."""
+    for key in _key_list(values.get("FP_API_KEYS") or ""):
+        if not is_placeholder_key(key):
             return key
     return ""
+
+
+def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> EnvPlan:
+    """Replace a missing or public (placeholder) key in an existing ``.env``.
+
+    A copied ``.env.example`` keeps a public placeholder that every reader of
+    the repository knows. Treat it as absent: generate a fresh client key (and a
+    fresh admin key when that one is a placeholder too), back up the file and
+    write it atomically with mode 0600. Real keys are never touched.
+    """
+    raw_keys = _key_list(values.get("FP_API_KEYS") or "")
+    usable = [key for key in raw_keys if not is_placeholder_key(key)]
+    admin_key = (values.get("FP_ADMIN_API_KEY") or "").strip()
+    admin_is_placeholder = bool(admin_key) and is_placeholder_key(admin_key)
+
+    updates: dict[str, str] = {}
+    if not usable:
+        client_key = secrets.token_urlsafe(32)
+        updates["FP_API_KEYS"] = client_key
+    else:
+        client_key = usable[0]
+        if usable != raw_keys:
+            # Drop public placeholders from a mixed list; keep the real keys.
+            updates["FP_API_KEYS"] = ",".join(usable)
+    if admin_is_placeholder:
+        updates["FP_ADMIN_API_KEY"] = secrets.token_urlsafe(32)
+
+    if not updates:
+        return EnvPlan(path=path, action="existing", values=values, client_key=client_key)
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise UpError(
+            f"cannot read {path} ({type(exc).__name__}).",
+            "Fix or restore .env, or re-run with `--force-env` to regenerate it.",
+        ) from None
+    updated = _set_values(text, updates)
+    values_after = _read_text_values(updated)
+    if dry_run:
+        return EnvPlan(
+            path=path,
+            action="would-repair",
+            values=values_after,
+            client_key=client_key,
+        )
+    backup = _backup_path(path)
+    try:
+        # The backup still contains keys: use the same 0600 atomic writer.
+        _write_private(backup, text)
+    except OSError as exc:
+        raise UpError(
+            f"cannot back up {path} to {backup} "
+            f"({exc.strerror or type(exc).__name__}); refusing to modify it.",
+            "Check the directory permissions and free space, then re-run.",
+        ) from None
+    try:
+        _write_private(path, updated)
+    except OSError as exc:
+        raise UpError(
+            f"cannot write {path} ({exc.strerror or type(exc).__name__}).",
+            "Check the directory permissions.",
+        ) from None
+    print(f"Replaced a missing or public (placeholder) key in {path}; backup: {backup}.")
+    return EnvPlan(path=path, action="repaired", values=values_after, client_key=client_key)
 
 
 def ensure_env(
@@ -271,12 +340,7 @@ def ensure_env(
         values = _read_dotenv(path)
         if not dry_run and _tighten_env_permissions(path):
             print(f"Tightened permissions on {path} to 0600 (the file holds API keys).")
-        return EnvPlan(
-            path=path,
-            action="existing",
-            values=values,
-            client_key=_first_key(values, "FP_API_KEYS"),
-        )
+        return _repair_env_keys(path, values, dry_run=dry_run)
 
     if exists:
         try:
@@ -638,8 +702,8 @@ def check_models(client: httpx.Client, origin: str, key: str) -> None:
             f"GET {origin}/v1/models -> {response.status_code}: the running gateway "
             "does not accept the key from .env.",
             "Make FP_API_KEYS match the key the client sends and restart freeproxy "
-            "(a running gateway keeps its old key); freeproxy-up will not recreate "
-            "an existing .env.",
+            "(a running gateway keeps its old key); freeproxy-up repairs only "
+            "missing/placeholder keys and never rewrites a real .env.",
         )
     if not 200 <= response.status_code < 300:
         raise UpError(
@@ -727,6 +791,8 @@ def _print_env(plan: EnvPlan) -> None:
     print(f"Environment: {plan.path} ({plan.action})")
     if plan.action in {"create", "overwrite", "would-create", "would-overwrite"}:
         print("  client key stored in .env (value not printed)")
+    elif plan.action in {"repaired", "would-repair"}:
+        print("  missing or public keys replaced in .env (values not printed)")
 
 
 def _render_plan(
@@ -782,6 +848,17 @@ def _run(args: argparse.Namespace) -> UpResult:
         print()
         print(_render_plan(env_plan=env_plan, origin=origin, ca_pending=ca_pending, args=args))
         return UpResult(origin=origin, log_path=None, provider_count=None, opencode="skipped")
+
+    # 1b. Effective key ----------------------------------------------------
+    # The process environment wins over .env (pydantic-settings), so a stale
+    # placeholder exported in the shell would otherwise reach the gateway even
+    # after .env was repaired. Refuse to start with a public key.
+    if not _first_client_key(raw):
+        raise UpError(
+            "the effective client API key is missing or is a public placeholder.",
+            "Remove FP_API_KEYS from the process environment or set it to a generated "
+            "key, then re-run. .env itself was checked and repaired.",
+        )
 
     # 2. Doctor -------------------------------------------------------------
     print()
@@ -879,7 +956,7 @@ def _run(args: argparse.Namespace) -> UpResult:
                 )
             print(f"Gateway is up at {origin}.")
 
-        key = _first_key(merged_env(cwd), "FP_API_KEYS") or env_plan.client_key
+        key = _first_client_key(merged_env(cwd)) or env_plan.client_key
         if not key:
             raise UpError(
                 "no client API key is configured in .env.",

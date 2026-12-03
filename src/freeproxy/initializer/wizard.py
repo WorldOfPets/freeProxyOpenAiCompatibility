@@ -105,11 +105,15 @@ class Wizard:
             return self._run_first_time()
         return self._run_recovery(state, raw)
 
-    def run_check(self) -> int:
-        """``--check``: полная проверка без изменения файлов."""
+    def run_check(self, *, include_chat: bool = False, probe_writes: bool = False) -> int:
+        """``--check``: проверка без изменения файлов и без запроса в чат по умолчанию."""
         self.console.heading("Проверка FreeProxyAPI")
         raw = merged_env(self.cwd)
-        preflight = run_preflight(self.cwd, include_network=True)
+        preflight = run_preflight(
+            self.cwd,
+            include_network=True,
+            probe_writes=probe_writes,
+        )
         _print_findings(self.console, preflight.findings)
         counts = preflight.counts()
         self.console.line()
@@ -118,15 +122,29 @@ class Wizard:
             f"{counts['error']} ошибок."
         )
 
-        has_key = inspect_env(self.cwd, raw).has_client_key
+        env_state = inspect_env(self.cwd, raw)
         verify_ok = True
-        if has_key:
-            outcome = verify_gateway(self.cwd, raw, gateway_origin(raw), transport=self.transport)
+        if not env_state.has_client_key:
+            self.console.line()
+            self.console.error(
+                "Клиентский ключ не задан или является публичной заглушкой.",
+                "Установка с публичным ключом не считается рабочей. Запустите "
+                "`uv run freeproxy-init` (ключ будет заменён с бэкапом) или задайте "
+                "FP_API_KEYS в .env.",
+            )
+            self.console.skip("Сквозной тест пропущен: в .env нет надёжного клиентского ключа.")
+            verify_ok = False
+        else:
+            outcome = verify_gateway(
+                self.cwd,
+                raw,
+                gateway_origin(raw),
+                include_chat=include_chat,
+                transport=self.transport,
+            )
             self.console.line()
             self.console.line(render_report(outcome.report))
             verify_ok = outcome.ok
-        else:
-            self.console.skip("Сквозной тест пропущен: в .env нет клиентского ключа.")
 
         healthy = counts["error"] == 0 and verify_ok
         self.console.line()
@@ -173,10 +191,20 @@ class Wizard:
             action_text = {
                 "create": "создан новый .env",
                 "existing": "использован существующий .env",
+                "repaired": "ключи в существующем .env исправлены (бэкап рядом)",
                 "overwrite": "перезаписан .env (с бэкапом)",
             }.get(plan.action, plan.action)
             self.console.ok(f".env: {action_text}.")
             self.console.info(env_state.summary())
+            if not env_state.has_client_key:
+                self.console.line()
+                self.console.error(
+                    "В .env нет надёжного клиентского ключа: значение пустое или "
+                    "похоже на публичную заглушку.",
+                    "Мастер не запускает шлюз с публичным ключом. Удалите .env и "
+                    "запустите мастер снова либо задайте FP_API_KEYS вручную.",
+                )
+                return 1
 
         # Stage 3 ------------------------------------------------------
         self.console.stage(3, TOTAL_STAGES, STAGE_TITLES[2])
@@ -221,6 +249,13 @@ class Wizard:
         if self.dry_run:
             self.console.info(
                 "[dry-run] при выборе выполнится вход в браузере: " + ", ".join(pending_auth)
+            )
+            return False
+
+        if self.assume_yes:
+            self.console.skip(
+                "Режим --yes: вход в браузере пропущен — он требует ручного входа. "
+                "Выполните `uv run freeproxy-auth login <provider>` позже."
             )
             return False
 
@@ -290,6 +325,13 @@ class Wizard:
 
         if dry_run:
             self.console.info("[dry-run] при выборе выполнится `freeproxy-setup --agent <name>`.")
+            return False
+
+        if self.assume_yes:
+            self.console.skip(
+                "Режим --yes: настройка AI-клиентов пропущена. "
+                "Выполните `uv run freeproxy-setup --agent <name>` позже."
+            )
             return False
 
         if not self.interactive:
@@ -396,6 +438,14 @@ class Wizard:
                 "отключены. Запустите без --dry-run для выбора действий."
             )
             self.console.ok("План проверен. Изменения не вносились (--dry-run).")
+            return 0
+
+        if self.assume_yes:
+            self.console.line()
+            self.console.skip(
+                "Режим --yes: меню восстановления пропущено. Запустите "
+                "`freeproxy-init` без --yes, чтобы выбрать действие."
+            )
             return 0
 
         if not self.interactive:
@@ -536,10 +586,11 @@ def run_check(
     cwd: Path | None = None,
     console: Console | None = None,
     transport: httpx.BaseTransport | None = None,
+    include_chat: bool = False,
 ) -> int:
     wizard = Wizard(cwd=cwd, console=console, interactive=False, transport=transport)
     try:
-        return wizard.run_check()
+        return wizard.run_check(include_chat=include_chat)
     except WizardCancelled as exc:
         wizard.console.warn(str(exc))
         return 130
