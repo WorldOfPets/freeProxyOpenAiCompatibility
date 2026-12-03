@@ -198,15 +198,21 @@ CLI (`wire_api = "responses"`). Шлюз преобразует запрос в 
 | `text.format` | object | `json_schema`/`json_object` → `response_format` |
 
 Ответ — объект `response` (`object: "response"`, `status: "completed"`,
-`output[]` с `message`/`function_call`, `usage` с `input_tokens`/
-`output_tokens`/`total_tokens`).
+`output[]` с `message`/`function_call`/`custom_tool_call`, `usage` с
+`input_tokens`/`output_tokens`/`total_tokens`).
 
 При `stream: true` шлюз отдаёт последовательность событий с монотонным
 `sequence_number`: `response.created`, `response.output_item.added`,
 `response.output_text.delta`, `response.output_text.done`,
-`response.output_item.done` и терминальное `response.completed`. Function
-calls транслируются в `function_call` items. При ошибке апстрима отдаётся
-`error`, после чего `response.completed` не отправляется.
+`response.output_item.done` (включая `function_call` и `custom_tool_call`) и
+терминальное `response.completed`. При ошибке апстрима отдаются событие
+`error` (flat-поля `code`/`message`/`param` плюс вложенный `error` для старых
+клиентов) и терминальное `response.failed` с `response.error`; после ошибки
+`response.completed` не отправляется.
+
+Поле `include` считается advisory: `reasoning.encrypted_content` и другие
+неизвестные значения принимаются и игнорируются — шлюз не производит и не
+хранит encrypted reasoning.
 
 ### Ограничения stateless-режима
 
@@ -217,8 +223,7 @@ calls транслируются в `function_call` items. При ошибке �
   …);
 - image/audio/file input (`unsupported_image_input`, …);
 - встроенные/серверные инструменты, кроме `function`/`custom`
-  (`unsupported_tool_type`);
-- encrypted reasoning (`unsupported_include`).
+  (`unsupported_tool_type`).
 
 Всю историю передавайте в `input` (полный stateless-конверт).
 

@@ -64,18 +64,28 @@ _RESPONSES_REQUEST_SCHEMA = {
         "tool_choice": {},
         "text": {"type": "object"},
         "store": {"type": "boolean", "default": False},
+        "include": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Advisory include values; encrypted reasoning is accepted and ignored",
+        },
     },
     "additionalProperties": True,
 }
 
 
-def _translate_json(chat: dict[str, Any], requested_model: str) -> dict[str, Any]:
-    return adapter.chat_to_response(chat, requested_model)
+def _translate_json(
+    chat: dict[str, Any], requested_model: str, custom_tools: frozenset[str]
+) -> dict[str, Any]:
+    return adapter.chat_to_response(chat, requested_model, custom_tools=custom_tools)
 
 
-def _make_stream_translator(requested_model: str):
+def _make_stream_translator(requested_model: str, custom_tools: frozenset[str]):
     async def translate(source: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-        converter = adapter.ResponsesStreamConverter(requested_model=requested_model)
+        converter = adapter.ResponsesStreamConverter(
+            requested_model=requested_model,
+            custom_tools=custom_tools,
+        )
         for event in converter.created_events():
             yield adapter.sse_bytes(event)
         async for chunk in source:
@@ -131,6 +141,7 @@ async def create_response(
     validate_chat_payload(chat_payload, settings)
 
     requested_model = str(chat_payload.get("model") or settings.default_alias)
+    custom_tools = frozenset(adapter.custom_tool_names(payload))
     request_id = getattr(request.state, "request_id", "")
 
     return await request.app.state.proxy.forward_translated(
@@ -139,8 +150,8 @@ async def create_response(
         identity_id=_identity.id,
         limits=limits,
         request_id=request_id,
-        transform_response=lambda chat: _translate_json(chat, requested_model),
-        transform_stream=_make_stream_translator(requested_model),
+        transform_response=lambda chat: _translate_json(chat, requested_model, custom_tools),
+        transform_stream=_make_stream_translator(requested_model, custom_tools),
     )
 
 

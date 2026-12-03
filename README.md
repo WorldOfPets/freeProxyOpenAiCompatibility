@@ -29,8 +29,8 @@ GigaChat. Все провайдеры работают **внутри одног
 
 - OpenAI-compatible `POST /v1/chat/completions` (JSON и SSE streaming).
 - OpenAI Responses API `POST /v1/responses` (JSON и SSE streaming, function
-  calling) для современного Codex CLI — stateless-подмножество поверх того же
-  chat-стека.
+  calling и custom tools вроде `apply_patch`) для современного Codex CLI —
+  stateless-подмножество поверх того же chat-стека.
 - Проброс `tools`, `tool_calls` и reasoning-полей без потери структуры.
   Vision-части пока не загружаются нативными провайдерами и заменяются на
   `[image]` (см. `docs/native-port.md`).

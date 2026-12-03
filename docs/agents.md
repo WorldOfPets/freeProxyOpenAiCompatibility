@@ -90,9 +90,11 @@ uv run freeproxy-setup --agent all --yes
 
 Stateless-подмножество Responses API: `input` (строка/items), `instructions`,
 `tools` (`function`/`custom`), `tool_choice`, `max_output_tokens`,
-`text.format`, `stream: true`. Не поддерживаются `store`, `previous_response_id`,
-`conversation`, `background`, встроенные инструменты, image/audio input и
-encrypted reasoning — они дают `400` с понятным кодом.
+`text.format`, `stream: true`. Поле `include` принимается как advisory:
+`reasoning.encrypted_content` и другие неизвестные значения игнорируются.
+Не поддерживаются `store`, `previous_response_id`, `conversation`,
+`background`, встроенные инструменты и image/audio input — они дают `400` с
+понятным кодом.
 
 ## Поведение
 

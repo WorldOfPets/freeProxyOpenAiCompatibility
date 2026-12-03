@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -197,6 +198,47 @@ def test_unknown_tool_type_is_rejected():
         adapter.responses_to_chat_payload(payload, _settings())
 
 
+def test_codex_shaped_request_is_accepted():
+    """Modern Codex always sends include=reasoning.encrypted_content, store=false."""
+    payload = {
+        "model": "glm/glm-4.7",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}],
+            }
+        ],
+        "tools": [
+            {"type": "function", "name": "shell", "parameters": {"type": "object"}},
+            {"type": "custom", "name": "apply_patch", "description": "Patch files"},
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": True,
+        "reasoning": {"effort": "medium", "summary": "auto"},
+        "store": False,
+        "stream": True,
+        "include": ["reasoning.encrypted_content", "output.encrypted_content"],
+        "prompt_cache_key": "session-1",
+        "client_metadata": {"origin": "codex"},
+        "text": {"verbosity": "low"},
+    }
+
+    chat = adapter.responses_to_chat_payload(payload, _settings())
+
+    assert chat["stream"] is True
+    assert [tool["function"]["name"] for tool in chat["tools"]] == ["shell", "apply_patch"]
+    assert adapter.custom_tool_names(payload) == {"apply_patch"}
+    assert "include" not in chat
+    assert "reasoning" not in chat
+
+
+def test_unknown_include_entries_are_ignored():
+    payload = {"input": "hi", "include": ["some.future.feature"]}
+    chat = adapter.responses_to_chat_payload(payload, _settings())
+    assert chat["messages"] == [{"role": "user", "content": "hi"}]
+
+
 # ---------------------------------------------------------------------------
 # Response conversion: Chat -> Responses (non-streaming)
 # ---------------------------------------------------------------------------
@@ -244,6 +286,80 @@ def test_chat_to_response_tool_calls():
     assert item["call_id"] == "call_9"
 
 
+def test_chat_to_response_custom_tool_call():
+    chat = {
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_patch",
+                            "type": "function",
+                            "function": {
+                                "name": "apply_patch",
+                                "arguments": json.dumps(
+                                    {"input": "*** Begin Patch\n*** End Patch"}
+                                ),
+                            },
+                        }
+                    ],
+                },
+            }
+        ]
+    }
+
+    response = adapter.chat_to_response(chat, "auto", custom_tools={"apply_patch"})
+
+    item = response["output"][0]
+    assert item["type"] == "custom_tool_call"
+    assert item["name"] == "apply_patch"
+    assert item["call_id"] == "call_patch"
+    assert item["input"] == "*** Begin Patch\n*** End Patch"
+
+
+def test_chat_to_response_custom_tool_accepts_raw_arguments():
+    chat = {
+        "choices": [
+            {
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "call_patch",
+                            "function": {"name": "apply_patch", "arguments": "*** Begin Patch"},
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    response = adapter.chat_to_response(chat, "auto", custom_tools={"apply_patch"})
+    assert response["output"][0]["input"] == "*** Begin Patch"
+
+
+def test_chat_to_response_keeps_function_call_for_other_tools():
+    chat = {
+        "choices": [
+            {
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "function": {"name": "shell", "arguments": '{"cmd":"ls"}'},
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    response = adapter.chat_to_response(chat, "auto", custom_tools={"apply_patch"})
+    assert response["output"][0]["type"] == "function_call"
+
+
 # ---------------------------------------------------------------------------
 # SSE state machine
 # ---------------------------------------------------------------------------
@@ -254,6 +370,20 @@ def _feed_all(converter, chunks: list[bytes]):
     for chunk in chunks:
         events.extend(converter.feed(chunk))
     events.extend(converter.finish())
+    return events
+
+
+def _sse_chunk(payload: dict) -> bytes:
+    return ("data: " + json.dumps(payload) + "\n\n").encode()
+
+
+def _sse_events(raw: bytes) -> list[dict]:
+    events: list[dict] = []
+    for frame in raw.decode().split("\n\n"):
+        data = [line[6:] for line in frame.splitlines() if line.startswith("data: ")]
+        if not data or data[-1] == "[DONE]":
+            continue
+        events.append(json.loads(data[-1]))
     return events
 
 
@@ -309,18 +439,99 @@ def test_stream_converter_tool_calls():
     assert events[-1]["type"] == "response.completed"
 
 
-def test_stream_converter_suppresses_completion_after_error():
+def test_stream_converter_custom_tool_call():
+    converter = adapter.ResponsesStreamConverter(
+        requested_model="auto", custom_tools={"apply_patch"}
+    )
+    arguments = json.dumps({"input": "*** Begin Patch\n*** End Patch"})
+    chunks = [
+        _sse_chunk(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_patch",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "apply_patch",
+                                        "arguments": arguments[:12],
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        ),
+        _sse_chunk(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "function": {"arguments": arguments[12:]},
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        ),
+        b"data: [DONE]\n\n",
+    ]
+
+    events = _feed_all(converter, chunks)
+
+    done = [e for e in events if e["type"] == "response.output_item.done"]
+    assert len(done) == 1
+    item = done[0]["item"]
+    assert item["type"] == "custom_tool_call"
+    assert item["name"] == "apply_patch"
+    assert item["call_id"] == "call_patch"
+    assert item["input"] == "*** Begin Patch\n*** End Patch"
+    assert events[-1]["type"] == "response.completed"
+
+
+def test_stream_converter_error_event_is_flat_and_terminal():
     converter = adapter.ResponsesStreamConverter(requested_model="auto")
     events = list(converter.created_events())
     events.extend(
         converter.feed(
-            b'event: error\ndata: {"error":{"message":"boom","type":"upstream_error"}}\n\n'
+            b'event: error\ndata: {"error":{"message":"boom","type":"upstream_error",'
+            b'"code":"auth_error"}}\n\n'
         )
     )
+
     assert converter.failed is True
-    assert events[-1]["type"] == "error"
-    finish = converter.finish()
-    assert all(e["type"] != "response.completed" for e in finish)
+    assert [event["type"] for event in events[-2:]] == ["error", "response.failed"]
+    error, failed = events[-2], events[-1]
+    assert error["code"] == "auth_error"
+    assert error["message"] == "boom"
+    assert error["error"]["code"] == "auth_error"
+    assert error["error"]["message"] == "boom"
+    assert failed["response"]["status"] == "failed"
+    assert failed["response"]["error"] == {"code": "auth_error", "message": "boom"}
+    assert converter.finish() == []
+
+
+def test_stream_converter_flat_error_keeps_upstream_message():
+    converter = adapter.ResponsesStreamConverter(requested_model="auto")
+    events = converter.feed(
+        b'event: error\ndata: {"type":"error","code":"overloaded","message":"later"}\n\n'
+    )
+
+    assert [event["type"] for event in events] == ["error", "response.failed"]
+    assert events[0]["code"] == "overloaded"
+    assert events[0]["message"] == "later"
+    assert events[0]["error"]["message"] == "later"
+    assert events[1]["response"]["error"]["message"] == "later"
 
 
 def test_stream_converter_empty_response_still_completes():
@@ -445,6 +656,220 @@ async def test_responses_function_calling_json(auth_headers):
         assert item["type"] == "function_call"
         assert item["call_id"] == "call_1"
         assert item["name"] == "get_weather"
+
+
+@pytest.mark.asyncio
+async def test_responses_accepts_codex_shaped_request(auth_headers):
+    seen: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+            },
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}],
+            }
+        ],
+        "tools": [{"type": "custom", "name": "apply_patch", "description": "Patch files"}],
+        "tool_choice": "auto",
+        "parallel_tool_calls": True,
+        "reasoning": {"effort": "medium", "summary": "auto"},
+        "store": False,
+        "stream": False,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "session-1",
+    }
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.post("/v1/responses", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "completed"
+    assert "include" not in seen[0]
+    assert seen[0]["tools"][0]["function"]["name"] == "apply_patch"
+
+
+@pytest.mark.asyncio
+async def test_responses_custom_tool_roundtrip(auth_headers):
+    seen: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_patch",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "apply_patch",
+                                        "arguments": json.dumps({"input": "*** Begin Patch"}),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "input": "patch it",
+        "tools": [{"type": "custom", "name": "apply_patch", "description": "Patch files"}],
+    }
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.post("/v1/responses", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    item = response.json()["output"][0]
+    assert item["type"] == "custom_tool_call"
+    assert item["input"] == "*** Begin Patch"
+    assert item["call_id"] == "call_patch"
+    assert seen[0]["tools"][0]["type"] == "function"
+
+
+@pytest.mark.asyncio
+async def test_responses_streaming_custom_tool_roundtrip(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        chunks = [
+            _sse_chunk(
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_patch",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "apply_patch",
+                                            "arguments": json.dumps({"input": "*** Begin Patch"}),
+                                        },
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                }
+            ),
+            b"data: [DONE]\n\n",
+        ]
+        return httpx.Response(
+            200,
+            content=b"".join(chunks),
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "input": "patch it",
+        "stream": True,
+        "tools": [{"type": "custom", "name": "apply_patch", "description": "Patch files"}],
+    }
+    async with (
+        gateway(make_settings(), make_config(), handler) as (_app, client),
+        client.stream("POST", "/v1/responses", json=payload, headers=auth_headers) as response,
+    ):
+        assert response.status_code == 200
+        raw = b"".join([chunk async for chunk in response.aiter_bytes()])
+
+    done = [event for event in _sse_events(raw) if event.get("type") == "response.output_item.done"]
+    assert done and done[0]["item"]["type"] == "custom_tool_call"
+    assert done[0]["item"]["input"] == "*** Begin Patch"
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_disconnect_releases_slots(auth_headers):
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    class HangingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            started.set()
+            try:
+                yield b'data: {"choices":[{"index":0,"delta":{"content":"first"}}]}\n\n'
+                await asyncio.sleep(30)
+            finally:
+                closed.set()
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=HangingStream(),
+        )
+
+    payload = {"model": "glm/glm-4.7", "input": "hello", "stream": True}
+    body = json.dumps(payload).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/responses",
+        "raw_path": b"/v1/responses",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"authorization", auth_headers["Authorization"].encode()),
+            (b"content-type", b"application/json"),
+        ],
+        "server": ("127.0.0.1", 80),
+        "client": ("127.0.0.1", 12345),
+    }
+    request_delivered = False
+    disconnect = asyncio.Event()
+    response_started = False
+
+    async def receive():
+        nonlocal request_delivered
+        if not request_delivered:
+            request_delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        nonlocal response_started
+        if message["type"] == "http.response.start":
+            response_started = True
+        elif message[
+            "type"
+        ] == "http.response.body" and b"response.output_text.delta" in message.get("body", b""):
+            disconnect.set()
+
+    async with gateway(make_settings(), make_config(), handler) as (app, _client):
+        await asyncio.wait_for(app(scope, receive, send), timeout=5)
+        await asyncio.wait_for(closed.wait(), timeout=2)
+        assert response_started is True
+        assert started.is_set()
+        assert app.state.runtimes["glm"].active_requests == 0
 
 
 @pytest.mark.asyncio

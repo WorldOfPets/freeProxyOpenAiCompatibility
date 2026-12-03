@@ -122,13 +122,19 @@ wire_api = "responses"
 
 Шлюз поддерживает stateless-подмножество Responses API: `input` (строка или
 массив items), `instructions`, `tools` (`function` и `custom`), `tool_choice`,
-`max_output_tokens`, `text.format`, а также `stream: true` с полной
-последовательностью SSE-событий (`response.created`,
-`response.output_text.delta`, `response.output_item.done`,
-`response.completed` и др.). Не поддерживаются поля, требующие серверного
+`max_output_tokens`, `text.format`, а также `stream: true` с Responses SSE:
+`response.created`, `response.output_text.delta`, `response.output_item.done`
+(включая `custom_tool_call` для `apply_patch`) и `response.completed`. При
+ошибке апстрима отдаются событие `error` (flat-поля плюс вложенный `error`) и
+терминальное `response.failed` с `response.error`; сообщение провайдера
+сохраняется.
+
+Поле `include` принимается как advisory: `reasoning.encrypted_content` и
+другие неизвестные значения игнорируются — шлюз не производит и не хранит
+зашифрованный reasoning. Не поддерживаются поля, требующие серверного
 состояния (`store: true`, `previous_response_id`, `conversation`,
-`background`), встроенные инструменты, image/audio input и encrypted
-reasoning — они дают понятную ошибку `400`.
+`background`), встроенные инструменты и image/audio input — они дают `400` с
+понятным `code`.
 
 Для очень старых Codex (≤ 0.80.x) предупреждения нет; предупреждение
 печатается только для версий, которые старше Responses API, но всё ещё

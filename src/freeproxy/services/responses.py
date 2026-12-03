@@ -104,14 +104,27 @@ def _reject_unsupported(payload: dict[str, Any]) -> None:
                 "state. Send the full conversation in 'input'.",
                 code=f"unsupported_{field}",
             )
-    include = payload.get("include")
-    if isinstance(include, list):
-        for entry in include:
-            if isinstance(entry, str) and "encrypted" in entry:
-                raise _unsupported(
-                    "Encrypted reasoning content is not supported by this gateway.",
-                    code="unsupported_include",
-                )
+    # ``include`` is advisory. Modern Codex always asks for
+    # ``reasoning.encrypted_content``; this stateless gateway neither produces nor
+    # stores encrypted reasoning, so unknown entries are accepted and ignored
+    # instead of failing the first request of every Codex turn.
+
+
+def custom_tool_names(payload: Any) -> set[str]:
+    """Names of freeform ``type: "custom"`` tools in a Responses request."""
+    if not isinstance(payload, dict):
+        return set()
+    names: set[str] = set()
+    tools = payload.get("tools")
+    if not isinstance(tools, list):
+        return names
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "custom":
+            continue
+        name = tool.get("name")
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
 
 
 def _convert_text_format(text: Any) -> dict[str, Any] | None:
@@ -457,23 +470,75 @@ def _message_output_item(text: str, *, item_id: str | None = None) -> dict[str, 
     }
 
 
-def _function_output_item(tool_call: dict[str, Any]) -> dict[str, Any]:
-    function = tool_call.get("function") or {}
+def _custom_tool_input(arguments: Any) -> str:
+    """Extract the freeform ``input`` from a chat function-call argument string."""
+    if isinstance(arguments, str):
+        text = arguments
+    elif arguments is None:
+        return ""
+    else:
+        return json.dumps(arguments, ensure_ascii=False)
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return text
+    if isinstance(parsed, dict) and isinstance(parsed.get("input"), str):
+        return parsed["input"]
+    if isinstance(parsed, str):
+        return parsed
+    return text
+
+
+def _tool_output_item(
+    *,
+    name: str,
+    arguments: str,
+    call_id: str,
+    item_id: str | None = None,
+    custom_tools: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    if name in custom_tools:
+        return {
+            "type": "custom_tool_call",
+            "id": _new_id("ctc"),
+            "status": "completed",
+            "name": name,
+            "input": _custom_tool_input(arguments),
+            "call_id": call_id,
+        }
     return {
         "type": "function_call",
-        "id": _new_id("fc"),
+        "id": item_id or _new_id("fc"),
         "status": "completed",
-        "name": function.get("name") or tool_call.get("name") or "",
-        "arguments": function.get("arguments") or tool_call.get("arguments") or "",
-        "call_id": tool_call.get("id") or _new_id("call"),
+        "name": name,
+        "arguments": arguments,
+        "call_id": call_id,
     }
 
 
-def chat_to_response(chat: dict[str, Any], requested_model: str) -> dict[str, Any]:
+def _function_output_item(
+    tool_call: dict[str, Any], custom_tools: frozenset[str] = frozenset()
+) -> dict[str, Any]:
+    function = tool_call.get("function") or {}
+    return _tool_output_item(
+        name=function.get("name") or tool_call.get("name") or "",
+        arguments=function.get("arguments") or tool_call.get("arguments") or "",
+        call_id=tool_call.get("id") or _new_id("call"),
+        custom_tools=custom_tools,
+    )
+
+
+def chat_to_response(
+    chat: dict[str, Any],
+    requested_model: str,
+    *,
+    custom_tools: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
     """Convert a Chat Completions JSON body into a Responses API object."""
     choices = chat.get("choices") or []
     choice = choices[0] if choices else {}
     message = choice.get("message") or {}
+    custom = frozenset(custom_tools or ())
 
     output: list[dict[str, Any]] = []
     text = _extract_text(message.get("content"))
@@ -481,7 +546,7 @@ def chat_to_response(chat: dict[str, Any], requested_model: str) -> dict[str, An
         output.append(_message_output_item(text))
     for tool_call in message.get("tool_calls") or []:
         if isinstance(tool_call, dict):
-            output.append(_function_output_item(tool_call))
+            output.append(_function_output_item(tool_call, custom))
 
     return _response_object(
         response_id=_new_id("resp"),
@@ -524,10 +589,12 @@ class ResponsesStreamConverter:
         requested_model: str,
         response_id: str | None = None,
         created_at: int | None = None,
+        custom_tools: set[str] | frozenset[str] | None = None,
     ) -> None:
         self.response_id = response_id or _new_id("resp")
         self.created_at = created_at if created_at is not None else int(time.time())
         self.model = requested_model
+        self.custom_tools = frozenset(custom_tools or ())
         self._seq = 0
         self._buffer = b""
         self._event_name: str | None = None
@@ -564,12 +631,47 @@ class ResponsesStreamConverter:
         )
         return [self._next("response.created", response=response)]
 
-    def error_event(self, message: str, *, code: str = "upstream_error") -> dict[str, Any]:
+    def error_event(
+        self,
+        message: str,
+        *,
+        code: str = "upstream_error",
+        param: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Emit both error shapes and the terminal ``response.failed`` event.
+
+        Stable Codex reads the nested ``error`` object; the documented shape has
+        flat ``code``/``message``/``param``; the terminal event is
+        ``response.failed`` with ``response.error``. Emitting all of them keeps
+        the upstream message and never leaves the stream without a terminal
+        event.
+        """
         self._failed = True
-        return self._next(
-            "error",
-            error={"type": "upstream_error", "code": code, "message": message},
+        message = (message or "Upstream error").strip() or "Upstream error"
+        nested: dict[str, Any] = {
+            "type": "upstream_error",
+            "code": code,
+            "message": message,
+        }
+        flat: dict[str, Any] = {"code": code, "message": message}
+        if param is not None:
+            nested["param"] = param
+            flat["param"] = param
+        response = _response_object(
+            response_id=self.response_id,
+            created_at=self.created_at,
+            model=self.model,
+            status="failed",
+            output=[],
+            usage=None,
         )
+        response["error"] = {"code": code, "message": message}
+        if param is not None:
+            response["error"]["param"] = param
+        return [
+            self._next("error", **flat, error=nested),
+            self._next("response.failed", response=response),
+        ]
 
     def feed(self, data: bytes) -> list[dict[str, Any]]:
         self._buffer += data
@@ -603,7 +705,7 @@ class ResponsesStreamConverter:
 
         if "choices" not in obj:
             if self._event_name == "error" or isinstance(obj.get("error"), dict):
-                return [self._handle_error(obj)]
+                return self._handle_error(obj)
             return []
 
         events: list[dict[str, Any]] = []
@@ -619,15 +721,19 @@ class ResponsesStreamConverter:
                     self._on_tool_delta(tool_call)
         return events
 
-    def _handle_error(self, obj: dict[str, Any]) -> dict[str, Any]:
+    def _handle_error(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
         error = obj.get("error")
+        param: Any = None
         if isinstance(error, dict):
-            message = str(error.get("message") or "Upstream error")
-            code = str(error.get("code") or "upstream_error")
+            message = error.get("message") or obj.get("message") or "Upstream error"
+            code = error.get("code") or obj.get("code") or "upstream_error"
+            param = error.get("param", obj.get("param"))
         else:
-            message = str(error or "Upstream error")
-            code = "upstream_error"
-        return self.error_event(message, code=code)
+            # Some providers send a flat error event: {type, code, message}.
+            message = obj.get("message") or error or "Upstream error"
+            code = obj.get("code") or "upstream_error"
+            param = obj.get("param")
+        return self.error_event(str(message), code=str(code), param=param)
 
     def _on_text(self, text: str) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -703,14 +809,13 @@ class ResponsesStreamConverter:
 
         for index in self._tool_order:
             slot = self._tools[index]
-            item = {
-                "type": "function_call",
-                "id": slot["id"],
-                "status": "completed",
-                "name": slot["name"],
-                "arguments": slot["arguments"],
-                "call_id": slot["call_id"],
-            }
+            item = _tool_output_item(
+                name=slot["name"],
+                arguments=slot["arguments"],
+                call_id=slot["call_id"],
+                item_id=slot["id"],
+                custom_tools=self.custom_tools,
+            )
             events.append(
                 self._next("response.output_item.done", output_index=output_index, item=item)
             )
