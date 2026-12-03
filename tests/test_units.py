@@ -13,6 +13,7 @@ from freeproxy.config import (
     ProviderConfig,
     ProxyConfig,
     Settings,
+    env_flag,
     load_proxy_config,
 )
 from freeproxy.errors import InvalidRequest, ModelNotFound, RateLimitExceeded
@@ -233,6 +234,20 @@ def test_default_alias_validation():
             api_keys="same-key-0123456789",
             admin_api_key="same-key-0123456789",
         )
+
+
+@pytest.mark.parametrize("value", ["1", "true", "TRUE", " yes ", "on", "t", "T", "y", "Y"])
+def test_env_flag_accepts_pydantic_true_values(value: str) -> None:
+    assert env_flag({"FP_FLAG": value}, "FP_FLAG") is True
+
+
+@pytest.mark.parametrize("value", ["", "0", "false", "no", "off", "f", "n", "maybe"])
+def test_env_flag_rejects_non_true_values(value: str) -> None:
+    assert env_flag({"FP_FLAG": value}, "FP_FLAG") is False
+
+
+def test_env_flag_absent_is_false() -> None:
+    assert env_flag({}, "FP_FLAG") is False
 
 
 def test_dotenv_values_expand_provider_secrets(tmp_path, monkeypatch):

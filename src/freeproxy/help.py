@@ -97,6 +97,11 @@ COMMANDS: tuple[Command, ...] = (
         module="freeproxy.logs",
     ),
     Command(
+        "freeproxy-demo",
+        "Запустить демо-шлюз только на localhost.",
+        module="freeproxy.demo",
+    ),
+    Command(
         "freeproxy-help",
         "Офлайн-справка по всем командам.",
         module="freeproxy.help",
