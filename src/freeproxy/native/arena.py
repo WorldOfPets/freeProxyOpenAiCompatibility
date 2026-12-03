@@ -55,6 +55,9 @@ RECAPTCHA_SITEKEY = "6LeTGMcsAAAAALuIlkVwIxaAuZA8VledA6d3Nnb0"
 RECAPTCHA_ACTION = "chat_submit"
 
 MODEL_CACHE_TTL_SECONDS = 300.0
+# A failed catalog GET is a 15-second timeout; do not repeat it for every chat
+# request while Arena is down.
+MODEL_FAILURE_TTL_SECONDS = 10.0
 FIRST_RESPONSE_TIMEOUT_SECONDS = 60.0
 CLEANUP_TIMEOUT_SECONDS = 5.0
 # Per-event idle timeout, independent of FP_AUTH_TIMEOUT_SECONDS: a silent
@@ -273,14 +276,19 @@ class ArenaCatalog:
         )
         self._models: list[ArenaModel] | None = None
         self._expires_at = 0.0
+        self._failure_until = 0.0
         self._lock = asyncio.Lock()
 
     async def models(self) -> list[ArenaModel] | None:
         now = time.monotonic()
+        if now < self._failure_until:
+            return list(self._models) if self._models is not None else None
         if self._models is not None and now < self._expires_at:
             return list(self._models)
         async with self._lock:
             now = time.monotonic()
+            if now < self._failure_until:
+                return list(self._models) if self._models is not None else None
             if self._models is not None and now < self._expires_at:
                 return list(self._models)
             try:
@@ -289,10 +297,12 @@ class ArenaCatalog:
                 parsed = parse_model_catalog(response.json())
             except (httpx.HTTPError, ValueError, TypeError) as exc:
                 logger.warning("Arena model catalog is unavailable: %s", type(exc).__name__)
+                self._failure_until = time.monotonic() + MODEL_FAILURE_TTL_SECONDS
                 return list(self._models) if self._models is not None else None
             if parsed:
                 self._models = parsed
                 self._expires_at = time.monotonic() + self.ttl_seconds
+                self._failure_until = 0.0
             return list(self._models) if self._models is not None else None
 
     async def model_id(self, name: str) -> str:
@@ -888,9 +898,12 @@ def _retry_after(raw: Any) -> int | None:
     if raw is None or isinstance(raw, bool):
         return None
     try:
-        value = int(float(str(raw).strip()))
+        number = float(str(raw).strip())
     except (TypeError, ValueError):
         return parse_retry_after(str(raw))
+    if not math.isfinite(number):
+        return None
+    value = int(number)
     return value if value > 0 else None
 
 

@@ -565,6 +565,31 @@ async def test_404_model_not_found_on_last_target_is_returned(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_400_invalid_model_does_not_fall_back(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(
+            400,
+            json={"error": {"message": "model is invalid", "code": "invalid_model"}},
+        )
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_model"
+    assert response.headers["x-freeproxy-provider"] == "arena"
+    assert response.headers["x-freeproxy-fallback"] == "false"
+    assert calls == ["arena.test"]
+
+
+@pytest.mark.asyncio
 async def test_non_model_404_does_not_fall_back(auth_headers):
     calls: list[str] = []
 

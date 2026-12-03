@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from freeproxy.auth.store import TokenStore
-from freeproxy.config import load_proxy_config
+from freeproxy.config import ProxyConfig, load_proxy_config
 from freeproxy.native.arena import (
     DEFAULT_MODEL,
     MODELS,
@@ -28,6 +28,8 @@ from freeproxy.native.arena import (
     uuid7,
 )
 from freeproxy.native.common import NativeError
+
+from .conftest import completion, gateway, make_provider, make_settings
 
 ARENA_MODALITIES = {"auto", "chat", "webdev", "search", "image", "p2l", "video", "audio"}
 
@@ -79,12 +81,16 @@ class FakeCatalog:
 class FakeCompletion:
     def __init__(self, lines: list[str] | None = None) -> None:
         self.parser = ArenaStreamParser()
-        self.lines = lines or [
-            'a0:"hello "',
-            'ag:"why"',
-            'a0:"world"',
-            'ad:{"finishReason":"stop"}',
-        ]
+        self.lines = (
+            lines
+            if lines is not None
+            else [
+                'a0:"hello "',
+                'ag:"why"',
+                'a0:"world"',
+                'ad:{"finishReason":"stop"}',
+            ]
+        )
         self.closed = False
 
     async def deltas(self):
@@ -146,6 +152,11 @@ def test_arena_retry_after_supports_numeric_and_http_date():
     parsed = _retry_after(format_datetime(retry_at, usegmt=True))
     assert parsed is not None
     assert 55 <= parsed <= 60
+
+
+@pytest.mark.parametrize("raw", ["inf", "-inf", "1e309", float("inf"), float("nan")])
+def test_arena_retry_after_ignores_non_finite_numbers(raw):
+    assert _retry_after(raw) is None
 
 
 def test_arena_parser_openai_chunk():
@@ -255,6 +266,24 @@ async def test_arena_catalog_reads_public_catalog():
 
 
 @pytest.mark.asyncio
+async def test_arena_catalog_negative_caches_failures():
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(503, text="catalog unavailable")
+
+    catalog = ArenaCatalog(transport=httpx.MockTransport(handler))
+    try:
+        assert await catalog.models() is None
+        assert await catalog.models() is None
+    finally:
+        await catalog.aclose()
+
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_arena_native_nonstream(tmp_path):
     transport = FakeTransport()
     app = create_arena_app(_store(tmp_path), transport=transport, catalog=FakeCatalog())
@@ -302,6 +331,7 @@ async def test_arena_native_stream(tmp_path):
 @pytest.mark.parametrize(
     "lines",
     [
+        [],
         ["<html>Just a moment...</html>", ""],
         ['a0:"   "', 'ad:{"finishReason":"stop"}'],
     ],
@@ -365,6 +395,73 @@ async def test_arena_app_returns_503_when_catalog_unavailable(tmp_path):
         )
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "upstream_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_gateway_falls_back_from_arena_native_to_qwen_when_catalog_is_down(tmp_path):
+    catalog_requests: list[str] = []
+
+    def catalog_handler(request: httpx.Request) -> httpx.Response:
+        catalog_requests.append(request.url.path)
+        return httpx.Response(503, text="catalog unavailable")
+
+    arena = make_provider(
+        "arena",
+        base_url="http://arena.native",
+        prefix="arena",
+        models=["model-one"],
+        default_model="model-one",
+        auth_mode="none",
+        supports_tools=False,
+        health_url="http://arena.native/health",
+    ).model_copy(
+        update={
+            "native": "arena",
+            "auth_required": False,
+            "models_path": "/v1/models",
+            "chat_path": "/v1/chat/completions",
+        }
+    )
+    qwen = make_provider(
+        "qwen",
+        base_url="http://qwen.test/api",
+        prefix="qwen",
+        models=["qwen3.7-max"],
+        default_model="qwen3.7-max",
+        auth_mode="none",
+    )
+    config = ProxyConfig(
+        providers=[arena, qwen],
+        aliases={"auto": ["arena/model-one", "qwen/qwen3.7-max"]},
+    )
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        assert request.url.host == "qwen.test"
+        return completion(model="qwen3.7-max", content="fallback")
+
+    settings = make_settings(auth_store_path=_store(tmp_path))
+    async with gateway(
+        settings,
+        config,
+        handler,
+        native_http_transports={"arena": httpx.MockTransport(catalog_handler)},
+    ) as (app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": "Bearer test-key-0123456789abcdef"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "fallback"
+    assert response.headers["x-freeproxy-provider"] == "qwen"
+    assert response.headers["x-freeproxy-fallback"] == "true"
+    assert calls == ["qwen.test"]
+    assert catalog_requests == ["/nextjs-api/model-catalog"]
+    assert app.state.metrics.providers["arena"].errors == 1
+    assert app.state.metrics.providers["qwen"].successes == 1
 
 
 @pytest.mark.asyncio
