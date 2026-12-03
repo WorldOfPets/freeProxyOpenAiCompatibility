@@ -12,9 +12,9 @@ from freeproxy.auth.store import (
     has_arena_cookie_list,
     has_arena_cookies,
 )
-from scripts.check_upstreams import native_status
+from scripts.check_upstreams import native_auth_status, native_status
 
-ARENA_COOKIE_DETAIL = "session cookies configured"
+ARENA_COOKIE_DETAIL = "session cookies configured (validity not checked)"
 ARENA_MISSING_DETAIL = (
     "Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`"
 )
@@ -134,6 +134,32 @@ def test_native_status_accepts_future_expiry():
 
 def test_native_status_rejects_missing_token():
     assert native_status("deepseek", {}) == (False, "token missing or expired")
+
+
+def test_native_auth_status_reports_unreadable_store(tmp_path: Path):
+    path = tmp_path / "tokens.json"
+    path.write_text("{not-json", encoding="utf-8")
+
+    ok, detail = native_auth_status(TokenStore(path), "deepseek")
+
+    assert ok is False
+    assert detail.startswith("auth store unreadable:")
+
+
+def test_native_auth_status_reads_arena_cookies(tmp_path: Path):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert(
+        "arena",
+        {
+            "token": "",
+            "cookies": [_cookie("arena-auth-prod-v1.0"), _cookie("arena-auth-prod-v1.1")],
+        },
+    )
+
+    ok, detail = native_auth_status(store, "arena")
+
+    assert ok is True
+    assert detail == ARENA_COOKIE_DETAIL
 
 
 def test_arena_status_ignores_stale_token_without_cookies(tmp_path: Path):

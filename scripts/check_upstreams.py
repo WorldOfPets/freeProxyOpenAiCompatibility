@@ -19,7 +19,7 @@ from typing import Any
 
 import httpx
 
-from freeproxy.auth.store import TokenStore, has_arena_cookies
+from freeproxy.auth.store import AuthStoreError, TokenStore, has_arena_cookies
 from freeproxy.config import Settings, load_proxy_config
 from freeproxy.providers.http import build_auth_headers
 
@@ -48,7 +48,7 @@ def native_status(native: str, data: dict[str, Any]) -> tuple[bool, str]:
     if native == "arena":
         ok = has_arena_cookies(data)
         detail = (
-            "session cookies configured"
+            "session cookies configured (validity not checked)"
             if ok
             else "Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`"
         )
@@ -58,6 +58,18 @@ def native_status(native: str, data: dict[str, Any]) -> tuple[bool, str]:
     if isinstance(expires_at, (int, float)) and expires_at <= time.time():
         ok = False
     return ok, "auth store ok" if ok else "token missing or expired"
+
+
+def native_auth_status(auth: TokenStore, native: str) -> tuple[bool, str]:
+    """Read one provider from the store and report health without raising."""
+    try:
+        data = auth.provider(native) or {}
+    except AuthStoreError as exc:
+        detail = " ".join(str(exc).split()) or type(exc).__name__
+        if len(detail) > 160:
+            detail = detail[:157] + "..."
+        return False, f"auth store unreadable: {detail}"
+    return native_status(native, data)
 
 
 def main() -> None:
@@ -81,8 +93,7 @@ def main() -> None:
                     print(f"{'OK  ' if ok else 'FAIL'} {provider.id}: native giga ({detail})")
                     healthy += int(ok)
                     continue
-                data = auth.provider(provider.native) or {}
-                ok, detail = native_status(provider.native, data)
+                ok, detail = native_auth_status(auth, provider.native)
                 print(f"{'OK  ' if ok else 'FAIL'} {provider.id}: native ({detail})")
                 healthy += int(ok)
                 continue
