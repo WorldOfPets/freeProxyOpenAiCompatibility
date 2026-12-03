@@ -17,6 +17,12 @@ goto :run
 :demo_extras
 call :set_demo_default FP_ALLOW_ANONYMOUS true
 call :set_demo_default FP_ANONYMOUS_DAILY_REQUESTS 5
+call :install_demo_config
+if errorlevel 1 (
+    echo Demo setup failed: OpenCode demo config was not installed. 1>&2
+    pause >nul
+    exit /b 1
+)
 :run
 where uv >nul 2>&1
 if errorlevel 1 (
@@ -37,3 +43,23 @@ if defined %~1 set "FP_DEFAULT_FOUND=1"
 if exist ".env" findstr /R /C:"^[ ]*%~1[ ]*=" ".env" >nul 2>&1 && set "FP_DEFAULT_FOUND=1"
 if not defined FP_DEFAULT_FOUND set "%~1=%~2"
 exit /b
+
+:install_demo_config
+rem OpenCode reads opencode.jsonc from the project root. Keep the normal config
+rem as a backup and install the demo one for the "double-click -> /models" flow.
+if not exist "examples\opencode.demo.jsonc" (
+    echo Demo OpenCode config not found: examples\opencode.demo.jsonc 1>&2
+    exit /b 1
+)
+if not exist "opencode.jsonc" goto :copy_demo_config
+findstr /C:"freeproxy-demo" "opencode.jsonc" >nul 2>&1
+if not errorlevel 1 exit /b 0
+if not exist "opencode.jsonc.normal-backup" (
+    copy /Y "opencode.jsonc" "opencode.jsonc.normal-backup" >nul
+    echo Backed up the normal OpenCode config to opencode.jsonc.normal-backup
+)
+:copy_demo_config
+copy /Y "examples\opencode.demo.jsonc" "opencode.jsonc" >nul
+if errorlevel 1 exit /b 1
+echo Installed the demo OpenCode config as opencode.jsonc
+exit /b 0

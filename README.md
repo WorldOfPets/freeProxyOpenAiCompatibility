@@ -438,12 +438,14 @@ alias `auto`. Локальный предохранитель шлюза для 
 Перед отправкой в Pollinations шлюз автоматически
 убирает `tools` и обрезает длинные системные промпты/историю демо-запроса, чтобы
 не получать `413` от публичного API с лимитом 16 000 символов. Готовый конфиг OpenCode для демо —
-[`examples/opencode.demo.jsonc`](examples/opencode.demo.jsonc): скопируйте его в
-корень репозитория как `opencode.jsonc`, откройте папку в OpenCode и просто
-напишите сообщение — модель `freeproxy-demo/pollinations-demo` выбрана по
-умолчанию, а агент настроен на короткие ответы без инструментов. Обычные
-`opencode.jsonc` в корне и [`examples/opencode.jsonc`](examples/opencode.jsonc)
-демо-провайдера не содержат: он остаётся только в демо-конфиге.
+[`examples/opencode.demo.jsonc`](examples/opencode.demo.jsonc). Демо-лаунчеры
+устанавливают его в корень как `opencode.jsonc` сами и сохраняют обычный конфиг
+как `opencode.jsonc.normal-backup`; при ручном запуске сделайте то же вручную.
+Откройте папку в OpenCode и просто напишите сообщение — модель
+`freeproxy-demo/pollinations-demo` выбрана по умолчанию, а агент настроен на
+короткие ответы без инструментов. В репозитории корневой `opencode.jsonc` и
+[`examples/opencode.jsonc`](examples/opencode.jsonc) демо-провайдера не содержат:
+он остаётся только в демо-конфиге.
 
 В демо-конфиге есть отдельные пункты `demo-glm`, `demo-qwen`, `demo-deepseek` и
 `demo-giga`. Это **не настоящие GLM/Qwen/DeepSeek/GigaChat**: все четыре

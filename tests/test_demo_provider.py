@@ -405,6 +405,8 @@ def test_demo_launchers_use_loopback_and_separate_anonymous_quota() -> None:
         )
         assert "FP_CLIENT_DAILY_REQUESTS=5" not in script
         assert "FP_CLIENT_DAILY_REQUESTS:=5" not in script
+        assert "opencode.demo.jsonc" in script
+        assert "opencode.jsonc.normal-backup" in script
 
     # The Windows launcher must only set demo flags when neither the process
     # environment nor .env already defines them.
@@ -457,6 +459,10 @@ def test_demo_launcher_honors_dotenv_false(tmp_path: Path, launcher: str) -> Non
         pytest.skip("Windows launcher is covered on Windows")
 
     shutil.copy2(ROOT / launcher, tmp_path / launcher)
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    shutil.copy2(ROOT / "examples" / "opencode.demo.jsonc", examples / "opencode.demo.jsonc")
+    shutil.copy2(ROOT / "opencode.jsonc", tmp_path / "opencode.jsonc")
     (tmp_path / ".env").write_text("FP_DEMO_PROVIDER=false\n", encoding="utf-8")
     bin_dir = _fake_uv(tmp_path)
     env = {k: v for k, v in os.environ.items() if not k.startswith("FP_")}
@@ -489,6 +495,114 @@ def test_demo_launcher_honors_dotenv_false(tmp_path: Path, launcher: str) -> Non
 
 
 @pytest.mark.parametrize("launcher", ["start-demo.sh", "Запустить_демо.cmd"])
+def test_demo_launcher_installs_and_restores_root_opencode_config(
+    tmp_path: Path, launcher: str
+) -> None:
+    if launcher.endswith(".sh") and os.name == "nt":
+        pytest.skip("POSIX launcher is covered on Linux/macOS")
+    if launcher.endswith(".cmd") and os.name != "nt":
+        pytest.skip("Windows launcher is covered on Windows")
+
+    shutil.copy2(ROOT / launcher, tmp_path / launcher)
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    demo = examples / "opencode.demo.jsonc"
+    normal = tmp_path / "opencode.jsonc"
+    shutil.copy2(ROOT / "examples" / "opencode.demo.jsonc", demo)
+    shutil.copy2(ROOT / "opencode.jsonc", normal)
+
+    bin_dir = _fake_uv(tmp_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FP_")}
+    env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    command = (
+        ["sh", str(tmp_path / launcher)]
+        if launcher.endswith(".sh")
+        else [os.environ.get("COMSPEC", "cmd.exe"), "/c", str(tmp_path / launcher)]
+    )
+    proc = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    backup = tmp_path / "opencode.jsonc.normal-backup"
+    assert "freeproxy-demo" in normal.read_text(encoding="utf-8")
+    assert backup.exists()
+    assert "freeproxy/auto" in backup.read_text(encoding="utf-8")
+
+    # Running again should not overwrite the preserved normal backup.
+    normal.write_text(
+        '{"model":"demo-again","providers":{"freeproxy-demo":{}}}\n', encoding="utf-8"
+    )
+    proc2 = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+    assert "freeproxy/auto" in backup.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("launcher", ["start-demo.sh", "Запустить_демо.cmd"])
+def test_demo_launcher_does_not_touch_opencode_config_when_demo_disabled(
+    tmp_path: Path, launcher: str
+) -> None:
+    if launcher.endswith(".sh") and os.name == "nt":
+        pytest.skip("POSIX launcher is covered on Linux/macOS")
+    if launcher.endswith(".cmd") and os.name != "nt":
+        pytest.skip("Windows launcher is covered on Windows")
+
+    shutil.copy2(ROOT / launcher, tmp_path / launcher)
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    (examples / "opencode.demo.jsonc").write_text(
+        '{"providers":{"freeproxy-demo":{}}}\n', encoding="utf-8"
+    )
+    normal = tmp_path / "opencode.jsonc"
+    original = '{"model":"freeproxy/auto","providers":{"freeproxy":{}}}\n'
+    normal.write_text(original, encoding="utf-8")
+    (tmp_path / ".env").write_text("FP_DEMO_PROVIDER=false\n", encoding="utf-8")
+
+    bin_dir = _fake_uv(tmp_path)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FP_")}
+    env["HOME"] = str(tmp_path)
+    env["USERPROFILE"] = str(tmp_path)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    command = (
+        ["sh", str(tmp_path / launcher)]
+        if launcher.endswith(".sh")
+        else [os.environ.get("COMSPEC", "cmd.exe"), "/c", str(tmp_path / launcher)]
+    )
+    proc = subprocess.run(
+        command,
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert normal.read_text(encoding="utf-8") == original
+    assert not (tmp_path / "opencode.jsonc.normal-backup").exists()
+
+
+@pytest.mark.parametrize("launcher", ["start-demo.sh", "Запустить_демо.cmd"])
 def test_demo_launcher_keeps_explicit_anonymous_false_from_dotenv(
     tmp_path: Path, launcher: str
 ) -> None:
@@ -498,6 +612,10 @@ def test_demo_launcher_keeps_explicit_anonymous_false_from_dotenv(
         pytest.skip("Windows launcher is covered on Windows")
 
     shutil.copy2(ROOT / launcher, tmp_path / launcher)
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    shutil.copy2(ROOT / "examples" / "opencode.demo.jsonc", examples / "opencode.demo.jsonc")
+    shutil.copy2(ROOT / "opencode.jsonc", tmp_path / "opencode.jsonc")
     (tmp_path / ".env").write_text("FP_ALLOW_ANONYMOUS=false\n", encoding="utf-8")
     bin_dir = _fake_uv(tmp_path)
     env = {k: v for k, v in os.environ.items() if not k.startswith("FP_")}
