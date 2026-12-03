@@ -83,6 +83,35 @@ def _write_providers(
     return path
 
 
+def _write_multi_store_providers(root: Path, *, arena_enabled: bool) -> Path:
+    def store_provider(provider_id: str, model: str, *, enabled: bool) -> dict[str, object]:
+        return {
+            "id": provider_id,
+            "name": f"{provider_id} native",
+            "base_url": f"http://{provider_id}.native",
+            "auth_mode": "none",
+            "auth_required": False,
+            "native": provider_id,
+            "prefix": provider_id,
+            "enabled": enabled,
+            "models": [model],
+            "default_model": model,
+        }
+
+    config = {
+        "version": 1,
+        "providers": [
+            store_provider("deepseek", "deepseek-chat", enabled=True),
+            store_provider("arena", "gemini-3.8-flash-high", enabled=arena_enabled),
+        ],
+        "aliases": {"auto": ["deepseek/deepseek-chat"]},
+    }
+    path = root / "config" / "providers.multi.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
 def _write_giga_providers(root: Path) -> Path:
     config = {
         "version": 1,
@@ -327,7 +356,35 @@ def test_chrome_candidates_are_platform_specific() -> None:
         },
     )
     assert Path(r"C:\Program Files") / "Google" / "Chrome" / "Application" / "chrome.exe" in windows
-    assert len(windows) == 3
+    assert (
+        Path(r"C:\Program Files") / "Microsoft" / "Edge" / "Application" / "msedge.exe" in windows
+    )
+    assert len(windows) == 6
+
+
+def test_chrome_candidates_include_chromium_and_edge() -> None:
+    darwin = doctor._chrome_candidates("darwin", {})
+    assert Path("/Applications/Chromium.app/Contents/MacOS/Chromium") in darwin
+    assert Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge") in darwin
+
+    linux = doctor._chrome_candidates("linux", {})
+    assert Path("/usr/bin/chromium") in linux
+    assert Path("/usr/bin/chromium-browser") in linux
+    assert Path("/usr/bin/microsoft-edge") in linux
+
+
+def test_chrome_candidates_use_path_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_which(name: str, path: str | None = None) -> str | None:
+        calls.append((name, path))
+        return "/custom/bin/chromium" if name == "chromium" else None
+
+    monkeypatch.setattr(doctor.shutil, "which", fake_which)
+    candidates = doctor._chrome_candidates("linux", {"PATH": "/custom/bin"})
+
+    assert Path("/custom/bin/chromium") in candidates
+    assert ("chromium", "/custom/bin") in calls
 
 
 def test_chrome_path_env_override_comes_first() -> None:
@@ -585,8 +642,10 @@ def test_fp_giga_verify_ssl_alias_used_when_settings_fail(
 
 def test_browser_missing_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup(tmp_path)
-    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda: tmp_path / "pw-cache")
-    monkeypatch.setattr(doctor, "_chrome_candidates", lambda: [tmp_path / "missing-chrome"])
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
+    monkeypatch.setattr(
+        doctor, "_chrome_candidates", lambda *, env=None: [tmp_path / "missing-chrome"]
+    )
     monkeypatch.setattr(doctor, "_playwright_available", lambda: False)
     findings = _run(tmp_path)
     warnings = _messages(findings, WARN)
@@ -600,8 +659,10 @@ def test_chrome_channel_missing_warns_about_fallback(
     _setup(tmp_path, extra={"FP_AUTH_BROWSER_CHANNEL": "chrome"})
     cache = tmp_path / "pw-cache"
     (cache / "chromium-1234").mkdir(parents=True)
-    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda: cache)
-    monkeypatch.setattr(doctor, "_chrome_candidates", lambda: [tmp_path / "missing-chrome"])
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: cache)
+    monkeypatch.setattr(
+        doctor, "_chrome_candidates", lambda *, env=None: [tmp_path / "missing-chrome"]
+    )
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
     findings = _run(tmp_path)
     warnings = _messages(findings, WARN)
@@ -615,8 +676,8 @@ def test_chrome_channel_with_chrome_and_no_chromium_does_not_warn(
     _setup(tmp_path, extra={"FP_AUTH_BROWSER_CHANNEL": "chrome"})
     chrome = tmp_path / "Google Chrome"
     chrome.write_text("", encoding="utf-8")
-    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda: tmp_path / "pw-cache")
-    monkeypatch.setattr(doctor, "_chrome_candidates", lambda: [chrome])
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
 
     findings = _run(tmp_path)
@@ -626,6 +687,106 @@ def test_chrome_channel_with_chrome_and_no_chromium_does_not_warn(
         item.level == OK and item.check == "browser" and str(chrome) in item.message
         for item in findings
     )
+
+
+def test_default_browser_channel_is_chrome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    chrome = tmp_path / "Google Chrome"
+    chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings({})
+
+    assert any(
+        item.level == OK and item.check == "browser" and "channel=chrome" in item.message
+        for item in findings
+    )
+    assert not [item for item in findings if item.level == WARN]
+
+
+def test_explicit_chromium_channel_uses_bundled_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "pw-cache"
+    (cache / "chromium-1234").mkdir(parents=True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: cache)
+    monkeypatch.setattr(
+        doctor, "_chrome_candidates", lambda *, env=None: [tmp_path / "missing-chrome"]
+    )
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": "chromium"})
+
+    assert any(item.level == OK and "Bundled Chromium found" in item.message for item in findings)
+    assert not [item for item in findings if item.level == WARN]
+
+
+def test_browser_findings_honours_chrome_path_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = tmp_path / "custom-chrome"
+    chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings({"FP_AUTH_CHROME_PATH": str(chrome)})
+
+    assert any(
+        item.level == OK and item.check == "browser" and str(chrome) in item.message
+        for item in findings
+    )
+
+
+def test_browser_findings_honours_playwright_cache_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "custom-cache"
+    (cache / "chromium-9999").mkdir(parents=True)
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings(
+        {
+            "FP_AUTH_BROWSER_CHANNEL": "chromium",
+            "PLAYWRIGHT_BROWSERS_PATH": str(cache),
+        }
+    )
+
+    assert any(
+        item.level == OK and item.check == "browser" and str(cache) in item.message
+        for item in findings
+    )
+
+
+def test_auth_store_skips_providers_disabled_in_config(tmp_path: Path) -> None:
+    providers_path = _write_multi_store_providers(tmp_path, arena_enabled=False)
+    _setup(tmp_path, extra={"FP_PROVIDERS_FILE": str(providers_path)})
+
+    findings = _run(tmp_path)
+    messages = _messages(findings)
+
+    assert "arena: no token" not in messages
+    assert any(
+        item.level == OK and item.check == "auth-store" and item.message.startswith("deepseek:")
+        for item in findings
+    )
+
+
+def test_auth_store_reports_enabled_arena_without_cookies(tmp_path: Path) -> None:
+    providers_path = _write_multi_store_providers(tmp_path, arena_enabled=True)
+    _setup(tmp_path, extra={"FP_PROVIDERS_FILE": str(providers_path)})
+
+    findings = _run(tmp_path)
+
+    assert "arena: no token" in _messages(findings, WARN)
+
+
+def test_auth_store_reports_all_providers_when_config_is_invalid(tmp_path: Path) -> None:
+    _setup(tmp_path)
+    (tmp_path / "config" / "providers.json").write_text("{not-json", encoding="utf-8")
+
+    findings = _run(tmp_path)
+
+    assert "arena: no token" in _messages(findings, WARN)
 
 
 def test_invalid_providers_config_is_error(tmp_path: Path) -> None:

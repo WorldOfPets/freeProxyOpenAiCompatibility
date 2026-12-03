@@ -12,6 +12,7 @@ import importlib.util
 import ipaddress
 import json
 import os
+import shutil
 import socket
 import ssl
 import sys
@@ -92,11 +93,22 @@ def _chrome_candidates(
     env = os.environ if env is None else env
 
     candidates: list[Path] = []
+
+    def add(path: str | Path) -> None:
+        candidate = Path(path).expanduser()
+        if candidate not in candidates:
+            candidates.append(candidate)
+
     override = (env.get("FP_AUTH_CHROME_PATH") or env.get("CHROME_PATH") or "").strip()
     if override:
-        candidates.append(Path(override).expanduser())
+        add(override)
     if platform.startswith("darwin"):
-        candidates.append(Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+        for path in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ):
+            add(path)
     elif platform.startswith("win"):
         for root in (
             env.get("PROGRAMFILES"),
@@ -104,15 +116,32 @@ def _chrome_candidates(
             env.get("LOCALAPPDATA"),
         ):
             if root and root.strip():
-                candidates.append(Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe")
+                base = Path(root)
+                add(base / "Google" / "Chrome" / "Application" / "chrome.exe")
+                add(base / "Microsoft" / "Edge" / "Application" / "msedge.exe")
     else:
-        candidates.extend(
-            [
-                Path("/opt/google/chrome/chrome"),
-                Path("/usr/bin/google-chrome"),
-                Path("/usr/bin/google-chrome-stable"),
-            ]
-        )
+        for path in (
+            "/opt/google/chrome/chrome",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+        ):
+            add(path)
+
+    path_env = env.get("PATH")
+    if path_env:
+        for name in (
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+        ):
+            found = shutil.which(name, path=path_env)
+            if found:
+                add(found)
     return candidates
 
 
@@ -573,7 +602,10 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
                 }
 
     ctx.store_status = status
+    enabled = _enabled_store_providers(ctx)
     for provider in PROVIDERS:
+        if enabled is not None and provider not in enabled:
+            continue
         state = status[provider]
         if not state.get("configured"):
             findings.append(
@@ -773,11 +805,11 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     else:
         findings.append(Finding(OK, "browser", "Package `playwright` is importable."))
 
-    cache_dir = _playwright_cache_dir()
+    cache_dir = _playwright_cache_dir(env=raw)
     chromium_dirs = sorted(cache_dir.glob("chromium-*")) if cache_dir.is_dir() else []
-    chrome_candidates = _chrome_candidates()
+    chrome_candidates = _chrome_candidates(env=raw)
     chrome_path = next((path for path in chrome_candidates if path.is_file()), None)
-    channel = raw.get("FP_AUTH_BROWSER_CHANNEL", "").strip().lower()
+    channel = (raw.get("FP_AUTH_BROWSER_CHANNEL") or "chrome").strip().lower()
 
     if channel == "chrome":
         if chrome_path is not None:
@@ -797,7 +829,8 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                     f"FP_AUTH_BROWSER_CHANNEL=chrome, but Google Chrome was not found "
                     f"(checked: {checked}); login falls back to bundled Chromium at "
                     f"{chromium_dirs[0]}.",
-                    "Install Google Chrome, or unset FP_AUTH_BROWSER_CHANNEL to use Chromium.",
+                    "Install Google Chrome, or set FP_AUTH_BROWSER_CHANNEL=chromium "
+                    "to use the bundled Chromium.",
                 )
             )
         else:
@@ -809,7 +842,7 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                     f"FP_AUTH_BROWSER_CHANNEL=chrome, but no Google Chrome was found "
                     f"(checked: {checked}) and no chromium-* build exists in {cache_dir}.",
                     "Install Google Chrome, or run `uv run playwright install chromium` "
-                    "and unset FP_AUTH_BROWSER_CHANNEL.",
+                    "and set FP_AUTH_BROWSER_CHANNEL=chromium.",
                 )
             )
     elif chromium_dirs:
@@ -855,6 +888,24 @@ def _giga_provider_enabled(ctx: _Context) -> bool:
     except (ConfigurationError, OSError, UnicodeError):
         return False
     return any(provider.enabled and provider.native == "giga" for provider in config.providers)
+
+
+def _enabled_store_providers(ctx: _Context) -> set[str] | None:
+    """Return native providers backed by the auth store and enabled in config.
+
+    Returns ``None`` when the registry cannot be read or validated, so callers
+    keep reporting every provider instead of hiding real problems. Config errors
+    themselves are surfaced by `_providers_findings`.
+    """
+    try:
+        config = load_proxy_config(_providers_file(ctx), env=ctx.raw)
+    except (ConfigurationError, OSError, UnicodeError):
+        return None
+    return {
+        provider.native
+        for provider in config.providers
+        if provider.enabled and provider.native in PROVIDERS
+    }
 
 
 def _providers_findings(ctx: _Context) -> list[Finding]:
