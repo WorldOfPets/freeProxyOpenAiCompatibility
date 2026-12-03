@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import stat
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -130,6 +132,32 @@ async def test_models_endpoint_hides_demo_until_opt_in(auth_headers) -> None:
     enabled_ids = {item["id"] for item in enabled.json()["data"]}
     assert "pollinations/openai-fast" not in disabled_ids
     assert "pollinations/openai-fast" in enabled_ids
+
+
+@pytest.mark.asyncio
+async def test_demo_only_lists_demo_model_and_hides_normal_routes(auth_headers) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"upstream must not be called: {request.url}")
+
+    config = _load_registry(FP_DEMO_PROVIDER="true", FP_DEMO_ONLY="1")
+    payload = {"messages": [{"role": "user", "content": "ping"}]}
+
+    async with gateway(make_settings(), config, handler) as (_app, client):
+        listed = await client.get("/v1/models", headers=auth_headers)
+        auto = await client.post(
+            "/v1/chat/completions", json={**payload, "model": "auto"}, headers=auth_headers
+        )
+        glm = await client.post(
+            "/v1/chat/completions",
+            json={**payload, "model": "glm/glm-5.3-flash"},
+            headers=auth_headers,
+        )
+
+    assert listed.status_code == 200
+    assert {item["id"] for item in listed.json()["data"]} == {"pollinations/openai-fast"}
+    for response in (auto, glm):
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "model_not_found"
 
 
 @pytest.mark.asyncio
@@ -409,12 +437,17 @@ def _capture_gateway_call(
     monkeypatch: pytest.MonkeyPatch,
     *,
     result: int | BaseException = 0,
-) -> list[tuple[list[str], dict[str, str]]]:
-    calls: list[tuple[list[str], dict[str, str]]] = []
+) -> list[tuple[list[str], dict[str, str], Path | None]]:
+    calls: list[tuple[list[str], dict[str, str], Path | None]] = []
 
-    def fake_call(command: list[str], env: dict[str, str] | None = None) -> int:
+    def fake_call(
+        command: list[str],
+        env: dict[str, str] | None = None,
+        *,
+        cwd: Path | None = None,
+    ) -> int:
         assert env is not None
-        calls.append((command, env))
+        calls.append((command, env, cwd))
         if isinstance(result, BaseException):
             raise result
         return result
@@ -496,14 +529,105 @@ def test_demo_launcher_refuses_empty_export_shadowing_dotenv(
     assert calls == []
 
 
+def test_demo_launcher_refuses_empty_export_shadowing_true_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _prepare_demo_tree(tmp_path)
+    (tmp_path / ".env").write_bytes(b"FP_DEMO_PROVIDER=true\n")
+    monkeypatch.setenv("FP_DEMO_PROVIDER", "")
+    calls = _capture_gateway_call(monkeypatch)
+
+    assert demo.main() == 1
+    assert calls == []
+
+
+def test_demo_launcher_reads_dotenv_from_checkout_root_in_subdirectory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _prepare_demo_tree(tmp_path)
+    root_config = tmp_path / "opencode.jsonc"
+    root_config.write_text("user config\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("FP_DEMO_PROVIDER=false\n", encoding="utf-8")
+    subdir = tmp_path / "sub" / "dir"
+    subdir.mkdir(parents=True)
+    monkeypatch.chdir(subdir)
+    calls = _capture_gateway_call(monkeypatch)
+
+    assert demo.main() == 1
+
+    assert calls == []
+    assert root_config.read_text(encoding="utf-8") == "user config\n"
+    assert list(tmp_path.glob("opencode.jsonc.normal-backup-*")) == []
+    err = capsys.readouterr().err
+    assert "FP_DEMO_PROVIDER" in err
+    assert "1/true/yes/on/t/y" in err
+
+
+def test_demo_launcher_starts_child_from_checkout_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    demo_config, root_config = _prepare_demo_tree(tmp_path)
+    (tmp_path / ".env").write_text("FP_DEMO_PROVIDER=true\n", encoding="utf-8")
+    subdir = tmp_path / "sub"
+    subdir.mkdir()
+    monkeypatch.chdir(subdir)
+    calls = _capture_gateway_call(monkeypatch)
+
+    assert demo.main() == 0
+
+    assert len(calls) == 1
+    assert calls[0][2] == tmp_path.resolve()
+    assert root_config.read_bytes() == demo_config.read_bytes()
+
+
+def test_demo_launcher_process_env_overrides_dotenv_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    demo_config, root = _prepare_demo_tree(tmp_path)
+    (tmp_path / ".env").write_text("FP_DEMO_PROVIDER=false\n", encoding="utf-8")
+    monkeypatch.setenv("FP_DEMO_PROVIDER", "true")
+    calls = _capture_gateway_call(monkeypatch)
+
+    assert demo.main() == 0
+
+    assert len(calls) == 1
+    assert calls[0][1]["FP_DEMO_PROVIDER"] == "true"
+    assert root.read_bytes() == demo_config.read_bytes()
+
+
+def test_demo_launcher_refuses_bom_with_false_opt_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _prepare_demo_tree(tmp_path)
+    root_config = tmp_path / "opencode.jsonc"
+    root_config.write_text("user config\n", encoding="utf-8")
+    (tmp_path / ".env").write_bytes(b"\xef\xbb\xbfFP_DEMO_PROVIDER=false\n")
+    calls = _capture_gateway_call(monkeypatch)
+
+    assert demo.main() == 1
+
+    assert calls == []
+    assert root_config.read_text(encoding="utf-8") == "user config\n"
+    assert list(tmp_path.glob("opencode.jsonc.normal-backup-*")) == []
+    assert "FP_DEMO_PROVIDER" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "env_bytes",
     [
         b"\xef\xbb\xbfFP_DEMO_PROVIDER=true\n",
         b"\tFP_DEMO_PROVIDER=true\n",
         b"fp_demo_provider=true\n",
+        b"FP_DEMO_PROVIDER=t\n",
     ],
-    ids=["utf8-bom", "tab-indented", "lowercase"],
+    ids=["utf8-bom", "tab-indented", "lowercase", "letter-t"],
 )
 def test_demo_launcher_honours_dotenv_syntax(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_bytes: bytes
@@ -517,8 +641,9 @@ def test_demo_launcher_honours_dotenv_syntax(
     assert demo.main() == 0
 
     assert len(calls) == 1
-    command, child_env = calls[0]
+    command, child_env, cwd = calls[0]
     assert command[1:] == ["-m", "freeproxy"]
+    assert cwd == tmp_path.resolve()
     assert child_env["FP_DEMO_PROVIDER"] == "true"
     assert child_env["FP_ALLOW_ANONYMOUS"] == "true"
     assert child_env["FP_ANONYMOUS_DAILY_REQUESTS"] == "5"
@@ -826,10 +951,67 @@ def test_demo_launchers_are_thin_wrappers() -> None:
         assert "opencode.demo.jsonc" not in script
     assert "pause" in cmd
     assert "failed with exit code" in cmd
-    assert "copy opencode.jsonc.normal-backup-N opencode.jsonc" in cmd
+    assert 'if exist "opencode.jsonc.normal-backup-*"' in cmd
+    assert "pick a backup by modification time" in cmd
+    assert "dir /o:-d opencode.jsonc.normal-backup-*" in cmd
+    assert "chosen-backup" in cmd
+    assert "if ls opencode.jsonc.normal-backup-*" in shell
+    assert "pick a backup by modification time" in shell
+    assert "ls -lt opencode.jsonc.normal-backup-*" in shell
+    assert "cp <chosen-backup> opencode.jsonc" in shell
+    assert "highest N" not in shell
 
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "opencode.jsonc.normal-backup-*" in gitignore
+
+
+def _bash_for_tests() -> str | None:
+    found = shutil.which("bash")
+    if found:
+        return found
+    fallback = Path(r"C:\Program Files\Git\bin\bash.exe")
+    return str(fallback) if fallback.is_file() else None
+
+
+def _run_shell_wrapper(tmp_path: Path, *, with_backup: bool) -> subprocess.CompletedProcess[str]:
+    bash = _bash_for_tests()
+    assert bash is not None
+    (tmp_path / "start-demo.sh").write_bytes((ROOT / "start-demo.sh").read_bytes())
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_bytes(b"#!/bin/sh\nexit 3\n")
+    fake_uv.chmod(0o755)
+    if with_backup:
+        (tmp_path / "opencode.jsonc.normal-backup-1").write_text("{}", encoding="utf-8")
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    return subprocess.run(
+        [bash, str(tmp_path / "start-demo.sh")],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.skipif(_bash_for_tests() is None, reason="bash is not available")
+@pytest.mark.parametrize("with_backup", [False, True], ids=["no-backup", "backup"])
+def test_demo_shell_launcher_prints_restore_hint_only_when_backup_exists(
+    tmp_path: Path, with_backup: bool
+) -> None:
+    result = _run_shell_wrapper(tmp_path, with_backup=with_backup)
+
+    assert result.returncode == 3
+    assert "Gateway stopped." not in result.stdout
+    assert "Demo gateway failed with exit code 3." in result.stderr
+    if with_backup:
+        assert "pick a backup by modification time" in result.stdout
+        assert "ls -lt opencode.jsonc.normal-backup-*" in result.stdout
+        assert "cp <chosen-backup> opencode.jsonc" in result.stdout
+    else:
+        assert "normal-backup" not in result.stdout
 
 
 def test_demo_only_restricts_gateway_to_demo_provider() -> None:

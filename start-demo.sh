@@ -12,12 +12,23 @@ set -eu
 cd "$(dirname "$0")"
 
 if command -v uv >/dev/null 2>&1; then
-    exec uv run freeproxy-demo
+    if uv run freeproxy-demo; then status=0; else status=$?; fi
+elif command -v python3 >/dev/null 2>&1; then
+    if python3 -m freeproxy.demo; then status=0; else status=$?; fi
+else
+    echo "Neither uv nor python3 was found. Install uv: https://docs.astral.sh/uv/" >&2
+    exit 1
 fi
 
-if command -v python3 >/dev/null 2>&1; then
-    exec python3 -m freeproxy.demo
+if [ "$status" -eq 0 ]; then
+    echo "Gateway stopped."
+else
+    echo "Demo gateway failed with exit code $status." >&2
 fi
-
-echo "Neither uv nor python3 was found. Install uv: https://docs.astral.sh/uv/" >&2
-exit 1
+if ls opencode.jsonc.normal-backup-* >/dev/null 2>&1; then
+    echo
+    echo "To restore your normal OpenCode config, pick a backup by modification time:"
+    echo "  ls -lt opencode.jsonc.normal-backup-*"
+    echo "  cp <chosen-backup> opencode.jsonc"
+fi
+exit "$status"

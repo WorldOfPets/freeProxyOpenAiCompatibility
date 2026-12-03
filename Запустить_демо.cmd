@@ -26,9 +26,12 @@ if "%FP_DEMO_EXIT%"=="0" (
 ) else (
     echo Demo gateway failed with exit code %FP_DEMO_EXIT%. 1>&2
 )
-echo.
-echo To restore your normal OpenCode config, copy the newest backup:
-echo   copy opencode.jsonc.normal-backup-N opencode.jsonc
+if exist "opencode.jsonc.normal-backup-*" (
+    echo.
+    echo To restore your normal OpenCode config, pick a backup by modification time:
+    echo   dir /o:-d opencode.jsonc.normal-backup-*
+    echo   copy ^<chosen-backup^> opencode.jsonc
+)
 echo.
 echo Press any key to close this window.
 pause >nul

@@ -1,9 +1,10 @@
 """Start FreeProxyAPI in demo mode from a FreeProxyAPI checkout.
 
-The launcher reads ``.env`` exactly like the gateway (python-dotenv, real
-environment wins), refuses when demo mode is explicitly not enabled, forces a
-loopback-only anonymous configuration for the child gateway, installs the demo
-OpenCode config and then runs ``python -m freeproxy`` in-process.
+The launcher reads the checkout's ``.env`` exactly like the gateway
+(python-dotenv, real environment wins), refuses when demo mode is explicitly
+not enabled, forces a loopback-only anonymous configuration for the child
+gateway, installs the demo OpenCode config and then runs
+``python -m freeproxy`` from the checkout root.
 """
 
 from __future__ import annotations
@@ -184,12 +185,12 @@ def main() -> int:
                 "Cannot read .env: it is not a regular file.",
                 "Move it away or replace it with a normal .env file.",
             )
-        env_values = _load_env()
+        env_values = _load_env(root / ".env")
         if _demo_is_disabled(env_values):
             print(
                 "Demo mode is disabled in .env: FP_DEMO_PROVIDER is set to something "
-                "other than 1/true/yes/on. Change or remove FP_DEMO_PROVIDER to use "
-                "this launcher.",
+                "other than 1/true/yes/on/t/y. Change or remove FP_DEMO_PROVIDER to "
+                "use this launcher.",
                 file=sys.stderr,
             )
             return 1
@@ -199,7 +200,7 @@ def main() -> int:
 
         child_env = dict(os.environ)
         child_env.update(FORCED_ENV)
-        return subprocess.call([sys.executable, "-m", "freeproxy"], env=child_env)
+        return subprocess.call([sys.executable, "-m", "freeproxy"], env=child_env, cwd=root)
     except KeyboardInterrupt:
         print("demo interrupted.", file=sys.stderr)
         return 130

@@ -578,9 +578,9 @@ def env_value(env: Mapping[str, str], name: str) -> str | None:
 
 
 def env_flag(env: Mapping[str, str], name: str) -> bool:
-    """Return True when ``name`` is set to 1/true/yes/on (case-insensitive)."""
+    """Return True for the same spellings as pydantic bools (case-insensitive)."""
     value = env_value(env, name)
-    return value is not None and value.strip().lower() in _TRUE_VALUES
+    return value is not None and value.strip().lower() in _BOOL_TRUE_VALUES
 
 
 def _provider_flag(value: object) -> bool:
