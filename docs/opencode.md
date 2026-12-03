@@ -213,7 +213,7 @@ opencode run --model freeproxy/coding "Напиши тест для rate limiter
 | Код, tool calling | `freeproxy/coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena |
 | Сложные рассуждения | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max |
 | Картинки | `freeproxy/vision` | Qwen 3.8 Max → GLM-5v |
-| Arena (экспериментально) | `freeproxy/arena-ai` | Arena → Qwen Max → DeepSeek Chat; tools не поддерживаются |
+| Arena (эксперим., local opt-in) | `freeproxy/arena-ai` | Arena → Qwen Max → DeepSeek Chat; tools не поддерживаются, Arena выключена по умолчанию |
 | GigaChat (Сбер) | `freeproxy/giga-ultra` | GigaChat 3 Ultra (есть также `giga-3-pro`, `giga-2`) |
 | Конкретный провайдер | `freeproxy/glm` и т.п. | без fallback |
 | Демо без входа | `freeproxy-demo/pollinations-demo` | Pollinations Classic, только при `FP_DEMO_PROVIDER=true` |
@@ -264,13 +264,18 @@ upstream: без токенов или ключей шлюз не может п�
 
 В OpenCode у моделей выставлено `capabilities.tools: true`, кроме `arena-ai`:
 у неё `tools: false`, потому что Arena не поддерживает нативный tool calling.
+Arena выключена по умолчанию; чтобы использовать `arena-ai`, включите её
+локально через `config/providers.local.json` (см.
+[providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in)).
+Пока Arena выключена, `arena-ai` уходит в Qwen Max → DeepSeek Chat.
 Для агентных задач используйте `coding`, а не `arena-ai`. Если модель начинает
 «ломать» JSON tool call, попробуйте `coding` или конкретный
 `qwen-plus`/`deepseek-chat`, а не `auto`.
 
-Если в `auto`/`fast`/`coding` запрос с `tools` доходит до последнего кандидата
-Arena, tool calling может деградировать: у Arena `supports_tools: false`. Для
-агентных задач используйте `coding` с доступными основными провайдерами.
+При запросах с `tools` шлюз пропускает провайдеров с `supports_tools: false`
+(Arena), поэтому `auto`/`fast`/`coding` не уходят в Arena и tool calling не
+деградирует на последнем кандидате. Если tool-capable провайдеров нет, шлюз
+возвращает `503 provider_unavailable`.
 
 ## 7. Streaming и reasoning
 

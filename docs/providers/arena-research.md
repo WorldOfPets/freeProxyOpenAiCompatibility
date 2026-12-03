@@ -297,8 +297,10 @@ issue:
   `upstream_rate_limited`, `captcha_failed`, `upstream_error`,
   `upstream_unavailable`.
 - **Конфиг и alias'ы.** В текущих `config/providers.json` и
-  `config/providers.docker.json` провайдер `arena` включён (`enabled: true`),
-  default — `gemini-3.8-flash-high`. Alias `arena-ai`:
+  `config/providers.docker.json` провайдер `arena` выключен
+  (`enabled: false`); локальный opt-in — через
+  `config/providers.local.json`. Default — `gemini-3.8-flash-high`. Alias
+  `arena-ai`:
   `arena/gemini-3.8-flash-high` → `qwen/qwen3.7-max` →
   `deepseek/deepseek-chat` (fallback до первого байта ответа). Arena также
   стоит последним кандидатом в `auto`, `fast` и `coding`; в `reasoning` и

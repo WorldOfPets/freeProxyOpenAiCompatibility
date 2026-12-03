@@ -47,7 +47,9 @@ uv run freeproxy-auth login all
 `login all` включает DeepSeek, Qwen, GLM и Arena. Для Arena нужны только
 cookies `arena-auth-prod-v1.0`/`.1`; токена в `localStorage` нет. Cloudflare/
 reCAPTCHA проходится вручную в открытом окне; после входа отправьте тестовое
-сообщение и нажмите Enter в терминале. Подробности:
+сообщение и нажмите Enter в терминале. При `login all --headless` Arena
+пропускается: для Cloudflare/reCAPTCHA нужен видимый Chrome (одиночный
+`login arena --headless` не блокируется). Подробности:
 [providers/arena-experimental.md](providers/arena-experimental.md).
 
 Что происходит:

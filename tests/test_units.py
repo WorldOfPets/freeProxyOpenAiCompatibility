@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -106,6 +107,7 @@ def test_default_provider_config_is_native_and_valid():
             "arena",
         }
         assert all(provider.base_url.endswith(".native") for provider in native_providers)
+        assert config.provider_map["arena"].enabled is False
         demo = config.provider_map["pollinations"]
         assert demo.demo and not demo.enabled and demo.auth_mode == "none"
         assert set(config.aliases) == {
@@ -144,7 +146,18 @@ def test_default_provider_config_is_native_and_valid():
         ]
 
 
-def test_arena_ai_alias_falls_back_to_qwen_and_deepseek():
+def _runtimes(config):
+    return {
+        provider.id: SimpleNamespace(
+            id=provider.id,
+            config=provider,
+            advertised_models=provider.models,
+        )
+        for provider in config.providers
+    }
+
+
+def test_arena_ai_alias_skips_disabled_arena_by_default():
     expected = [
         "arena/gemini-3.8-flash-high",
         "qwen/qwen3.7-max",
@@ -152,17 +165,38 @@ def test_arena_ai_alias_falls_back_to_qwen_and_deepseek():
     ]
     for path in ("config/providers.json", "config/providers.docker.json"):
         config = load_proxy_config(path, env={})
+        assert config.provider_map["arena"].enabled is False
         assert config.aliases["arena-ai"] == expected
 
-        runtimes = {
-            provider.id: SimpleNamespace(
-                id=provider.id,
-                config=provider,
-                advertised_models=provider.models,
-            )
-            for provider in config.providers
-        }
-        router = ModelRouter(config, runtimes)
+        router = ModelRouter(config, _runtimes(config))
+        targets = router.resolve("arena-ai")
+        assert [(target.provider_id, target.model) for target in targets] == [
+            ("qwen", "qwen3.7-max"),
+            ("deepseek", "deepseek-chat"),
+        ]
+
+        by_id = {model["id"]: model for model in router.available_models()}
+        assert by_id["arena-ai"]["routing"] == expected[1:]
+
+
+def test_arena_ai_alias_resolves_when_locally_enabled(tmp_path):
+    expected = [
+        "arena/gemini-3.8-flash-high",
+        "qwen/qwen3.7-max",
+        "deepseek/deepseek-chat",
+    ]
+    root = Path(__file__).resolve().parents[1]
+    for path in ("config/providers.json", "config/providers.docker.json"):
+        data = json.loads((root / path).read_text(encoding="utf-8"))
+        for provider in data["providers"]:
+            if provider["id"] == "arena":
+                provider["enabled"] = True
+        local = tmp_path / path.replace("/", "_")
+        local.write_text(json.dumps(data), encoding="utf-8")
+
+        config = load_proxy_config(local, env={})
+        assert config.provider_map["arena"].enabled is True
+        router = ModelRouter(config, _runtimes(config))
         targets = router.resolve("arena-ai")
         assert [(target.provider_id, target.model) for target in targets] == [
             ("arena", "gemini-3.8-flash-high"),

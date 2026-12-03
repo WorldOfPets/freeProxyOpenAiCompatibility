@@ -75,6 +75,7 @@ def test_opencode_create_if_absent(home: Path, capsys: pytest.CaptureFixture[str
     assert models["auto"]["name"] == "Auto (GLM → Qwen → DeepSeek → Arena)"
     assert models["fast"]["name"] == "Fast (GLM Flash → Qwen Plus → DeepSeek → Arena)"
     assert models["coding"]["name"] == "Coding (Qwen Plus → GLM → DeepSeek → Arena)"
+    assert models["arena-ai"]["name"] == ("Arena AI (opt-in; enable Arena in providers.local.json)")
     assert models["arena-ai"]["modelID"] == "arena-ai"
     assert models["arena-ai"]["capabilities"]["tools"] is False
     assert "created" in capsys.readouterr().out

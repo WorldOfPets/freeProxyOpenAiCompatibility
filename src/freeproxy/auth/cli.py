@@ -33,9 +33,18 @@ def _paths(args: argparse.Namespace) -> AuthPaths:
     )
 
 
-def _login_providers(provider: str) -> tuple[str, ...]:
-    """Return providers for `login <provider>`; `all` includes every store provider."""
-    return AuthPaths.providers() if provider == "all" else (provider,)
+def _login_providers(provider: str, *, headless: bool = False) -> tuple[str, ...]:
+    """Return providers for `login <provider>`.
+
+    ``all`` includes every store provider, but skips Arena in headless mode:
+    a visible Chrome is required for the Cloudflare/reCAPTCHA challenge.
+    """
+    if provider != "all":
+        return (provider,)
+    providers = AuthPaths.providers()
+    if headless:
+        return tuple(item for item in providers if item != "arena")
+    return providers
 
 
 def _read_line() -> str:
@@ -253,7 +262,12 @@ async def _run(args: argparse.Namespace) -> int:
         return 1 if outcome.errors else 0
 
     if args.command == "login":
-        providers = _login_providers(args.provider)
+        providers = _login_providers(args.provider, headless=args.headless)
+        if args.provider == "all" and args.headless and "arena" not in providers:
+            print(
+                "[arena] Пропущено в headless-режиме: требуется видимый Chrome "
+                "для Cloudflare/reCAPTCHA."
+            )
         failures = 0
         for provider in providers:
             try:

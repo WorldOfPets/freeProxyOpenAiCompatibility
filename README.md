@@ -35,7 +35,9 @@ GigaChat. Все провайдеры работают **внутри одног
   `deepseek/...`, `giga/...`, `arena/...`.
 - Alias'ы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
   провайдерами до первого байта ответа; `arena-ai` — fallback-цепочка
-  Arena → Qwen Max → DeepSeek Chat (ToS/аккаунт risk).
+  Arena → Qwen Max → DeepSeek Chat (ToS/аккаунт risk). Arena выключена по
+  умолчанию и включается только локальным opt-in; при запросах с `tools`
+  провайдеры с `supports_tools: false` пропускаются.
 - Аутентификация клиентов по API-ключу (`Bearer` или `X-API-Key`).
 - Лимиты: общий RPM, RPM на клиента, суточная квота, RPM/сутки и concurrency
   на каждого провайдера, очередь и circuit breaker.
@@ -131,7 +133,8 @@ CLI откроет обычный Chrome (без automation-флагов Playwri
 Qwen, GLM и Arena. Войдите в аккаунт, при необходимости пройдите слайдер Access
 Verification вручную, отправьте тестовое сообщение и **вернитесь в терминал —
 нажмите Enter** как подтверждение авторизации. Для Arena нужен ручной проход
-Cloudflare/reCAPTCHA и тестовое сообщение в чате. Только после этого CLI
+Cloudflare/reCAPTCHA и тестовое сообщение в чате; `login all --headless`
+пропускает Arena, потому что для проверки нужен видимый Chrome. Только после этого CLI
 забирает креденшелы (токен, cookies, заголовки). Подробно:
 [docs/auth.md](docs/auth.md).
 
@@ -424,6 +427,12 @@ Alias'ы из `config/providers.json`:
 | `vision` | Qwen 3.8 Max → GLM-5v | изображения |
 | `arena-ai` | Arena → Qwen Max → DeepSeek Chat | экспериментальный Arena; ToS и риск блокировки аккаунта |
 
+Arena по умолчанию выключена: пока она не включена в
+`config/providers.local.json`, alias `arena-ai` сразу уходит в Qwen/DeepSeek.
+Запросы с `tools` никогда не маршрутизируются в провайдеров с
+`supports_tools: false` (Arena), даже если они включены. Локальный opt-in
+описан в [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md#локальный-opt-in).
+
 Любую модель можно вызвать и напрямую: `"model": "qwen/qwen3.7-max"`.
 Заголовок `X-FreeProxy-Provider: qwen` принудительно сужает alias до одного
 провайдера.
@@ -671,7 +680,7 @@ print(response.choices[0].message.content)
 | `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
 | `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа |
 | `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
-| `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна (`false` — пройти Cloudflare/reCAPTCHA вручную) |
+| `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
 | `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; значение из `.env` применяется к gateway и важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
 | `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для встроенного GLM captcha |
 | `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для встроенного GLM captcha |

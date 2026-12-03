@@ -63,7 +63,7 @@ def _config(ctx: SetupContext) -> dict[str, Any]:
         ),
         "vision": _model("Vision (Qwen VL → GLM V)", "vision", vision=True),
         "arena-ai": _model(
-            "Arena AI (Gemini 3.8 Flash → Qwen → DeepSeek)",
+            "Arena AI (opt-in; enable Arena in providers.local.json)",
             "arena-ai",
             tools=False,
         ),

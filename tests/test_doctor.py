@@ -433,6 +433,36 @@ def test_giga_disabled_without_credentials_is_not_configured_ok(tmp_path: Path) 
     )
 
 
+def test_arena_enabled_headless_warns(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_ARENA_HEADLESS": "true"})
+    _write_providers(tmp_path, native="arena")
+
+    findings = _run(tmp_path)
+    warnings = _messages(findings, WARN)
+
+    assert "Arena provider is enabled in headless mode" in warnings
+    assert "Cloudflare/reCAPTCHA may block requests" in warnings
+    assert "FP_ARENA_HEADLESS=false" in warnings
+
+
+def test_arena_enabled_with_visible_browser_does_not_warn(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_ARENA_HEADLESS": "false"})
+    _write_providers(tmp_path, native="arena")
+
+    findings = _run(tmp_path)
+
+    assert "Arena provider is enabled in headless mode" not in _messages(findings)
+
+
+def test_arena_disabled_does_not_warn_about_headless(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_ARENA_HEADLESS": "true"})
+    _write_providers(tmp_path, native="arena", enabled=False)
+
+    findings = _run(tmp_path)
+
+    assert "headless mode" not in _messages(findings)
+
+
 def test_fp_giga_auth_key_with_ca_has_no_gigachat_warn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

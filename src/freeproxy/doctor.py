@@ -926,6 +926,23 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
                 )
             )
 
+    if any(provider.enabled and provider.native == "arena" for provider in config.providers):
+        if ctx.settings is not None:
+            arena_headless = ctx.settings.arena_headless
+        else:
+            arena_headless = _flag(ctx.raw.get("FP_ARENA_HEADLESS"), default=True)
+        if arena_headless:
+            findings.append(
+                Finding(
+                    WARN,
+                    "providers",
+                    "Arena provider is enabled in headless mode; Cloudflare/reCAPTCHA may "
+                    "block requests, and health checks only verify cookies.",
+                    "Set FP_ARENA_HEADLESS=false to run a visible Chrome and pass the "
+                    "challenge manually, or disable Arena in the providers config.",
+                )
+            )
+
     if default_alias not in config.aliases:
         findings.append(
             Finding(

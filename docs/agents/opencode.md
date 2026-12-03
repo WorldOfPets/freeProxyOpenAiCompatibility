@@ -56,7 +56,7 @@ CLI записывает `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запас�
           "limit": { "context": 128000, "output": 8192 }
         },
         "arena-ai": {
-          "name": "Arena AI (Gemini 3.8 Flash → Qwen → DeepSeek)",
+          "name": "Arena AI (opt-in; enable Arena in providers.local.json)",
           "modelID": "arena-ai",
           "capabilities": {
             "tools": false,
@@ -81,7 +81,7 @@ CLI записывает `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запас�
 | `coding` | `coding` | текстовый ввод; `reasoningField` |
 | `reasoning` | `reasoning` | возможность reasoning; `reasoningField`, `requireReasoning` |
 | `vision` | `vision` | `input: ["text", "image"]` |
-| `arena-ai` | `arena-ai` | `tools: false` (Arena experimental, ToS risk) |
+| `arena-ai` | `arena-ai` | `tools: false` (Arena experimental, opt-in, ToS risk) |
 
 Чтобы увидеть полный блок до записи, выполните
 `uv run freeproxy-setup --agent opencode --print`.

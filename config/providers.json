@@ -135,7 +135,7 @@
       "auth_required": false,
       "native": "arena",
       "prefix": "arena",
-      "enabled": true,
+      "enabled": false,
       "models": [
         "Max",
         "amazon-web-search-agent",

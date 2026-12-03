@@ -9,7 +9,7 @@ Node.js и Go в runtime не нужны.
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
-| Arena.ai (эксперим.) | браузер Playwright + cookies | — | `freeproxy-auth login arena`; в текущем конфиге включён, нарушает ToS |
+| Arena.ai (эксперим.) | браузер Playwright + cookies | — | `freeproxy-auth login arena`; выключен по умолчанию, локальный opt-in, нарушает ToS |
 | Pollinations Classic | обычный HTTP-провайдер, OpenAI-compatible | — | **только opt-in**: `FP_DEMO_PROVIDER=true`, без ключа; локальный лимит 60/мин, 1000/день |
 
 ## Быстрый старт
@@ -405,9 +405,12 @@ OpenAI-совместимым телом; `401` upstream не даёт утеч�
 Arena.ai — платформа сравнения и рейтинга моделей, а не официальный
 inference-провайдер. В upstream-проекте решение по issue #14 — `not planned`:
 ToS запрещают автоматизированный доступ. В этом форке добавлен экспериментальный
-браузерный провайдер `native: "arena"`: он управляется флагом `enabled` и в
-текущем `config/providers.json` включён. Upstream-проект не добавляет его
-из-за ToS.
+браузерный провайдер `native: "arena"`, но в `config/providers.json` и
+`config/providers.docker.json` он **выключен по умолчанию**
+(`"enabled": false`), поэтому репозиторий остаётся safe-by-default.
+Локальный opt-in — через gitignored `config/providers.local.json`
+(`FP_PROVIDERS_FILE`); подробности в
+[providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in).
 
 - [providers/arena-experimental.md](providers/arena-experimental.md) — запуск,
   ограничения и предупреждение о ToS.

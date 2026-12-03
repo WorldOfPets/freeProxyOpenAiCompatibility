@@ -22,6 +22,16 @@ def test_login_all_matches_store_and_specs():
     assert set(providers) == set(SPECS)
 
 
+def test_login_all_skips_arena_in_headless_mode():
+    providers = _login_providers("all", headless=True)
+    assert providers == ("deepseek", "qwen", "glm")
+    assert "arena" not in providers
+
+
+def test_single_arena_login_is_not_skipped_in_headless_mode():
+    assert _login_providers("arena", headless=True) == ("arena",)
+
+
 @pytest.mark.parametrize("provider", ["deepseek", "qwen", "glm", "arena"])
 def test_specs_are_complete(provider: str):
     spec = SPECS[provider]

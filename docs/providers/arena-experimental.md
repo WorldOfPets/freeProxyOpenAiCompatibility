@@ -22,11 +22,35 @@
   разбирается как поток Vercel AI SDK (`a0:`, `ag:`, `ad:`);
 - список моделей берётся из `GET /nextjs-api/model-catalog`.
 
-В этом репозитории провайдер **включён** в `config/providers.json` и
-`config/providers.docker.json` (`"enabled": true`), default-модель —
-`arena/gemini-3.8-flash-high`, в конфиге и статическом fallback 25 моделей.
-Это осознанный opt-in текущего форка. Для дистрибутива или публикации
-провайдер следует поставлять с `"enabled": false`.
+В этом репозитории провайдер **выключен по умолчанию** (`"enabled": false`)
+в `config/providers.json` и `config/providers.docker.json`: репозиторий
+остаётся safe-by-default. Для локального использования включите его через
+gitignored `config/providers.local.json` (см. «Локальный opt-in»).
+Default-модель — `arena/gemini-3.8-flash-high`, в конфиге и статическом
+fallback 25 моделей.
+
+## Локальный opt-in
+
+Arena не включается в общих конфигах. Чтобы использовать её только на своей
+машине:
+
+```bash
+cp config/providers.json config/providers.local.json
+```
+
+В `config/providers.local.json` поставьте `"enabled": true` у провайдера
+`arena`; остальные провайдеры не меняйте. Затем добавьте в `.env`:
+
+```bash
+FP_PROVIDERS_FILE=config/providers.local.json
+FP_ARENA_HEADLESS=false
+```
+
+`config/providers.local.json` уже в `.gitignore` и не должен попадать в
+коммиты. `FP_ARENA_HEADLESS=false` открывает видимое окно Chrome: это нужно
+для ручного прохода Cloudflare/reCAPTCHA при `login arena` и при запросах.
+Headless можно вернуть вручную, но тогда Cloudflare может блокировать
+запросы; `freeproxy-doctor` предупредит об этом.
 
 ## Настройка
 
@@ -47,7 +71,8 @@
    сообщение и нажмите Enter в терминале. CLI сохранит cookies
    `arena-auth-prod-v1.*`.
 
-3. Проверьте, что провайдер включён в `config/providers.json`:
+3. Убедитесь, что провайдер включён в вашем локальном
+   `config/providers.local.json` (а `FP_PROVIDERS_FILE` указывает на него):
 
    ```json
    {
@@ -83,8 +108,8 @@
 Короткий alias `arena-ai` — fallback-цепочка
 `arena/gemini-3.8-flash-high` → `qwen/qwen3.7-max` → `deepseek/deepseek-chat`:
 при сбое Arena до первого байта ответа запрос уходит на Qwen, затем на
-DeepSeek. Alias можно выбрать в OpenCode (`freeproxy/arena-ai`) или передать
-напрямую:
+DeepSeek. Пока Arena выключена, alias сразу начинает с Qwen. Alias можно
+выбрать в OpenCode (`freeproxy/arena-ai`) или передать напрямую:
 
 ```json
 {
@@ -95,12 +120,12 @@ DeepSeek. Alias можно выбрать в OpenCode (`freeproxy/arena-ai`) и�
 
 ## Проверка
 
-Arena должна быть включена в `config/providers.json` (`"enabled": true`),
-иначе checker покажет `SKIP arena: disabled`.
+Arena должна быть включена в активном конфиге (`FP_PROVIDERS_FILE`; локально —
+`config/providers.local.json`), иначе checker покажет `SKIP arena: disabled`.
 
 ```bash
 uv run freeproxy-auth status
-uv run python scripts/check_upstreams.py --config config/providers.json
+uv run python scripts/check_upstreams.py --config config/providers.local.json
 ```
 
 `freeproxy-auth status` показывает `arena: ok, session cookies=True`, а
@@ -113,10 +138,12 @@ checker проверяет cookies (точное имя `arena-auth-prod-v1` и�
 - **ToS и аккаунт.** Автоматизированный доступ запрещён условиями Arena;
   возможна блокировка аккаунта. Остаточный риск — высокий, подробнее:
   [оценка риска](arena-research.md#оценка-риска-для-аккаунтов).
-- **Headless и Cloudflare.** `FP_ARENA_HEADLESS` по умолчанию `true`; в
-  headless-режиме Cloudflare может отдавать `Just a moment...`, а
-  `grecaptcha` — `undefined`. Для ручного прохождения проверки запускайте шлюз
-  с `FP_ARENA_HEADLESS=false`; автоматического обхода captcha нет.
+- **Headless и Cloudflare.** В `.env.example` `FP_ARENA_HEADLESS=false`; если
+  переменная не задана, настройки используют `true`. В headless-режиме
+  Cloudflare может отдавать `Just a moment...`, а `grecaptcha` —
+  `undefined`. Для ручного прохождения проверки запускайте шлюз с
+  `FP_ARENA_HEADLESS=false`; автоматического обхода captcha нет.
+  `freeproxy-doctor` предупреждает, если Arena включена при headless.
 - **Нет нативных tools.** `tools` и `tool_choice` не поддерживаются; модель
   получает только текстовое описание инструментов и не обязана отвечать
   JSON-вызовом.
@@ -144,7 +171,7 @@ checker проверяет cookies (точное имя `arena-auth-prod-v1` и�
 ## Отключение и очистка
 
 ```bash
-# В config/providers.json: "enabled": false
+# В config/providers.local.json: "enabled": false (или удалите локальный файл)
 uv run freeproxy-auth clear --provider arena --yes
 ```
 

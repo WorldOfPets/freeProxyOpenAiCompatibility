@@ -156,7 +156,7 @@
           "limit": { "context": 128000, "output": 8192 }
         },
         "arena-ai": {
-          "name": "Arena AI (Gemini 3.8 Flash → Qwen → DeepSeek)",
+          "name": "Arena AI (opt-in; enable Arena in providers.local.json)",
           "modelID": "arena-ai",
           "capabilities": {
             "tools": false,
