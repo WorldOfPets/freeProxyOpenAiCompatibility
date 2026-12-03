@@ -27,7 +27,14 @@ from dotenv import dotenv_values
 from pydantic import ValidationError
 
 from .auth.store import AuthStoreError, TokenStore
-from .config import ConfigurationError, Settings, load_proxy_config, resolve_auth_store_path
+from .config import (
+    ConfigurationError,
+    Settings,
+    is_loopback_host,
+    is_placeholder_key,
+    load_proxy_config,
+    resolve_auth_store_path,
+)
 
 Level = Literal["ok", "warn", "error"]
 
@@ -38,16 +45,6 @@ ERROR: Level = "error"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 PROVIDERS = ("glm", "qwen", "deepseek")
-PLACEHOLDER_PREFIXES = (
-    "replace-with",
-    "replace_with",
-    "replaceme",
-    "changeme",
-    "change-me",
-    "your-",
-    "your_",
-    "<",
-)
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _FALSE_VALUES = {"0", "false", "no", "off"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -362,15 +359,19 @@ def _raw_keys(raw: dict[str, str]) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
-def _is_placeholder(value: str) -> bool:
-    lowered = value.strip().lower()
-    return any(lowered.startswith(prefix) for prefix in PLACEHOLDER_PREFIXES)
-
-
-def _client_auth_findings(raw: dict[str, str], settings: Settings | None) -> list[Finding]:
+def _client_auth_findings(
+    raw: dict[str, str],
+    settings: Settings | None,
+    *,
+    host: str = DEFAULT_HOST,
+) -> list[Finding]:
     findings: list[Finding] = []
     keys = _raw_keys(raw)
     unique = list(dict.fromkeys(keys))
+    remote_bind = not is_loopback_host(host)
+    anonymous = (
+        settings.allow_anonymous if settings is not None else _flag(raw.get("FP_ALLOW_ANONYMOUS"))
+    )
 
     if not keys:
         findings.append(
@@ -392,15 +393,39 @@ def _client_auth_findings(raw: dict[str, str], settings: Settings | None) -> lis
             )
         )
         for index, key in enumerate(keys, start=1):
-            if _is_placeholder(key):
-                findings.append(
-                    Finding(
-                        WARN,
-                        "client-auth",
-                        f"Client API key #{index} looks like a placeholder (length {len(key)}).",
-                        "Replace it with a generated random key and restart freeproxy.",
+            if is_placeholder_key(key):
+                if anonymous:
+                    findings.append(
+                        Finding(
+                            WARN,
+                            "client-auth",
+                            f"Client API key #{index} is a public placeholder, but "
+                            "anonymous access is enabled anyway.",
+                            "Replace it with a generated random key and restart freeproxy.",
+                        )
                     )
-                )
+                elif remote_bind:
+                    findings.append(
+                        Finding(
+                            ERROR,
+                            "client-auth",
+                            f"Client API key #{index} is a public placeholder, but "
+                            f"FP_HOST={host} exposes the gateway beyond loopback.",
+                            "Replace it with a generated random key and restart freeproxy; "
+                            "never publish a placeholder as the client key.",
+                        )
+                    )
+                else:
+                    findings.append(
+                        Finding(
+                            ERROR,
+                            "client-auth",
+                            f"Client API key #{index} is a public placeholder; anyone who "
+                            "knows it can authenticate.",
+                            "Replace it with a generated random key and restart freeproxy; "
+                            "run `uv run freeproxy-up` to replace it automatically.",
+                        )
+                    )
             if len(key) < 16:
                 findings.append(
                     Finding(
@@ -421,9 +446,6 @@ def _client_auth_findings(raw: dict[str, str], settings: Settings | None) -> lis
                 )
             )
 
-    anonymous = (
-        settings.allow_anonymous if settings is not None else _flag(raw.get("FP_ALLOW_ANONYMOUS"))
-    )
     if anonymous:
         findings.append(
             Finding(
@@ -1128,7 +1150,7 @@ def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list
     settings, settings_findings = _load_settings(env_file, env_error)
     findings.extend(settings_findings)
 
-    findings.extend(_client_auth_findings(raw, settings))
+    findings.extend(_client_auth_findings(raw, settings, host=host))
 
     store_path = settings.auth_store_path if settings is not None else resolve_auth_store_path(raw)
     ctx = _Context(

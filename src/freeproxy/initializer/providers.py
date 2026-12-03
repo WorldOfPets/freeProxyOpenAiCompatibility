@@ -1,0 +1,117 @@
+"""Stage 3: выбор и авторизация провайдеров.
+
+Browser-assisted providers (DeepSeek, Qwen, GLM) are authorized through the
+existing :mod:`freeproxy.auth` CLI - the wizard never drives the browser or the
+captcha itself. GigaChat (Sber) has no browser login; it is configured through
+``GIGA_*`` environment variables, so here it is only reported as configured /
+not configured with a short hint.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..auth import cli as auth_cli
+from ..auth.store import AuthStoreError, TokenStore
+from ..config import resolve_auth_store_path
+from .envfile import giga_configured
+
+PROVIDER_LABELS = {
+    "deepseek": "DeepSeek",
+    "qwen": "Qwen",
+    "glm": "GLM (Zhipu)",
+    "giga": "GigaChat (Sber)",
+}
+# Providers that support browser-assisted `freeproxy-auth login`.
+AUTH_PROVIDERS = ("deepseek", "qwen", "glm")
+# All providers the gateway can serve, in display order.
+ALL_PROVIDERS = ("deepseek", "qwen", "glm", "giga")
+
+GIGA_HINT = (
+    "GigaChat не входит через браузер: задайте GIGA_AUTH_KEY или "
+    "GIGA_CLIENT_ID + GIGA_CLIENT_SECRET в .env (и GIGA_CA_BUNDLE для TLS)."
+)
+
+
+@dataclass
+class ProviderStatus:
+    """Redacted provider status (never contains a token value)."""
+
+    name: str
+    label: str
+    configured: bool
+    detail: str
+
+
+def store_path(cwd: Path, raw: dict[str, str]) -> Path:
+    resolved = resolve_auth_store_path(raw)
+    return resolved if resolved.is_absolute() else cwd / resolved
+
+
+def _load_store_status(store: TokenStore) -> dict[str, dict[str, object]]:
+    try:
+        return store.status()
+    except (AuthStoreError, OSError):
+        return {}
+
+
+def provider_statuses(cwd: Path, raw: dict[str, str]) -> list[ProviderStatus]:
+    """Return per-provider status for the four supported upstreams."""
+    store = TokenStore(store_path(cwd, raw))
+    status = _load_store_status(store)
+    result: list[ProviderStatus] = []
+    for name in ALL_PROVIDERS:
+        label = PROVIDER_LABELS[name]
+        if name == "giga":
+            configured = giga_configured(raw)
+            detail = (
+                "учётные данные GigaChat заданы в .env"
+                if configured
+                else "нет креденшелов GigaChat (настраивается вручную в .env)"
+            )
+            result.append(ProviderStatus(name, label, configured, detail))
+            continue
+        state = status.get(name, {})
+        configured = bool(state.get("configured")) and not bool(state.get("expired"))
+        if state.get("configured") and state.get("expired"):
+            detail = "токен истёк — нужен повторный вход"
+        elif configured:
+            length = state.get("token_length", 0)
+            detail = f"токен есть ({length} символов)"
+        else:
+            detail = "токена нет — нужен вход в браузере"
+        result.append(ProviderStatus(name, label, configured, detail))
+    return result
+
+
+def configured_providers(cwd: Path, raw: dict[str, str]) -> list[str]:
+    return [item.name for item in provider_statuses(cwd, raw) if item.configured]
+
+
+def run_auth_login(provider: str, *, store: Path | None = None) -> int:
+    """Delegate a browser login to ``freeproxy-auth`` and return its exit code.
+
+    The auth CLI opens a normal browser and waits for the user to confirm; the
+    wizard never bypasses captcha or automation checks. Any ``SystemExit`` the
+    CLI raises is normalised into an integer status code.
+    """
+    if provider not in AUTH_PROVIDERS:
+        raise ValueError(f"provider {provider!r} does not support browser login")
+    # ``--store`` is a global option, so it must precede the ``login`` subcommand.
+    argv: list[str] = []
+    if store is not None:
+        argv.extend(["--store", str(store)])
+    argv.extend(["login", provider])
+    try:
+        auth_cli.main(argv)
+    except SystemExit as exc:  # the CLI ends via SystemExit
+        code = exc.code
+        if isinstance(code, int):
+            return code
+        return 0 if code is None else 1
+    return 0
+
+
+def giga_hint() -> str:
+    return GIGA_HINT
