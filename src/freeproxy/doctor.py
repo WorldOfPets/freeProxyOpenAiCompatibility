@@ -99,7 +99,9 @@ def _chrome_candidates(
         if candidate not in candidates:
             candidates.append(candidate)
 
-    override = (env.get("FP_AUTH_CHROME_PATH") or env.get("CHROME_PATH") or "").strip()
+    override = (env.get("FP_AUTH_CHROME_PATH") or "").strip() or (
+        env.get("CHROME_PATH") or ""
+    ).strip()
     if override:
         add(override)
     if platform.startswith("darwin"):
@@ -809,7 +811,7 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     chromium_dirs = sorted(cache_dir.glob("chromium-*")) if cache_dir.is_dir() else []
     chrome_candidates = _chrome_candidates(env=raw)
     chrome_path = next((path for path in chrome_candidates if path.is_file()), None)
-    channel = (raw.get("FP_AUTH_BROWSER_CHANNEL") or "chrome").strip().lower()
+    channel = (raw.get("FP_AUTH_BROWSER_CHANNEL") or "").strip().lower() or "chrome"
 
     if channel == "chrome":
         if chrome_path is not None:
@@ -817,7 +819,7 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                 Finding(
                     OK,
                     "browser",
-                    f"Browser channel=chrome; Google Chrome found at {chrome_path}.",
+                    f"Browser channel=chrome; Chrome-compatible browser found at {chrome_path}.",
                 )
             )
         elif chromium_dirs:

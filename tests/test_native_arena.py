@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
+import freeproxy.native.arena as arena_module
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig, load_proxy_config
 from freeproxy.native.arena import (
@@ -281,6 +282,50 @@ async def test_arena_catalog_negative_caches_failures():
         await catalog.aclose()
 
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_arena_catalog_retries_after_negative_cache_expires(monkeypatch):
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(503, text="catalog unavailable")
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "arena": "text",
+                    "models": [{"id": "uuid-1", "publicName": "model-one"}],
+                }
+            ],
+        )
+
+    clock = [1000.0]
+    monkeypatch.setattr(arena_module.time, "monotonic", lambda: clock[0])
+    catalog = ArenaCatalog(transport=httpx.MockTransport(handler), ttl_seconds=60.0)
+    try:
+        assert await catalog.models() is None
+        assert len(calls) == 1
+
+        # Inside the negative-cache window the catalog is not fetched again.
+        assert await catalog.models() is None
+        assert len(calls) == 1
+
+        clock[0] += arena_module.MODEL_FAILURE_TTL_SECONDS + 1
+        models = await catalog.models()
+        assert models is not None
+        assert models[0].name == "model-one"
+        assert len(calls) == 2
+        assert catalog._failure_until == 0.0
+
+        # The successful catalog is cached normally afterwards.
+        clock[0] += 1
+        assert await catalog.models() is not None
+        assert len(calls) == 2
+    finally:
+        await catalog.aclose()
 
 
 @pytest.mark.asyncio

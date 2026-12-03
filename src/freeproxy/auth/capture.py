@@ -233,11 +233,16 @@ def _find_browser(channel: str, override: str | None = None) -> str | None:
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         ]
     elif sys.platform == "darwin":
-        candidates = [
+        chrome_compatible = [
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         ]
+        chromium = ["/Applications/Chromium.app/Contents/MacOS/Chromium"]
+        candidates = (
+            chromium + chrome_compatible
+            if channel.lower() == "chromium"
+            else chrome_compatible + chromium
+        )
     else:
         candidates = []
     for candidate in candidates:

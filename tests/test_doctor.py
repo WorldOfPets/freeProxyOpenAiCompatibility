@@ -396,6 +396,22 @@ def test_chrome_path_env_override_comes_first() -> None:
     assert doctor._chrome_candidates("linux", {"CHROME_PATH": override})[0] == Path(override)
 
 
+def test_blank_specific_chrome_override_does_not_hide_generic() -> None:
+    candidates = doctor._chrome_candidates(
+        "linux", {"FP_AUTH_CHROME_PATH": "   ", "CHROME_PATH": "/generic/chrome"}
+    )
+
+    assert candidates[0] == Path("/generic/chrome")
+
+
+def test_chrome_candidates_deduplicate_override_and_platform_path() -> None:
+    chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+    candidates = doctor._chrome_candidates("darwin", {"FP_AUTH_CHROME_PATH": chrome})
+
+    assert candidates.count(Path(chrome)) == 1
+
+
 def test_giga_enabled_without_credentials_warns_about_giga_env(
     tmp_path: Path,
 ) -> None:
@@ -668,6 +684,9 @@ def test_chrome_channel_missing_warns_about_fallback(
     warnings = _messages(findings, WARN)
     assert "falls back to bundled Chromium" in warnings
     assert str(cache / "chromium-1234") in warnings
+    hints = "\n".join(item.hint or "" for item in findings)
+    assert "FP_AUTH_BROWSER_CHANNEL=chromium" in hints
+    assert "unset FP_AUTH_BROWSER_CHANNEL" not in hints
 
 
 def test_chrome_channel_with_chrome_and_no_chromium_does_not_warn(
@@ -687,6 +706,27 @@ def test_chrome_channel_with_chrome_and_no_chromium_does_not_warn(
         item.level == OK and item.check == "browser" and str(chrome) in item.message
         for item in findings
     )
+    assert any(
+        item.level == OK and "Chrome-compatible browser found" in item.message for item in findings
+    )
+
+
+def test_whitespace_browser_channel_falls_back_to_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = tmp_path / "Google Chrome"
+    chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": "   "})
+
+    assert any(
+        item.level == OK and item.check == "browser" and "channel=chrome" in item.message
+        for item in findings
+    )
+    assert not [item for item in findings if item.level == WARN]
 
 
 def test_default_browser_channel_is_chrome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1128,6 +1168,26 @@ def test_invalid_auth_store_json_warns_once(tmp_path: Path) -> None:
     assert store_findings[0].level == WARN
     assert "not readable" in store_findings[0].message
     assert not [item for item in findings if item.level == ERROR]
+
+
+def test_non_utf8_auth_store_is_graceful(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(tmp_path, store=False)
+    path = tmp_path / "secrets" / "tokens.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'{"providers": {"deepseek": {"token": "\xff"}}}')
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network"])
+    output = capsys.readouterr().out
+    assert "Traceback" not in output
+    data = json.loads(output)
+    store_findings = [item for item in data["findings"] if item["check"] == "auth-store"]
+    assert len(store_findings) == 1
+    assert store_findings[0]["level"] == WARN
+    assert "not readable" in store_findings[0]["message"]
+    assert code == 0
 
 
 def test_parent_env_outside_repo_root_is_ignored(
