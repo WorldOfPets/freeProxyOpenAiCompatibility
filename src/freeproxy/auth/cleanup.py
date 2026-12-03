@@ -24,6 +24,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..ca import PROTECTED_NAMES
 from .fslinks import is_link_like as _is_link_like
 from .paths import AuthPaths
 from .store import AuthStoreError, TokenStore
@@ -76,6 +77,7 @@ class CleanupPlan:
     browser_parents: tuple[Path, ...]
     export_parents: tuple[Path, ...]
     notes: tuple[str, ...] = ()
+    env_read_error: str | None = None
 
     @property
     def confirmation_phrase(self) -> str:
@@ -112,37 +114,84 @@ def _normalize_provider(provider: str) -> tuple[str, tuple[str, ...]]:
     return provider, (provider,)
 
 
-def _parse_env_line(line: str) -> tuple[str, str] | None:
+def _parse_env_value(raw: str) -> str:
+    value = raw.strip()
+    if not value:
+        return ""
+    quote = value[0]
+    if quote in {'"', "'"}:
+        end = value.find(quote, 1)
+        if end != -1:
+            return value[1:end]
+        return value
+    comment = re.search(r"\s+#", value)
+    if comment is not None:
+        value = value[: comment.start()].rstrip()
+    return value
+
+
+def _match_env_line(line: str) -> tuple[str, str] | None:
     match = _EXPORT_KEY_LINE.match(line)
     if not match:
         return None
-    key = match.group(1)
-    value = line[match.end() :].strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
-        value = value[1:-1]
-    return key, value
+    return match.group(1).upper(), line[match.end() :]
 
 
-def _read_env_file(path: Path) -> dict[str, str]:
+def _parse_env_line(line: str) -> tuple[str, str] | None:
+    matched = _match_env_line(line)
+    if matched is None:
+        return None
+    key, raw = matched
+    return key, _parse_env_value(raw)
+
+
+def _has_unterminated_quote(raw: str) -> bool:
+    value = raw.strip()
+    if not value or value[0] not in {'"', "'"}:
+        return False
+    return value.find(value[0], 1) == -1
+
+
+def _env_read_error(path: Path, exc: BaseException) -> str:
+    if isinstance(exc, OSError):
+        reason = exc.strerror or exc.__class__.__name__
+    else:
+        reason = f"{exc.__class__.__name__}: {exc}"
+    return f"cannot read {path}: {reason}"
+
+
+def _load_env_file(path: Path) -> tuple[dict[str, str], str | None]:
     values: dict[str, str] = {}
-    if not path.is_file():
-        return values
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return values
+        path.stat()
+    except FileNotFoundError:
+        return values, None
+    except OSError as exc:
+        return values, _env_read_error(path, exc)
+    if not path.is_file():
+        return values, f"cannot read {path}: not a regular file"
+    try:
+        # ``utf-8-sig`` drops a leading BOM so it cannot hide the first key.
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        return values, _env_read_error(path, exc)
     for line in text.splitlines():
         parsed = _parse_env_line(line)
         if parsed is not None:
             values[parsed[0]] = parsed[1]
+    return values, None
+
+
+def _read_env_file(path: Path) -> dict[str, str]:
+    values, _ = _load_env_file(path)
     return values
 
 
 def _resolve_ca_bundle(
     env_file: Path,
     environment: Mapping[str, str],
+    file_values: Mapping[str, str],
 ) -> Path | None:
-    file_values = _read_env_file(env_file)
     raw = (
         file_values.get("GIGA_CA_BUNDLE")
         or file_values.get("FP_GIGA_CA_BUNDLE")
@@ -272,11 +321,17 @@ def plan(
     env_keys = GIGA_ALL_ENV_KEYS if wants_giga else ()
     if provider == ALL_PROVIDERS:
         env_keys = (*env_keys, *VAULT_ENV_KEYS)
+    env_read_error: str | None = None
+    file_values: dict[str, str] = {}
+    if wants_giga:
+        file_values, env_read_error = _load_env_file(env_path)
     notes: list[str] = []
     if include_ca and not wants_giga:
         notes.append("--include-ca only applies to --provider giga or all; ignored")
 
-    ca_bundle = _resolve_ca_bundle(env_path, env_values) if wants_giga and include_ca else None
+    ca_bundle = (
+        _resolve_ca_bundle(env_path, env_values, file_values) if wants_giga and include_ca else None
+    )
     if wants_giga:
         notes.append(
             "FP_GLM_TOKENS_DB is a separately harvested pool and is not removed by this command"
@@ -304,6 +359,7 @@ def plan(
         browser_parents=browser_parents,
         export_parents=export_parents,
         notes=tuple(notes),
+        env_read_error=env_read_error,
     )
 
 
@@ -327,6 +383,8 @@ def _env_keys_present(cleanup_plan: CleanupPlan) -> tuple[str, ...]:
 
 def has_changes(cleanup_plan: CleanupPlan) -> bool:
     """Return True when the plan has at least one existing target."""
+    if cleanup_plan.env_read_error is not None:
+        return True
     if _store_entries_present(cleanup_plan):
         return True
     if any(path.exists() for path in cleanup_plan.profiles):
@@ -379,9 +437,12 @@ def render_plan(cleanup_plan: CleanupPlan) -> str:
     for path in cleanup_plan.staging_dirs:
         lines.append(f"Temporary vault staging {path}: exists")
     if cleanup_plan.env_keys:
-        present = _env_keys_present(cleanup_plan)
-        shown = ", ".join(present) if present else "none"
-        lines.append(f"Env file {cleanup_plan.env_file}: remove {shown}")
+        if cleanup_plan.env_read_error is not None:
+            lines.append(f"Env file {cleanup_plan.env_file}: ERROR: {cleanup_plan.env_read_error}")
+        else:
+            present = _env_keys_present(cleanup_plan)
+            shown = ", ".join(present) if present else "none"
+            lines.append(f"Env file {cleanup_plan.env_file}: remove {shown}")
     if cleanup_plan.include_ca and cleanup_plan.ca_bundle is not None:
         state = "exists" if cleanup_plan.ca_bundle.is_file() else "not found"
         lines.append(f"CA bundle {cleanup_plan.ca_bundle}: {state}")
@@ -425,13 +486,18 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 def _strip_env_keys(text: str, keys: Sequence[str]) -> tuple[str, tuple[str, ...]]:
-    wanted = set(keys)
+    wanted = {key.upper() for key in keys}
     kept: list[str] = []
     removed: list[str] = []
     for line in text.splitlines(keepends=True):
-        parsed = _parse_env_line(line)
-        if parsed is not None and parsed[0] in wanted:
-            removed.append(parsed[0])
+        matched = _match_env_line(line)
+        if matched is not None and matched[0] in wanted:
+            if _has_unterminated_quote(matched[1]):
+                raise CleanupError(
+                    "multiline .env values are not supported for "
+                    f"{matched[0]}; edit the file manually"
+                )
+            removed.append(matched[0])
         else:
             kept.append(line)
     return "".join(kept), tuple(removed)
@@ -539,11 +605,15 @@ def _execute_env(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
         outcome.missing.append(path)
         return
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         outcome.errors.append(f"cannot read {path}: {exc}")
         return
-    kept, removed = _strip_env_keys(text, cleanup_plan.env_keys)
+    try:
+        kept, removed = _strip_env_keys(text, cleanup_plan.env_keys)
+    except CleanupError as exc:
+        outcome.errors.append(f"cannot rewrite {path}: {exc}")
+        return
     if not removed:
         # The .env exists, but it has no selected keys left; do not report the
         # file itself as missing.
@@ -562,6 +632,23 @@ def _execute_env(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
     outcome.env_keys = removed
 
 
+def _is_protected_ca_target(path: Path, cleanup_plan: CleanupPlan) -> bool:
+    names = {path.name.lower()}
+    with suppress(OSError):
+        names.add(path.resolve(strict=False).name.lower())
+    if any(name in PROTECTED_NAMES for name in names):
+        return True
+    if any(name.endswith("-auth.json") for name in names):
+        return True
+    if any(name.endswith(".sqlite") and "token" in name for name in names):
+        return True
+    with suppress(OSError):
+        sensitive = {cleanup_plan.store.resolve(), cleanup_plan.env_file.resolve()}
+        if path.resolve() in sensitive:
+            return True
+    return False
+
+
 def _execute_ca(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
     if not cleanup_plan.include_ca or cleanup_plan.ca_bundle is None:
         return
@@ -572,9 +659,10 @@ def _execute_ca(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
     if path.is_dir():
         outcome.warnings.append(f"refusing to remove directory from GIGA_CA_BUNDLE: {path}")
         return
-    sensitive = {cleanup_plan.store.resolve(), cleanup_plan.env_file.resolve()}
-    if path.resolve() in sensitive:
-        outcome.warnings.append(f"refusing to remove auth/env file via GIGA_CA_BUNDLE: {path}")
+    if _is_protected_ca_target(path, cleanup_plan):
+        outcome.warnings.append(
+            f"refusing to remove protected credential file via GIGA_CA_BUNDLE: {path}"
+        )
         return
     if cleanup_plan.dry_run:
         outcome.would_remove.append(path)
@@ -613,6 +701,10 @@ def _drop_success_backups(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) ->
 def execute(cleanup_plan: CleanupPlan) -> CleanupOutcome:
     """Apply *cleanup_plan* (or only describe it when it is a dry run)."""
     outcome = CleanupOutcome(dry_run=cleanup_plan.dry_run)
+    if cleanup_plan.env_read_error is not None:
+        # Fail closed: never remove anything when the target .env is unreadable.
+        outcome.errors.append(cleanup_plan.env_read_error)
+        return outcome
     _execute_store(cleanup_plan, outcome)
     for path in cleanup_plan.profiles:
         _remove_target(

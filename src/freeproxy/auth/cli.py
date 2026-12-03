@@ -163,6 +163,12 @@ def _run_profile(args: argparse.Namespace, paths: AuthPaths) -> int:
         return 1
 
 
+def _describe_read_error(exc: OSError | UnicodeDecodeError) -> str:
+    if isinstance(exc, OSError):
+        return exc.strerror or exc.__class__.__name__
+    return f"{exc.__class__.__name__}: {exc}"
+
+
 def _read_line() -> str:
     return input("> ")
 
@@ -362,7 +368,11 @@ async def _run_login(args: argparse.Namespace, paths: AuthPaths, store: TokenSto
 
 
 def _run(args: argparse.Namespace) -> int:
-    paths = _paths(args)
+    try:
+        paths = _paths(args)
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"ERROR: cannot read .env: {_describe_read_error(exc)}", file=sys.stderr)
+        return 1
     store = TokenStore(paths.store)
 
     if args.command == "login":
@@ -405,6 +415,18 @@ def _run(args: argparse.Namespace) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         print(render_plan(cleanup_plan))
+        if cleanup_plan.env_read_error is not None:
+            outcome = execute(cleanup_plan)
+            print(render_outcome(outcome))
+            _audit(
+                paths,
+                action="clear",
+                providers=cleanup_plan.providers,
+                outcome="errors",
+                affected=outcome.removed,
+                dry_run=cleanup_plan.dry_run,
+            )
+            return 1
         if cleanup_plan.dry_run:
             try:
                 dry_outcome = execute(cleanup_plan)
@@ -427,7 +449,7 @@ def _run(args: argparse.Namespace) -> int:
                 affected=dry_outcome.would_remove,
                 dry_run=True,
             )
-            return 0
+            return 1 if dry_outcome.errors else 0
         if not has_changes(cleanup_plan):
             print("Nothing to remove.")
             _audit(

@@ -8,9 +8,11 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
 
 from freeproxy.auth import cleanup, vault
 from freeproxy.auth import cli as auth_cli
+from freeproxy.auth import paths as auth_paths
 from freeproxy.auth.cleanup import (
     execute,
     has_changes,
@@ -270,6 +272,118 @@ def test_cli_clear_all_audit_hides_vault_passphrase(tmp_path, monkeypatch, capsy
     assert "vault-passphrase-value" not in captured.out
     assert "vault-passphrase-value" not in captured.err
     assert "vault-passphrase-value" not in audit_text
+
+
+def test_clear_giga_env_removes_bom_prefixed_key(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\ufeffGIGA_AUTH_KEY=fake-giga-secret\n"
+        "GIGA_SCOPE=GIGACHAT_API_PERS\n"
+        "OTHER_SETTING=keep-me\n",
+        encoding="utf-8",
+    )
+
+    cleanup_plan = plan(paths=paths, provider="giga", env_file=env_file)
+    assert has_changes(cleanup_plan) is True
+    outcome = execute(cleanup_plan)
+
+    assert outcome.errors == []
+    assert outcome.env_keys == ("GIGA_AUTH_KEY",)
+    text = env_file.read_text(encoding="utf-8")
+    assert "GIGA_AUTH_KEY" not in text
+    assert "GIGA_SCOPE=GIGACHAT_API_PERS" in text
+    assert "OTHER_SETTING=keep-me" in text
+    values = dotenv_values(env_file)
+    assert not any(key.upper() == "GIGA_AUTH_KEY" for key in values)
+    assert values["OTHER_SETTING"] == "keep-me"
+    backups = _backups(env_file)
+    assert len(backups) == 1
+    assert _mode(backups[0]) == 0o600
+    assert "\ufeffGIGA_AUTH_KEY" in backups[0].read_text(encoding="utf-8")
+
+
+def test_clear_giga_env_removes_lowercase_key(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "giga_auth_key=fake-giga-secret\nGIGA_CLIENT_ID=fake-client-id\nOTHER_SETTING=keep-me\n",
+        encoding="utf-8",
+    )
+
+    cleanup_plan = plan(paths=paths, provider="giga", env_file=env_file)
+    assert has_changes(cleanup_plan) is True
+    outcome = execute(cleanup_plan)
+
+    assert outcome.errors == []
+    assert outcome.env_keys == ("GIGA_AUTH_KEY", "GIGA_CLIENT_ID")
+    text = env_file.read_text(encoding="utf-8")
+    assert "giga_auth_key" not in text
+    assert "GIGA_CLIENT_ID" not in text
+    assert "OTHER_SETTING=keep-me" in text
+
+
+def test_clear_giga_env_removes_exported_lowercase_key(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "export giga_auth_key=fake-giga-secret\n"
+        "export GIGA_CLIENT_SECRET=fake-client-secret\n"
+        "OTHER_SETTING=keep-me\n",
+        encoding="utf-8",
+    )
+
+    cleanup_plan = plan(paths=paths, provider="giga", env_file=env_file)
+    outcome = execute(cleanup_plan)
+
+    assert outcome.errors == []
+    assert outcome.env_keys == ("GIGA_AUTH_KEY", "GIGA_CLIENT_SECRET")
+    text = env_file.read_text(encoding="utf-8")
+    assert "giga_auth_key" not in text
+    assert "GIGA_CLIENT_SECRET" not in text
+    assert "OTHER_SETTING=keep-me" in text
+
+
+def test_clear_giga_env_matches_mixed_case_and_preserves_unrelated_lines(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "Giga_Auth_Key=fake-giga-secret\n"
+        "giga_client_id=fake-client-id\n"
+        "giga_scope=GIGACHAT_API_PERS\n"
+        "Other_Setting=keep-me\n",
+        encoding="utf-8",
+    )
+
+    cleanup_plan = plan(paths=paths, provider="giga", env_file=env_file)
+    outcome = execute(cleanup_plan)
+
+    assert outcome.errors == []
+    assert outcome.env_keys == ("GIGA_AUTH_KEY", "GIGA_CLIENT_ID")
+    text = env_file.read_text(encoding="utf-8")
+    assert "Giga_Auth_Key" not in text
+    assert "giga_client_id" not in text
+    assert "giga_scope=GIGACHAT_API_PERS" in text
+    assert "Other_Setting=keep-me" in text
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("\ufeffgiga_ca_bundle=secrets/cert.pem # local CA\n", "secrets/cert.pem"),
+        ('GIGA_CA_BUNDLE="secrets/cert.pem" # local CA\n', "secrets/cert.pem"),
+        ("giga_ca_bundle='secrets/cert.pem'\n", "secrets/cert.pem"),
+    ],
+)
+def test_read_env_file_resolves_giga_ca_bundle_like_dotenv(tmp_path, line, expected):
+    env_file = tmp_path / ".env"
+    env_file.write_text(line, encoding="utf-8")
+
+    values = cleanup._read_env_file(env_file)
+    assert values["GIGA_CA_BUNDLE"] == expected
+
+    cleanup_plan = plan(paths=_paths(tmp_path), provider="giga", env_file=env_file, include_ca=True)
+    assert cleanup_plan.ca_bundle == tmp_path / expected
 
 
 def test_clear_giga_include_ca_deletes_only_bundle(tmp_path):
@@ -917,3 +1031,154 @@ def test_cli_clear_confirmation_interrupt_is_audited(tmp_path, monkeypatch):
     assert exc.value.code == 130
     assert _audit_records(paths)[-1]["outcome"] == "interrupted"
     assert TokenStore(paths.store).provider("qwen") is not None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.EACCES, "Permission denied"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ],
+    ids=["oserror", "unicode"],
+)
+def test_clear_giga_env_read_error_fails_closed(tmp_path, monkeypatch, error):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    original_bytes = b"GIGA_AUTH_KEY=fake-giga-secret\nOTHER_SETTING=keep-me\n"
+    env_file.write_bytes(original_bytes)
+    original_read_text = Path.read_text
+
+    def _broken_read_text(self, *args, **kwargs):
+        if self == env_file:
+            raise error
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _broken_read_text)
+
+    cleanup_plan = plan(paths=paths, provider="giga", env_file=env_file)
+    assert cleanup_plan.env_read_error is not None
+    assert str(env_file) in cleanup_plan.env_read_error
+    assert has_changes(cleanup_plan) is True
+    assert "ERROR" in render_plan(cleanup_plan)
+    outcome = execute(cleanup_plan)
+    assert outcome.errors
+    assert str(env_file) in outcome.errors[0]
+    assert outcome.removed == []
+    assert outcome.backups == []
+    assert _backups(env_file) == []
+    assert env_file.read_bytes() == original_bytes
+
+
+def test_cli_clear_giga_env_unreadable_exits_1(tmp_path, monkeypatch, capsys):
+    paths = _paths(tmp_path)
+    args = _cli_paths(monkeypatch, paths)
+    env_file = Path(".env").resolve()
+    original_bytes = env_file.read_bytes()
+    original_read_text = Path.read_text
+
+    def _broken_read_text(self, *args, **kwargs):
+        if self == env_file:
+            raise OSError(errno.EACCES, "Permission denied")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _broken_read_text)
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "giga", "--yes"])
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Nothing to remove" not in captured.out
+    assert str(env_file) in captured.out
+    assert "ERROR" in captured.out
+    assert _backups(env_file) == []
+    assert env_file.read_bytes() == original_bytes
+
+
+def test_clear_giga_env_rejects_multiline_quoted_value(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    body = 'GIGA_CLIENT_SECRET="part1\npart2"\nOTHER_SETTING=keep-me\n'
+    env_file.write_text(body, encoding="utf-8")
+
+    cleanup_plan = plan(paths=paths, provider="giga", env_file=env_file)
+    assert has_changes(cleanup_plan) is True
+    outcome = execute(cleanup_plan)
+
+    assert outcome.errors
+    assert any("multiline .env values are not supported" in error for error in outcome.errors)
+    assert outcome.removed == []
+    assert outcome.backups == []
+    assert _backups(env_file) == []
+    assert env_file.read_text(encoding="utf-8") == body
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.EACCES, "Permission denied"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ],
+    ids=["oserror", "unicode"],
+)
+def test_cli_dotenv_read_error_exits_1_cleanly(tmp_path, monkeypatch, capsys, error):
+    paths = _paths(tmp_path)
+    args = _cli_paths(monkeypatch, paths)
+    env_file = Path(".env").resolve()
+    original_bytes = env_file.read_bytes()
+    secret = "test-giga-secret"
+
+    def _broken_dotenv_values(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(auth_paths, "dotenv_values", _broken_dotenv_values)
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "giga", "--yes"])
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "Traceback" not in output
+    assert "ERROR" in captured.err
+    assert ".env" in captured.err
+    assert secret not in output
+    assert _backups(env_file) == []
+    assert env_file.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize(
+    "name", ["tokens.json", "tokens.sqlite", "upstream.env", "deepseek-auth.json"]
+)
+def test_include_ca_refuses_protected_credential_names(tmp_path, name):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    protected = tmp_path / name
+    protected.write_text("fake-credential-value", encoding="utf-8")
+    env_file.write_text(f"GIGA_CA_BUNDLE={name}\n", encoding="utf-8")
+
+    cleanup_plan = plan(paths=paths, provider="giga", env_file=env_file, include_ca=True)
+    assert cleanup_plan.ca_bundle == protected
+    outcome = execute(cleanup_plan)
+
+    assert protected.is_file()
+    assert protected.read_text(encoding="utf-8") == "fake-credential-value"
+    assert protected not in outcome.removed
+    assert any("protected credential" in warning for warning in outcome.warnings)
+    assert outcome.errors == []
+
+
+def test_include_ca_refuses_env_name_in_another_directory(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    protected = nested / ".env"
+    protected.write_text("FAKE_SECRET=keep-me\n", encoding="utf-8")
+    env_file.write_text("GIGA_CA_BUNDLE=nested/.env\n", encoding="utf-8")
+
+    cleanup_plan = plan(paths=paths, provider="giga", env_file=env_file, include_ca=True)
+    assert cleanup_plan.ca_bundle == protected
+    outcome = execute(cleanup_plan)
+
+    assert protected.read_text(encoding="utf-8") == "FAKE_SECRET=keep-me\n"
+    assert protected not in outcome.removed
+    assert any("protected credential" in warning for warning in outcome.warnings)
