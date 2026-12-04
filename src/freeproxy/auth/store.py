@@ -26,6 +26,8 @@ def _cross_process_lock(path: Path) -> Iterator[None]:
     file lives next to the store and is created with ``0600``.
     """
     lock_path = path.with_name(path.name + ".lock")
+    if is_link_like(path.parent):
+        raise AuthStoreError(f"refusing to lock {path}: {path.parent} is a symlink or junction")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with suppress(OSError):
         lock_path.parent.chmod(0o700)
