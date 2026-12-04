@@ -26,9 +26,10 @@ def _model(
     reasoning: bool = False,
     require_reasoning: bool = False,
     vision: bool = False,
+    tools: bool = True,
 ) -> dict[str, Any]:
     capabilities: dict[str, Any] = {
-        "tools": True,
+        "tools": tools,
         "input": ["text", "image"] if vision else ["text"],
         "output": ["text"],
         "freeform": [],
@@ -51,9 +52,9 @@ def _model(
 
 def _config(ctx: SetupContext) -> dict[str, Any]:
     models = {
-        "auto": _model("Auto (GLM → Qwen → DeepSeek)", "auto"),
-        "fast": _model("Fast (GLM Flash → Qwen Plus)", "fast"),
-        "coding": _model("Coding (Qwen Coder → GLM → DeepSeek)", "coding"),
+        "auto": _model("Auto (GLM → Qwen → DeepSeek → Arena)", "auto"),
+        "fast": _model("Fast (GLM Flash → Qwen Plus → DeepSeek → Arena)", "fast"),
+        "coding": _model("Coding (Qwen Plus → GLM → DeepSeek → Arena)", "coding"),
         "reasoning": _model(
             "Reasoning (DeepSeek → GLM → Qwen)",
             "reasoning",
@@ -61,6 +62,11 @@ def _config(ctx: SetupContext) -> dict[str, Any]:
             require_reasoning=True,
         ),
         "vision": _model("Vision (Qwen VL → GLM V)", "vision", vision=True),
+        "arena-ai": _model(
+            "Arena AI (opt-in; enable Arena in providers.local.json)",
+            "arena-ai",
+            tools=False,
+        ),
     }
     return {
         "$schema": "https://opencode.ai/config.json",

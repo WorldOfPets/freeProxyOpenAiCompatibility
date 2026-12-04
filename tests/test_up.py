@@ -1442,6 +1442,8 @@ def test_models_401_reports_key_mismatch(
     error = capsys.readouterr().err
     assert "401" in error
     assert "restart freeproxy" in error
+    assert "another checkout" in error
+    assert "stale gateway" in error
 
 
 # ---------------------------------------------------------------------------

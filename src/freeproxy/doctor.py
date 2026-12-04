@@ -12,12 +12,13 @@ import importlib.util
 import ipaddress
 import json
 import os
+import shutil
 import socket
 import ssl
 import sys
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -46,16 +47,102 @@ ERROR: Level = "error"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
-PROVIDERS = ("glm", "qwen", "deepseek")
+PROVIDERS = ("glm", "qwen", "deepseek", "arena")
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
-# Overridable in tests; resolved lazily enough for normal CLI usage.
-PLAYWRIGHT_CACHE_DIR = Path.home() / ".cache" / "ms-playwright"
-GOOGLE_CHROME_PATH = Path("/opt/google/chrome/chrome")
-
 _LEVEL_COLORS = {OK: "\033[32m", WARN: "\033[33m", ERROR: "\033[31m"}
 _RESET = "\033[0m"
+
+
+def _playwright_cache_dir(
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Return the platform default Playwright browser cache directory.
+
+    ``PLAYWRIGHT_BROWSERS_PATH`` wins when it points at a user directory;
+    Playwright treats the special value ``0`` as "store browsers in the package",
+    which is not a location the doctor can inspect.
+    """
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else home
+
+    override = (env.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if override and override != "0":
+        return Path(override).expanduser()
+    if platform.startswith("darwin"):
+        return home / "Library" / "Caches" / "ms-playwright"
+    if platform.startswith("win"):
+        local_appdata = (env.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_appdata) if local_appdata else home / "AppData" / "Local"
+        return base / "ms-playwright"
+    return home / ".cache" / "ms-playwright"
+
+
+def _chrome_candidates(
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    """Return Chrome locations to probe, honouring the auth capture overrides."""
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+
+    candidates: list[Path] = []
+
+    def add(path: str | Path) -> None:
+        candidate = Path(path).expanduser()
+        if candidate not in candidates:
+            candidates.append(candidate)
+
+    override = (env.get("FP_AUTH_CHROME_PATH") or "").strip() or (
+        env.get("CHROME_PATH") or ""
+    ).strip()
+    if override:
+        add(override)
+    if platform.startswith("darwin"):
+        for path in (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ):
+            add(path)
+    elif platform.startswith("win"):
+        for root in (
+            env.get("PROGRAMFILES"),
+            env.get("PROGRAMFILES(X86)"),
+            env.get("LOCALAPPDATA"),
+        ):
+            if root and root.strip():
+                base = Path(root)
+                add(base / "Google" / "Chrome" / "Application" / "chrome.exe")
+                add(base / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+    else:
+        for path in (
+            "/opt/google/chrome/chrome",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+        ):
+            add(path)
+
+    path_env = env.get("PATH")
+    if path_env:
+        for name in (
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+        ):
+            found = shutil.which(name, path=path_env)
+            if found:
+                add(found)
+    return candidates
 
 
 @dataclass(frozen=True)
@@ -505,7 +592,8 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
                 WARN,
                 "auth-store",
                 f"Auth store not found: {store.path}.",
-                "Run `uv run freeproxy-auth login glm` (or qwen / deepseek) from the project root.",
+                "Run `uv run freeproxy-auth login glm` (or qwen / deepseek / arena) "
+                "from the project root.",
             )
         )
         return findings
@@ -538,7 +626,10 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
                 }
 
     ctx.store_status = status
+    enabled = _enabled_store_providers(ctx)
     for provider in PROVIDERS:
+        if enabled is not None and provider not in enabled:
+            continue
         state = status[provider]
         if not state.get("configured"):
             findings.append(
@@ -748,9 +839,47 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     else:
         findings.append(Finding(OK, "browser", "Package `playwright` is importable."))
 
-    cache_dir = PLAYWRIGHT_CACHE_DIR
+    cache_dir = _playwright_cache_dir(env=raw)
     chromium_dirs = sorted(cache_dir.glob("chromium-*")) if cache_dir.is_dir() else []
-    if chromium_dirs:
+    chrome_candidates = _chrome_candidates(env=raw)
+    chrome_path = next((path for path in chrome_candidates if path.is_file()), None)
+    channel = (raw.get("FP_AUTH_BROWSER_CHANNEL") or "").strip().lower() or "chrome"
+
+    if channel == "chrome":
+        if chrome_path is not None:
+            findings.append(
+                Finding(
+                    OK,
+                    "browser",
+                    f"Browser channel=chrome; Chrome-compatible browser found at {chrome_path}.",
+                )
+            )
+        elif chromium_dirs:
+            checked = ", ".join(str(path) for path in chrome_candidates) or "no candidates"
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"FP_AUTH_BROWSER_CHANNEL=chrome, but Google Chrome was not found "
+                    f"(checked: {checked}); login falls back to bundled Chromium at "
+                    f"{chromium_dirs[0]}.",
+                    "Install Google Chrome, or set FP_AUTH_BROWSER_CHANNEL=chromium "
+                    "to use the bundled Chromium.",
+                )
+            )
+        else:
+            checked = ", ".join(str(path) for path in chrome_candidates) or "no candidates"
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"FP_AUTH_BROWSER_CHANNEL=chrome, but no Google Chrome was found "
+                    f"(checked: {checked}) and no chromium-* build exists in {cache_dir}.",
+                    "Install Google Chrome, or run `uv run playwright install chromium` "
+                    "and set FP_AUTH_BROWSER_CHANNEL=chromium.",
+                )
+            )
+    elif chromium_dirs:
         findings.append(
             Finding(
                 OK,
@@ -767,23 +896,6 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                 "uv run playwright install chromium",
             )
         )
-
-    channel = raw.get("FP_AUTH_BROWSER_CHANNEL", "").strip().lower()
-    if channel == "chrome":
-        if GOOGLE_CHROME_PATH.is_file():
-            findings.append(
-                Finding(OK, "browser", f"Browser channel=chrome; {GOOGLE_CHROME_PATH} exists.")
-            )
-        else:
-            findings.append(
-                Finding(
-                    WARN,
-                    "browser",
-                    f"FP_AUTH_BROWSER_CHANNEL=chrome, but {GOOGLE_CHROME_PATH} is missing; "
-                    "login falls back to bundled Chromium.",
-                    "Install Google Chrome, or unset FP_AUTH_BROWSER_CHANNEL to use Chromium.",
-                )
-            )
     return findings
 
 
@@ -810,6 +922,24 @@ def _giga_provider_enabled(ctx: _Context) -> bool:
     except (ConfigurationError, OSError, UnicodeError):
         return False
     return any(provider.enabled and provider.native == "giga" for provider in config.providers)
+
+
+def _enabled_store_providers(ctx: _Context) -> set[str] | None:
+    """Return native providers backed by the auth store and enabled in config.
+
+    Returns ``None`` when the registry cannot be read or validated, so callers
+    keep reporting every provider instead of hiding real problems. Config errors
+    themselves are surfaced by `_providers_findings`.
+    """
+    try:
+        config = load_proxy_config(_providers_file(ctx), env=ctx.raw)
+    except (ConfigurationError, OSError, UnicodeError):
+        return None
+    return {
+        provider.native
+        for provider in config.providers
+        if provider.enabled and provider.native in PROVIDERS
+    }
 
 
 def _providers_findings(ctx: _Context) -> list[Finding]:
@@ -878,6 +1008,23 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
                     "and go to a public best-effort service that may log or cache them.",
                     "Use it only for a short installation check; unset FP_DEMO_PROVIDER "
                     "or set enabled=false in config/providers.json to disable it.",
+                )
+            )
+
+    if any(provider.enabled and provider.native == "arena" for provider in config.providers):
+        if ctx.settings is not None:
+            arena_headless = ctx.settings.arena_headless
+        else:
+            arena_headless = _flag(ctx.raw.get("FP_ARENA_HEADLESS"), default=True)
+        if arena_headless:
+            findings.append(
+                Finding(
+                    WARN,
+                    "providers",
+                    "Arena provider is enabled in headless mode; Cloudflare/reCAPTCHA may "
+                    "block requests, and health checks only verify cookies.",
+                    "Set FP_ARENA_HEADLESS=false to run a visible Chrome and pass the "
+                    "challenge manually, or disable Arena in the providers config.",
                 )
             )
 
@@ -1111,7 +1258,10 @@ def _gateway_findings(ctx: _Context) -> list[Finding]:
                                 f"GET /v1/models -> {models.status_code}: the running gateway "
                                 "does not accept the configured client key.",
                                 "Make FP_API_KEYS match the value sent by the client and "
-                                "restart freeproxy (a running gateway keeps its old key).",
+                                "restart freeproxy (a running gateway keeps its old key). "
+                                f"If port {port} is served by a stale gateway or a gateway "
+                                "from another checkout, stop it and start "
+                                "`uv run freeproxy` from the current project root.",
                             )
                         )
                     elif 200 <= models.status_code < 300:

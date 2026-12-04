@@ -1,8 +1,8 @@
-"""Check native provider token stores and external HTTP provider health.
+"""Check native provider auth stores and external HTTP provider health.
 
-Web-chat native providers are checked through the auth store; GigaChat is
-checked through its OAuth environment credentials; external providers are
-probed over HTTP.
+Web-chat native providers are checked through the auth store (tokens, or
+Arena session cookies); GigaChat is checked through its OAuth environment
+credentials; external providers are probed over HTTP.
 
 Usage:
     uv run python scripts/check_upstreams.py
@@ -15,10 +15,11 @@ import argparse
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 
-from freeproxy.auth.store import TokenStore
+from freeproxy.auth.store import AuthStoreError, TokenStore, has_arena_cookies
 from freeproxy.config import Settings, load_proxy_config
 from freeproxy.providers.http import build_auth_headers
 
@@ -42,6 +43,35 @@ def giga_status(settings: Settings) -> tuple[bool, str]:
     return ok, detail
 
 
+def native_status(native: str, data: dict[str, Any]) -> tuple[bool, str]:
+    """Return (healthy, detail) for a native web-chat provider's auth store."""
+    if native == "arena":
+        ok = has_arena_cookies(data)
+        detail = (
+            "session cookies configured (validity not checked)"
+            if ok
+            else "Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`"
+        )
+        return ok, detail
+    ok = bool(data.get("token") or data.get("zai_token"))
+    expires_at = data.get("expires_at")
+    if isinstance(expires_at, (int, float)) and expires_at <= time.time():
+        ok = False
+    return ok, "auth store ok" if ok else "token missing or expired"
+
+
+def native_auth_status(auth: TokenStore, native: str) -> tuple[bool, str]:
+    """Read one provider from the store and report health without raising."""
+    try:
+        data = auth.provider(native) or {}
+    except AuthStoreError as exc:
+        detail = " ".join(str(exc).split()) or type(exc).__name__
+        if len(detail) > 160:
+            detail = detail[:157] + "..."
+        return False, f"auth store unreadable: {detail}"
+    return native_status(native, data)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Probe configured providers")
     parser.add_argument("--config", default="config/providers.json")
@@ -63,13 +93,7 @@ def main() -> None:
                     print(f"{'OK  ' if ok else 'FAIL'} {provider.id}: native giga ({detail})")
                     healthy += int(ok)
                     continue
-                data = auth.provider(provider.native) or {}
-                ok = bool(data.get("token") or data.get("zai_token"))
-                expires_at = data.get("expires_at")
-                expired = bool(isinstance(expires_at, (int, float)) and expires_at <= time.time())
-                if expired:
-                    ok = False
-                detail = "auth store ok" if ok else "token missing or expired"
+                ok, detail = native_auth_status(auth, provider.native)
                 print(f"{'OK  ' if ok else 'FAIL'} {provider.id}: native ({detail})")
                 healthy += int(ok)
                 continue

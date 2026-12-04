@@ -9,7 +9,7 @@ import pytest
 from freeproxy.auth import cli as auth_cli
 from freeproxy.auth.exporters import export_all
 from freeproxy.auth.paths import AuthPaths
-from freeproxy.auth.store import TokenStore, decode_jwt_expiry
+from freeproxy.auth.store import AuthStoreError, TokenStore, decode_jwt_expiry
 
 from .conftest import gateway, make_config, make_settings
 
@@ -48,6 +48,14 @@ def test_token_store_status_redacts_tokens(tmp_path):
     assert status["expired"] is False
     assert token not in json.dumps(status)
     assert status["token_length"] == len(token)
+
+
+def test_token_store_load_rejects_non_utf8(tmp_path):
+    path = tmp_path / "tokens.json"
+    path.write_bytes(b'{"providers": {"deepseek": {"token": "\xff"}}}')
+
+    with pytest.raises(AuthStoreError, match="not valid UTF-8"):
+        TokenStore(path).load()
 
 
 def test_export_all_writes_native_files(tmp_path):
@@ -109,6 +117,9 @@ async def test_admin_auth_status_redacts_token(tmp_path, monkeypatch):
     store = TokenStore(tmp_path / "tokens.json")
     store.upsert("deepseek", {"token": "super-secret-token", "cookie": "a=b"})
     monkeypatch.setenv("FP_AUTH_STORE", str(store.path))
+    # ``FP_AUTH_STORE_PATH`` wins over the legacy name; set both so a local
+    # .env cannot override the path selected by this test.
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(store.path))
 
     async def handler(request):
         raise AssertionError(f"unexpected upstream call: {request.url}")

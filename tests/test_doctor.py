@@ -40,6 +40,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith(("FP_", "GIGA_")):
             monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
 
 
 def _write_env(root: Path, values: dict[str, str]) -> Path:
@@ -77,6 +78,60 @@ def _write_providers(
         "aliases": {"auto": [f"{provider_id}/{model}"]},
     }
     path = root / "config" / "providers.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def _write_multi_store_providers(root: Path, *, arena_enabled: bool) -> Path:
+    def store_provider(provider_id: str, model: str, *, enabled: bool) -> dict[str, object]:
+        return {
+            "id": provider_id,
+            "name": f"{provider_id} native",
+            "base_url": f"http://{provider_id}.native",
+            "auth_mode": "none",
+            "auth_required": False,
+            "native": provider_id,
+            "prefix": provider_id,
+            "enabled": enabled,
+            "models": [model],
+            "default_model": model,
+        }
+
+    config = {
+        "version": 1,
+        "providers": [
+            store_provider("deepseek", "deepseek-chat", enabled=True),
+            store_provider("arena", "gemini-3.8-flash-high", enabled=arena_enabled),
+        ],
+        "aliases": {"auto": ["deepseek/deepseek-chat"]},
+    }
+    path = root / "config" / "providers.multi.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def _write_giga_providers(root: Path) -> Path:
+    config = {
+        "version": 1,
+        "providers": [
+            {
+                "id": "giga",
+                "name": "GigaChat native",
+                "base_url": "http://giga.native",
+                "auth_mode": "none",
+                "auth_required": False,
+                "native": "giga",
+                "prefix": "giga",
+                "enabled": True,
+                "models": ["GigaChat"],
+                "default_model": "GigaChat",
+            }
+        ],
+        "aliases": {"auto": ["giga/GigaChat"]},
+    }
+    path = root / "config" / "providers.giga.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config), encoding="utf-8")
     return path
@@ -280,6 +335,132 @@ def test_gigachat_verify_disabled_warns_not_errors(
     assert "verification is disabled" in _messages(findings, WARN)
 
 
+def test_playwright_cache_dir_is_platform_specific() -> None:
+    home = Path("/Users/example")
+    assert (
+        doctor._playwright_cache_dir("darwin", {}, home)
+        == home / "Library" / "Caches" / "ms-playwright"
+    )
+    assert doctor._playwright_cache_dir("linux", {}, home) == home / ".cache" / "ms-playwright"
+    assert (
+        doctor._playwright_cache_dir(
+            "win32", {"LOCALAPPDATA": r"C:\Users\example\AppData\Local"}, home
+        )
+        == Path(r"C:\Users\example\AppData\Local") / "ms-playwright"
+    )
+    assert (
+        doctor._playwright_cache_dir("win32", {}, home)
+        == home / "AppData" / "Local" / "ms-playwright"
+    )
+
+
+def test_playwright_cache_dir_env_override() -> None:
+    override = "/custom/playwright-browsers"
+    assert doctor._playwright_cache_dir(
+        "darwin", {"PLAYWRIGHT_BROWSERS_PATH": override}, Path("/Users/example")
+    ) == Path(override)
+    # Playwright treats "0" as "browsers live inside the package"; use the default.
+    assert doctor._playwright_cache_dir(
+        "linux", {"PLAYWRIGHT_BROWSERS_PATH": "0"}, Path("/home/example")
+    ) == Path("/home/example/.cache/ms-playwright")
+
+
+def test_chrome_candidates_are_platform_specific() -> None:
+    darwin = doctor._chrome_candidates("darwin", {})
+    assert darwin[0] == Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    linux = doctor._chrome_candidates("linux", {})
+    assert Path("/opt/google/chrome/chrome") in linux
+    assert Path("/usr/bin/google-chrome") in linux
+    assert Path("/usr/bin/google-chrome-stable") in linux
+    windows = doctor._chrome_candidates(
+        "win32",
+        {
+            "PROGRAMFILES": r"C:\Program Files",
+            "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
+            "LOCALAPPDATA": r"C:\Users\example\AppData\Local",
+        },
+    )
+    assert Path(r"C:\Program Files") / "Google" / "Chrome" / "Application" / "chrome.exe" in windows
+    assert (
+        Path(r"C:\Program Files") / "Microsoft" / "Edge" / "Application" / "msedge.exe" in windows
+    )
+    assert len(windows) == 6
+
+
+def test_chrome_candidates_include_chromium_and_edge() -> None:
+    darwin = doctor._chrome_candidates("darwin", {})
+    assert Path("/Applications/Chromium.app/Contents/MacOS/Chromium") in darwin
+    assert Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge") in darwin
+
+    linux = doctor._chrome_candidates("linux", {})
+    assert Path("/usr/bin/chromium") in linux
+    assert Path("/usr/bin/chromium-browser") in linux
+    assert Path("/usr/bin/microsoft-edge") in linux
+
+
+def test_chrome_candidates_use_path_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_which(name: str, path: str | None = None) -> str | None:
+        calls.append((name, path))
+        return "/custom/bin/chromium" if name == "chromium" else None
+
+    monkeypatch.setattr(doctor.shutil, "which", fake_which)
+    candidates = doctor._chrome_candidates("linux", {"PATH": "/custom/bin"})
+
+    assert Path("/custom/bin/chromium") in candidates
+    assert ("chromium", "/custom/bin") in calls
+
+
+def test_chrome_path_env_override_comes_first() -> None:
+    override = "/custom/chrome"
+    candidates = doctor._chrome_candidates("linux", {"FP_AUTH_CHROME_PATH": override})
+    assert candidates[0] == Path(override)
+    assert Path("/opt/google/chrome/chrome") in candidates
+    # `freeproxy-auth` also accepts the generic CHROME_PATH override.
+    assert doctor._chrome_candidates("linux", {"CHROME_PATH": override})[0] == Path(override)
+
+
+def test_blank_specific_chrome_override_does_not_hide_generic() -> None:
+    candidates = doctor._chrome_candidates(
+        "linux", {"FP_AUTH_CHROME_PATH": "   ", "CHROME_PATH": "/generic/chrome"}
+    )
+
+    assert candidates[0] == Path("/generic/chrome")
+
+
+def test_chrome_candidates_deduplicate_override_and_platform_path() -> None:
+    chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+    candidates = doctor._chrome_candidates("darwin", {"FP_AUTH_CHROME_PATH": chrome})
+
+    assert candidates.count(Path(chrome)) == 1
+
+
+def test_giga_enabled_without_credentials_warns_about_giga_env(
+    tmp_path: Path,
+) -> None:
+    _setup(tmp_path, extra={"FP_PROVIDERS_FILE": str(_write_giga_providers(tmp_path))})
+    findings = _run(tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "GigaChat provider is enabled" in warnings
+    assert "no usable token" not in warnings
+
+
+def test_giga_with_auth_key_and_verify_disabled_warns_only_about_tls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, extra={"FP_PROVIDERS_FILE": str(_write_giga_providers(tmp_path))})
+    monkeypatch.setenv("GIGA_AUTH_KEY", "fake-giga-auth-key")
+    monkeypatch.setenv("GIGA_VERIFY_SSL", "false")
+
+    findings = _run(tmp_path)
+    messages = _messages(findings)
+    assert "no usable token" not in messages
+    assert "GigaChat provider is enabled" not in messages
+    assert "verification is disabled" in _messages(findings, WARN)
+
+
 def test_gigachat_auth_key_with_partial_client_pair_is_not_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -348,6 +529,36 @@ def test_giga_disabled_without_credentials_is_not_configured_ok(tmp_path: Path) 
         item.level == OK and item.check == "gigachat" and "not configured" in item.message
         for item in findings
     )
+
+
+def test_arena_enabled_headless_warns(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_ARENA_HEADLESS": "true"})
+    _write_providers(tmp_path, native="arena")
+
+    findings = _run(tmp_path)
+    warnings = _messages(findings, WARN)
+
+    assert "Arena provider is enabled in headless mode" in warnings
+    assert "Cloudflare/reCAPTCHA may block requests" in warnings
+    assert "FP_ARENA_HEADLESS=false" in warnings
+
+
+def test_arena_enabled_with_visible_browser_does_not_warn(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_ARENA_HEADLESS": "false"})
+    _write_providers(tmp_path, native="arena")
+
+    findings = _run(tmp_path)
+
+    assert "Arena provider is enabled in headless mode" not in _messages(findings)
+
+
+def test_arena_disabled_does_not_warn_about_headless(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_ARENA_HEADLESS": "true"})
+    _write_providers(tmp_path, native="arena", enabled=False)
+
+    findings = _run(tmp_path)
+
+    assert "headless mode" not in _messages(findings)
 
 
 def test_fp_giga_auth_key_with_ca_has_no_gigachat_warn(
@@ -490,8 +701,10 @@ def test_fp_giga_verify_ssl_alias_used_when_settings_fail(
 
 def test_browser_missing_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup(tmp_path)
-    monkeypatch.setattr(doctor, "PLAYWRIGHT_CACHE_DIR", tmp_path / "pw-cache")
-    monkeypatch.setattr(doctor, "GOOGLE_CHROME_PATH", tmp_path / "missing-chrome")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
+    monkeypatch.setattr(
+        doctor, "_chrome_candidates", lambda *, env=None: [tmp_path / "missing-chrome"]
+    )
     monkeypatch.setattr(doctor, "_playwright_available", lambda: False)
     findings = _run(tmp_path)
     warnings = _messages(findings, WARN)
@@ -505,11 +718,158 @@ def test_chrome_channel_missing_warns_about_fallback(
     _setup(tmp_path, extra={"FP_AUTH_BROWSER_CHANNEL": "chrome"})
     cache = tmp_path / "pw-cache"
     (cache / "chromium-1234").mkdir(parents=True)
-    monkeypatch.setattr(doctor, "PLAYWRIGHT_CACHE_DIR", cache)
-    monkeypatch.setattr(doctor, "GOOGLE_CHROME_PATH", tmp_path / "missing-chrome")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: cache)
+    monkeypatch.setattr(
+        doctor, "_chrome_candidates", lambda *, env=None: [tmp_path / "missing-chrome"]
+    )
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
     findings = _run(tmp_path)
-    assert "falls back to bundled Chromium" in _messages(findings, WARN)
+    warnings = _messages(findings, WARN)
+    assert "falls back to bundled Chromium" in warnings
+    assert str(cache / "chromium-1234") in warnings
+    hints = "\n".join(item.hint or "" for item in findings)
+    assert "FP_AUTH_BROWSER_CHANNEL=chromium" in hints
+    assert "unset FP_AUTH_BROWSER_CHANNEL" not in hints
+
+
+def test_chrome_channel_with_chrome_and_no_chromium_does_not_warn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, extra={"FP_AUTH_BROWSER_CHANNEL": "chrome"})
+    chrome = tmp_path / "Google Chrome"
+    chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = _run(tmp_path)
+    browser_warnings = [item for item in findings if item.check == "browser" and item.level == WARN]
+    assert not browser_warnings
+    assert any(
+        item.level == OK and item.check == "browser" and str(chrome) in item.message
+        for item in findings
+    )
+    assert any(
+        item.level == OK and "Chrome-compatible browser found" in item.message for item in findings
+    )
+
+
+def test_whitespace_browser_channel_falls_back_to_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = tmp_path / "Google Chrome"
+    chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": "   "})
+
+    assert any(
+        item.level == OK and item.check == "browser" and "channel=chrome" in item.message
+        for item in findings
+    )
+    assert not [item for item in findings if item.level == WARN]
+
+
+def test_default_browser_channel_is_chrome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    chrome = tmp_path / "Google Chrome"
+    chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings({})
+
+    assert any(
+        item.level == OK and item.check == "browser" and "channel=chrome" in item.message
+        for item in findings
+    )
+    assert not [item for item in findings if item.level == WARN]
+
+
+def test_explicit_chromium_channel_uses_bundled_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "pw-cache"
+    (cache / "chromium-1234").mkdir(parents=True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: cache)
+    monkeypatch.setattr(
+        doctor, "_chrome_candidates", lambda *, env=None: [tmp_path / "missing-chrome"]
+    )
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": "chromium"})
+
+    assert any(item.level == OK and "Bundled Chromium found" in item.message for item in findings)
+    assert not [item for item in findings if item.level == WARN]
+
+
+def test_browser_findings_honours_chrome_path_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = tmp_path / "custom-chrome"
+    chrome.write_text("", encoding="utf-8")
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings({"FP_AUTH_CHROME_PATH": str(chrome)})
+
+    assert any(
+        item.level == OK and item.check == "browser" and str(chrome) in item.message
+        for item in findings
+    )
+
+
+def test_browser_findings_honours_playwright_cache_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "custom-cache"
+    (cache / "chromium-9999").mkdir(parents=True)
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+
+    findings = doctor._browser_findings(
+        {
+            "FP_AUTH_BROWSER_CHANNEL": "chromium",
+            "PLAYWRIGHT_BROWSERS_PATH": str(cache),
+        }
+    )
+
+    assert any(
+        item.level == OK and item.check == "browser" and str(cache) in item.message
+        for item in findings
+    )
+
+
+def test_auth_store_skips_providers_disabled_in_config(tmp_path: Path) -> None:
+    providers_path = _write_multi_store_providers(tmp_path, arena_enabled=False)
+    _setup(tmp_path, extra={"FP_PROVIDERS_FILE": str(providers_path)})
+
+    findings = _run(tmp_path)
+    messages = _messages(findings)
+
+    assert "arena: no token" not in messages
+    assert any(
+        item.level == OK and item.check == "auth-store" and item.message.startswith("deepseek:")
+        for item in findings
+    )
+
+
+def test_auth_store_reports_enabled_arena_without_cookies(tmp_path: Path) -> None:
+    providers_path = _write_multi_store_providers(tmp_path, arena_enabled=True)
+    _setup(tmp_path, extra={"FP_PROVIDERS_FILE": str(providers_path)})
+
+    findings = _run(tmp_path)
+
+    assert "arena: no token" in _messages(findings, WARN)
+
+
+def test_auth_store_reports_all_providers_when_config_is_invalid(tmp_path: Path) -> None:
+    _setup(tmp_path)
+    (tmp_path / "config" / "providers.json").write_text("{not-json", encoding="utf-8")
+
+    findings = _run(tmp_path)
+
+    assert "arena: no token" in _messages(findings, WARN)
 
 
 def test_invalid_providers_config_is_error(tmp_path: Path) -> None:
@@ -644,7 +1004,10 @@ def test_gateway_401_on_models_is_error(tmp_path: Path, monkeypatch: pytest.Monk
     findings = run_checks(include_network=True, cwd=tmp_path)
     errors = [item for item in findings if item.level == ERROR and item.check == "gateway"]
     assert errors
-    assert "FP_API_KEYS" in (errors[0].hint or "")
+    hint = errors[0].hint or ""
+    assert "FP_API_KEYS" in hint
+    assert "another checkout" in hint
+    assert "stale gateway" in hint
 
 
 def test_readyz_503_warns_with_secret_free_reason(
@@ -848,6 +1211,26 @@ def test_invalid_auth_store_json_warns_once(tmp_path: Path) -> None:
     assert store_findings[0].level == WARN
     assert "not readable" in store_findings[0].message
     assert not [item for item in findings if item.level == ERROR]
+
+
+def test_non_utf8_auth_store_is_graceful(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _setup(tmp_path, store=False)
+    path = tmp_path / "secrets" / "tokens.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'{"providers": {"deepseek": {"token": "\xff"}}}')
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network"])
+    output = capsys.readouterr().out
+    assert "Traceback" not in output
+    data = json.loads(output)
+    store_findings = [item for item in data["findings"] if item["check"] == "auth-store"]
+    assert len(store_findings) == 1
+    assert store_findings[0]["level"] == WARN
+    assert "not readable" in store_findings[0]["message"]
+    assert code == 0
 
 
 def test_parent_env_outside_repo_root_is_ignored(

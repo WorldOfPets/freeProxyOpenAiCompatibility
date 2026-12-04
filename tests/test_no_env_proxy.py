@@ -99,6 +99,7 @@ def _string_constants_in_function(tree: ast.Module, name: str) -> set[str]:
         ("src/freeproxy/auth/capture.py", "_launch_chrome"),
         ("src/freeproxy/auth/capture.py", "capture"),
         ("src/freeproxy/native/qwen.py", "_ensure_started"),
+        ("src/freeproxy/native/arena.py", "_ensure_started"),
     ],
 )
 def test_browser_launches_disable_env_proxy(relative: str, function: str) -> None:
