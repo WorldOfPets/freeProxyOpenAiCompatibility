@@ -352,8 +352,14 @@ async def _handle_session(
                 print("Browser will NOT be opened (--no-open).")
         return 0
 
-    prepared = await client.prepare(session_id)
     completed = False
+    try:
+        prepared = await client.prepare(session_id)
+    except BaseException:
+        # The admin may have released the profile and moved the session to
+        # awaiting_human before the interruption reached us.
+        await _cancel_quietly(client, session_id)
+        raise
     try:
         instruction = str(prepared.get("instruction") or "")
         profile = prepared.get("profile") if isinstance(prepared.get("profile"), dict) else {}

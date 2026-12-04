@@ -318,3 +318,29 @@ def test_complete_failure_cancels_session(fake_admin, fake_paths, monkeypatch, c
     assert complete_calls == ["ver_1"]
     assert ("cancel", "ver_1") in calls
     assert "Complete failed" in capsys.readouterr().err
+
+
+def test_keyboard_interrupt_inside_prepare_cancels_session(
+    fake_admin, fake_paths, monkeypatch, capsys
+):
+    async def interrupted(self, session_id):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(FakeAdminClient, "prepare", interrupted)
+    assert run(["--session", "ver_1"]) == 130
+    calls = fake_admin.instances[0].calls
+    assert ("cancel", "ver_1") in calls
+    assert ("complete", "ver_1") not in calls
+    assert "Cancelled" in capsys.readouterr().err
+
+
+def test_prepare_error_cancels_best_effort(fake_admin, fake_paths, monkeypatch, capsys):
+    async def failed(self, session_id):
+        raise cli.VerifyCliError("409: session changed")
+
+    monkeypatch.setattr(FakeAdminClient, "prepare", failed)
+    assert run(["--session", "ver_1"]) == 1
+    calls = fake_admin.instances[0].calls
+    assert ("cancel", "ver_1") in calls
+    assert ("complete", "ver_1") not in calls
+    assert "409: session changed" in capsys.readouterr().err

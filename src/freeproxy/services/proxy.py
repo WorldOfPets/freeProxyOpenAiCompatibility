@@ -32,11 +32,7 @@ from ..rate_limit import ClientLimitResult
 from ..verification.broker import VerificationBroker, WaitOutcome
 from ..verification.detector import VerificationSignal, classify_error
 from ..verification.instructions import instruction_for
-from ..verification.models import (
-    VerificationAction,
-    VerificationReason,
-    VerificationStatus,
-)
+from ..verification.models import VerificationAction, VerificationReason
 from .routing import ModelRouter, ModelTarget
 
 logger = logging.getLogger("freeproxy.proxy")
@@ -771,7 +767,9 @@ class ProxyService:
             model=target.model,
             route=target.route_label,
         )
-        if session.status is VerificationStatus.FAILED:
+        if session.is_terminal:
+            # A late ``verification_paused`` after complete/cancel/failure must
+            # not start another wait/retry loop.
             raise self._verification_error(session)
         if self.settings.verification_mode == "async":
             raise self._verification_error(session)
@@ -869,7 +867,7 @@ class ProxyService:
                             route=target.route_label,
                         )
                         self.verification.note_retried(session, request_id=request_id)
-                        if session.status is VerificationStatus.FAILED:
+                        if session.is_terminal:
                             raise self._verification_error(session)
                         continue
 

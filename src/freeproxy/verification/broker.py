@@ -150,6 +150,12 @@ class VerificationBroker:
                         attempt=session.attempts,
                     )
                     return session
+                if signal.code == "verification_paused" and session.is_terminal:
+                    # A late paused signal after complete/cancel/failure is not
+                    # a new verification round. Keep the terminal state (and
+                    # attempts) untouched; the next real challenge will start a
+                    # fresh session after TTL.
+                    return session
                 if session.status is VerificationStatus.COMPLETED:
                     if session.attempts >= self.max_attempts:
                         session.touch(status=VerificationStatus.FAILED)

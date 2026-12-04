@@ -293,3 +293,23 @@ async def test_expiry_resumes_profile():
     expired = await broker.expire_stale()
     assert [item.id for item in expired] == [session.id]
     assert resumed == ["qwen"]
+
+
+async def test_paused_signal_after_complete_does_not_start_new_round():
+    broker = make_broker()
+    session = await broker.request(provider="qwen", signal=CAPTCHA)
+    await broker.complete(session.id)
+    before = await broker.get(session.id)
+    paused = VerificationSignal(
+        reason=VerificationReason.WAF,
+        action=VerificationAction.BROWSER_CAPTCHA,
+        code="verification_paused",
+    )
+
+    result = await broker.request(provider="qwen", signal=paused, request_id="paused-late")
+
+    assert result.id == before.id
+    assert result.status is VerificationStatus.COMPLETED
+    assert result.attempts == before.attempts == 1
+    assert result.reason is VerificationReason.CAPTCHA
+    assert result.action is VerificationAction.BROWSER_CAPTCHA

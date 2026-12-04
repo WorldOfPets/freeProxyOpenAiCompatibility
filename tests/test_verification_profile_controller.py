@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import playwright.async_api as playwright_api
 import pytest
 
 import freeproxy.native.arena as arena_module
@@ -19,6 +20,12 @@ class FakePage:
     def is_closed(self) -> bool:
         return self.closed
 
+    async def goto(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def expose_function(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
 
 class FakeResource:
     def __init__(self) -> None:
@@ -28,8 +35,37 @@ class FakeResource:
         self.closed = True
 
 
+class FakeContext(FakeResource):
+    def __init__(self) -> None:
+        super().__init__()
+        self.pages: list[FakePage] = []
+
+    async def new_page(self) -> FakePage:
+        page = FakePage()
+        self.pages.append(page)
+        return page
+
+    async def add_cookies(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def add_init_script(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def close(self) -> None:
+        await super().close()
+        for page in self.pages:
+            page.closed = True
+
+
 class FakeBrowser(FakeResource):
-    pass
+    def __init__(self) -> None:
+        super().__init__()
+        self.contexts: list[FakeContext] = []
+
+    async def new_context(self, *args: Any, **kwargs: Any) -> FakeContext:
+        context = FakeContext()
+        self.contexts.append(context)
+        return context
 
 
 class FakePlaywright:
@@ -38,6 +74,59 @@ class FakePlaywright:
 
     async def stop(self) -> None:
         self.stopped = True
+
+
+class StartGate:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.launches = 0
+        self.browsers: list[FakeBrowser] = []
+        self.drivers: list[FakeDriver] = []
+
+    async def wait_for_start(self) -> None:
+        self.started.set()
+        await self.release.wait()
+
+
+class FakeChromium:
+    def __init__(self, gate: StartGate) -> None:
+        self.gate = gate
+
+    async def launch(self, *args: Any, **kwargs: Any) -> FakeBrowser:
+        self.gate.launches += 1
+        await self.gate.wait_for_start()
+        browser = FakeBrowser()
+        self.gate.browsers.append(browser)
+        return browser
+
+    async def launch_persistent_context(self, *args: Any, **kwargs: Any):
+        self.gate.launches += 1
+        await self.gate.wait_for_start()
+        context = FakeContext()
+        return context
+
+
+class FakeDriver(FakePlaywright):
+    def __init__(self, gate: StartGate) -> None:
+        super().__init__()
+        self.chromium = FakeChromium(gate)
+
+
+class FakePlaywrightManager:
+    def __init__(self, gate: StartGate) -> None:
+        self.gate = gate
+
+    async def start(self) -> FakeDriver:
+        driver = FakeDriver(self.gate)
+        self.gate.drivers.append(driver)
+        return driver
+
+
+def _install_fake_playwright(monkeypatch: pytest.MonkeyPatch) -> StartGate:
+    gate = StartGate()
+    monkeypatch.setattr(playwright_api, "async_playwright", lambda: FakePlaywrightManager(gate))
+    return gate
 
 
 def _wire(transport: Any) -> tuple[FakePage, FakeResource, FakeBrowser, FakePlaywright]:
@@ -193,3 +282,125 @@ async def test_runtime_delegates_profile_release_and_resume():
     runtime.clear_verification()
     assert runtime.status()["verification"]["pending"] is False
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_qwen_release_serializes_with_inflight_start(tmp_path, monkeypatch):
+    gate = _install_fake_playwright(monkeypatch)
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+
+    start_task = asyncio.create_task(transport._ensure_started())
+    await asyncio.wait_for(gate.started.wait(), timeout=2)
+    release_task = asyncio.create_task(transport.release_profile())
+    await asyncio.sleep(0)
+    assert transport._request_lock.locked()
+
+    gate.release.set()
+    await asyncio.wait_for(start_task, timeout=2)
+    await asyncio.wait_for(release_task, timeout=2)
+
+    assert gate.launches == 1
+    assert transport._verification_paused is True
+    assert transport._page is None
+    assert transport._context is None
+    assert transport._browser is None
+    assert transport._playwright is None
+    assert gate.browsers[0].closed is True
+    assert gate.browsers[0].contexts[0].closed is True
+    assert gate.drivers[0].stopped is True
+
+    with pytest.raises(NativeError) as info:
+        await transport._ensure_started()
+    assert (info.value.status_code, info.value.code) == (503, "verification_paused")
+    assert gate.launches == 1
+
+    await transport.resume_profile()
+    await transport._ensure_started()
+    assert gate.launches == 2
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_release_serializes_with_inflight_start(tmp_path, monkeypatch):
+    gate = _install_fake_playwright(monkeypatch)
+    transport = ArenaBrowserTransport(tmp_path / "tokens.json")
+
+    async def auth() -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(transport, "_auth_async", auth)
+    start_task = asyncio.create_task(transport._ensure_started())
+    await asyncio.wait_for(gate.started.wait(), timeout=2)
+    release_task = asyncio.create_task(transport.release_profile())
+    await asyncio.sleep(0)
+    assert transport._request_lock.locked()
+
+    gate.release.set()
+    await asyncio.wait_for(start_task, timeout=2)
+    await asyncio.wait_for(release_task, timeout=2)
+
+    assert gate.launches == 1
+    assert transport._verification_paused is True
+    assert transport._page is None
+    assert transport._context is None
+    assert transport._browser is None
+    assert transport._playwright is None
+    assert gate.browsers[0].closed is True
+    assert gate.browsers[0].contexts[0].closed is True
+    assert gate.drivers[0].stopped is True
+
+    with pytest.raises(NativeError) as info:
+        await transport._ensure_started()
+    assert (info.value.status_code, info.value.code) == (503, "verification_paused")
+    assert gate.launches == 1
+
+    await transport.resume_profile()
+    await transport._ensure_started()
+    assert gate.launches == 2
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_qwen_open_completion_rechecks_pause_after_request_lock(tmp_path, monkeypatch):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    calls = 0
+
+    async def fake_ensure_started() -> None:
+        nonlocal calls
+        calls += 1
+
+    monkeypatch.setattr(transport, "_ensure_started", fake_ensure_started)
+    await transport._request_lock.acquire()
+    task = asyncio.create_task(transport.open_completion("hi", "qwen3.7-max", []))
+    await asyncio.sleep(0.01)
+    transport._verification_paused = True
+    transport._request_lock.release()
+
+    with pytest.raises(NativeError) as info:
+        await asyncio.wait_for(task, timeout=2)
+    assert (info.value.status_code, info.value.code) == (503, "verification_paused")
+    assert calls == 1
+    assert transport._request_lock.locked() is False
+
+
+@pytest.mark.asyncio
+async def test_arena_open_completion_rechecks_pause_after_request_lock(tmp_path, monkeypatch):
+    transport = ArenaBrowserTransport(tmp_path / "tokens.json")
+    calls = 0
+
+    async def fake_ensure_started() -> None:
+        nonlocal calls
+        calls += 1
+
+    monkeypatch.setattr(transport, "_ensure_started", fake_ensure_started)
+    await transport._request_lock.acquire()
+    task = asyncio.create_task(transport.open_completion("hi", "model-id"))
+    await asyncio.sleep(0.01)
+    transport._verification_paused = True
+    transport._request_lock.release()
+
+    with pytest.raises(NativeError) as info:
+        await asyncio.wait_for(task, timeout=2)
+    assert (info.value.status_code, info.value.code) == (503, "verification_paused")
+    assert calls == 1
+    assert transport._request_lock.locked() is False

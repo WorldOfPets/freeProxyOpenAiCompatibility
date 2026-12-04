@@ -732,6 +732,17 @@ class QwenBrowserTransport:
         if self._page is not None and not self._page.is_closed():
             return
         async with self._start_lock:
+            if self._closed:
+                raise NativeError(503, "Qwen browser transport is closed", "native_closed")
+            if self._verification_paused:
+                raise NativeError(
+                    503,
+                    "Qwen browser profile is paused for manual verification; "
+                    "run `uv run freeproxy-verify` to finish it.",
+                    "verification_paused",
+                    verification_reason="waf",
+                    verification_action="browser_captcha",
+                )
             if self._page is not None and not self._page.is_closed():
                 return
             # Read the auth store before acquiring Playwright: the blocking read
@@ -1058,6 +1069,15 @@ class QwenBrowserTransport:
         committed = False
         request_id: str | None = None
         try:
+            if self._verification_paused:
+                raise NativeError(
+                    503,
+                    "Qwen browser profile is paused for manual verification; "
+                    "run `uv run freeproxy-verify` to finish it.",
+                    "verification_paused",
+                    verification_reason="waf",
+                    verification_action="browser_captcha",
+                )
             auth = await self._auth_async()
             token = await self._token()
             headers = self._headers(token, auth)
@@ -1239,9 +1259,10 @@ class QwenBrowserTransport:
     async def release_profile(self) -> None:
         """Hand the persistent Chrome profile to a human verifier.
 
-        Waits for the current request to finish, marks the transport paused and
-        closes page/context/browser/Playwright so ``freeproxy-verify`` can open
-        the same profile without a profile lock conflict.
+        Waits for the current request and any in-flight browser start, then
+        marks the transport paused and closes page/context/browser/Playwright.
+        Lock order is ``_request_lock`` -> ``_start_lock``; ``_ensure_started``
+        only takes ``_start_lock``, so the pair cannot deadlock.
         """
         if self._closed:
             raise NativeError(503, "Qwen browser transport is closed", "native_closed")
@@ -1257,10 +1278,25 @@ class QwenBrowserTransport:
                 "provider_busy",
             ) from None
         try:
-            self._verification_paused = True
-            self._queue = None
-            self._active_id = None
-            await self._close_browser()
+            try:
+                await asyncio.wait_for(
+                    self._start_lock.acquire(),
+                    timeout=PROFILE_RELEASE_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                raise NativeError(
+                    503,
+                    "Qwen browser profile is still starting; retry shortly",
+                    "provider_busy",
+                ) from None
+            try:
+                self._verification_paused = True
+                self._queue = None
+                self._active_id = None
+                await self._close_browser()
+            finally:
+                if self._start_lock.locked():
+                    self._start_lock.release()
         finally:
             if self._request_lock.locked():
                 self._request_lock.release()

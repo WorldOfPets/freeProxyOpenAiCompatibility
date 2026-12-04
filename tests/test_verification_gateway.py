@@ -11,6 +11,7 @@ import pytest
 
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProviderConfig, ProxyConfig
+from freeproxy.errors import ProviderBusy, ProviderUnavailable, RateLimitExceeded
 from freeproxy.native.arena import ArenaBrowserTransport
 from freeproxy.native.qwen import QwenBrowserTransport
 
@@ -930,4 +931,333 @@ async def test_paused_arena_attaches_without_opening_breaker(tmp_path, auth_head
         assert runtime.active_requests == 0
         assert runtime.breaker.status()["consecutive_failures"] == 0
         assert app.state.metrics.providers["arena"].errors == 0
+        assert app.state.proxy._global_semaphore._value == 1
+
+
+async def _start_verification_request(app, client, auth_headers, provider="glm"):
+    pending = asyncio.create_task(
+        client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+    )
+    session = await _wait_for_session(app, provider=provider)
+    return pending, session
+
+
+@pytest.mark.asyncio
+async def test_retry_provider_rate_limit_restores_slots(auth_headers, monkeypatch):
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _verification_error()
+        return completion(model="glm-4.7")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+
+        async def fail_acquire():
+            raise RateLimitExceeded(
+                "provider rpm exhausted",
+                retry_after=9,
+                scope="provider:glm",
+                provider="glm",
+            )
+
+        monkeypatch.setattr(app.state.runtimes["glm"], "acquire", fail_acquire)
+        await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "9"
+        assert response.json()["error"]["code"] == "rate_limit_exceeded"
+        assert app.state.runtimes["glm"].active_requests == 0
+        assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.client_limiter._active == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("factory", "code"),
+    [
+        (lambda: ProviderBusy("glm", retry_after=3), "provider_busy"),
+        (
+            lambda: ProviderUnavailable("provider down", provider="glm", retry_after=4),
+            "provider_unavailable",
+        ),
+    ],
+)
+async def test_retry_provider_unavailable_restores_global_slot(
+    auth_headers, monkeypatch, factory, code
+):
+    seen = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen
+        seen += 1
+        if seen == 1:
+            return _verification_error()
+        return completion(model="glm-4.7")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+
+        async def fail_acquire():
+            raise factory()
+
+        monkeypatch.setattr(app.state.runtimes["glm"], "acquire", fail_acquire)
+        await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == code
+        assert app.state.runtimes["glm"].active_requests == 0
+        assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.client_limiter._active == {}
+
+
+@pytest.mark.asyncio
+async def test_retry_gateway_busy_restores_global_slot(auth_headers):
+    seen = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen
+        seen += 1
+        if seen == 1:
+            return _verification_error()
+        return completion(model="glm-4.7")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+        global_max_concurrency=1,
+        global_queue_timeout_seconds=0.05,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+        semaphore = app.state.proxy._global_semaphore
+        await semaphore.acquire()  # occupy the only global slot
+        try:
+            await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+            response = await asyncio.wait_for(pending, timeout=5)
+        finally:
+            semaphore.release()
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "gateway_busy"
+        assert app.state.runtimes["glm"].active_requests == 0
+        assert semaphore._value == 1
+        assert app.state.client_limiter._active == {}
+
+
+@pytest.mark.asyncio
+async def test_retry_success_response_exception_cleans_slots(auth_headers, monkeypatch):
+    seen = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen
+        seen += 1
+        if seen == 1:
+            return _verification_error()
+        return completion(model="glm-4.7")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+
+        async def boom(*args, **kwargs):
+            raise RuntimeError("boom in success response")
+
+        monkeypatch.setattr(app.state.proxy, "_success_response", boom)
+        await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        with pytest.raises(RuntimeError, match="boom in success response"):
+            await asyncio.wait_for(pending, timeout=5)
+        assert app.state.runtimes["glm"].active_requests == 0
+        assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.client_limiter._active == {}
+
+
+@pytest.mark.asyncio
+async def test_paused_hybrid_cancel_and_expire(tmp_path, auth_headers):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("qwen", {"token": "qwen-token"})
+    transport = QwenBrowserTransport(store.path)
+    transport._verification_paused = True
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("non-native transport must not be called")
+
+    settings = make_settings(
+        auth_store_path=store.path,
+        verification_mode="hybrid",
+        verification_hold_seconds=5,
+        verification_ttl_seconds=60,
+        global_max_concurrency=1,
+    )
+    async with gateway(
+        settings,
+        _native_qwen_config(),
+        handler,
+        native_transports={"qwen": transport},
+    ) as (app, client):
+        pending, session = await _start_verification_request(
+            app, client, auth_headers, provider="qwen"
+        )
+        await _admin_post(client, f"/admin/verifications/{session.id}/cancel")
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 503
+        assert response.json()["error"]["verification"]["status"] == "cancelled"
+        assert app.state.runtimes["qwen"].active_requests == 0
+        assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.client_limiter._active == {}
+
+
+@pytest.mark.asyncio
+async def test_paused_hybrid_expire_wakes_waiter(tmp_path, auth_headers):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("qwen", {"token": "qwen-token"})
+    transport = QwenBrowserTransport(store.path)
+    transport._verification_paused = True
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("non-native transport must not be called")
+
+    settings = make_settings(
+        auth_store_path=store.path,
+        verification_mode="hybrid",
+        verification_hold_seconds=5,
+        verification_ttl_seconds=60,
+        global_max_concurrency=1,
+    )
+    async with gateway(
+        settings,
+        _native_qwen_config(),
+        handler,
+        native_transports={"qwen": transport},
+    ) as (app, client):
+        pending, session = await _start_verification_request(
+            app, client, auth_headers, provider="qwen"
+        )
+        await app.state.verification_broker.expire(session.id)
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 503
+        assert response.json()["error"]["verification"]["status"] == "expired"
+        assert app.state.runtimes["qwen"].active_requests == 0
+        assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.client_limiter._active == {}
+
+
+class DisconnectSSE(httpx.AsyncByteStream):
+    def __init__(self, started: asyncio.Event, gate: asyncio.Event) -> None:
+        self.started = started
+        self.gate = gate
+
+    async def __aiter__(self):
+        self.started.set()
+        yield b'data: {"choices":[{"index":0,"delta":{"content":"first"}}]}\n\n'
+        await self.gate.wait()
+        yield b"data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+async def test_fallback_sse_client_disconnect_releases_slots(auth_headers):
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "glm.test":
+            return _verification_error()
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=DisconnectSSE(started, gate),
+        )
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=0.05,
+        verification_ttl_seconds=30,
+        verification_fallback_on_timeout=True,
+        global_max_concurrency=1,
+    )
+    payload = {**PAYLOAD, "stream": True}
+    async with gateway(settings, _config(), handler) as (app, client):
+        request = client.build_request(
+            "POST", "/v1/chat/completions", json=payload, headers=auth_headers
+        )
+        send_task = asyncio.create_task(client.send(request, stream=True))
+        await asyncio.wait_for(started.wait(), timeout=3)
+        send_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await send_task
+        gate.set()
+        await asyncio.sleep(0.05)
+        assert app.state.runtimes["qwen"].active_requests == 0
+        assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.client_limiter._active == {}
+
+
+@pytest.mark.asyncio
+async def test_paused_after_complete_does_not_restart_round(tmp_path, auth_headers, monkeypatch):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("qwen", {"token": "qwen-token"})
+    transport = QwenBrowserTransport(store.path)
+    transport._verification_paused = True
+
+    async def keep_paused() -> None:
+        transport._verification_paused = True
+
+    monkeypatch.setattr(transport, "resume_profile", keep_paused)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("non-native transport must not be called")
+
+    settings = make_settings(
+        auth_store_path=store.path,
+        verification_mode="hybrid",
+        verification_hold_seconds=5,
+        verification_ttl_seconds=60,
+        global_max_concurrency=1,
+    )
+    async with gateway(
+        settings,
+        _native_qwen_config(),
+        handler,
+        native_transports={"qwen": transport},
+    ) as (app, client):
+        pending, session = await _start_verification_request(
+            app, client, auth_headers, provider="qwen"
+        )
+        await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 503
+
+        # complete() resumes the profile; simulate a late request that still
+        # observes the paused flag before the next real request.
+        transport._verification_paused = True
+        late = await asyncio.wait_for(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers),
+            timeout=5,
+        )
+        assert late.status_code == 503
+        assert late.json()["error"]["verification"]["status"] == "completed"
+        current = await app.state.verification_broker.get(session.id)
+        assert current.status.value == "completed"
+        assert current.attempts == 1
+        assert app.state.runtimes["qwen"].active_requests == 0
         assert app.state.proxy._global_semaphore._value == 1
