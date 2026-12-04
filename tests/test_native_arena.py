@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
@@ -578,25 +579,30 @@ async def test_arena_unknown_model_returns_404(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_arena_app_hides_internal_error_details(tmp_path):
+async def test_arena_app_hides_internal_error_details(tmp_path, caplog):
     sentinel = "sentinel-auth-store-path"
     app = create_arena_app(
         _store(tmp_path),
         transport=ExplodingTransport(RuntimeError(f"cannot read {sentinel}")),
         catalog=FakeCatalog(),
     )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://native"
-    ) as client:
-        response = await client.post(
-            "/v1/chat/completions",
-            json={"model": "model-one", "messages": [{"role": "user", "content": "hi"}]},
-        )
+    with caplog.at_level(logging.ERROR, logger="freeproxy.native.arena"):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://native"
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                json={"model": "model-one", "messages": [{"role": "user", "content": "hi"}]},
+            )
     assert response.status_code == 502
     payload = response.json()
     assert payload["error"]["code"] == "native_error"
     assert payload["error"]["message"] == "Native Arena error; check gateway logs"
     assert sentinel not in response.text
+    assert any(
+        record.name == "freeproxy.native.arena" and record.levelno >= logging.ERROR
+        for record in caplog.records
+    )
 
 
 class FakeBrowserTransport:
@@ -703,6 +709,31 @@ async def test_arena_completion_processes_queue_until_done():
     assert completion.parser.finalize() == "length"
     await completion.aclose()
     assert transport.finished == ["request-1"]
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_aclose_releases_request_lock(tmp_path):
+    transport = ArenaBrowserTransport(_store(tmp_path))
+    await transport._request_lock.acquire()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    transport._queue = queue
+    transport._active_id = "request-1"
+
+    async def idle() -> None:
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(idle())
+    completion = ArenaBrowserCompletion(
+        transport, task, queue, "request-1", ArenaStreamParser(), idle_seconds=1.0
+    )
+
+    await completion.aclose()
+
+    assert transport._request_lock.locked() is False
+    assert transport._active_id is None
+    assert transport._queue is None
+    assert task.done()
+    await transport.aclose()
 
 
 @pytest.mark.asyncio
