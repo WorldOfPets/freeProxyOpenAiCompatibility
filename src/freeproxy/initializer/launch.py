@@ -12,6 +12,7 @@ error rather than a silent second process.
 
 from __future__ import annotations
 
+import os
 import socket
 import time
 from collections.abc import Mapping
@@ -120,9 +121,13 @@ def start_or_reuse_gateway(
 
         log_file = up.log_path()
         try:
+            # Spawn with the process env only: the child must read `.env` itself
+            # so pydantic-settings source precedence matches direct/`freeproxy-up`
+            # startup. Flattening `.env` into the child env would let a dotenv
+            # value override a same-name process variable in the gateway.
             process = up.start_gateway(
                 cwd=cwd,
-                env=dict(raw),
+                env=dict(os.environ),
                 log_file=log_file,
                 pid_file=up.pid_path(),
             )

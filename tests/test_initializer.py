@@ -11,6 +11,7 @@ import io
 import os
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -509,6 +510,75 @@ def test_launch_starts_gateway(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     monkeypatch.setattr(launch.up, "pid_path", lambda: tmp_path / "gateway.pid")
     result = launch.start_or_reuse_gateway(cwd=tmp_path, raw={})
     assert result.started and not result.already_running
+
+
+def _capture_child_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: dict[str, str]
+) -> dict[str, str]:
+    """Run the launch path and return the env passed to ``up.start_gateway``."""
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
+    monkeypatch.setattr(launch, "_port_free", lambda host, port: True)
+    monkeypatch.setattr(launch, "_wait_for_health", lambda client, origin, timeout: True)
+    captured: dict[str, object] = {}
+
+    def fake_start_gateway(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(launch.up, "start_gateway", fake_start_gateway)
+    monkeypatch.setattr(launch.up, "log_path", lambda: tmp_path / "gateway.log")
+    monkeypatch.setattr(launch.up, "pid_path", lambda: tmp_path / "gateway.pid")
+    launch.start_or_reuse_gateway(cwd=tmp_path, raw=raw)
+    env = captured["env"]
+    assert isinstance(env, dict)
+    return env
+
+
+def test_launch_child_env_is_process_env_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=dotenv.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "process.json")
+    # `merged_env` flattens `.env` over the process env; the launch path must not
+    # forward that flattened mapping to the child.
+    raw = {"FP_AUTH_STORE_PATH": "dotenv.json", "FP_AUTH_STORE": "process.json"}
+
+    env = _capture_child_env(monkeypatch, tmp_path, raw)
+
+    assert env["FP_AUTH_STORE"] == "process.json"
+    assert "FP_AUTH_STORE_PATH" not in env
+
+
+@pytest.mark.parametrize(
+    "dotenv_line",
+    [
+        "FP_AUTH_STORE_PATH=dotenv.json\n",
+        "FP_AUTH_STORE_PATH=\n",
+    ],
+)
+def test_launch_child_env_preserves_store_precedence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dotenv_line: str
+) -> None:
+    """The child must resolve the auth store exactly like the parent wizard.
+
+    `up._run` (and thus `freeproxy-up`) spawns with `os.environ.copy()`, so the
+    child's Settings sees the process env plus `cwd/.env`. Modelling the child
+    with the captured env proves init matches that source precedence and would
+    fail if `.env` were flattened into the child env again.
+    """
+    (tmp_path / ".env").write_text(dotenv_line, encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "process.json")
+    dotenv_value = dotenv_line.split("=", 1)[1].strip()
+    raw = {"FP_AUTH_STORE_PATH": dotenv_value, "FP_AUTH_STORE": "process.json"}
+
+    child_env = _capture_child_env(monkeypatch, tmp_path, raw)
+
+    assert child_env["FP_AUTH_STORE"] == "process.json"
+
+    parent_store = providers.store_path(tmp_path, {})
+    with mock.patch.dict(os.environ, child_env, clear=True):
+        child_store = _settings_store(tmp_path)
+    assert parent_store == child_store == tmp_path / "process.json"
 
 
 def test_launch_timeout_stops_spawned(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
