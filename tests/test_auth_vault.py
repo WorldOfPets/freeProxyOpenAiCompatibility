@@ -6,12 +6,14 @@ import os
 import shutil
 import stat
 import struct
+import subprocess
+import types
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from freeproxy.auth import audit, vault
+from freeproxy.auth import audit, fslinks, vault
 from freeproxy.auth import cli as auth_cli
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore, secure_write
@@ -109,6 +111,41 @@ def _build_archive(
     out = tmp_path / "custom.vault"
     vault._encrypt_zip(zip_path, out, passphrase, n=2**10)
     return out
+
+
+def _decrypted_entries(tmp_path: Path, archive: Path) -> dict[str, bytes]:
+    zip_path = tmp_path / f"{archive.stem}-payload.zip"
+    vault._decrypt_archive(archive, zip_path, PASSPHRASE)
+    with zipfile.ZipFile(zip_path) as payload:
+        return {info.filename: payload.read(info.filename) for info in payload.infolist()}
+
+
+def _symlink_dir_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a directory symlink here: {exc}")
+
+
+def _junction_dir_or_skip(link: Path, target: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("directory junctions are Windows-only")
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        pytest.skip(f"cannot create a directory junction here: {detail}")
+
+
+def _redirect_dir_or_skip(link: Path, target: Path, kind: str) -> None:
+    if kind == "junction":
+        _junction_dir_or_skip(link, target)
+    else:
+        _symlink_dir_or_skip(link, target)
 
 
 def test_export_import_round_trip(tmp_path):
@@ -234,6 +271,217 @@ def test_export_refuses_case_insensitive_audit_target(tmp_path):
     target = paths.secrets_dir / "AUDIT.LOG"
     with pytest.raises(VaultError, match="refusing to overwrite auth state"):
         vault.export_archive(paths, "qwen", target, PASSPHRASE)
+    assert not target.exists()
+
+
+def test_export_refuses_credential_files_and_backups_anywhere(tmp_path):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    sibling_repo = paths.deepseek_repo
+    sibling_repo.mkdir(parents=True)
+    for target in (
+        tmp_path / ".env.bak-20260101-000000",
+        config_dir / "providers.local.json.bak-x",
+        sibling_repo / "deepseek-auth.json",
+    ):
+        with pytest.raises(VaultError, match="refusing to overwrite a credential file"):
+            vault.export_archive(paths, "qwen", target, PASSPHRASE)
+        assert not target.exists()
+
+
+def test_export_allows_vault_outside_secrets(tmp_path):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    target = tmp_path / "backups" / "auth-profile.vault"
+
+    result = vault.export_archive(paths, "qwen", target, PASSPHRASE)
+
+    assert result.archive == target
+    assert target.is_file()
+
+
+def test_export_does_not_follow_symlinked_browser_root(tmp_path):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    external = tmp_path / "external-browser"
+    external.mkdir()
+    (external / "Cookies").write_text("outside-browser-secret", encoding="utf-8")
+    profile = paths.browser_profile("qwen")
+    shutil.rmtree(profile)
+    _symlink_dir_or_skip(profile, external)
+
+    archive = tmp_path / "browser-symlink.vault"
+    vault.export_archive(paths, "qwen", archive, PASSPHRASE)
+
+    entries = _decrypted_entries(tmp_path, archive)
+    assert not any(name.startswith("browser/qwen/") for name in entries)
+    assert all(b"outside-browser-secret" not in data for data in entries.values())
+
+
+def test_export_does_not_follow_symlinked_export_root(tmp_path):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    external = tmp_path / "external-exports"
+    external.mkdir()
+    (external / "auth_token.txt").write_text("outside-export-secret", encoding="utf-8")
+    exports = paths.export_dir_for("qwen")
+    shutil.rmtree(exports)
+    _symlink_dir_or_skip(exports, external)
+
+    archive = tmp_path / "exports-symlink.vault"
+    vault.export_archive(paths, "qwen", archive, PASSPHRASE)
+
+    entries = _decrypted_entries(tmp_path, archive)
+    assert not any(name.startswith("exports/qwen/") for name in entries)
+    assert all(b"outside-export-secret" not in data for data in entries.values())
+
+
+@pytest.mark.parametrize("kind", ("symlink", "junction"))
+def test_export_refuses_link_like_browser_root(tmp_path, kind):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    external = tmp_path / "external-browser"
+    (external / "qwen").mkdir(parents=True)
+    (external / "qwen" / "Cookies").write_text("outside-browser-secret", encoding="utf-8")
+    shutil.rmtree(paths.browser_dir)
+    _redirect_dir_or_skip(paths.browser_dir, external, kind)
+
+    archive = tmp_path / "browser-root-link.vault"
+    with pytest.raises(VaultError, match="symlink or junction"):
+        vault.export_archive(paths, "qwen", archive, PASSPHRASE)
+
+    assert not archive.exists()
+    assert (external / "qwen" / "Cookies").is_file()
+
+
+def test_export_refuses_junction_on_secrets_root(tmp_path):
+    external = tmp_path / "external-secrets"
+    (external / "browser" / "qwen").mkdir(parents=True)
+    (external / "browser" / "qwen" / "Cookies").write_text("outside", encoding="utf-8")
+    (external / "tokens.json").write_text(
+        json.dumps({"version": 1, "providers": {"qwen": {"token": "qwen-token-secret"}}}),
+        encoding="utf-8",
+    )
+    secrets = tmp_path / "secrets"
+    _junction_dir_or_skip(secrets, external)
+    paths = AuthPaths(store=secrets / "tokens.json", browser_dir=secrets / "browser")
+
+    archive = tmp_path / "secrets-junction.vault"
+    with pytest.raises(VaultError, match="configured auth directory is a symlink or junction"):
+        vault.export_archive(paths, "qwen", archive, PASSPHRASE)
+
+    assert not archive.exists()
+    assert (external / "browser" / "qwen" / "Cookies").is_file()
+
+
+def test_export_warns_when_skipping_link_like_provider_dir(tmp_path, capsys):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    external = tmp_path / "external-qwen"
+    external.mkdir()
+    (external / "Cookies").write_text("outside", encoding="utf-8")
+    shutil.rmtree(paths.browser_profile("qwen"))
+    _junction_dir_or_skip(paths.browser_profile("qwen"), external)
+
+    archive = tmp_path / "provider-junction.vault"
+    result = vault.export_archive(paths, "qwen", archive, PASSPHRASE)
+
+    assert result.entries
+    entries = _decrypted_entries(tmp_path, archive)
+    assert not any(name.startswith("browser/qwen/") for name in entries)
+    err = capsys.readouterr().err
+    assert "symlink or junction" in err
+    assert str(paths.browser_profile("qwen")) in err
+
+
+def test_is_link_like_ignores_cloud_placeholders(tmp_path, monkeypatch):
+    target = tmp_path / "placeholder"
+    target.write_text("cloud-data", encoding="utf-8")
+    monkeypatch.setattr(fslinks, "_REPARSE_POINT_ATTRIBUTE", 0x400)
+    monkeypatch.setattr(fslinks, "_JUNCTION_TAG", 0xA0000003)
+    monkeypatch.setattr(fslinks, "_SYMLINK_TAG", 0xA000000C)
+
+    def _stat(tag: int) -> types.SimpleNamespace:
+        return types.SimpleNamespace(st_file_attributes=0x400, st_reparse_tag=tag)
+
+    monkeypatch.setattr(fslinks.os, "lstat", lambda _path: _stat(0x9000001A))
+    assert vault._is_link_like(target) is False
+
+    monkeypatch.setattr(fslinks.os, "lstat", lambda _path: _stat(0xA0000003))
+    assert vault._is_link_like(target) is True
+
+    monkeypatch.setattr(fslinks.os, "lstat", lambda _path: _stat(0xA000000C))
+    assert vault._is_link_like(target) is True
+
+    def _denied(_path):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(fslinks.os, "lstat", _denied)
+    assert vault._is_link_like(target) is False
+
+
+@pytest.mark.parametrize("kind", ("symlink", "junction"))
+def test_export_refuses_link_like_export_root(tmp_path, kind):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    external = tmp_path / "external-exports"
+    (external / "qwen").mkdir(parents=True)
+    (external / "qwen" / "auth_token.txt").write_text("outside-export-secret", encoding="utf-8")
+    shutil.rmtree(paths.export_dir)
+    _redirect_dir_or_skip(paths.export_dir, external, kind)
+
+    archive = tmp_path / "exports-root-link.vault"
+    with pytest.raises(VaultError, match="symlink or junction"):
+        vault.export_archive(paths, "qwen", archive, PASSPHRASE)
+
+    assert not archive.exists()
+    assert (external / "qwen" / "auth_token.txt").is_file()
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "auth_token.txt",
+        "token.txt",
+        "cookies.json",
+        "baxia.json",
+        "auth_token.txt.bak-20260101-000000",
+        "cookies.json.bak-old",
+    ),
+)
+def test_export_refuses_qwen_credential_output_names(tmp_path, name):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    target = tmp_path / "elsewhere" / name
+
+    with pytest.raises(VaultError, match="refusing to overwrite a credential file"):
+        vault.export_archive(paths, "qwen", target, PASSPHRASE)
+
+    assert not target.exists()
+
+
+def test_export_refuses_output_inside_provider_checkouts(tmp_path):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    for repo in (paths.deepseek_repo, paths.qwen_repo, paths.glm_repo):
+        target = repo / "auth.vault"
+        with pytest.raises(VaultError, match="provider checkout"):
+            vault.export_archive(paths, "qwen", target, PASSPHRASE)
+        assert not target.exists()
+
+
+def test_export_refuses_trailing_dot_credential_name(tmp_path):
+    paths = _paths(tmp_path)
+    _seed(paths)
+    target = tmp_path / "backups" / "tokens.json."
+    if os.name != "nt":
+        assert target.name.rstrip(" .") == "tokens.json"
+
+    with pytest.raises(VaultError, match="refusing to overwrite a credential file"):
+        vault.export_archive(paths, "qwen", target, PASSPHRASE)
+
     assert not target.exists()
 
 
@@ -719,7 +967,7 @@ def test_audit_unwritable_target_is_reported(tmp_path, capsys):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
-def test_existing_parent_modes_are_not_tightened(tmp_path):
+def test_existing_arbitrary_parent_modes_are_not_tightened(tmp_path):
     existing = tmp_path / "existing"
     existing.mkdir()
     existing.chmod(0o755)
@@ -733,6 +981,138 @@ def test_existing_parent_modes_are_not_tightened(tmp_path):
     created = tmp_path / "new"
     vault._ensure_private_dir(created)
     assert stat.S_IMODE(created.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+def test_existing_secrets_root_is_tightened(tmp_path):
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    secrets.chmod(0o755)
+
+    vault._ensure_private_dir(secrets)
+    assert stat.S_IMODE(secrets.stat().st_mode) == 0o700
+
+    secrets.chmod(0o755)
+    secure_write(secrets / "tokens.json", "{}")
+    assert stat.S_IMODE(secrets.stat().st_mode) == 0o700
+    assert stat.S_IMODE((secrets / "tokens.json").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+def test_audit_tightens_only_the_secrets_root(tmp_path):
+    repository_root = tmp_path / "repo"
+    repository_root.mkdir()
+    repository_root.chmod(0o755)
+
+    audit.append_audit(
+        repository_root / "audit.log",
+        action="profile export",
+        providers=("qwen",),
+        dry_run=False,
+        outcome="ok",
+    )
+    assert stat.S_IMODE(repository_root.stat().st_mode) == 0o755
+
+    secrets = repository_root / "secrets"
+    secrets.mkdir()
+    secrets.chmod(0o755)
+    audit.append_audit(
+        secrets / "audit.log",
+        action="profile export",
+        providers=("qwen",),
+        dry_run=False,
+        outcome="ok",
+    )
+    assert stat.S_IMODE(secrets.stat().st_mode) == 0o700
+    assert stat.S_IMODE((secrets / "audit.log").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+def test_chmod_private_tree_does_not_follow_links(tmp_path):
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "inside").write_text("x", encoding="utf-8")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret"
+    outside_file.write_text("y", encoding="utf-8")
+    outside_file.chmod(0o644)
+    outside_dir.chmod(0o755)
+    try:
+        (root / "dir-link").symlink_to(outside_dir, target_is_directory=True)
+        (root / "file-link").symlink_to(outside_file)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+    vault._chmod_private_tree(root)
+
+    assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
+    assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE((root / "inside").stat().st_mode) == 0o600
+
+
+def test_audit_refuses_symlinked_log_path(tmp_path, capsys):
+    outside = tmp_path / "outside.log"
+    outside.write_text("keep\n", encoding="utf-8")
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    link = secrets / "audit.log"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+    ok = audit.append_audit(
+        link,
+        action="profile export",
+        providers=("qwen",),
+        dry_run=False,
+        outcome="ok",
+    )
+
+    assert ok is False
+    assert "symlink or junction" in capsys.readouterr().err
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_audit_refuses_junction_parent(tmp_path, capsys):
+    external = tmp_path / "external"
+    external.mkdir()
+    secrets = tmp_path / "secrets"
+    _junction_dir_or_skip(secrets, external)
+
+    ok = audit.append_audit(
+        secrets / "audit.log",
+        action="profile export",
+        providers=("qwen",),
+        dry_run=False,
+        outcome="ok",
+    )
+
+    assert ok is False
+    assert "symlink or junction" in capsys.readouterr().err
+    assert not (external / "audit.log").exists()
+
+
+def test_audit_writes_when_only_a_higher_ancestor_is_a_link(tmp_path):
+    real = tmp_path / "real"
+    (real / "inner").mkdir(parents=True)
+    link = tmp_path / "linked"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+    ok = audit.append_audit(
+        link / "inner" / "audit.log",
+        action="profile export",
+        providers=("qwen",),
+        dry_run=False,
+        outcome="ok",
+    )
+
+    assert ok is True
+    assert (real / "inner" / "audit.log").is_file()
 
 
 def test_zip_write_value_error_is_vault_error(tmp_path, monkeypatch):

@@ -8,6 +8,9 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from .fslinks import chmod_no_follow
+from .paths import is_secrets_root
+
 _STORE_VERSION = 1
 
 
@@ -34,9 +37,8 @@ def decode_jwt_expiry(token: str) -> int | None:
 def secure_write(path: Path, text: str, *, mode: int = 0o600) -> None:
     existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not existed:
-        with suppress(OSError):
-            path.parent.chmod(0o700)
+    if not existed or is_secrets_root(path.parent):
+        chmod_no_follow(path.parent, 0o700)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:

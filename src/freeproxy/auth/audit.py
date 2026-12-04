@@ -16,6 +16,9 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .fslinks import chmod_no_follow, is_link_like
+from .paths import is_secrets_root
+
 
 def utc_timestamp() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -32,6 +35,19 @@ def relative_display(path: Path | str, root: Path) -> str:
     return str(candidate)
 
 
+def _first_link_like(path: Path) -> Path | None:
+    """Return the log file or its immediate parent when either is a link.
+
+    Higher ancestors do not block logging: a project under a symlinked ``/tmp``
+    or a redirected Windows profile is an ordinary working directory, and
+    refusing there would silence the audit log without any security gain.
+    """
+    for candidate in (path, path.parent):
+        if is_link_like(candidate):
+            return candidate
+    return None
+
+
 def append_audit(
     path: Path,
     *,
@@ -44,6 +60,13 @@ def append_audit(
 ) -> bool:
     """Append one JSON line. Returns ``False`` when the log could not be written."""
     try:
+        linked = _first_link_like(path)
+        if linked is not None:
+            print(
+                f"WARNING: refusing to write audit log through a symlink or junction: {linked}",
+                file=sys.stderr,
+            )
+            return False
         base = root if root is not None else path.parent
         record = {
             "timestamp": utc_timestamp(),
@@ -54,9 +77,10 @@ def append_audit(
             "paths": sorted({relative_display(item, base) for item in affected_paths}),
         }
         line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+        parent_existed = path.parent.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with suppress(OSError):
-            path.parent.chmod(0o700)
+        if not parent_existed or is_secrets_root(path.parent):
+            chmod_no_follow(path.parent, 0o700)
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, flags, 0o600)
         try:
@@ -68,8 +92,7 @@ def append_audit(
             with suppress(OSError):
                 os.close(fd)
             raise
-        with suppress(OSError):
-            path.chmod(0o600)
+        chmod_no_follow(path, 0o600)
     except (OSError, RuntimeError, UnicodeError, TypeError, ValueError) as exc:
         reason = getattr(exc, "strerror", None) or exc.__class__.__name__
         print(f"WARNING: cannot write audit log {path}: {reason}", file=sys.stderr)

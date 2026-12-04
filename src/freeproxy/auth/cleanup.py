@@ -24,6 +24,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .fslinks import is_link_like as _is_link_like
 from .paths import AuthPaths
 from .store import AuthStoreError, TokenStore
 
@@ -70,6 +71,10 @@ class CleanupPlan:
     ca_bundle: Path | None
     include_ca: bool
     dry_run: bool
+    browser_root: Path
+    export_root: Path
+    browser_parents: tuple[Path, ...]
+    export_parents: tuple[Path, ...]
     notes: tuple[str, ...] = ()
 
     @property
@@ -294,6 +299,10 @@ def plan(
         ca_bundle=ca_bundle,
         include_ca=include_ca and wants_giga,
         dry_run=dry_run,
+        browser_root=paths.browser_dir,
+        export_root=paths.export_dir,
+        browser_parents=browser_parents,
+        export_parents=export_parents,
         notes=tuple(notes),
     )
 
@@ -428,9 +437,49 @@ def _strip_env_keys(text: str, keys: Sequence[str]) -> tuple[str, tuple[str, ...
     return "".join(kept), tuple(removed)
 
 
+def _within_unresolved(path: Path, root: Path) -> bool:
+    """Return True when *path* is under *root* without resolving either path."""
+    try:
+        Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(root)))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _removal_refusal(path: Path, roots: Iterable[Path]) -> tuple[str, bool] | None:
+    """Return why *path* must not be removed through *roots*, or None when safe.
+
+    The boolean is True for a link-like refusal, which is a security error, and
+    False for a path that is merely outside the configured roots.
+    """
+    if _is_link_like(path):
+        return "path is a symlink or junction", True
+    for root in roots:
+        if _is_link_like(root) and _within_unresolved(path, root):
+            return "configured auth directory is a symlink or junction", True
+    if any(_inside(path, root) for root in roots):
+        return None
+    return "path is outside the configured root", False
+
+
 def _remove_target(
-    path: Path, cleanup_plan: CleanupPlan, outcome: CleanupOutcome, label: str
+    path: Path,
+    cleanup_plan: CleanupPlan,
+    outcome: CleanupOutcome,
+    label: str,
+    *,
+    roots: Iterable[Path] | None = None,
 ) -> None:
+    if roots is not None:
+        refusal = _removal_refusal(path, roots)
+        if refusal is not None:
+            reason, link_like = refusal
+            message = f"{label} refused, {reason}: {path}"
+            if link_like:
+                outcome.errors.append(message)
+            else:
+                outcome.warnings.append(f"{label} skipped, {reason}: {path}")
+            return
     if not path.exists() and not path.is_symlink():
         outcome.missing.append(path)
         return
@@ -438,7 +487,7 @@ def _remove_target(
         outcome.would_remove.append(path)
         return
     try:
-        if path.is_dir() and not path.is_symlink():
+        if path.is_dir() and not _is_link_like(path):
             shutil.rmtree(path)
         else:
             path.unlink()
@@ -540,7 +589,12 @@ def _execute_ca(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
 
 
 def _drop_success_backups(cleanup_plan: CleanupPlan, outcome: CleanupOutcome) -> None:
-    if cleanup_plan.provider != ALL_PROVIDERS or cleanup_plan.dry_run or outcome.errors:
+    if (
+        cleanup_plan.provider != ALL_PROVIDERS
+        or cleanup_plan.dry_run
+        or outcome.errors
+        or outcome.warnings
+    ):
         return
     kept: list[Path] = []
     for backup in outcome.backups:
@@ -561,15 +615,45 @@ def execute(cleanup_plan: CleanupPlan) -> CleanupOutcome:
     outcome = CleanupOutcome(dry_run=cleanup_plan.dry_run)
     _execute_store(cleanup_plan, outcome)
     for path in cleanup_plan.profiles:
-        _remove_target(path, cleanup_plan, outcome, "browser profile")
+        _remove_target(
+            path,
+            cleanup_plan,
+            outcome,
+            "browser profile",
+            roots=(cleanup_plan.browser_root, cleanup_plan.store.parent),
+        )
     for path in cleanup_plan.exports:
-        _remove_target(path, cleanup_plan, outcome, "export")
+        _remove_target(
+            path,
+            cleanup_plan,
+            outcome,
+            "export",
+            roots=(cleanup_plan.export_root, cleanup_plan.store.parent),
+        )
     for path in cleanup_plan.profile_backups:
-        _remove_target(path, cleanup_plan, outcome, "profile backup")
+        _remove_target(
+            path,
+            cleanup_plan,
+            outcome,
+            "profile backup",
+            roots=(*cleanup_plan.browser_parents, cleanup_plan.store.parent),
+        )
     for path in cleanup_plan.export_backups:
-        _remove_target(path, cleanup_plan, outcome, "export backup")
+        _remove_target(
+            path,
+            cleanup_plan,
+            outcome,
+            "export backup",
+            roots=(*cleanup_plan.export_parents, cleanup_plan.store.parent),
+        )
     for path in cleanup_plan.store_backups:
-        _remove_target(path, cleanup_plan, outcome, "token store backup")
+        _remove_target(
+            path,
+            cleanup_plan,
+            outcome,
+            "token store backup",
+            roots=(cleanup_plan.store.parent,),
+        )
     for path in cleanup_plan.env_backups:
         _remove_target(path, cleanup_plan, outcome, "env backup")
     for path in cleanup_plan.vaults:

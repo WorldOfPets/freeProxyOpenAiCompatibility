@@ -22,6 +22,7 @@ import base64
 import errno
 import json
 import os
+import re
 import shutil
 import stat
 import struct
@@ -41,7 +42,9 @@ from Crypto.Cipher import AES
 from Crypto.Protocol.KDF import scrypt
 
 from .. import __version__
-from .paths import AuthPaths
+from .fslinks import chmod_no_follow
+from .fslinks import is_link_like as _is_link_like
+from .paths import AuthPaths, is_secrets_root
 from .store import AuthStoreError, TokenStore, secure_write
 
 ARCHIVE_MAGIC = b"FPVAULT"
@@ -100,6 +103,22 @@ GIGA_MESSAGE = (
     "giga has no exportable browser profile: GigaChat credentials live in .env, "
     "not in secrets/tokens.json"
 )
+
+_PROTECTED_OUTPUT_NAMES: frozenset[str] = frozenset(
+    {
+        ".env",
+        "tokens.json",
+        "tokens.sqlite",
+        "upstream.env",
+        "deepseek-auth.json",
+        "providers.local.json",
+        "auth_token.txt",
+        "token.txt",
+        "cookies.json",
+        "baxia.json",
+    }
+)
+_BACKUP_SUFFIX_RE = re.compile(r"\.bak-.*$", re.IGNORECASE)
 
 
 class VaultError(RuntimeError):
@@ -178,9 +197,8 @@ def _check_passphrase(passphrase: str) -> None:
 def _ensure_private_dir(path: Path) -> None:
     existed = path.exists()
     path.mkdir(parents=True, exist_ok=True)
-    if not existed:
-        with suppress(OSError):
-            os.chmod(path, 0o700)
+    if not existed or is_secrets_root(path):
+        chmod_no_follow(path, 0o700)
 
 
 def _chmod_private_file(path: Path) -> None:
@@ -208,10 +226,34 @@ def _normalize_provider_name(provider: str) -> str:
     return provider
 
 
+def _is_real_directory(path: Path) -> bool:
+    return path.is_dir() and not _is_link_like(path)
+
+
+def _is_safe_provider_dir(target: Path, root: Path) -> bool:
+    return _is_real_directory(target) and _is_within(target, root)
+
+
+def _ensure_configured_roots(paths: AuthPaths) -> None:
+    """Refuse to export/import through a symlinked or junctioned root."""
+    for root, label in (
+        (paths.browser_dir, "browser directory"),
+        (paths.export_dir, "export directory"),
+        (paths.store.parent, "auth directory"),
+    ):
+        if _is_link_like(root):
+            raise VaultError(
+                f"configured {label} is a symlink or junction: {root}; "
+                "replace it with a real directory"
+            )
+
+
 def _provider_has_data(paths: AuthPaths, store: TokenStore, provider: str) -> bool:
     if store.provider(provider):
         return True
-    return paths.browser_profile(provider).is_dir() or paths.export_dir_for(provider).is_dir()
+    return _is_safe_provider_dir(
+        paths.browser_profile(provider), paths.browser_dir
+    ) or _is_safe_provider_dir(paths.export_dir_for(provider), paths.export_dir)
 
 
 def _selected_for_export(
@@ -219,6 +261,7 @@ def _selected_for_export(
     store: TokenStore,
     providers: str | Iterable[str],
 ) -> tuple[str, ...]:
+    _ensure_configured_roots(paths)
     if isinstance(providers, str):
         if providers == "all":
             selected = tuple(
@@ -249,22 +292,23 @@ def _selected_for_export(
 
 
 def _iter_profile_files(root: Path, prefix: str) -> Iterable[tuple[str, Path]]:
-    resolved = root.resolve()
-    for current, dirs, files in os.walk(resolved):
+    if not _is_real_directory(root):
+        return
+    for current, dirs, files in os.walk(root):
         current_path = Path(current)
         dirs[:] = sorted(
             item
             for item in dirs
-            if item not in SKIP_NAMES and not (current_path / item).is_symlink()
+            if item not in SKIP_NAMES and not _is_link_like(current_path / item)
         )
         for name in sorted(files):
             if name in SKIP_NAMES:
                 continue
             file_path = current_path / name
-            if file_path.is_symlink() or not file_path.is_file():
+            if _is_link_like(file_path) or not file_path.is_file():
                 continue
             try:
-                relative = file_path.relative_to(resolved).as_posix()
+                relative = file_path.relative_to(root).as_posix()
             except ValueError:
                 continue
             yield f"{prefix}/{relative}", file_path
@@ -338,7 +382,7 @@ def _write_zip(
                     skipped += 1
 
             profile = paths.browser_profile(provider)
-            if profile.is_dir():
+            if _is_safe_provider_dir(profile, paths.browser_dir):
                 for name, source in _iter_profile_files(profile, f"browser/{provider}"):
                     if not _accept_export_name(name, seen):
                         skipped += 1
@@ -350,9 +394,14 @@ def _write_zip(
                             f"cannot add archive entry: {name} ({exc.__class__.__name__})"
                         ) from exc
                     _append(ArchiveEntry(name, archive.getinfo(name).file_size, "browser"))
+            elif _is_link_like(profile):
+                print(
+                    f"WARNING: skipping browser profile that is a symlink or junction: {profile}",
+                    file=sys.stderr,
+                )
 
             exports = paths.export_dir_for(provider)
-            if exports.is_dir():
+            if _is_safe_provider_dir(exports, paths.export_dir):
                 for name, source in _iter_profile_files(exports, f"exports/{provider}"):
                     if not _accept_export_name(name, seen):
                         skipped += 1
@@ -364,6 +413,11 @@ def _write_zip(
                             f"cannot add archive entry: {name} ({exc.__class__.__name__})"
                         ) from exc
                     _append(ArchiveEntry(name, archive.getinfo(name).file_size, "exports"))
+            elif _is_link_like(exports):
+                print(
+                    f"WARNING: skipping export directory that is a symlink or junction: {exports}",
+                    file=sys.stderr,
+                )
 
         manifest = {
             "format": MANIFEST_FORMAT,
@@ -510,6 +564,24 @@ def _check_output_target(paths: AuthPaths, target: Path) -> None:
     if normalized in protected:
         raise VaultError(f"refusing to overwrite auth state with the archive: {target}")
 
+    if ":" in resolved.name:
+        raise VaultError(f"refusing to use an unsafe output file name: {target}")
+    normalised_name = resolved.name.rstrip(" .")
+    base_name = _BACKUP_SUFFIX_RE.sub("", normalised_name).casefold()
+    if (
+        base_name in _PROTECTED_OUTPUT_NAMES
+        or base_name.startswith(".env.")
+        or base_name.endswith("-auth.json")
+        or base_name.endswith((".sqlite", ".sqlite3"))
+    ):
+        raise VaultError(f"refusing to overwrite a credential file: {target}")
+
+    for repo in (paths.deepseek_repo, paths.qwen_repo, paths.glm_repo):
+        if _is_within(resolved, repo):
+            raise VaultError(
+                f"output archive must be outside the provider checkout directories: {target}"
+            )
+
     store_name = os.path.normcase(paths.store.name) + ".bak-"
     if os.path.normcase(str(resolved.parent)) == _normalized(
         paths.store.parent
@@ -601,6 +673,7 @@ def preflight_import(
     archive_path = Path(source).expanduser()
     if not archive_path.is_file():
         raise VaultError(f"archive not found: {archive_path}")
+    _ensure_configured_roots(paths)
     if providers is not None:
         items = (providers,) if isinstance(providers, str) else tuple(providers)
         for item in items:
@@ -984,18 +1057,18 @@ def _backup_profile_path(target: Path) -> Path:
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     candidate = target.with_name(f"{target.name}.bak-{stamp}")
     counter = 1
-    while candidate.exists() or candidate.is_symlink():
+    while _path_exists(candidate):
         candidate = target.with_name(f"{target.name}.bak-{stamp}-{counter}")
         counter += 1
     return candidate
 
 
 def _path_exists(path: Path) -> bool:
-    return path.exists() or path.is_symlink()
+    return path.exists() or _is_link_like(path)
 
 
 def _remove_path(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
+    if path.is_dir() and not _is_link_like(path):
         shutil.rmtree(path)
     elif _path_exists(path):
         path.unlink()
@@ -1029,12 +1102,23 @@ def _rollback_targets(
 
 def _chmod_private_tree(root: Path) -> None:
     _ensure_private_dir(root)
-    for item in root.rglob("*"):
-        if item.is_dir():
-            with suppress(OSError):
-                os.chmod(item, 0o700)
-        elif item.is_file():
-            _chmod_private_file(item)
+    try:
+        resolved_root = root.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return
+    for current, dirs, files in os.walk(root):
+        current_path = Path(current)
+        dirs[:] = [name for name in dirs if not _is_link_like(current_path / name)]
+        for name in dirs:
+            item = current_path / name
+            if not _is_within(item, resolved_root):
+                continue
+            chmod_no_follow(item, 0o700)
+        for name in files:
+            item = current_path / name
+            if _is_link_like(item) or not _is_within(item, resolved_root):
+                continue
+            chmod_no_follow(item, 0o600)
 
 
 def _apply_exports(
@@ -1083,6 +1167,7 @@ def import_archive(
 ) -> ImportResult:
     """Decrypt *source* and restore the selected providers under their configured paths."""
     _check_passphrase(passphrase)
+    _ensure_configured_roots(paths)
     archive_path = Path(source).expanduser()
     _ensure_private_dir(paths.store.parent)
 
@@ -1127,6 +1212,7 @@ def _restore_payload(
     force: bool,
 ) -> ImportResult:
     result = ImportResult(providers=selected)
+    _ensure_configured_roots(paths)
 
     staged_profiles = {
         provider: payload_root / "browser" / provider

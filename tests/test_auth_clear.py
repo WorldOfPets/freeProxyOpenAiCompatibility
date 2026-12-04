@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -55,6 +57,34 @@ def _backups(path: Path) -> list[Path]:
 
 def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
+
+
+def _symlink_dir_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a directory symlink here: {exc}")
+
+
+def _junction_dir_or_skip(link: Path, target: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("directory junctions are Windows-only")
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        pytest.skip(f"cannot create a directory junction here: {detail}")
+
+
+def _redirect_dir_or_skip(link: Path, target: Path, kind: str) -> None:
+    if kind == "junction":
+        _junction_dir_or_skip(link, target)
+    else:
+        _symlink_dir_or_skip(link, target)
 
 
 def _audit_records(paths: AuthPaths) -> list[dict]:
@@ -573,6 +603,102 @@ def test_clear_all_keeps_store_backup_on_error(tmp_path, monkeypatch):
     assert outcome.errors
     assert outcome.backups
     assert all(backup.exists() for backup in outcome.backups)
+
+
+def test_clear_all_keeps_backups_when_profile_is_busy(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    profile = paths.browser_profile("qwen")
+    profile.mkdir(parents=True)
+    (profile / "marker").write_text("locked", encoding="utf-8")
+
+    def _locked(path, *args, **kwargs):
+        raise OSError(errno.EBUSY, "Device or resource busy", str(path))
+
+    monkeypatch.setattr(cleanup.shutil, "rmtree", _locked)
+    outcome = execute(plan(paths=paths, provider="all"))
+
+    assert outcome.errors == []
+    assert outcome.warnings
+    assert outcome.backups
+    assert all(backup.exists() for backup in outcome.backups)
+
+
+@pytest.mark.parametrize("kind", ("symlink", "junction"))
+def test_clear_refuses_external_profile_through_link_like_root(tmp_path, kind):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    external = tmp_path / "external-browser"
+    profile = external / "qwen"
+    profile.mkdir(parents=True)
+    (profile / "marker").write_text("outside", encoding="utf-8")
+    _redirect_dir_or_skip(paths.browser_dir, external, kind)
+
+    cleanup_plan = plan(paths=paths, provider="qwen")
+    outcome = execute(cleanup_plan)
+
+    assert any("symlink or junction" in error for error in outcome.errors)
+    assert profile.is_dir()
+    assert (profile / "marker").read_text(encoding="utf-8") == "outside"
+
+
+def test_clear_skips_symlinked_upstream_env(tmp_path):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("glm",))
+    outside = tmp_path / "outside.env"
+    outside.write_text("ZAI_TOKEN=keep\n", encoding="utf-8")
+    env_path = paths.upstream_env_path
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        env_path.symlink_to(outside)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+    outcome = execute(plan(paths=paths, provider="glm"))
+
+    assert any("symlink or junction" in error for error in outcome.errors)
+    assert outside.read_text(encoding="utf-8") == "ZAI_TOKEN=keep\n"
+    assert env_path.is_symlink()
+
+
+def test_clear_junction_on_secrets_refuses_and_keeps_external_tree(tmp_path, monkeypatch):
+    external = tmp_path / "external-secrets"
+    profile = external / "browser" / "qwen"
+    profile.mkdir(parents=True)
+    (profile / "marker").write_text("outside", encoding="utf-8")
+    (external / "tokens.json").write_text(
+        json.dumps({"version": 1, "providers": {"qwen": {"token": "qwen-token-value"}}}),
+        encoding="utf-8",
+    )
+    secrets = tmp_path / "secrets"
+    _junction_dir_or_skip(secrets, external)
+    paths = AuthPaths(store=secrets / "tokens.json", browser_dir=secrets / "browser")
+    monkeypatch.setenv("FP_AUTH_BROWSER_DIR", str(paths.browser_dir))
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main(["--store", str(paths.store), "clear", "--provider", "qwen", "--yes"])
+    assert exc.value.code == 1
+    assert profile.is_dir()
+    assert (profile / "marker").read_text(encoding="utf-8") == "outside"
+    assert list((external / "tokens.json").parent.glob("tokens.json.bak-*"))
+
+
+def test_cli_clear_link_like_root_exits_one_and_keeps_backups(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    external = tmp_path / "external-browser"
+    profile = external / "qwen"
+    profile.mkdir(parents=True)
+    (profile / "marker").write_text("outside", encoding="utf-8")
+    _junction_dir_or_skip(paths.browser_dir, external)
+    args = _cli_paths(monkeypatch, paths)
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen", "--yes"])
+    assert exc.value.code == 1
+    assert profile.is_dir()
+    assert (profile / "marker").read_text(encoding="utf-8") == "outside"
+    assert _backups(paths.store)
 
 
 def test_cli_clear_errors_are_audited(tmp_path, monkeypatch):

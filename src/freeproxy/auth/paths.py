@@ -11,6 +11,18 @@ from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path
 _PROVIDERS = ("deepseek", "qwen", "glm")
 
 
+def is_secrets_root(path: Path) -> bool:
+    """Return True when *path* is a secrets directory we may tighten to 0700."""
+    if path.name.casefold() == "secrets":
+        return True
+    try:
+        return os.path.normcase(str(path.resolve())) == os.path.normcase(
+            str(DEFAULT_AUTH_STORE_PATH.parent.resolve())
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _env() -> dict[str, str]:
     values: dict[str, str] = {}
     env_path = Path(".env")
