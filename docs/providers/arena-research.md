@@ -322,7 +322,7 @@ issue:
   `429` и `Retry-After` (до десятков минут) — обычный сценарий. Локальные
   лимиты только снижают частоту, но не дают квоты.
 - **Нет tools.** `supports_tools: false`; gateway исключает Arena из target'ов
-  при `tools`/`tool_choice`, поэтому prompt-shim и текстовое описание
+  при непустом `tools`, поэтому prompt-shim и текстовое описание
   инструментов в Arena не отправляются. Демо-провайдер, наоборот, вычищает
   tools из payload сам.
 - **Нет `max_tokens`/`reasoning_effort`.** Эти и другие sampling-параметры не
@@ -355,7 +355,7 @@ issue:
   порядок fallback и отсутствие Arena в `reasoning`/`vision`.
 - [`tests/test_doctor.py`](../../tests/test_doctor.py) — проверки платформы и
   браузерных зависимостей.
-- Полный suite: `uv run python -m pytest -q` — **1175 passed**.
+- Полный suite: `uv run python -m pytest -q` — **1457 passed** (10 skipped).
 - Ручная проверка этого форка: non-stream `HTTP 200`, `content="pong"`;
   stream `HTTP 200` с OpenAI chunks и `[DONE]` на
   `arena/gemini-3.8-flash-high`.

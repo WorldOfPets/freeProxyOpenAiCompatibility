@@ -48,7 +48,7 @@ GigaChat. Все провайдеры работают **внутри одног
 - `429` с `Retry-After` и стандартными `X-RateLimit-*` заголовками.
 - Health/readiness и админ-статистика без утечки ключей.
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
-  забирает токены/cookies из localStorage в `secrets/tokens.json`.
+  забирает токены/cookies (localStorage и cookie jar) в `secrets/tokens.json`.
 - Шифрованный перенос авторизации: `freeproxy-auth profile export/import`
   (AES-256-GCM + scrypt) и журнал операций `secrets/audit.log` (по умолчанию
   рядом с token store).

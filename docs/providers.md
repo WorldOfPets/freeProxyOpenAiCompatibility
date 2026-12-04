@@ -411,8 +411,9 @@ ToS запрещают автоматизированный доступ. В э�
 Локальный opt-in — через gitignored `config/providers.local.json`
 (`FP_PROVIDERS_FILE`); подробности в
 [providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in).
-При `tools`/`tool_choice` Arena исключается из target'ов и не выбирается даже
-после opt-in; демо-провайдер tools принимает и вычищает сам. `/health` и
+При непустом `tools` Arena исключается из target'ов и не выбирается даже
+после opt-in; `tool_choice` без `tools` фильтр не включает. Демо-провайдер
+tools принимает и вычищает сам. `/health` и
 `/readyz` Arena проверяют только наличие cookies, без проверки валидности.
 
 - [providers/arena-experimental.md](providers/arena-experimental.md) — запуск,
