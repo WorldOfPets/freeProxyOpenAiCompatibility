@@ -134,21 +134,35 @@ Captcha/WAF/auth-ошибка — не обычный сбой: breaker **не �
    `broker.wait(hold_seconds)`.
 3. После `complete` слоты берутся заново с таймаутами
    `queue_timeout_seconds`/`FP_GLOBAL_QUEUE_TIMEOUT_SECONDS`; если не
-   дождались — клиент получает `503 provider_busy`/`gateway_busy`.
+   дождались — клиент получает `503 provider_busy`/`gateway_busy`. Если
+   provider RPM/суточная квота уже исчерпаны, повтор даёт `429
+   RateLimitExceeded` (scope `provider:*`) — верификация при этом не теряется.
 4. Повтор того же target — это **новый provider request**: RPM/квота
    провайдера расходуются снова. Клиентский лимит уже списан один раз и не
    сжигается повторно.
 5. `FP_VERIFICATION_MAX_ATTEMPTS` ограничивает число раундов; после
    исчерпания сессия становится `failed`.
 6. `FP_VERIFICATION_FALLBACK_ON_TIMEOUT=true` позволяет после hold-timeout
-   продолжить alias fallback; сессия остаётся открытой, но global/provider
-   слоты уже свободны.
+   продолжить alias fallback. Перед следующим target global semaphore берётся
+   заново (и удерживается до конца его ответа), а provider slot предыдущего
+   target уже освобождён; сессия остаётся открытой.
 
 В `mode=async` шлюз не ждёт: слоты освобождаются сразу, клиент получает `503`
 с `verification_id`. В `mode=off` действует прежняя логика breaker + fallback.
 
 Сессия верификации не увеличивает `max_concurrency`: один провайдер может
-иметь одну активную сессию, а новые запросы attach'атся к ней как waiters.
+иметь одну активную сессию. В `hybrid` новые запросы attach'атся к ней как
+waiters и тоже ждут; в `async` они attach'атся, но сразу получают `503` с тем
+же `verification_id`. Если браузерный профиль уже на паузе
+(`verification_paused`), это тоже verification-сигнал: запрос attach'ится к
+активной сессии, не открывает второй браузер и не открывает breaker.
+
+Клиентская concurrency (`FP_CLIENT_MAX_CONCURRENCY`) на время hold
+**освобождается**, чтобы один ожидающий запрос не блокировал остальные
+запросы того же ключа. Перед повтором слот берётся заново; если его занял
+другой запрос, клиент получает `429 client_concurrency` с `Retry-After` и
+может повторить. Лимит при этом не превышается, а завершённая верификация не
+теряется.
 
 ## Заголовки
 

@@ -74,14 +74,28 @@ POST /v1/chat/completions
 ```
 
 - Повторный запрос от другого клиента attach'ится к той же сессии провайдера,
-  а не открывает второй браузер.
-- После `complete` шлюз не доверяет CLI слепо: для `reason=auth` проверяется
-  наличие и срок токена в auth store (без сетевых запросов к upstream).
+  а не открывает второй браузер. В `hybrid` он ждёт как waiter, в `async`
+  сразу получает `503` с тем же `verification_id`. Если профиль Qwen/Arena уже
+  на паузе (`verification_paused`), это также verification-сигнал: запрос
+  attach'ится к активной сессии и не открывает breaker.
+- После `complete` шлюз не доверяет CLI слепо только для `reason=auth`:
+  проверяется наличие и срок токена в auth store (без сетевых запросов к
+  upstream). Для `captcha`/`waf` объективной проверки нет — `complete`
+  подтверждает, что оператор прошёл проверку вручную; повторный upstream-запрос
+  остаётся источником истины.
 - `FP_VERIFICATION_MAX_ATTEMPTS` ограничивает цикл. Исчерпание даёт сессию
   `failed`, и новые запросы получают `503` до истечения TTL.
 - `FP_VERIFICATION_FALLBACK_ON_TIMEOUT=true` позволяет продолжить alias
   fallback после hold-timeout. Сессия остаётся `pending`, но клиент уже получил
-  ответ от другого провайдера.
+  ответ от другого провайдера. Перед следующим target global semaphore берётся
+  заново; provider slot предыдущего target уже освобождён.
+- После `complete` повтор может получить `429 RateLimitExceeded` (provider
+  RPM/суточная квота) или `503 provider_busy`/`gateway_busy`. Верификация при
+  этом остаётся завершённой; клиент может повторить запрос.
+- Клиентская concurrency на время hold освобождается, чтобы один ожидающий
+  запрос не блокировал остальные запросы того же ключа. Перед повтором слот
+  берётся заново; если он занят — `429 client_concurrency` с `Retry-After`.
+  Лимит не превышается, завершённая верификация не теряется.
 
 ## CLI `freeproxy-verify`
 
@@ -123,6 +137,12 @@ uv run freeproxy-verify --list --json
 `--no-open` нужен для Docker/remote: оператор проходит проверку на машине с
 браузером, копирует `secrets/tokens.json` (и `tokens.sqlite` для GLM), затем
 завершает сессию. `--dry-run` и `--no-open` не запускают Playwright.
+
+Если после `prepare` CLI получил Ctrl+C, EOF, ошибку браузера или отказ
+пользователя, он вызывает `cancel`: сессия не остаётся `awaiting_human`, а
+Qwen/Arena профиль возобновляется. Если `complete` не удался, CLI также
+отменяет сессию и просит начать новый запрос. Это не относится к случаю, когда
+`complete` уже успешно вернулся.
 
 Коды выхода: `0` — успех/отмена, `1` — ошибка или терминальная сессия, `2` —
 неверные аргументы.
@@ -204,6 +224,11 @@ GLM solver не удалён и не отключён: HITL включается
 | `POST` | `/admin/verifications/{id}/complete` | завершить, разбудить waiters, resume профиля |
 | `POST` | `/admin/verifications/{id}/cancel` | отменить, разбудить waiters, resume профиля |
 
+`prepare` транзакционен: сначала проверяется сессия, затем освобождается профиль,
+и только после успешного release сессия переходит в `awaiting_human` с audit
+`verification.opened`. Если release упал, сессия остаётся `pending`; если
+`prepare` упал после release, профиль возобновляется.
+
 `/admin/status` содержит `verifications` (`pending`, `awaiting_human`,
 `active`, `oldest_pending_seconds`, `mode`). `/admin/stats` — счётчики
 verification.
@@ -244,8 +269,9 @@ Audit пишется в общий structured log через logger `freeproxy.a
 ## Безопасность и ToS
 
 - Шлюз **не решает** captcha, не обходит Cloudflare и не подменяет
-  авторизацию. `prepare` только освобождает профиль, `complete` проверяет
-  факт завершения.
+  авторизацию. `prepare` только освобождает профиль, `complete` подтверждает
+  ручное завершение (для `auth` дополнительно проверяется store); для
+  captcha/WAF объективной проверки нет, истина — следующий upstream-запрос.
 - `prepare`/`complete`/`cancel` — admin-only. Путь профиля возвращается только
   в admin-ответе и никогда — в клиентской ошибке.
 - Профиль Qwen/Arena блокируется на время верификации: активный запрос должен

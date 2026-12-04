@@ -131,12 +131,17 @@ class VerificationBroker:
             session = self._find_provider_session_locked(provider)
             if session is not None and not session.is_expired(self._clock()):
                 if session.status in ACTIVE_STATUSES:
-                    session.reason = signal.reason
-                    session.action = signal.action
+                    # ``verification_paused`` is a generic signal from a
+                    # browser profile that is already parked for a human. Do
+                    # not replace the concrete captcha/WAF/auth reason that
+                    # created the session.
+                    if signal.code != "verification_paused":
+                        session.reason = signal.reason
+                        session.action = signal.action
+                        session.last_error = signal.code
                     session.add_request(request_id)
                     session.model = model or session.model
                     session.route = route or session.route
-                    session.last_error = signal.code
                     session.touch()
                     self._audit(
                         "verification.waiter_added",
@@ -391,10 +396,10 @@ class VerificationBroker:
         async with self._lock:
             for session in self._sessions.values():
                 if session.is_active and session.is_expired(self._clock()):
-                    self._expire_locked(session)
+                    self._expire_locked(session, schedule_resume=False)
                     expired.append(session)
-        for session in expired:
-            await self._resume(session.provider)
+        for provider in dict.fromkeys(session.provider for session in expired):
+            await self._resume(provider)
         return expired
 
     # --- queries ----------------------------------------------------------
@@ -500,13 +505,14 @@ class VerificationBroker:
         session: VerificationSession,
         *,
         actor: str = "system",
+        schedule_resume: bool = True,
     ) -> None:
         session.touch(status=VerificationStatus.EXPIRED)
         session.last_error = "expired"
         self._events.setdefault(session.id, asyncio.Event()).set()
         self._audit("verification.expired", session, actor=actor, attempt=session.attempts)
         self._record_metric("expired")
-        if self._resume_callback is not None:
+        if schedule_resume and self._resume_callback is not None:
             task = asyncio.create_task(self._resume(session.provider))
             task.add_done_callback(
                 lambda finished: finished.exception() if not finished.cancelled() else None

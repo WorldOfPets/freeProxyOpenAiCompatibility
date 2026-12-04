@@ -270,7 +270,7 @@ class VerificationRequired(ProxyError):
             retry_after=retry_after,
             headers=headers,
             provider=provider,
-            hint=hint_for(provider, reason_value),
+            hint=hint_for(provider, reason_value, action_value),
         )
         self.verification = verification
 

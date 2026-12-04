@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from fastapi import Depends, Request
 
 from ..errors import AdminAuthorizationError, AuthenticationError, RateLimitExceeded
-from ..rate_limit import ClientLimitResult
+from ..rate_limit import ClientLimiter, ClientLimitResult
 
 
 @dataclass(frozen=True)
@@ -78,16 +78,46 @@ async def enforce_client_limits(
     return result
 
 
+@dataclass
+class ClientConcurrencyLease:
+    """Mutable lease for one request's client-concurrency slot.
+
+    The HTTP dependency normally holds the slot for the whole request. A HITL
+    hold is different: the request is parked, so the slot is released and then
+    reacquired before the upstream retry. The lease makes both the dependency
+    cleanup and the proxy release idempotent, and never allows two concurrent
+    requests of the same client to hold more slots than the limit.
+    """
+
+    limiter: ClientLimiter
+    client_id: str
+    held: bool = False
+
+    def acquire(self) -> None:
+        if self.held:
+            return
+        self.limiter.acquire_concurrency(self.client_id)
+        self.held = True
+
+    def release(self) -> None:
+        if not self.held:
+            return
+        self.held = False
+        self.limiter.release_concurrency(self.client_id)
+
+
 async def enforce_client_concurrency(
     request: Request,
     identity: Annotated[ClientIdentity, Depends(authenticate)],
 ) -> AsyncIterator[None]:
     limiter = request.app.state.client_limiter
-    limiter.acquire_concurrency(identity.id)
+    lease = ClientConcurrencyLease(limiter=limiter, client_id=identity.id)
+    lease.acquire()
+    request.state.client_concurrency_lease = lease
     try:
         yield
     finally:
-        limiter.release_concurrency(identity.id)
+        lease.release()
 
 
 async def require_admin(request: Request) -> None:

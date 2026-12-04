@@ -605,14 +605,36 @@ class GigaTokenManager:
                 self._secrets(),
             )
             retry_after = retry_after_seconds(response)
+            status = response.status_code
             await response.aclose()
+            if status in {401, 403}:
+                raise NativeError(
+                    502,
+                    message,
+                    "upstream_auth_error",
+                    retry_after=retry_after,
+                    verification_reason="auth",
+                    verification_action="env_config",
+                )
+            if status == 429:
+                raise NativeError(
+                    429,
+                    message,
+                    "upstream_rate_limited",
+                    retry_after=retry_after,
+                )
+            if status >= 500:
+                raise NativeError(
+                    503,
+                    message,
+                    "upstream_unavailable",
+                    retry_after=retry_after,
+                )
             raise NativeError(
                 502,
                 message,
-                "upstream_auth_error",
+                "upstream_error",
                 retry_after=retry_after,
-                verification_reason="auth",
-                verification_action="env_config",
             )
 
         try:

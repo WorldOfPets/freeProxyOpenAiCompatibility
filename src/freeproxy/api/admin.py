@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import suppress
 from dataclasses import replace
 from typing import Any
 
@@ -245,36 +246,56 @@ async def prepare_verification(request: Request, session_id: str) -> dict[str, A
     state = request.app.state
     broker = state.verification_broker
     try:
-        session = await broker.prepare(session_id, actor="cli")
+        session = await broker.get(session_id)
     except BrokerSessionNotFound:
         raise VerificationNotFound(session_id) from None
-    except VerificationStateError as exc:
-        raise VerificationConflict(str(exc)) from None
 
+    runtime = state.runtimes.get(session.provider)
     profile: dict[str, Any] = {}
-    if session.status in {
+    released = False
+    needs_browser = session.status in {
         VerificationStatus.PENDING,
         VerificationStatus.AWAITING_HUMAN,
         VerificationStatus.VERIFYING,
     } and session.action in {
         VerificationAction.BROWSER_CAPTCHA,
         VerificationAction.BROWSER_LOGIN,
-    }:
-        runtime = state.runtimes.get(session.provider)
+    }
+
+    # Release the browser profile before changing the session state/audit.
+    # A failed release must leave the session pending and unnoticed by audit.
+    if needs_browser:
+        paths = await asyncio.to_thread(state.auth_paths_loader)
+        try:
+            profile = profile_info(session.provider, paths)
+        except ValueError:
+            profile = {}
         if runtime is not None:
             try:
                 await runtime.release_profile()
+                released = True
             except Exception as exc:  # noqa: BLE001 - report a safe, actionable error
                 raise ProviderUnavailable(
                     f"Provider '{session.provider}' browser profile is busy; retry shortly",
                     provider=session.provider,
                     retry_after=5,
                 ) from exc
-        paths = await asyncio.to_thread(state.auth_paths_loader)
-        try:
-            profile = profile_info(session.provider, paths)
-        except ValueError:
-            profile = {}
+
+    try:
+        session = await broker.prepare(session_id, actor="cli")
+    except BrokerSessionNotFound:
+        if released and runtime is not None:
+            with suppress(Exception):
+                await runtime.resume_profile()
+        raise VerificationNotFound(session_id) from None
+    except VerificationStateError as exc:
+        if released and runtime is not None:
+            with suppress(Exception):
+                await runtime.resume_profile()
+        raise VerificationConflict(str(exc)) from None
+    if released and session.status is VerificationStatus.COMPLETED and runtime is not None:
+        with suppress(Exception):
+            await runtime.resume_profile()
     return _prepare_payload(session, profile)
 
 

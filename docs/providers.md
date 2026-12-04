@@ -337,7 +337,10 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
   статусом; проверьте ключ, пару client id/secret и scope. Для GigaChat это
   `verification_reason=auth`, `verification_action=env_config`; HITL-сессия не
   создаётся, потому что браузерного профиля нет.
-- `429` → `upstream_rate_limited`; `Retry-After` upstream'а пробрасывается.
+- `429` от OAuth/chat → `upstream_rate_limited` с `Retry-After`, без
+  verification-полей.
+- `5xx` от OAuth → `upstream_unavailable`, от chat → `upstream_error`; это
+  обычные ошибки fallback/breaker, не `auth_required`.
 - `5xx` → `502 upstream_error`; сетевые ошибки и таймауты → `503
   upstream_unavailable`.
 - Без креденшелов chat отвечает `503 provider_not_configured`, health — `503`.
@@ -457,7 +460,6 @@ ToS запрещают автоматизированный доступ. В э�
   (`http://glm.native`, `http://qwen.native`, `http://deepseek.native`,
   `http://giga.native`, `http://arena.native`). Сетевых запросов на него нет.
 - `models_path`/`chat_path`: `/v1/models` и `/v1/chat/completions`.
-- `verification`: `true` разрешает HITL-сессию при captcha/WAF/auth-ошибке.
 - `max_concurrency`: для Qwen, GLM и Arena рекомендуется `1` (браузер/captcha).
 - `health_url` не нужен: health нативного провайдера проверяет token store
   (для `giga` — наличие `GIGA_*` креденшелов).

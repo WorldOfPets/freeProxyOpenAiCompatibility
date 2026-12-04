@@ -75,20 +75,33 @@ def instruction_for(
     )
 
 
-def hint_for(provider: str, reason: VerificationReason | str) -> str:
-    value = VerificationReason(reason)
+def hint_for(
+    provider: str,
+    reason: VerificationReason | str,
+    action: VerificationAction | str,
+) -> str:
+    reason_value = VerificationReason(reason)
+    action_value = VerificationAction(action)
     name = provider_name(provider)
-    if value is VerificationReason.WAF_IP:
-        return (
-            f"{name} blocked this IP; wait or change the network. "
-            "A browser profile cannot resolve an IP-level block."
-        )
-    if value is VerificationReason.AUTH:
+    if action_value is VerificationAction.ENV_CONFIG:
         if provider == "giga":
             return (
                 "Update GIGA_AUTH_KEY or GIGA_CLIENT_ID/GIGA_CLIENT_SECRET in .env, "
                 "then restart the gateway."
             )
+        return (
+            f"Update the {name} credentials in .env, then restart the gateway. "
+            "No browser action can fix this."
+        )
+    if action_value is VerificationAction.WAIT or reason_value is VerificationReason.WAF_IP:
+        return (
+            f"{name} blocked or throttled this request at the network/WAF level. "
+            "Wait, change the network, or contact the provider; a browser profile "
+            "cannot resolve it."
+        )
+    if action_value is VerificationAction.NONE:
+        return f"{name} has no actionable manual step; retry later."
+    if reason_value is VerificationReason.AUTH:
         return (
             f"Run `uv run freeproxy-verify --provider {provider}` to refresh the "
             f"{name} browser session."

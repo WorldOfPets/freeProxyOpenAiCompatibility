@@ -266,3 +266,55 @@ def test_json_session_output_is_one_object(fake_admin, fake_capture, fake_paths,
     assert payload["session"]["status"] == "completed"
     assert payload["prepared"]["id"] == "ver_1"
     assert fake_capture == []
+
+
+def test_wildcard_host_normalises_to_loopback(monkeypatch):
+    monkeypatch.setattr(cli, "_dotenv_config", lambda: {"FP_HOST": "0.0.0.0"})
+    assert cli._base_url(None) == "http://127.0.0.1:8080"
+    monkeypatch.setattr(cli, "_dotenv_config", lambda: {"FP_HOST": "::", "FP_PORT": "9000"})
+    assert cli._base_url(None) == "http://127.0.0.1:9000"
+    monkeypatch.setattr(cli, "_dotenv_config", lambda: {"FP_HOST": "[::]"})
+    assert cli._base_url(None) == "http://127.0.0.1:8080"
+
+
+def test_keyboard_interrupt_after_prepare_cancels_session(
+    fake_admin, fake_paths, monkeypatch, capsys
+):
+    def interrupt(prompt):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", interrupt)
+    assert run(["--session", "ver_1"]) == 130
+    calls = fake_admin.instances[0].calls
+    assert ("prepare", "ver_1") in calls
+    assert ("cancel", "ver_1") in calls
+    assert ("complete", "ver_1") not in calls
+    captured = capsys.readouterr()
+    assert "Cancelled" in captured.err
+
+
+def test_eof_after_prepare_cancels_session(fake_admin, fake_paths, monkeypatch, capsys):
+    def eof(prompt):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof)
+    assert run(["--session", "ver_1"]) == 0
+    calls = fake_admin.instances[0].calls
+    assert ("cancel", "ver_1") in calls
+    assert ("complete", "ver_1") not in calls
+    assert "Cancelled" in capsys.readouterr().out
+
+
+def test_complete_failure_cancels_session(fake_admin, fake_paths, monkeypatch, capsys):
+    complete_calls: list[str] = []
+
+    async def fail_complete(self, session_id):
+        complete_calls.append(session_id)
+        raise cli.VerifyCliError("409: session changed")
+
+    monkeypatch.setattr(FakeAdminClient, "complete", fail_complete)
+    assert run(["--session", "ver_1", "--no-open", "--yes"]) == 1
+    calls = fake_admin.instances[0].calls
+    assert complete_calls == ["ver_1"]
+    assert ("cancel", "ver_1") in calls
+    assert "Complete failed" in capsys.readouterr().err

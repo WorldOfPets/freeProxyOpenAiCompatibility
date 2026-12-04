@@ -322,6 +322,26 @@ class ProxyService:
         self._global_semaphore = asyncio.Semaphore(value)
         return True
 
+    @staticmethod
+    def _client_concurrency_lease(request: Request) -> Any:
+        state = getattr(request, "state", None)
+        return getattr(state, "client_concurrency_lease", None) if state is not None else None
+
+    def _release_client_concurrency(self, request: Request) -> None:
+        lease = self._client_concurrency_lease(request)
+        if lease is not None:
+            lease.release()
+
+    def _reacquire_client_concurrency(self, request: Request) -> None:
+        lease = self._client_concurrency_lease(request)
+        if lease is None:
+            return
+        try:
+            lease.acquire()
+        except RateLimitExceeded:
+            self.metrics.record_client_rate_limit()
+            raise
+
     async def chat(
         self,
         request: Request,
@@ -549,6 +569,15 @@ class ProxyService:
                                 )
                                 if response is not None:
                                     return response
+                                if not global_owned:
+                                    try:
+                                        await asyncio.wait_for(
+                                            self._global_semaphore.acquire(),
+                                            timeout=self.settings.global_queue_timeout_seconds,
+                                        )
+                                    except TimeoutError:
+                                        raise GatewayBusy() from None
+                                    global_owned = True
                                 had_other_failure = True
                                 break
                             runtime.record_failure(
@@ -748,12 +777,17 @@ class ProxyService:
             raise self._verification_error(session)
 
         while True:
+            # A held request is parked: release the client concurrency slot so
+            # the same client can keep working. It is reacquired before the
+            # upstream retry; a failure is returned as a normal 429.
+            self._release_client_concurrency(request)
             if slot is not None:
                 slot.release()
                 slot = None
             if global_owned:
                 self._release_global()
                 global_owned = False
+
             result = await self.verification.wait(
                 session.id,
                 self.settings.verification_hold_seconds,
@@ -761,9 +795,10 @@ class ProxyService:
             )
             session = result.session
             if result.outcome is WaitOutcome.COMPLETED:
-                pass
+                self._reacquire_client_concurrency(request)
             elif result.outcome is WaitOutcome.TIMEOUT:
                 if self.settings.verification_fallback_on_timeout:
+                    self._reacquire_client_concurrency(request)
                     self.verification.note_fallback(session, request_id=request_id)
                     return None, None, False
                 raise self._verification_error(session)
@@ -782,92 +817,99 @@ class ProxyService:
                 slot = await runtime.acquire()
             except BaseException:
                 self._release_global()
+                global_owned = False
                 raise
 
-            self.metrics.record_attempt(target.provider_id, stream=stream)
-            started = time.perf_counter()
+            # Everything below owns a provider slot and the global semaphore.
+            # Any exception (including CancelledError while reading the retry
+            # response) must return both to the pool; normal returns transfer
+            # ownership to the caller/streaming response.
             try:
-                upstream = await runtime.http.client.send(upstream_request, stream=True)
-            except httpx.TimeoutException:
-                runtime.record_failure(status_code=None, detail="timeout")
-                self.metrics.record_error(target.provider_id)
-                failures.append({"provider": target.provider_id, "status": None, "kind": "timeout"})
-                slot.release()
-                slot = None
-                self._release_global()
-                global_owned = False
-                return None, None, False
-            except httpx.RequestError as exc:
-                runtime.record_failure(status_code=None, detail=type(exc).__name__)
-                self.metrics.record_error(target.provider_id)
-                failures.append(
-                    {
-                        "provider": target.provider_id,
-                        "status": None,
-                        "kind": type(exc).__name__,
-                    }
-                )
-                slot.release()
-                slot = None
-                self._release_global()
-                global_owned = False
-                return None, None, False
-
-            if upstream.status_code >= 300:
-                raw = await self._read_response(upstream)
-                retry_after = ProviderHTTP.retry_after_seconds(upstream)
-                repeated = self._verification_signal(runtime, upstream.status_code, raw)
-                if repeated is not None:
-                    session = await self.verification.request(
-                        provider=runtime.id,
-                        signal=repeated,
-                        request_id=request_id,
-                        model=target.model,
-                        route=target.route_label,
+                self.metrics.record_attempt(target.provider_id, stream=stream)
+                started = time.perf_counter()
+                try:
+                    upstream = await runtime.http.client.send(upstream_request, stream=True)
+                except httpx.TimeoutException:
+                    runtime.record_failure(status_code=None, detail="timeout")
+                    self.metrics.record_error(target.provider_id)
+                    failures.append(
+                        {"provider": target.provider_id, "status": None, "kind": "timeout"}
                     )
-                    self.verification.note_retried(session, request_id=request_id)
-                    if session.status is VerificationStatus.FAILED:
-                        raise self._verification_error(session)
-                    continue
-
-                runtime.record_failure(
-                    status_code=upstream.status_code,
-                    retry_after=retry_after,
-                    detail=f"HTTP {upstream.status_code}",
-                )
-                self.metrics.record_error(
-                    target.provider_id,
-                    rate_limited=upstream.status_code == 429,
-                )
-                failures.append(
-                    {
-                        "provider": target.provider_id,
-                        "status": upstream.status_code,
-                        "kind": "http",
-                    }
-                )
-                if 400 <= upstream.status_code < 500 and upstream.status_code not in {
-                    401,
-                    403,
-                    408,
-                    429,
-                }:
-                    return (
-                        self._client_error_response(
-                            upstream.status_code,
-                            raw,
-                            target,
-                            request_id,
-                            limits,
-                            target_index,
-                            retry_after=retry_after,
-                        ),
-                        slot,
-                        global_owned,
+                    slot.release()
+                    slot = None
+                    self._release_global()
+                    global_owned = False
+                    return None, None, False
+                except httpx.RequestError as exc:
+                    runtime.record_failure(status_code=None, detail=type(exc).__name__)
+                    self.metrics.record_error(target.provider_id)
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": None,
+                            "kind": type(exc).__name__,
+                        }
                     )
-                return None, slot, global_owned
+                    slot.release()
+                    slot = None
+                    self._release_global()
+                    global_owned = False
+                    return None, None, False
 
-            try:
+                if upstream.status_code >= 300:
+                    raw = await self._read_response(upstream)
+                    retry_after = ProviderHTTP.retry_after_seconds(upstream)
+                    repeated = self._verification_signal(runtime, upstream.status_code, raw)
+                    if repeated is not None:
+                        session = await self.verification.request(
+                            provider=runtime.id,
+                            signal=repeated,
+                            request_id=request_id,
+                            model=target.model,
+                            route=target.route_label,
+                        )
+                        self.verification.note_retried(session, request_id=request_id)
+                        if session.status is VerificationStatus.FAILED:
+                            raise self._verification_error(session)
+                        continue
+
+                    runtime.record_failure(
+                        status_code=upstream.status_code,
+                        retry_after=retry_after,
+                        detail=f"HTTP {upstream.status_code}",
+                    )
+                    self.metrics.record_error(
+                        target.provider_id,
+                        rate_limited=upstream.status_code == 429,
+                    )
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": upstream.status_code,
+                            "kind": "http",
+                        }
+                    )
+                    if 400 <= upstream.status_code < 500 and upstream.status_code not in {
+                        401,
+                        403,
+                        408,
+                        429,
+                    }:
+                        return (
+                            self._client_error_response(
+                                upstream.status_code,
+                                raw,
+                                target,
+                                request_id,
+                                limits,
+                                target_index,
+                                retry_after=retry_after,
+                            ),
+                            slot,
+                            global_owned,
+                        )
+                    return None, slot, global_owned
+
                 response, transferred = await self._success_response(
                     upstream,
                     slot=slot,
@@ -881,12 +923,11 @@ class ProxyService:
                     transform_response=transform_response,
                     transform_stream=transform_stream,
                 )
-            except UpstreamError:
-                slot.release()
-                slot = None
-                self._release_global()
-                global_owned = False
-                raise
+                if transferred:
+                    slot = None
+                    global_owned = False
+                runtime.clear_verification()
+                return response, slot, global_owned
             except BaseException:
                 if slot is not None:
                     slot.release()
@@ -895,11 +936,6 @@ class ProxyService:
                     self._release_global()
                     global_owned = False
                 raise
-            if transferred:
-                slot = None
-                global_owned = False
-            runtime.clear_verification()
-            return response, slot, global_owned
 
     async def _success_response(
         self,

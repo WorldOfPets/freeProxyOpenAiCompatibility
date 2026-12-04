@@ -35,6 +35,9 @@ _ACTIVE = {
     VerificationStatus.AWAITING_HUMAN.value,
     VerificationStatus.VERIFYING.value,
 }
+_WILDCARD_HOSTS = {"0.0.0.0", "::", "[::]", "*"}
+_DEFAULT_HOST = "127.0.0.1"
+_DEFAULT_PORT = "8080"
 
 
 class VerifyCliError(RuntimeError):
@@ -101,8 +104,10 @@ def _base_url(explicit: str | None) -> str:
     if explicit:
         return explicit.rstrip("/")
     env = _dotenv_config()
-    host = (env.get("FP_HOST") or "127.0.0.1").strip() or "127.0.0.1"
-    port = (env.get("FP_PORT") or "8080").strip() or "8080"
+    host = (env.get("FP_HOST") or _DEFAULT_HOST).strip() or _DEFAULT_HOST
+    port = (env.get("FP_PORT") or _DEFAULT_PORT).strip() or _DEFAULT_PORT
+    if host in _WILDCARD_HOSTS:
+        host = _DEFAULT_HOST
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     return f"http://{host}:{port}"
@@ -254,7 +259,9 @@ async def _capture_after_confirmation(
         try:
             await asyncio.to_thread(input, "> ")
         except EOFError:
-            print(f"[{provider}] stdin закрыт; продолжаю автоматически.")
+            raise VerifyCliError(
+                "stdin closed before verification confirmation; session cancelled"
+            ) from None
 
     await capture_provider(
         provider,
@@ -346,89 +353,97 @@ async def _handle_session(
         return 0
 
     prepared = await client.prepare(session_id)
-    instruction = str(prepared.get("instruction") or "")
-    profile = prepared.get("profile") if isinstance(prepared.get("profile"), dict) else {}
-    if not as_json:
-        print(f"Session {session_id}: {prepared.get('provider')} / {prepared.get('reason')}")
-        if instruction:
-            print(instruction)
-        if profile.get("profile_dir"):
-            print(f"Profile: {profile['profile_dir']}")
-
-    proceed = yes
-    if not proceed:
-        if no_open:
-            proceed = _confirm(
-                f"Вы уже прошли проверку для {provider} вручную и хотите завершить сессию?"
-            )
-        else:
-            proceed = _confirm(f"Открыть профиль {provider} и пройти проверку вручную?")
-    elif not as_json:
-        print(
-            "WARNING: --yes suppresses the terminal confirmation; a human must still "
-            "complete the challenge in the browser."
-        )
-
-    if not proceed:
-        await _cancel_quietly(client, session_id)
-        message = "Cancelled: no browser opened."
-        if as_json:
-            print(json.dumps({"ok": False, "cancelled": True, "message": message}))
-        else:
-            print(message)
-        return 0
-
-    if not no_open:
-        try:
-            store_path = prepared.get("store_path")
-            profile_dir = prepared.get("profile_dir")
-            if isinstance(prepared.get("profile"), dict):
-                store_path = store_path or prepared["profile"].get("store_path")
-                profile_dir = profile_dir or prepared["profile"].get("profile_dir")
-            await _capture_after_confirmation(
-                provider,
-                yes=yes,
-                store_path=store_path,
-                profile_dir=profile_dir,
-                browser_channel=prepared.get("browser_channel"),
-                chrome_path=prepared.get("chrome_path"),
-                timeout_seconds=prepared.get("timeout_seconds"),
-            )
-        except (AuthCaptureError, KeyboardInterrupt) as exc:
-            await _cancel_quietly(client, session_id)
-            message = f"Browser verification failed: {exc}"
-            if as_json:
-                print(json.dumps({"ok": False, "cancelled": True, "error": message}))
-            else:
-                print(message, file=sys.stderr)
-            return 1
-        except Exception as exc:  # noqa: BLE001 - report without secrets
-            await _cancel_quietly(client, session_id)
-            message = f"Browser verification failed: {type(exc).__name__}"
-            if as_json:
-                print(json.dumps({"ok": False, "cancelled": True, "error": message}))
-            else:
-                print(message, file=sys.stderr)
-            return 1
-
+    completed = False
     try:
-        result = await _complete(client, prepared, as_json=as_json)
-        if as_json:
-            result["prepared"] = prepared
-            print(json.dumps(result, ensure_ascii=True, indent=2))
-    except VerifyCliError as exc:
-        message = f"Complete failed: {exc}"
-        if as_json:
-            print(json.dumps({"ok": False, "session": prepared, "error": message}))
-        else:
-            print(message, file=sys.stderr)
+        instruction = str(prepared.get("instruction") or "")
+        profile = prepared.get("profile") if isinstance(prepared.get("profile"), dict) else {}
+        if not as_json:
+            print(f"Session {session_id}: {prepared.get('provider')} / {prepared.get('reason')}")
+            if instruction:
+                print(instruction)
+            if profile.get("profile_dir"):
+                print(f"Profile: {profile['profile_dir']}")
+
+        proceed = yes
+        if not proceed:
+            if no_open:
+                proceed = _confirm(
+                    f"Вы уже прошли проверку для {provider} вручную и хотите завершить сессию?"
+                )
+            else:
+                proceed = _confirm(f"Открыть профиль {provider} и пройти проверку вручную?")
+        elif not as_json:
             print(
-                "The session is still active. Finish the login in the profile and "
-                "run this command again, or cancel it from /admin/verifications.",
-                file=sys.stderr,
+                "WARNING: --yes suppresses the terminal confirmation; a human must still "
+                "complete the challenge in the browser."
             )
-        return 1
-    return 0
+
+        if not proceed:
+            await _cancel_quietly(client, session_id)
+            message = "Cancelled: no browser opened."
+            if as_json:
+                print(json.dumps({"ok": False, "cancelled": True, "message": message}))
+            else:
+                print(message)
+            return 0
+
+        if not no_open:
+            try:
+                store_path = prepared.get("store_path")
+                profile_dir = prepared.get("profile_dir")
+                if isinstance(prepared.get("profile"), dict):
+                    store_path = store_path or prepared["profile"].get("store_path")
+                    profile_dir = profile_dir or prepared["profile"].get("profile_dir")
+                await _capture_after_confirmation(
+                    provider,
+                    yes=yes,
+                    store_path=store_path,
+                    profile_dir=profile_dir,
+                    browser_channel=prepared.get("browser_channel"),
+                    chrome_path=prepared.get("chrome_path"),
+                    timeout_seconds=prepared.get("timeout_seconds"),
+                )
+            except AuthCaptureError as exc:
+                await _cancel_quietly(client, session_id)
+                message = f"Browser verification failed: {exc}"
+                if as_json:
+                    print(json.dumps({"ok": False, "cancelled": True, "error": message}))
+                else:
+                    print(message, file=sys.stderr)
+                return 1
+            except Exception as exc:  # noqa: BLE001 - report without secrets
+                await _cancel_quietly(client, session_id)
+                message = f"Browser verification failed: {type(exc).__name__}"
+                if as_json:
+                    print(json.dumps({"ok": False, "cancelled": True, "error": message}))
+                else:
+                    print(message, file=sys.stderr)
+                return 1
+
+        try:
+            result = await _complete(client, prepared, as_json=as_json)
+            completed = True
+            if as_json:
+                result["prepared"] = prepared
+                print(json.dumps(result, ensure_ascii=True, indent=2))
+        except VerifyCliError as exc:
+            await _cancel_quietly(client, session_id)
+            message = f"Complete failed: {exc}"
+            if as_json:
+                print(json.dumps({"ok": False, "session": prepared, "error": message}))
+            else:
+                print(message, file=sys.stderr)
+                print(
+                    "The verification session was cancelled; trigger a new request to "
+                    "start a fresh round.",
+                    file=sys.stderr,
+                )
+            return 1
+        return 0
+    except BaseException:
+        if not completed:
+            await _cancel_quietly(client, session_id)
+        raise
 
 
 async def _run(args: argparse.Namespace) -> int:

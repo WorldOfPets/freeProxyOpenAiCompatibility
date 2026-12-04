@@ -726,6 +726,8 @@ class QwenBrowserTransport:
                 "Qwen browser profile is paused for manual verification; "
                 "run `uv run freeproxy-verify` to finish it.",
                 "verification_paused",
+                verification_reason="waf",
+                verification_action="browser_captcha",
             )
         if self._page is not None and not self._page.is_closed():
             return

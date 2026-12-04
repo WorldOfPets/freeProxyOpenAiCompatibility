@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from freeproxy.auth.paths import AuthPaths
-from freeproxy.verification.broker import VerificationNotFound
+from freeproxy.verification.broker import VerificationNotFound, VerificationStateError
 from freeproxy.verification.detector import VerificationSignal
 from freeproxy.verification.models import VerificationAction, VerificationReason
 
@@ -246,3 +246,92 @@ async def test_prepare_and_complete_delegate_profile_controller(tmp_path, auth_h
         )
         assert cancelled.status_code == 200
         assert controller.resumed == 2
+
+
+@pytest.mark.asyncio
+async def test_prepare_release_failure_leaves_session_pending(tmp_path, auth_headers, caplog):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    class FailingController:
+        def __init__(self) -> None:
+            self.resumed = 0
+
+        async def release_profile(self) -> None:
+            raise RuntimeError("profile locked")
+
+        async def resume_profile(self) -> None:
+            self.resumed += 1
+
+    caplog.set_level("INFO", logger="freeproxy.audit")
+    async with gateway(make_settings(), _config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: AuthPaths(store=tmp_path / "tokens.json")
+        controller = FailingController()
+        app.state.runtimes["glm"].profile_controller = controller
+        session = await _make_session(app)
+
+        prepared = await client.post(
+            f"/admin/verifications/{session.id}/prepare", headers=ADMIN_HEADERS
+        )
+        assert prepared.status_code == 503
+        assert prepared.json()["error"]["code"] == "provider_unavailable"
+        current = await client.get(f"/admin/verifications/{session.id}", headers=ADMIN_HEADERS)
+        assert current.json()["status"] == "pending"
+        assert controller.resumed == 0
+        opened = [
+            record
+            for record in caplog.records
+            if getattr(record, "event", None) == "verification.opened"
+            and getattr(record, "verification_id", None) == session.id
+        ]
+        assert opened == []
+
+
+@pytest.mark.asyncio
+async def test_prepare_broker_failure_after_release_resumes_profile(
+    tmp_path, auth_headers, monkeypatch
+):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    class Controller:
+        def __init__(self) -> None:
+            self.released = 0
+            self.resumed = 0
+
+        async def release_profile(self) -> None:
+            self.released += 1
+
+        async def resume_profile(self) -> None:
+            self.resumed += 1
+
+    async with gateway(make_settings(), _config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: AuthPaths(store=tmp_path / "tokens.json")
+        controller = Controller()
+        app.state.runtimes["glm"].profile_controller = controller
+        session = await _make_session(app)
+
+        async def fail_prepare(session_id: str, *, actor: str = "cli"):
+            raise VerificationStateError("session changed while preparing")
+
+        monkeypatch.setattr(app.state.verification_broker, "prepare", fail_prepare)
+        prepared = await client.post(
+            f"/admin/verifications/{session.id}/prepare", headers=ADMIN_HEADERS
+        )
+        assert prepared.status_code == 409
+        assert prepared.json()["error"]["code"] == "verification_conflict"
+        assert (controller.released, controller.resumed) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_hint_matches_action(tmp_path, auth_headers):
+    from freeproxy.verification.instructions import hint_for
+
+    wait_hint = hint_for("glm", "waf_ip", "wait")
+    env_hint = hint_for("giga", "auth", "env_config")
+    browser_hint = hint_for("glm", "captcha", "browser_captcha")
+    assert "freeproxy-verify" not in wait_hint
+    assert "wait" in wait_hint.lower()
+    assert "freeproxy-verify" not in env_hint
+    assert "GIGA_AUTH_KEY" in env_hint
+    assert "freeproxy-verify --provider glm" in browser_hint
