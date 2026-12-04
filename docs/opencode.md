@@ -270,13 +270,13 @@ upstream: без токенов или ключей шлюз не может п�
 - **Qwen**: нативный `qwen.py` делает то же через встроенный browser-page.
 - **DeepSeek**: нативный `deepseek.py` использует prompt-shim и защиту от
   утечки сломанной разметки.
-- **Arena**: `supports_tools: false`; при `tools` шлюз её не выбирает, поэтому
-  prompt-shim ей не нужен. Демо-провайдер Pollinations, наоборот, допускается к
-  tools-запросам и сам вычищает `tools`/`tool_choice` из payload.
+- **Arena**: `supports_tools: false`; при непустом `tools` шлюз её не выбирает,
+  поэтому prompt-shim ей не нужен. Демо-провайдер Pollinations, наоборот,
+  допускается к tools-запросам и сам вычищает `tools`/`tool_choice` из payload.
 
 В OpenCode у моделей выставлено `capabilities.tools: true`, кроме `arena-ai`:
 у неё `tools: false`, потому что Arena не поддерживает нативный tool calling и
-не маршрутизируется для запросов с `tools`.
+не маршрутизируется для запросов с непустым `tools`.
 Arena выключена по умолчанию; чтобы использовать `arena-ai`, включите её
 локально через `config/providers.local.json` (см.
 [providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in)).
@@ -285,10 +285,10 @@ Arena выключена по умолчанию; чтобы использов�
 «ломать» JSON tool call, попробуйте `coding` или конкретный
 `qwen-plus`/`deepseek-chat`, а не `auto`.
 
-При запросах с `tools` шлюз пропускает провайдеров с `supports_tools: false`
-(Arena), поэтому `auto`/`fast`/`coding` не уходят в Arena и tool calling не
-деградирует на последнем кандидате. Если tool-capable провайдеров нет, шлюз
-возвращает `503 provider_unavailable`.
+При запросах с непустым `tools` шлюз пропускает провайдеров с
+`supports_tools: false` (Arena), поэтому `auto`/`fast`/`coding` не уходят в
+Arena и tool calling не деградирует на последнем кандидате. Если tool-capable
+провайдеров нет, шлюз возвращает `503 provider_unavailable`.
 
 ## 7. Streaming и reasoning
 

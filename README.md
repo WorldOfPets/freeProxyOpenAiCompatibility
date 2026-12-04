@@ -39,9 +39,9 @@ GigaChat. Все провайдеры работают **внутри одног
 - Alias'ы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
   провайдерами до первого байта ответа; `arena-ai` — fallback-цепочка
   Arena → Qwen Max → DeepSeek Chat (ToS/аккаунт risk). Arena выключена по
-  умолчанию и включается только локальным opt-in; при запросах с `tools`
-  провайдеры с `supports_tools: false` (Arena) пропускаются, а демо-провайдер
-  остаётся доступен и сам вычищает `tools` из payload.
+  умолчанию и включается только локальным opt-in; при запросах с непустым
+  `tools` провайдеры с `supports_tools: false` (Arena) пропускаются, а
+  демо-провайдер остаётся доступен и сам вычищает `tools` из payload.
 - Аутентификация клиентов по API-ключу (`Bearer` или `X-API-Key`).
 - Лимиты: общий RPM, RPM на клиента, суточная квота, RPM/сутки и concurrency
   на каждого провайдера, очередь и circuit breaker.
@@ -532,8 +532,9 @@ Alias'ы из `config/providers.json`:
 
 Arena по умолчанию выключена: пока она не включена в
 `config/providers.local.json`, alias `arena-ai` сразу уходит в Qwen/DeepSeek.
-Запросы с `tools` никогда не маршрутизируются в провайдеров с
-`supports_tools: false` (Arena), даже если они включены. Локальный opt-in
+Запросы с непустым `tools` никогда не маршрутизируются в провайдеров с
+`supports_tools: false` (Arena), даже если они включены. Пустой `tools: []` и
+`tool_choice` без `tools` фильтр не включают. Локальный opt-in
 описан в [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md#локальный-opt-in).
 
 Любую модель можно вызвать и напрямую: `"model": "qwen/qwen3.7-max"`.

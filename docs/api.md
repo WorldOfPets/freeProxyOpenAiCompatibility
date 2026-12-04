@@ -64,7 +64,7 @@ OpenAI-совместимый chat completions. Поддерживаются JSO
 | `messages` | array | обязательно, непустой массив OpenAI-сообщений |
 | `stream` | bool | `true` → `text/event-stream` |
 | `max_tokens` / `max_completion_tokens` | int | не больше `FP_MAX_OUTPUT_TOKENS`; если не указано, подставляется `FP_DEFAULT_MAX_TOKENS` |
-| `tools`, `tool_choice` | array/object | принимаются; нативные провайдеры используют prompt-shim, **кроме Arena** — с непустым `tools` она не выбирается; демо-провайдер сам вычищает tools |
+| `tools`, `tool_choice` | array/object | принимаются; нативные провайдеры используют prompt-shim, **кроме Arena** — с непустым `tools` она не выбирается (`tools: []` не фильтрует); демо-провайдер сам вычищает tools |
 | `temperature`, `top_p`, `stop`, ... | любые | пробрасываются без изменения |
 
 Шлюз не ограничивает набор полей: неизвестные поля уходят в upstream. Он

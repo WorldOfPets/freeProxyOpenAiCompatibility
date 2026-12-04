@@ -369,7 +369,7 @@ $env:FREEPROXY_API_KEY
 
 - Нативные провайдеры используют prompt-shim для tools; сломанный JSON
   возвращается как `malformed_tool_call`, а не как текст ответа. Arena — исключение:
-  при `tools` она не выбирается; демо-провайдер вычищает tools из payload.
+  при непустом `tools` она не выбирается; демо-провайдер вычищает tools из payload.
   Попробуйте `coding`/`qwen-coder`/`deepseek-chat`.
 - В OpenCode у модели должно быть `"tools": true`.
 

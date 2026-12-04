@@ -12,8 +12,8 @@
 Дополнительно в форке есть экспериментальный браузерный провайдер Arena.ai:
 в общих конфигах он выключен (`enabled: false`) и включается только локальным
 opt-in (`config/providers.local.json`); нарушает ToS. Cookie-сессия,
-`page.evaluate(fetch)`, парсер Vercel AI SDK. Запросы с `tools` в Arena не
-маршрутизируются: gateway исключает провайдеров с `supports_tools: false`,
+`page.evaluate(fetch)`, парсер Vercel AI SDK. Запросы с непустым `tools` в Arena
+не маршрутизируются: gateway исключает провайдеров с `supports_tools: false`,
 кроме демо-провайдера, который вычищает tools сам.
 
 Внешние bridge-процессы, Node.js и Go в runtime не используются. Стабильный
