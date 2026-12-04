@@ -770,6 +770,7 @@ async def test_arena_models_endpoint(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
 async def test_arena_launch_args_disable_env_proxy(tmp_path, monkeypatch):
     chromium = FakeChromium()
     install_playwright(monkeypatch, chromium)
@@ -811,3 +812,37 @@ async def test_arena_persistent_launch_args_disable_env_proxy(tmp_path, monkeypa
     assert chromium.persistent_count == 1
     assert "--no-proxy-server" in chromium.persistent_kwargs[0]["args"]
     await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_app_exposes_cloudflare_verification_fields(tmp_path):
+    class FailingTransport:
+        async def open_completion(self, prompt, model_id):
+            raise NativeError(
+                401,
+                "Arena rejected the session",
+                "captcha_failed",
+                verification_reason="waf",
+                verification_action="browser_captcha",
+            )
+
+        async def aclose(self):
+            return None
+
+    model_id = "00000000-0000-7000-8000-000000000000"
+    app = create_arena_app(_store(tmp_path), transport=FailingTransport())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": f"arena/{model_id}",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    body = response.json()["error"]
+    assert response.status_code == 401
+    assert body["code"] == "captcha_failed"
+    assert body["verification_reason"] == "waf"
+    assert body["verification_action"] == "browser_captcha"

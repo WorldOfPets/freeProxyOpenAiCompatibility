@@ -21,6 +21,7 @@ from .common import (
     NativeError,
     format_prompt,
     looks_like_tool_markup,
+    native_error_body,
     openai_chunk,
     openai_error_event,
     openai_response,
@@ -51,6 +52,9 @@ FIRST_RESPONSE_TIMEOUT_SECONDS = 90.0
 # Default idle window for QwenBrowserCompletion (overridden by open_completion
 # with the provider timeout: the idle timeout is per-event, never per-stream).
 DEFAULT_STREAM_IDLE_SECONDS = 60.0
+# A manual verification must take over the persistent profile; a request stuck
+# in page.evaluate must not block that hand-off forever.
+PROFILE_RELEASE_TIMEOUT_SECONDS = 10.0
 
 
 def _waf_hint(text: Any) -> str:
@@ -115,6 +119,35 @@ def _looks_auth_expired(*fragments: Any) -> bool:
     return False
 
 
+def _looks_waf(*fragments: Any) -> bool:
+    for fragment in fragments:
+        if fragment is None:
+            continue
+        _, details = _error_facts(fragment)
+        text = details.lower()
+        if isinstance(fragment, str):
+            text += " " + fragment.lower()
+        if any(marker in text for marker in WAF_MARKERS):
+            return True
+    return False
+
+
+def _waf_error(*fragments: Any) -> NativeError:
+    marker_text = " ".join(str(fragment) for fragment in fragments if fragment is not None)
+    hint = _waf_hint(marker_text)
+    detail = next((str(fragment) for fragment in fragments if fragment), "")[:300]
+    message = f"Qwen WAF challenge{hint}"
+    if detail:
+        message += f": {detail}"
+    return NativeError(
+        503,
+        message,
+        "upstream_waf_blocked",
+        verification_reason="waf",
+        verification_action="browser_captcha",
+    )
+
+
 def _model_not_found_error(model: str) -> NativeError:
     # The model name is safe to echo; prompts and tokens are not.
     return NativeError(
@@ -129,6 +162,8 @@ def _auth_expired_error() -> NativeError:
         401,
         "Qwen session token is missing or expired; run `uv run freeproxy-auth login qwen`.",
         "upstream_auth_error",
+        verification_reason="auth",
+        verification_action="browser_login",
     )
 
 
@@ -452,6 +487,8 @@ class QwenBrowserCompletion:
                 fragments = (item.get("errorBody"), item.get("nonSse"))
                 if _looks_model_not_found(*fragments):
                     raise _model_not_found_error(self.model)
+                if _looks_waf(*fragments):
+                    raise _waf_error(*fragments)
                 if _looks_auth_expired(*fragments) or status in {401, 403}:
                     raise _auth_expired_error()
                 if status >= 400:
@@ -536,6 +573,7 @@ class QwenBrowserTransport:
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._active_id: str | None = None
         self._closed = False
+        self._verification_paused = False
 
     def _auth(self) -> dict[str, Any]:
         try:
@@ -545,6 +583,8 @@ class QwenBrowserTransport:
                 503,
                 f"Qwen auth store is unreadable: {exc}",
                 "provider_not_configured",
+                verification_reason="auth",
+                verification_action="browser_login",
             ) from exc
 
     async def _auth_async(self) -> dict[str, Any]:
@@ -680,6 +720,13 @@ class QwenBrowserTransport:
     async def _ensure_started(self) -> None:
         if self._closed:
             raise NativeError(503, "Qwen browser transport is closed", "native_closed")
+        if self._verification_paused:
+            raise NativeError(
+                503,
+                "Qwen browser profile is paused for manual verification; "
+                "run `uv run freeproxy-verify` to finish it.",
+                "verification_paused",
+            )
         if self._page is not None and not self._page.is_closed():
             return
         async with self._start_lock:
@@ -844,6 +891,8 @@ class QwenBrowserTransport:
             401,
             "Qwen session token is missing or expired; run `uv run freeproxy-auth login qwen`.",
             "upstream_auth_error",
+            verification_reason="auth",
+            verification_action="browser_login",
         )
 
     async def list_models(self) -> list[str] | None:
@@ -959,6 +1008,8 @@ class QwenBrowserTransport:
         fragments = (data, result.get("text"))
         if _looks_model_not_found(*fragments):
             raise _model_not_found_error(model)
+        if _looks_waf(*fragments):
+            raise _waf_error(*fragments)
         if _looks_auth_expired(*fragments) or status in {401, 403}:
             raise _auth_expired_error()
         if status >= 400:
@@ -1058,6 +1109,8 @@ class QwenBrowserTransport:
             fragments = (started.get("errorText"), started.get("nonSse"))
             if _looks_model_not_found(*fragments):
                 raise _model_not_found_error(model)
+            if _looks_waf(*fragments):
+                raise _waf_error(*fragments)
             if _looks_auth_expired(*fragments) or status in {401, 403}:
                 raise _auth_expired_error()
             if status >= 400:
@@ -1180,6 +1233,39 @@ class QwenBrowserTransport:
             return
         self._closed = True
         await self._close_browser()
+
+    async def release_profile(self) -> None:
+        """Hand the persistent Chrome profile to a human verifier.
+
+        Waits for the current request to finish, marks the transport paused and
+        closes page/context/browser/Playwright so ``freeproxy-verify`` can open
+        the same profile without a profile lock conflict.
+        """
+        if self._closed:
+            raise NativeError(503, "Qwen browser transport is closed", "native_closed")
+        try:
+            await asyncio.wait_for(
+                self._request_lock.acquire(),
+                timeout=PROFILE_RELEASE_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            raise NativeError(
+                503,
+                "Qwen browser profile is still busy with an active request; retry shortly",
+                "provider_busy",
+            ) from None
+        try:
+            self._verification_paused = True
+            self._queue = None
+            self._active_id = None
+            await self._close_browser()
+        finally:
+            if self._request_lock.locked():
+                self._request_lock.release()
+
+    async def resume_profile(self) -> None:
+        """Un-pause the transport; the browser restarts lazily on the next request."""
+        self._verification_paused = False
 
 
 class QwenService:
@@ -1453,6 +1539,7 @@ def create_qwen_app(
 
     app.state.service = service
     app.state.close = close
+    app.state.profile_controller = transport
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -1508,6 +1595,8 @@ def create_qwen_app(
                     503,
                     "Qwen token is not configured. Run `uv run freeproxy-auth login qwen`.",
                     "provider_not_configured",
+                    verification_reason="auth",
+                    verification_action="browser_login",
                 )
             if payload.get("stream") is True:
                 completion = await service.open_stream(payload)
@@ -1521,14 +1610,7 @@ def create_qwen_app(
             headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
             return JSONResponse(
                 status_code=exc.status_code,
-                content={
-                    "error": {
-                        "message": exc.message,
-                        "type": "upstream_error",
-                        "code": exc.code,
-                        "param": None,
-                    }
-                },
+                content=native_error_body(exc),
                 headers=headers,
             )
         except httpx.HTTPError as exc:

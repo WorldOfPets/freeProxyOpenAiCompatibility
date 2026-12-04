@@ -47,6 +47,11 @@ COMMANDS: tuple[Command, ...] = (
         module="freeproxy.auth.cli",
     ),
     Command(
+        "freeproxy-verify",
+        "Пройти captcha/WAF/вход вручную по сессии верификации.",
+        module="freeproxy.verification.cli",
+    ),
+    Command(
         "freeproxy-setup",
         "Настроить AI-агентов на запущенный шлюз.",
         module="freeproxy.setup.cli",

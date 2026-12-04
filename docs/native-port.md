@@ -125,20 +125,28 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
 - Upstream-ответы `Not_Found` / `Model_Not_Found` / `Model not found` на
   create-chat или completion POST мапятся в `404 model_not_found` с сообщением,
   называющим модель. `unauthorized` / `Token has expired` (или HTTP 401/403)
-  мапятся в `401 upstream_auth_error` с подсказкой `freeproxy-auth login qwen`;
-  клиентам шлюз по-прежнему отдаёт ошибки авторизации провайдера как `503`, как
-  и для любого upstream 401/403.
+  мапятся в `401 upstream_auth_error` с подсказкой `freeproxy-auth login qwen`.
+  Шлюз классифицирует это как `verification_reason=auth` и в HITL-режиме
+  возвращает `503 verification_required` (legacy `off` — прежний `503`).
 - Очистка (снятие response-handle, перечитывание токена, удаление чата)
   ограничена `CLEANUP_TIMEOUT_SECONDS` (5s) на шаг, а её ошибки подавляются,
   поэтому teardown не может упасть или зависнуть при нормальном завершении, на
   путях ошибок или при отключении клиента. Блокировку запроса освобождает
   только владеющий ею запрос.
 - Тела punish-ответов Aliyun (`_____tmd_____/punish`) распознаются в не-SSE и
-  ошибочных ответах и отдаются как `502 upstream_error` с подсказкой
-  `(Aliyun WAF challenge)`; срезы тела по-прежнему ограничены 300 символами.
-- Чтобы пройти ручную проверку Access Verification (слайдер), запустите с
-  `FP_QWEN_HEADLESS=false` и завершите `uv run freeproxy-auth login qwen` в
-  видимом окне; сам сервис никогда не пытается решать captcha.
+  ошибочных ответах и отдаются как `503 upstream_waf_blocked` с
+  `verification_reason=waf`, `verification_action=browser_captcha` (раньше было
+  `502 upstream_error`); срезы тела по-прежнему ограничены 300 символами.
+- `QwenBrowserTransport.release_profile()` ждёт `_request_lock` до 10 секунд,
+  закрывает page/context/browser/Playwright и ставит `_verification_paused`,
+  чтобы `freeproxy-verify` мог открыть тот же профиль. `resume_profile()` снимает
+  паузу; браузер стартует лениво при следующем запросе. Пока профиль на паузе,
+  `_ensure_started()` возвращает `503 verification_paused`, а не открывает второй
+  Chrome.
+- Чтобы пройти ручную проверку Access Verification (слайдер), запустите
+  `uv run freeproxy-verify --provider qwen` (профиль освобождается через admin
+  `prepare`) или `FP_QWEN_HEADLESS=false` + `uv run freeproxy-auth login qwen`;
+  сам сервис никогда не пытается решать captcha.
 
 ### Замечания по стадии 3 (GLM)
 
@@ -149,8 +157,10 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
   из свежей сессии `InitCaptchaV3` или использовать `tokens.sqlite`, собранный
   legacy-коллектором (`FP_GLM_TOKENS_DB`).
 - Одноразовые chat ID генерируются на каждый запрос; пула предварительно
-  прогретых сессий нет. Сбои WAF/HTTP попадают в существующий circuit breaker
-  провайдера, а не в отдельный цикл cooldown для GLM.
+  прогретых сессий нет. Сбои WAF/HTTP, кроме verification-сигналов, попадают в
+  существующий circuit breaker провайдера, а не в отдельный цикл cooldown для
+  GLM. Verification-ошибки breaker не открывают; вместо этого создаётся HITL-
+  сессия или возвращается actionable-ошибка.
 - Risk-движок Aliyun всё ещё может ответить `F001` для синтетических/чужих
   device-сессий. Это решение risk-движка, а не ошибка криптографии; надёжный
   путь — пул токенов, собранный с того же аккаунта/IP.

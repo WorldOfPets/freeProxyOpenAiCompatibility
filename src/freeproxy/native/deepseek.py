@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
 from ..retry import parse_retry_after
+from .common import NativeError, native_error_body
 from .pow import POW_DEFAULT_WASM, PowError, PowSolver
 
 logger = logging.getLogger("freeproxy.native.deepseek")
@@ -49,21 +50,6 @@ MODEL_CONFIGS: dict[str, dict[str, Any]] = {
     "deepseek-r1-search": _model_config(thinking=True, search=True),
     "deepseek-expert-search": _model_config(thinking=True, search=True),
 }
-
-
-class NativeError(RuntimeError):
-    def __init__(
-        self,
-        status_code: int,
-        message: str,
-        code: str,
-        retry_after: int | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.message = message
-        self.code = code
-        self.retry_after = retry_after
 
 
 def _retry_after(response: httpx.Response) -> int | None:
@@ -464,12 +450,16 @@ class DeepSeekService:
                 503,
                 f"DeepSeek auth store is unreadable: {exc}",
                 "provider_not_configured",
+                verification_reason="auth",
+                verification_action="browser_login",
             ) from exc
         if not data or not data.get("token"):
             raise NativeError(
                 503,
                 "DeepSeek token is not configured. Run `uv run freeproxy-auth login deepseek`.",
                 "provider_not_configured",
+                verification_reason="auth",
+                verification_action="browser_login",
             )
         return data
 
@@ -514,12 +504,15 @@ class DeepSeekService:
             json={},
         )
         if response.status_code >= 400:
+            status = response.status_code
             raise NativeError(
-                502 if response.status_code not in {401, 403, 429} else response.status_code,
-                f"DeepSeek chat session failed (HTTP {response.status_code}). "
+                502 if status not in {401, 403, 429} else status,
+                f"DeepSeek chat session failed (HTTP {status}). "
                 "The web token may be expired; run freeproxy-auth login deepseek.",
                 "upstream_session_error",
                 retry_after=_retry_after(response),
+                verification_reason="auth" if status in {401, 403} else None,
+                verification_action="browser_login" if status in {401, 403} else None,
             )
         try:
             data = response.json()
@@ -535,6 +528,8 @@ class DeepSeekService:
                 "DeepSeek web session is invalid or expired; "
                 "run `uv run freeproxy-auth login deepseek`.",
                 "upstream_auth_error",
+                verification_reason="auth",
+                verification_action="browser_login",
             )
         chat_session = biz_data.get("chat_session")
         session_id = (
@@ -558,12 +553,15 @@ class DeepSeekService:
             json={"target_path": COMPLETION_PATH},
         )
         if response.status_code >= 400:
+            status = response.status_code
             raise NativeError(
-                502 if response.status_code not in {401, 403, 429} else response.status_code,
-                f"DeepSeek PoW challenge failed (HTTP {response.status_code}). "
+                502 if status not in {401, 403, 429} else status,
+                f"DeepSeek PoW challenge failed (HTTP {status}). "
                 "Auth may be expired; run freeproxy-auth login deepseek.",
                 "upstream_pow_error",
                 retry_after=_retry_after(response),
+                verification_reason="auth" if status in {401, 403} else None,
+                verification_action="browser_login" if status in {401, 403} else None,
             )
         try:
             data = response.json()
@@ -580,6 +578,8 @@ class DeepSeekService:
                 "DeepSeek web session is invalid or expired; "
                 "run `uv run freeproxy-auth login deepseek`.",
                 "upstream_auth_error",
+                verification_reason="auth",
+                verification_action="browser_login",
             )
         solver = PowSolver(
             client,
@@ -646,6 +646,8 @@ class DeepSeekService:
                     f"DeepSeek completion failed (HTTP {status}): {body}",
                     "upstream_error",
                     retry_after=_retry_after(response),
+                    verification_reason="auth" if status in {401, 403} else None,
+                    verification_action="browser_login" if status in {401, 403} else None,
                 )
             return DeepSeekCompletion(client, response, DeepSeekStreamParser())
         except BaseException:
@@ -963,14 +965,7 @@ def create_deepseek_app(
             headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
             return JSONResponse(
                 status_code=exc.status_code,
-                content={
-                    "error": {
-                        "message": exc.message,
-                        "type": "upstream_error",
-                        "code": exc.code,
-                        "param": None,
-                    }
-                },
+                content=native_error_body(exc),
                 headers=headers,
             )
         except httpx.HTTPError as exc:

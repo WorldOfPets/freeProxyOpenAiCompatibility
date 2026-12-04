@@ -5,6 +5,9 @@ from typing import Any
 
 from fastapi.responses import JSONResponse
 
+from .verification.instructions import error_code_for, hint_for, reason_label
+from .verification.models import VerificationAction, VerificationReason
+
 AUTHENTICATION_HINT = (
     "Send a client key from FP_API_KEYS as `Authorization: Bearer <key>`. "
     "Run `freeproxy-doctor` if the gateway rejects it."
@@ -224,6 +227,77 @@ class UpstreamError(ProxyError):
             error_type="upstream_error",
             retry_after=retry_after,
             provider=provider,
+        )
+
+
+class VerificationRequired(ProxyError):
+    """The upstream needs a human before this request can continue."""
+
+    def __init__(
+        self,
+        *,
+        provider: str,
+        reason: VerificationReason | str,
+        action: VerificationAction | str,
+        instruction: str,
+        session_id: str | None = None,
+        status: str = "pending",
+        expires_at: str | None = None,
+        command: str | None = None,
+        retry_after: int = 5,
+    ) -> None:
+        reason_value = VerificationReason(reason)
+        action_value = VerificationAction(action)
+        headers: dict[str, str] = {
+            "X-FreeProxy-Verification-Reason": reason_value.value,
+        }
+        if session_id:
+            headers["X-FreeProxy-Verification"] = session_id
+        verification: dict[str, Any] = {
+            "id": session_id,
+            "reason": reason_value.value,
+            "action": action_value.value,
+            "status": status,
+            "expires_at": expires_at,
+            "command": command,
+            "instruction": instruction,
+        }
+        super().__init__(
+            f"Provider '{provider}' requires manual verification: {reason_label(reason_value)}",
+            status_code=503,
+            code=error_code_for(reason_value),
+            error_type="verification_required",
+            retry_after=retry_after,
+            headers=headers,
+            provider=provider,
+            hint=hint_for(provider, reason_value),
+        )
+        self.verification = verification
+
+    def payload(self) -> dict[str, Any]:
+        payload = super().payload()
+        payload["error"]["verification"] = self.verification
+        return payload
+
+
+class VerificationNotFound(ProxyError):
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            f"Verification session '{session_id}' was not found",
+            status_code=404,
+            code="verification_not_found",
+            error_type="invalid_request_error",
+        )
+
+
+class VerificationConflict(ProxyError):
+    def __init__(self, message: str) -> None:
+        super().__init__(
+            message,
+            status_code=409,
+            code="verification_conflict",
+            error_type="invalid_request_error",
+            hint="Check GET /admin/verifications/{id} and retry the action.",
         )
 
 

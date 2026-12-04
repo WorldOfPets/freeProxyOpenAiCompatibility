@@ -25,6 +25,7 @@ from .common import (
     NativeError,
     format_prompt,
     looks_like_tool_markup,
+    native_error_body,
     openai_chunk,
     openai_error_event,
     openai_response,
@@ -34,6 +35,24 @@ from .common import (
 from .glm_captcha.solver import CaptchaError, GlmCaptchaSolver
 
 logger = logging.getLogger("freeproxy.native.glm")
+
+
+def _captcha_verification(message: str) -> tuple[str, str]:
+    """Map a solver failure to (reason, action) without exposing secrets."""
+    lowered = message.lower()
+    if (
+        "not configured" in lowered
+        or "fp_aliyun_captcha" in lowered
+        or "tokens.sqlite" in lowered
+        or "credentials" in lowered
+    ):
+        return "captcha", "env_config"
+    if "f001" in lowered:
+        return "captcha", "browser_captcha"
+    if "rgv587" in lowered or "too many requests" in lowered or "risk" in lowered:
+        return "captcha", "wait"
+    return "captcha", "browser_captcha"
+
 
 BASE_URL = "https://chat.z.ai"
 CHAT_PATH = "/api/v2/chat/completions"
@@ -367,6 +386,8 @@ class GlmHttpTransport:
                 503,
                 f"GLM auth store is unreadable: {exc}",
                 "provider_not_configured",
+                verification_reason="auth",
+                verification_action="browser_login",
             ) from exc
         token = str(data.get("token") or data.get("zai_token") or "")
         if not token:
@@ -374,6 +395,8 @@ class GlmHttpTransport:
                 503,
                 "GLM token is not configured. Run `uv run freeproxy-auth login glm`.",
                 "provider_not_configured",
+                verification_reason="auth",
+                verification_action="browser_login",
             )
         user_id = str(data.get("user_id") or "") or decode_jwt_user(token)
         if not user_id:
@@ -381,6 +404,8 @@ class GlmHttpTransport:
                 401,
                 "GLM token has no user id; run `uv run freeproxy-auth login glm`.",
                 "upstream_auth_error",
+                verification_reason="auth",
+                verification_action="browser_login",
             )
         return token, user_id
 
@@ -408,7 +433,14 @@ class GlmHttpTransport:
         try:
             captcha_param = await self.captcha_solver.get()
         except CaptchaError as exc:
-            raise NativeError(503, str(exc), "captcha_failed") from exc
+            reason, action = _captcha_verification(str(exc))
+            raise NativeError(
+                503,
+                str(exc),
+                "captcha_failed",
+                verification_reason=reason,
+                verification_action=action,
+            ) from exc
         signature, query = generate_signature(prompt, token, user_id)
         headers = self._headers(token, signature)
         chat_id = str(uuid.uuid4())
@@ -446,6 +478,8 @@ class GlmHttpTransport:
                         "GLM web session is invalid or expired; "
                         "run `uv run freeproxy-auth login glm`.",
                         "upstream_auth_error",
+                        verification_reason="auth",
+                        verification_action="browser_login",
                     )
                 if status == 429:
                     raise NativeError(
@@ -459,6 +493,8 @@ class GlmHttpTransport:
                         503,
                         "chat.z.ai WAF blocked this IP; wait and retry later.",
                         "upstream_waf_blocked",
+                        verification_reason="waf_ip",
+                        verification_action="wait",
                     )
                 raise NativeError(
                     502, f"GLM completion failed (HTTP {status}): {snippet}", "upstream_error"
@@ -695,6 +731,8 @@ def create_glm_app(
                     503,
                     "GLM token is not configured. Run `uv run freeproxy-auth login glm`.",
                     "provider_not_configured",
+                    verification_reason="auth",
+                    verification_action="browser_login",
                 )
             if payload.get("stream") is True:
                 completion = await service.open_stream(payload)
@@ -708,14 +746,7 @@ def create_glm_app(
             headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
             return JSONResponse(
                 status_code=exc.status_code,
-                content={
-                    "error": {
-                        "message": exc.message,
-                        "type": "upstream_error",
-                        "code": exc.code,
-                        "param": None,
-                    }
-                },
+                content=native_error_body(exc),
                 headers=headers,
             )
         except httpx.HTTPError as exc:

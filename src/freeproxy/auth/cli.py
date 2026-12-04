@@ -231,30 +231,22 @@ async def _login_one(
     require_confirmation: bool,
     cdp_url: str | None = None,
 ) -> None:
+    from ..verification.browser import capture_provider
+
     confirm = (lambda: _terminal_confirm(provider)) if require_confirmation else None
-    data = await capture(
+    outcome = await capture_provider(
         provider,
         paths,
-        headless=headless,
         confirm=confirm,
+        headless=headless,
         cdp_url=cdp_url,
+        store=store,
+        export_files=export_files,
+        capture_func=capture,
     )
-    store.upsert(provider, data)
-    if provider == "arena":
-        print(f"[{provider}] Сохранено в {store.path} (cookies {len(data.get('cookies', []))}).")
-    else:
-        print(f"[{provider}] Сохранено в {store.path} (token {len(data.get('token', ''))} chars).")
-    if not export_files:
-        return
-    from .exporters import export_provider
-
-    exported: dict[str, list[str]] = {}
-    files = export_provider(store, paths, provider)
-    if files:
-        exported[provider] = [str(path) for path in files]
-    for files_provider, files in exported.items():
-        print(f"[{files_provider}] export:")
-        for file in files:
+    if outcome.exported:
+        print(f"[{provider}] export:")
+        for file in outcome.exported:
             print(f"  {file}")
     if provider == "glm":
         print(

@@ -22,6 +22,13 @@ _EXTRA_FIELDS = (
     "route",
     "rate_limit_profile",
     "provider_rate_limit_profile",
+    "event",
+    "verification_id",
+    "reason",
+    "action",
+    "status",
+    "actor",
+    "attempt",
 )
 
 
@@ -69,3 +76,6 @@ def configure_logging(level: str = "INFO", log_format: str = "json") -> None:
     for noisy in ("httpx", "httpcore", "uvicorn.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     logging.getLogger("uvicorn.error").setLevel(level.upper())
+    # Audit events (verification sessions, manual logins) must survive an
+    # operator who sets FP_LOG_LEVEL=WARNING for the noisy request logs.
+    logging.getLogger("freeproxy.audit").setLevel(logging.INFO)

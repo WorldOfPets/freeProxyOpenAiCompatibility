@@ -41,6 +41,7 @@ POST /v1/chat/completions   (или /v1/responses)
        ├─ send to native ASGI app (or external HTTP provider)
        ├─ 2xx + stream → ProxyStreamingResponse (+ Responses SSE translation)
        ├─ 2xx + JSON   → JSONResponse (+ Responses object translation)
+       ├─ verification → broker: hold/async, release slots, retry on complete
        ├─ 4xx client   → relay error
        └─ 429/5xx/net  → cooldown + next candidate
 ```
@@ -69,6 +70,7 @@ POST /v1/chat/completions   (или /v1/responses)
 | `native/giga.py` | GigaChat: OAuth-токен, tools→legacy functions, JSON/SSE translation, маппинг ошибок |
 | `native/arena.py` | Arena.ai experimental: cookie-сессия, Playwright page fetch, Vercel-поток |
 | `native/glm_captcha/` | порт Aliyun device-token/captcha (MIT) |
+| `verification/` | детектор captcha/WAF/auth, single-flight broker, профили, CLI, audit |
 | `middleware.py` | request ID, security headers, structured access log |
 | `metrics.py` | счётчики попыток/ошибок/токенов |
 | `api/admin.py` | состояние, статистика, сброс, статус auth |
@@ -91,12 +93,22 @@ POST /v1/chat/completions   (или /v1/responses)
    `freeproxy`; отдельных bridge-процессов больше нет.
 
 Сам шлюз не открывает браузер и не хранит пароли; он только читает статус
-через `/admin/auth`.
+через `/admin/auth`. Для captcha/WAF/истёкшей авторизации есть HITL-поток:
+native-провайдер возвращает структурированный `verification_reason/action`,
+`verification/broker.py` создаёт in-memory сессию, а `freeproxy-verify`
+открывает профиль после явного подтверждения. Детали:
+[verification.md](verification.md).
 
 ## Слоты и streaming
 
-Слот провайдера (`ProviderSlot`) удерживается на всё время запроса, включая
+Провайдерский слот (`ProviderSlot`) удерживается на всё время запроса, включая
 стрим. Это не даёт одному долгому SSE-ответу обойти `max_concurrency`.
+
+При HITL-верификации слоты освобождаются на время ожидания человека и берутся
+заново перед повтором; см. [verification.md](verification.md) и
+[rate-limiting.md](rate-limiting.md#verification-и-слоты). Это не нарушает
+инвариант «один upstream attempt = один provider request»: повтор после
+`complete` — отдельная provider-попытка.
 
 Для streaming используется `ProxyStreamingResponse`:
 

@@ -173,6 +173,9 @@ class ProviderConfig(BaseModel):
     # Marks a best-effort third-party demo provider. It stays disabled unless
     # the operator opts in explicitly with FP_DEMO_PROVIDER=true.
     demo: bool = False
+    # When true, captcha/WAF/auth errors from this provider may pause the
+    # request and create a human-in-the-loop verification session.
+    verification: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -458,6 +461,13 @@ class Settings(BaseSettings):
     model_discovery_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
     shutdown_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
 
+    verification_mode: Literal["off", "async", "hybrid"] = "hybrid"
+    verification_hold_seconds: float = Field(default=90.0, gt=0, le=600)
+    verification_ttl_seconds: int = Field(default=600, ge=30, le=3600)
+    verification_max_attempts: int = Field(default=3, ge=1, le=10)
+    verification_retry_after_seconds: int = Field(default=5, ge=1, le=120)
+    verification_fallback_on_timeout: bool = False
+
     cors_origins: str = ""
     log_level: str = "INFO"
     log_format: Literal["json", "text"] = "json"
@@ -598,6 +608,10 @@ class Settings(BaseSettings):
             raise ValueError("FP_ADMIN_API_KEY must be at least 16 characters")
         if self.admin_key and self.admin_key in self.api_key_list:
             raise ValueError("FP_ADMIN_API_KEY must not equal a client API key")
+        if self.verification_hold_seconds >= self.verification_ttl_seconds:
+            raise ValueError(
+                "FP_VERIFICATION_HOLD_SECONDS must be less than FP_VERIFICATION_TTL_SECONDS"
+            )
         return self
 
     @property

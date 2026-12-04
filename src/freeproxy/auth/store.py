@@ -4,7 +4,8 @@ import json
 import os
 import tempfile
 import time
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,50 @@ from .paths import is_secrets_root
 _STORE_VERSION = 1
 _PROVIDERS = ("deepseek", "qwen", "glm", "arena")
 _ARENA_COOKIE_PREFIX = "arena-auth-prod-v1"
+
+
+@contextmanager
+def _cross_process_lock(path: Path) -> Iterator[None]:
+    """Best-effort advisory lock around a read-modify-write of the store.
+
+    ``freeproxy-auth`` and ``freeproxy-verify`` are separate processes; without
+    this lock two simultaneous logins could drop one provider's entry. The lock
+    file lives next to the store and is created with ``0600``.
+    """
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with suppress(OSError):
+        lock_path.parent.chmod(0o700)
+    handle = open(lock_path, "a+b")  # noqa: SIM115 - lifetime spans the yield
+    with suppress(OSError):
+        os.chmod(lock_path, 0o600)
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        else:  # pragma: no cover - exercised on Windows only
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        yield
+    finally:
+        with suppress(OSError):
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            else:  # pragma: no cover - exercised on Windows only
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        handle.close()
 
 
 def has_arena_cookie_list(cookies: Any) -> bool:
@@ -104,6 +149,10 @@ class TokenStore:
         return {"version": _STORE_VERSION, "providers": providers}
 
     def save(self, data: dict[str, Any]) -> None:
+        with _cross_process_lock(self.path):
+            self._save_unlocked(data)
+
+    def _save_unlocked(self, data: dict[str, Any]) -> None:
         payload = {
             "version": _STORE_VERSION,
             "providers": data.get("providers", {}),
@@ -120,23 +169,24 @@ class TokenStore:
     def upsert(self, provider: str, values: dict[str, Any]) -> dict[str, Any]:
         if provider not in _PROVIDERS:
             raise AuthStoreError(f"Unknown provider: {provider}")
-        data = self.load()
-        provider_data = dict(data["providers"].get(provider) or {})
-        provider_data.update(values)
-        provider_data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        token = str(provider_data.get("token") or "")
-        if token:
-            expiry = decode_jwt_expiry(token)
-            if expiry is not None:
-                provider_data["expires_at"] = expiry
+        with _cross_process_lock(self.path):
+            data = self.load()
+            provider_data = dict(data["providers"].get(provider) or {})
+            provider_data.update(values)
+            provider_data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            token = str(provider_data.get("token") or "")
+            if token:
+                expiry = decode_jwt_expiry(token)
+                if expiry is not None:
+                    provider_data["expires_at"] = expiry
+                else:
+                    provider_data.pop("expires_at", None)
             else:
+                # A cleared token must not leave a legacy expiry behind.
                 provider_data.pop("expires_at", None)
-        else:
-            # A cleared token must not leave a legacy expiry behind.
-            provider_data.pop("expires_at", None)
-        data["providers"][provider] = provider_data
-        self.save(data)
-        return provider_data
+            data["providers"][provider] = provider_data
+            self._save_unlocked(data)
+            return provider_data
 
     def status(self) -> dict[str, Any]:
         data = self.load()["providers"]

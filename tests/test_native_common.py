@@ -16,6 +16,7 @@ from freeproxy.native.common import (
     estimate_usage,
     format_prompt,
     looks_like_tool_markup,
+    native_error_body,
     openai_chunk,
     openai_error_event,
     openai_response,
@@ -32,9 +33,37 @@ def test_native_error_exposes_fields_and_message():
     assert error.message == "slow down"
     assert error.code == "rate_limited"
     assert error.retry_after == 7
+    assert error.verification_reason is None
+    assert error.verification_action is None
+    assert error.verification_retryable is None
     assert str(error) == "slow down"
     assert isinstance(error, RuntimeError)
     assert NativeError(500, "boom", "upstream_error").retry_after is None
+
+
+def test_native_error_body_includes_verification_fields_only_when_set():
+    plain = native_error_body(NativeError(500, "boom", "upstream_error"))
+    assert plain == {
+        "error": {
+            "message": "boom",
+            "type": "upstream_error",
+            "code": "upstream_error",
+            "param": None,
+        }
+    }
+    captcha = native_error_body(
+        NativeError(
+            503,
+            "captcha",
+            "captcha_failed",
+            verification_reason="captcha",
+            verification_action="browser_captcha",
+            verification_retryable=True,
+        )
+    )
+    assert captcha["error"]["verification_reason"] == "captcha"
+    assert captcha["error"]["verification_action"] == "browser_captcha"
+    assert captcha["error"]["verification_retryable"] is True
 
 
 def test_retry_after_seconds_reads_numeric_header():

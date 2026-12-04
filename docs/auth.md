@@ -166,6 +166,29 @@ Auth store: secrets/tokens.json
    и указать `FP_GLM_TOKENS_DB` (в `.env` или окружении; значение применяется к
    работающему gateway и имеет приоритет над путями по умолчанию).
 
+### Автоматическая пауза запроса (HITL)
+
+Начиная с issue #13 шлюз умеет не просто вернуть ошибку, а создать сессию
+ручной верификации. Если приходит `503 captcha_required`, `waf_challenge` или
+`auth_required` (в заголовках есть `X-FreeProxy-Verification` и
+`X-FreeProxy-Verification-Reason`):
+
+```bash
+uv run freeproxy-verify --list
+uv run freeproxy-verify --provider glm
+# или: uv run freeproxy-verify --session ver_...
+```
+
+CLI вызовет `/admin/verifications/{id}/prepare`, покажет инструкцию и после
+вашего `y` откроет **тот же** профиль `secrets/browser/<provider>`. Пароль и
+капчу вы проходите вручную, затем подтверждаете Enter; CLI сохраняет токен в
+`secrets/tokens.json` и вызывает `complete`. Ожидающий запрос повторяется.
+
+`--dry-run`/`--no-open` не открывают браузер. `FP_VERIFICATION_MODE=off`
+возвращает старое поведение (fallback/breaker), `async` сразу возвращает
+`503` с `verification_id`. Полная матрица провайдеров, audit и ограничения:
+[verification.md](verification.md).
+
 ## 7. Отзыв доступа и очистка
 
 `freeproxy-auth clear` явно удаляет сохранённые креденшелы. Без `--yes` команда

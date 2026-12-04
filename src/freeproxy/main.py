@@ -19,9 +19,10 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import admin, chat, health, models, responses
+from .auth.paths import AuthPaths
 from .cli_io import make_output_robust
 from .config import ProviderConfig, ProxyConfig, Settings, load_proxy_config
-from .errors import ConfigurationError, ProxyError
+from .errors import ConfigurationError, ProxyError, VerificationRequired
 from .logging import configure_logging
 from .metrics import Metrics
 from .middleware import RequestContextMiddleware
@@ -36,6 +37,8 @@ from .providers.http import ProviderHTTP
 from .rate_limit import ClientLimiter
 from .services.proxy import ProxyService
 from .services.routing import ModelRouter
+from .verification.broker import VerificationBroker
+from .verification.browser import validate_refreshed_credentials
 
 logger = logging.getLogger("freeproxy.lifecycle")
 
@@ -122,6 +125,7 @@ def create_app(
         for provider in proxy_config.providers:
             provider_config = _giga_provider_config(provider, settings)
             provider_client = client
+            profile_controller = None
             if provider.native is not None:
                 if provider.native == "deepseek":
                     native_app = create_deepseek_app(
@@ -175,6 +179,7 @@ def create_app(
                     base_url=provider.base_url,
                     trust_env=False,
                 )
+                profile_controller = getattr(native_app.state, "profile_controller", None)
                 native_clients.append(provider_client)
                 closer = getattr(native_app.state, "close", None)
                 if closer is not None:
@@ -186,6 +191,7 @@ def create_app(
                 metrics,
                 health_timeout_seconds=settings.model_discovery_timeout_seconds,
                 limit_policy=build_provider_policy(settings, provider_config),
+                profile_controller=profile_controller,
             )
 
         router = ModelRouter(
@@ -202,12 +208,38 @@ def create_app(
             max_concurrency=client_policy.max_concurrency,
             profile=client_policy.profile.value,
         )
+        verification = VerificationBroker(
+            mode=settings.verification_mode,
+            hold_seconds=settings.verification_hold_seconds,
+            ttl_seconds=settings.verification_ttl_seconds,
+            max_attempts=settings.verification_max_attempts,
+            retry_after_seconds=settings.verification_retry_after_seconds,
+            metrics=metrics,
+        )
+
+        async def validate_verification(session: Any) -> tuple[bool, str]:
+            return await asyncio.to_thread(
+                validate_refreshed_credentials,
+                session.provider,
+                settings.auth_store_path,
+            )
+
+        async def resume_profile(provider_id: str) -> None:
+            runtime = runtimes.get(provider_id)
+            if runtime is not None:
+                await runtime.resume_profile()
+                runtime.clear_verification()
+
+        verification.set_completion_validator(validate_verification)
+        verification.set_resume_callback(resume_profile)
+        verification.start()
         proxy = ProxyService(
             settings,
             router,
             runtimes,
             metrics,
             global_max_concurrency=client_policy.global_max_concurrency,
+            verification=verification,
         )
 
         app.state.settings = settings
@@ -218,6 +250,8 @@ def create_app(
         app.state.client_limiter = client_limiter
         app.state.client_policy = client_policy
         app.state.proxy = proxy
+        app.state.verification_broker = verification
+        app.state.auth_paths_loader = AuthPaths.from_env
         app.state.started_at = time.time()
 
         discovery_task: asyncio.Task[None] | None = None
@@ -246,6 +280,7 @@ def create_app(
                 discovery_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await discovery_task
+            await verification.aclose()
             for closer in native_closers:
                 with suppress(Exception):
                     await closer()
@@ -303,6 +338,8 @@ def create_app(
                 "X-FreeProxy-Fallback",
                 "X-FreeProxy-Upstream-Status",
                 "X-FreeProxy-Attempts",
+                "X-FreeProxy-Verification",
+                "X-FreeProxy-Verification-Reason",
                 "X-RateLimit-Limit",
                 "X-RateLimit-Remaining",
                 "X-RateLimit-Reset",
@@ -334,6 +371,8 @@ def create_app(
             metrics = getattr(request.app.state, "metrics", None)
             if metrics is not None:
                 metrics.gateway_errors += 1
+                if isinstance(exc, VerificationRequired):
+                    metrics.verification_required_errors += 1
         logger.warning(
             "proxy error",
             extra={

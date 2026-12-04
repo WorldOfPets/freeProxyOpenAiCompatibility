@@ -153,6 +153,8 @@ X-FreeProxy-Route: glm/glm-4.7
 X-FreeProxy-Requested-Model: auto
 X-FreeProxy-Fallback: false
 X-RateLimit-Profile: balanced
+X-FreeProxy-Verification: ver_abc123        # только при verification_required
+X-FreeProxy-Verification-Reason: captcha  # captcha|waf|auth|waf_ip
 X-RateLimit-Limit: 30
 X-RateLimit-Remaining: 29
 Retry-After: 60          # 429/503
@@ -327,6 +329,11 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 | `GET` | `/admin/limits` | использование клиентских лимитов (хэши ключей) |
 | `POST` | `/admin/rate-limit-profile` | временно переключить `safe`/`balanced`/`max`; отдаёт `restart_required` |
 | `GET` | `/admin/auth` | статус захваченных токенов без самих токенов |
+| `GET` | `/admin/verifications` | сессии ручной верификации (`status`, `provider`, `limit`) |
+| `GET` | `/admin/verifications/{id}` | детали сессии, инструкция и команда |
+| `POST` | `/admin/verifications/{id}/prepare` | `awaiting_human`, освободить профиль Qwen/Arena |
+| `POST` | `/admin/verifications/{id}/complete` | подтвердить завершение и разбудить waiters |
+| `POST` | `/admin/verifications/{id}/cancel` | отменить сессию |
 | `POST` | `/admin/auth/export` | повторный экспорт native-файлов |
 | `POST` | `/admin/providers/{id}/reset` | сброс breaker/RPM/суточной квоты провайдера |
 | `POST` | `/admin/limits/reset` | сброс клиентских лимитов |
@@ -379,6 +386,7 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 422 | `validation_error` | ошибка FastAPI-валидации служебных endpoint'ов |
 | 429 | `rate_limit_exceeded` | клиентский/провайдерский лимит |
 | 502 | `upstream_error` | upstream вернул не-JSON/сломанный ответ |
+| 503 | `verification_required` | нужна ручная captcha/WAF/auth-проверка (`code`: `captcha_required`, `waf_challenge`, `auth_required`) |
 | 503 | `provider_unavailable` | все кандидаты недоступны/в cooldown |
 | 503 | `provider_busy` | не дождались слота concurrency |
 | 503 | `gateway_busy` | не дождались общего слота |
@@ -386,8 +394,39 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 
 При `4xx` от upstream (кроме 401/403/408/429) шлюз возвращает статус и тело
 ошибки upstream'а, чтобы клиент видел причину. Для `402` и `429` заголовок
-`Retry-After` upstream сохраняется в ответе шлюза. При `401/403` upstream'а шлюз
-отдаёт `503`: клиент не может исправить авторизацию прокси.
+`Retry-After` upstream сохраняется в ответе шлюза. При `401/403`, captcha/WAF
+в режиме `hybrid`/`async` шлюз возвращает `503 verification_required` с
+`verification.id` и заголовками `X-FreeProxy-Verification*`; в режиме `off`
+остаётся legacy-`provider_unavailable`/fallback.
+
+Пример `verification_required`:
+
+```json
+{
+  "error": {
+    "message": "Provider 'glm' requires manual verification: Aliyun captcha",
+    "type": "verification_required",
+    "code": "captcha_required",
+    "param": null,
+    "provider": "glm",
+    "hint": "Run `uv run freeproxy-verify --provider glm` ...",
+    "verification": {
+      "id": "ver_abc123",
+      "reason": "captcha",
+      "action": "browser_captcha",
+      "status": "pending",
+      "expires_at": "2026-12-04T19:10:00Z",
+      "command": "uv run freeproxy-verify --session ver_abc123",
+      "instruction": "Откройте профиль ..."
+    }
+  }
+}
+```
+
+Клиент должен повторить запрос после завершения сессии. `Retry-After` задаёт
+минимальную паузу. Для `waf_ip` и GigaChat `command`/`id` могут быть `null`:
+сессия не создаётся, действие невозможно в браузере. Подробно:
+[verification.md](verification.md).
 
 ## OpenAI SDK
 

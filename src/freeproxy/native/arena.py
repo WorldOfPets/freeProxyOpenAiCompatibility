@@ -38,6 +38,7 @@ from ..retry import parse_retry_after
 from .common import (
     NativeError,
     format_prompt,
+    native_error_body,
     openai_chunk,
     openai_error_event,
     openai_response,
@@ -60,6 +61,7 @@ MODEL_CACHE_TTL_SECONDS = 300.0
 MODEL_FAILURE_TTL_SECONDS = 10.0
 FIRST_RESPONSE_TIMEOUT_SECONDS = 60.0
 CLEANUP_TIMEOUT_SECONDS = 5.0
+PROFILE_RELEASE_TIMEOUT_SECONDS = 10.0
 # Per-event idle timeout, independent of FP_AUTH_TIMEOUT_SECONDS: a silent
 # stream should fail before the browser session itself times out.
 ARENA_IDLE_TIMEOUT_SECONDS = 90.0
@@ -442,6 +444,7 @@ class ArenaBrowserTransport:
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._active_id: str | None = None
         self._closed = False
+        self._verification_paused = False
 
     def _auth(self) -> dict[str, Any]:
         try:
@@ -451,6 +454,8 @@ class ArenaBrowserTransport:
                 503,
                 f"Arena auth store is unreadable: {exc}",
                 "provider_not_configured",
+                verification_reason="auth",
+                verification_action="browser_login",
             ) from exc
         if not has_arena_cookies(data):
             raise NativeError(
@@ -458,6 +463,8 @@ class ArenaBrowserTransport:
                 "Arena session cookies are not configured. "
                 "Run `uv run freeproxy-auth login arena`.",
                 "provider_not_configured",
+                verification_reason="auth",
+                verification_action="browser_login",
             )
         return data
 
@@ -569,6 +576,13 @@ class ArenaBrowserTransport:
     async def _ensure_started(self) -> None:
         if self._closed:
             raise NativeError(503, "Arena browser transport is closed", "native_closed")
+        if self._verification_paused:
+            raise NativeError(
+                503,
+                "Arena browser profile is paused for manual verification; "
+                "run `uv run freeproxy-verify` to finish it.",
+                "verification_paused",
+            )
         if self._page is not None and not self._page.is_closed():
             return
         async with self._start_lock:
@@ -786,11 +800,31 @@ class ArenaBrowserTransport:
                     "Run `uv run freeproxy-auth login arena` and set FP_ARENA_HEADLESS=false "
                     "to pass the challenge manually."
                 )
+                if status == 403:
+                    raise NativeError(
+                        401,
+                        hint,
+                        "captcha_failed",
+                        retry_after=retry_after,
+                        verification_reason="waf",
+                        verification_action="browser_captcha",
+                    )
                 raise NativeError(
                     401,
                     hint,
-                    "captcha_failed" if status == 403 else "upstream_auth_error",
+                    "upstream_auth_error",
                     retry_after=retry_after,
+                    verification_reason="auth",
+                    verification_action="browser_login",
+                )
+            if _looks_cloudflare(error_text):
+                raise NativeError(
+                    503,
+                    "Arena returned a Cloudflare challenge; complete it manually "
+                    "in the browser profile.",
+                    "upstream_waf_blocked",
+                    verification_reason="waf",
+                    verification_action="browser_captcha",
                 )
             if status == 429:
                 raise NativeError(
@@ -807,6 +841,15 @@ class ArenaBrowserTransport:
                     retry_after=retry_after,
                 )
             if started.get("nonStream") is not None:
+                if _looks_cloudflare(started.get("nonStream")):
+                    raise NativeError(
+                        503,
+                        "Arena returned a Cloudflare challenge; complete it manually "
+                        "in the browser profile.",
+                        "upstream_waf_blocked",
+                        verification_reason="waf",
+                        verification_action="browser_captcha",
+                    )
                 raise NativeError(
                     502,
                     "Arena returned a non-streaming response",
@@ -895,6 +938,34 @@ class ArenaBrowserTransport:
         self._closed = True
         await self._close_browser()
 
+    async def release_profile(self) -> None:
+        """Close the browser so ``freeproxy-verify`` can open the profile."""
+        if self._closed:
+            raise NativeError(503, "Arena browser transport is closed", "native_closed")
+        try:
+            await asyncio.wait_for(
+                self._request_lock.acquire(),
+                timeout=PROFILE_RELEASE_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            raise NativeError(
+                503,
+                "Arena browser profile is still busy with an active request; retry shortly",
+                "provider_busy",
+            ) from None
+        try:
+            self._verification_paused = True
+            self._queue = None
+            self._active_id = None
+            await self._close_browser()
+        finally:
+            if self._request_lock.locked():
+                self._request_lock.release()
+
+    async def resume_profile(self) -> None:
+        """Un-pause the transport; the browser restarts lazily on the next request."""
+        self._verification_paused = False
+
 
 def _retry_after(raw: Any) -> int | None:
     """Parse a browser ``Retry-After`` value (delta-seconds or HTTP-date)."""
@@ -908,6 +979,21 @@ def _retry_after(raw: Any) -> int | None:
         return None
     value = int(number)
     return value if value > 0 else None
+
+
+def _looks_cloudflare(text: Any) -> bool:
+    lowered = str(text or "").lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "just a moment",
+            "cf-chl",
+            "cf_chl",
+            "cloudflare",
+            "recaptcha",
+            "challenge",
+        )
+    )
 
 
 class ArenaService:
@@ -1103,6 +1189,7 @@ def create_arena_app(
 
     app.state.service = service
     app.state.close = close
+    app.state.profile_controller = transport
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -1159,6 +1246,8 @@ def create_arena_app(
                     "Arena session cookies are not configured. "
                     "Run `uv run freeproxy-auth login arena`.",
                     "provider_not_configured",
+                    verification_reason="auth",
+                    verification_action="browser_login",
                 )
             if payload.get("stream") is True:
                 completion = await service.open_stream(payload)
@@ -1172,14 +1261,7 @@ def create_arena_app(
             headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
             return JSONResponse(
                 status_code=exc.status_code,
-                content={
-                    "error": {
-                        "message": exc.message,
-                        "type": "upstream_error",
-                        "code": exc.code,
-                        "param": None,
-                    }
-                },
+                content=native_error_body(exc),
                 headers=headers,
             )
         except httpx.HTTPError as exc:

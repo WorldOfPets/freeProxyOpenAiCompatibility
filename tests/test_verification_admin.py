@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+import pytest
+
+from freeproxy.auth.paths import AuthPaths
+from freeproxy.verification.broker import VerificationNotFound
+from freeproxy.verification.detector import VerificationSignal
+from freeproxy.verification.models import VerificationAction, VerificationReason
+
+from .conftest import gateway, make_settings
+from .test_verification_gateway import ADMIN_HEADERS, _config, _verification_error
+
+SIGNAL = VerificationSignal(
+    reason=VerificationReason.CAPTCHA,
+    action=VerificationAction.BROWSER_CAPTCHA,
+    code="captcha_failed",
+)
+
+
+async def _make_session(app, *, provider: str = "glm", request_id: str = "req-admin"):
+    return await app.state.verification_broker.request(
+        provider=provider,
+        signal=SIGNAL,
+        request_id=request_id,
+        model="glm-4.7",
+        route="glm/glm-4.7",
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_get_prepare_complete_and_cancel(tmp_path, auth_headers):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings()
+    async with gateway(settings, _config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: AuthPaths(
+            store=tmp_path / "tokens.json",
+            browser_dir=tmp_path / "browser",
+        )
+        session = await _make_session(app)
+
+        listed = await client.get("/admin/verifications", headers=ADMIN_HEADERS)
+        assert listed.status_code == 200
+        payload = listed.json()
+        assert payload["count"] == 1
+        assert payload["verifications"][0]["id"] == session.id
+        assert payload["verifications"][0]["command"].startswith("uv run freeproxy-verify")
+        assert str(tmp_path) not in listed.text
+
+        filtered = await client.get(
+            "/admin/verifications",
+            params={"provider": "qwen"},
+            headers=ADMIN_HEADERS,
+        )
+        assert filtered.json()["count"] == 0
+
+        detail = await client.get(f"/admin/verifications/{session.id}", headers=ADMIN_HEADERS)
+        assert detail.status_code == 200
+        assert detail.json()["status"] == "pending"
+
+        prepared = await client.post(
+            f"/admin/verifications/{session.id}/prepare", headers=ADMIN_HEADERS
+        )
+        assert prepared.status_code == 200
+        prepared_body = prepared.json()
+        assert prepared_body["status"] == "awaiting_human"
+        assert prepared_body["profile_dir"] == str(tmp_path / "browser" / "glm")
+        assert prepared_body["profile"]["store_path"] == str(tmp_path / "tokens.json")
+        assert prepared_body["instructions"]
+        assert "browser_channel" in prepared_body
+
+        completed = await client.post(
+            f"/admin/verifications/{session.id}/complete", headers=ADMIN_HEADERS
+        )
+        assert completed.status_code == 200
+        assert completed.json()["session"]["status"] == "completed"
+
+        second = await _make_session(app, request_id="req-admin-2")
+        cancelled = await client.post(
+            f"/admin/verifications/{second.id}/cancel", headers=ADMIN_HEADERS
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["session"]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_unknown_session_and_invalid_status(tmp_path, auth_headers):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), _config(), handler) as (_app, client):
+        missing = await client.get("/admin/verifications/ver_missing", headers=ADMIN_HEADERS)
+        assert missing.status_code == 404
+        assert missing.json()["error"]["code"] == "verification_not_found"
+
+        invalid = await client.get(
+            "/admin/verifications", params={"status": "nope"}, headers=ADMIN_HEADERS
+        )
+        assert invalid.status_code == 400
+        assert invalid.json()["error"]["code"] == "invalid_verification_status"
+
+
+@pytest.mark.asyncio
+async def test_admin_endpoints_require_admin_key(auth_headers):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), _config(), handler) as (_app, client):
+        missing = await client.get("/admin/verifications")
+        assert missing.status_code == 403
+        wrong = await client.get(
+            "/admin/verifications", headers={"X-Admin-Key": "wrong-key-000000000000"}
+        )
+        assert wrong.status_code == 403
+        # A client API key is not an admin key.
+        bearer = await client.get("/admin/verifications", headers=auth_headers)
+        assert bearer.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_loopback_admin_post_requires_csrf_header(tmp_path):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(admin_api_key="")
+    async with gateway(settings, _config(), handler) as (app, client):
+        session = await _make_session(app)
+        blocked = await client.post(f"/admin/verifications/{session.id}/prepare")
+        assert blocked.status_code == 403
+        allowed = await client.post(
+            f"/admin/verifications/{session.id}/prepare",
+            headers={"X-FreeProxy-Admin": "true"},
+        )
+        assert allowed.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_prepare_is_idempotent_and_conflicts_are_safe(tmp_path, auth_headers):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), _config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: AuthPaths(store=tmp_path / "tokens.json")
+        session = await _make_session(app)
+        assert (
+            await client.post(f"/admin/verifications/{session.id}/prepare", headers=ADMIN_HEADERS)
+        ).status_code == 200
+        assert (
+            await client.post(f"/admin/verifications/{session.id}/prepare", headers=ADMIN_HEADERS)
+        ).status_code == 200
+        await client.post(f"/admin/verifications/{session.id}/complete", headers=ADMIN_HEADERS)
+        conflict = await client.post(
+            f"/admin/verifications/{session.id}/cancel", headers=ADMIN_HEADERS
+        )
+        assert conflict.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_verification_required_error_does_not_leak_profile_path(tmp_path, auth_headers):
+    async def handler(request):
+        return _verification_error()
+
+    settings = make_settings(
+        verification_mode="async",
+        verification_hold_seconds=10,
+        verification_ttl_seconds=30,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: AuthPaths(
+            store=tmp_path / "tokens.json",
+            browser_dir=tmp_path / "secret-browser",
+        )
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+            headers=auth_headers,
+        )
+        assert response.status_code == 503
+        assert str(tmp_path) not in response.text
+        assert "secret-browser" not in response.text
+        assert "tokens.json" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_status_and_stats_include_verification_metrics(auth_headers):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), _config(), handler) as (app, client):
+        session = await _make_session(app)
+        status = await client.get("/admin/status", headers=ADMIN_HEADERS)
+        assert status.json()["verifications"]["pending"] == 1
+        assert status.json()["verification"]["mode"] == "hybrid"
+        stats = await client.get("/admin/stats", headers=ADMIN_HEADERS)
+        snapshot = stats.json()
+        assert snapshot["verification_sessions"] == 1
+        assert snapshot["verification_requests"] == 0
+        assert snapshot["verification_by_reason"] == {}
+        await app.state.verification_broker.cancel(session.id)
+
+
+@pytest.mark.asyncio
+async def test_missing_session_object_raises_broker_not_found():
+    broker_missing = VerificationNotFound("ver_missing")
+    assert broker_missing.session_id == "ver_missing"
+
+
+@pytest.mark.asyncio
+async def test_prepare_and_complete_delegate_profile_controller(tmp_path, auth_headers):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    class Controller:
+        def __init__(self) -> None:
+            self.released = 0
+            self.resumed = 0
+
+        async def release_profile(self) -> None:
+            self.released += 1
+
+        async def resume_profile(self) -> None:
+            self.resumed += 1
+
+    async with gateway(make_settings(), _config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: AuthPaths(store=tmp_path / "tokens.json")
+        controller = Controller()
+        runtime = app.state.runtimes["glm"]
+        runtime.profile_controller = controller
+        session = await _make_session(app)
+
+        prepared = await client.post(
+            f"/admin/verifications/{session.id}/prepare", headers=ADMIN_HEADERS
+        )
+        assert prepared.status_code == 200
+        assert controller.released == 1
+        completed = await client.post(
+            f"/admin/verifications/{session.id}/complete", headers=ADMIN_HEADERS
+        )
+        assert completed.status_code == 200
+        assert controller.resumed == 1
+
+        second = await _make_session(app, request_id="req-admin-3")
+        cancelled = await client.post(
+            f"/admin/verifications/{second.id}/cancel", headers=ADMIN_HEADERS
+        )
+        assert cancelled.status_code == 200
+        assert controller.resumed == 2

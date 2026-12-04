@@ -13,17 +13,62 @@ from ..auth.exporters import export_all
 from ..auth.paths import AuthPaths
 from ..auth.store import TokenStore
 from ..config import RateLimitProfile
-from ..errors import ProviderNotFound
+from ..errors import (
+    InvalidRequest,
+    ProviderNotFound,
+    ProviderUnavailable,
+    VerificationConflict,
+    VerificationNotFound,
+)
 from ..profiles import build_client_policy, build_provider_policy
+from ..verification.broker import (
+    VerificationNotFound as BrokerSessionNotFound,
+)
+from ..verification.broker import (
+    VerificationStateError,
+)
+from ..verification.browser import instructions_for, profile_info
+from ..verification.models import VerificationAction, VerificationSession, VerificationStatus
 from .dependencies import require_admin
 
 router = APIRouter(prefix="/admin", tags=["Admin"], dependencies=[Depends(require_admin)])
+
+
+def _session_payload(session: VerificationSession) -> dict[str, Any]:
+    payload = session.to_dict()
+    payload["command"] = session.command()
+    payload["instruction"] = instructions_for(session)
+    return payload
+
+
+def _prepare_payload(session: VerificationSession, profile: dict[str, Any]) -> dict[str, Any]:
+    instruction = instructions_for(session)
+    payload = {
+        "session": _session_payload(session),
+        "provider": session.provider,
+        "reason": session.reason.value,
+        "action": session.action.value,
+        "status": session.status.value,
+        "expires_at": session.to_dict()["expires_at"],
+        "browser_channel": profile.get("browser_channel"),
+        "chrome_path": profile.get("chrome_path"),
+        "timeout_seconds": profile.get("timeout_seconds"),
+        "instructions": instruction,
+        "instruction": instruction,
+        "profile": profile,
+    }
+    # Flat aliases are convenient for the CLI and keep backward compatibility
+    # with scripts that do not read the nested `profile` object.
+    payload["profile_dir"] = profile.get("profile_dir")
+    payload["store_path"] = profile.get("store_path")
+    return payload
 
 
 @router.get("/status")
 async def admin_status(request: Request) -> dict[str, Any]:
     state = request.app.state
     settings = state.settings
+    broker = getattr(state, "verification_broker", None)
     return {
         "service": settings.app_name,
         "version": settings.version,
@@ -54,6 +99,14 @@ async def admin_status(request: Request) -> dict[str, Any]:
             "max_output_tokens": settings.max_output_tokens,
             "default_max_tokens": settings.default_max_tokens,
         },
+        "verification": {
+            "mode": settings.verification_mode,
+            "hold_seconds": settings.verification_hold_seconds,
+            "ttl_seconds": settings.verification_ttl_seconds,
+            "max_attempts": settings.verification_max_attempts,
+            "retry_after_seconds": settings.verification_retry_after_seconds,
+        },
+        "verifications": await broker.stats() if broker is not None else {},
         "providers": [runtime.status() for runtime in state.runtimes.values()],
     }
 
@@ -155,6 +208,98 @@ async def admin_stats(request: Request) -> dict[str, Any]:
 @router.get("/limits")
 async def admin_limits(request: Request) -> dict[str, Any]:
     return request.app.state.client_limiter.snapshot()
+
+
+@router.get("/verifications")
+async def list_verifications(
+    request: Request,
+    status: str | None = None,
+    provider: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    broker = request.app.state.verification_broker
+    if status is not None and status not in {item.value for item in VerificationStatus}:
+        raise InvalidRequest(
+            f"Unknown verification status '{status}'",
+            code="invalid_verification_status",
+        )
+    sessions = await broker.list_sessions(status=status, provider=provider, limit=limit)
+    return {
+        "verifications": [_session_payload(session) for session in sessions],
+        "count": len(sessions),
+    }
+
+
+@router.get("/verifications/{session_id}")
+async def get_verification(request: Request, session_id: str) -> dict[str, Any]:
+    broker = request.app.state.verification_broker
+    try:
+        session = await broker.get(session_id)
+    except BrokerSessionNotFound:
+        raise VerificationNotFound(session_id) from None
+    return _session_payload(session)
+
+
+@router.post("/verifications/{session_id}/prepare")
+async def prepare_verification(request: Request, session_id: str) -> dict[str, Any]:
+    state = request.app.state
+    broker = state.verification_broker
+    try:
+        session = await broker.prepare(session_id, actor="cli")
+    except BrokerSessionNotFound:
+        raise VerificationNotFound(session_id) from None
+    except VerificationStateError as exc:
+        raise VerificationConflict(str(exc)) from None
+
+    profile: dict[str, Any] = {}
+    if session.status in {
+        VerificationStatus.PENDING,
+        VerificationStatus.AWAITING_HUMAN,
+        VerificationStatus.VERIFYING,
+    } and session.action in {
+        VerificationAction.BROWSER_CAPTCHA,
+        VerificationAction.BROWSER_LOGIN,
+    }:
+        runtime = state.runtimes.get(session.provider)
+        if runtime is not None:
+            try:
+                await runtime.release_profile()
+            except Exception as exc:  # noqa: BLE001 - report a safe, actionable error
+                raise ProviderUnavailable(
+                    f"Provider '{session.provider}' browser profile is busy; retry shortly",
+                    provider=session.provider,
+                    retry_after=5,
+                ) from exc
+        paths = await asyncio.to_thread(state.auth_paths_loader)
+        try:
+            profile = profile_info(session.provider, paths)
+        except ValueError:
+            profile = {}
+    return _prepare_payload(session, profile)
+
+
+@router.post("/verifications/{session_id}/complete")
+async def complete_verification(request: Request, session_id: str) -> dict[str, Any]:
+    broker = request.app.state.verification_broker
+    try:
+        session = await broker.complete(session_id, actor="cli")
+    except BrokerSessionNotFound:
+        raise VerificationNotFound(session_id) from None
+    except VerificationStateError as exc:
+        raise VerificationConflict(str(exc)) from None
+    return {"ok": True, "session": _session_payload(session)}
+
+
+@router.post("/verifications/{session_id}/cancel")
+async def cancel_verification(request: Request, session_id: str) -> dict[str, Any]:
+    broker = request.app.state.verification_broker
+    try:
+        session = await broker.cancel(session_id, actor="cli")
+    except BrokerSessionNotFound:
+        raise VerificationNotFound(session_id) from None
+    except VerificationStateError as exc:
+        raise VerificationConflict(str(exc)) from None
+    return {"ok": True, "session": _session_payload(session)}
 
 
 @router.get("/auth")

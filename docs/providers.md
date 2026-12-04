@@ -72,12 +72,15 @@ FP_ALIYUN_CAPTCHA_ACCESS_KEY=...
 FP_ALIYUN_CAPTCHA_SECRET_KEY=...
 ```
 
-Без них GLM отвечает `captcha_failed` с подсказкой, какие переменные задать.
+Без них GLM отвечает `503` с `error.verification_reason=captcha` и
+`verification_action=env_config`: исправьте `.env` и перезапустите шлюз.
+`FP_VERIFICATION_MODE=off` оставляет legacy-поведение без HITL-сессии.
 
 Встроенный генератор воспроизводит reverse-engineered pipeline, но Aliyun может
 ответить `F001` (risk policy) на синтетическую/чужую device-сессию. Это не
-ошибка подписи. Надёжный путь — один раз собрать пул device-токенов на том же
-аккаунте/IP:
+ошибка подписи. При `F001`/risk шлюз может предложить ручной проход через
+`freeproxy-verify` (action `browser_captcha`) или ожидание. Надёжный путь —
+один раз собрать пул device-токенов на том же аккаунте/IP:
 
 ```bash
 # legacy-коллектор GLM-Free-API
@@ -119,7 +122,11 @@ Go-код в runtime не используется: Python читает табл
 
 Если Qwen показывает Access Verification внутри сервиса, запустите его с
 `FP_QWEN_HEADLESS=false`, пройдите проверку в открывшемся окне и повторите
-запрос; либо используйте профиль, авторизованный `freeproxy-auth`.
+запрос; либо используйте профиль, авторизованный `freeproxy-auth`. WAF-challenge
+(`_____tmd_____`, `punish`, Cloudflare-подобные ответы) теперь классифицируется
+как `upstream_waf_blocked` и может создать HITL-сессию
+(`reason=waf`, `action=browser_captcha`): `uv run freeproxy-verify --provider qwen`
+освободит профиль Qwen и даст пройти проверку вручную.
 
 ### Модели
 
@@ -327,7 +334,9 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
 ### Ошибки
 
 - `401`/`403` после обновления токена → `upstream_auth_error` с исходным
-  статусом; проверьте ключ, пару client id/secret и scope.
+  статусом; проверьте ключ, пару client id/secret и scope. Для GigaChat это
+  `verification_reason=auth`, `verification_action=env_config`; HITL-сессия не
+  создаётся, потому что браузерного профиля нет.
 - `429` → `upstream_rate_limited`; `Retry-After` upstream'а пробрасывается.
 - `5xx` → `502 upstream_error`; сетевые ошибки и таймауты → `503
   upstream_unavailable`.
@@ -448,11 +457,16 @@ ToS запрещают автоматизированный доступ. В э�
   (`http://glm.native`, `http://qwen.native`, `http://deepseek.native`,
   `http://giga.native`, `http://arena.native`). Сетевых запросов на него нет.
 - `models_path`/`chat_path`: `/v1/models` и `/v1/chat/completions`.
+- `verification`: `true` разрешает HITL-сессию при captcha/WAF/auth-ошибке.
 - `max_concurrency`: для Qwen, GLM и Arena рекомендуется `1` (браузер/captcha).
 - `health_url` не нужен: health нативного провайдера проверяет token store
   (для `giga` — наличие `GIGA_*` креденшелов).
 - `demo`: `true` только у демо-провайдера (Pollinations); такие провайдеры не
   считаются нативными и включаются только явным opt-in.
+- `verification`: `true` разрешает HITL-сессию при captcha/WAF/auth-ошибке.
+  Включено для `glm`, `qwen`, `deepseek`, `arena`; для `giga`/`pollinations` —
+  `false`. Даже с `false` GigaChat возвращает actionable `env_config`-ошибку.
+  Подробно: [verification.md](verification.md).
 
 ## Как шлюз общается с провайдерами
 

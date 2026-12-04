@@ -34,6 +34,15 @@ class Metrics:
     client_rate_limited: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    verification_requests: int = 0
+    verification_sessions: int = 0
+    verification_completed: int = 0
+    verification_failed: int = 0
+    verification_expired: int = 0
+    verification_hold_timeouts: int = 0
+    verification_wait_ms_total: float = 0.0
+    verification_required_errors: int = 0
+    verification_by_reason: dict[str, int] = field(default_factory=dict)
 
     def for_provider(self, provider_id: str) -> ProviderMetrics:
         return self.providers.setdefault(provider_id, ProviderMetrics())
@@ -76,6 +85,29 @@ class Metrics:
     def record_provider_rate_limit(self, provider_id: str) -> None:
         self.for_provider(provider_id).provider_rate_limited += 1
 
+    def record_verification_request(self, provider_id: str, reason: str) -> None:
+        self.verification_requests += 1
+        self.verification_by_reason[reason] = self.verification_by_reason.get(reason, 0) + 1
+        self.for_provider(provider_id)
+
+    def record_verification_session(self) -> None:
+        self.verification_sessions += 1
+
+    def record_verification_completed(self) -> None:
+        self.verification_completed += 1
+
+    def record_verification_failed(self) -> None:
+        self.verification_failed += 1
+
+    def record_verification_expired(self) -> None:
+        self.verification_expired += 1
+
+    def record_verification_hold_timeout(self) -> None:
+        self.verification_hold_timeouts += 1
+
+    def record_verification_wait(self, wait_ms: float) -> None:
+        self.verification_wait_ms_total += max(0.0, wait_ms)
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "gateway_requests": self.gateway_requests,
@@ -83,6 +115,15 @@ class Metrics:
             "client_rate_limited": self.client_rate_limited,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "verification_requests": self.verification_requests,
+            "verification_sessions": self.verification_sessions,
+            "verification_completed": self.verification_completed,
+            "verification_failed": self.verification_failed,
+            "verification_expired": self.verification_expired,
+            "verification_hold_timeouts": self.verification_hold_timeouts,
+            "verification_wait_ms_total": round(self.verification_wait_ms_total, 2),
+            "verification_required_errors": self.verification_required_errors,
+            "verification_by_reason": dict(sorted(self.verification_by_reason.items())),
             "providers": {
                 provider_id: metrics.as_dict()
                 for provider_id, metrics in sorted(self.providers.items())

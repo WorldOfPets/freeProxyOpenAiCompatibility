@@ -114,10 +114,12 @@ class ProviderRuntime:
         health_timeout_seconds: float = 5.0,
         limit_policy: ProviderLimitPolicy | None = None,
         pacer: RequestPacer | None = None,
+        profile_controller: Any | None = None,
     ) -> None:
         self.config = config
         self.http = http
         self.metrics = metrics
+        self.profile_controller = profile_controller
         self.limit_policy = limit_policy or ProviderLimitPolicy(
             profile=RateLimitProfile.BALANCED,
             source="config",
@@ -145,6 +147,8 @@ class ProviderRuntime:
         self._health_lock = asyncio.Lock()
         self._health_timeout = health_timeout_seconds
         self._last_discovery_error = ""
+        self._verification_pending = False
+        self._last_verification_reason: str | None = None
 
     @property
     def id(self) -> str:
@@ -320,6 +324,26 @@ class ProviderRuntime:
             detail=detail,
         )
 
+    def record_verification(self, reason: str) -> None:
+        """Track an active HITL session without touching the breaker."""
+        self._verification_pending = True
+        self._last_verification_reason = reason
+
+    def clear_verification(self) -> None:
+        self._verification_pending = False
+
+    async def release_profile(self) -> None:
+        controller = self.profile_controller
+        release = getattr(controller, "release_profile", None)
+        if callable(release):
+            await release()
+
+    async def resume_profile(self) -> None:
+        controller = self.profile_controller
+        resume = getattr(controller, "resume_profile", None)
+        if callable(resume):
+            await resume()
+
     async def refresh_models(self, timeout_seconds: float) -> list[str]:
         try:
             models = await self.http.list_models(timeout_seconds)
@@ -406,6 +430,11 @@ class ProviderRuntime:
                 "active": self._active_requests,
                 "desired_limit": self._desired_policy.max_concurrency,
                 "pending": self._desired_policy.max_concurrency != self._semaphore_limit,
+            },
+            "verification": {
+                "enabled": self.config.verification,
+                "pending": self._verification_pending,
+                "last_reason": self._last_verification_reason,
             },
             "last_discovery_error": self._last_discovery_error,
         }

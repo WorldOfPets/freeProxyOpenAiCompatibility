@@ -8,6 +8,7 @@ import pytest
 from freeproxy import doctor, status
 from freeproxy.auth import cli as auth_cli
 from freeproxy.auth.paths import AuthPaths
+from freeproxy.auth.store import TokenStore
 from freeproxy.config import AUTH_STORE_ENV_NAMES, Settings, resolve_auth_store_path
 
 DEFAULT_STORE = Path("secrets/tokens.json")
@@ -310,3 +311,19 @@ def test_single_mapping_resolver_precedence(
     expected: Path,
 ) -> None:
     assert resolve_auth_store_path(env) == expected
+
+
+def test_token_store_upsert_uses_a_private_lock_file(tmp_path: Path) -> None:
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("glm", {"token": "glm-token"})
+    store.upsert("qwen", {"token": "qwen-token"})
+
+    data = store.load()["providers"]
+    assert data["glm"]["token"] == "glm-token"
+    assert data["qwen"]["token"] == "qwen-token"
+
+    lock_path = store.path.with_name(store.path.name + ".lock")
+    assert lock_path.is_file()
+    if os.name == "posix":
+        assert (lock_path.stat().st_mode & 0o777) == 0o600
+        assert (store.path.stat().st_mode & 0o777) == 0o600

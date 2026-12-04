@@ -123,6 +123,33 @@ RPM/суточные/pacer применяются сразу, а новая conc
 - После трёх подряд сетевых/`5xx` ошибок провайдер уходит в cooldown
   (15 → 30 → 60 … до 300 секунд). Успешный запрос сбрасывает счётчик.
 
+## Verification и слоты
+
+Captcha/WAF/auth-ошибка — не обычный сбой: breaker **не открывается**, а
+`metrics.record_error` не вызывается. Слоты освобождаются, чтобы ожидание
+человека не съедало concurrency:
+
+1. Запрос получает provider slot и global semaphore как обычно.
+2. При verification-сигнале он **освобождает оба слота** и ждёт
+   `broker.wait(hold_seconds)`.
+3. После `complete` слоты берутся заново с таймаутами
+   `queue_timeout_seconds`/`FP_GLOBAL_QUEUE_TIMEOUT_SECONDS`; если не
+   дождались — клиент получает `503 provider_busy`/`gateway_busy`.
+4. Повтор того же target — это **новый provider request**: RPM/квота
+   провайдера расходуются снова. Клиентский лимит уже списан один раз и не
+   сжигается повторно.
+5. `FP_VERIFICATION_MAX_ATTEMPTS` ограничивает число раундов; после
+   исчерпания сессия становится `failed`.
+6. `FP_VERIFICATION_FALLBACK_ON_TIMEOUT=true` позволяет после hold-timeout
+   продолжить alias fallback; сессия остаётся открытой, но global/provider
+   слоты уже свободны.
+
+В `mode=async` шлюз не ждёт: слоты освобождаются сразу, клиент получает `503`
+с `verification_id`. В `mode=off` действует прежняя логика breaker + fallback.
+
+Сессия верификации не увеличивает `max_concurrency`: один провайдер может
+иметь одну активную сессию, а новые запросы attach'атся к ней как waiters.
+
 ## Заголовки
 
 Успешный ответ:
