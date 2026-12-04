@@ -28,12 +28,26 @@ def _cross_process_lock(path: Path) -> Iterator[None]:
     lock_path = path.with_name(path.name + ".lock")
     if is_link_like(path.parent):
         raise AuthStoreError(f"refusing to lock {path}: {path.parent} is a symlink or junction")
+    parent_existed = path.parent.exists()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with suppress(OSError):
-        lock_path.parent.chmod(0o700)
-    handle = open(lock_path, "a+b")  # noqa: SIM115 - lifetime spans the yield
-    with suppress(OSError):
-        os.chmod(lock_path, 0o600)
+    if not parent_existed or is_secrets_root(lock_path.parent):
+        chmod_no_follow(lock_path.parent, 0o700)
+    if is_link_like(lock_path):
+        raise AuthStoreError(f"refusing to lock {path}: {lock_path} is a symlink or junction")
+
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise AuthStoreError(
+            f"cannot open token-store lock {lock_path}: {exc.strerror or exc}"
+        ) from exc
+    try:
+        handle = os.fdopen(fd, "a+b")
+    except BaseException:
+        os.close(fd)
+        raise
+    chmod_no_follow(lock_path, 0o600)
     try:
         if os.name == "posix":
             import fcntl

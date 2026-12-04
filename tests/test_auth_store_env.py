@@ -8,7 +8,7 @@ import pytest
 from freeproxy import doctor, status
 from freeproxy.auth import cli as auth_cli
 from freeproxy.auth.paths import AuthPaths
-from freeproxy.auth.store import TokenStore
+from freeproxy.auth.store import AuthStoreError, TokenStore
 from freeproxy.config import AUTH_STORE_ENV_NAMES, Settings, resolve_auth_store_path
 
 DEFAULT_STORE = Path("secrets/tokens.json")
@@ -327,3 +327,46 @@ def test_token_store_upsert_uses_a_private_lock_file(tmp_path: Path) -> None:
     if os.name == "posix":
         assert (lock_path.stat().st_mode & 0o777) == 0o600
         assert (store.path.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_lock_does_not_tighten_existing_non_secrets_dir(tmp_path: Path) -> None:
+    store_dir = tmp_path / "data"
+    store_dir.mkdir()
+    store_dir.chmod(0o755)
+    store = TokenStore(store_dir / "tokens.json")
+
+    store.upsert("glm", {"token": "glm-token"})
+
+    assert (store_dir.stat().st_mode & 0o777) == 0o755
+    assert (store.path.stat().st_mode & 0o777) == 0o600
+    lock = store.path.with_name(store.path.name + ".lock")
+    assert (lock.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_lock_tightens_secrets_dir(tmp_path: Path) -> None:
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    secrets.chmod(0o755)
+    store = TokenStore(secrets / "tokens.json")
+
+    store.upsert("glm", {"token": "glm-token"})
+
+    assert (secrets.stat().st_mode & 0o777) == 0o700
+
+
+def test_lock_refuses_precreated_symlink(tmp_path: Path) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched", encoding="utf-8")
+    lock = tmp_path / "tokens.json.lock"
+    try:
+        lock.symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are unavailable on this platform")
+
+    store = TokenStore(tmp_path / "tokens.json")
+    with pytest.raises(AuthStoreError, match="symlink"):
+        store.upsert("glm", {"token": "glm-token"})
+
+    assert victim.read_text(encoding="utf-8") == "untouched"

@@ -75,7 +75,7 @@ class FakeAdminClient:
         self.calls.append(("complete", session_id))
         session = await self.get(session_id)
         session["status"] = "completed"
-        return session
+        return {"ok": True, "session": session}
 
     async def cancel(self, session_id: str) -> dict[str, Any]:
         self.calls.append(("cancel", session_id))
@@ -263,7 +263,9 @@ def test_json_session_output_is_one_object(fake_admin, fake_capture, fake_paths,
     assert run(["--session", "ver_1", "--no-open", "--yes", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
+    assert payload["session"]["id"] == "ver_1"
     assert payload["session"]["status"] == "completed"
+    assert "session" not in payload["session"]
     assert payload["prepared"]["id"] == "ver_1"
     assert fake_capture == []
 
@@ -344,3 +346,28 @@ def test_prepare_error_cancels_best_effort(fake_admin, fake_paths, monkeypatch, 
     assert ("cancel", "ver_1") in calls
     assert ("complete", "ver_1") not in calls
     assert "409: session changed" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_capture_ignores_paths_outside_configured_secrets(
+    fake_paths, fake_capture, tmp_path, capsys, monkeypatch
+):
+    captured: list[AuthPaths] = []
+
+    async def capture(provider, paths, **kwargs):
+        captured.append(paths)
+
+    monkeypatch.setattr(cli, "capture_provider", capture)
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+
+    await cli._capture_after_confirmation(
+        "glm",
+        yes=True,
+        store_path=str(outside / "tokens.json"),
+        profile_dir=str(outside / "glm"),
+    )
+
+    assert captured[0].store == fake_paths.store
+    assert captured[0].browser_profile("glm") == fake_paths.browser_profile("glm")
+    assert "ignoring token-store path" in capsys.readouterr().err

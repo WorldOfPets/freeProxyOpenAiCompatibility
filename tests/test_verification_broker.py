@@ -313,3 +313,27 @@ async def test_paused_signal_after_complete_does_not_start_new_round():
     assert result.attempts == before.attempts == 1
     assert result.reason is VerificationReason.CAPTCHA
     assert result.action is VerificationAction.BROWSER_CAPTCHA
+
+
+async def test_waiter_rereads_replaced_event_after_new_attempt():
+    broker = make_broker()
+    session = await broker.request(provider="glm", signal=CAPTCHA)
+    waiter = asyncio.create_task(broker.wait(session.id, 0.4))
+    deadline = asyncio.get_running_loop().time() + 2
+    while asyncio.get_running_loop().time() < deadline:
+        if (await broker.get(session.id)).waiters == 1:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("waiter was not registered")
+
+    async with broker._lock:
+        old_event = broker._events[session.id]
+        broker._events[session.id] = asyncio.Event()
+        session.status = VerificationStatus.PENDING
+        session.attempts = 2
+        old_event.set()
+
+    await broker.complete(session.id)
+    result = await asyncio.wait_for(waiter, timeout=2)
+    assert result.outcome is WaitOutcome.COMPLETED

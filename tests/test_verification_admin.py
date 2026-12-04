@@ -335,3 +335,14 @@ async def test_hint_matches_action(tmp_path, auth_headers):
     assert "freeproxy-verify" not in env_hint
     assert "GIGA_AUTH_KEY" in env_hint
     assert "freeproxy-verify --provider glm" in browser_hint
+
+
+def test_glm_zai_token_passes_auth_validation(tmp_path):
+    from freeproxy.auth.store import TokenStore
+    from freeproxy.verification.browser import validate_refreshed_credentials
+
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("glm", {"zai_token": "legacy-zai-token"})
+    ok, detail = validate_refreshed_credentials("glm", store.path)
+    assert ok is True
+    assert detail == ""

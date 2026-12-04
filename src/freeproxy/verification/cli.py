@@ -228,6 +228,22 @@ async def _cancel_quietly(client: AdminClient, session_id: str) -> None:
         await client.cancel(session_id)
 
 
+def _resolve_within_roots(value: str | Path, roots: tuple[Path, ...]) -> Path | None:
+    """Resolve *value* only when it stays inside one of the allowed roots."""
+    try:
+        candidate = Path(value).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    for root in roots:
+        try:
+            resolved_root = root.expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if candidate == resolved_root or candidate.is_relative_to(resolved_root):
+            return candidate
+    return None
+
+
 async def _capture_after_confirmation(
     provider: str,
     *,
@@ -238,10 +254,34 @@ async def _capture_after_confirmation(
     chrome_path: str | None = None,
     timeout_seconds: int | None = None,
 ) -> None:
-    paths = await asyncio.to_thread(AuthPaths.from_env, store=store_path)
+    paths = await asyncio.to_thread(AuthPaths.from_env)
     updates: dict[str, Any] = {}
+    if store_path:
+        safe_store = _resolve_within_roots(
+            store_path,
+            (paths.secrets_dir, paths.store.parent),
+        )
+        if safe_store is None:
+            print(
+                "WARNING: ignoring token-store path from the admin response: "
+                "it is outside the configured secrets directory.",
+                file=sys.stderr,
+            )
+        else:
+            updates["store"] = safe_store
     if profile_dir:
-        updates["browser_dir"] = Path(profile_dir).parent
+        safe_profile = _resolve_within_roots(
+            profile_dir,
+            (paths.browser_dir, paths.secrets_dir),
+        )
+        if safe_profile is None:
+            print(
+                "WARNING: ignoring browser-profile path from the admin response: "
+                "it is outside the configured profile/secrets directory.",
+                file=sys.stderr,
+            )
+        else:
+            updates["browser_dir"] = safe_profile.parent
     if browser_channel:
         updates["browser_channel"] = browser_channel
     if chrome_path:
@@ -284,7 +324,13 @@ async def _complete(
             print("Verification session is already completed.")
         return result
     completed = await client.complete(session_id)
-    result = {"ok": True, "session": completed, "message": "verification completed"}
+    payload = completed.get("session") if isinstance(completed, dict) else None
+    completed_session = payload if isinstance(payload, dict) else completed
+    result = {
+        "ok": True,
+        "session": completed_session,
+        "message": "verification completed",
+    }
     if not as_json:
         print(f"[{session.get('provider')}] Проверка завершена; запрос будет повторён.")
     return result

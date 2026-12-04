@@ -232,6 +232,11 @@ class VerificationBroker:
         try:
             deadline = started + max(0.0, wait_seconds)
             while True:
+                # A new attempt replaces the session's Event. Re-read it every
+                # iteration so a waiter that captured the previous event does
+                # not time out on a stale object.
+                async with self._lock:
+                    event = self._events.setdefault(session.id, asyncio.Event())
                 if event.is_set():
                     break
                 remaining = deadline - time.monotonic()

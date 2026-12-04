@@ -331,6 +331,7 @@ class ProviderRuntime:
 
     def clear_verification(self) -> None:
         self._verification_pending = False
+        self._last_verification_reason = None
 
     async def release_profile(self) -> None:
         controller = self.profile_controller

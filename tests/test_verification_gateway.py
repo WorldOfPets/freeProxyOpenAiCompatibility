@@ -1262,3 +1262,36 @@ async def test_paused_after_complete_does_not_restart_round(tmp_path, auth_heade
         assert app.state.runtimes["qwen"].active_requests == 0
         assert app.state.proxy._global_semaphore._value == 1
         assert app.state.runtimes["qwen"].status()["verification"]["pending"] is False
+
+
+@pytest.mark.asyncio
+async def test_verify_retry_429_returns_rate_limit_not_503(auth_headers):
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _verification_error()
+        return httpx.Response(
+            429,
+            json={"error": {"message": "slow down", "code": "rate_limited"}},
+            headers={"Retry-After": "7"},
+        )
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+        await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "7"
+        assert response.json()["error"]["code"] == "rate_limit_exceeded"
+        assert app.state.runtimes["glm"].active_requests == 0
+        assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.client_limiter._active == {}

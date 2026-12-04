@@ -157,6 +157,8 @@ def validate_refreshed_credentials(
             )
         return True, ""
     token = str(data.get("token") or "")
+    if provider == "glm" and not token:
+        token = str(data.get("zai_token") or "")
     if not token:
         return (
             False,

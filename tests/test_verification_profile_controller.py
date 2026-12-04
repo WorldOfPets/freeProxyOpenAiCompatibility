@@ -280,7 +280,9 @@ async def test_runtime_delegates_profile_release_and_resume():
         "last_reason": "waf",
     }
     runtime.clear_verification()
-    assert runtime.status()["verification"]["pending"] is False
+    verification = runtime.status()["verification"]
+    assert verification["pending"] is False
+    assert verification["last_reason"] is None
     await asyncio.sleep(0)
 
 

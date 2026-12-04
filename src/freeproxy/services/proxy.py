@@ -432,6 +432,7 @@ class ProxyService:
         global_owned = True
         failures: list[dict[str, Any]] = []
         retry_afters: list[int] = []
+        verification_retry_state: dict[str, Any] = {}
         had_rate_limit = False
         had_other_failure = False
         try:
@@ -562,6 +563,8 @@ class ProxyService:
                                     transform_stream=transform_stream,
                                     upstream_request=upstream_request,
                                     failures=failures,
+                                    retry_afters=retry_afters,
+                                    retry_state=verification_retry_state,
                                 )
                                 if response is not None:
                                     return response
@@ -574,7 +577,10 @@ class ProxyService:
                                     except TimeoutError:
                                         raise GatewayBusy() from None
                                     global_owned = True
-                                had_other_failure = True
+                                if verification_retry_state.get("rate_limited"):
+                                    had_rate_limit = True
+                                else:
+                                    had_other_failure = True
                                 break
                             runtime.record_failure(
                                 status_code=upstream.status_code,
@@ -739,6 +745,8 @@ class ProxyService:
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
         upstream_request: httpx.Request,
         failures: list[dict[str, Any]],
+        retry_afters: list[int],
+        retry_state: dict[str, Any],
     ) -> tuple[Response | None, ProviderSlot | None, bool]:
         """Pause for a human, then retry the same target once per attempt.
 
@@ -900,6 +908,10 @@ class ProxyService:
                             "kind": "http",
                         }
                     )
+                    if upstream.status_code == 429:
+                        retry_state["rate_limited"] = True
+                        if retry_after:
+                            retry_afters.append(retry_after)
                     if 400 <= upstream.status_code < 500 and upstream.status_code not in {
                         401,
                         403,
