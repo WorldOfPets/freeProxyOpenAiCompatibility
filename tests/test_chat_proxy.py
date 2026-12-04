@@ -5,7 +5,9 @@ import json
 import httpx
 import pytest
 
+from freeproxy.api.utils import parse_json_object
 from freeproxy.config import ProxyConfig
+from freeproxy.errors import InvalidRequest
 
 from .conftest import (
     completion,
@@ -625,3 +627,86 @@ async def test_invalid_payload_is_rejected(auth_headers):
         )
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "invalid_request_error"
+
+
+# ---------------------------------------------------------------------------
+# JSON values that parse but cannot be proxied must be 400, never 500
+# ---------------------------------------------------------------------------
+
+_HUGE_INT = b"9" * 5000
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"model":"glm/glm-4.7","messages":[{"role":"user","content":"hi"}],"temperature":NaN}',
+        b'{"model":"glm/glm-4.7","messages":[{"role":"user","content":"hi"}],"temperature":Infinity}',
+        b'{"model":"glm/glm-4.7","messages":[{"role":"user","content":"hi"}],"temperature":-Infinity}',
+        b'{"model":"glm/glm-4.7","messages":[{"role":"user","content":"hi"}],"max_tokens":'
+        + _HUGE_INT
+        + b"}",
+        b'{"model":"glm/glm-4.7","messages":[{"role":"user","content":"\\ud800"}]}',
+        b'{"model":"glm/glm-4.7","messages":[{"role":"user","content":"hi"},'
+        b'{"role":"tool","tool_call_id":"call_1","content":"\\ud800"}]}',
+    ],
+    ids=[
+        "nan",
+        "infinity",
+        "negative-infinity",
+        "huge-int",
+        "lone-surrogate",
+        "nested-lone-surrogate",
+    ],
+)
+@pytest.mark.asyncio
+async def test_unrepresentable_json_is_rejected_not_500(auth_headers, body):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected upstream call: {request.url}")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            content=body,
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+        assert response.status_code == 400
+        payload = response.json()
+        assert payload["error"]["code"] == "invalid_request_error"
+        assert "Traceback" not in response.text
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"value":NaN}',
+        b'{"value":Infinity}',
+        b'{"value":-Infinity}',
+        b'{"value":' + _HUGE_INT + b"}",
+        b'{"value":1e400}',
+        b'{"value":"\\ud800"}',
+        b'{"value":{"nested":"\\ud800"}}',
+        b'{"value":["ok","\\ud800"]}',
+    ],
+    ids=[
+        "nan",
+        "infinity",
+        "negative-infinity",
+        "huge-int",
+        "overflowing-float",
+        "lone-surrogate",
+        "nested-surrogate",
+        "surrogate-in-list",
+    ],
+)
+def test_parse_json_object_rejects_unrepresentable_values(raw):
+    with pytest.raises(InvalidRequest) as excinfo:
+        parse_json_object(raw)
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.code == "invalid_request_error"
+
+
+def test_parse_json_object_accepts_unicode_and_large_integers():
+    big = int("9" * 4000)
+    raw = json.dumps({"text": "Привет 🌍", "big": big, "ratio": 0.5}).encode("utf-8")
+    payload = parse_json_object(raw)
+    assert payload == {"text": "Привет 🌍", "big": big, "ratio": 0.5}

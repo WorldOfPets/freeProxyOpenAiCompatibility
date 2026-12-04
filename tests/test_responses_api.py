@@ -885,6 +885,22 @@ async def test_responses_rejects_store_true(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_responses_rejects_non_finite_json(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("upstream must not be called")
+
+    body = b'{"model":"glm/glm-4.7","input":"hi","temperature":NaN}'
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.post(
+            "/v1/responses",
+            content=body,
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_request_error"
+
+
+@pytest.mark.asyncio
 async def test_responses_requires_auth(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("upstream must not be called")
