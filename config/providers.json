@@ -127,6 +127,57 @@
       "extra_headers": {}
     },
     {
+      "id": "arena",
+      "name": "Arena.ai experimental (in-process browser)",
+      "base_url": "http://arena.native",
+      "api_key": "",
+      "auth_mode": "none",
+      "auth_required": false,
+      "native": "arena",
+      "prefix": "arena",
+      "enabled": false,
+      "models": [
+        "Max",
+        "amazon-web-search-agent",
+        "anonymous-0825",
+        "claude-haiku-5.5-high",
+        "claude-sonnet-5-5-high",
+        "claude-sonnet-5-search",
+        "deepseek-v4.1-flash-high",
+        "deepseek-v4.1-flash-max",
+        "ergo-1.0",
+        "ernie-5.5-flash-preview",
+        "gemini-3-flash-grounding",
+        "gemini-3.8-flash-high",
+        "gpt-6-luna-max",
+        "gpt-6-luna-search-max",
+        "gpt-6.1-terra-low",
+        "grok-4.5-search",
+        "grok-4.6",
+        "inkling-medium",
+        "kimi-k3",
+        "mimo-v2.6-flash",
+        "mimo-v2.6-pro",
+        "muse-ember-max",
+        "muse-spark-1.3-xhigh",
+        "paisley",
+        "qwen3.8-27b"
+      ],
+      "default_model": "gemini-3.8-flash-high",
+      "models_path": "/v1/models",
+      "chat_path": "/v1/chat/completions",
+      "max_rpm": 2,
+      "max_requests_per_day": 100,
+      "max_concurrency": 1,
+      "queue_timeout_seconds": 120,
+      "timeout_seconds": 600,
+      "max_retries": 0,
+      "session_header": false,
+      "supports_tools": false,
+      "inject_max_tokens": false,
+      "extra_headers": {}
+    },
+    {
       "id": "pollinations",
       "name": "Pollinations Classic (demo, no auth)",
       "base_url": "https://text.pollinations.ai",
@@ -157,17 +208,20 @@
     "auto": [
       "glm/glm-5.3-flash",
       "qwen/qwen3.7-max",
-      "deepseek/deepseek-chat"
+      "deepseek/deepseek-chat",
+      "arena/gemini-3.8-flash-high"
     ],
     "fast": [
       "glm/glm-5.3-flash",
       "qwen/qwen3.7-plus",
-      "deepseek/deepseek-chat"
+      "deepseek/deepseek-chat",
+      "arena/gemini-3.8-flash-high"
     ],
     "coding": [
       "qwen/qwen3.7-plus",
       "glm/glm-4.7",
-      "deepseek/deepseek-chat"
+      "deepseek/deepseek-chat",
+      "arena/gemini-3.8-flash-high"
     ],
     "reasoning": [
       "deepseek/deepseek-reasoner",
@@ -177,6 +231,11 @@
     "vision": [
       "qwen/qwen3.8-max",
       "glm/GLM-5v-Turbo"
+    ],
+    "arena-ai": [
+      "arena/gemini-3.8-flash-high",
+      "qwen/qwen3.7-max",
+      "deepseek/deepseek-chat"
     ]
   }
 }

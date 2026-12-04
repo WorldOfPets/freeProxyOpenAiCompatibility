@@ -34,7 +34,7 @@ from .config import (
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
-TOKEN_PROVIDERS = ("glm", "qwen", "deepseek")
+TOKEN_PROVIDERS = ("glm", "qwen", "deepseek", "arena")
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
 

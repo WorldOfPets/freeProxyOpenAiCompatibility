@@ -57,11 +57,16 @@ Reply with exactly: roo-ok
 
 Используйте эти Model ID напрямую:
 
-- `auto` — GLM Flash → Qwen Max → DeepSeek Chat.
-- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat.
-- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat.
+- `auto` — GLM Flash → Qwen Max → DeepSeek Chat → Arena.
+- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat → Arena.
+- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena.
 - `reasoning` — DeepSeek Reasoner → GLM 5.3 → Qwen Max.
 - `vision` — Qwen 3.8 Max → GLM-5v.
+- `arena-ai` — Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat.
+  Arena experimental (ToS/аккаунт risk), `tools: false`.
+
+Arena в цепочках `auto`/`fast`/`coding` — local opt-in. Пока она выключена,
+эти alias'ы идут в GLM/Qwen/DeepSeek, а `arena-ai` начинается с Qwen.
 
 Namespaced ID, например `glm/glm-4.7` и `deepseek/deepseek-chat`, тоже
 работают и обходят alias-fallback. Актуальный список — в `/v1/models`.
@@ -69,7 +74,8 @@ Namespaced ID, например `glm/glm-4.7` и `deepseek/deepseek-chat`, то�
 ## Ограничения
 
 - Агентное использование инструментов в Roo не проверялось вживую. Шлюз
-  пересылает `tool_calls`, но нативные провайдеры используют prompt shim.
+  пересылает `tool_calls`, но нативные провайдеры используют prompt shim,
+  кроме Arena: с непустым `tools` она не выбирается, а демо-провайдер вычищает tools.
 - Нативные провайдеры понижают изображения до `[image]`.
 - Roo хранит секреты в secret storage VS Code; экспорт/импорт или синхронизация
   профиля могут перенести их на другую машину.

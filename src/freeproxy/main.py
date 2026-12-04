@@ -24,6 +24,7 @@ from .errors import ConfigurationError, ProxyError
 from .logging import configure_logging
 from .metrics import Metrics
 from .middleware import RequestContextMiddleware
+from .native.arena import create_arena_app
 from .native.deepseek import create_deepseek_app
 from .native.giga import create_giga_app
 from .native.glm import create_glm_app
@@ -139,6 +140,14 @@ def create_app(
                         captcha_access_key=(settings.aliyun_captcha_access_key.get_secret_value()),
                         captcha_secret_key=(settings.aliyun_captcha_secret_key.get_secret_value()),
                         tokens_db=settings.glm_tokens_db,
+                    )
+                elif provider.native == "arena":
+                    native_app = create_arena_app(
+                        settings.auth_store_path,
+                        transport=(native_transports or {}).get("arena"),
+                        http_transport=(native_http_transports or {}).get("arena"),
+                        headless=settings.arena_headless,
+                        model_ttl_seconds=settings.model_discovery_ttl_seconds,
                     )
                 elif provider.native == "giga":
                     native_app = create_giga_app(

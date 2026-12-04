@@ -19,7 +19,7 @@
       },
       "models": {
         "auto": {
-          "name": "Auto (GLM → Qwen → DeepSeek)",
+          "name": "Auto (GLM → Qwen → DeepSeek → Arena)",
           "modelID": "auto",
           "capabilities": {
             "tools": true,
@@ -30,7 +30,7 @@
           "limit": { "context": 128000, "output": 8192 }
         },
         "fast": {
-          "name": "Fast (GLM Flash → Qwen Plus)",
+          "name": "Fast (GLM Flash → Qwen Plus → DeepSeek → Arena)",
           "modelID": "fast",
           "capabilities": {
             "tools": true,
@@ -41,7 +41,7 @@
           "limit": { "context": 128000, "output": 8192 }
         },
         "coding": {
-          "name": "Coding (Qwen 3.7 Plus → GLM → DeepSeek)",
+          "name": "Coding (Qwen Plus → GLM → DeepSeek → Arena)",
           "modelID": "coding",
           "capabilities": {
             "tools": true,
@@ -152,6 +152,20 @@
           "compatibility": {
             "reasoningField": "reasoning_content",
             "requireReasoning": true
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "arena-ai": {
+          "name": "Arena AI (opt-in; enable Arena in providers.local.json)",
+          "modelID": "arena-ai",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content"
           },
           "limit": { "context": 128000, "output": 8192 }
         },

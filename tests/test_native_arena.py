@@ -1,0 +1,813 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+import freeproxy.native.arena as arena_module
+from freeproxy.auth.store import TokenStore
+from freeproxy.config import ProxyConfig, load_proxy_config
+from freeproxy.native.arena import (
+    DEFAULT_MODEL,
+    MODELS,
+    ArenaBrowserCompletion,
+    ArenaBrowserTransport,
+    ArenaCatalog,
+    ArenaModel,
+    ArenaService,
+    ArenaStreamParser,
+    _retry_after,
+    build_evaluation_payload,
+    create_arena_app,
+    parse_model_catalog,
+    uuid7,
+)
+from freeproxy.native.common import NativeError
+
+from .conftest import completion, gateway, make_provider, make_settings
+from .test_native_qwen_cleanup import (
+    FakeBrowser,
+    FakeChromium,
+    FakeContext,
+    install_playwright,
+)
+
+ARENA_MODALITIES = {"auto", "chat", "webdev", "search", "image", "p2l", "video", "audio"}
+
+
+def _store(tmp_path: Path, *, configured: bool = True) -> Path:
+    store = TokenStore(tmp_path / "tokens.json")
+    if configured:
+        store.upsert(
+            "arena",
+            {
+                "token": "",
+                "cookies": [
+                    {
+                        "name": "arena-auth-prod-v1.0",
+                        "value": "session",
+                        "domain": ".arena.ai",
+                        "path": "/",
+                    },
+                    {
+                        "name": "arena-auth-prod-v1.1",
+                        "value": "session-2",
+                        "domain": ".arena.ai",
+                        "path": "/",
+                    },
+                ],
+            },
+        )
+    return store.path
+
+
+class FakeCatalog:
+    def __init__(self, models: list[ArenaModel] | None = None) -> None:
+        self._models = models or [ArenaModel("uuid-1", "model-one", "text")]
+        self.closed = False
+
+    async def models(self) -> list[ArenaModel]:
+        return list(self._models)
+
+    async def model_id(self, name: str) -> str:
+        for model in self._models:
+            if model.name == name:
+                return model.id
+        return name
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class FakeCompletion:
+    def __init__(self, lines: list[str] | None = None) -> None:
+        self.parser = ArenaStreamParser()
+        self.lines = (
+            lines
+            if lines is not None
+            else [
+                'a0:"hello "',
+                'ag:"why"',
+                'a0:"world"',
+                'ad:{"finishReason":"stop"}',
+            ]
+        )
+        self.closed = False
+
+    async def deltas(self):
+        for line in self.lines:
+            content, reasoning = self.parser.handle_line(line)
+            if content or reasoning:
+                yield content, reasoning
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class UnavailableCatalog(FakeCatalog):
+    async def models(self) -> None:
+        return None
+
+
+class FakeTransport:
+    def __init__(self, lines: list[str] | None = None) -> None:
+        self.prompts: list[str] = []
+        self.models: list[str] = []
+        self.lines = lines
+        self.closed = False
+
+    async def open_completion(self, prompt: str, model_id: str):
+        self.prompts.append(prompt)
+        self.models.append(model_id)
+        return FakeCompletion(self.lines)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class ExplodingTransport(FakeTransport):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    async def open_completion(self, prompt: str, model_id: str):
+        raise self.error
+
+
+def test_arena_parser_content_reasoning_and_finish():
+    parser = ArenaStreamParser()
+    assert parser.handle_line('data: a0:"Hello"') == ("Hello", "")
+    assert parser.handle_line('ag:"thinking"') == ("", "thinking")
+    parser.handle_line('ad:{"finishReason":"length"}')
+    assert parser.content == "Hello"
+    assert parser.reasoning == "thinking"
+    assert parser.finalize() == "length"
+
+
+def test_arena_parser_error_chunk():
+    parser = ArenaStreamParser()
+    parser.handle_line('a3:{"message":"upstream boom"}')
+    assert parser.error == "upstream boom"
+    assert parser.finalize() == "error"
+
+
+def test_arena_retry_after_supports_numeric_and_http_date():
+    assert _retry_after("30") == 30
+    assert _retry_after(7.9) == 7
+    assert _retry_after(None) is None
+    assert _retry_after("0") is None
+    assert _retry_after("not-a-date") is None
+
+    retry_at = datetime.now(UTC) + timedelta(seconds=60)
+    parsed = _retry_after(format_datetime(retry_at, usegmt=True))
+    assert parsed is not None
+    assert 55 <= parsed <= 60
+
+
+@pytest.mark.parametrize("raw", ["inf", "-inf", "1e309", float("inf"), float("nan")])
+def test_arena_retry_after_ignores_non_finite_numbers(raw):
+    assert _retry_after(raw) is None
+
+
+def test_arena_parser_openai_chunk():
+    parser = ArenaStreamParser()
+    content, reasoning = parser.handle_line(
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {"content": "hi", "reasoning_content": "why"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        )
+    )
+    assert content == "hi"
+    assert reasoning == "why"
+
+
+def test_parse_model_catalog_filters_and_deduplicates():
+    models = parse_model_catalog(
+        [
+            {
+                "arena": "text",
+                "models": [
+                    {"id": "uuid-1", "publicName": "model-one"},
+                    {"id": "uuid-2", "publicName": "model-one"},
+                ],
+            },
+            {
+                "arena": "code",
+                "models": [{"id": "uuid-3", "publicName": "model-code"}],
+            },
+            {
+                "arena": "image",
+                "models": [{"id": "uuid-4", "publicName": "image-model"}],
+            },
+        ]
+    )
+    assert [(model.name, model.id) for model in models] == [
+        ("model-one", "uuid-1"),
+        ("model-code", "uuid-3"),
+    ]
+
+
+def test_build_evaluation_payload_and_uuid7():
+    payload = build_evaluation_payload("hi", "uuid-1", "captcha")
+    assert payload["modelAId"] == "uuid-1"
+    assert payload["userMessage"]["content"] == "hi"
+    assert payload["modality"] == "chat"
+    assert payload["recaptchaV3Token"] == "captcha"
+    assert payload["mode"] == "direct-battle"
+    assert payload["id"] != payload["userMessageId"]
+    assert len(uuid7()) == 36
+
+
+def test_arena_payload_modality_is_supported():
+    payload = build_evaluation_payload("hi", "uuid-1")
+    assert payload["modality"] in ARENA_MODALITIES
+    assert payload["modality"] != "text"
+
+
+def test_arena_default_model_is_in_static_models():
+    assert DEFAULT_MODEL in MODELS
+
+
+@pytest.mark.parametrize("path", ["config/providers.json", "config/providers.docker.json"])
+def test_arena_config_models_match_static_fallback(path):
+    config = load_proxy_config(Path(__file__).resolve().parents[1] / path, env={})
+    arena = config.provider_map["arena"]
+    assert arena.default_model == DEFAULT_MODEL
+    assert arena.default_model in arena.models
+    assert set(arena.models) == set(MODELS)
+
+
+def test_arena_store_counts_cookies_as_configured(tmp_path):
+    store = TokenStore(_store(tmp_path))
+    status = store.status()["arena"]
+    assert status["configured"] is True
+    assert status["has_cookies"] is True
+
+
+@pytest.mark.asyncio
+async def test_arena_catalog_reads_public_catalog():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/nextjs-api/model-catalog"
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "arena": "text",
+                    "models": [{"id": "uuid-1", "publicName": "model-one"}],
+                }
+            ],
+        )
+
+    catalog = ArenaCatalog(transport=httpx.MockTransport(handler))
+    try:
+        models = await catalog.models()
+        assert models is not None
+        assert models[0].name == "model-one"
+        assert await catalog.model_id("model-one") == "uuid-1"
+        assert await catalog.model_id("uuid-2") == "uuid-2"
+    finally:
+        await catalog.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_catalog_negative_caches_failures():
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(503, text="catalog unavailable")
+
+    catalog = ArenaCatalog(transport=httpx.MockTransport(handler))
+    try:
+        assert await catalog.models() is None
+        assert await catalog.models() is None
+    finally:
+        await catalog.aclose()
+
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_arena_catalog_retries_after_negative_cache_expires(monkeypatch):
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(503, text="catalog unavailable")
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "arena": "text",
+                    "models": [{"id": "uuid-1", "publicName": "model-one"}],
+                }
+            ],
+        )
+
+    clock = [1000.0]
+    monkeypatch.setattr(arena_module.time, "monotonic", lambda: clock[0])
+    catalog = ArenaCatalog(transport=httpx.MockTransport(handler), ttl_seconds=60.0)
+    try:
+        assert await catalog.models() is None
+        assert len(calls) == 1
+
+        # Inside the negative-cache window the catalog is not fetched again.
+        assert await catalog.models() is None
+        assert len(calls) == 1
+
+        clock[0] += arena_module.MODEL_FAILURE_TTL_SECONDS + 1
+        models = await catalog.models()
+        assert models is not None
+        assert models[0].name == "model-one"
+        assert len(calls) == 2
+        assert catalog._failure_until == 0.0
+
+        # The successful catalog is cached normally afterwards.
+        clock[0] += 1
+        assert await catalog.models() is not None
+        assert len(calls) == 2
+    finally:
+        await catalog.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_native_nonstream(tmp_path):
+    transport = FakeTransport()
+    app = create_arena_app(_store(tmp_path), transport=transport, catalog=FakeCatalog())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "arena/model-one",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["choices"][0]["message"]["content"] == "hello world"
+    assert payload["choices"][0]["message"]["reasoning_content"] == "why"
+    assert transport.models == ["uuid-1"]
+    assert "User: hi" in transport.prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_arena_native_stream(tmp_path):
+    transport = FakeTransport()
+    app = create_arena_app(_store(tmp_path), transport=transport, catalog=FakeCatalog())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "model-one",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        )
+    assert response.status_code == 200
+    assert "data: " in response.text
+    assert "hello " in response.text
+    assert '"reasoning_content": "why"' in response.text
+    assert "data: [DONE]" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [],
+        ["<html>Just a moment...</html>", ""],
+        ['a0:"   "', 'ad:{"finishReason":"stop"}'],
+    ],
+)
+async def test_arena_stream_empty_response_emits_error_event(tmp_path, lines):
+    service = ArenaService(_store(tmp_path), FakeTransport(), FakeCatalog())
+    payload = {"model": "model-one", "messages": [{"role": "user", "content": "hi"}]}
+    try:
+        body = b"".join(
+            [chunk async for chunk in service.stream_chat(payload, FakeCompletion(lines))]
+        )
+    finally:
+        await service.aclose()
+
+    assert b'"error"' in body
+    assert b"Arena returned an empty response" in body
+    assert b'"finish_reason": "stop"' not in body
+    assert b"data: [DONE]" in body
+
+
+@pytest.mark.asyncio
+async def test_arena_stream_chat_closes_completion_when_client_disconnects(tmp_path):
+    service = ArenaService(_store(tmp_path), FakeTransport(), FakeCatalog())
+    completion = FakeCompletion()
+    stream = service.stream_chat(
+        {"model": "model-one", "messages": [{"role": "user", "content": "hi"}]},
+        completion,
+    )
+    try:
+        first = await anext(stream)
+        assert b'"role": "assistant"' in first
+        assert completion.closed is False
+
+        await stream.aclose()
+    finally:
+        await service.aclose()
+
+    assert completion.closed is True
+
+
+@pytest.mark.asyncio
+async def test_arena_open_stream_requires_catalog_for_public_names(tmp_path):
+    service = ArenaService(_store(tmp_path), FakeTransport(), UnavailableCatalog())
+    with pytest.raises(NativeError) as exc_info:
+        await service.open_stream(
+            {"model": "model-one", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    await service.aclose()
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "upstream_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_arena_open_stream_accepts_uuid_without_catalog(tmp_path):
+    model_id = "12345678-1234-1234-1234-123456789abc"
+    transport = FakeTransport()
+    service = ArenaService(_store(tmp_path), transport, UnavailableCatalog())
+    completion = await service.open_stream(
+        {"model": model_id, "messages": [{"role": "user", "content": "hi"}]}
+    )
+    await completion.aclose()
+    await service.aclose()
+
+    assert transport.models == [model_id]
+
+
+@pytest.mark.asyncio
+async def test_arena_app_returns_503_when_catalog_unavailable(tmp_path):
+    app = create_arena_app(
+        _store(tmp_path),
+        transport=FakeTransport(),
+        catalog=UnavailableCatalog(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "model-one", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "upstream_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_gateway_falls_back_from_arena_native_to_qwen_when_catalog_is_down(tmp_path):
+    catalog_requests: list[str] = []
+
+    def catalog_handler(request: httpx.Request) -> httpx.Response:
+        catalog_requests.append(request.url.path)
+        return httpx.Response(503, text="catalog unavailable")
+
+    arena = make_provider(
+        "arena",
+        base_url="http://arena.native",
+        prefix="arena",
+        models=["model-one"],
+        default_model="model-one",
+        auth_mode="none",
+        supports_tools=False,
+        health_url="http://arena.native/health",
+    ).model_copy(
+        update={
+            "native": "arena",
+            "auth_required": False,
+            "models_path": "/v1/models",
+            "chat_path": "/v1/chat/completions",
+        }
+    )
+    qwen = make_provider(
+        "qwen",
+        base_url="http://qwen.test/api",
+        prefix="qwen",
+        models=["qwen3.7-max"],
+        default_model="qwen3.7-max",
+        auth_mode="none",
+    )
+    config = ProxyConfig(
+        providers=[arena, qwen],
+        aliases={"auto": ["arena/model-one", "qwen/qwen3.7-max"]},
+    )
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        assert request.url.host == "qwen.test"
+        return completion(model="qwen3.7-max", content="fallback")
+
+    settings = make_settings(auth_store_path=_store(tmp_path))
+    async with gateway(
+        settings,
+        config,
+        handler,
+        native_http_transports={"arena": httpx.MockTransport(catalog_handler)},
+    ) as (app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+            headers={"Authorization": "Bearer test-key-0123456789abcdef"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "fallback"
+    assert response.headers["x-freeproxy-provider"] == "qwen"
+    assert response.headers["x-freeproxy-fallback"] == "true"
+    assert calls == ["qwen.test"]
+    assert catalog_requests == ["/nextjs-api/model-catalog"]
+    assert app.state.metrics.providers["arena"].errors == 1
+    assert app.state.metrics.providers["qwen"].successes == 1
+
+
+@pytest.mark.asyncio
+async def test_arena_not_configured_returns_503(tmp_path):
+    app = create_arena_app(
+        _store(tmp_path, configured=False),
+        transport=FakeTransport(),
+        catalog=FakeCatalog(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "model-one", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "provider_not_configured"
+
+
+@pytest.mark.asyncio
+async def test_arena_unknown_model_returns_404(tmp_path):
+    app = create_arena_app(_store(tmp_path), transport=FakeTransport(), catalog=FakeCatalog())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "model_not_found"
+
+
+@pytest.mark.asyncio
+async def test_arena_app_hides_internal_error_details(tmp_path, caplog):
+    sentinel = "sentinel-auth-store-path"
+    app = create_arena_app(
+        _store(tmp_path),
+        transport=ExplodingTransport(RuntimeError(f"cannot read {sentinel}")),
+        catalog=FakeCatalog(),
+    )
+    with caplog.at_level(logging.ERROR, logger="freeproxy.native.arena"):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://native"
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                json={"model": "model-one", "messages": [{"role": "user", "content": "hi"}]},
+            )
+    assert response.status_code == 502
+    payload = response.json()
+    assert payload["error"]["code"] == "native_error"
+    assert payload["error"]["message"] == "Native Arena error; check gateway logs"
+    assert sentinel not in response.text
+    assert any(
+        record.name == "freeproxy.native.arena" and record.levelno >= logging.ERROR
+        for record in caplog.records
+    )
+
+
+class FakeBrowserTransport:
+    """Minimal transport used by ArenaBrowserCompletion unit tests."""
+
+    def __init__(self) -> None:
+        self._cleanup_timeout_seconds = 0.5
+        self.aborted: list[str] = []
+        self.finished: list[str] = []
+
+    async def abort_request(self, request_id: str, task: asyncio.Task[Any]) -> None:
+        self.aborted.append(request_id)
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(task, timeout=self._cleanup_timeout_seconds)
+
+    async def finish_request(self, request_id: str) -> None:
+        self.finished.append(request_id)
+
+
+def _completion(
+    transport: FakeBrowserTransport,
+    task: asyncio.Task[Any],
+    queue: asyncio.Queue[dict[str, Any]],
+    *,
+    idle_seconds: float,
+) -> ArenaBrowserCompletion:
+    return ArenaBrowserCompletion(
+        transport,  # type: ignore[arg-type]
+        task,
+        queue,
+        "request-1",
+        ArenaStreamParser(),
+        idle_seconds=idle_seconds,
+    )
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_raises_when_browser_task_fails():
+    transport = FakeBrowserTransport()
+
+    async def crash() -> None:
+        raise RuntimeError("page crashed")
+
+    task = asyncio.create_task(crash())
+    completion = _completion(transport, task, asyncio.Queue(), idle_seconds=600.0)
+
+    async def collect() -> None:
+        async for _ in completion.deltas():
+            pass
+
+    with pytest.raises(NativeError) as exc_info:
+        await asyncio.wait_for(collect(), timeout=2)
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "upstream_unavailable"
+    assert "Arena browser request failed" in exc_info.value.message
+    await completion.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_idle_timeout_aborts_request():
+    transport = FakeBrowserTransport()
+    blocker = asyncio.Event()
+
+    async def idle() -> None:
+        await blocker.wait()
+
+    task = asyncio.create_task(idle())
+    completion = _completion(transport, task, asyncio.Queue(), idle_seconds=0.01)
+
+    async def collect() -> None:
+        async for _ in completion.deltas():
+            pass
+
+    with pytest.raises(NativeError) as exc_info:
+        await asyncio.wait_for(collect(), timeout=2)
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "upstream_unavailable"
+    assert "stalled" in exc_info.value.message
+    assert transport.aborted == ["request-1"]
+    await completion.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_processes_queue_until_done():
+    transport = FakeBrowserTransport()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def produce() -> None:
+        await queue.put({"line": 'a0:"hello"'})
+        await queue.put({"line": 'ag:"why"'})
+        await queue.put({"line": 'ad:{"finishReason":"length"}'})
+        await queue.put({"done": True, "status": 200})
+
+    task = asyncio.create_task(produce())
+    completion = _completion(transport, task, queue, idle_seconds=1.0)
+
+    items = [item async for item in completion.deltas()]
+
+    assert items == [("hello", ""), ("", "why")]
+    assert completion.parser.finalize() == "length"
+    await completion.aclose()
+    assert transport.finished == ["request-1"]
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_aclose_releases_request_lock(tmp_path):
+    transport = ArenaBrowserTransport(_store(tmp_path))
+    await transport._request_lock.acquire()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    transport._queue = queue
+    transport._active_id = "request-1"
+
+    async def idle() -> None:
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(idle())
+    completion = ArenaBrowserCompletion(
+        transport, task, queue, "request-1", ArenaStreamParser(), idle_seconds=1.0
+    )
+
+    await completion.aclose()
+
+    assert transport._request_lock.locked() is False
+    assert transport._active_id is None
+    assert transport._queue is None
+    assert task.done()
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_stops_when_task_finishes_without_done_marker():
+    transport = FakeBrowserTransport()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def produce() -> None:
+        await queue.put({"line": 'a0:"bye"'})
+
+    task = asyncio.create_task(produce())
+    completion = _completion(transport, task, queue, idle_seconds=1.0)
+
+    items = [item async for item in completion.deltas()]
+
+    assert items == [("bye", "")]
+    await completion.aclose()
+    assert transport.finished == ["request-1"]
+
+
+@pytest.mark.asyncio
+async def test_arena_models_endpoint(tmp_path):
+    app = create_arena_app(
+        _store(tmp_path),
+        transport=FakeTransport(),
+        catalog=FakeCatalog([ArenaModel("uuid-1", "model-one", "text")]),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.get("/v1/models")
+    assert response.status_code == 200
+    assert response.json()["data"][0]["id"] == "model-one"
+
+
+@pytest.mark.asyncio
+async def test_arena_launch_args_disable_env_proxy(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    await transport._ensure_started()
+
+    assert chromium.launch_count == 1
+    assert "--no-proxy-server" in chromium.launch_kwargs[0]["args"]
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_fallback_launch_args_disable_env_proxy(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    chromium.launch_errors = [RuntimeError("channel unavailable")]
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    await transport._ensure_started()
+
+    assert chromium.launch_count == 2
+    assert "--no-proxy-server" in chromium.launch_kwargs[0]["args"]
+    assert "--no-proxy-server" in chromium.launch_kwargs[1]["args"]
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_persistent_launch_args_disable_env_proxy(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    chromium = FakeChromium()
+    chromium.persistent_context = FakeContext(FakeBrowser())
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path), profile_dir=profile)
+
+    await transport._ensure_started()
+
+    assert chromium.persistent_count == 1
+    assert "--no-proxy-server" in chromium.persistent_kwargs[0]["args"]
+    await transport.aclose()

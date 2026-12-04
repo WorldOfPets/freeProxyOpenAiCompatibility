@@ -48,6 +48,20 @@ def _paths(args: argparse.Namespace) -> AuthPaths:
     )
 
 
+def _login_providers(provider: str, *, headless: bool = False) -> tuple[str, ...]:
+    """Return providers for `login <provider>`.
+
+    ``all`` includes every store provider, but skips Arena in headless mode:
+    a visible Chrome is required for the Cloudflare/reCAPTCHA challenge.
+    """
+    if provider != "all":
+        return (provider,)
+    providers = AuthPaths.providers()
+    if headless:
+        return tuple(item for item in providers if item != "arena")
+    return providers
+
+
 def _audit(
     paths: AuthPaths,
     *,
@@ -176,7 +190,7 @@ def _read_line() -> str:
 def _print_status(store: TokenStore) -> None:
     print(f"Auth store: {store.path}")
     status = store.status()
-    for provider in ("deepseek", "qwen", "glm"):
+    for provider in ("deepseek", "qwen", "glm", "arena"):
         item = status[provider]
         if not item.get("configured"):
             print(f"  {provider:9} : not configured")
@@ -186,6 +200,9 @@ def _print_status(store: TokenStore) -> None:
         if expiry:
             expiry_text = datetime.fromtimestamp(int(expiry), tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
         state = "EXPIRED" if item.get("expired") else "ok"
+        if provider == "arena":
+            print(f"  {provider:9} : {state}, session cookies={item.get('has_cookies')}")
+            continue
         print(
             f"  {provider:9} : {state}, token={item.get('token_length')} chars, "
             f"expires={expiry_text}, cookies={item.get('has_cookies')}"
@@ -222,7 +239,10 @@ async def _login_one(
         cdp_url=cdp_url,
     )
     store.upsert(provider, data)
-    print(f"[{provider}] Сохранено в {store.path} (token {len(data.get('token', ''))} chars).")
+    if provider == "arena":
+        print(f"[{provider}] Сохранено в {store.path} (cookies {len(data.get('cookies', []))}).")
+    else:
+        print(f"[{provider}] Сохранено в {store.path} (token {len(data.get('token', ''))} chars).")
     if not export_files:
         return
     from .exporters import export_provider
@@ -265,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     login = sub.add_parser("login", help="Capture a token for one provider")
-    login.add_argument("provider", choices=("deepseek", "qwen", "glm", "all"))
+    login.add_argument("provider", choices=("deepseek", "qwen", "glm", "arena", "all"))
     login.add_argument(
         "--headless",
         action="store_true",
@@ -347,7 +367,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _run_login(args: argparse.Namespace, paths: AuthPaths, store: TokenStore) -> int:
-    providers = ("deepseek", "qwen", "glm") if args.provider == "all" else (args.provider,)
+    providers = _login_providers(args.provider, headless=args.headless)
+    if args.provider == "all" and args.headless and "arena" not in providers:
+        print(
+            "[arena] Пропущено в headless-режиме: требуется видимый Chrome "
+            "для Cloudflare/reCAPTCHA."
+        )
     failures = 0
     for provider in providers:
         try:

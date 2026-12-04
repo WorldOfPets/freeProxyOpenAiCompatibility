@@ -35,16 +35,20 @@ GigaChat. Все провайдеры работают **внутри одног
   Vision-части пока не загружаются нативными провайдерами и заменяются на
   `[image]` (см. `docs/native-port.md`).
 - Единый `GET /v1/models` с пространствами имён `glm/...`, `qwen/...`,
-  `deepseek/...`, `giga/...`.
+  `deepseek/...`, `giga/...`, `arena/...`.
 - Alias'ы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
-  провайдерами до первого байта ответа.
+  провайдерами до первого байта ответа; `arena-ai` — fallback-цепочка
+  Arena → Qwen Max → DeepSeek Chat (ToS/аккаунт risk). Arena выключена по
+  умолчанию и включается только локальным opt-in; при запросах с непустым
+  `tools` провайдеры с `supports_tools: false` (Arena) пропускаются, а
+  демо-провайдер остаётся доступен и сам вычищает `tools` из payload.
 - Аутентификация клиентов по API-ключу (`Bearer` или `X-API-Key`).
 - Лимиты: общий RPM, RPM на клиента, суточная квота, RPM/сутки и concurrency
   на каждого провайдера, очередь и circuit breaker.
 - `429` с `Retry-After` и стандартными `X-RateLimit-*` заголовками.
 - Health/readiness и админ-статистика без утечки ключей.
-- Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm` сама
-  забирает токены из localStorage/cookies в `secrets/tokens.json`.
+- Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
+  забирает токены/cookies (localStorage и cookie jar) в `secrets/tokens.json`.
 - Шифрованный перенос авторизации: `freeproxy-auth profile export/import`
   (AES-256-GCM + scrypt) и журнал операций `secrets/audit.log` (по умолчанию
   рядом с token store).
@@ -186,17 +190,20 @@ uv sync
 uv run playwright install chromium   # не нужно, если установлен Google Chrome
 ```
 
-### 3. Авторизуйте три сервиса в браузере
+### 3. Авторизуйте сервисы в браузере
 
 ```bash
 uv run freeproxy-auth login all
 ```
 
 CLI откроет обычный Chrome (без automation-флагов Playwright) для DeepSeek,
-Qwen и GLM. Войдите в аккаунт, при необходимости пройдите слайдер Access
+Qwen, GLM и Arena. Войдите в аккаунт, при необходимости пройдите слайдер Access
 Verification вручную, отправьте тестовое сообщение и **вернитесь в терминал —
-нажмите Enter** как подтверждение авторизации. Только после этого CLI забирает
-токен, cookies и заголовки. Подробно: [docs/auth.md](docs/auth.md).
+нажмите Enter** как подтверждение авторизации. Для Arena нужен ручной проход
+Cloudflare/reCAPTCHA и тестовое сообщение в чате; `login all --headless`
+пропускает Arena, потому что для проверки нужен видимый Chrome. Только после этого CLI
+забирает креденшелы (токен, cookies, заголовки). Подробно:
+[docs/auth.md](docs/auth.md).
 
 Проверить захват:
 
@@ -205,7 +212,7 @@ uv run freeproxy-auth status
 ```
 
 Удалить сохранённые креденшелы можно командой
-`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|giga|all>` (см.
+`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|arena|giga|all>` (см.
 [docs/auth.md](docs/auth.md#7-отзыв-доступа-и-очистка)). Для `all` команда также
 убирает `*.bak-*` профилей/экспортов и `secrets/*.vault` внутри `secrets/`,
 `tokens.json.bak-*`, `.env.bak-*`, staging-каталоги и `FP_AUTH_PASSPHRASE`
@@ -516,11 +523,19 @@ Alias'ы из `config/providers.json`:
 
 | Alias | Порядок fallback | Когда использовать |
 |---|---|---|
-| `auto` | GLM Flash → Qwen Max → DeepSeek Chat | обычный чат по умолчанию |
-| `fast` | GLM Flash → Qwen Plus → DeepSeek Chat | короткие ответы |
-| `coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat | код и tool calling |
+| `auto` | GLM Flash → Qwen Max → DeepSeek Chat → Arena | обычный чат по умолчанию |
+| `fast` | GLM Flash → Qwen Plus → DeepSeek Chat → Arena | короткие ответы |
+| `coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena | код и tool calling |
 | `reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max | сложные рассуждения |
 | `vision` | Qwen 3.8 Max → GLM-5v | изображения |
+| `arena-ai` | Arena → Qwen Max → DeepSeek Chat | экспериментальный Arena; ToS и риск блокировки аккаунта |
+
+Arena по умолчанию выключена: пока она не включена в
+`config/providers.local.json`, alias `arena-ai` сразу уходит в Qwen/DeepSeek.
+Запросы с непустым `tools` никогда не маршрутизируются в провайдеров с
+`supports_tools: false` (Arena), даже если они включены. Пустой `tools: []` и
+`tool_choice` без `tools` фильтр не включают. Локальный opt-in
+описан в [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md#локальный-opt-in).
 
 Любую модель можно вызвать и напрямую: `"model": "qwen/qwen3.7-max"`.
 Заголовок `X-FreeProxy-Provider: qwen` принудительно сужает alias до одного
@@ -684,7 +699,7 @@ Retry-After: 60          # только при 429/503
 | `GET` | `/admin/status` | admin | состояние провайдеров |
 | `GET` | `/admin/stats` | admin | счётчики |
 | `GET` | `/admin/limits` | admin | использование лимитов |
-| `GET` | `/admin/auth` | admin | статус трёх захваченных токенов |
+| `GET` | `/admin/auth` | admin | статус захваченных токенов/cookies (`glm`, `qwen`, `deepseek`, `arena`) |
 | `POST` | `/admin/auth/export` | admin | повторный экспорт auth-файлов |
 | `POST` | `/admin/providers/{id}/reset` | admin | сброс breaker/лимитов |
 
@@ -771,6 +786,7 @@ print(response.choices[0].message.content)
 | `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа |
 | `FP_AUTH_PASSPHRASE` | пусто | парольная фраза для `freeproxy-auth profile export/import` (окружение или `.env`); если не задана, CLI спросит скрыто. `clear --provider all` удаляет её из `.env`; лучше не держать фразу рядом с архивом |
 | `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
+| `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
 | `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; значение из `.env` применяется к gateway и важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
 | `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для встроенного GLM captcha |
 | `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для встроенного GLM captcha |
@@ -839,7 +855,7 @@ upstream-ключей. GigaChat — официальный API, поэтому �
 ```bash
 cp .env.example .env
 # отредактируйте .env
-uv run freeproxy-auth login all   # токены попадут в secrets/tokens.json
+uv run freeproxy-auth login all   # токены/cookies попадут в secrets/tokens.json
 docker compose up --build -d
 docker compose logs -f gateway
 ```
@@ -851,6 +867,13 @@ Compose монтирует `./secrets` в контейнер: веб-прова�
 используете внешний `tokens.sqlite` для GLM, положите его в `secrets/` и задайте
 `FP_GLM_TOKENS_DB`. Прокси слушает только `127.0.0.1:8080`; не меняйте это без
 reverse proxy и TLS/аутентификации.
+
+Arena в `config/providers.docker.json` выключена (`"enabled": false`). Не
+включайте её в Docker по умолчанию: в контейнере нет видимого Chrome, а
+Cloudflare/reCAPTCHA требует ручного прохождения, поэтому headless-запросы
+скорее всего получат challenge. Docker-путь не рекомендуется для Arena;
+локальный opt-in с видимым браузером описан в
+[docs/providers/arena-experimental.md](docs/providers/arena-experimental.md#локальный-opt-in).
 
 ## Разработка
 
@@ -984,10 +1007,12 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 
 ## Документация
 
-- [docs/auth.md](docs/auth.md) — вход в браузере, захват трёх токенов и экспорт.
+- [docs/auth.md](docs/auth.md) — вход в браузере, захват токенов/cookies и экспорт.
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
 - [docs/providers.md](docs/providers.md) — запуск и настройка четырёх upstream'ов.
+- [docs/providers/arena-research.md](docs/providers/arena-research.md) — исследование и оценка риска Arena.ai: upstream `not planned`, в этом форке — experimental opt-in.
+- [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena в этом форке.
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
