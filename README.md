@@ -208,6 +208,64 @@ stderr; JSON остаётся валидным. Потоки UTF-16 и UTF-32 н
 суррогате (например, в битом имени файла); это было и до исправления и в него
 не входит.
 
+### Portable-сборки для Windows и Linux
+
+Если не хочется ставить Python, uv и зависимости вручную, скачайте архив из
+раздела **Releases**:
+
+| Платформа | Core | Browser (Chromium внутри) |
+| --- | --- | --- |
+| Windows | `*-windows-x64-core.zip` | `*-windows-x64-browser.zip` |
+| Linux | `*-linux-x64-core.tar.gz` | `*-linux-x64-browser.tar.gz` |
+
+Права администратора/`sudo` не нужны. Core-архив маленький и не содержит
+Chromium. Для Qwen установите его отдельно или используйте системный Chrome.
+Browser-архив уже содержит Chromium и подходит для офлайн-установки. Если
+нужен только Chromium для core-сборки, запустите `install-browser.cmd`
+(Windows) или `./install-browser` (Linux).
+
+Windows:
+
+```powershell
+# Распакуйте ZIP в любую папку, доступную на запись, затем:
+.\freeproxy-up.cmd
+```
+
+Первый запуск создаёт приватное окружение в
+`%LOCALAPPDATA%\FreeProxyAPI` (данные, `secrets/`, `.env`). Ничего не
+записывается в `Program Files` и не требует UAC.
+
+Linux:
+
+```bash
+tar -xzf freeproxyapi-*-linux-x64-core.tar.gz
+./freeproxy-up
+```
+
+Данные хранятся в `$XDG_DATA_HOME/freeproxy` (обычно
+`~/.local/share/freeproxy`). Для автозапуска без `sudo`:
+
+```bash
+./install-systemd.sh
+systemctl --user status freeproxy.service
+```
+
+Обе сборки перечислены в `SHA256SUMS`, который публикуется рядом с архивами в
+релизе; скачайте его и проверьте архив до запуска:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\freeproxyapi-*-core.zip
+```
+
+Секретов внутри архивов нет: `secrets/` создаётся при первом запуске.
+Сборка релизов описана в `.github/workflows/release.yml`; локально архивы
+собираются командой `uv run python packaging/build_portable.py`. Подробности,
+включая чек-лист проверки на чистой VM: [docs/portable.md](docs/portable.md).
+
 ### 1. Требования
 
 - Python **3.12+**
@@ -541,15 +599,18 @@ uv run freeproxy-logs -n 200
 uv run freeproxy-logs --follow
 ```
 
-`freeproxy-down` читает PID-файл из `$XDG_STATE_HOME/freeproxy` (по умолчанию
-`~/.local/state/freeproxy`), проверяет через `/proc/<pid>/cmdline`, что это
-действительно freeproxy, и только затем шлёт SIGTERM (при необходимости —
-SIGKILL). Чужие процессы не трогаются. `--force` без PID-файла ищет
-слушателя порта: сначала проверяет, что `/health` отвечает payload'ом
-FreeProxyAPI, затем находит PID по `/proc/net/tcp` и fd-ссылкам и повторяет
-проверку `cmdline` перед сигналом; если порт занят чужим сервисом, сигнал не
-отправляется. `freeproxy-logs` читает `gateway.log` оттуда же; `--path`
-задаёт другой файл.
+`freeproxy-down` читает PID-файл из каталога состояния
+(`$XDG_STATE_HOME/freeproxy` или `~/.local/state/freeproxy` на Linux,
+`%LOCALAPPDATA%\FreeProxyAPI\state` на Windows, `$FP_HOME/state` в portable
+сборке), проверяет командную строку процесса через `/proc/<pid>/cmdline` или
+`Win32_Process`, что это действительно freeproxy, и только затем завершает его
+(SIGTERM, при необходимости SIGKILL; на Windows — terminate/force terminate).
+Чужие процессы не трогаются. `--force` без PID-файла ищет слушателя порта:
+сначала проверяет, что `/health` отвечает payload'ом FreeProxyAPI, затем
+находит PID через `/proc/net/tcp` и fd-ссылки (Linux) или `netstat -ano`
+(Windows) и повторяет проверку командной строки перед завершением; если порт
+занят чужим сервисом, сигнал не отправляется. `freeproxy-logs` читает
+`gateway.log` оттуда же; `--path` задаёт другой файл.
 
 Exit codes:
 
@@ -567,8 +628,8 @@ Exit codes:
 `> gateway.log`) возвращается к смещению 0 и читает заново; неполная строка
 показывается только после прихода `\n`.
 
-`freeproxy-down` и `freeproxy-logs` используют `/proc` (`cmdline`, `net/tcp`,
-`fd`), поэтому управление фоновым шлюзом поддержано только на Linux.
+`freeproxy-down` и `freeproxy-logs` работают на Linux и Windows: на Linux
+используется `/proc`, на Windows — `netstat -ano` и Win32 API.
 `freeproxy-down --json` печатает `{running, pid, action, stopped, error?}`.
 
 ### Egress-прокси

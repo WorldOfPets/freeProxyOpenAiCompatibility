@@ -9,11 +9,14 @@ import pytest
 
 from freeproxy import down, state
 
+from ._platform import requires_posix
+
 PID = 900001
 OTHER_PID = 900002
 GATEWAY_CMDLINE = b"/usr/bin/python3\0-m\0freeproxy\0"
 UVICORN_CMDLINE = b"/usr/bin/python3\0-m\0uvicorn\0freeproxy.main:app\0"
 FOREIGN_CMDLINE = b"/usr/bin/python3\0-m\0http.server\0"
+MISLEADING_CMDLINE = b"/usr/bin/python3\0-m\0http.server\0--directory\0/tmp/freeproxy\0"
 
 
 @pytest.fixture(autouse=True)
@@ -177,7 +180,7 @@ def test_live_gateway_is_terminated_and_pid_file_removed(
     assert code == 0
     assert recorded == [(PID, signal.SIGTERM)]
     assert not pid_file.exists()
-    assert f"Stopped gateway PID {PID} (SIGTERM)" in capsys.readouterr().out
+    assert f"Stopped gateway PID {PID} ({down._TERM_LABEL})" in capsys.readouterr().out
 
 
 def test_foreign_process_is_refused_without_signal(
@@ -202,6 +205,26 @@ def test_foreign_process_is_refused_without_signal(
     assert "freeproxy/uvicorn" in error
 
 
+def test_process_with_freeproxy_in_an_unrelated_argument_is_not_a_gateway(
+    tmp_path: Path,
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_pid(isolated_state, f"{PID}\n")
+    proc_root = _fake_proc(tmp_path, PID, MISLEADING_CMDLINE)
+    monkeypatch.setattr(state, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(down, "PROC_ROOT", proc_root)
+    _no_signal(monkeypatch)
+
+    assert down.main([]) == 1
+
+
+def test_module_name_after_python_code_is_not_a_gateway() -> None:
+    assert not down._looks_like_gateway(
+        ["/usr/bin/python3", "-c", "print('not a gateway')", "-m", "freeproxy"]
+    )
+
+
 def test_unverifiable_process_is_refused(
     tmp_path: Path,
     isolated_state: Path,
@@ -220,6 +243,7 @@ def test_unverifiable_process_is_refused(
     assert "refusing" in capsys.readouterr().err
 
 
+@requires_posix
 def test_sigkill_is_used_when_sigterm_is_ignored(
     tmp_path: Path,
     isolated_state: Path,
@@ -336,7 +360,11 @@ def test_force_without_listener_pid_prints_manual_hint(
     assert code == 1
     error = capsys.readouterr().err
     assert "could not be determined" in error
-    assert "lsof" in error
+    if os.name == "nt":
+        assert "netstat" in error
+        assert "taskkill" in error
+    else:
+        assert "lsof" in error
 
 
 def test_force_without_health_reports_not_running(
@@ -436,6 +464,7 @@ def test_listener_inodes_keeps_only_listening_entries_for_port(tmp_path: Path) -
     assert down._listener_inodes(8080, root) == {"111", "444"}
 
 
+@requires_posix
 def test_listener_pid_finds_socket_owner(tmp_path: Path) -> None:
     root = tmp_path / "proc"
     _fake_proc_net(
@@ -448,6 +477,7 @@ def test_listener_pid_finds_socket_owner(tmp_path: Path) -> None:
     assert down._listener_pid(8080, root) == PID
 
 
+@requires_posix
 def test_listener_pid_returns_none_without_match(tmp_path: Path) -> None:
     root = tmp_path / "proc"
 

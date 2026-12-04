@@ -1,0 +1,25 @@
+[Unit]
+Description=FreeProxyAPI OpenAI-compatible gateway
+Documentation=https://github.com/WorldOfPets/freeProxyOpenAiCompatibility
+[Service]
+Type=simple
+Environment="FP_HOME=@FP_HOME_ENV@"
+Environment="FP_LAUNCHER=@LAUNCHER_ENV@"
+ExecStart=/bin/sh -c 'exec "$$FP_LAUNCHER"'
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths="@FP_HOME_RW@"
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+# The gateway only listens on loopback by default. Keep the service in the
+# user manager so no root privileges are needed.
+
+[Install]
+WantedBy=default.target

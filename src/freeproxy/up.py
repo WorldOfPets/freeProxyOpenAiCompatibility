@@ -45,7 +45,7 @@ from urllib.parse import urlsplit
 import httpx
 from dotenv import dotenv_values
 
-from . import opencode, state
+from . import opencode, paths, state
 from .ca import CAError, resolve_install_dir
 from .ca import install as install_ca
 from .cli_io import make_output_robust
@@ -194,6 +194,14 @@ def _repo_root(start: Path) -> Path | None:
 
 
 def _template_text(cwd: Path) -> str:
+    # Portable archives ship .env.example next to the launcher, without a
+    # pyproject.toml, so look for the template before the repo-root marker.
+    for candidate in (cwd, *cwd.parents):
+        example = candidate / ".env.example"
+        try:
+            return example.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
     root = _repo_root(cwd)
     if root is not None:
         example = root / ".env.example"
@@ -237,16 +245,19 @@ def _write_private(path: Path, text: str) -> None:
 
 
 def _tighten_env_permissions(path: Path) -> bool:
-    """Restrict an existing ``.env`` to 0600; return True when it was loosened.
+    """Restrict an existing regular ``.env``; never chmod through a symlink.
 
     ``lstat`` and an explicit symlink check keep a symlinked ``.env`` from
-    chmod-ing (and therefore mutating) the link's target.
+    chmod-ing (and therefore mutating) the link's target. Windows ACLs are
+    configured by the portable launcher; POSIX mode bits do not apply there.
     """
     try:
-        info = os.lstat(path)
+        info = path.lstat()
     except OSError:
         return False
     if stat.S_ISLNK(info.st_mode):
+        return False
+    if os.name == "nt":
         return False
     mode = info.st_mode & 0o777
     if not mode & 0o077:
@@ -766,6 +777,28 @@ def _foreign_gateway_pid(pid_file: Path) -> int | None:
     return pid if pid is not None and _pid_alive(pid) else None
 
 
+def _detached_popen_kwargs() -> dict[str, object]:
+    """Return platform flags that detach a child from the launcher.
+
+    POSIX uses a new session.  Windows ignores ``start_new_session``, so the
+    gateway would die with the launching console; ``DETACHED_PROCESS`` plus
+    ``CREATE_NEW_PROCESS_GROUP`` gives it its own lifetime.
+    """
+    if os.name == "nt":
+        flags = 0
+        for name in ("CREATE_NEW_PROCESS_GROUP", "DETACHED_PROCESS", "CREATE_NO_WINDOW"):
+            flags |= int(getattr(subprocess, name, 0))
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def _interactive_popen_kwargs() -> dict[str, object]:
+    """Keep an interactive child (OpenCode) attached to the terminal."""
+    if os.name == "nt":
+        return {}
+    return {"start_new_session": True}
+
+
 def start_gateway(
     *,
     cwd: Path,
@@ -791,7 +824,7 @@ def start_gateway(
                 env=dict(env),
                 stdout=handle,
                 stderr=handle,
-                start_new_session=True,
+                **_detached_popen_kwargs(),
             )
     except OSError as exc:
         raise UpError(
@@ -841,7 +874,12 @@ def _port_is_free(host: str, port: int) -> bool:
     family = socket.AF_INET6 if ":" in raw_host else socket.AF_INET
     try:
         with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                # On Windows SO_REUSEADDR lets a second bind steal a port that
+                # is already listening; SO_EXCLUSIVEADDRUSE is the real probe.
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((raw_host, port))
     except (OSError, OverflowError, ValueError, UnicodeError):
         return False
@@ -923,7 +961,7 @@ def launch_opencode(*, origin: str, cwd: Path) -> None:
             plan.command,
             env=plan.env,
             cwd=str(cwd),
-            start_new_session=True,
+            **_interactive_popen_kwargs(),
         )
     except OSError as exc:
         raise UpError(
@@ -1014,7 +1052,7 @@ def _render_plan(
 
 
 def _run(args: argparse.Namespace) -> UpResult:
-    cwd = Path.cwd()
+    cwd = paths.working_dir()
     env_plan = ensure_env(
         cwd,
         port=args.port,

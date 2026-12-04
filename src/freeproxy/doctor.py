@@ -26,6 +26,7 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
+from . import paths
 from .auth.store import AuthStoreError, TokenStore
 from .cli_io import json_dumps, make_output_robust
 from .config import (
@@ -235,6 +236,17 @@ def _env_findings(cwd: Path, raw: dict[str, str]) -> tuple[list[Finding], Path |
     if local_env.is_file():
         loaded_env = local_env
         findings.append(Finding(OK, "env", f".env loaded from {local_env}."))
+        if os.name == "nt":
+            # Windows ACLs, not POSIX mode bits, protect the file.  Reporting
+            # a synthetic 0666 warning would only confuse portable users.
+            findings.append(
+                Finding(
+                    OK,
+                    "env",
+                    "Windows ACLs control access to .env; no chmod step is needed.",
+                )
+            )
+            return findings, loaded_env
         try:
             mode = local_env.stat().st_mode & 0o777
         except OSError:
@@ -1458,7 +1470,7 @@ def _gateway_findings(ctx: _Context) -> list[Finding]:
 
 def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list[Finding]:
     """Run every diagnostic and return findings in presentation order."""
-    base = (cwd if cwd is not None else Path.cwd()).resolve()
+    base = (cwd if cwd is not None else paths.working_dir()).resolve()
     process_env, env_file_values, env_error = _read_sources(base)
     raw = {**env_file_values, **process_env}
 
