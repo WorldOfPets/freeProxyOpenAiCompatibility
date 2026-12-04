@@ -309,7 +309,9 @@ def _dotenv_bundle(directory: Path) -> str:
     except (OSError, UnicodeDecodeError):
         return ""
     env_values = {str(key): str(value) for key, value in values.items() if value is not None}
-    return resolve_giga_env(env_values, "GIGA_CA_BUNDLE") or ""
+    # ``env_values`` is a dotenv source: a blank canonical line must not hide
+    # its populated FP_GIGA_CA_BUNDLE alias.
+    return resolve_giga_env({}, "GIGA_CA_BUNDLE", env_values) or ""
 
 
 def _env_with_dotenv(

@@ -348,14 +348,14 @@ def test_gigachat_fp_aliases_are_recognized(
     assert GIGA_SECRET not in json.dumps(data)
 
 
-def test_gigachat_empty_canonical_names_use_fp_aliases(
+def test_gigachat_blank_process_canonical_does_not_use_fp_alias(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _setup(tmp_path)
     ca_path = tmp_path / "giga-ca.pem"
     ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
-    # os.environ cannot hold an empty value on Windows; use an explicit mapping
-    # so the empty-canonical branch is genuinely exercised.
+    # A blank process-environment value is an explicit empty value and wins
+    # over the alias (and over .env); it must not silently re-enable GigaChat.
     env = dict(os.environ)
     env.update(
         {
@@ -370,9 +370,9 @@ def test_gigachat_empty_canonical_names_use_fp_aliases(
     gigachat = status.collect(cwd=tmp_path, include_network=False)["auth"]["gigachat"]
 
     assert gigachat == {
-        "credentials": "SET",
-        "ca_bundle": "OK",
-        "ca_bundle_path": str(ca_path),
+        "credentials": "MISSING",
+        "ca_bundle": "MISSING",
+        "ca_bundle_path": None,
     }
 
 
@@ -400,22 +400,19 @@ def test_gigachat_all_blank_names_are_missing(
     }
 
 
-def test_env_example_empty_canonical_with_fp_alias_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_env_example_empty_canonical_with_fp_alias_end_to_end(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    template = (root / ".env.example").read_text(encoding="utf-8")
+    assert "GIGA_AUTH_KEY=\n" in template
+    assert "GIGA_CA_BUNDLE=\n" in template
     ca_path = tmp_path / "giga-ca.pem"
     ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
-    _setup(
-        tmp_path,
-        extra={
-            "GIGA_AUTH_KEY": "",
-            "FP_GIGA_AUTH_KEY": GIGA_SECRET,
-            "GIGA_CA_BUNDLE": "",
-            "FP_GIGA_CA_BUNDLE": str(ca_path),
-        },
+    _write_providers(tmp_path)
+    (tmp_path / ".env").write_text(
+        template.replace("FP_API_KEYS=\n", f"FP_API_KEYS={KEY}\n", 1)
+        + f"FP_GIGA_AUTH_KEY={GIGA_SECRET}\nFP_GIGA_CA_BUNDLE={ca_path}\n",
+        encoding="utf-8",
     )
-    for name in ("GIGA_AUTH_KEY", "GIGA_CA_BUNDLE", "FP_GIGA_AUTH_KEY", "FP_GIGA_CA_BUNDLE"):
-        monkeypatch.delenv(name, raising=False)
 
     gigachat = status.collect(cwd=tmp_path, include_network=False)["auth"]["gigachat"]
     assert gigachat["credentials"] == "SET"

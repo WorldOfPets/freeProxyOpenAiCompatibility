@@ -81,11 +81,18 @@ def detect_installation(
     raw: Mapping[str, str],
     *,
     include_network: bool = True,
+    env_file: Mapping[str, str] | None = None,
 ) -> InstallationState:
-    """Summarise the current installation without changing anything."""
-    values = dict(raw)
-    env_state = inspect_env(cwd, values)
-    providers = configured_providers(cwd, values)
+    """Summarise the current installation without changing anything.
+
+    With *env_file*, *raw* is the process environment and the two sources stay
+    separate for GigaChat credentials; ordinary settings use the merge.
+    """
+    values = {**env_file, **raw} if env_file is not None else dict(raw)
+    env_state = inspect_env(cwd, dict(raw), dict(env_file) if env_file is not None else None)
+    providers = configured_providers(
+        cwd, dict(raw), dict(env_file) if env_file is not None else None
+    )
     clients = [client.name for client in client_choices() if client.configured]
 
     from ..config import resolve_auth_store_path
@@ -145,9 +152,15 @@ def safe_repairs(cwd: Path, raw: Mapping[str, str]) -> list[str]:
     return done
 
 
-def provider_overview(cwd: Path, raw: Mapping[str, str]) -> list[tuple[str, str, bool, str]]:
+def provider_overview(
+    cwd: Path,
+    raw: Mapping[str, str],
+    env_file: Mapping[str, str] | None = None,
+) -> list[tuple[str, str, bool, str]]:
     """Return (name, label, configured, detail) tuples for the UI."""
     return [
         (item.name, item.label, item.configured, item.detail)
-        for item in provider_statuses(cwd, raw)
+        for item in provider_statuses(
+            cwd, dict(raw), dict(env_file) if env_file is not None else None
+        )
     ]

@@ -10,8 +10,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from dotenv import dotenv_values
 
 from freeproxy import up
+from freeproxy.config import Settings
 from freeproxy.doctor import ERROR, WARN, Finding
 from tests.test_doctor import TEST_CA_PEM
 
@@ -568,6 +570,14 @@ def _giga_env(root: Path) -> Path:
     return _write_env(root, extra="GIGA_CLIENT_ID=client-id\nGIGA_CLIENT_SECRET=client-secret\n")
 
 
+def _assert_ca_value_round_trips(env_file: Path, value: str) -> None:
+    """The raw dotenv parser and Settings must both read *value* back exactly."""
+    assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == value
+    settings = Settings(_env_file=str(env_file), api_keys=KEY)
+    assert settings.giga_ca_bundle is not None
+    assert str(settings.giga_ca_bundle) == value
+
+
 def test_ca_install_requires_yes_when_non_interactive(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -608,6 +618,34 @@ def test_ca_install_runs_with_yes(
     assert calls[0][1]["force"] is True
 
 
+@pytest.mark.parametrize("shadow", ["GIGA_CA_BUNDLE", "FP_GIGA_CA_BUNDLE"])
+def test_ca_install_refuses_blank_process_ca_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+    shadow: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _giga_env(tmp_path)
+    before = env_file.read_bytes()
+    _serve(monkeypatch, _handler())
+    bundle = tmp_path / "secrets" / "certs" / "giga-ca-bundle.pem"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setattr(up, "install_ca", lambda target, **kwargs: SimpleNamespace(bundle=bundle))
+    monkeypatch.setenv(shadow, "")
+
+    code = up.main(["--yes", "--no-opencode"])
+
+    assert code == 1
+    captured = capsys.readouterr()
+    assert f"{shadow} is blank in the process environment" in captured.err
+    assert f"Unset {shadow}" in captured.err
+    assert "GIGA_CA_BUNDLE recorded" not in captured.out
+    assert env_file.read_bytes() == before
+
+
 def test_ca_install_records_bundle_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -625,8 +663,7 @@ def test_ca_install_records_bundle_path(
     code = up.main(["--yes", "--no-opencode"])
 
     assert code == 0
-    content = env_file.read_text(encoding="utf-8")
-    assert f"GIGA_CA_BUNDLE={bundle}\n" in content
+    assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == str(bundle)
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
     output = capsys.readouterr().out
     assert f"GIGA_CA_BUNDLE recorded in {env_file}" in output
@@ -660,9 +697,9 @@ def test_ca_install_replaces_unloadable_existing_bundle_path(
     code = up.main(["--yes", "--no-opencode"])
 
     assert code == 0
-    content = env_file.read_text(encoding="utf-8")
-    assert f"GIGA_CA_BUNDLE={new_bundle}\n" in content
-    assert str(existing) not in content
+    parsed = dotenv_values(env_file)
+    assert parsed["GIGA_CA_BUNDLE"] == str(new_bundle)
+    assert str(existing) not in parsed["GIGA_CA_BUNDLE"]
     output = capsys.readouterr().out
     assert f"GIGA_CA_BUNDLE recorded in {env_file}" in output
     assert "preserved" not in output
@@ -709,7 +746,7 @@ def test_ca_install_reports_preserved_for_loadable_env_value(
     code = up.main(["--yes", "--no-opencode"])
 
     assert code == 0
-    assert f"GIGA_CA_BUNDLE={valid}\n" in env_file.read_text(encoding="utf-8")
+    assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == str(valid)
     output = capsys.readouterr().out
     assert "already points to a loadable bundle; preserved" in output
     assert "GIGA_CA_BUNDLE recorded" not in output
@@ -758,7 +795,7 @@ def test_valid_ca_bundle_skips_install(
     code = up.main(["--no-opencode"])
 
     assert code == 0
-    assert f"GIGA_CA_BUNDLE={bundle}\n" in env_file.read_text(encoding="utf-8")
+    assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == str(bundle)
 
 
 def test_giga_credentials_accept_canonical_and_fp_aliases() -> None:
@@ -781,22 +818,38 @@ def test_giga_ca_bundle_accepts_fp_alias(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("blank", ["", "   ", "\t"])
-def test_empty_or_whitespace_canonical_giga_values_use_fp_aliases(
-    tmp_path: Path, blank: str
-) -> None:
+def test_blank_dotenv_canonical_giga_values_use_fp_aliases(tmp_path: Path, blank: str) -> None:
     bundle = tmp_path / "giga-ca.pem"
     bundle.write_text(TEST_CA_PEM, encoding="utf-8")
 
-    raw = {
+    env_file = {
         "GIGA_AUTH_KEY": blank,
         "FP_GIGA_AUTH_KEY": "key",
         "GIGA_CA_BUNDLE": blank,
         "FP_GIGA_CA_BUNDLE": str(bundle),
     }
 
-    assert up._giga_credentials(raw) is True
-    assert up._ca_bundle_ok(raw) is True
-    assert up.ca_needed(raw) is False
+    assert up._giga_credentials({}, env_file) is True
+    assert up._ca_bundle_ok({}, env_file) is True
+    assert up.ca_needed({}, env_file) is False
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t"])
+def test_blank_process_canonical_giga_values_win_over_dotenv_alias(
+    tmp_path: Path, blank: str
+) -> None:
+    bundle = tmp_path / "giga-ca.pem"
+    bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+
+    process_env = {"GIGA_AUTH_KEY": blank, "GIGA_CA_BUNDLE": blank}
+    env_file = {
+        "FP_GIGA_AUTH_KEY": "key",
+        "FP_GIGA_CA_BUNDLE": str(bundle),
+    }
+
+    assert up._giga_credentials(process_env, env_file) is False
+    assert up._ca_bundle_ok(process_env, env_file) is False
+    assert up.ca_needed(process_env, env_file) is False
 
 
 def test_giga_ca_bundle_canonical_name_wins_over_fp_alias(tmp_path: Path) -> None:
@@ -847,9 +900,9 @@ def test_ca_install_uses_fp_alias_directory_and_updates_alias(
 
     assert code == 0
     assert calls == [cert_dir]
-    content = env_file.read_text(encoding="utf-8")
-    assert f"FP_GIGA_CA_BUNDLE={new_bundle}\n" in content
-    assert "\nGIGA_CA_BUNDLE=" not in content
+    parsed = dotenv_values(env_file)
+    assert parsed["FP_GIGA_CA_BUNDLE"] == str(new_bundle)
+    assert "GIGA_CA_BUNDLE" not in parsed
     assert f"GIGA_CA_BUNDLE recorded in {env_file}" in capsys.readouterr().out
 
 
@@ -874,9 +927,9 @@ def test_persist_ca_bundle_rewrites_unloadable_fp_alias_in_place(tmp_path: Path)
     action = up._persist_ca_bundle(env_file, new_bundle)
 
     assert action == "recorded"
-    content = env_file.read_text(encoding="utf-8")
-    assert f"FP_GIGA_CA_BUNDLE={new_bundle}\n" in content
-    assert "\nGIGA_CA_BUNDLE=" not in content
+    parsed = dotenv_values(env_file)
+    assert parsed["FP_GIGA_CA_BUNDLE"] == str(new_bundle)
+    assert "GIGA_CA_BUNDLE" not in parsed
 
 
 def test_verify_disabled_skips_ca_prompt_and_install(
@@ -942,9 +995,22 @@ def test_ssl_verification_false_values(value: str) -> None:
     assert up.ssl_verification_enabled({"GIGA_VERIFY_SSL": value}) is False
 
 
-@pytest.mark.parametrize("value", ["", "1", "true", "t", "yes", "y", "on"])
+@pytest.mark.parametrize("value", ["1", "true", "t", "yes", "y", "on"])
 def test_ssl_verification_true_values(value: str) -> None:
     assert up.ssl_verification_enabled({"GIGA_VERIFY_SSL": value}) is True
+
+
+@pytest.mark.parametrize("value", ["", "   ", "\t"])
+def test_ssl_verification_blank_process_value_is_an_error(value: str) -> None:
+    # A present-but-blank process value is authoritative and must not silently
+    # enable verification.
+    with pytest.raises(ValueError, match="GIGA_VERIFY_SSL must not be blank"):
+        up.ssl_verification_enabled({"GIGA_VERIFY_SSL": value})
+
+
+def test_ssl_verification_blank_dotenv_value_uses_default() -> None:
+    # A blank .env value means "unset", so the default (verification on) applies.
+    assert up.ssl_verification_enabled({}, {"GIGA_VERIFY_SSL": ""}) is True
 
 
 def test_ssl_verification_process_alias_beats_dotenv_canonical() -> None:
@@ -977,9 +1043,165 @@ def test_persist_ca_bundle_updates_alias_when_canonical_is_empty(tmp_path: Path)
     action = up._persist_ca_bundle(env_file, new_bundle)
 
     assert action == "recorded"
+    parsed = dotenv_values(env_file)
+    assert parsed["GIGA_CA_BUNDLE"] == ""
+    assert parsed["FP_GIGA_CA_BUNDLE"] == str(new_bundle)
+
+
+def test_persist_ca_bundle_updates_last_duplicate_line(tmp_path: Path) -> None:
+    first = tmp_path / "first.pem"
+    second = tmp_path / "second.pem"
+    env_file = _write_env(
+        tmp_path,
+        extra=f"GIGA_CA_BUNDLE={first}\n# keep this comment\nGIGA_CA_BUNDLE={second}\n",
+    )
+    new_bundle = tmp_path / "new-bundle.pem"
+
+    action = up._persist_ca_bundle(env_file, new_bundle)
+
+    assert action == "recorded"
+    lines = env_file.read_text(encoding="utf-8").splitlines()
+    matches = [line for line in lines if line.upper().startswith("GIGA_CA_BUNDLE=")]
+    assert len(matches) == 2
+    assert str(first) in matches[0]
+    assert str(new_bundle) in matches[1]
+
+
+def test_persist_ca_bundle_updates_lowercase_key_in_place(tmp_path: Path) -> None:
+    env_file = _write_env(tmp_path, extra=f"giga_ca_bundle={tmp_path / 'missing.pem'}\n")
+    new_bundle = tmp_path / "new-bundle.pem"
+
+    action = up._persist_ca_bundle(env_file, new_bundle)
+
+    assert action == "recorded"
+    parsed = dotenv_values(env_file)
+    assert parsed["giga_ca_bundle"] == str(new_bundle)
+    assert "GIGA_CA_BUNDLE" not in parsed
+
+
+def test_persist_ca_bundle_keeps_export_prefix(tmp_path: Path) -> None:
+    env_file = _write_env(tmp_path, extra=f"export GIGA_CA_BUNDLE={tmp_path / 'missing.pem'}\n")
+    new_bundle = tmp_path / "new-bundle.pem"
+
+    action = up._persist_ca_bundle(env_file, new_bundle)
+
+    assert action == "recorded"
     content = env_file.read_text(encoding="utf-8")
-    assert "GIGA_CA_BUNDLE=\n" in content
-    assert f"FP_GIGA_CA_BUNDLE={new_bundle}\n" in content
+    assert "export GIGA_CA_BUNDLE=" in content
+    assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == str(new_bundle)
+
+
+def test_persist_ca_bundle_updates_canonical_when_both_names_exist(tmp_path: Path) -> None:
+    canonical = tmp_path / "broken-canonical.pem"
+    alias = tmp_path / "broken-alias.pem"
+    env_file = _write_env(
+        tmp_path,
+        extra=f"GIGA_CA_BUNDLE={canonical}\nFP_GIGA_CA_BUNDLE={alias}\n",
+    )
+    new_bundle = tmp_path / "new-bundle.pem"
+
+    action = up._persist_ca_bundle(env_file, new_bundle)
+
+    assert action == "recorded"
+    parsed = dotenv_values(env_file)
+    assert parsed["GIGA_CA_BUNDLE"] == str(new_bundle)
+    assert parsed["FP_GIGA_CA_BUNDLE"] == str(alias)
+
+
+def test_persist_ca_bundle_appends_when_no_line_matches(tmp_path: Path) -> None:
+    env_file = _write_env(tmp_path)
+    new_bundle = tmp_path / "new-bundle.pem"
+
+    action = up._persist_ca_bundle(env_file, new_bundle)
+
+    assert action == "recorded"
+    lines = env_file.read_text(encoding="utf-8").splitlines()
+    assert lines[-1].startswith("GIGA_CA_BUNDLE=")
+    assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == str(new_bundle)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        r"C:\certs\my bundle #1\ca.pem",
+        r"C:\certs\$cash\ca.pem",
+        r"C:\certs\back\slash\ca.pem",
+        'C:\\certs\\"quoted"\\ca.pem',
+    ],
+)
+def test_persist_ca_bundle_quotes_values_round_trip(tmp_path: Path, value: str) -> None:
+    env_file = _write_env(tmp_path, extra="GIGA_CA_BUNDLE=old.pem\n")
+
+    action = up._persist_ca_bundle(env_file, Path(value))
+
+    assert action == "recorded"
+    assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == value
+    _assert_ca_value_round_trips(env_file, value)
+
+
+def test_persist_ca_bundle_round_trips_crlf_file(tmp_path: Path) -> None:
+    value = r"C:\certs\my bundle #1\ca.pem"
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(
+        f"FP_HOST=127.0.0.1\r\nFP_API_KEYS={KEY}\r\nGIGA_CA_BUNDLE=old.pem\r\n".encode()
+    )
+
+    up._persist_ca_bundle(env_file, Path(value))
+
+    _assert_ca_value_round_trips(env_file, value)
+
+
+def test_persist_ca_bundle_round_trips_without_trailing_newline(tmp_path: Path) -> None:
+    value = r"C:\certs\my bundle #1\ca.pem"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"FP_API_KEYS={KEY}\nGIGA_CA_BUNDLE=old.pem", encoding="utf-8")
+
+    up._persist_ca_bundle(env_file, Path(value))
+
+    _assert_ca_value_round_trips(env_file, value)
+
+
+def test_persist_ca_bundle_updates_last_duplicate_and_round_trips(tmp_path: Path) -> None:
+    value = r"C:\certs\my bundle #1\ca.pem"
+    env_file = _write_env(
+        tmp_path,
+        extra="GIGA_CA_BUNDLE=first.pem\nGIGA_CA_BUNDLE=second.pem\n",
+    )
+
+    up._persist_ca_bundle(env_file, Path(value))
+
+    _assert_ca_value_round_trips(env_file, value)
+    lines = env_file.read_text(encoding="utf-8").splitlines()
+    matches = [line for line in lines if line.upper().startswith("GIGA_CA_BUNDLE=")]
+    assert len(matches) == 2
+    assert "first.pem" in matches[0]
+    assert value in matches[1]
+
+
+def test_persist_ca_bundle_rejects_single_quote(tmp_path: Path) -> None:
+    env_file = _write_env(tmp_path, extra="GIGA_CA_BUNDLE=old.pem\n")
+    before = env_file.read_bytes()
+
+    with pytest.raises(up.UpError, match="single quote"):
+        up._persist_ca_bundle(env_file, Path(r"C:\certs\O'Brien\ca.pem"))
+
+    assert env_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", ["line\nbreak.pem", "carriage\rreturn.pem", "bell\x07.pem"])
+def test_set_last_env_value_rejects_control_characters(value: str) -> None:
+    with pytest.raises(up.UpError, match="control character"):
+        up._set_last_env_value("GIGA_CA_BUNDLE=old.pem\n", "GIGA_CA_BUNDLE", value)
+
+
+def test_persist_ca_bundle_rejects_newline_without_writing(tmp_path: Path) -> None:
+    env_file = _write_env(tmp_path, extra="GIGA_CA_BUNDLE=old.pem\n")
+    before = env_file.read_bytes()
+
+    with pytest.raises(up.UpError, match="control character"):
+        up._persist_ca_bundle(env_file, Path("bundle\ninjected.pem"))
+
+    assert env_file.read_bytes() == before
 
 
 def test_check_port_only_probes_local_hosts() -> None:

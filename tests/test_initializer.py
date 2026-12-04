@@ -16,6 +16,7 @@ import pytest
 
 from freeproxy.auth.store import TokenStore
 from freeproxy.check import CheckReport, CheckResult
+from freeproxy.config import Settings
 from freeproxy.doctor import ERROR, OK, Finding
 from freeproxy.initializer import (
     checks,
@@ -38,6 +39,7 @@ from freeproxy.initializer.verify import VerifyOutcome
 from freeproxy.setup.agents.base import SetupContext
 from freeproxy.setup.agents.codex import CodexAgent, select_wire_api
 from freeproxy.setup.cli import main as setup_main
+from freeproxy.up import merged_env, read_dotenv
 
 
 # --------------------------------------------------------------------------- #
@@ -121,7 +123,9 @@ def _patch_happy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, first_run: 
         ),
     )
     monkeypatch.setattr(
-        recovery, "detect_installation", lambda cwd, raw, include_network=True: state
+        recovery,
+        "detect_installation",
+        lambda cwd, raw, include_network=True, env_file=None: state,
     )
     monkeypatch.setattr(
         wizard,
@@ -260,9 +264,51 @@ def test_inspect_env_detects_real_key_and_giga(tmp_path: Path) -> None:
     assert state.giga_configured
 
 
-def test_giga_configured_accepts_fp_alias_with_empty_canonical() -> None:
-    assert envfile.giga_configured({"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": "fake-giga-auth-key"})
-    assert envfile.giga_configured({"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": ""}) is False
+def test_giga_configured_accepts_fp_alias_with_blank_dotenv_canonical() -> None:
+    dotenv = {"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": "fake-giga-auth-key"}
+    assert envfile.giga_configured({}, dotenv)
+    assert envfile.giga_configured({}, {"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": ""}) is False
+
+
+@pytest.mark.parametrize("blank_name", ["GIGA_AUTH_KEY", "FP_GIGA_AUTH_KEY"])
+def test_initializer_matches_settings_for_blank_process_giga(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank_name: str
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("GIGA_AUTH_KEY=dotenv-auth-key\n", encoding="utf-8")
+    monkeypatch.setenv(blank_name, "")
+
+    process_env = dict(os.environ)
+    dotenv = read_dotenv(tmp_path)
+    settings = Settings(_env_file=str(env_file), api_keys="key-0123456789abcdef")
+
+    assert settings.giga_auth_key.get_secret_value() == ""
+    state = envfile.inspect_env(tmp_path, process_env, dotenv)
+    assert state.giga_configured is False
+    statuses = {
+        item.name: item for item in providers.provider_statuses(tmp_path, process_env, dotenv)
+    }
+    assert statuses["giga"].configured is False
+
+
+def test_initializer_uses_blank_dotenv_canonical_alias_like_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("FP_GIGA_AUTH_KEY=alias-auth-key\nGIGA_AUTH_KEY=\n", encoding="utf-8")
+    monkeypatch.delenv("GIGA_AUTH_KEY", raising=False)
+    monkeypatch.delenv("FP_GIGA_AUTH_KEY", raising=False)
+
+    process_env = dict(os.environ)
+    dotenv = read_dotenv(tmp_path)
+    settings = Settings(_env_file=str(env_file), api_keys="key-0123456789abcdef")
+
+    assert settings.giga_auth_key.get_secret_value() == "alias-auth-key"
+    assert envfile.inspect_env(tmp_path, process_env, dotenv).giga_configured is True
+    statuses = {
+        item.name: item for item in providers.provider_statuses(tmp_path, process_env, dotenv)
+    }
+    assert statuses["giga"].configured is True
 
 
 def test_ensure_environment_creates_then_reuses(tmp_path: Path) -> None:
@@ -441,6 +487,63 @@ def test_launch_starts_gateway(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     assert result.started and not result.already_running
 
 
+def _launch_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_body: str
+) -> tuple[dict, dict]:
+    """Run the launcher with fakes and return ``(merged raw, captured kwargs)``."""
+    (tmp_path / ".env").write_text(env_body, encoding="utf-8")
+    for name in ("GIGA_AUTH_KEY", "FP_GIGA_AUTH_KEY", "GIGA_VERIFY_SSL"):
+        monkeypatch.delenv(name, raising=False)
+    captured: dict = {}
+
+    def fake_start(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
+    monkeypatch.setattr(launch, "_port_free", lambda host, port: True)
+    monkeypatch.setattr(launch, "_wait_for_health", lambda client, origin, timeout: True)
+    monkeypatch.setattr(launch.up, "start_gateway", fake_start)
+    monkeypatch.setattr(launch.up, "log_path", lambda: tmp_path / "gateway.log")
+    monkeypatch.setattr(launch.up, "pid_path", lambda: tmp_path / "gateway.pid")
+    raw = merged_env(tmp_path)
+    launch.start_or_reuse_gateway(cwd=tmp_path, raw=raw)
+    return raw, captured
+
+
+def test_launch_child_env_excludes_blank_dotenv_giga_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    raw, captured = _launch_env(
+        monkeypatch,
+        tmp_path,
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\n"
+        "GIGA_AUTH_KEY=\nFP_GIGA_AUTH_KEY=real-alias-key\nGIGA_VERIFY_SSL=\n",
+    )
+
+    assert raw["FP_GIGA_AUTH_KEY"] == "real-alias-key"
+    assert raw["GIGA_AUTH_KEY"] == ""
+    child_env = captured["env"]
+    # The child reads .env itself; it must not receive blank .env values as
+    # authoritative variables that would hide the populated alias.
+    assert "GIGA_AUTH_KEY" not in child_env
+    assert "FP_GIGA_AUTH_KEY" not in child_env
+    assert "GIGA_VERIFY_SSL" not in child_env
+
+
+def test_launch_child_env_excludes_dotenv_alias(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    raw, captured = _launch_env(
+        monkeypatch,
+        tmp_path,
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_GIGA_AUTH_KEY=alias-only-key\n",
+    )
+
+    assert raw["FP_GIGA_AUTH_KEY"] == "alias-only-key"
+    assert "FP_GIGA_AUTH_KEY" not in captured["env"]
+
+
 def test_launch_timeout_stops_spawned(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     stopped: list[object] = []
     monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
@@ -486,7 +589,9 @@ def test_verify_reports_failed_checks(tmp_path: Path, monkeypatch: pytest.Monkey
 # --------------------------------------------------------------------------- #
 def test_detect_installation_summarises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / ".env").write_text("FP_API_KEYS=" + "a" * 40 + "\n", encoding="utf-8")
-    monkeypatch.setattr(recovery, "configured_providers", lambda cwd, raw: ["deepseek"])
+    monkeypatch.setattr(
+        recovery, "configured_providers", lambda cwd, raw, env_file=None: ["deepseek"]
+    )
     monkeypatch.setattr(
         recovery, "client_choices", lambda: [ClientInfo("codex", "Codex", "auto", tmp_path / "c")]
     )
@@ -499,6 +604,48 @@ def test_detect_installation_summarises(tmp_path: Path, monkeypatch: pytest.Monk
     assert state.providers == ["deepseek"]
     lines = "\n".join(state.summary_lines())
     assert "deepseek" in lines
+
+
+def test_detect_installation_empty_env_file_keeps_sources_separate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_configured(
+        cwd: Path, raw: dict[str, str], env_file: dict[str, str] | None = None
+    ) -> list[str]:
+        seen["providers_env_file"] = env_file
+        return []
+
+    real_inspect = recovery.inspect_env
+
+    def spy_inspect(
+        cwd: Path, values: dict[str, str], env_file: dict[str, str] | None = None
+    ) -> EnvState:
+        seen["inspect_env_file"] = env_file
+        return real_inspect(cwd, values, env_file)
+
+    monkeypatch.setattr(recovery, "configured_providers", fake_configured)
+    monkeypatch.setattr(recovery, "inspect_env", spy_inspect)
+    monkeypatch.setattr(recovery, "client_choices", lambda: [])
+    raw = {
+        "FP_API_KEYS": "a" * 40,
+        "GIGA_AUTH_KEY": "",
+        "FP_GIGA_AUTH_KEY": "alias-key",
+    }
+
+    state = recovery.detect_installation(
+        tmp_path,
+        raw,
+        include_network=False,
+        env_file={},
+    )
+
+    # An empty .env is still a separate source, not "no env file": the blank
+    # process canonical is authoritative and the populated alias must not
+    # resurrect the provider.
+    assert seen == {"providers_env_file": {}, "inspect_env_file": {}}
+    assert state.env.giga_configured is False
 
 
 def test_safe_repairs_reports_noop(tmp_path: Path) -> None:
@@ -556,7 +703,7 @@ def test_first_time_blocks_on_preflight_error(
     monkeypatch.setattr(
         recovery,
         "detect_installation",
-        lambda cwd, raw, include_network=True: _first_run_state(tmp_path),
+        lambda cwd, raw, include_network=True, env_file=None: _first_run_state(tmp_path),
     )
     console, _ = _console()
     wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
@@ -682,7 +829,7 @@ def test_yes_skips_provider_prompt(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
         ("glm", "GLM", True, "ок"),
         ("giga", "GigaChat", False, "нет"),
     ]
-    monkeypatch.setattr(recovery, "provider_overview", lambda cwd, raw: overview)
+    monkeypatch.setattr(recovery, "provider_overview", lambda cwd, raw, env_file=None: overview)
     logins: list[str] = []
     monkeypatch.setattr(providers, "run_auth_login", lambda name: logins.append(name) or 0)
 
@@ -809,7 +956,7 @@ def test_stage_providers_delegates_login(monkeypatch: pytest.MonkeyPatch, tmp_pa
         ("glm", "GLM", True, "ок"),
         ("giga", "GigaChat", False, "нет"),
     ]
-    monkeypatch.setattr(recovery, "provider_overview", lambda cwd, raw: overview)
+    monkeypatch.setattr(recovery, "provider_overview", lambda cwd, raw, env_file=None: overview)
     calls: list[tuple[str, dict[str, object]]] = []
 
     def fake_login(name: str, **kwargs: object) -> int:
@@ -828,7 +975,7 @@ def test_stage_providers_handles_failed_login(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     overview = [("deepseek", "DeepSeek", False, "нет"), ("giga", "GigaChat", False, "нет")]
-    monkeypatch.setattr(recovery, "provider_overview", lambda cwd, raw: overview)
+    monkeypatch.setattr(recovery, "provider_overview", lambda cwd, raw, env_file=None: overview)
     monkeypatch.setattr(providers, "run_auth_login", lambda name, **kwargs: 1)
     console, stream = _console()
     wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=True, input_fn=feed("1"))

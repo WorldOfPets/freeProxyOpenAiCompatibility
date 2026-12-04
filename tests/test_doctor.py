@@ -371,12 +371,10 @@ def test_fp_giga_auth_key_with_ca_has_no_gigachat_warn(
 def test_fp_giga_alias_with_empty_canonical_lines_has_no_gigachat_warn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _setup(tmp_path)
+    _setup(tmp_path, extra={"GIGA_AUTH_KEY": "", "GIGA_CA_BUNDLE": ""})
     _write_providers(tmp_path, native="giga")
     ca_path = tmp_path / "sber-ca.pem"
     ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
-    monkeypatch.setenv("GIGA_AUTH_KEY", "")
-    monkeypatch.setenv("GIGA_CA_BUNDLE", "")
     monkeypatch.setenv("FP_GIGA_AUTH_KEY", "fake-giga-auth-key")
     monkeypatch.setenv("FP_GIGA_CA_BUNDLE", str(ca_path))
 

@@ -92,6 +92,7 @@ _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 # pydantic's bool parser also accepts the one-letter spellings.
 _BOOL_TRUE_VALUES = _TRUE_VALUES | {"t", "y"}
+_BOOL_FALSE_VALUES = {"0", "false", "no", "off", "f", "n"}
 
 
 def resolve_auth_store_path(
@@ -338,41 +339,80 @@ class ProxyConfig(BaseModel):
         return {provider.id: provider for provider in self.providers}
 
 
-def _without_blank_giga(values: Mapping[str, str | None]) -> dict[str, str | None]:
-    """Drop blank GigaChat entries before pydantic applies ``AliasChoices``."""
-    return {
-        key: value
-        for key, value in values.items()
-        if not (
-            isinstance(key, str)
-            and key.upper() in GIGA_ENV_NAMES
-            and (value is None or (isinstance(value, str) and not value.strip()))
-        )
-    }
+def _blank_giga_entry(key: object, value: object) -> bool:
+    """True for a blank GigaChat entry coming from the dotenv source."""
+    return (
+        isinstance(key, str)
+        and key.upper() in GIGA_ENV_NAMES
+        and (value is None or (isinstance(value, str) and not value.strip()))
+    )
+
+
+def _giga_alias_name(key: str) -> str | None:
+    """Return the ``FP_GIGA_*`` alias for a canonical key, if there is one."""
+    upper = key.upper()
+    if upper.startswith("FP_") or upper not in GIGA_ENV_NAMES:
+        return None
+    return f"FP_{upper}"
+
+
+def _dotenv_source_values(source: PydanticBaseSettingsSource) -> dict[str, str]:
+    """Read the source's dotenv file through its public ``env_file`` settings.
+
+    Filtering the source result loses a populated alias when the canonical line
+    is blank, because pydantic stops at the first present alias. Re-reading the
+    same file lets the wrapper restore that alias value without touching the
+    private ``env_vars`` mapping.
+    """
+    env_file = getattr(source, "env_file", None)
+    if env_file is None:
+        return {}
+    files = env_file if isinstance(env_file, (list, tuple)) else [env_file]
+    encoding = getattr(source, "env_file_encoding", None) or "utf-8"
+    values: dict[str, str] = {}
+    for item in files:
+        try:
+            loaded = dotenv_values(Path(item), encoding=encoding)
+        except (OSError, UnicodeError, ValueError):
+            continue
+        values.update({str(key): str(value) for key, value in loaded.items() if value is not None})
+    return values
 
 
 class _BlankGigaFilterSource(PydanticBaseSettingsSource):
-    """Hide blank GigaChat values from an env or dotenv source.
+    """Hide blank GigaChat values from the dotenv source.
 
     pydantic-settings treats a present-but-empty value as real, and it wins
-    over ``AliasChoices`` before validation. Removing only blank GigaChat keys
-    from the source's loaded variables lets ``FP_GIGA_*`` fill the gap while
-    every other empty setting keeps its normal behaviour (including validation
-    errors for ``FP_PORT=``).
+    over ``AliasChoices`` before validation. Filtering the dotenv source result
+    lets ``FP_GIGA_*`` fill the gap while every other empty setting keeps its
+    normal behaviour (including validation errors for ``FP_PORT=``). The
+    process-environment source is deliberately not wrapped.
     """
 
     def __init__(self, source: PydanticBaseSettingsSource) -> None:
         super().__init__(source.settings_cls)
         self._source = source
-        env_vars = getattr(source, "env_vars", None)
-        if isinstance(env_vars, Mapping):
-            source.env_vars = _without_blank_giga(env_vars)  # type: ignore[attr-defined]
 
     def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        # Required by the abstract source protocol; ``__call__`` does the work
+        # for this wrapper, so delegation is only here to satisfy the interface.
         return self._source.get_field_value(field, field_name)
 
     def __call__(self) -> dict[str, Any]:
-        return self._source()
+        data = dict(self._source())
+        blank_keys = [key for key, value in data.items() if _blank_giga_entry(key, value)]
+        if not blank_keys:
+            return data
+        raw = _dotenv_source_values(self._source)
+        for key in blank_keys:
+            data.pop(key, None)
+            alias = _giga_alias_name(key)
+            if alias is None:
+                continue
+            alias_value = env_value(raw, alias)
+            if alias_value is not None and alias_value.strip():
+                data[key] = alias_value
+        return data
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self._source!r})"
@@ -399,10 +439,10 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        """Keep blank GigaChat values from hiding their ``FP_GIGA_*`` alias."""
+        """Keep blank dotenv GigaChat values from hiding their alias."""
         return (
             init_settings,
-            _BlankGigaFilterSource(env_settings),
+            env_settings,
             _BlankGigaFilterSource(dotenv_settings),
             file_secret_settings,
         )
@@ -527,6 +567,11 @@ class Settings(BaseSettings):
     @field_validator("giga_ca_bundle", mode="before")
     @classmethod
     def _blank_giga_ca_bundle(cls, value: object) -> object:
+        """Treat a blank CA path as "no custom bundle", never as ``Path(".")``.
+
+        Matches ``resolve_giga_env``/``up._ca_bundle_ok`` for a blank process
+        value, which is authoritative.
+        """
         if isinstance(value, str):
             stripped = value.strip()
             return Path(stripped) if stripped else None
@@ -553,8 +598,14 @@ class Settings(BaseSettings):
     @field_validator("giga_model", mode="before")
     @classmethod
     def _blank_giga_model(cls, value: object) -> object:
+        # A blank value in the process environment is authoritative, so it is a
+        # configuration error instead of a silent fallback to the default model.
         text = "" if value is None else str(value).strip()
-        return text or DEFAULT_GIGA_MODEL
+        if not text:
+            raise ValueError(
+                "GIGA_MODEL must not be blank; set a model name or remove the variable"
+            )
+        return text
 
     @field_validator("giga_base_url", mode="before")
     @classmethod
@@ -584,18 +635,19 @@ class Settings(BaseSettings):
     @field_validator("giga_verify_ssl", mode="before")
     @classmethod
     def _normalize_giga_verify_ssl(cls, value: object) -> object:
-        if isinstance(value, bool):
-            return value
-        if value is None:
-            return True
-        text = str(value).strip().lower()
-        if not text:
-            return True
-        if text in {"1", "true", "yes"}:
-            return True
-        if text in {"0", "false", "no"}:
-            return False
-        raise ValueError("GIGA_VERIFY_SSL must be one of true/false/1/0/yes/no")
+        return parse_env_bool(value, name="GIGA_VERIFY_SSL")
+
+    @field_validator("giga_timeout_seconds", mode="before")
+    @classmethod
+    def _blank_giga_timeout(cls, value: object) -> object:
+        # Name the variable in the error: pydantic's float parser would only
+        # report the field name, and a blank process value is authoritative.
+        if isinstance(value, str) and not value.strip():
+            raise ValueError(
+                "GIGA_TIMEOUT_SECONDS must not be blank; set a number of seconds "
+                "or remove the variable"
+            )
+        return value
 
     @field_validator("default_alias")
     @classmethod
@@ -683,6 +735,33 @@ def env_flag(env: Mapping[str, str], name: str) -> bool:
     return value is not None and value.strip().lower() in _BOOL_TRUE_VALUES
 
 
+def parse_env_bool(value: object, *, name: str = "value") -> bool:
+    """Parse a boolean environment value consistently across every command.
+
+    Accepts ``1/true/t/yes/y/on`` and ``0/false/f/no/n/off`` in any case, with
+    surrounding whitespace ignored. A missing value (``None``) means ``True``,
+    the GigaChat default. A present but blank value is a configuration error:
+    blank values in the process environment are authoritative and must not
+    silently flip a setting. Anything else raises ``ValueError`` naming the
+    variable.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return True
+    text = str(value).strip().lower()
+    if not text:
+        raise ValueError(
+            f"{name} must not be blank; set true/false, yes/no, on/off or 1/0, "
+            "or remove the variable"
+        )
+    if text in _BOOL_TRUE_VALUES:
+        return True
+    if text in _BOOL_FALSE_VALUES:
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false, yes/no, on/off or 1/0), got {value!r}")
+
+
 def resolve_giga_env(
     env: Mapping[str, str],
     name: str,
@@ -691,17 +770,22 @@ def resolve_giga_env(
     """Resolve a GigaChat variable with the same priority as ``Settings``.
 
     Process environment wins over ``.env``; inside each source the canonical
-    ``GIGA_*`` name wins over its ``FP_GIGA_*`` alias. Empty and
-    whitespace-only values count as unset, matching the source filter above.
+    ``GIGA_*`` name wins over its ``FP_GIGA_*`` alias.
+
+    Inside ``.env`` a blank value means "unset": skip it and continue to the
+    alias, then to the next source. In the process environment a present name
+    (even blank or whitespace-only) is the answer and stops the search; that
+    is how an operator disables a provider without editing ``.env``.
     """
-    for source in (env, env_file):
-        if source is None:
-            continue
-        for candidate in (name, f"FP_{name}"):
-            value = env_value(source, candidate)
-            if value is None or not value.strip():
-                continue
+    for candidate in (name, f"FP_{name}"):
+        value = env_value(env, candidate)
+        if value is not None:
             return value.strip()
+    if env_file is not None:
+        for candidate in (name, f"FP_{name}"):
+            value = env_value(env_file, candidate)
+            if value is not None and value.strip():
+                return value.strip()
     return None
 
 

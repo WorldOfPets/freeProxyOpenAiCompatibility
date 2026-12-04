@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -31,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -50,6 +52,7 @@ from .config import (
     env_value,
     is_placeholder_key,
     load_proxy_config,
+    parse_env_bool,
     resolve_giga_env,
 )
 from .doctor import ERROR, Finding, render, run_checks
@@ -63,7 +66,6 @@ LOG_TAIL_LINES = 15
 STOP_TIMEOUT_SECONDS = 5.0
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
-_FALSE_VALUES = {"0", "false", "f", "no", "n", "off"}
 _TRUE_VALUES = {"1", "true", "t", "yes", "y", "on"}
 _LOCAL_HOSTS = _WILDCARD_HOSTS | {"localhost", "127.0.0.1", "::1"}
 
@@ -172,6 +174,11 @@ def _read_dotenv(path: Path) -> dict[str, str]:
     except (OSError, UnicodeError):
         return {}
     return {str(key): str(value) for key, value in values.items() if value is not None}
+
+
+def read_dotenv(cwd: Path) -> dict[str, str]:
+    """Read ``cwd/.env`` without merging the process environment."""
+    return _read_dotenv(cwd / ".env")
 
 
 def merged_env(cwd: Path) -> dict[str, str]:
@@ -418,15 +425,62 @@ def ensure_env(
     return EnvPlan(path=path, action=action, values=values, client_key=client_key)
 
 
+_ENV_ASSIGNMENT = re.compile(
+    r"^(?P<prefix>\s*(?:export\s+)?)(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*=",
+    re.IGNORECASE,
+)
+
+
 def _read_text_values(text: str) -> dict[str, str]:
     values: dict[str, str] = {}
     for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
+        match = _ENV_ASSIGNMENT.match(line)
+        if match is None:
             continue
-        key, value = stripped.split("=", 1)
-        values[key.strip()] = value.strip()
+        values[match.group("key")] = line[match.end() :].strip()
     return values
+
+
+def _format_env_value(key: str, value: str) -> str:
+    """Render *value* so ``dotenv`` reads back exactly the same string.
+
+    Unquoted dotenv values stop at an inline ``#`` and may interpolate ``$``;
+    single-quoted values are literal. A value that cannot be represented
+    unambiguously is rejected instead of writing a file every reader would
+    interpret differently.
+    """
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise UpError(
+            f"cannot write {key} to .env: the value contains a control character.",
+            "Remove line breaks or other control characters from the value and re-run.",
+        )
+    if "'" in value:
+        raise UpError(
+            f"cannot write {key} to .env: the value contains a single quote.",
+            "Use a value without a single quote, or edit .env manually.",
+        )
+    if value and (any(char.isspace() for char in value) or any(char in '#$"\\' for char in value)):
+        return f"'{value}'"
+    return value
+
+
+def _set_last_env_value(text: str, key: str, value: str) -> str:
+    """Update the last matching assignment (case-insensitive, optional export)."""
+    rendered = _format_env_value(key, value)
+    lines = text.splitlines()
+    target: int | None = None
+    for index, line in enumerate(lines):
+        match = _ENV_ASSIGNMENT.match(line)
+        if match is not None and match.group("key").upper() == key.upper():
+            target = index
+    if target is None:
+        lines.append(f"{key}={rendered}")
+    else:
+        match = _ENV_ASSIGNMENT.match(lines[target])
+        assert match is not None
+        # Preserve the existing spelling and any ``export`` prefix.
+        lines[target] = f"{match.group('prefix')}{match.group('key')}={rendered}"
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -482,8 +536,8 @@ def ssl_verification_enabled(
     ``FP_GIGA_VERIFY_SSL`` is accepted as an alias, like every other
     ``GIGA_*`` variable. Process environment values win over *env_file*.
     """
-    value = (resolve_giga_env(raw, "GIGA_VERIFY_SSL", env_file) or "").lower()
-    return value not in _FALSE_VALUES if value else True
+    value = resolve_giga_env(raw, "GIGA_VERIFY_SSL", env_file)
+    return parse_env_bool(value, name="GIGA_VERIFY_SSL")
 
 
 def ca_needed(raw: Mapping[str, str], env_file: Mapping[str, str] | None = None) -> bool:
@@ -527,11 +581,13 @@ def _persist_ca_bundle(path: Path, bundle: Path) -> str:
             f"({exc.strerror if isinstance(exc, OSError) else 'encoding error'}).",
             f"Add GIGA_CA_BUNDLE={bundle} to .env manually or fix its permissions.",
         ) from None
-    values = _read_text_values(text)
-    current = resolve_giga_env(values, "GIGA_CA_BUNDLE") or ""
+    values = _read_dotenv(path)
+    # ``values`` is a dotenv source: skip a blank canonical line and use the
+    # populated FP_GIGA_CA_BUNDLE alias, matching Settings and the resolver.
+    current = resolve_giga_env({}, "GIGA_CA_BUNDLE", values) or ""
     if current and _bundle_loads(Path(current).expanduser()):
         return "preserved"
-    updated = _set_values(text, {_ca_bundle_env_key(values): str(bundle)})
+    updated = _set_last_env_value(text, _ca_bundle_env_key(values), str(bundle))
     try:
         _write_private(path, updated)
     except OSError as exc:
@@ -544,6 +600,19 @@ def _persist_ca_bundle(path: Path, bundle: Path) -> str:
 
 def _is_ca_finding(finding: Finding) -> bool:
     return finding.check == "gigachat" and "GIGA_CA_BUNDLE" in finding.message
+
+
+def _blank_ca_process_var(env: Mapping[str, str]) -> str | None:
+    """Return a blank GigaChat CA variable present in the process environment.
+
+    A present-but-blank process value is authoritative, so it would make the
+    gateway ignore the path ``up`` is about to write into ``.env``.
+    """
+    for name in ("GIGA_CA_BUNDLE", "FP_GIGA_CA_BUNDLE"):
+        value = env_value(env, name)
+        if value is not None and not value.strip():
+            return name
+    return None
 
 
 def blocking_errors(findings: Sequence[Finding], *, ca_pending: bool) -> list[Finding]:
@@ -901,7 +970,14 @@ def _run(args: argparse.Namespace) -> UpResult:
     env_file = _read_dotenv(cwd / ".env")
     process_env = dict(os.environ)
     raw = {**env_file, **process_env}
-    ca_pending = ca_needed(process_env, env_file)
+    try:
+        ca_pending = ca_needed(process_env, env_file)
+    except ValueError as exc:
+        raise UpError(
+            str(exc),
+            "Set GIGA_VERIFY_SSL to true/false (or yes/no, on/off, 1/0) in .env "
+            "or the process environment.",
+        ) from None
     origin, host, port = _resolve_target(args, raw)
     anonymous = _flag(raw.get("FP_ALLOW_ANONYMOUS"))
 
@@ -968,6 +1044,15 @@ def _run(args: argparse.Namespace) -> UpResult:
                     "Check the target directory permissions.",
                 ) from None
             print(f"CA bundle: {result.bundle}")
+            shadow = _blank_ca_process_var(process_env)
+            if shadow is not None:
+                raise UpError(
+                    f"{shadow} is blank in the process environment, so the gateway "
+                    f"would ignore the GIGA_CA_BUNDLE written to {env_plan.path}.",
+                    f"Unset {shadow} or set it to the real bundle path, then re-run. "
+                    "The CA path was not written to .env; a blank process value "
+                    "wins over .env.",
+                )
             action = _persist_ca_bundle(env_plan.path, result.bundle)
             if action == "preserved":
                 print(

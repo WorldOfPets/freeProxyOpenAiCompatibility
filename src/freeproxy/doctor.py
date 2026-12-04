@@ -33,6 +33,7 @@ from .config import (
     is_loopback_host,
     is_placeholder_key,
     load_proxy_config,
+    parse_env_bool,
     resolve_auth_store_path,
     resolve_giga_env,
 )
@@ -47,7 +48,6 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 PROVIDERS = ("glm", "qwen", "deepseek")
 _NETWORK_TIMEOUT_SECONDS = 3.0
-_FALSE_VALUES = {"0", "false", "no", "off"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 # Overridable in tests; resolved lazily enough for normal CLI usage.
@@ -116,14 +116,6 @@ def _read_sources(cwd: Path) -> tuple[dict[str, str], dict[str, str], str | None
     """Return ``(process env, .env values, error)`` without merging them."""
     file_values, error = _dotenv(cwd / ".env")
     return dict(os.environ), file_values, error
-
-
-def _read_env(cwd: Path) -> tuple[dict[str, str], str | None]:
-    process_env, file_values, error = _read_sources(cwd)
-    # Process environment wins, matching pydantic-settings and load_proxy_config.
-    values = dict(file_values)
-    values.update(process_env)
-    return values, error
 
 
 def _is_repo_root(path: Path) -> bool:
@@ -604,8 +596,20 @@ def _gigachat_findings(
         client_id = resolve_giga_env(source_env, "GIGA_CLIENT_ID", env_file_values) or ""
         client_secret = resolve_giga_env(source_env, "GIGA_CLIENT_SECRET", env_file_values) or ""
         ca_bundle = resolve_giga_env(source_env, "GIGA_CA_BUNDLE", env_file_values) or ""
-        verify_raw = resolve_giga_env(source_env, "GIGA_VERIFY_SSL", env_file_values) or ""
-        verify_enabled = verify_raw.lower() not in _FALSE_VALUES if verify_raw else True
+        verify_raw = resolve_giga_env(source_env, "GIGA_VERIFY_SSL", env_file_values)
+        try:
+            verify_enabled = parse_env_bool(verify_raw, name="GIGA_VERIFY_SSL")
+        except ValueError as exc:
+            findings.append(
+                Finding(
+                    ERROR,
+                    "gigachat",
+                    str(exc) + ".",
+                    "Use true/false, yes/no, on/off or 1/0.",
+                )
+            )
+            # Keep diagnosing the rest of the installation with the safe default.
+            verify_enabled = True
 
     has_credentials = bool(auth_key) or bool(client_id and client_secret)
     # A half client pair only matters when there is no auth key to fall back on.

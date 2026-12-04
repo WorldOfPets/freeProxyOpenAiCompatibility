@@ -79,21 +79,32 @@ def _host_port(values: dict[str, str]) -> tuple[str, int]:
     return host, port
 
 
-def inspect_env(cwd: Path, values: dict[str, str]) -> EnvState:
-    """Build a redacted :class:`EnvState` from parsed ``.env`` values."""
+def inspect_env(
+    cwd: Path,
+    values: dict[str, str],
+    env_file: dict[str, str] | None = None,
+) -> EnvState:
+    """Build a redacted :class:`EnvState`.
+
+    With *env_file*, *values* is the process environment and the two sources
+    are merged for ordinary settings; GigaChat values keep their source
+    priority instead of being read from the merged dict. Without it, *values*
+    is already merged, matching the original one-argument API.
+    """
     path = cwd / ".env"
-    key = _first_key(values)
-    host, port = _host_port(values)
+    merged = {**env_file, **values} if env_file is not None else values
+    key = _first_key(merged)
+    host, port = _host_port(merged)
     return EnvState(
         path=path,
         exists=path.is_file(),
         has_client_key=bool(key),
         client_key_length=len(key),
-        has_admin_key=bool((values.get("FP_ADMIN_API_KEY") or "").strip()),
+        has_admin_key=bool((merged.get("FP_ADMIN_API_KEY") or "").strip()),
         host=host,
         port=port,
-        giga_configured=giga_configured(values),
-        allow_anonymous=_flag(values.get("FP_ALLOW_ANONYMOUS")),
+        giga_configured=giga_configured(values, env_file),
+        allow_anonymous=_flag(merged.get("FP_ALLOW_ANONYMOUS")),
     )
 
 

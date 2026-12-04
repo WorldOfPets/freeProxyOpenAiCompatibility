@@ -56,15 +56,25 @@ def _load_store_status(store: TokenStore) -> dict[str, dict[str, object]]:
         return {}
 
 
-def provider_statuses(cwd: Path, raw: dict[str, str]) -> list[ProviderStatus]:
-    """Return per-provider status for the four supported upstreams."""
-    store = TokenStore(store_path(cwd, raw))
+def provider_statuses(
+    cwd: Path,
+    raw: dict[str, str],
+    env_file: dict[str, str] | None = None,
+) -> list[ProviderStatus]:
+    """Return per-provider status for the four supported upstreams.
+
+    With *env_file*, *raw* is the process environment and the two sources are
+    merged for the token store; GigaChat credentials keep their source
+    priority. Without it, *raw* is already merged.
+    """
+    merged = {**env_file, **raw} if env_file is not None else raw
+    store = TokenStore(store_path(cwd, merged))
     status = _load_store_status(store)
     result: list[ProviderStatus] = []
     for name in ALL_PROVIDERS:
         label = PROVIDER_LABELS[name]
         if name == "giga":
-            configured = giga_configured(raw)
+            configured = giga_configured(raw, env_file)
             detail = (
                 "учётные данные GigaChat заданы в .env"
                 if configured
@@ -85,8 +95,12 @@ def provider_statuses(cwd: Path, raw: dict[str, str]) -> list[ProviderStatus]:
     return result
 
 
-def configured_providers(cwd: Path, raw: dict[str, str]) -> list[str]:
-    return [item.name for item in provider_statuses(cwd, raw) if item.configured]
+def configured_providers(
+    cwd: Path,
+    raw: dict[str, str],
+    env_file: dict[str, str] | None = None,
+) -> list[str]:
+    return [item.name for item in provider_statuses(cwd, raw, env_file) if item.configured]
 
 
 def run_auth_login(provider: str, *, store: Path | None = None) -> int:

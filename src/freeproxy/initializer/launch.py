@@ -12,6 +12,7 @@ error rather than a silent second process.
 
 from __future__ import annotations
 
+import os
 import socket
 import time
 from collections.abc import Mapping
@@ -120,9 +121,13 @@ def start_or_reuse_gateway(
 
         log_file = up.log_path()
         try:
+            # Start from the real process environment only: the gateway reads
+            # ``.env`` itself from *cwd*. Copying the merged mapping here would
+            # pass blank ``.env`` values (for example ``GIGA_AUTH_KEY=``) as
+            # authoritative variables and hide a configured alias.
             process = up.start_gateway(
                 cwd=cwd,
-                env=dict(raw),
+                env=os.environ.copy(),
                 log_file=log_file,
                 pid_file=up.pid_path(),
             )
