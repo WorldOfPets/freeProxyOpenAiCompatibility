@@ -21,7 +21,12 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 from .errors import ConfigurationError
 
@@ -37,6 +42,25 @@ DEFAULT_GIGA_TOKEN_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 # could read different stores. Both names are accepted everywhere; the
 # canonical, more specific `FP_AUTH_STORE_PATH` wins when both are set.
 AUTH_STORE_ENV_NAMES: tuple[str, ...] = ("FP_AUTH_STORE_PATH", "FP_AUTH_STORE")
+
+# GigaChat uses its own namespaced variables. The canonical name and the
+# documented ``FP_`` alias are both accepted; a blank canonical value must not
+# hide a non-blank alias (`.env.example` ships empty canonical lines).
+GIGA_ENV_FIELDS: tuple[str, ...] = (
+    "GIGA_AUTH_KEY",
+    "GIGA_CLIENT_ID",
+    "GIGA_CLIENT_SECRET",
+    "GIGA_SCOPE",
+    "GIGA_MODEL",
+    "GIGA_BASE_URL",
+    "GIGA_TOKEN_URL",
+    "GIGA_CA_BUNDLE",
+    "GIGA_VERIFY_SSL",
+    "GIGA_TIMEOUT_SECONDS",
+)
+GIGA_ENV_NAMES: frozenset[str] = frozenset(
+    key for base in GIGA_ENV_FIELDS for key in (base, f"FP_{base}")
+)
 
 # Values shipped in `.env.example` or pasted from documentation. They must never
 # be treated as real credentials: anyone can read them from the repository.
@@ -314,6 +338,46 @@ class ProxyConfig(BaseModel):
         return {provider.id: provider for provider in self.providers}
 
 
+def _without_blank_giga(values: Mapping[str, str | None]) -> dict[str, str | None]:
+    """Drop blank GigaChat entries before pydantic applies ``AliasChoices``."""
+    return {
+        key: value
+        for key, value in values.items()
+        if not (
+            isinstance(key, str)
+            and key.upper() in GIGA_ENV_NAMES
+            and (value is None or (isinstance(value, str) and not value.strip()))
+        )
+    }
+
+
+class _BlankGigaFilterSource(PydanticBaseSettingsSource):
+    """Hide blank GigaChat values from an env or dotenv source.
+
+    pydantic-settings treats a present-but-empty value as real, and it wins
+    over ``AliasChoices`` before validation. Removing only blank GigaChat keys
+    from the source's loaded variables lets ``FP_GIGA_*`` fill the gap while
+    every other empty setting keeps its normal behaviour (including validation
+    errors for ``FP_PORT=``).
+    """
+
+    def __init__(self, source: PydanticBaseSettingsSource) -> None:
+        super().__init__(source.settings_cls)
+        self._source = source
+        env_vars = getattr(source, "env_vars", None)
+        if isinstance(env_vars, Mapping):
+            source.env_vars = _without_blank_giga(env_vars)  # type: ignore[attr-defined]
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return self._source.get_field_value(field, field_name)
+
+    def __call__(self) -> dict[str, Any]:
+        return self._source()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self._source!r})"
+
+
 class Settings(BaseSettings):
     """Runtime settings loaded from environment variables and `.env`."""
 
@@ -325,6 +389,23 @@ class Settings(BaseSettings):
         case_sensitive=False,
         populate_by_name=True,
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Keep blank GigaChat values from hiding their ``FP_GIGA_*`` alias."""
+        return (
+            init_settings,
+            _BlankGigaFilterSource(env_settings),
+            _BlankGigaFilterSource(dotenv_settings),
+            file_secret_settings,
+        )
 
     app_name: str = "FreeProxyAPI"
     version: str = "0.1.0"
@@ -600,6 +681,28 @@ def env_flag(env: Mapping[str, str], name: str) -> bool:
     """Return True for the same spellings as pydantic bools (case-insensitive)."""
     value = env_value(env, name)
     return value is not None and value.strip().lower() in _BOOL_TRUE_VALUES
+
+
+def resolve_giga_env(
+    env: Mapping[str, str],
+    name: str,
+    env_file: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve a GigaChat variable with the same priority as ``Settings``.
+
+    Process environment wins over ``.env``; inside each source the canonical
+    ``GIGA_*`` name wins over its ``FP_GIGA_*`` alias. Empty and
+    whitespace-only values count as unset, matching the source filter above.
+    """
+    for source in (env, env_file):
+        if source is None:
+            continue
+        for candidate in (name, f"FP_{name}"):
+            value = env_value(source, candidate)
+            if value is None or not value.strip():
+                continue
+            return value.strip()
+    return None
 
 
 def _provider_flag(value: object) -> bool:

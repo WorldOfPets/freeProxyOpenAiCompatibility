@@ -680,6 +680,29 @@ def test_demo_launcher_clears_client_keys_and_forces_loopback(
     assert "FP_API_KEYS" in capsys.readouterr().out
 
 
+def test_demo_child_env_clears_keys_for_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _prepare_demo_tree(tmp_path)
+    (tmp_path / ".env").write_text(
+        "FP_API_KEYS=client-key-0123456789abcdef\nFP_ALLOW_ANONYMOUS=false\nFP_CORS_ORIGINS=*\n",
+        encoding="utf-8",
+    )
+    calls = _capture_gateway_call(monkeypatch)
+
+    assert demo.main() == 0
+
+    child_env = calls[0][1]
+    for name, value in child_env.items():
+        if name.startswith(("FP_", "GIGA_")):
+            monkeypatch.setenv(name, value)
+    settings = Settings(_env_file=tmp_path / ".env")
+
+    assert settings.api_key_list == []
+    assert settings.cors_origins == ""
+
+
 def test_demo_launcher_installs_byte_identical_template(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

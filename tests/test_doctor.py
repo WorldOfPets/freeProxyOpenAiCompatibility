@@ -368,6 +368,26 @@ def test_fp_giga_auth_key_with_ca_has_no_gigachat_warn(
     assert "credentials missing" not in messages
 
 
+def test_fp_giga_alias_with_empty_canonical_lines_has_no_gigachat_warn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    _write_providers(tmp_path, native="giga")
+    ca_path = tmp_path / "sber-ca.pem"
+    ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setenv("GIGA_AUTH_KEY", "")
+    monkeypatch.setenv("GIGA_CA_BUNDLE", "")
+    monkeypatch.setenv("FP_GIGA_AUTH_KEY", "fake-giga-auth-key")
+    monkeypatch.setenv("FP_GIGA_CA_BUNDLE", str(ca_path))
+
+    findings = _run(tmp_path)
+    messages = _messages(findings)
+    assert "no usable token" not in messages
+    assert not [item for item in findings if item.level == WARN and item.check == "gigachat"]
+    assert not [item for item in findings if item.level == ERROR and item.check == "gigachat"]
+    assert "credentials missing" not in messages
+
+
 def test_fp_giga_auth_key_without_ca_errors_not_missing_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

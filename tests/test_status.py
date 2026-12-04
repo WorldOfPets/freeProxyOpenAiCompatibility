@@ -7,7 +7,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from freeproxy import status
+from freeproxy import status, up
+from tests.test_doctor import TEST_CA_PEM
 
 KEY = "client-key-0123456789abcdef"
 ADMIN = "admin-key-0123456789abcdefgh"
@@ -325,6 +326,137 @@ def test_auth_store_and_gigachat_states_without_secrets(
         assert KEY not in output
         assert ADMIN not in output
         assert "cookie-secret-value" not in output
+
+
+def test_gigachat_fp_aliases_are_recognized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    ca_path = tmp_path / "giga-ca.pem"
+    ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setenv("FP_GIGA_AUTH_KEY", GIGA_SECRET)
+    monkeypatch.setenv("FP_GIGA_CA_BUNDLE", str(ca_path))
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+    auth = data["auth"]
+
+    assert auth["gigachat"] == {
+        "credentials": "SET",
+        "ca_bundle": "OK",
+        "ca_bundle_path": str(ca_path),
+    }
+    assert GIGA_SECRET not in json.dumps(data)
+
+
+def test_gigachat_empty_canonical_names_use_fp_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    ca_path = tmp_path / "giga-ca.pem"
+    ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
+    # os.environ cannot hold an empty value on Windows; use an explicit mapping
+    # so the empty-canonical branch is genuinely exercised.
+    env = dict(os.environ)
+    env.update(
+        {
+            "GIGA_AUTH_KEY": "",
+            "GIGA_CA_BUNDLE": "",
+            "FP_GIGA_AUTH_KEY": GIGA_SECRET,
+            "FP_GIGA_CA_BUNDLE": str(ca_path),
+        }
+    )
+    monkeypatch.setattr(os, "environ", env)
+
+    gigachat = status.collect(cwd=tmp_path, include_network=False)["auth"]["gigachat"]
+
+    assert gigachat == {
+        "credentials": "SET",
+        "ca_bundle": "OK",
+        "ca_bundle_path": str(ca_path),
+    }
+
+
+def test_gigachat_all_blank_names_are_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    env = dict(os.environ)
+    env.update(
+        {
+            "GIGA_AUTH_KEY": "",
+            "GIGA_CA_BUNDLE": "",
+            "FP_GIGA_AUTH_KEY": "",
+            "FP_GIGA_CA_BUNDLE": "",
+        }
+    )
+    monkeypatch.setattr(os, "environ", env)
+
+    gigachat = status.collect(cwd=tmp_path, include_network=False)["auth"]["gigachat"]
+
+    assert gigachat == {
+        "credentials": "MISSING",
+        "ca_bundle": "MISSING",
+        "ca_bundle_path": None,
+    }
+
+
+def test_env_example_empty_canonical_with_fp_alias_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ca_path = tmp_path / "giga-ca.pem"
+    ca_path.write_text(TEST_CA_PEM, encoding="utf-8")
+    _setup(
+        tmp_path,
+        extra={
+            "GIGA_AUTH_KEY": "",
+            "FP_GIGA_AUTH_KEY": GIGA_SECRET,
+            "GIGA_CA_BUNDLE": "",
+            "FP_GIGA_CA_BUNDLE": str(ca_path),
+        },
+    )
+    for name in ("GIGA_AUTH_KEY", "GIGA_CA_BUNDLE", "FP_GIGA_AUTH_KEY", "FP_GIGA_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
+
+    gigachat = status.collect(cwd=tmp_path, include_network=False)["auth"]["gigachat"]
+    assert gigachat["credentials"] == "SET"
+    assert gigachat["ca_bundle"] == "OK"
+
+    env_file_values = up._read_dotenv(tmp_path / ".env")
+    assert up.ca_needed({}, env_file_values) is False
+
+
+def test_gigachat_fp_client_pair_alias_is_recognized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.setenv("FP_GIGA_CLIENT_ID", "client-id")
+    assert (
+        status.collect(cwd=tmp_path, include_network=False)["auth"]["gigachat"]["credentials"]
+        == "INCOMPLETE"
+    )
+
+    monkeypatch.setenv("FP_GIGA_CLIENT_SECRET", "client-secret")
+    assert (
+        status.collect(cwd=tmp_path, include_network=False)["auth"]["gigachat"]["credentials"]
+        == "SET"
+    )
+
+
+def test_gigachat_canonical_name_wins_over_fp_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+    valid = tmp_path / "valid-ca.pem"
+    valid.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setenv("FP_GIGA_AUTH_KEY", GIGA_SECRET)
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(tmp_path / "missing-ca.pem"))
+    monkeypatch.setenv("FP_GIGA_CA_BUNDLE", str(valid))
+
+    gigachat = status.collect(cwd=tmp_path, include_network=False)["auth"]["gigachat"]
+
+    assert gigachat["credentials"] == "SET"
+    assert gigachat["ca_bundle"] == "MISSING"
+    assert gigachat["ca_bundle_path"].endswith("missing-ca.pem")
 
 
 def test_auth_store_missing_is_graceful(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

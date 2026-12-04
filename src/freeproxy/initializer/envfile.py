@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..config import is_placeholder_key
+from ..config import is_placeholder_key, resolve_giga_env
 from ..up import EnvPlan, ensure_env
 
 
@@ -56,10 +56,11 @@ def _first_key(values: dict[str, str]) -> str:
     return ""
 
 
-def giga_configured(values: dict[str, str]) -> bool:
-    auth_key = (values.get("GIGA_AUTH_KEY") or "").strip()
-    client_id = (values.get("GIGA_CLIENT_ID") or "").strip()
-    client_secret = (values.get("GIGA_CLIENT_SECRET") or "").strip()
+def giga_configured(values: dict[str, str], env_file: dict[str, str] | None = None) -> bool:
+    """True when canonical GIGA_* or an FP_GIGA_* alias configures GigaChat."""
+    auth_key = resolve_giga_env(values, "GIGA_AUTH_KEY", env_file) or ""
+    client_id = resolve_giga_env(values, "GIGA_CLIENT_ID", env_file) or ""
+    client_secret = resolve_giga_env(values, "GIGA_CLIENT_SECRET", env_file) or ""
     return bool(auth_key) or bool(client_id and client_secret)
 
 

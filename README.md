@@ -774,7 +774,7 @@ print(response.choices[0].message.content)
 | `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; значение из `.env` применяется к gateway и важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
 | `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для встроенного GLM captcha |
 | `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для встроенного GLM captcha |
-| `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; **без** префикса `FP_` |
+| `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается |
 | `GIGA_CLIENT_ID` | пусто | client id для Basic-авторизации (альтернатива ключу) |
 | `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
 | `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope (`..._PERS`, `..._B2B`, `..._CORP`) |
@@ -790,6 +790,10 @@ print(response.choices[0].message.content)
 | `FP_LOG_LEVEL` | `INFO` | уровень логов |
 | `FP_LOG_FORMAT` | `json` | `json` или `text` |
 | `FP_CORS_ORIGINS` | пусто | origins через запятую |
+
+Для всех переменных `GIGA_*` выше принимаются псевдонимы `FP_GIGA_*` во всех
+командах, включая `freeproxy-up`, `freeproxy-status` и doctor; если заданы оба
+имени, используется каноническое `GIGA_*`.
 
 Пошаговое подключение GigaChat (Sber ID, scope, CA Минцифры, `.env`, проверка):
 [docs/gigachat.md](docs/gigachat.md).

@@ -308,6 +308,29 @@ def _write_dotenv(tmp_path: Path, content: str) -> None:
     (tmp_path / ".env").write_text(content, encoding="utf-8")
 
 
+def test_resolve_install_dir_accepts_fp_alias_in_environment(tmp_path: Path) -> None:
+    configured = tmp_path / "certs" / "custom.pem"
+
+    target = ca.resolve_install_dir(env={"FP_GIGA_CA_BUNDLE": str(configured)})
+
+    assert target == configured.parent
+
+
+def test_resolve_remove_path_uses_fp_alias_from_dotenv_with_empty_canonical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GIGA_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("FP_GIGA_CA_BUNDLE", raising=False)
+    _write_dotenv(
+        tmp_path,
+        f"GIGA_CA_BUNDLE=\nFP_GIGA_CA_BUNDLE={Path('secrets') / 'certs' / BUNDLE_NAME}\n",
+    )
+
+    path = ca.resolve_remove_path(cwd=tmp_path)
+
+    assert path == tmp_path / "secrets" / "certs" / BUNDLE_NAME
+
+
 def test_check_reads_relative_bundle_from_dotenv(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

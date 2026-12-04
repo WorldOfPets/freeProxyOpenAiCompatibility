@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from freeproxy.config import (
+    GIGA_ENV_NAMES,
     ConfigurationError,
     ProviderConfig,
     ProxyConfig,
@@ -219,6 +220,113 @@ def test_namespace_and_alias_collisions_are_rejected():
     )
     with pytest.raises(ValidationError):
         ProxyConfig(providers=[third], aliases={"glm": ["glm/glm-4.7"]})
+
+
+def test_settings_ignore_empty_giga_values_and_use_fp_alias(tmp_path, monkeypatch):
+    for name in (
+        "GIGA_AUTH_KEY",
+        "GIGA_CA_BUNDLE",
+        "FP_GIGA_AUTH_KEY",
+        "FP_GIGA_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    ca_path = tmp_path / "ca.pem"
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_API_KEYS=key-0123456789abcdef\n"
+        "GIGA_AUTH_KEY=\n"
+        "FP_GIGA_AUTH_KEY=alias-key\n"
+        "GIGA_CA_BUNDLE=\n"
+        f"FP_GIGA_CA_BUNDLE={ca_path}\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_auth_key.get_secret_value() == "alias-key"
+    assert settings.giga_ca_bundle == ca_path
+
+
+def test_settings_nonempty_canonical_giga_value_wins_over_alias(tmp_path, monkeypatch):
+    for name in (
+        "GIGA_AUTH_KEY",
+        "GIGA_CA_BUNDLE",
+        "FP_GIGA_AUTH_KEY",
+        "FP_GIGA_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_API_KEYS=key-0123456789abcdef\n"
+        "GIGA_AUTH_KEY=canonical-key\n"
+        "FP_GIGA_AUTH_KEY=alias-key\n"
+        f"GIGA_CA_BUNDLE={tmp_path / 'canonical.pem'}\n"
+        f"FP_GIGA_CA_BUNDLE={tmp_path / 'alias.pem'}\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_auth_key.get_secret_value() == "canonical-key"
+    assert settings.giga_ca_bundle == tmp_path / "canonical.pem"
+
+
+def test_settings_whitespace_only_giga_value_falls_back_to_alias(tmp_path, monkeypatch):
+    ca_path = tmp_path / "ca.pem"
+    monkeypatch.setenv("GIGA_AUTH_KEY", "   ")
+    monkeypatch.setenv("FP_GIGA_AUTH_KEY", "alias-key")
+    monkeypatch.setenv("GIGA_CA_BUNDLE", "\t")
+    monkeypatch.setenv("FP_GIGA_CA_BUNDLE", str(ca_path))
+
+    settings = Settings(_env_file=None, api_keys="key-0123456789abcdef")
+
+    assert settings.giga_auth_key.get_secret_value() == "alias-key"
+    assert settings.giga_ca_bundle == ca_path
+
+
+def test_settings_blank_giga_values_are_unset(tmp_path, monkeypatch):
+    for name in (
+        "GIGA_AUTH_KEY",
+        "GIGA_CA_BUNDLE",
+        "FP_GIGA_AUTH_KEY",
+        "FP_GIGA_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_API_KEYS=key-0123456789abcdef\n"
+        "GIGA_AUTH_KEY=\n"
+        "FP_GIGA_AUTH_KEY=\n"
+        "GIGA_CA_BUNDLE=\n"
+        "FP_GIGA_CA_BUNDLE=\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_auth_key.get_secret_value() == ""
+    assert settings.giga_ca_bundle is None
+
+
+def test_empty_fp_port_still_raises_validation_error(monkeypatch):
+    monkeypatch.setenv("FP_PORT", "")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, api_keys="key-0123456789abcdef")
+
+
+def test_giga_env_names_cover_every_aliased_giga_field() -> None:
+    aliases: set[str] = set()
+    for name, field in Settings.model_fields.items():
+        if not name.startswith("giga_"):
+            continue
+        validation_alias = field.validation_alias
+        choices = getattr(validation_alias, "choices", ())
+        names = {choice for choice in choices if isinstance(choice, str)}
+        assert names, f"{name} has no string AliasChoices"
+        aliases.update(names)
+
+    assert aliases == set(GIGA_ENV_NAMES)
 
 
 def test_default_alias_validation():

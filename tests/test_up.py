@@ -761,6 +761,124 @@ def test_valid_ca_bundle_skips_install(
     assert f"GIGA_CA_BUNDLE={bundle}\n" in env_file.read_text(encoding="utf-8")
 
 
+def test_giga_credentials_accept_canonical_and_fp_aliases() -> None:
+    assert up._giga_credentials({"GIGA_AUTH_KEY": "key"})
+    assert up._giga_credentials({"FP_GIGA_AUTH_KEY": "key"})
+    assert up._giga_credentials({"GIGA_CLIENT_ID": "id", "GIGA_CLIENT_SECRET": "secret"})
+    assert up._giga_credentials({"FP_GIGA_CLIENT_ID": "id", "FP_GIGA_CLIENT_SECRET": "secret"})
+    assert up._giga_credentials({"FP_GIGA_CLIENT_ID": "id"}) is False
+    assert up._giga_credentials({"FP_GIGA_CLIENT_SECRET": "secret"}) is False
+
+
+def test_giga_ca_bundle_accepts_fp_alias(tmp_path: Path) -> None:
+    bundle = tmp_path / "giga-ca.pem"
+    bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+
+    raw = {"FP_GIGA_AUTH_KEY": "key", "FP_GIGA_CA_BUNDLE": str(bundle)}
+
+    assert up._ca_bundle_ok(raw) is True
+    assert up.ca_needed(raw) is False
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t"])
+def test_empty_or_whitespace_canonical_giga_values_use_fp_aliases(
+    tmp_path: Path, blank: str
+) -> None:
+    bundle = tmp_path / "giga-ca.pem"
+    bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+
+    raw = {
+        "GIGA_AUTH_KEY": blank,
+        "FP_GIGA_AUTH_KEY": "key",
+        "GIGA_CA_BUNDLE": blank,
+        "FP_GIGA_CA_BUNDLE": str(bundle),
+    }
+
+    assert up._giga_credentials(raw) is True
+    assert up._ca_bundle_ok(raw) is True
+    assert up.ca_needed(raw) is False
+
+
+def test_giga_ca_bundle_canonical_name_wins_over_fp_alias(tmp_path: Path) -> None:
+    valid = tmp_path / "valid.pem"
+    valid.write_text(TEST_CA_PEM, encoding="utf-8")
+    missing = tmp_path / "missing.pem"
+
+    assert up._ca_bundle_ok({"GIGA_CA_BUNDLE": str(valid), "FP_GIGA_CA_BUNDLE": str(missing)})
+    assert (
+        up._ca_bundle_ok({"GIGA_CA_BUNDLE": str(missing), "FP_GIGA_CA_BUNDLE": str(valid)}) is False
+    )
+
+
+def test_fp_giga_aliases_make_ca_pending_and_honour_verify_ssl() -> None:
+    assert up.ca_needed({"FP_GIGA_AUTH_KEY": "key"}) is True
+    assert up.ca_needed({"FP_GIGA_CLIENT_ID": "id", "FP_GIGA_CLIENT_SECRET": "secret"}) is True
+    assert up.ssl_verification_enabled({"FP_GIGA_VERIFY_SSL": "false"}) is False
+
+
+def test_ca_install_uses_fp_alias_directory_and_updates_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    cert_dir = tmp_path / "certificates"
+    env_file = _write_env(
+        tmp_path,
+        extra=(
+            "FP_GIGA_CLIENT_ID=client-id\nFP_GIGA_CLIENT_SECRET=client-secret\n"
+            f"FP_GIGA_CA_BUNDLE={cert_dir / 'custom-ca.pem'}\n"
+        ),
+    )
+    _serve(monkeypatch, _handler())
+    calls: list[Path] = []
+    new_bundle = cert_dir / "installed-ca.pem"
+    new_bundle.parent.mkdir()
+    new_bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+
+    def fake_install(target: Path, **kwargs: object) -> SimpleNamespace:
+        calls.append(target)
+        return SimpleNamespace(bundle=new_bundle)
+
+    monkeypatch.setattr(up, "install_ca", fake_install)
+
+    code = up.main(["--yes", "--no-opencode"])
+
+    assert code == 0
+    assert calls == [cert_dir]
+    content = env_file.read_text(encoding="utf-8")
+    assert f"FP_GIGA_CA_BUNDLE={new_bundle}\n" in content
+    assert "\nGIGA_CA_BUNDLE=" not in content
+    assert f"GIGA_CA_BUNDLE recorded in {env_file}" in capsys.readouterr().out
+
+
+def test_persist_ca_bundle_preserves_loadable_fp_alias(tmp_path: Path) -> None:
+    existing = tmp_path / "custom-ca.pem"
+    existing.write_text(TEST_CA_PEM, encoding="utf-8")
+    env_file = _write_env(tmp_path, extra=f"FP_GIGA_CA_BUNDLE={existing}\n")
+    before = env_file.read_bytes()
+
+    action = up._persist_ca_bundle(env_file, tmp_path / "new-bundle.pem")
+
+    assert action == "preserved"
+    assert env_file.read_bytes() == before
+
+
+def test_persist_ca_bundle_rewrites_unloadable_fp_alias_in_place(tmp_path: Path) -> None:
+    existing = tmp_path / "broken-ca.pem"
+    existing.write_text("not a real bundle", encoding="utf-8")
+    env_file = _write_env(tmp_path, extra=f"FP_GIGA_CA_BUNDLE={existing}\n")
+    new_bundle = tmp_path / "new-bundle.pem"
+
+    action = up._persist_ca_bundle(env_file, new_bundle)
+
+    assert action == "recorded"
+    content = env_file.read_text(encoding="utf-8")
+    assert f"FP_GIGA_CA_BUNDLE={new_bundle}\n" in content
+    assert "\nGIGA_CA_BUNDLE=" not in content
+
+
 def test_verify_disabled_skips_ca_prompt_and_install(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
 ) -> None:
@@ -827,6 +945,41 @@ def test_ssl_verification_false_values(value: str) -> None:
 @pytest.mark.parametrize("value", ["", "1", "true", "t", "yes", "y", "on"])
 def test_ssl_verification_true_values(value: str) -> None:
     assert up.ssl_verification_enabled({"GIGA_VERIFY_SSL": value}) is True
+
+
+def test_ssl_verification_process_alias_beats_dotenv_canonical() -> None:
+    assert (
+        up.ssl_verification_enabled(
+            {"FP_GIGA_VERIFY_SSL": "false"},
+            {"GIGA_VERIFY_SSL": "true"},
+        )
+        is False
+    )
+
+
+def test_ssl_verification_process_canonical_beats_dotenv_alias() -> None:
+    assert (
+        up.ssl_verification_enabled(
+            {"GIGA_VERIFY_SSL": "true"},
+            {"FP_GIGA_VERIFY_SSL": "false"},
+        )
+        is True
+    )
+
+
+def test_persist_ca_bundle_updates_alias_when_canonical_is_empty(tmp_path: Path) -> None:
+    env_file = _write_env(
+        tmp_path,
+        extra=(f"GIGA_CA_BUNDLE=\nFP_GIGA_CA_BUNDLE={tmp_path / 'missing.pem'}\n"),
+    )
+    new_bundle = tmp_path / "new-bundle.pem"
+
+    action = up._persist_ca_bundle(env_file, new_bundle)
+
+    assert action == "recorded"
+    content = env_file.read_text(encoding="utf-8")
+    assert "GIGA_CA_BUNDLE=\n" in content
+    assert f"FP_GIGA_CA_BUNDLE={new_bundle}\n" in content
 
 
 def test_check_port_only_probes_local_hosts() -> None:

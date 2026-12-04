@@ -260,6 +260,11 @@ def test_inspect_env_detects_real_key_and_giga(tmp_path: Path) -> None:
     assert state.giga_configured
 
 
+def test_giga_configured_accepts_fp_alias_with_empty_canonical() -> None:
+    assert envfile.giga_configured({"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": "fake-giga-auth-key"})
+    assert envfile.giga_configured({"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": ""}) is False
+
+
 def test_ensure_environment_creates_then_reuses(tmp_path: Path) -> None:
     plan = envfile.ensure_environment(tmp_path)
     assert plan.action == "create"

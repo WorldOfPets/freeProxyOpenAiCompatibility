@@ -45,7 +45,13 @@ from dotenv import dotenv_values
 from . import opencode, state
 from .ca import CAError, resolve_install_dir
 from .ca import install as install_ca
-from .config import ConfigurationError, is_placeholder_key, load_proxy_config
+from .config import (
+    ConfigurationError,
+    env_value,
+    is_placeholder_key,
+    load_proxy_config,
+    resolve_giga_env,
+)
 from .doctor import ERROR, Finding, render, run_checks
 from .tty import can_launch_tui
 
@@ -427,10 +433,15 @@ def _read_text_values(text: str) -> dict[str, str]:
 # Doctor / CA
 
 
-def _giga_credentials(raw: Mapping[str, str]) -> bool:
-    auth_key = (raw.get("GIGA_AUTH_KEY") or "").strip()
-    client_id = (raw.get("GIGA_CLIENT_ID") or "").strip()
-    client_secret = (raw.get("GIGA_CLIENT_SECRET") or "").strip()
+def _giga_credentials(raw: Mapping[str, str], env_file: Mapping[str, str] | None = None) -> bool:
+    """True when GIGA_AUTH_KEY or a complete client pair is configured.
+
+    Process environment wins over *env_file*, and inside each source the
+    canonical ``GIGA_*`` name wins over ``FP_GIGA_*``.
+    """
+    auth_key = resolve_giga_env(raw, "GIGA_AUTH_KEY", env_file) or ""
+    client_id = resolve_giga_env(raw, "GIGA_CLIENT_ID", env_file) or ""
+    client_secret = resolve_giga_env(raw, "GIGA_CLIENT_SECRET", env_file) or ""
     return bool(auth_key) or bool(client_id and client_secret)
 
 
@@ -445,14 +456,14 @@ def _bundle_loads(path: Path) -> bool:
     return True
 
 
-def _ca_bundle_ok(raw: Mapping[str, str]) -> bool:
-    value = (raw.get("GIGA_CA_BUNDLE") or "").strip()
+def _ca_bundle_ok(raw: Mapping[str, str], env_file: Mapping[str, str] | None = None) -> bool:
+    value = resolve_giga_env(raw, "GIGA_CA_BUNDLE", env_file)
     return _bundle_loads(Path(value).expanduser()) if value else False
 
 
-def _ca_bundle_state(raw: Mapping[str, str]) -> str:
+def _ca_bundle_state(raw: Mapping[str, str], env_file: Mapping[str, str] | None = None) -> str:
     """Describe the configured bundle without printing any secret."""
-    value = (raw.get("GIGA_CA_BUNDLE") or "").strip()
+    value = resolve_giga_env(raw, "GIGA_CA_BUNDLE", env_file)
     if not value:
         return "GIGA_CA_BUNDLE is not set"
     path = Path(value).expanduser()
@@ -463,22 +474,50 @@ def _ca_bundle_state(raw: Mapping[str, str]) -> str:
     return f"GIGA_CA_BUNDLE points to a missing file ({path})"
 
 
-def ssl_verification_enabled(raw: Mapping[str, str]) -> bool:
-    """GigaChat TLS verification is on unless GIGA_VERIFY_SSL is false-ish."""
-    value = (raw.get("GIGA_VERIFY_SSL") or "").strip().lower()
+def ssl_verification_enabled(
+    raw: Mapping[str, str], env_file: Mapping[str, str] | None = None
+) -> bool:
+    """GigaChat TLS verification is on unless GIGA_VERIFY_SSL is false-ish.
+
+    ``FP_GIGA_VERIFY_SSL`` is accepted as an alias, like every other
+    ``GIGA_*`` variable. Process environment values win over *env_file*.
+    """
+    value = (resolve_giga_env(raw, "GIGA_VERIFY_SSL", env_file) or "").lower()
     return value not in _FALSE_VALUES if value else True
 
 
-def ca_needed(raw: Mapping[str, str]) -> bool:
-    return _giga_credentials(raw) and ssl_verification_enabled(raw) and not _ca_bundle_ok(raw)
+def ca_needed(raw: Mapping[str, str], env_file: Mapping[str, str] | None = None) -> bool:
+    return (
+        _giga_credentials(raw, env_file)
+        and ssl_verification_enabled(raw, env_file)
+        and not _ca_bundle_ok(raw, env_file)
+    )
+
+
+def _ca_bundle_env_key(values: Mapping[str, str]) -> str:
+    """Env-file key to update: keep the spelling that supplies the value."""
+    canonical = env_value(values, "GIGA_CA_BUNDLE")
+    alias = env_value(values, "FP_GIGA_CA_BUNDLE")
+    if canonical is not None and canonical.strip():
+        return "GIGA_CA_BUNDLE"
+    if alias is not None and alias.strip():
+        return "FP_GIGA_CA_BUNDLE"
+    if canonical is not None:
+        return "GIGA_CA_BUNDLE"
+    if alias is not None:
+        return "FP_GIGA_CA_BUNDLE"
+    return "GIGA_CA_BUNDLE"
 
 
 def _persist_ca_bundle(path: Path, bundle: Path) -> str:
-    """Record *bundle* as GIGA_CA_BUNDLE in *path* (atomic, 0600).
+    """Record *bundle* as the configured GigaChat CA bundle in *path* (0600).
 
-    Returns ``"preserved"`` when the existing value already points to a
-    loadable bundle (the user chose it explicitly), otherwise ``"recorded"``
-    after replacing a missing or unloadable value.
+    Reads both ``GIGA_CA_BUNDLE`` and ``FP_GIGA_CA_BUNDLE`` with the same
+    precedence as ``Settings``. Returns ``"preserved"`` when the existing
+    value already points to a loadable bundle (the user chose it explicitly),
+    otherwise ``"recorded"`` after replacing a missing or unloadable value.
+    The existing spelling (canonical or alias) is updated in place; a new line
+    uses the canonical ``GIGA_CA_BUNDLE`` name.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -488,10 +527,11 @@ def _persist_ca_bundle(path: Path, bundle: Path) -> str:
             f"({exc.strerror if isinstance(exc, OSError) else 'encoding error'}).",
             f"Add GIGA_CA_BUNDLE={bundle} to .env manually or fix its permissions.",
         ) from None
-    current = (_read_text_values(text).get("GIGA_CA_BUNDLE") or "").strip()
+    values = _read_text_values(text)
+    current = resolve_giga_env(values, "GIGA_CA_BUNDLE") or ""
     if current and _bundle_loads(Path(current).expanduser()):
         return "preserved"
-    updated = _set_values(text, {"GIGA_CA_BUNDLE": str(bundle)})
+    updated = _set_values(text, {_ca_bundle_env_key(values): str(bundle)})
     try:
         _write_private(path, updated)
     except OSError as exc:
@@ -858,8 +898,10 @@ def _run(args: argparse.Namespace) -> UpResult:
     )
     _print_env(env_plan)
 
-    raw = merged_env(cwd)
-    ca_pending = ca_needed(raw)
+    env_file = _read_dotenv(cwd / ".env")
+    process_env = dict(os.environ)
+    raw = {**env_file, **process_env}
+    ca_pending = ca_needed(process_env, env_file)
     origin, host, port = _resolve_target(args, raw)
     anonymous = _flag(raw.get("FP_ALLOW_ANONYMOUS"))
 
@@ -903,10 +945,10 @@ def _run(args: argparse.Namespace) -> UpResult:
     # 3. CA bundle ----------------------------------------------------------
     if ca_pending:
         print()
-        target = resolve_install_dir(env=raw, cwd=cwd)
+        target = resolve_install_dir(env=process_env, env_file=env_file, cwd=cwd)
         if not args.yes and not _confirm_ca_install(target):
             print("Skipping the GigaChat CA install (declined).")
-            print(f"CA bundle unchanged: {_ca_bundle_state(raw)}.")
+            print(f"CA bundle unchanged: {_ca_bundle_state(process_env, env_file)}.")
         else:
             try:
                 # `up` is repairing a missing/unloadable bundle, so replace any

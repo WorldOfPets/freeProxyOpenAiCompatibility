@@ -114,8 +114,10 @@ GIGA_TIMEOUT_SECONDS=120
 | `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента |
 
 Переменные используют собственное пространство `GIGA_*` без префикса `FP_`;
-написания `FP_GIGA_*` принимаются как псевдонимы. Достаточно либо
-`GIGA_AUTH_KEY`, либо пары `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`.
+написания `FP_GIGA_*` принимаются как псевдонимы везде, включая `freeproxy-up`,
+`freeproxy-status` и doctor. Если заданы оба имени, используется каноническое
+`GIGA_*`. Достаточно либо `GIGA_AUTH_KEY`, либо пары `GIGA_CLIENT_ID` +
+`GIGA_CLIENT_SECRET`.
 
 Если `GIGA_CA_BUNDLE` указывает на отсутствующий или нечитаемый файл, шлюз не
 падает и не выключает TLS молча: GigaChat-провайдер остаётся unhealthy, `/health`
