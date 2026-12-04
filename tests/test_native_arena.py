@@ -18,6 +18,7 @@ from freeproxy.native.arena import (
     DEFAULT_MODEL,
     MODELS,
     ArenaBrowserCompletion,
+    ArenaBrowserTransport,
     ArenaCatalog,
     ArenaModel,
     ArenaService,
@@ -31,6 +32,12 @@ from freeproxy.native.arena import (
 from freeproxy.native.common import NativeError
 
 from .conftest import completion, gateway, make_provider, make_settings
+from .test_native_qwen_cleanup import (
+    FakeBrowser,
+    FakeChromium,
+    FakeContext,
+    install_playwright,
+)
 
 ARENA_MODALITIES = {"auto", "chat", "webdev", "search", "image", "p2l", "video", "audio"}
 
@@ -123,6 +130,15 @@ class FakeTransport:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+class ExplodingTransport(FakeTransport):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    async def open_completion(self, prompt: str, model_id: str):
+        raise self.error
 
 
 def test_arena_parser_content_reasoning_and_finish():
@@ -398,6 +414,26 @@ async def test_arena_stream_empty_response_emits_error_event(tmp_path, lines):
 
 
 @pytest.mark.asyncio
+async def test_arena_stream_chat_closes_completion_when_client_disconnects(tmp_path):
+    service = ArenaService(_store(tmp_path), FakeTransport(), FakeCatalog())
+    completion = FakeCompletion()
+    stream = service.stream_chat(
+        {"model": "model-one", "messages": [{"role": "user", "content": "hi"}]},
+        completion,
+    )
+    try:
+        first = await anext(stream)
+        assert b'"role": "assistant"' in first
+        assert completion.closed is False
+
+        await stream.aclose()
+    finally:
+        await service.aclose()
+
+    assert completion.closed is True
+
+
+@pytest.mark.asyncio
 async def test_arena_open_stream_requires_catalog_for_public_names(tmp_path):
     service = ArenaService(_store(tmp_path), FakeTransport(), UnavailableCatalog())
     with pytest.raises(NativeError) as exc_info:
@@ -541,6 +577,28 @@ async def test_arena_unknown_model_returns_404(tmp_path):
     assert response.json()["error"]["code"] == "model_not_found"
 
 
+@pytest.mark.asyncio
+async def test_arena_app_hides_internal_error_details(tmp_path):
+    sentinel = "sentinel-auth-store-path"
+    app = create_arena_app(
+        _store(tmp_path),
+        transport=ExplodingTransport(RuntimeError(f"cannot read {sentinel}")),
+        catalog=FakeCatalog(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "model-one", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 502
+    payload = response.json()
+    assert payload["error"]["code"] == "native_error"
+    assert payload["error"]["message"] == "Native Arena error; check gateway logs"
+    assert sentinel not in response.text
+
+
 class FakeBrowserTransport:
     """Minimal transport used by ArenaBrowserCompletion unit tests."""
 
@@ -678,3 +736,47 @@ async def test_arena_models_endpoint(tmp_path):
         response = await client.get("/v1/models")
     assert response.status_code == 200
     assert response.json()["data"][0]["id"] == "model-one"
+
+
+@pytest.mark.asyncio
+async def test_arena_launch_args_disable_env_proxy(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    await transport._ensure_started()
+
+    assert chromium.launch_count == 1
+    assert "--no-proxy-server" in chromium.launch_kwargs[0]["args"]
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_fallback_launch_args_disable_env_proxy(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    chromium.launch_errors = [RuntimeError("channel unavailable")]
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    await transport._ensure_started()
+
+    assert chromium.launch_count == 2
+    assert "--no-proxy-server" in chromium.launch_kwargs[0]["args"]
+    assert "--no-proxy-server" in chromium.launch_kwargs[1]["args"]
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_persistent_launch_args_disable_env_proxy(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    chromium = FakeChromium()
+    chromium.persistent_context = FakeContext(FakeBrowser())
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path), profile_dir=profile)
+
+    await transport._ensure_started()
+
+    assert chromium.persistent_count == 1
+    assert "--no-proxy-server" in chromium.persistent_kwargs[0]["args"]
+    await transport.aclose()

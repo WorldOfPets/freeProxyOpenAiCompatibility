@@ -580,7 +580,10 @@ class ArenaBrowserTransport:
 
             try:
                 self._playwright = await async_playwright().start()
-                launch_args = ["--disable-blink-features=AutomationControlled"]
+                launch_args = [
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-proxy-server",
+                ]
 
                 if self.profile_dir is not None and self.profile_dir.is_dir():
                     try:
@@ -1009,10 +1012,10 @@ class ArenaService:
         parser = completion.parser
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
-        yield openai_chunk(response_id, created, model, {"role": "assistant"})
 
         failure: NativeError | None = None
         try:
+            yield openai_chunk(response_id, created, model, {"role": "assistant"})
             async for content_delta, reasoning_delta in completion.deltas():
                 if reasoning_delta:
                     yield openai_chunk(
@@ -1192,13 +1195,13 @@ def create_arena_app(
                     }
                 },
             )
-        except Exception as exc:
+        except Exception:
             logger.exception("native Arena error")
             return JSONResponse(
                 status_code=502,
                 content={
                     "error": {
-                        "message": f"Native Arena error: {exc}",
+                        "message": "Native Arena error; check gateway logs",
                         "type": "upstream_error",
                         "code": "native_error",
                         "param": None,
