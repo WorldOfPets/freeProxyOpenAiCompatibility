@@ -229,6 +229,14 @@ def _backup_path(target: Path) -> Path:
     return candidate
 
 
+def _discard_backup(backup: Path) -> None:
+    """Best-effort removal of a backup created in this run."""
+    with suppress(OSError, NotImplementedError):
+        backup.chmod(0o600)
+    with suppress(OSError):
+        backup.unlink()
+
+
 def _write_backup(target: Path) -> Path:
     """Copy ``target`` to a fresh ``.bak-*`` file without following symlinks.
 
@@ -251,17 +259,23 @@ def _write_backup(target: Path) -> Path:
                 if exc.errno in {errno.EEXIST, errno.ELOOP}:
                     continue
                 raise
+            sink = None
             try:
-                with (
-                    os.fdopen(source, "rb", closefd=False) as src,
-                    os.fdopen(descriptor, "wb") as sink,
-                ):
-                    shutil.copyfileobj(src, sink, _COPY_CHUNK)
-                    sink.flush()
-                    os.fsync(sink.fileno())
+                src = os.fdopen(source, "rb", closefd=False)
+                try:
+                    sink = os.fdopen(descriptor, "wb")
+                    with sink:
+                        shutil.copyfileobj(src, sink, _COPY_CHUNK)
+                        sink.flush()
+                        os.fsync(sink.fileno())
+                finally:
+                    src.close()
             except BaseException:
-                with suppress(OSError):
-                    backup.unlink()
+                if sink is None:
+                    # ``os.fdopen`` failed before taking ownership of the fd.
+                    with suppress(OSError):
+                        os.close(descriptor)
+                _discard_backup(backup)
                 raise
             with suppress(OSError, NotImplementedError):
                 os.utime(backup, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
@@ -307,6 +321,7 @@ def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
         )
 
     notes: list[str] = []
+    backup: Path | None = None
     try:
         payload = example.read_bytes()
         if target.exists():
@@ -316,6 +331,10 @@ def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
         # symlink at ``target`` and a failed write leaves no partial file.
         atomic_write_bytes(target, payload)
     except OSError as exc:
+        if backup is not None:
+            # The target is untouched, so this run's backup is redundant; a
+            # failed write must not accumulate one ``.bak-*`` per attempt.
+            _discard_backup(backup)
         raise OpenCodeError(
             f"cannot write {target} ({exc.strerror or type(exc).__name__}).",
             "Check the directory permissions, or copy examples/opencode.jsonc manually.",

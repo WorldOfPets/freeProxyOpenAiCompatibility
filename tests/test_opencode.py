@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -61,6 +62,14 @@ def _example(tmp_path: Path) -> Path:
     path.parent.mkdir(parents=True)
     path.write_text(EXAMPLE_TEXT, encoding="utf-8")
     return path
+
+
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    """Create a symlink, or skip when the platform requires extra privileges."""
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symlink in this environment: {exc}")
 
 
 def _fake_exec(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
@@ -305,7 +314,7 @@ def test_force_refuses_symlink_and_keeps_victim(
     project.mkdir()
     victim = tmp_path / "victim.txt"
     victim.write_text("outside the project", encoding="utf-8")
-    (project / "opencode.jsonc").symlink_to(victim)
+    _symlink_or_skip(project / "opencode.jsonc", victim)
 
     with pytest.raises(opencode.OpenCodeError) as excinfo:
         opencode.ensure_config(force=True, cwd=project)
@@ -324,7 +333,7 @@ def test_force_refuses_broken_symlink(tmp_path: Path, monkeypatch: pytest.Monkey
     _prepare(tmp_path, monkeypatch)
     project = tmp_path / "project"
     project.mkdir()
-    (project / "opencode.jsonc").symlink_to(tmp_path / "missing.txt")
+    _symlink_or_skip(project / "opencode.jsonc", tmp_path / "missing.txt")
 
     with pytest.raises(opencode.OpenCodeError, match="symlink"):
         opencode.ensure_config(force=True, cwd=project)
@@ -402,7 +411,7 @@ def test_backup_skips_dangling_symlink_name(
     project = _force_project(tmp_path, monkeypatch)
     victim = tmp_path / "victim.txt"
     planted = project / "opencode.jsonc.bak-20240101-000000"
-    planted.symlink_to(victim)
+    _symlink_or_skip(planted, victim)
 
     notes = opencode.ensure_config(force=True, cwd=project)
 
@@ -435,7 +444,7 @@ def test_write_backup_refuses_symlinked_source(tmp_path: Path) -> None:
     victim = tmp_path / "victim.txt"
     victim.write_text("outside the project", encoding="utf-8")
     target = tmp_path / "opencode.jsonc"
-    target.symlink_to(victim)
+    _symlink_or_skip(target, victim)
 
     with pytest.raises(OSError):
         opencode._write_backup(target)
@@ -444,6 +453,7 @@ def test_write_backup_refuses_symlinked_source(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("opencode.jsonc.bak-*"))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not meaningful on Windows")
 def test_write_backup_streams_regular_file_and_keeps_mode(tmp_path: Path) -> None:
     target = tmp_path / "opencode.jsonc"
     target.write_text("old config", encoding="utf-8")
@@ -453,6 +463,78 @@ def test_write_backup_streams_regular_file_and_keeps_mode(tmp_path: Path) -> Non
 
     assert backup.read_text(encoding="utf-8") == "old config"
     assert backup.stat().st_mode & 0o777 == 0o600
+
+
+def test_force_replaces_read_only_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    example = _example(tmp_path)
+    monkeypatch.setattr(opencode, "_example_path", lambda: example)
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "opencode.jsonc"
+    target.write_text("old config", encoding="utf-8")
+    target.chmod(0o444)
+    try:
+        opencode.ensure_config(force=True, cwd=project)
+
+        assert target.read_text(encoding="utf-8") == EXAMPLE_TEXT
+        backups = list(project.glob("opencode.jsonc.bak-*"))
+        assert len(backups) == 1
+        assert backups[0].read_text(encoding="utf-8") == "old config"
+        assert not list(project.glob(".*.tmp"))
+        if os.name != "nt":
+            # The swap keeps the previous (read-only) mode on POSIX.
+            assert stat.S_IMODE(target.stat().st_mode) == 0o444
+    finally:
+        # Leave nothing read-only behind for tmp-dir cleanup (Windows).
+        target.chmod(0o600)
+        for backup in project.glob("opencode.jsonc.bak-*"):
+            backup.chmod(0o600)
+
+
+def test_force_write_failure_leaves_no_temp_or_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    example = _example(tmp_path)
+    monkeypatch.setattr(opencode, "_example_path", lambda: example)
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "opencode.jsonc"
+    target.write_text("old config", encoding="utf-8")
+
+    def refuse_replace(*args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Access is denied")
+
+    # Simulates the Windows read-only destination failure of ``os.replace``.
+    monkeypatch.setattr(opencode.os, "replace", refuse_replace)
+
+    with pytest.raises(opencode.OpenCodeError) as excinfo:
+        opencode.ensure_config(force=True, cwd=project)
+
+    assert "cannot write" in excinfo.value.message
+    assert target.read_text(encoding="utf-8") == "old config"
+    assert not list(project.glob("opencode.jsonc.bak-*"))
+    assert not list(project.glob(".*.tmp"))
+
+
+def test_write_backup_cleans_up_when_sink_open_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "opencode.jsonc"
+    target.write_text("old config", encoding="utf-8")
+    real_fdopen = os.fdopen
+
+    def flaky_fdopen(fd: int, mode: str = "r", *args: object, **kwargs: object):
+        if "w" in mode:
+            raise OSError("cannot open backup sink")
+        return real_fdopen(fd, mode, *args, **kwargs)
+
+    monkeypatch.setattr(opencode.os, "fdopen", flaky_fdopen)
+
+    with pytest.raises(OSError):
+        opencode._write_backup(target)
+
+    assert target.read_text(encoding="utf-8") == "old config"
+    assert not list(tmp_path.glob("opencode.jsonc.bak-*"))
 
 
 # ---------------------------------------------------------------------------
