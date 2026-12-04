@@ -16,7 +16,7 @@ import pytest
 from freeproxy.auth import audit, fslinks, vault
 from freeproxy.auth import cli as auth_cli
 from freeproxy.auth.paths import AuthPaths
-from freeproxy.auth.store import TokenStore, secure_write
+from freeproxy.auth.store import AuthStoreError, TokenStore, secure_write
 from freeproxy.auth.vault import VaultAuthError, VaultError
 
 PASSPHRASE = "correct horse battery staple"
@@ -1113,6 +1113,33 @@ def test_audit_writes_when_only_a_higher_ancestor_is_a_link(tmp_path):
 
     assert ok is True
     assert (real / "inner" / "audit.log").is_file()
+
+
+@pytest.mark.parametrize("kind", ("symlink", "junction"))
+def test_token_store_refuses_to_write_through_link_like_secrets_dir(tmp_path, kind):
+    external = tmp_path / "external"
+    external.mkdir()
+    secrets = tmp_path / "secrets"
+    _redirect_dir_or_skip(secrets, external, kind)
+    store = TokenStore(secrets / "tokens.json")
+
+    with pytest.raises(AuthStoreError, match="symlink or junction"):
+        store.save({"providers": {"qwen": {"token": "qwen-token-secret"}}})
+
+    assert list(external.iterdir()) == []
+    assert not (external / "tokens.json").exists()
+
+
+def test_token_store_writes_into_a_plain_secrets_dir(tmp_path):
+    store = TokenStore(tmp_path / "secrets" / "tokens.json")
+
+    store.save({"providers": {"glm": {"token": "glm-token-secret"}}})
+
+    written = tmp_path / "secrets" / "tokens.json"
+    assert written.is_file()
+    payload = json.loads(written.read_text(encoding="utf-8"))
+    assert payload["providers"]["glm"]["token"] == "glm-token-secret"
+    assert TokenStore(written).provider("glm")["token"] == "glm-token-secret"
 
 
 def test_zip_write_value_error_is_vault_error(tmp_path, monkeypatch):

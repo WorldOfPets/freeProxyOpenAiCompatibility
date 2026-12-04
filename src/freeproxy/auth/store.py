@@ -8,7 +8,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from .fslinks import chmod_no_follow
+from .fslinks import chmod_no_follow, is_link_like
 from .paths import is_secrets_root
 
 _STORE_VERSION = 1
@@ -35,6 +35,8 @@ def decode_jwt_expiry(token: str) -> int | None:
 
 
 def secure_write(path: Path, text: str, *, mode: int = 0o600) -> None:
+    if is_link_like(path.parent):
+        raise AuthStoreError(f"refusing to write {path}: {path.parent} is a symlink or junction")
     existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
     if not existed or is_secrets_root(path.parent):
