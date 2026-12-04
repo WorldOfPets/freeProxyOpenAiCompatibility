@@ -6,7 +6,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
-from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path
+from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path_layers
 
 _PROVIDERS = ("deepseek", "qwen", "glm", "arena")
 
@@ -23,13 +23,18 @@ def is_secrets_root(path: Path) -> bool:
         return False
 
 
-def _env() -> dict[str, str]:
+def _dotenv_values() -> dict[str, str]:
     values: dict[str, str] = {}
     env_path = Path(".env")
     if env_path.is_file():
         for key, value in dotenv_values(env_path).items():
             if value is not None:
                 values[str(key)] = str(value)
+    return values
+
+
+def _env() -> dict[str, str]:
+    values = _dotenv_values()
     values.update(os.environ)
     return values
 
@@ -45,6 +50,16 @@ def _first_env(env: dict[str, str], *names: str) -> str | None:
 def auth_env() -> dict[str, str]:
     """Return ``.env`` values overlaid with the process environment."""
     return _env()
+
+
+def _explicit_store_path(store: str | Path) -> Path:
+    """Validate an explicit store override instead of silently using a path."""
+    if isinstance(store, str):
+        stripped = store.strip()
+        if not stripped:
+            raise ValueError("auth store path must not be blank")
+        return Path(stripped)
+    return Path(store)
 
 
 @dataclass(frozen=True)
@@ -74,9 +89,15 @@ class AuthPaths:
         playwright_browsers_path: str | None = None,
         timeout_seconds: int | None = None,
     ) -> AuthPaths:
-        env = _env()
+        dotenv = _dotenv_values()
+        env = {**dotenv, **os.environ}
+        store_path = (
+            resolve_auth_store_path_layers(dotenv, os.environ)
+            if store is None
+            else _explicit_store_path(store)
+        )
         return cls(
-            store=Path(store) if store else resolve_auth_store_path(env),
+            store=store_path,
             browser_dir=Path(env.get("FP_AUTH_BROWSER_DIR", "secrets/browser")),
             deepseek_repo=Path(deepseek_repo or env.get("FP_DEEPSEEK_REPO", "../FreeDeepseekAPI")),
             qwen_repo=Path(qwen_repo or env.get("FP_QWEN_REPO", "../FreeQwenApi")),

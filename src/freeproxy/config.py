@@ -70,17 +70,35 @@ _TRUE_VALUES = {"1", "true", "yes", "on"}
 _BOOL_TRUE_VALUES = _TRUE_VALUES | {"t", "y"}
 
 
+def resolve_auth_store_path_layers(
+    dotenv_values: Mapping[str, str] | None = None,
+    process_env: Mapping[str, str] | None = None,
+    default: Path = DEFAULT_AUTH_STORE_PATH,
+) -> Path:
+    """Resolve the token store path with pydantic-settings layer precedence.
+
+    The process environment wins over ``.env``. Inside one source the canonical
+    ``FP_AUTH_STORE_PATH`` wins over the legacy ``FP_AUTH_STORE`` alias. A name
+    that is present but blank/whitespace means "use the default" and must not
+    fall through to a lower-precedence source. Lookups are case-insensitive to
+    match pydantic-settings.
+    """
+    for layer in (process_env or {}, dotenv_values or {}):
+        for name in AUTH_STORE_ENV_NAMES:
+            value = env_value(layer, name)
+            if value is not None:
+                stripped = value.strip()
+                return Path(stripped) if stripped else default
+    return default
+
+
 def resolve_auth_store_path(
     env: Mapping[str, str] | None = None,
     default: Path = DEFAULT_AUTH_STORE_PATH,
 ) -> Path:
-    """Resolve the token store path, preferring the canonical env name."""
+    """Resolve the token store path from one already-merged env mapping."""
     source = os.environ if env is None else env
-    for name in AUTH_STORE_ENV_NAMES:
-        value = source.get(name)
-        if value:
-            return Path(value)
-    return default
+    return resolve_auth_store_path_layers(process_env=source, default=default)
 
 
 def is_safe_model_id(value: str) -> bool:
@@ -424,6 +442,16 @@ class Settings(BaseSettings):
     cors_origins: str = ""
     log_level: str = "INFO"
     log_format: Literal["json", "text"] = "json"
+
+    @field_validator("auth_store_path", mode="before")
+    @classmethod
+    def _blank_auth_store_path(cls, value: object) -> object:
+        # Pydantic parses an empty string as ``Path('.')``; treat a blank
+        # override as "use the documented default" instead of the CWD.
+        if isinstance(value, str):
+            stripped = value.strip()
+            return Path(stripped) if stripped else DEFAULT_AUTH_STORE_PATH
+        return value
 
     @field_validator("log_level")
     @classmethod

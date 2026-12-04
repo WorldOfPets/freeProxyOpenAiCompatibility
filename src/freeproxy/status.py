@@ -29,7 +29,7 @@ from .config import (
     Settings,
     is_placeholder_key,
     load_proxy_config,
-    resolve_auth_store_path,
+    resolve_auth_store_path_layers,
 )
 
 DEFAULT_HOST = "127.0.0.1"
@@ -482,7 +482,13 @@ def _aliases_payload(config: ProxyConfig | None) -> list[dict[str, Any]]:
 
 
 def _auth_payload(cwd: Path, settings: Settings | None, raw: dict[str, str]) -> dict[str, Any]:
-    store_path = settings.auth_store_path if settings is not None else resolve_auth_store_path(raw)
+    if settings is not None:
+        store_path = settings.auth_store_path
+    else:
+        # Settings validation failed, but the store path still needs the same
+        # layer precedence: process env over .env, canonical alias first.
+        dotenv, _ = _dotenv(cwd / ".env")
+        store_path = resolve_auth_store_path_layers(dotenv, os.environ)
     store = TokenStore(_resolve_path(cwd, store_path))
     providers: dict[str, dict[str, Any]] = {}
     error: str | None = None

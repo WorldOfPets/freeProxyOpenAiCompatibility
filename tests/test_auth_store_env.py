@@ -5,8 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from freeproxy import doctor, status
+from freeproxy.auth import cli as auth_cli
 from freeproxy.auth.paths import AuthPaths
-from freeproxy.config import AUTH_STORE_ENV_NAMES, Settings
+from freeproxy.config import AUTH_STORE_ENV_NAMES, Settings, resolve_auth_store_path
 
 DEFAULT_STORE = Path("secrets/tokens.json")
 
@@ -21,13 +23,29 @@ def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
     yield
 
 
+TEST_KEY = "test-key-0123456789abcdef"
+
+
 def _settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "_env_file": None,
-        "api_keys": "test-key-0123456789abcdef",
+        "api_keys": TEST_KEY,
     }
     values.update(overrides)
     return Settings(**values)
+
+
+def _settings_from_cwd(**overrides: object) -> Settings:
+    """Load ``.env`` from the (temporary) working directory like the gateway."""
+    values: dict[str, object] = {"api_keys": TEST_KEY}
+    values.update(overrides)
+    return Settings(**values)
+
+
+def _assert_paths_agree(expected: Path) -> None:
+    settings_path = _settings_from_cwd().auth_store_path
+    cli_path = AuthPaths.from_env().store
+    assert settings_path == cli_path == expected
 
 
 def test_settings_auth_store_path_defaults_when_unset() -> None:
@@ -94,3 +112,179 @@ def test_cli_auth_paths_explicit_store_beats_env(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("FP_AUTH_STORE", "legacy/tokens.json")
     monkeypatch.setenv("FP_AUTH_STORE_PATH", "canonical/tokens.json")
     assert AuthPaths.from_env(store="explicit.json").store == Path("explicit.json")
+
+
+def test_blank_dotenv_canonical_uses_default(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=\n", encoding="utf-8")
+    _assert_paths_agree(DEFAULT_STORE)
+
+
+def test_dotenv_canonical_defers_to_process_env_legacy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=dotenv-canonical.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "env-legacy.json")
+    _assert_paths_agree(Path("env-legacy.json"))
+
+
+def test_canonical_wins_within_dotenv_source(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "FP_AUTH_STORE=dotenv-legacy.json\nFP_AUTH_STORE_PATH=dotenv-canonical.json\n",
+        encoding="utf-8",
+    )
+    _assert_paths_agree(Path("dotenv-canonical.json"))
+
+
+def test_canonical_wins_within_process_env_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FP_AUTH_STORE", "env-legacy.json")
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", "env-canonical.json")
+    _assert_paths_agree(Path("env-canonical.json"))
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_blank_process_env_stops_dotenv_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    blank: str,
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=dotenv-canonical.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", blank)
+    _assert_paths_agree(DEFAULT_STORE)
+
+
+def test_blank_process_legacy_stops_dotenv_canonical(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=dotenv-canonical.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "")
+    _assert_paths_agree(DEFAULT_STORE)
+
+
+def test_explicit_store_argument_beats_layered_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE=dotenv-legacy.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", "env-canonical.json")
+    assert AuthPaths.from_env(store="explicit.json").store == Path("explicit.json")
+
+
+@pytest.mark.parametrize("name", ["fp_auth_store_path", "Fp_Auth_Store_Path"])
+def test_case_insensitive_process_env(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    monkeypatch.setenv(name, "env-canonical.json")
+    _assert_paths_agree(Path("env-canonical.json"))
+
+
+def test_case_insensitive_dotenv_key(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("fp_auth_store_path=dotenv-canonical.json\n", encoding="utf-8")
+    _assert_paths_agree(Path("dotenv-canonical.json"))
+
+
+def _write_invalid_settings_env(tmp_path: Path, store_lines: str) -> None:
+    (tmp_path / ".env").write_text(
+        "FP_API_KEYS=\nFP_ALLOW_ANONYMOUS=false\n" + store_lines,
+        encoding="utf-8",
+    )
+
+
+def _status_store(tmp_path: Path) -> Path:
+    payload = status.collect(include_network=False, cwd=tmp_path)
+    assert payload["settings"]["error"] is not None
+    return Path(payload["auth"]["store"])
+
+
+def _doctor_store(tmp_path: Path) -> Path:
+    findings = doctor.run_checks(include_network=False, cwd=tmp_path)
+    messages = [item.message for item in findings if item.check == "auth-store"]
+    assert messages, "doctor did not report an auth-store finding"
+    prefix = "Auth store not found: "
+    assert messages[0].startswith(prefix)
+    return Path(messages[0][len(prefix) :].removesuffix("."))
+
+
+def test_invalid_settings_fall_back_to_process_legacy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_invalid_settings_env(tmp_path, "FP_AUTH_STORE_PATH=dotenv-canonical.json\n")
+    monkeypatch.setenv("FP_AUTH_STORE", "env-legacy.json")
+    expected = tmp_path / "env-legacy.json"
+    assert _status_store(tmp_path) == expected
+    assert _doctor_store(tmp_path) == expected
+
+
+def test_invalid_settings_fall_back_to_process_canonical(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_invalid_settings_env(tmp_path, "FP_AUTH_STORE=dotenv-legacy.json\n")
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", "env-canonical.json")
+    expected = tmp_path / "env-canonical.json"
+    assert _status_store(tmp_path) == expected
+    assert _doctor_store(tmp_path) == expected
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_invalid_settings_blank_process_env_stops_dotenv_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    blank: str,
+) -> None:
+    _write_invalid_settings_env(tmp_path, "FP_AUTH_STORE=dotenv-legacy.json\n")
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", blank)
+    expected = tmp_path / DEFAULT_STORE
+    assert _status_store(tmp_path) == expected
+    assert _doctor_store(tmp_path) == expected
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_cli_auth_paths_blank_explicit_store_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    blank: str,
+) -> None:
+    monkeypatch.setenv("FP_AUTH_STORE", "legacy/tokens.json")
+    with pytest.raises(ValueError, match="blank"):
+        AuthPaths.from_env(store=blank)
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_auth_cli_blank_store_exits_cleanly(
+    blank: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        auth_cli.main(["--store", blank, "status"])
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "ERROR: cannot resolve auth paths:" in captured.err
+    assert "store" in captured.err.lower() or "path" in captured.err.lower()
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, DEFAULT_STORE),
+        ({"FP_AUTH_STORE": "legacy.json"}, Path("legacy.json")),
+        ({"FP_AUTH_STORE_PATH": "canonical.json"}, Path("canonical.json")),
+        (
+            {"FP_AUTH_STORE": "legacy.json", "FP_AUTH_STORE_PATH": "canonical.json"},
+            Path("canonical.json"),
+        ),
+        (
+            {"FP_AUTH_STORE": "legacy.json", "FP_AUTH_STORE_PATH": ""},
+            DEFAULT_STORE,
+        ),
+        ({"fp_auth_store_path": "canonical.json"}, Path("canonical.json")),
+    ],
+)
+def test_single_mapping_resolver_precedence(
+    env: dict[str, str],
+    expected: Path,
+) -> None:
+    assert resolve_auth_store_path(env) == expected
