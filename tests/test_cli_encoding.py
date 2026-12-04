@@ -9,6 +9,7 @@ upstream is contacted: the only network traffic is a loopback test server for
 from __future__ import annotations
 
 import codecs
+import io
 import json
 import os
 import subprocess
@@ -21,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from freeproxy.cli_io import make_output_robust
+from freeproxy.cli_io import json_dumps, make_output_robust
 from tests.test_doctor import TEST_CA_PEM
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -153,6 +154,25 @@ class _RecordingStream:
         self.errors = errors
 
 
+class _RaisingReconfigureStream:
+    encoding = "cp1252"
+    errors = "strict"
+
+    def reconfigure(self, *, errors: str) -> None:
+        raise TypeError("this reconfigure does not accept errors=")
+
+
+class _NonCallableReconfigureStream:
+    encoding = "cp1252"
+    errors = "strict"
+    reconfigure = None
+
+
+def _text_stream(encoding: str, errors: str = "strict") -> tuple[io.TextIOWrapper, io.BytesIO]:
+    raw = io.BytesIO()
+    return io.TextIOWrapper(raw, encoding=encoding, errors=errors), raw
+
+
 @pytest.mark.parametrize("encoding", ["utf-8", "utf_8", "utf-16", "utf-32", "utf-8-sig"])
 def test_make_output_robust_leaves_utf_streams_untouched(
     encoding: str,
@@ -184,9 +204,105 @@ def test_make_output_robust_guards_non_utf_streams(
     make_output_robust()
 
     assert stdout.errors == "replace"
-    assert stderr.errors == "replace"
+    assert stderr.errors == "backslashreplace"
     assert stdout.reconfigured is True
     assert stderr.reconfigured is True
+
+
+def test_make_output_robust_replaces_on_cp1252_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout, raw = _text_stream("cp1252")
+    stderr = _RecordingStream("utf-8")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    make_output_robust()
+    stdout.write("Привет")
+    stdout.flush()
+
+    assert stdout.errors == "replace"
+    written = raw.getvalue().decode("cp1252")
+    assert written == "?" * len("Привет")
+    assert not any("\u0400" <= char <= "\u04ff" for char in written)
+
+
+def test_make_output_robust_escapes_on_cp1252_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout = _RecordingStream("utf-8")
+    stderr, raw = _text_stream("cp1252")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    make_output_robust()
+    stderr.write("Привет")
+    stderr.flush()
+
+    assert stderr.errors == "backslashreplace"
+    written = raw.getvalue().decode("cp1252")
+    expected = "".join(f"\\u{ord(char):04x}" for char in "Привет")
+    assert written == expected
+    assert "\\u04" in written.lower()
+    assert "Привет" not in written
+
+
+@pytest.mark.parametrize("errors", ["ignore", "backslashreplace", "surrogateescape"])
+def test_make_output_robust_leaves_tolerant_streams_alone(
+    errors: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout = _RecordingStream("cp1252", errors=errors)
+    stderr = _RecordingStream("cp1252", errors=errors)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    make_output_robust()
+
+    assert stdout.errors == errors
+    assert stderr.errors == errors
+    assert stdout.reconfigured is False
+    assert stderr.reconfigured is False
+
+
+def test_make_output_robust_swallows_reconfigure_type_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout = _RaisingReconfigureStream()
+    stderr = _RecordingStream("cp1252")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    make_output_robust()
+
+    assert stderr.reconfigured is True
+    assert stderr.errors == "backslashreplace"
+
+
+def test_make_output_robust_skips_non_callable_reconfigure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout = _NonCallableReconfigureStream()
+    stderr = _RecordingStream("utf-8")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    make_output_robust()
+
+    assert stdout.errors == "strict"
+    assert stderr.reconfigured is False
+
+
+def test_json_dumps_is_ascii_and_roundtrips_cyrillic() -> None:
+    payload = {
+        "providers": [{"id": "провайдер", "name": "Провайдер", "models": ["модель-тест"]}],
+        "path": r"C:\каталог\сертификат.pem",
+    }
+
+    dumped = json_dumps(payload, indent=2, sort_keys=True)
+
+    assert dumped.isascii()
+    assert json.loads(dumped) == payload
 
 
 def test_models_human_output_is_cp1252_safe(tmp_path: Path) -> None:

@@ -29,22 +29,26 @@ def make_output_robust() -> None:
     """Make non-UTF streams tolerate characters their codec cannot encode.
 
     UTF streams are left completely untouched. For every other declared
-    encoding, unrepresentable characters degrade to ``?`` instead of aborting
-    the command. Streams without an encoding or without ``reconfigure`` are
-    skipped.
+    encoding, unrepresentable characters degrade instead of aborting the
+    command: ``?`` on stdout (human-readable output) and a ``\\uXXXX`` escape on
+    stderr (diagnostics keep the original code points). Streams whose ``errors``
+    is not ``"strict"`` are already tolerant and are skipped, as are streams
+    without an encoding or without a callable ``reconfigure``.
     """
 
-    for stream in (sys.stdout, sys.stderr):
+    for stream, fallback in ((sys.stdout, "replace"), (sys.stderr, "backslashreplace")):
         encoding = getattr(stream, "encoding", None)
         if not isinstance(encoding, str) or not encoding:
             continue
         if _is_utf_encoding(encoding):
             continue
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
+        if getattr(stream, "errors", None) != "strict":
             continue
-        with contextlib.suppress(OSError, ValueError):
-            reconfigure(errors="replace")
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            reconfigure(errors=fallback)
 
 
 def json_dumps(value: Any, /, **kwargs: Any) -> str:
