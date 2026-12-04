@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import errno
+import json
+import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from freeproxy.auth import cleanup
+from freeproxy.auth import cleanup, vault
 from freeproxy.auth import cli as auth_cli
 from freeproxy.auth.cleanup import (
     execute,
@@ -56,6 +59,41 @@ def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
+def _symlink_dir_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a directory symlink here: {exc}")
+
+
+def _junction_dir_or_skip(link: Path, target: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("directory junctions are Windows-only")
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        pytest.skip(f"cannot create a directory junction here: {detail}")
+
+
+def _redirect_dir_or_skip(link: Path, target: Path, kind: str) -> None:
+    if kind == "junction":
+        _junction_dir_or_skip(link, target)
+    else:
+        _symlink_dir_or_skip(link, target)
+
+
+def _audit_records(paths: AuthPaths) -> list[dict]:
+    path = paths.secrets_dir / "audit.log"
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
 def _write_env(path: Path, ca_bundle: Path | None = None) -> str:
     body = "\n".join(
         [
@@ -66,6 +104,22 @@ def _write_env(path: Path, ca_bundle: Path | None = None) -> str:
             "GIGA_CA_BUNDLE="
             + (str(ca_bundle) if ca_bundle is not None else "secrets/certs/giga-ca-bundle.pem"),
             "OTHER_SETTING=keep-me",
+            "FP_KEY=client-key",
+        ]
+    )
+    path.write_text(body + "\n", encoding="utf-8")
+    return body + "\n"
+
+
+def _write_env_with_vault_passphrase(path: Path, passphrase: str = "vault-passphrase-value") -> str:
+    body = "\n".join(
+        [
+            "GIGA_AUTH_KEY=giga-auth-secret",
+            "GIGA_CLIENT_ID=giga-client-id",
+            "GIGA_CLIENT_SECRET=giga-client-secret",
+            "GIGA_SCOPE=GIGACHAT_API_PERS",
+            f"FP_AUTH_PASSPHRASE={passphrase}",
+            "KEEP_ME=keep-me",
             "FP_KEY=client-key",
         ]
     )
@@ -137,6 +191,85 @@ def test_clear_giga_env_keeps_ca_and_unrelated_lines(tmp_path):
     assert _mode(backups[0]) == 0o600
     assert "giga-auth-secret" not in render_plan(cleanup_plan)
     assert "giga-auth-secret" not in render_outcome(outcome)
+
+
+def test_clear_all_removes_vault_passphrase_and_keeps_other_env(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    _write_env_with_vault_passphrase(env_file)
+    passphrase = "vault-passphrase-value"
+
+    cleanup_plan = plan(paths=paths, provider="all", env_file=env_file)
+    assert "FP_AUTH_PASSPHRASE" in cleanup_plan.env_keys
+    rendered_plan = render_plan(cleanup_plan)
+    assert "FP_AUTH_PASSPHRASE" in rendered_plan
+    assert passphrase not in rendered_plan
+
+    outcome = execute(cleanup_plan)
+    text = env_file.read_text(encoding="utf-8")
+    assert "FP_AUTH_PASSPHRASE=" not in text
+    assert "GIGA_AUTH_KEY=" not in text
+    assert "GIGA_CLIENT_ID=" not in text
+    assert "GIGA_CLIENT_SECRET=" not in text
+    assert "GIGA_SCOPE=GIGACHAT_API_PERS" in text
+    assert "KEEP_ME=keep-me" in text
+    assert "FP_KEY=client-key" in text
+    assert passphrase not in render_outcome(outcome)
+
+
+def test_clear_single_provider_keeps_vault_passphrase(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    _write_env_with_vault_passphrase(env_file)
+
+    execute(plan(paths=paths, provider="qwen", env_file=env_file))
+    assert "FP_AUTH_PASSPHRASE=vault-passphrase-value" in env_file.read_text(encoding="utf-8")
+
+    execute(plan(paths=paths, provider="giga", env_file=env_file))
+    text = env_file.read_text(encoding="utf-8")
+    assert "FP_AUTH_PASSPHRASE=vault-passphrase-value" in text
+    assert "GIGA_AUTH_KEY=" not in text
+    assert "KEEP_ME=keep-me" in text
+
+
+def test_clear_all_dry_run_reports_vault_passphrase_without_changing_env(tmp_path):
+    paths = _paths(tmp_path)
+    env_file = tmp_path / ".env"
+    original = _write_env_with_vault_passphrase(env_file)
+
+    cleanup_plan = plan(paths=paths, provider="all", env_file=env_file, dry_run=True)
+    assert "FP_AUTH_PASSPHRASE" in render_plan(cleanup_plan)
+
+    outcome = execute(cleanup_plan)
+    assert env_file.read_text(encoding="utf-8") == original
+    rendered = render_outcome(outcome)
+    assert "FP_AUTH_PASSPHRASE" in rendered
+    assert "vault-passphrase-value" not in rendered
+    assert "Would remove" in rendered
+
+
+def test_cli_clear_all_audit_hides_vault_passphrase(tmp_path, monkeypatch, capsys):
+    paths = _paths(tmp_path)
+    args = _cli_paths(monkeypatch, paths)
+    env_file = Path(".env")
+    with env_file.open("a", encoding="utf-8") as handle:
+        handle.write("FP_AUTH_PASSPHRASE=vault-passphrase-value\nKEEP_ME=keep-me\n")
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "all", "--yes"])
+    assert exc.value.code == 0
+
+    text = env_file.read_text(encoding="utf-8")
+    assert "FP_AUTH_PASSPHRASE=" not in text
+    assert "GIGA_AUTH_KEY=" not in text
+    assert "KEEP_ME=keep-me" in text
+    assert "FP_KEY=keep" in text
+
+    captured = capsys.readouterr()
+    audit_text = (paths.secrets_dir / "audit.log").read_text(encoding="utf-8")
+    assert "vault-passphrase-value" not in captured.out
+    assert "vault-passphrase-value" not in captured.err
+    assert "vault-passphrase-value" not in audit_text
 
 
 def test_clear_giga_include_ca_deletes_only_bundle(tmp_path):
@@ -375,3 +508,412 @@ def test_absent_store_entries_are_not_reported_as_missing_file(tmp_path):
 
     assert paths.store.is_file()
     assert paths.store not in outcome.missing
+
+
+def test_cli_clear_writes_audit_log_without_token_values(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    profile = paths.browser_profile("qwen")
+    profile.mkdir(parents=True)
+    (profile / "Cookies").write_text("cookie-data", encoding="utf-8")
+    args = _cli_paths(monkeypatch, paths)
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen", "--yes"])
+    assert exc.value.code == 0
+
+    records = _audit_records(paths)
+    assert len(records) == 1
+    record = records[0]
+    assert record["action"] == "clear"
+    assert record["providers"] == ["qwen"]
+    assert record["dry_run"] is False
+    assert record["outcome"] == "ok"
+    assert any("tokens.json" in item for item in record["paths"])
+    assert any("browser" in item for item in record["paths"])
+    serialized = json.dumps(record)
+    for value in SECRETS.values():
+        assert value not in serialized
+
+
+def test_cli_clear_dry_run_is_audited_and_changes_nothing(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    args = _cli_paths(monkeypatch, paths)
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen", "--dry-run"])
+    assert exc.value.code == 0
+
+    assert TokenStore(paths.store).provider("qwen") is not None
+    record = _audit_records(paths)[-1]
+    assert record["action"] == "clear"
+    assert record["dry_run"] is True
+    assert record["outcome"] == "dry-run"
+    assert record["paths"]
+    for value in SECRETS.values():
+        assert value not in json.dumps(record)
+
+
+def test_cli_clear_cancel_is_audited(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    args = _cli_paths(monkeypatch, paths)
+    monkeypatch.setattr(auth_cli, "_read_line", lambda: "no")
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen"])
+    assert exc.value.code == 0
+
+    assert TokenStore(paths.store).provider("qwen") is not None
+    record = _audit_records(paths)[-1]
+    assert record["action"] == "clear"
+    assert record["dry_run"] is False
+    assert record["outcome"] == "cancelled"
+    for value in SECRETS.values():
+        assert value not in json.dumps(record)
+
+
+def test_cli_clear_survives_audit_write_failure(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    args = _cli_paths(monkeypatch, paths)
+    monkeypatch.setattr(auth_cli, "append_audit", lambda *args, **kwargs: False)
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen", "--yes"])
+    assert exc.value.code == 0
+    assert TokenStore(paths.store).provider("qwen") is None
+    assert not (paths.secrets_dir / "audit.log").exists()
+
+
+def test_clear_all_keeps_store_backup_on_error(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    env_file = tmp_path / ".env"
+    env_file.write_text("GIGA_AUTH_KEY=secret\n", encoding="utf-8")
+    cleanup_plan = plan(paths=paths, provider="all", env_file=env_file)
+
+    def _fail(cleanup_plan, outcome):
+        outcome.errors.append("simulated env failure")
+
+    monkeypatch.setattr(cleanup, "_execute_env", _fail)
+    outcome = execute(cleanup_plan)
+
+    assert outcome.errors
+    assert outcome.backups
+    assert all(backup.exists() for backup in outcome.backups)
+
+
+def test_clear_all_keeps_backups_when_profile_is_busy(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    profile = paths.browser_profile("qwen")
+    profile.mkdir(parents=True)
+    (profile / "marker").write_text("locked", encoding="utf-8")
+
+    def _locked(path, *args, **kwargs):
+        raise OSError(errno.EBUSY, "Device or resource busy", str(path))
+
+    monkeypatch.setattr(cleanup.shutil, "rmtree", _locked)
+    outcome = execute(plan(paths=paths, provider="all"))
+
+    assert outcome.errors == []
+    assert outcome.warnings
+    assert outcome.backups
+    assert all(backup.exists() for backup in outcome.backups)
+
+
+@pytest.mark.parametrize("kind", ("symlink", "junction"))
+def test_clear_refuses_external_profile_through_link_like_root(tmp_path, kind):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    external = tmp_path / "external-browser"
+    profile = external / "qwen"
+    profile.mkdir(parents=True)
+    (profile / "marker").write_text("outside", encoding="utf-8")
+    _redirect_dir_or_skip(paths.browser_dir, external, kind)
+
+    cleanup_plan = plan(paths=paths, provider="qwen")
+    outcome = execute(cleanup_plan)
+
+    assert any("symlink or junction" in error for error in outcome.errors)
+    assert profile.is_dir()
+    assert (profile / "marker").read_text(encoding="utf-8") == "outside"
+
+
+def test_clear_skips_symlinked_upstream_env(tmp_path):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("glm",))
+    outside = tmp_path / "outside.env"
+    outside.write_text("ZAI_TOKEN=keep\n", encoding="utf-8")
+    env_path = paths.upstream_env_path
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        env_path.symlink_to(outside)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+    outcome = execute(plan(paths=paths, provider="glm"))
+
+    assert any("symlink or junction" in error for error in outcome.errors)
+    assert outside.read_text(encoding="utf-8") == "ZAI_TOKEN=keep\n"
+    assert env_path.is_symlink()
+
+
+def test_clear_junction_on_secrets_refuses_and_keeps_external_tree(tmp_path, monkeypatch):
+    external = tmp_path / "external-secrets"
+    profile = external / "browser" / "qwen"
+    profile.mkdir(parents=True)
+    (profile / "marker").write_text("outside", encoding="utf-8")
+    (external / "tokens.json").write_text(
+        json.dumps({"version": 1, "providers": {"qwen": {"token": "qwen-token-value"}}}),
+        encoding="utf-8",
+    )
+    secrets = tmp_path / "secrets"
+    _junction_dir_or_skip(secrets, external)
+    paths = AuthPaths(store=secrets / "tokens.json", browser_dir=secrets / "browser")
+    monkeypatch.setenv("FP_AUTH_BROWSER_DIR", str(paths.browser_dir))
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main(["--store", str(paths.store), "clear", "--provider", "qwen", "--yes"])
+    assert exc.value.code == 1
+    assert profile.is_dir()
+    assert (profile / "marker").read_text(encoding="utf-8") == "outside"
+    assert list((external / "tokens.json").parent.glob("tokens.json.bak-*"))
+
+
+def test_cli_clear_link_like_root_exits_one_and_keeps_backups(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    external = tmp_path / "external-browser"
+    profile = external / "qwen"
+    profile.mkdir(parents=True)
+    (profile / "marker").write_text("outside", encoding="utf-8")
+    _junction_dir_or_skip(paths.browser_dir, external)
+    args = _cli_paths(monkeypatch, paths)
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen", "--yes"])
+    assert exc.value.code == 1
+    assert profile.is_dir()
+    assert (profile / "marker").read_text(encoding="utf-8") == "outside"
+    assert _backups(paths.store)
+
+
+def test_cli_clear_errors_are_audited(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    paths.store.parent.mkdir(parents=True)
+    paths.store.write_text("{not-json", encoding="utf-8")
+    profile = paths.browser_profile("qwen")
+    profile.mkdir(parents=True)
+    args = _cli_paths(monkeypatch, paths)
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen", "--yes"])
+    assert exc.value.code == 1
+    assert _audit_records(paths)[-1]["outcome"] == "errors"
+
+
+def test_clear_all_removes_backups_and_vaults(tmp_path):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    profile_backup = paths.browser_dir / "qwen.bak-20260101-000000"
+    profile_backup.mkdir(parents=True)
+    (profile_backup / "marker").write_text("old-profile", encoding="utf-8")
+    export_backup = paths.export_dir / "qwen.bak-20260101-000000"
+    export_backup.mkdir(parents=True)
+    (export_backup / "marker").write_text("old-export", encoding="utf-8")
+    vault = paths.secrets_dir / "auth.vault"
+    vault.write_bytes(b"encrypted")
+    outside = tmp_path / "outside.vault"
+    outside.write_bytes(b"keep")
+
+    cleanup_plan = plan(paths=paths, provider="all")
+    assert profile_backup in cleanup_plan.profile_backups
+    assert export_backup in cleanup_plan.export_backups
+    assert vault in cleanup_plan.vaults
+    rendered = render_plan(cleanup_plan)
+    assert str(profile_backup) in rendered
+    assert str(export_backup) in rendered
+    assert str(vault) in rendered
+
+    execute(cleanup_plan)
+    assert not profile_backup.exists()
+    assert not export_backup.exists()
+    assert not vault.exists()
+    assert outside.is_file()
+
+
+def test_clear_dry_run_lists_backups_and_vaults_without_deleting(tmp_path):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    profile_backup = paths.browser_dir / "qwen.bak-20260101-000000"
+    profile_backup.mkdir(parents=True)
+    export_backup = paths.export_dir / "qwen.bak-20260101-000000"
+    export_backup.mkdir(parents=True)
+    vault = paths.secrets_dir / "auth.vault"
+    vault.write_bytes(b"encrypted")
+
+    cleanup_plan = plan(paths=paths, provider="all", dry_run=True)
+    outcome = execute(cleanup_plan)
+
+    assert profile_backup.is_dir()
+    assert export_backup.is_dir()
+    assert vault.is_file()
+    rendered = render_outcome(outcome)
+    assert str(profile_backup) in rendered
+    assert str(export_backup) in rendered
+    assert str(vault) in rendered
+    assert "Would remove" in rendered
+
+
+def test_clear_scans_default_browser_backups_but_not_outside_secrets(tmp_path):
+    paths = AuthPaths(
+        store=tmp_path / "secrets" / "tokens.json",
+        browser_dir=tmp_path / "custom-browser",
+    )
+    _seed_store(paths, ("qwen",))
+    default_backup = paths.secrets_dir / "browser" / "qwen.bak-20260101-000000"
+    default_backup.mkdir(parents=True)
+    outside_backup = paths.browser_dir / "qwen.bak-20260101-000000"
+    outside_backup.mkdir(parents=True)
+
+    cleanup_plan = plan(paths=paths, provider="qwen")
+    assert default_backup in cleanup_plan.profile_backups
+    assert outside_backup not in cleanup_plan.profile_backups
+    execute(cleanup_plan)
+    assert not default_backup.exists()
+    assert outside_backup.exists()
+
+
+def test_clear_all_removes_store_env_backups_and_staging(tmp_path):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    store_backup = paths.store.with_name(paths.store.name + ".bak-20260101-000000")
+    store_backup.write_text("old-store", encoding="utf-8")
+    env_file = tmp_path / ".env"
+    env_file.write_text("GIGA_AUTH_KEY=secret\nOTHER=keep\n", encoding="utf-8")
+    env_backup = tmp_path / ".env.bak-20260101-000000"
+    env_backup.write_text("old-env", encoding="utf-8")
+    staging = paths.secrets_dir / f"{vault.EXPORT_STAGING_PREFIX}old"
+    staging.mkdir(parents=True)
+    (staging / "plaintext").write_text("x", encoding="utf-8")
+
+    cleanup_plan = plan(paths=paths, provider="all", env_file=env_file)
+    assert store_backup in cleanup_plan.store_backups
+    assert env_backup in cleanup_plan.env_backups
+    assert staging in cleanup_plan.staging_dirs
+    rendered = render_plan(cleanup_plan)
+    assert str(store_backup) in rendered
+    assert str(env_backup) in rendered
+    assert str(staging) in rendered
+
+    outcome = execute(cleanup_plan)
+    assert outcome.errors == []
+    assert not store_backup.exists()
+    assert not env_backup.exists()
+    assert not staging.exists()
+    assert not list(paths.store.parent.glob(f"{paths.store.name}.bak-*"))
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_clear_one_provider_keeps_store_backup_and_vault(tmp_path):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    store_backup = paths.store.with_name(paths.store.name + ".bak-20260101-000000")
+    store_backup.write_text("old-store", encoding="utf-8")
+    vault = paths.secrets_dir / "auth.vault"
+    vault.write_bytes(b"encrypted")
+
+    execute(plan(paths=paths, provider="qwen"))
+
+    assert store_backup.exists()
+    assert vault.exists()
+
+
+def test_clear_absolute_default_store_deduplicates_backups(tmp_path):
+    paths = AuthPaths(
+        store=(tmp_path / "secrets" / "tokens.json").resolve(),
+        browser_dir=(tmp_path / "secrets" / "browser").resolve(),
+    )
+    _seed_store(paths, ("qwen",))
+    backup = paths.browser_dir / "qwen.bak-20260101-000000"
+    backup.mkdir(parents=True)
+
+    cleanup_plan = plan(paths=paths, provider="all")
+    matching = [item for item in cleanup_plan.profile_backups if item.resolve() == backup.resolve()]
+    assert len(matching) == 1
+    assert render_plan(cleanup_plan).count(str(backup)) == 1
+
+
+def test_clear_custom_store_scans_literal_secrets_roots(tmp_path):
+    paths = AuthPaths(
+        store=tmp_path / "other" / "tokens.json",
+        browser_dir=tmp_path / "other" / "browser",
+    )
+    _seed_store(paths, ("qwen",))
+    legacy_backup = tmp_path / "secrets" / "browser" / "qwen.bak-20260101-000000"
+    legacy_backup.mkdir(parents=True)
+    legacy_vault = tmp_path / "secrets" / "auth.vault"
+    legacy_vault.write_bytes(b"encrypted")
+    legacy_staging = tmp_path / "secrets" / f"{vault.EXPORT_STAGING_PREFIX}old"
+    legacy_staging.mkdir(parents=True)
+
+    cleanup_plan = plan(paths=paths, provider="all")
+    assert legacy_backup.resolve() in {item.resolve() for item in cleanup_plan.profile_backups}
+    assert legacy_vault.resolve() in {item.resolve() for item in cleanup_plan.vaults}
+    assert legacy_staging.resolve() in {item.resolve() for item in cleanup_plan.staging_dirs}
+
+    execute(cleanup_plan)
+    assert not legacy_backup.exists()
+    assert not legacy_vault.exists()
+    assert not legacy_staging.exists()
+
+
+def test_cli_clear_with_locked_profile_is_audited_as_partial(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    profile = paths.browser_profile("qwen")
+    profile.mkdir(parents=True)
+    args = _cli_paths(monkeypatch, paths)
+
+    def _locked(path, *args, **kwargs):
+        raise OSError(errno.EBUSY, "Device or resource busy", str(path))
+
+    monkeypatch.setattr(cleanup.shutil, "rmtree", _locked)
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen", "--yes"])
+    assert exc.value.code == 0
+    assert _audit_records(paths)[-1]["outcome"] == "partial"
+
+
+def test_cli_clear_interrupted_is_audited(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    args = _cli_paths(monkeypatch, paths)
+
+    def _interrupt(cleanup_plan):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(auth_cli, "execute", _interrupt)
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen", "--yes"])
+    assert exc.value.code == 130
+    assert _audit_records(paths)[-1]["outcome"] == "interrupted"
+
+
+def test_cli_clear_confirmation_interrupt_is_audited(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _seed_store(paths, ("qwen",))
+    args = _cli_paths(monkeypatch, paths)
+
+    def _interrupt():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(auth_cli, "_read_line", _interrupt)
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*args, "clear", "--provider", "qwen"])
+    assert exc.value.code == 130
+    assert _audit_records(paths)[-1]["outcome"] == "interrupted"
+    assert TokenStore(paths.store).provider("qwen") is not None

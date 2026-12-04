@@ -16,6 +16,9 @@ secrets/
 config/providers.local.json
 *.sqlite
 *.sqlite3
+*.vault
+.vault-export-*/
+.vault-import-*/
 logs/
 sessions/
 auth*.json

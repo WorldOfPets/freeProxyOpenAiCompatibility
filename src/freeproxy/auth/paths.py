@@ -11,6 +11,18 @@ from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path
 _PROVIDERS = ("deepseek", "qwen", "glm")
 
 
+def is_secrets_root(path: Path) -> bool:
+    """Return True when *path* is a secrets directory we may tighten to 0700."""
+    if path.name.casefold() == "secrets":
+        return True
+    try:
+        return os.path.normcase(str(path.resolve())) == os.path.normcase(
+            str(DEFAULT_AUTH_STORE_PATH.parent.resolve())
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _env() -> dict[str, str]:
     values: dict[str, str] = {}
     env_path = Path(".env")
@@ -20,6 +32,11 @@ def _env() -> dict[str, str]:
                 values[str(key)] = str(value)
     values.update(os.environ)
     return values
+
+
+def auth_env() -> dict[str, str]:
+    """Return ``.env`` values overlaid with the process environment."""
+    return _env()
 
 
 @dataclass(frozen=True)
@@ -63,6 +80,10 @@ class AuthPaths:
     @property
     def export_dir(self) -> Path:
         return self.secrets_dir / "exports"
+
+    @property
+    def audit_log(self) -> Path:
+        return self.secrets_dir / "audit.log"
 
     @property
     def upstream_env_path(self) -> Path:
