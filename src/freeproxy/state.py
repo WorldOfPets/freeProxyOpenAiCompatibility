@@ -1,7 +1,9 @@
 """Shared on-disk state for the background gateway lifecycle.
 
 ``freeproxy-up`` starts the gateway detached and records it under
-``$XDG_STATE_HOME/freeproxy`` (``~/.local/state/freeproxy`` by default):
+``$XDG_STATE_HOME/freeproxy`` (``~/.local/state/freeproxy`` by default) on
+Linux, ``%LOCALAPPDATA%\\FreeProxyAPI\\state`` on Windows, or
+``$FP_HOME/state`` for a portable install:
 
 - ``gateway.pid`` — PID of the detached gateway;
 - ``gateway.log`` — stdout/stderr of that gateway.
@@ -15,20 +17,24 @@ records the expected PID.
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-STATE_DIR_NAME = "freeproxy"
+from . import paths
+
+STATE_DIR_NAME = paths.POSIX_APP_NAME
 PID_FILENAME = "gateway.pid"
 LOG_FILENAME = "gateway.log"
 
+_STILL_ACTIVE = 259
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_ERROR_ACCESS_DENIED = 5
+
 
 def state_dir(env: Mapping[str, str] | None = None) -> Path:
-    """Return the state directory, honouring ``XDG_STATE_HOME``."""
-    source = os.environ if env is None else env
-    base = (source.get("XDG_STATE_HOME") or "").strip()
-    root = Path(base).expanduser() if base else Path.home() / ".local" / "state"
-    return root / STATE_DIR_NAME
+    """Return the state directory for the active platform or portable home."""
+    return paths.state_dir(env)
 
 
 def log_path(base: Path | None = None) -> Path:
@@ -52,10 +58,43 @@ def read_pid(path: Path) -> int | None:
     return pid if pid > 0 else None
 
 
+def _pid_alive_windows(pid: int) -> bool:
+    """Return True while *pid* is running, without ever signalling it.
+
+    ``os.kill(pid, 0)`` is unsafe on Windows: CPython maps every signal other
+    than the console events to ``TerminateProcess``.  Querying the exit code
+    through ``OpenProcess`` is the non-destructive equivalent of ``kill -0``.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        # Access denied means the process exists but belongs to another user.
+        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == _STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def pid_alive(pid: int) -> bool:
     """Best-effort liveness probe that never signals the process."""
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        return _pid_alive_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

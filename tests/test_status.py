@@ -9,6 +9,8 @@ import pytest
 
 from freeproxy import status
 
+from ._platform import requires_posix
+
 KEY = "client-key-0123456789abcdef"
 ADMIN = "admin-key-0123456789abcdefgh"
 GIGA_SECRET = "fake-giga-auth-secret-value"
@@ -445,6 +447,7 @@ def test_non_utf8_providers_config_is_graceful(
     getattr(os, "geteuid", lambda: 1)() == 0,
     reason="root can read files with mode 000",
 )
+@requires_posix
 def test_unreadable_env_file_is_graceful(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

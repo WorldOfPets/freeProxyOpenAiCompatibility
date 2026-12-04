@@ -19,6 +19,8 @@ from freeproxy.setup.agents.codex import (
 )
 from freeproxy.setup.verify import VerifyResult, verify_gateway
 
+from ._platform import assert_private_mode
+
 AGENT_NAMES = ["opencode", "codex", "continue", "cline", "roo", "cursor", "claude"]
 
 
@@ -552,8 +554,8 @@ def test_backup_filename_and_mode_preserved(home: Path):
     assert len(backups) == 1
     assert re.fullmatch(r"opencode\.jsonc\.bak-\d{8}-\d{6}", backups[0].name)
     assert backups[0].read_text(encoding="utf-8") == "// old\n"
-    assert backups[0].stat().st_mode & 0o777 == 0o600
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert_private_mode(backups[0])
+    assert_private_mode(path)
 
 
 def test_custom_base_url_and_api_key_env(tmp_path: Path, home: Path):

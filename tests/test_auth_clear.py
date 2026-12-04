@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import json
 import os
-import stat
 import subprocess
 from pathlib import Path
 
@@ -23,6 +22,8 @@ from freeproxy.auth.cleanup import (
 )
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore
+
+from ._platform import assert_private_mode
 
 SECRETS = {
     "glm": "glm-token-value",
@@ -55,10 +56,6 @@ def _seed_store(paths: AuthPaths, providers: tuple[str, ...] = ("glm", "qwen", "
 
 def _backups(path: Path) -> list[Path]:
     return sorted(path.parent.glob(f"{path.name}.bak-*"))
-
-
-def _mode(path: Path) -> int:
-    return stat.S_IMODE(path.stat().st_mode)
 
 
 def _symlink_dir_or_skip(link: Path, target: Path) -> None:
@@ -155,7 +152,7 @@ def test_clear_one_provider_removes_only_that_entry(tmp_path):
 
     backups = _backups(paths.store)
     assert len(backups) == 1
-    assert _mode(backups[0]) == 0o600
+    assert_private_mode(backups[0])
     assert SECRETS["glm"] in backups[0].read_text(encoding="utf-8")
 
 
@@ -190,7 +187,7 @@ def test_clear_giga_env_keeps_ca_and_unrelated_lines(tmp_path):
     assert ca_bundle.is_file()
     backups = _backups(env_file)
     assert len(backups) == 1
-    assert _mode(backups[0]) == 0o600
+    assert_private_mode(backups[0])
     assert "giga-auth-secret" not in render_plan(cleanup_plan)
     assert "giga-auth-secret" not in render_outcome(outcome)
 
@@ -299,7 +296,7 @@ def test_clear_giga_env_removes_bom_prefixed_key(tmp_path):
     assert values["OTHER_SETTING"] == "keep-me"
     backups = _backups(env_file)
     assert len(backups) == 1
-    assert _mode(backups[0]) == 0o600
+    assert_private_mode(backups[0])
     assert "\ufeffGIGA_AUTH_KEY" in backups[0].read_text(encoding="utf-8")
 
 

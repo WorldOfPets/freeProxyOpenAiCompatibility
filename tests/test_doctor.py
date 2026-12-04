@@ -10,6 +10,8 @@ import pytest
 from freeproxy import doctor
 from freeproxy.doctor import ERROR, OK, WARN, main, run_checks, summarize
 
+from ._platform import requires_posix
+
 KEY = "client-key-0123456789abcdef"
 ADMIN = "admin-key-0123456789abcdefgh"
 
@@ -206,6 +208,7 @@ def test_clean_setup_exits_zero_without_errors(tmp_path: Path) -> None:
     assert not [item for item in findings if item.check == "gateway"]
 
 
+@requires_posix
 def test_env_permissions_warn(tmp_path: Path) -> None:
     env_path = _setup(tmp_path)
     env_path.chmod(0o644)
@@ -888,6 +891,7 @@ def test_non_utf8_env_file_is_graceful(
     getattr(os, "geteuid", lambda: 1)() == 0,
     reason="root can read files with mode 000",
 )
+@requires_posix
 def test_unreadable_env_file_is_graceful(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
