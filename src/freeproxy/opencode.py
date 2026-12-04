@@ -9,11 +9,14 @@ dry run only reports the environment variable name and a redacted marker.
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import shlex
 import shutil
+import stat
 import sys
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +26,7 @@ import httpx
 from pydantic import ValidationError
 
 from .config import Settings
+from .setup.backup import atomic_write_bytes
 from .tty import can_launch_tui
 
 CONFIG_NAME = "opencode.jsonc"
@@ -32,6 +36,12 @@ KEY_ENV_NAME = "FREEPROXY_API_KEY"
 ANONYMOUS_KEY = "local"
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
+# ``os.O_NOFOLLOW`` is POSIX-only; on Windows it degrades to 0, so no-follow is
+# unavailable there. The exclusive create still uses ``O_EXCL`` everywhere.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_EXCLUSIVE_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
+_COPY_CHUNK = 1 << 16
+_BACKUP_ATTEMPTS = 1000
 
 MISSING_KEY_HINT = (
     "Set FP_API_KEYS in .env (generate one with "
@@ -198,15 +208,100 @@ def _example_path() -> Path | None:
     return None
 
 
-def _backup_path(target: Path) -> Path:
+def _backup_base(target: Path) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    base = target.with_name(f"{target.name}.bak-{stamp}")
+    return target.with_name(f"{target.name}.bak-{stamp}")
+
+
+def _backup_path(target: Path) -> Path:
+    """First backup name free of any directory entry.
+
+    ``os.path.lexists`` is used on purpose: a dangling symlink is still an
+    entry, and treating it as free would make the copy follow it out of the
+    project.
+    """
+    base = _backup_base(target)
     candidate = base
     counter = 1
-    while candidate.exists():
+    while os.path.lexists(candidate):
         candidate = base.with_name(f"{base.name}-{counter}")
         counter += 1
     return candidate
+
+
+def _discard_backup(backup: Path) -> None:
+    """Best-effort removal of a backup created in this run."""
+    with suppress(OSError, NotImplementedError):
+        backup.chmod(0o600)
+    with suppress(OSError):
+        backup.unlink()
+
+
+def _write_backup(target: Path) -> Path:
+    """Copy ``target`` to a fresh ``.bak-*`` file without following symlinks.
+
+    The source is opened with ``O_NOFOLLOW`` and must be a regular file; bytes
+    are streamed in chunks so a large config is never fully buffered.
+    """
+    source = os.open(target, os.O_RDONLY | _NOFOLLOW)
+    try:
+        info = os.fstat(source)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "source is not a regular file", str(target))
+        mode = (info.st_mode & 0o777) or 0o600
+        for _ in range(_BACKUP_ATTEMPTS):
+            backup = _backup_path(target)
+            try:
+                # O_EXCL refuses to reuse an existing entry; O_NOFOLLOW refuses
+                # a symlink that appeared between the name scan and this open.
+                descriptor = os.open(backup, _EXCLUSIVE_CREATE, mode)
+            except OSError as exc:
+                if exc.errno in {errno.EEXIST, errno.ELOOP}:
+                    continue
+                raise
+            sink = None
+            try:
+                src = os.fdopen(source, "rb", closefd=False)
+                try:
+                    sink = os.fdopen(descriptor, "wb")
+                    with sink:
+                        shutil.copyfileobj(src, sink, _COPY_CHUNK)
+                        sink.flush()
+                        os.fsync(sink.fileno())
+                finally:
+                    src.close()
+            except BaseException:
+                if sink is None:
+                    # ``os.fdopen`` failed before taking ownership of the fd.
+                    with suppress(OSError):
+                        os.close(descriptor)
+                _discard_backup(backup)
+                raise
+            with suppress(OSError, NotImplementedError):
+                os.utime(backup, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
+            return backup
+        raise OSError(errno.EEXIST, "no free backup name", str(target))
+    finally:
+        os.close(source)
+
+
+def _refuse_unsafe_target(target: Path) -> None:
+    """Refuse to write through a symlink or over a non-regular file.
+
+    ``Path.is_symlink`` uses ``lstat``, so it also catches broken links that
+    ``exists``/``is_file`` report as absent. Writing would otherwise follow the
+    link and clobber a file outside the project.
+    """
+    if target.is_symlink():
+        raise OpenCodeError(
+            f"{target} is a symlink; refusing to write through it.",
+            "Move it away (or replace it with a regular file), then retry --force.",
+        )
+    if os.path.lexists(target) and not target.is_file():
+        raise OpenCodeError(
+            f"{target} exists but is not a regular file; refusing to overwrite it.",
+            "Move it away (or remove it), then retry --force.",
+        )
 
 
 def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
@@ -215,6 +310,7 @@ def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
     target = root / CONFIG_NAME
     if target.exists() and not force:
         return []
+    _refuse_unsafe_target(target)
 
     example = _example_path()
     if example is None:
@@ -225,13 +321,20 @@ def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
         )
 
     notes: list[str] = []
+    backup: Path | None = None
     try:
+        payload = example.read_bytes()
         if target.exists():
-            backup = _backup_path(target)
-            shutil.copy2(target, backup)
+            backup = _write_backup(target)
             notes.append(f"Backed up {target} -> {backup}")
-        shutil.copy2(example, target)
+        # Same-directory temp file + os.replace: the writer never follows a
+        # symlink at ``target`` and a failed write leaves no partial file.
+        atomic_write_bytes(target, payload)
     except OSError as exc:
+        if backup is not None:
+            # The target is untouched, so this run's backup is redundant; a
+            # failed write must not accumulate one ``.bak-*`` per attempt.
+            _discard_backup(backup)
         raise OpenCodeError(
             f"cannot write {target} ({exc.strerror or type(exc).__name__}).",
             "Check the directory permissions, or copy examples/opencode.jsonc manually.",

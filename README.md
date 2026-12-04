@@ -49,6 +49,9 @@ GigaChat. Все провайдеры работают **внутри одног
 - Health/readiness и админ-статистика без утечки ключей.
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
   забирает токены/cookies из localStorage в `secrets/tokens.json`.
+- Шифрованный перенос авторизации: `freeproxy-auth profile export/import`
+  (AES-256-GCM + scrypt) и журнал операций `secrets/audit.log` (по умолчанию
+  рядом с token store).
 - `freeproxy-setup` подключает OpenCode, Codex и Continue (и печатает шаги для
   Cline/Roo/Cursor), не записывая API-ключи в конфиги.
 - JSON-логи с `X-Request-ID`, без логирования промптов и секретов.
@@ -210,7 +213,23 @@ uv run freeproxy-auth status
 
 Удалить сохранённые креденшелы можно командой
 `uv run freeproxy-auth clear --provider <glm|qwen|deepseek|arena|giga|all>` (см.
-[docs/auth.md](docs/auth.md#7-отзыв-доступа-и-очистка)).
+[docs/auth.md](docs/auth.md#7-отзыв-доступа-и-очистка)). Для `all` команда также
+убирает `*.bak-*` профилей/экспортов и `secrets/*.vault` внутри `secrets/`,
+`tokens.json.bak-*`, `.env.bak-*`, staging-каталоги и `FP_AUTH_PASSPHRASE`
+рядом с ними.
+
+Перенести авторизацию на другую машину можно зашифрованным архивом:
+
+```bash
+uv run freeproxy-auth profile export --provider all --out secrets/auth-profile.vault
+# на другой машине:
+uv run freeproxy-auth profile import --in secrets/auth-profile.vault
+# на той же машине, где профиль уже есть:
+uv run freeproxy-auth profile import --in secrets/auth-profile.vault --force
+```
+
+Подробности, включая парольную фразу, ограничения Windows/Chrome и журнал
+`secrets/audit.log`: [docs/auth.md](docs/auth.md#8-шифрованный-экспорт-и-импорт-профиля).
 
 ### 4. Настройте и запустите прокси
 
@@ -764,6 +783,7 @@ print(response.choices[0].message.content)
 | `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
 | `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
 | `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа |
+| `FP_AUTH_PASSPHRASE` | пусто | парольная фраза для `freeproxy-auth profile export/import` (окружение или `.env`); если не задана, CLI спросит скрыто. `clear --provider all` удаляет её из `.env`; лучше не держать фразу рядом с архивом |
 | `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
 | `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
 | `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; значение из `.env` применяется к gateway и важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
@@ -876,7 +896,7 @@ src/freeproxy/
 ├── providers/           # HTTP-адаптер и runtime провайдера
 ├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
 ├── services/            # routing + proxy/streaming
-├── auth/                # Playwright capture, token store, native export
+├── auth/                # Playwright capture, token store, encrypted profile export/import
 └── api/                 # chat, models, health, admin
 tests/                   # pytest + mock upstream transport
 scripts/                 # smoke, check_upstreams, run_upstreams

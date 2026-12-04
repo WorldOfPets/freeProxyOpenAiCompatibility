@@ -4,12 +4,15 @@ import argparse
 import asyncio
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
+from .audit import append_audit
 from .capture import AuthCaptureError, capture
 from .cleanup import (
     ALL_PROVIDERS,
     PROVIDERS,
     CleanupError,
+    CleanupPlan,
     execute,
     has_changes,
     is_confirmed,
@@ -18,8 +21,20 @@ from .cleanup import (
     render_plan,
 )
 from .exporters import export_all
-from .paths import AuthPaths
+from .paths import AuthPaths, auth_env
 from .store import AuthStoreError, TokenStore
+from .vault import (
+    EXPORTABLE_PROVIDERS,
+    GIGA_MESSAGE,
+    PROFILE_PROVIDER_CHOICES,
+    VaultAuthError,
+    VaultError,
+    export_archive,
+    import_archive,
+    preflight_export,
+    preflight_import,
+    resolve_passphrase,
+)
 
 
 def _paths(args: argparse.Namespace) -> AuthPaths:
@@ -45,6 +60,127 @@ def _login_providers(provider: str, *, headless: bool = False) -> tuple[str, ...
     if headless:
         return tuple(item for item in providers if item != "arena")
     return providers
+
+
+def _audit(
+    paths: AuthPaths,
+    *,
+    action: str,
+    providers: tuple[str, ...],
+    outcome: str,
+    affected: list[Path],
+    dry_run: bool = False,
+) -> None:
+    append_audit(
+        paths.audit_log,
+        action=action,
+        providers=providers,
+        dry_run=dry_run,
+        outcome=outcome,
+        affected_paths=affected,
+    )
+
+
+def _planned_targets(cleanup_plan: CleanupPlan) -> list[Path]:
+    targets = [cleanup_plan.store, *cleanup_plan.profiles, *cleanup_plan.exports]
+    targets.extend(cleanup_plan.profile_backups)
+    targets.extend(cleanup_plan.export_backups)
+    targets.extend(cleanup_plan.store_backups)
+    targets.extend(cleanup_plan.env_backups)
+    targets.extend(cleanup_plan.vaults)
+    targets.extend(cleanup_plan.staging_dirs)
+    if cleanup_plan.env_keys:
+        targets.append(cleanup_plan.env_file)
+    if cleanup_plan.ca_bundle is not None:
+        targets.append(cleanup_plan.ca_bundle)
+    return targets
+
+
+def _requested_profile_providers(provider: str) -> tuple[str, ...]:
+    return EXPORTABLE_PROVIDERS if provider == "all" else (provider,)
+
+
+def _prompt_passphrase(confirm: bool) -> str:
+    return resolve_passphrase(confirm=confirm, environ=auth_env())
+
+
+def _run_profile(args: argparse.Namespace, paths: AuthPaths) -> int:
+    action = f"profile {args.profile_command}"
+    requested = _requested_profile_providers(args.provider)
+    try:
+        if args.provider == "giga":
+            raise VaultError(GIGA_MESSAGE)
+        if args.profile_command == "export":
+            preflight_export(paths, args.provider, args.out)
+            target = Path(args.out).expanduser()
+            if target.exists():
+                print(f"Overwriting existing archive: {target}")
+            passphrase = _prompt_passphrase(True)
+            result = export_archive(paths, args.provider, args.out, passphrase)
+            print(f"Encrypted archive: {result.archive}")
+            print(f"Providers: {', '.join(result.providers)}; files: {result.entries}")
+            if result.skipped:
+                print(
+                    f"WARNING: skipped {result.skipped} archive entries the importer would reject",
+                    file=sys.stderr,
+                )
+            affected = [result.archive, paths.store]
+            for provider in result.providers:
+                affected.append(paths.browser_profile(provider))
+                affected.append(paths.export_dir_for(provider))
+            _audit(
+                paths,
+                action=action,
+                providers=result.providers,
+                outcome="ok",
+                affected=affected,
+            )
+            return 0
+
+        selected = None if args.provider == "all" else (args.provider,)
+        preflight_import(paths, args.infile, selected)
+        passphrase = _prompt_passphrase(False)
+        result = import_archive(
+            paths,
+            args.infile,
+            passphrase,
+            providers=selected,
+            force=args.force,
+        )
+        print(f"Restored providers: {', '.join(result.providers)}")
+        if result.token_providers:
+            print(f"Token store entries: {', '.join(result.token_providers)}")
+        for path in result.profiles:
+            print(f"Browser profile: {path}")
+        for path in result.exports:
+            print(f"Exports: {path}")
+        for path in result.backups:
+            print(f"Previous state backup: {path}")
+        _audit(
+            paths,
+            action=action,
+            providers=result.providers,
+            outcome="ok",
+            affected=[paths.store, *result.profiles, *result.exports, *result.backups],
+        )
+        return 0
+    except KeyboardInterrupt:
+        _audit(paths, action=action, providers=requested, outcome="interrupted", affected=[])
+        raise
+    except VaultAuthError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        _audit(paths, action=action, providers=requested, outcome="auth-failed", affected=[])
+        return 3
+    except (VaultError, OSError, AuthStoreError, UnicodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        _audit(paths, action=action, providers=requested, outcome="error", affected=[])
+        return 1
+
+
+def _describe_read_error(exc: OSError | UnicodeDecodeError) -> str:
+    if isinstance(exc, OSError):
+        return exc.strerror or exc.__class__.__name__
+    return f"{exc.__class__.__name__}: {exc}"
 
 
 def _read_line() -> str:
@@ -176,6 +312,33 @@ def build_parser() -> argparse.ArgumentParser:
         "provider", nargs="?", choices=("deepseek", "qwen", "glm", "all"), default="all"
     )
 
+    profile = sub.add_parser(
+        "profile",
+        help="Encrypted export/import of saved auth data (separate from legacy `export`)",
+    )
+    profile_sub = profile.add_subparsers(dest="profile_command", required=True)
+    profile_export = profile_sub.add_parser(
+        "export", help="Write an encrypted archive of browser profiles and tokens"
+    )
+    profile_export.add_argument(
+        "--provider", choices=PROFILE_PROVIDER_CHOICES, default="all", help="Providers to include"
+    )
+    profile_export.add_argument("--out", required=True, help="Destination archive file")
+    profile_import = profile_sub.add_parser(
+        "import", help="Restore providers from an encrypted archive"
+    )
+    profile_import.add_argument(
+        "--in", dest="infile", required=True, help="Archive file to restore"
+    )
+    profile_import.add_argument(
+        "--provider", choices=PROFILE_PROVIDER_CHOICES, default="all", help="Providers to restore"
+    )
+    profile_import.add_argument(
+        "--force",
+        action="store_true",
+        help="Back up and replace existing browser profiles instead of refusing",
+    )
+
     clear = sub.add_parser(
         "clear",
         help="Remove stored credentials for a provider (tokens, browser profile, exports, env)",
@@ -203,9 +366,45 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def _run(args: argparse.Namespace) -> int:
-    paths = _paths(args)
+async def _run_login(args: argparse.Namespace, paths: AuthPaths, store: TokenStore) -> int:
+    providers = _login_providers(args.provider, headless=args.headless)
+    if args.provider == "all" and args.headless and "arena" not in providers:
+        print(
+            "[arena] Пропущено в headless-режиме: требуется видимый Chrome "
+            "для Cloudflare/reCAPTCHA."
+        )
+    failures = 0
+    for provider in providers:
+        try:
+            await _login_one(
+                provider,
+                paths,
+                store,
+                args.headless,
+                export_files=not args.no_export,
+                require_confirmation=not args.no_confirm,
+                cdp_url=args.cdp_url,
+            )
+        except AuthCaptureError as exc:
+            failures += 1
+            print(f"[{provider}] ERROR: {exc}", file=sys.stderr)
+    _print_status(store)
+    return 1 if failures else 0
+
+
+def _run(args: argparse.Namespace) -> int:
+    try:
+        paths = _paths(args)
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"ERROR: cannot read .env: {_describe_read_error(exc)}", file=sys.stderr)
+        return 1
     store = TokenStore(paths.store)
+
+    if args.command == "login":
+        return asyncio.run(_run_login(args, paths, store))
+
+    if args.command == "profile":
+        return _run_profile(args, paths)
 
     if args.command == "status":
         _print_status(store)
@@ -241,50 +440,98 @@ async def _run(args: argparse.Namespace) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
         print(render_plan(cleanup_plan))
+        if cleanup_plan.env_read_error is not None:
+            outcome = execute(cleanup_plan)
+            print(render_outcome(outcome))
+            _audit(
+                paths,
+                action="clear",
+                providers=cleanup_plan.providers,
+                outcome="errors",
+                affected=outcome.removed,
+                dry_run=cleanup_plan.dry_run,
+            )
+            return 1
         if cleanup_plan.dry_run:
-            print(render_outcome(execute(cleanup_plan)))
-            return 0
+            try:
+                dry_outcome = execute(cleanup_plan)
+            except KeyboardInterrupt:
+                _audit(
+                    paths,
+                    action="clear",
+                    providers=cleanup_plan.providers,
+                    outcome="interrupted",
+                    affected=_planned_targets(cleanup_plan),
+                    dry_run=True,
+                )
+                raise
+            print(render_outcome(dry_outcome))
+            _audit(
+                paths,
+                action="clear",
+                providers=cleanup_plan.providers,
+                outcome="dry-run",
+                affected=dry_outcome.would_remove,
+                dry_run=True,
+            )
+            return 1 if dry_outcome.errors else 0
         if not has_changes(cleanup_plan):
             print("Nothing to remove.")
+            _audit(
+                paths,
+                action="clear",
+                providers=cleanup_plan.providers,
+                outcome="nothing",
+                affected=_planned_targets(cleanup_plan),
+            )
             return 0
         if not args.yes:
             phrase = cleanup_plan.confirmation_phrase
             print(f"\nType '{phrase}' to remove these credentials, or anything else to abort:")
             try:
-                answer = await asyncio.to_thread(_read_line)
+                answer = _read_line()
+            except KeyboardInterrupt:
+                _audit(
+                    paths,
+                    action="clear",
+                    providers=cleanup_plan.providers,
+                    outcome="interrupted",
+                    affected=_planned_targets(cleanup_plan),
+                )
+                raise
             except (EOFError, OSError):
                 answer = ""
             if not is_confirmed(answer, cleanup_plan):
                 print("Aborted: no changes made.")
-                return 0
-        outcome = execute(cleanup_plan)
-        print(render_outcome(outcome))
-        return 1 if outcome.errors else 0
-
-    if args.command == "login":
-        providers = _login_providers(args.provider, headless=args.headless)
-        if args.provider == "all" and args.headless and "arena" not in providers:
-            print(
-                "[arena] Пропущено в headless-режиме: требуется видимый Chrome "
-                "для Cloudflare/reCAPTCHA."
-            )
-        failures = 0
-        for provider in providers:
-            try:
-                await _login_one(
-                    provider,
+                _audit(
                     paths,
-                    store,
-                    args.headless,
-                    export_files=not args.no_export,
-                    require_confirmation=not args.no_confirm,
-                    cdp_url=args.cdp_url,
+                    action="clear",
+                    providers=cleanup_plan.providers,
+                    outcome="cancelled",
+                    affected=_planned_targets(cleanup_plan),
                 )
-            except AuthCaptureError as exc:
-                failures += 1
-                print(f"[{provider}] ERROR: {exc}", file=sys.stderr)
-        _print_status(store)
-        return 1 if failures else 0
+                return 0
+        try:
+            outcome = execute(cleanup_plan)
+        except KeyboardInterrupt:
+            _audit(
+                paths,
+                action="clear",
+                providers=cleanup_plan.providers,
+                outcome="interrupted",
+                affected=_planned_targets(cleanup_plan),
+            )
+            raise
+        print(render_outcome(outcome))
+        clear_outcome = "errors" if outcome.errors else ("partial" if outcome.warnings else "ok")
+        _audit(
+            paths,
+            action="clear",
+            providers=cleanup_plan.providers,
+            outcome=clear_outcome,
+            affected=outcome.removed,
+        )
+        return 1 if outcome.errors else 0
 
     return 1
 
@@ -293,11 +540,14 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        raise SystemExit(asyncio.run(_run(args)))
+        raise SystemExit(_run(args))
     except KeyboardInterrupt:
         print("\nCancelled.")
         raise SystemExit(130) from None
-    except (AuthCaptureError, AuthStoreError, CleanupError) as exc:
+    except VaultAuthError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(3) from None
+    except (AuthCaptureError, AuthStoreError, CleanupError, VaultError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
 

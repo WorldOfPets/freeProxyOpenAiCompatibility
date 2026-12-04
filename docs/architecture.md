@@ -72,7 +72,7 @@ POST /v1/chat/completions   (или /v1/responses)
 | `middleware.py` | request ID, security headers, structured access log |
 | `metrics.py` | счётчики попыток/ошибок/токенов |
 | `api/admin.py` | состояние, статистика, сброс, статус auth |
-| `auth/` | Playwright-захват токенов, token store, native export |
+| `auth/` | Playwright-захват токенов, token store, native export, encrypted profile export/import и audit log |
 
 ### Авторизация upstream'ов
 
