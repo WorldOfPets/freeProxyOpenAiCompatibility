@@ -244,15 +244,34 @@ class ProxyService:
         router: ModelRouter,
         runtimes: dict[str, ProviderRuntime],
         metrics: Metrics,
+        *,
+        global_max_concurrency: int | None = None,
     ) -> None:
         self.settings = settings
         self.router = router
         self.runtimes = runtimes
         self.metrics = metrics
-        self._global_semaphore = asyncio.Semaphore(settings.global_max_concurrency)
+        self._global_semaphore = asyncio.Semaphore(
+            global_max_concurrency or settings.global_max_concurrency
+        )
+        self._global_max_concurrency = global_max_concurrency or settings.global_max_concurrency
+        self._global_active = 0
+        self._global_queued = 0
 
     def _release_global(self) -> None:
+        self._global_active = max(0, self._global_active - 1)
         self._global_semaphore.release()
+
+    def apply_global_max_concurrency(self, value: int) -> bool:
+        """Apply a new global concurrency live; False means restart required."""
+        value = max(1, value)
+        if value == self._global_max_concurrency:
+            return True
+        if self._global_active or self._global_queued:
+            return False
+        self._global_max_concurrency = value
+        self._global_semaphore = asyncio.Semaphore(value)
+        return True
 
     async def chat(
         self,
@@ -330,15 +349,21 @@ class ProxyService:
                     provider="gateway",
                 )
         session_id = derive_session_id(identity_id, payload, request.headers, requested_model)
+        request.state.rate_limit_profile = self.settings.rate_limit_profile.value
 
         try:
-            await asyncio.wait_for(
-                self._global_semaphore.acquire(),
-                timeout=self.settings.global_queue_timeout_seconds,
-            )
+            self._global_queued += 1
+            try:
+                await asyncio.wait_for(
+                    self._global_semaphore.acquire(),
+                    timeout=self.settings.global_queue_timeout_seconds,
+                )
+            finally:
+                self._global_queued = max(0, self._global_queued - 1)
         except TimeoutError:
             raise GatewayBusy() from None
 
+        self._global_active += 1
         global_owned = True
         failures: list[dict[str, Any]] = []
         retry_afters: list[int] = []
@@ -347,6 +372,7 @@ class ProxyService:
         try:
             for target_index, target in enumerate(targets):
                 runtime = self.runtimes[target.provider_id]
+                request.state.provider_rate_limit_profile = runtime.limit_policy.profile.value
                 upstream_payload = dict(payload)
                 upstream_payload["model"] = target.model
                 if (

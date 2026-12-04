@@ -18,6 +18,8 @@ _EXTRA_FIELDS = (
     "upstream_status",
     "stream",
     "route",
+    "rate_limit_profile",
+    "provider_rate_limit_profile",
 )
 
 

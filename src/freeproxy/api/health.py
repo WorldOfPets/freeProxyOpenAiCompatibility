@@ -61,6 +61,7 @@ async def readyz(request: Request) -> JSONResponse:
         status_code=status_code,
         content={
             "status": "ready" if ready else "not_ready",
+            "rate_limit_profile": state.client_policy.profile.value,
             "providers": providers,
         },
     )

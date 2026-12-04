@@ -152,6 +152,7 @@ X-FreeProxy-Model: glm-4.7
 X-FreeProxy-Route: glm/glm-4.7
 X-FreeProxy-Requested-Model: auto
 X-FreeProxy-Fallback: false
+X-RateLimit-Profile: balanced
 X-RateLimit-Limit: 30
 X-RateLimit-Remaining: 29
 Retry-After: 60          # 429/503
@@ -295,6 +296,7 @@ Alias'ы и маршрутизация при этом продолжают пр
 ```json
 {
   "status": "ready",
+  "rate_limit_profile": "balanced",
   "providers": {
     "glm": {"ok": true},
     "qwen": {"ok": true},
@@ -316,6 +318,7 @@ Alias'ы и маршрутизация при этом продолжают пр
 | `GET` | `/admin/providers` | health, breaker, RPM, concurrency |
 | `GET` | `/admin/stats` | счётчики запросов/ошибок/токенов |
 | `GET` | `/admin/limits` | использование клиентских лимитов (хэши ключей) |
+| `POST` | `/admin/rate-limit-profile` | временно переключить `safe`/`balanced`/`max`; отдаёт `restart_required` |
 | `GET` | `/admin/auth` | статус захваченных токенов без самих токенов |
 | `POST` | `/admin/auth/export` | повторный экспорт native-файлов |
 | `POST` | `/admin/providers/{id}/reset` | сброс breaker/RPM/суточной квоты провайдера |

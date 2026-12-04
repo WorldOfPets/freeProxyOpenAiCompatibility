@@ -41,6 +41,64 @@ Pollinations (включается только `FP_DEMO_PROVIDER=true`, или 
 один текстовый слот в 45 секунд, а при `402`/`429` от сервиса шлюз всё равно
 вернёт ошибку с `Retry-After`.
 
+## Профили `safe` / `balanced` / `max`
+
+Один набор лимитов не подходит всем: безопасный режим нужен, чтобы реже
+провоцировать бан веб-аккаунта, а `max` — для максимальной пропускной
+способности. Профиль задаётся глобально через
+`FP_RATE_LIMIT_PROFILE=safe|balanced|max` и может быть переопределён для
+конкретного провайдера полем `rate_limit_profile` в `config/providers.json`.
+
+| Профиль | Клиент | Провайдер | Поведение |
+|---|---|---|---|
+| `safe` | RPM ≤ 6, суточная ≤ 200, anonymous ≤ 50, concurrency 1 | RPM ≤ 6, суточная ≤ 200, concurrency 1 | пауза между upstream-запросами 3–8 с + jitter 0.5–2 с; без burst |
+| `balanced` | значения из `FP_*` | значения из `providers.json` | историческое поведение, ничего не меняется |
+| `max` | лимиты выключены, concurrency 64 | лимиты выключены, concurrency 64 | максимум пропускной способности; upstream-квоты и `429` **не обходятся** |
+
+`max` не «притворяется», что обходит upstream: cooldown после `429`,
+`Retry-After` и circuit breaker работают одинаково во всех профилях. Реальный
+лимит аккаунта остаётся у провайдера; `max` лишь убирает искусственные
+ограничения шлюза и повышает риск бана. Для `safe` ожидайте заметно более
+медленные ответы — это цена снижения риска.
+
+```dotenv
+# .env
+FP_RATE_LIMIT_PROFILE=safe
+```
+
+```json
+// config/providers.json: только этот провайдер идёт в safe,
+// остальные наследуют глобальный профиль
+{
+  "id": "glm",
+  "rate_limit_profile": "safe",
+  "max_rpm": 6,
+  "max_requests_per_day": 300,
+  "max_concurrency": 1
+}
+```
+
+Профиль виден в `/admin/status`, `/admin/providers`, `/readyz` и в каждой
+строке access-лога (`rate_limit_profile` / `provider_rate_limit_profile`).
+`X-RateLimit-Profile` возвращается клиентам.
+
+Профиль можно переключить на лету (например, из будущего UI) через admin API;
+изменение временное — после рестарта снова действует `.env`:
+
+```bash
+curl -X POST http://127.0.0.1:8080/admin/rate-limit-profile \
+  -H "X-Admin-Key: <admin-key>" \
+  -H "Content-Type: application/json" \
+  -d '{"profile":"safe"}'
+```
+
+Ответ содержит `profile`, `client_limits`, `rate_limit_warning` и
+`restart_required`. Если в момент переключения есть активные запросы, новая
+concurrency применяется только после их завершения; список таких
+провайдеров/слоёв возвращается в `restart_required`. Для постоянного
+переключения задайте `FP_RATE_LIMIT_PROFILE` (или `rate_limit_profile`
+провайдера) и перезапустите шлюз.
+
 ## Алгоритм
 
 - RPM — **sliding window** на 60 секунд, а не жёсткий bucket по календарной
@@ -62,6 +120,7 @@ Pollinations (включается только `FP_DEMO_PROVIDER=true`, или 
 Успешный ответ:
 
 ```text
+X-RateLimit-Profile: balanced
 X-RateLimit-Limit: 30
 X-RateLimit-Remaining: 27
 X-RateLimit-Reset: 1760000000

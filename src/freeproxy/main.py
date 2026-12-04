@@ -29,6 +29,7 @@ from .native.deepseek import create_deepseek_app
 from .native.giga import create_giga_app
 from .native.glm import create_glm_app
 from .native.qwen import create_qwen_app
+from .profiles import build_client_policy, build_provider_policy
 from .providers.base import ProviderRuntime
 from .providers.http import ProviderHTTP
 from .rate_limit import ClientLimiter
@@ -116,6 +117,7 @@ def create_app(
         native_closers: list[Any] = []
         metrics = Metrics(started_at=time.time())
         runtimes: dict[str, ProviderRuntime] = {}
+        client_policy = build_client_policy(settings)
         for provider in proxy_config.providers:
             provider_config = _giga_provider_config(provider, settings)
             provider_client = client
@@ -182,6 +184,7 @@ def create_app(
                 http,
                 metrics,
                 health_timeout_seconds=settings.model_discovery_timeout_seconds,
+                limit_policy=build_provider_policy(settings, provider_config),
             )
 
         router = ModelRouter(
@@ -191,13 +194,20 @@ def create_app(
             strict_models=settings.strict_models,
         )
         client_limiter = ClientLimiter(
-            client_rpm=settings.client_rpm,
-            daily_requests=settings.client_daily_requests,
-            anonymous_daily_requests=settings.anonymous_daily_requests,
-            global_rpm=settings.global_rpm,
-            max_concurrency=settings.client_max_concurrency,
+            client_rpm=client_policy.client_rpm,
+            daily_requests=client_policy.daily_requests,
+            anonymous_daily_requests=client_policy.anonymous_daily_requests,
+            global_rpm=client_policy.global_rpm,
+            max_concurrency=client_policy.max_concurrency,
+            profile=client_policy.profile.value,
         )
-        proxy = ProxyService(settings, router, runtimes, metrics)
+        proxy = ProxyService(
+            settings,
+            router,
+            runtimes,
+            metrics,
+            global_max_concurrency=client_policy.global_max_concurrency,
+        )
 
         app.state.settings = settings
         app.state.proxy_config = proxy_config
@@ -205,6 +215,7 @@ def create_app(
         app.state.runtimes = runtimes
         app.state.router = router
         app.state.client_limiter = client_limiter
+        app.state.client_policy = client_policy
         app.state.proxy = proxy
         app.state.started_at = time.time()
 
@@ -225,6 +236,7 @@ def create_app(
                 for provider in proxy_config.providers
                 if provider.enabled
             ),
+            extra={"rate_limit_profile": settings.rate_limit_profile.value},
         )
         try:
             yield
@@ -257,7 +269,10 @@ def create_app(
     app.state.proxy_config = proxy_config
     app.state.started_at = time.time()
 
-    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(
+        RequestContextMiddleware,
+        rate_limit_profile=settings.rate_limit_profile.value,
+    )
     if settings.cors_origin_list:
         app.add_middleware(
             CORSMiddleware,
@@ -297,6 +312,7 @@ def create_app(
                 "X-RateLimit-Provider-Limit",
                 "X-RateLimit-Provider-Remaining",
                 "X-RateLimit-Provider-Reset",
+                "X-RateLimit-Profile",
                 "X-Provider",
                 "Retry-After",
             ],

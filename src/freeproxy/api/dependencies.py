@@ -68,6 +68,7 @@ async def enforce_client_limits(
     identity: Annotated[ClientIdentity, Depends(authenticate)],
 ) -> ClientLimitResult:
     limiter = request.app.state.client_limiter
+    request.state.rate_limit_profile = request.app.state.client_policy.profile.value
     try:
         result = limiter.check(identity.id, anonymous=identity.anonymous)
     except RateLimitExceeded:

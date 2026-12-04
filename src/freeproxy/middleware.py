@@ -22,8 +22,9 @@ def _safe_request_id(raw: str | None) -> str:
 class RequestContextMiddleware:
     """Adds a request ID, security headers and one structured access log line."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, rate_limit_profile: str = "balanced") -> None:
         self.app = app
+        self.rate_limit_profile = rate_limit_profile
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -74,6 +75,8 @@ class RequestContextMiddleware:
                 "provider": state.get("provider"),
                 "model": state.get("model"),
                 "route": state.get("route"),
+                "rate_limit_profile": state.get("rate_limit_profile") or self.rate_limit_profile,
+                "provider_rate_limit_profile": state.get("provider_rate_limit_profile"),
             }
             level = logging.DEBUG if path in {"/health", "/readyz"} else logging.INFO
             logger.log(

@@ -28,6 +28,9 @@ GigaChat. Все провайдеры работают **внутри одног
 ## Возможности
 
 - OpenAI-compatible `POST /v1/chat/completions` (JSON и SSE streaming).
+- Профили rate-limit `safe` / `balanced` / `max` (`FP_RATE_LIMIT_PROFILE`) и
+  per-provider override `rate_limit_profile`; `safe` добавляет jitter и паузы,
+  `max` снимает лимиты шлюза, но не обходит upstream `429`.
 - OpenAI Responses API `POST /v1/responses` (JSON и SSE streaming, function
   calling и custom tools вроде `apply_patch`) для современного Codex CLI —
   stateless-подмножество поверх того же chat-стека.
@@ -762,6 +765,7 @@ print(response.choices[0].message.content)
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
 | `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
 | `FP_ADMIN_API_KEY` | пусто | ключ для `/admin/*`; без него админка только с loopback |
+| `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`; см. [docs/rate-limiting.md](docs/rate-limiting.md) |
 | `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |
 | `FP_CLIENT_MAX_CONCURRENCY` | `2` | одновременных запросов на клиента |
 | `FP_CLIENT_DAILY_REQUESTS` | `1000` | запросов/сутки на клиента с ключом |
