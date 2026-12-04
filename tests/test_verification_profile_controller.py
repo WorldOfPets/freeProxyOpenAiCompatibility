@@ -404,3 +404,69 @@ async def test_arena_open_completion_rechecks_pause_after_request_lock(tmp_path,
     assert (info.value.status_code, info.value.code) == (503, "verification_paused")
     assert calls == 1
     assert transport._request_lock.locked() is False
+
+
+@pytest.mark.asyncio
+async def test_qwen_release_timeout_then_retry_prepare(tmp_path, monkeypatch):
+    gate = _install_fake_playwright(monkeypatch)
+    monkeypatch.setattr(qwen_module, "PROFILE_RELEASE_TIMEOUT_SECONDS", 0.01)
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+
+    start_task = asyncio.create_task(transport._ensure_started())
+    await asyncio.wait_for(gate.started.wait(), timeout=2)
+    with pytest.raises(NativeError) as info:
+        await transport.release_profile()
+    assert (info.value.status_code, info.value.code) == (503, "provider_busy")
+    assert transport._verification_paused is False
+    assert transport._request_lock.locked() is False
+    assert transport._start_lock.locked() is True
+
+    gate.release.set()
+    await asyncio.wait_for(start_task, timeout=2)
+    assert gate.launches == 1
+
+    await transport.release_profile()
+    assert transport._verification_paused is True
+    assert transport._page is None
+    assert transport._browser is None
+    assert gate.browsers[0].closed is True
+
+    await transport.resume_profile()
+    await transport._ensure_started()
+    assert gate.launches == 2
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_release_timeout_then_retry_prepare(tmp_path, monkeypatch):
+    gate = _install_fake_playwright(monkeypatch)
+    monkeypatch.setattr(arena_module, "PROFILE_RELEASE_TIMEOUT_SECONDS", 0.01)
+    transport = ArenaBrowserTransport(tmp_path / "tokens.json")
+
+    async def auth() -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(transport, "_auth_async", auth)
+    start_task = asyncio.create_task(transport._ensure_started())
+    await asyncio.wait_for(gate.started.wait(), timeout=2)
+    with pytest.raises(NativeError) as info:
+        await transport.release_profile()
+    assert (info.value.status_code, info.value.code) == (503, "provider_busy")
+    assert transport._verification_paused is False
+    assert transport._request_lock.locked() is False
+    assert transport._start_lock.locked() is True
+
+    gate.release.set()
+    await asyncio.wait_for(start_task, timeout=2)
+    assert gate.launches == 1
+
+    await transport.release_profile()
+    assert transport._verification_paused is True
+    assert transport._page is None
+    assert transport._browser is None
+    assert gate.browsers[0].closed is True
+
+    await transport.resume_profile()
+    await transport._ensure_started()
+    assert gate.launches == 2
+    await transport.aclose()

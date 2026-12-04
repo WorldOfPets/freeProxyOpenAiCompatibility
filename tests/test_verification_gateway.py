@@ -1261,3 +1261,4 @@ async def test_paused_after_complete_does_not_restart_round(tmp_path, auth_heade
         assert current.attempts == 1
         assert app.state.runtimes["qwen"].active_requests == 0
         assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.runtimes["qwen"].status()["verification"]["pending"] is False

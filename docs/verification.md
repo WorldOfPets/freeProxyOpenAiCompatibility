@@ -78,8 +78,11 @@ POST /v1/chat/completions
   сразу получает `503` с тем же `verification_id`. Если профиль Qwen/Arena уже
   на паузе (`verification_paused`), это также verification-сигнал: запрос
   attach'ится к активной сессии и не открывает breaker. Поздний
-  `verification_paused` после `completed`/`failed`/`cancelled` возвращает
-  терминальную сессию как есть: новый раунд и `attempts` не начинаются.
+  `verification_paused` после `completed`/`failed`/`cancelled`/`expired`
+  возвращает терминальную сессию как есть: новый раунд и `attempts` не
+  начинаются, клиент получает `503` с текущим статусом сессии, а не зацикливает
+  retry. `expired` остаётся terminal до истечения TTL; после TTL broker может
+  создать новую сессию — это ожидаемо.
 - После `complete` шлюз не доверяет CLI слепо только для `reason=auth`:
   проверяется наличие и срок токена в auth store (без сетевых запросов к
   upstream). Для `captcha`/`waf` объективной проверки нет — `complete`

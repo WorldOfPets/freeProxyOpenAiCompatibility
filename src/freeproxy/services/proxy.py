@@ -769,7 +769,9 @@ class ProxyService:
         )
         if session.is_terminal:
             # A late ``verification_paused`` after complete/cancel/failure must
-            # not start another wait/retry loop.
+            # not start another wait/retry loop, and must not leave a stale
+            # "verification pending" flag in /admin/status.
+            runtime.clear_verification()
             raise self._verification_error(session)
         if self.settings.verification_mode == "async":
             raise self._verification_error(session)
@@ -793,7 +795,11 @@ class ProxyService:
             )
             session = result.session
             if result.outcome is WaitOutcome.COMPLETED:
-                self._reacquire_client_concurrency(request)
+                try:
+                    self._reacquire_client_concurrency(request)
+                except BaseException:
+                    runtime.clear_verification()
+                    raise
             elif result.outcome is WaitOutcome.TIMEOUT:
                 if self.settings.verification_fallback_on_timeout:
                     self._reacquire_client_concurrency(request)
@@ -801,6 +807,8 @@ class ProxyService:
                     return None, None, False
                 raise self._verification_error(session)
             else:
+                if session.is_terminal:
+                    runtime.clear_verification()
                 raise self._verification_error(session)
 
             try:
@@ -809,6 +817,7 @@ class ProxyService:
                     timeout=self.settings.global_queue_timeout_seconds,
                 )
             except TimeoutError:
+                runtime.clear_verification()
                 raise GatewayBusy() from None
             global_owned = True
             try:
@@ -816,6 +825,7 @@ class ProxyService:
             except BaseException:
                 self._release_global()
                 global_owned = False
+                runtime.clear_verification()
                 raise
 
             # Everything below owns a provider slot and the global semaphore.
@@ -837,6 +847,7 @@ class ProxyService:
                     slot = None
                     self._release_global()
                     global_owned = False
+                    runtime.clear_verification()
                     return None, None, False
                 except httpx.RequestError as exc:
                     runtime.record_failure(status_code=None, detail=type(exc).__name__)
@@ -852,6 +863,7 @@ class ProxyService:
                     slot = None
                     self._release_global()
                     global_owned = False
+                    runtime.clear_verification()
                     return None, None, False
 
                 if upstream.status_code >= 300:
@@ -868,6 +880,7 @@ class ProxyService:
                         )
                         self.verification.note_retried(session, request_id=request_id)
                         if session.is_terminal:
+                            runtime.clear_verification()
                             raise self._verification_error(session)
                         continue
 
@@ -893,6 +906,7 @@ class ProxyService:
                         408,
                         429,
                     }:
+                        runtime.clear_verification()
                         return (
                             self._client_error_response(
                                 upstream.status_code,
@@ -906,6 +920,7 @@ class ProxyService:
                             slot,
                             global_owned,
                         )
+                    runtime.clear_verification()
                     return None, slot, global_owned
 
                 response, transferred = await self._success_response(
@@ -933,6 +948,7 @@ class ProxyService:
                 if global_owned:
                     self._release_global()
                     global_owned = False
+                runtime.clear_verification()
                 raise
 
     async def _success_response(
