@@ -53,13 +53,28 @@ def auth_env() -> dict[str, str]:
 
 
 def _explicit_store_path(store: str | Path) -> Path:
-    """Validate an explicit store override instead of silently using a path."""
+    """Normalize an explicit store override.
+
+    Blank strings are rejected because ``--store ""`` is usually a shell
+    mistake. ``Path`` arguments keep normal path semantics, so ``Path(".")``
+    remains an intentional current-directory store.
+    """
     if isinstance(store, str):
         stripped = store.strip()
         if not stripped:
             raise ValueError("auth store path must not be blank")
         return Path(stripped)
     return Path(store)
+
+
+def _timeout_seconds(value: str | None) -> int:
+    if value is None:
+        return 600
+    try:
+        return int(value)
+    except ValueError:
+        # Do not echo the raw value: it may be a typo pasted near secrets.
+        raise ValueError("FP_AUTH_TIMEOUT_SECONDS must be an integer") from None
 
 
 @dataclass(frozen=True)
@@ -106,7 +121,7 @@ class AuthPaths:
             chrome_path=chrome_path or _first_env(env, "FP_AUTH_CHROME_PATH", "CHROME_PATH"),
             playwright_browsers_path=playwright_browsers_path
             or _first_env(env, "PLAYWRIGHT_BROWSERS_PATH"),
-            timeout_seconds=timeout_seconds or int(env.get("FP_AUTH_TIMEOUT_SECONDS", "600")),
+            timeout_seconds=timeout_seconds or _timeout_seconds(env.get("FP_AUTH_TIMEOUT_SECONDS")),
         )
 
     @property

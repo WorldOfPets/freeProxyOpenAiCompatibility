@@ -266,6 +266,28 @@ def test_auth_cli_blank_store_exits_cleanly(
     assert "store" in captured.err.lower() or "path" in captured.err.lower()
 
 
+def test_auth_cli_invalid_timeout_does_not_echo_raw_value(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("FP_AUTH_TIMEOUT_SECONDS", "not-a-number")
+    with pytest.raises(SystemExit) as excinfo:
+        auth_cli.main(["status"])
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert "FP_AUTH_TIMEOUT_SECONDS must be an integer" in captured.err
+    assert "not-a-number" not in captured.err
+
+
+def test_cli_auth_paths_explicit_path_dot_is_preserved() -> None:
+    assert AuthPaths.from_env(store=Path(".")).store == Path(".")
+
+
+def test_settings_model_config_keeps_source_precedence() -> None:
+    assert Settings.model_config.get("case_sensitive") is False
+    assert Settings.model_config.get("env_ignore_empty", False) is False
+
+
 @pytest.mark.parametrize(
     ("env", "expected"),
     [

@@ -16,6 +16,7 @@ import pytest
 
 from freeproxy.auth.store import TokenStore
 from freeproxy.check import CheckReport, CheckResult
+from freeproxy.config import DEFAULT_AUTH_STORE_PATH, Settings
 from freeproxy.doctor import ERROR, OK, Finding
 from freeproxy.initializer import (
     checks,
@@ -303,6 +304,80 @@ def test_provider_statuses_giga_from_env(tmp_path: Path) -> None:
     raw["GIGA_CLIENT_SECRET"] = "secret"
     statuses = {item.name: item for item in providers.provider_statuses(tmp_path, raw)}
     assert statuses["giga"].configured
+
+
+def _write_token_store(path: Path, provider: str = "deepseek") -> None:
+    TokenStore(path).save({"providers": {provider: {"token": "t" * 30, "updated_at": 1}}})
+
+
+def _settings_store(cwd: Path) -> Path:
+    settings = Settings(api_keys="k" * 32, _env_file=cwd / ".env")
+    return cwd / settings.auth_store_path
+
+
+def test_store_path_raw_fallback_without_env_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, raw = _store(tmp_path)
+    monkeypatch.delenv("FP_AUTH_STORE", raising=False)
+    assert providers.store_path(tmp_path, raw) == path
+
+
+def test_provider_statuses_blank_dotenv_canonical_uses_process_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "legacy-env.json")
+    expected = tmp_path / "legacy-env.json"
+    _write_token_store(expected)
+
+    assert providers.store_path(tmp_path, {}) == expected == _settings_store(tmp_path)
+    statuses = {item.name: item for item in providers.provider_statuses(tmp_path, {})}
+    assert statuses["deepseek"].configured
+    state = recovery.detect_installation(tmp_path, {}, include_network=False)
+    assert state.auth_store_present
+    assert "deepseek" in state.providers
+
+
+def test_provider_statuses_dotenv_canonical_defers_to_process_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=dotenv-canonical.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "env-legacy.json")
+    expected = tmp_path / "env-legacy.json"
+    _write_token_store(expected)
+
+    assert providers.store_path(tmp_path, {}) == expected == _settings_store(tmp_path)
+    statuses = {item.name: item for item in providers.provider_statuses(tmp_path, {})}
+    assert statuses["deepseek"].configured
+
+
+def test_provider_statuses_blank_process_legacy_stops_dotenv_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=dotenv-canonical.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "")
+    expected = tmp_path / DEFAULT_AUTH_STORE_PATH
+    _write_token_store(expected)
+
+    assert providers.store_path(tmp_path, {}) == expected == _settings_store(tmp_path)
+    statuses = {item.name: item for item in providers.provider_statuses(tmp_path, {})}
+    assert statuses["deepseek"].configured
+    state = recovery.detect_installation(tmp_path, {}, include_network=False)
+    assert state.auth_store_present
+    assert "deepseek" in state.providers
+
+
+def test_provider_statuses_reads_lowercase_legacy_dotenv_key(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").write_text("fp_auth_store=dotenv-legacy.json\n", encoding="utf-8")
+    expected = tmp_path / "dotenv-legacy.json"
+    _write_token_store(expected)
+
+    assert providers.store_path(tmp_path, {}) == expected == _settings_store(tmp_path)
+    statuses = {item.name: item for item in providers.provider_statuses(tmp_path, {})}
+    assert statuses["deepseek"].configured
 
 
 def test_run_auth_login_delegates_and_places_store_first(monkeypatch: pytest.MonkeyPatch) -> None:
