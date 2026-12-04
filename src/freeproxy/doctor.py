@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import ipaddress
-import json
 import os
 import socket
 import ssl
@@ -27,6 +26,7 @@ from dotenv import dotenv_values
 from pydantic import ValidationError
 
 from .auth.store import AuthStoreError, TokenStore
+from .cli_io import json_dumps, make_output_robust
 from .config import (
     ConfigurationError,
     Settings,
@@ -1228,13 +1228,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    make_output_robust()
     args = build_parser().parse_args(argv)
 
     findings = run_checks(include_network=not args.no_network)
     counts = summarize(findings)
 
     if args.json:
-        print(json.dumps(payload(findings), ensure_ascii=False, indent=2))
+        print(json_dumps(payload(findings), indent=2))
     else:
         print(render(findings, color=_supports_color(sys.stdout)))
 

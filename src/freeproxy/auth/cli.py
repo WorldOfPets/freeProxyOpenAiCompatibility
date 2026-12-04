@@ -6,6 +6,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ..cli_io import make_output_robust
 from .audit import append_audit
 from .capture import AuthCaptureError, capture
 from .cleanup import (
@@ -512,6 +513,7 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
+    make_output_robust()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

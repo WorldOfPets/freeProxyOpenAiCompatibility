@@ -20,6 +20,7 @@ import httpx
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
+from ..cli_io import make_output_robust
 from .paths import AuthPaths
 from .store import decode_jwt_expiry
 
@@ -323,6 +324,8 @@ async def capture(
     confirm: Callable[[], Awaitable[None]] | None = None,
     cdp_url: str | None = None,
 ) -> dict[str, Any]:
+    # capture() is also importable as a library, outside the guarded auth CLI.
+    make_output_robust()
     spec = SPECS.get(provider)
     if spec is None:
         raise AuthCaptureError(f"Unknown provider: {provider}")

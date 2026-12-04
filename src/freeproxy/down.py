@@ -16,7 +16,6 @@ Safety rules:
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import signal
 import sys
@@ -29,6 +28,7 @@ import httpx
 from dotenv import dotenv_values
 
 from . import state
+from .cli_io import json_dumps, make_output_robust
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -469,6 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    make_output_robust()
     args = build_parser().parse_args(argv)
     try:
         result, code = _run(args)
@@ -481,7 +482,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("freeproxy-down: interrupted", file=sys.stderr)
         return 1
     if args.json:
-        print(json.dumps(result.payload()))
+        print(json_dumps(result.payload()))
     else:
         _render(result)
     return code

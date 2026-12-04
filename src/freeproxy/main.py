@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import admin, chat, health, models, responses
+from .cli_io import make_output_robust
 from .config import ProviderConfig, ProxyConfig, Settings, load_proxy_config
 from .errors import ConfigurationError, ProxyError
 from .logging import configure_logging
@@ -427,6 +428,7 @@ def create_app(
 
 
 def main() -> None:
+    make_output_robust()
     try:
         settings = Settings()
     except (ValidationError, ConfigurationError) as exc:
