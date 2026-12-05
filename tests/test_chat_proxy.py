@@ -329,6 +329,22 @@ async def test_200_inline_error_is_not_a_success(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_empty_choices_with_error_code_is_inline_error(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [], "code": "captcha_required"})
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 503
+    assert app.state.metrics.providers["glm"].successes == 0
+
+
+@pytest.mark.asyncio
 async def test_non_sse_200_stream_is_not_a_success(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

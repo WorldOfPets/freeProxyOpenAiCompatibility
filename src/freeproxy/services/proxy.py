@@ -85,7 +85,7 @@ def _is_sse_content_type(value: str) -> bool:
 def _payload_from_bytes(raw: bytes) -> dict[str, Any] | None:
     try:
         payload = json.loads(raw[:_MAX_ERROR_BODY_BYTES])
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -97,15 +97,20 @@ def _inline_error_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
     that ``_error_facts_from_body`` understands (top-level ``code``/
     ``verification_*`` without a completion body).
     """
-    if "error" in payload and payload["error"] is not None:
-        error = payload["error"]
-        if isinstance(error, dict):
-            return error
-        if isinstance(error, str) and error.strip():
-            return {"message": error.strip()}
-        return {"message": "Upstream returned an inline error"}
-    if "choices" in payload or "output" in payload:
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices:
         return None
+    output = payload.get("output")
+    if isinstance(output, list) and output:
+        return None
+    if isinstance(output, str) and output:
+        return None
+
+    error = payload.get("error")
+    if isinstance(error, dict) and error:
+        return error
+    if isinstance(error, str) and error.strip():
+        return {"message": error.strip()}
     if any(payload.get(key) for key in ("code", "verification_reason", "verification_action")):
         return payload
     return None
@@ -140,7 +145,7 @@ def _scan_sse_line(line: bytes) -> tuple[bool, bool, bool]:
         return False, True, False
     try:
         obj = json.loads(data)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return False, False, False
     if not isinstance(obj, dict):
         return False, False, False
@@ -197,7 +202,7 @@ def _error_facts_from_body(
     text = raw[:_MAX_ERROR_BODY_BYTES].decode("utf-8", "replace")
     try:
         payload = json.loads(text)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return None, None, None, None, text
     if not isinstance(payload, dict):
         return None, None, None, None, text
