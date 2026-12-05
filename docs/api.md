@@ -127,6 +127,12 @@ event: error
 data: {"error":{"message":"Upstream stream was interrupted","type":"upstream_error","code":"stream_interrupted","param":null,"provider":"glm"}}
 ```
 
+Терминальные коды стрима: `stream_interrupted` (обрыв чтения),
+`stream_too_large` (лимит `FP_MAX_UPSTREAM_BYTES`), `stream_empty` (200 SSE без
+данных), `stream_incomplete` (clean EOF без `[DONE]`/`finish_reason`) и
+`stream_error` (inline error-кадр). Валидный `finish_reason` без `[DONE]`
+считается нормальным завершением.
+
 ### Принудительный провайдер
 
 ```http
