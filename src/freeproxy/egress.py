@@ -166,15 +166,17 @@ class ProxyEndpoint:
         return f"{self.scheme}://{userinfo}@{_format_authority(self.host, self.port)}"
 
     @property
-    def playwright_proxy(self) -> dict[str, str] | None:
-        """Playwright ``proxy=`` mapping, or ``None`` when no auth is needed."""
-        if self.username is None and self.password is None:
-            return None
-        return {
-            "server": self.safe_url,
-            "username": self.username or "",
-            "password": self.password or "",
-        }
+    def playwright_proxy(self) -> dict[str, str]:
+        """Playwright ``proxy=`` mapping that always carries the server.
+
+        ``None`` would tell Playwright to skip the proxy entirely, so even
+        unauthenticated endpoints must be passed as ``{"server": ...}``.
+        """
+        proxy = {"server": self.safe_url}
+        if self.username is not None or self.password is not None:
+            proxy["username"] = self.username or ""
+            proxy["password"] = self.password or ""
+        return proxy
 
     def __str__(self) -> str:
         return self.safe_url

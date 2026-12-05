@@ -302,11 +302,13 @@ def test_credentials_are_redacted_everywhere_except_httpx_url() -> None:
     assert snapshot[0]["safe_url"] == "https://proxy.example:8443"
 
 
-def test_endpoint_without_credentials_has_no_playwright_auth() -> None:
+def test_playwright_proxy_without_credentials_includes_server_only() -> None:
     endpoint: ProxyEndpoint = parse_proxy_urls("http://proxy.example:8080")[0]
 
     assert endpoint.httpx_proxy == endpoint.safe_url
-    assert endpoint.playwright_proxy is None
+    assert endpoint.playwright_proxy == {"server": "http://proxy.example:8080"}
+    assert "username" not in endpoint.playwright_proxy
+    assert "password" not in endpoint.playwright_proxy
 
 
 # --- sticky selection -------------------------------------------------------
