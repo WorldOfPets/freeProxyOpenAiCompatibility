@@ -110,7 +110,7 @@ async def test_giga_oauth_bearer_auth_key():
 
     service = GigaService(
         auth_key="auth-key",
-        transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -138,7 +138,7 @@ async def test_giga_oauth_basic_client_credentials_and_bearer_precedence():
     service = GigaService(
         client_id="client-id",
         client_secret="client-secret",
-        transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         timeout_seconds=5,
     )
     try:
@@ -153,7 +153,7 @@ async def test_giga_oauth_basic_client_credentials_and_bearer_precedence():
         auth_key="auth-key",
         client_id="client-id",
         client_secret="client-secret",
-        transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         timeout_seconds=5,
     )
     try:
@@ -174,7 +174,7 @@ async def test_giga_token_cache_and_refresh_near_expiry():
 
     service = GigaService(
         auth_key="auth-key",
-        transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: clock["now"],
         timeout_seconds=5,
     )
@@ -204,7 +204,7 @@ async def test_giga_concurrent_callers_share_one_refresh():
 
     service = GigaService(
         auth_key="auth-key",
-        transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -235,6 +235,7 @@ async def test_giga_401_refreshes_and_retries_once():
     app = create_giga_app(
         auth_key="auth-key",
         transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -264,6 +265,7 @@ async def test_giga_repeated_401_returns_upstream_auth_error():
     app = create_giga_app(
         auth_key="auth-key",
         transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -306,6 +308,7 @@ async def test_giga_concurrent_401_requests_share_one_forced_refresh():
     app = create_giga_app(
         auth_key="auth-key",
         transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -334,6 +337,7 @@ async def test_giga_429_preserves_retry_after():
     app = create_giga_app(
         auth_key="auth-key",
         transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -361,6 +365,7 @@ async def test_giga_5xx_is_mapped_and_html_is_not_dumped():
     app = create_giga_app(
         auth_key="auth-key",
         transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -398,6 +403,7 @@ async def test_giga_sse_passthrough_and_stream_closed():
     app = create_giga_app(
         auth_key="auth-key",
         transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -441,6 +447,7 @@ async def test_giga_stream_disconnect_closes_upstream():
     service = GigaService(
         auth_key="auth-key",
         transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -520,10 +527,10 @@ async def test_giga_unconfigured_health_and_chat():
 async def test_giga_tls_ca_bundle_is_passed_to_client(tmp_path: Path):
     ca_bundle = tmp_path / "giga-ca.pem"
     ca_bundle.write_text("test bundle")
-    captured: dict[str, Any] = {}
+    captured: list[dict[str, Any]] = []
 
     def factory(**kwargs: Any) -> httpx.AsyncClient:
-        captured.update(kwargs)
+        captured.append(kwargs)
         return httpx.AsyncClient(
             transport=httpx.MockTransport(lambda request: httpx.Response(200)),
             timeout=1.0,
@@ -535,17 +542,17 @@ async def test_giga_tls_ca_bundle_is_passed_to_client(tmp_path: Path):
         client_factory=factory,
     )
     try:
-        assert captured["verify"] == str(ca_bundle)
+        assert [item["verify"] for item in captured] == [str(ca_bundle), str(ca_bundle)]
     finally:
         await service.aclose()
 
 
 @pytest.mark.asyncio
 async def test_giga_tls_verification_disabled_warns(caplog: pytest.LogCaptureFixture):
-    captured: dict[str, Any] = {}
+    captured: list[dict[str, Any]] = []
 
     def factory(**kwargs: Any) -> httpx.AsyncClient:
-        captured.update(kwargs)
+        captured.append(kwargs)
         return httpx.AsyncClient(
             transport=httpx.MockTransport(lambda request: httpx.Response(200)),
             timeout=1.0,
@@ -558,7 +565,7 @@ async def test_giga_tls_verification_disabled_warns(caplog: pytest.LogCaptureFix
             client_factory=factory,
         )
     try:
-        assert captured["verify"] is False
+        assert [item["verify"] for item in captured] == [False, False]
         assert any("verification is disabled" in record.message for record in caplog.records)
     finally:
         await service.aclose()
@@ -578,6 +585,7 @@ async def test_giga_oauth_error_does_not_leak_secrets(caplog: pytest.LogCaptureF
         app = create_giga_app(
             auth_key=secret,
             transport=httpx.MockTransport(handler),
+            token_transport=httpx.MockTransport(handler),
             timeout_seconds=5,
         )
         try:
@@ -727,6 +735,7 @@ async def test_giga_verify_ssl_false_with_missing_ca_stays_healthy(tmp_path: Pat
         ca_bundle=missing,
         verify_ssl=False,
         transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -768,7 +777,7 @@ async def test_giga_oauth_error_redacts_basic_credentials(
     service = GigaService(
         client_id=client_id,
         client_secret=client_secret,
-        transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         timeout_seconds=5,
     )
     try:
@@ -873,6 +882,7 @@ def _tool_app(handler: Any):
     return create_giga_app(
         auth_key="auth-key",
         transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )
@@ -1664,7 +1674,7 @@ async def test_giga_oauth_status_mapping(status, expected_status, expected_code,
 
     service = GigaService(
         auth_key="auth-key",
-        transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
         timeout_seconds=5,
     )

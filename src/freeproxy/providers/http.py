@@ -31,9 +31,16 @@ def build_auth_headers(config: ProviderConfig) -> dict[str, str]:
 class ProviderHTTP:
     """Small adapter around one OpenAI-compatible upstream."""
 
-    def __init__(self, client: httpx.AsyncClient, config: ProviderConfig) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        config: ProviderConfig,
+        *,
+        control_client: httpx.AsyncClient | None = None,
+    ) -> None:
         self.client = client
         self.config = config
+        self._control_client = control_client or client
 
     def auth_headers(self) -> dict[str, str]:
         return build_auth_headers(self.config)
@@ -62,7 +69,7 @@ class ProviderHTTP:
         return headers
 
     async def list_models(self, timeout_seconds: float) -> list[str]:
-        response = await self.client.get(
+        response = await self._control_client.get(
             self.config.models_url,
             headers=self._base_headers(),
             timeout=httpx.Timeout(timeout_seconds, connect=timeout_seconds),
@@ -96,7 +103,7 @@ class ProviderHTTP:
     async def health(self, timeout_seconds: float) -> HealthResult:
         started = time.perf_counter()
         try:
-            response = await self.client.get(
+            response = await self._control_client.get(
                 self.config.health_check_url,
                 headers=self._base_headers(),
                 timeout=httpx.Timeout(timeout_seconds, connect=timeout_seconds),

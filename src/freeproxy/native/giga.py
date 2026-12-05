@@ -702,6 +702,7 @@ class GigaService:
         verify_ssl: bool = True,
         timeout_seconds: float = 120.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        token_transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], float] = time.time,
         client_factory: ClientFactory = build_http_client,
         model: str = DEFAULT_MODEL,
@@ -742,8 +743,15 @@ class GigaService:
             verify=self.verify,
             timeout_seconds=timeout_seconds,
         )
+        # OAuth traffic must stay off the egress proxy pool: the token request
+        # carries the provider credentials and is never routed through it.
+        self._token_client = client_factory(
+            transport=token_transport,
+            verify=self.verify,
+            timeout_seconds=timeout_seconds,
+        )
         self.tokens = GigaTokenManager(
-            self._client,
+            self._token_client,
             auth_key=self.auth_key,
             client_id=self.client_id,
             client_secret=self.client_secret,
@@ -752,6 +760,7 @@ class GigaService:
             clock=clock,
             config_error=self.config_error,
         )
+        self._closed = False
 
     @property
     def configured(self) -> bool:
@@ -866,7 +875,20 @@ class GigaService:
             await completion.aclose()
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._closed:
+            return
+        self._closed = True
+        results = await asyncio.gather(
+            self._client.aclose(),
+            self._token_client.aclose(),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                logger.warning(
+                    "native GigaChat client close failed: %s",
+                    type(result).__name__,
+                )
 
 
 def _native_error_response(exc: NativeError) -> JSONResponse:
@@ -891,6 +913,7 @@ def create_giga_app(
     timeout_seconds: float = 120.0,
     model: str = DEFAULT_MODEL,
     transport: httpx.AsyncBaseTransport | None = None,
+    token_transport: httpx.AsyncBaseTransport | None = None,
     clock: Callable[[], float] = time.time,
     client_factory: ClientFactory = build_http_client,
 ) -> FastAPI:
@@ -905,6 +928,7 @@ def create_giga_app(
         verify_ssl=verify_ssl,
         timeout_seconds=timeout_seconds,
         transport=transport,
+        token_transport=token_transport,
         clock=clock,
         client_factory=client_factory,
         model=model,
