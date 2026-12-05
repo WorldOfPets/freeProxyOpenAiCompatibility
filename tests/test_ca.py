@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import ssl
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from freeproxy.ca import (
     main,
     remove_ca,
 )
+from freeproxy.setup import backup as backup_module
 from tests.test_doctor import TEST_CA_PEM
 
 ROOT_PEM = TEST_CA_PEM.encode()
@@ -872,3 +874,93 @@ def test_remove_usage_errors_exit_two(tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as bad_flag:
         main(["remove", "--nope"])
     assert bad_flag.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# Symlink-safe install/backups
+
+
+def _symlink_or_skip(target: Path, link: Path) -> None:
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError) as exc:  # pragma: no cover - platform guard
+        pytest.skip(f"cannot create a symlink in this environment: {exc}")
+
+
+def test_install_refuses_dangling_symlink_without_force(tmp_path: Path) -> None:
+    target = tmp_path / "certs"
+    target.mkdir()
+    outside = tmp_path / "outside.pem"
+    link = target / BUNDLE_NAME
+    _symlink_or_skip(outside, link)
+
+    with pytest.raises(CAError, match="--force"):
+        install(target, client_factory=_factory_for(_pem_handler()))
+
+    assert link.is_symlink()
+    assert os.readlink(link) == str(outside)
+    assert not outside.exists()
+    assert not (target / ROOT_NAME).exists()
+    assert not (target / SUB_NAME).exists()
+
+
+def test_install_force_backs_up_dangling_symlink_as_link(tmp_path: Path) -> None:
+    target = tmp_path / "certs"
+    target.mkdir()
+    outside = tmp_path / "outside.pem"
+    link = target / BUNDLE_NAME
+    _symlink_or_skip(outside, link)
+
+    result = install(target, force=True, client_factory=_factory_for(_pem_handler()))
+
+    assert not link.is_symlink()
+    assert link.is_file()
+    backups = list(target.glob(f"{BUNDLE_NAME}.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].is_symlink()
+    assert os.readlink(backups[0]) == str(outside)
+    assert not outside.exists()
+    assert result.backups == [(link, backups[0])]
+    assert (target / ROOT_NAME).is_file()
+    assert (target / SUB_NAME).is_file()
+
+
+def test_install_force_backs_up_valid_symlink_as_link_not_contents(tmp_path: Path) -> None:
+    target = tmp_path / "certs"
+    target.mkdir()
+    outside = tmp_path / "outside.pem"
+    outside.write_text("outside sentinel\n", encoding="utf-8")
+    link = target / BUNDLE_NAME
+    _symlink_or_skip(outside, link)
+
+    install(target, force=True, client_factory=_factory_for(_pem_handler()))
+
+    backups = list(target.glob(f"{BUNDLE_NAME}.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].is_symlink()
+    assert os.readlink(backups[0]) == str(outside)
+    assert outside.read_text(encoding="utf-8") == "outside sentinel\n"
+    assert link.is_file() and not link.is_symlink()
+
+
+def test_install_force_skips_dangling_bak_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stamp = "20240102-030405"
+    monkeypatch.setattr(backup_module, "timestamp", lambda now=None: stamp)
+    target = tmp_path / "certs"
+    target.mkdir()
+    outside = tmp_path / "outside.pem"
+    occupied = target / f"{BUNDLE_NAME}.bak-{stamp}"
+    _symlink_or_skip(outside, occupied)
+    (target / BUNDLE_NAME).write_text("old-bundle", encoding="utf-8")
+
+    install(target, force=True, client_factory=_factory_for(_pem_handler()))
+
+    assert occupied.is_symlink()
+    assert os.readlink(occupied) == str(outside)
+    assert not outside.exists()
+    fresh = target / f"{BUNDLE_NAME}.bak-{stamp}-1"
+    assert fresh.is_file() and not fresh.is_symlink()
+    assert fresh.read_text(encoding="utf-8") == "old-bundle"
+    assert (target / BUNDLE_NAME).read_bytes().startswith(b"-----BEGIN CERTIFICATE-----")

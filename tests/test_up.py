@@ -5,6 +5,7 @@ import socket
 import stat
 import subprocess
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1717,3 +1718,138 @@ def test_base_url_with_credentials_is_usage_error(
     with pytest.raises(SystemExit) as info:
         up.main(["--base-url", "http://user:pass@127.0.0.1:8080"])
     assert info.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# Symlink-safe .env handling
+
+
+def _symlink_or_skip(target: Path, link: Path) -> None:
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError) as exc:  # pragma: no cover - platform guard
+        pytest.skip(f"cannot create a symlink in this environment: {exc}")
+
+
+def test_symlinked_env_is_refused_without_force_env(tmp_path: Path) -> None:
+    outside = tmp_path / "real.env"
+    sentinel = "FP_HOST=10.9.9.9\nFP_PORT=9999\nFP_API_KEYS=outside-secret\n"
+    outside.write_text(sentinel, encoding="utf-8")
+    os.chmod(outside, 0o640)
+    env_file = tmp_path / ".env"
+    _symlink_or_skip(outside, env_file)
+
+    with pytest.raises(up.UpError) as info:
+        up.ensure_env(tmp_path)
+
+    assert "symlink" in info.value.message.lower()
+    assert env_file.is_symlink()
+    assert os.readlink(env_file) == str(outside)
+    assert outside.read_text(encoding="utf-8") == sentinel
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o640
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_dangling_env_symlink_is_refused_without_force_env(tmp_path: Path) -> None:
+    outside = tmp_path / "missing.env"
+    env_file = tmp_path / ".env"
+    _symlink_or_skip(outside, env_file)
+
+    with pytest.raises(up.UpError):
+        up.ensure_env(tmp_path)
+
+    assert env_file.is_symlink()
+    assert os.readlink(env_file) == str(outside)
+    assert not outside.exists()
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_force_env_symlink_backs_up_link_and_writes_regular_env(tmp_path: Path) -> None:
+    outside = tmp_path / "real.env"
+    sentinel = "FP_HOST=10.9.9.9\nFP_PORT=9999\nFP_API_KEYS=outside-secret\n"
+    outside.write_text(sentinel, encoding="utf-8")
+    os.chmod(outside, 0o640)
+    env_file = tmp_path / ".env"
+    _symlink_or_skip(outside, env_file)
+
+    plan = up.ensure_env(tmp_path, force_env=True)
+
+    assert plan.action == "overwrite"
+    assert plan.values["FP_HOST"] == "127.0.0.1"
+    assert not env_file.is_symlink()
+    assert env_file.is_file()
+    content = env_file.read_text(encoding="utf-8")
+    assert "outside-secret" not in content
+    assert "10.9.9.9" not in content
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    backups = list(tmp_path.glob(".env.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].is_symlink()
+    assert os.readlink(backups[0]) == str(outside)
+    assert outside.read_text(encoding="utf-8") == sentinel
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o640
+
+
+def test_force_env_dangling_symlink_backs_up_link_without_creating_target(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "missing.env"
+    env_file = tmp_path / ".env"
+    _symlink_or_skip(outside, env_file)
+
+    plan = up.ensure_env(tmp_path, force_env=True)
+
+    assert plan.action == "overwrite"
+    assert not env_file.is_symlink()
+    assert env_file.is_file()
+    backups = list(tmp_path.glob(".env.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].is_symlink()
+    assert os.readlink(backups[0]) == str(outside)
+    assert not outside.exists()
+
+
+def test_force_env_skips_dangling_bak_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moment = datetime(2024, 1, 2, 3, 4, 5)
+    monkeypatch.setattr(up, "datetime", SimpleNamespace(now=lambda: moment))
+    env_file = _write_env(tmp_path)
+    outside = tmp_path / "missing.bak"
+    occupied = tmp_path / ".env.bak-20240102-030405"
+    _symlink_or_skip(outside, occupied)
+
+    plan = up.ensure_env(tmp_path, force_env=True)
+
+    assert plan.action == "overwrite"
+    assert occupied.is_symlink()
+    assert os.readlink(occupied) == str(outside)
+    assert not outside.exists()
+    fresh = tmp_path / ".env.bak-20240102-030405-1"
+    assert fresh.is_file() and not fresh.is_symlink()
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_tighten_env_permissions_never_chmods_symlink_target(tmp_path: Path) -> None:
+    outside = tmp_path / "real.env"
+    outside.write_text("FP_API_KEYS=outside-secret\n", encoding="utf-8")
+    os.chmod(outside, 0o644)
+    env_file = tmp_path / ".env"
+    _symlink_or_skip(outside, env_file)
+
+    assert up._tighten_env_permissions(env_file) is False
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o644
+
+
+def test_write_private_replaces_symlink_without_touching_target(tmp_path: Path) -> None:
+    outside = tmp_path / "real.env"
+    outside.write_text("outside sentinel\n", encoding="utf-8")
+    env_file = tmp_path / ".env"
+    _symlink_or_skip(outside, env_file)
+
+    up._write_private(env_file, "FP_API_KEYS=fresh\n")
+
+    assert not env_file.is_symlink()
+    assert env_file.read_text(encoding="utf-8") == "FP_API_KEYS=fresh\n"
+    assert outside.read_text(encoding="utf-8") == "outside sentinel\n"

@@ -28,6 +28,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -205,10 +206,13 @@ def _template_text(cwd: Path) -> str:
 
 def _backup_path(target: Path) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    candidate = target.with_name(f"{target.name}.bak-{stamp}")
+    base = f"{target.name}.bak-{stamp}"
+    candidate = target.with_name(base)
     counter = 1
-    while candidate.exists():
-        candidate = candidate.with_name(f"{candidate.name}-{counter}")
+    # ``lexists`` counts a dangling ``.env.bak-*`` symlink as occupied so it is
+    # never followed and the next free name is chosen instead.
+    while os.path.lexists(candidate):
+        candidate = target.with_name(f"{base}-{counter}")
         counter += 1
     return candidate
 
@@ -223,6 +227,8 @@ def _write_private(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temp_path, 0o600)
+        # ``os.replace`` swaps the directory entry itself, so a destination
+        # symlink is replaced rather than followed.
         os.replace(temp_path, path)
     except BaseException:
         with suppress(OSError):
@@ -231,11 +237,18 @@ def _write_private(path: Path, text: str) -> None:
 
 
 def _tighten_env_permissions(path: Path) -> bool:
-    """Restrict an existing ``.env`` to 0600; return True when it was loosened."""
+    """Restrict an existing ``.env`` to 0600; return True when it was loosened.
+
+    ``lstat`` and an explicit symlink check keep a symlinked ``.env`` from
+    chmod-ing (and therefore mutating) the link's target.
+    """
     try:
-        mode = os.stat(path).st_mode & 0o777
+        info = os.lstat(path)
     except OSError:
         return False
+    if stat.S_ISLNK(info.st_mode):
+        return False
+    mode = info.st_mode & 0o777
     if not mode & 0o077:
         return False
     try:
@@ -343,9 +356,21 @@ def ensure_env(
     force_env: bool = False,
     dry_run: bool = False,
 ) -> EnvPlan:
-    """Create or keep ``cwd/.env``; never overwrite without ``force_env``."""
+    """Create or keep ``cwd/.env``; never overwrite without ``force_env``.
+
+    ``.env`` must be a regular file. A symlink (dangling or valid) is refused
+    unless ``force_env`` is set; with ``force_env`` the link itself is backed up
+    and replaced by a fresh regular file without reading or writing its target.
+    """
     path = cwd / ".env"
-    exists = path.is_file()
+    is_symlink = path.is_symlink()
+    if is_symlink and not force_env:
+        raise UpError(
+            f"{path} is a symlink; refusing to read or modify its target.",
+            "Remove the symlink, or re-run with `--force-env` to back up the link "
+            "and write a new regular .env.",
+        )
+    exists = path.is_file() and not is_symlink
 
     if exists and not force_env:
         values = _read_dotenv(path)
@@ -364,8 +389,10 @@ def ensure_env(
         action = "overwrite"
         previous = _read_dotenv(path)
     else:
+        # A symlink only reaches this branch with ``force_env``: start from the
+        # template/defaults instead of reading previous values from its target.
         base_text = _template_text(cwd)
-        action = "create"
+        action = "overwrite" if is_symlink else "create"
         previous = {}
 
     client_key = secrets.token_urlsafe(32)
@@ -391,7 +418,25 @@ def ensure_env(
             values=values,
             client_key=client_key,
         )
-    if exists:
+    if is_symlink:
+        from .setup.backup import backup_file
+
+        try:
+            # Store the link itself (never its target contents) under a fresh,
+            # non-followed ``.env.bak-*`` name.
+            backup = backup_file(path)
+        except OSError as exc:
+            raise UpError(
+                f"cannot back up {path} ({exc.strerror or type(exc).__name__}); "
+                "refusing to overwrite it.",
+                "Check the directory permissions and free space, then re-run.",
+            ) from None
+        if backup is None:
+            raise UpError(
+                f"cannot back up {path}: it no longer exists.",
+                "Re-run after checking the symlink.",
+            )
+    elif exists:
         backup = _backup_path(path)
         try:
             # Same 0600 atomic writer as .env: the backup still contains keys.
