@@ -31,6 +31,8 @@ from .cli_io import json_dumps, make_output_robust
 from .config import (
     ConfigurationError,
     Settings,
+    env_flag,
+    env_value,
     is_loopback_host,
     is_placeholder_key,
     load_proxy_config,
@@ -97,7 +99,7 @@ def _chrome_candidates(
         if candidate not in candidates:
             candidates.append(candidate)
 
-    override = (env.get("FP_AUTH_CHROME_PATH") or "").strip() or (
+    override = (env_value(env, "FP_AUTH_CHROME_PATH") or "").strip() or (
         env.get("CHROME_PATH") or ""
     ).strip()
     if override:
@@ -340,7 +342,7 @@ def _bind_findings(raw: dict[str, str]) -> tuple[str, int, bool, list[Finding]]:
     port = DEFAULT_PORT
     valid = True
 
-    raw_host = raw.get("FP_HOST")
+    raw_host = env_value(raw, "FP_HOST")
     if raw_host is not None and raw_host.strip():
         cleaned_host, host_error = _clean_host(raw_host)
         if cleaned_host is None:
@@ -357,7 +359,7 @@ def _bind_findings(raw: dict[str, str]) -> tuple[str, int, bool, list[Finding]]:
         else:
             host = cleaned_host
 
-    raw_port = raw.get("FP_PORT")
+    raw_port = env_value(raw, "FP_PORT")
     if raw_port is not None and raw_port.strip():
         cleaned_port, port_error = _clean_port(raw_port)
         if cleaned_port is None:
@@ -442,7 +444,7 @@ def _load_settings(
 
 
 def _raw_keys(raw: dict[str, str]) -> list[str]:
-    value = raw.get("FP_API_KEYS", "")
+    value = env_value(raw, "FP_API_KEYS") or ""
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
@@ -457,7 +459,7 @@ def _client_auth_findings(
     unique = list(dict.fromkeys(keys))
     remote_bind = not is_loopback_host(host)
     anonymous = (
-        settings.allow_anonymous if settings is not None else _flag(raw.get("FP_ALLOW_ANONYMOUS"))
+        settings.allow_anonymous if settings is not None else env_flag(raw, "FP_ALLOW_ANONYMOUS")
     )
 
     if not keys:
@@ -543,7 +545,7 @@ def _client_auth_findings(
             )
         )
 
-    admin_key = raw.get("FP_ADMIN_API_KEY", "").strip()
+    admin_key = (env_value(raw, "FP_ADMIN_API_KEY") or "").strip()
     if not admin_key:
         findings.append(
             Finding(
@@ -843,7 +845,7 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     chromium_dirs = sorted(cache_dir.glob("chromium-*")) if cache_dir.is_dir() else []
     chrome_candidates = _chrome_candidates(env=raw)
     chrome_path = next((path for path in chrome_candidates if path.is_file()), None)
-    channel = (raw.get("FP_AUTH_BROWSER_CHANNEL") or "").strip().lower() or "chrome"
+    channel = (env_value(raw, "FP_AUTH_BROWSER_CHANNEL") or "").strip().lower() or "chrome"
 
     if channel == "chrome":
         if chrome_path is not None:
@@ -908,7 +910,9 @@ def _providers_file(ctx: _Context) -> Path:
     """Resolve the providers registry path exactly like the settings loader."""
     if ctx.settings is not None:
         return _resolve_path(ctx.cwd, ctx.settings.providers_file)
-    return _resolve_path(ctx.cwd, ctx.raw.get("FP_PROVIDERS_FILE") or "config/providers.json")
+    return _resolve_path(
+        ctx.cwd, env_value(ctx.raw, "FP_PROVIDERS_FILE") or "config/providers.json"
+    )
 
 
 def _giga_provider_enabled(ctx: _Context) -> bool:
@@ -948,7 +952,7 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
     if ctx.settings is not None:
         default_alias = ctx.settings.default_alias
     else:
-        default_alias = ctx.raw.get("FP_DEFAULT_ALIAS") or "auto"
+        default_alias = env_value(ctx.raw, "FP_DEFAULT_ALIAS") or "auto"
 
     try:
         config = load_proxy_config(providers_file, env=ctx.raw)
@@ -1015,7 +1019,7 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
         if ctx.settings is not None:
             arena_headless = ctx.settings.arena_headless
         else:
-            arena_headless = _flag(ctx.raw.get("FP_ARENA_HEADLESS"), default=True)
+            arena_headless = _flag(env_value(ctx.raw, "FP_ARENA_HEADLESS"), default=True)
         if arena_headless:
             findings.append(
                 Finding(

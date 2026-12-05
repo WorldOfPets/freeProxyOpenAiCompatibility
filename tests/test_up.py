@@ -211,6 +211,57 @@ def test_existing_env_is_not_rewritten(
     assert not list(tmp_path.glob(".env.bak-*"))
 
 
+def test_existing_anonymous_env_with_lowercase_names_stays_keyless(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "fp_host=127.0.0.1\nfp_port=18080\nfp_api_keys=\nfp_allow_anonymous=true\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    _serve(monkeypatch, _handler(anonymous=True))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = capsys.readouterr().out
+    assert "Gateway already running at http://127.0.0.1:18080." in output
+    assert "anonymous access accepted" in output
+    assert "auth      anonymous" in output
+
+
+def test_existing_env_with_lowercase_key_is_used_without_rewrite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"fp_host=127.0.0.1\nfp_port=18081\nfp_api_keys={KEY}\nfp_allow_anonymous=false\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    _serve(monkeypatch, _handler(expected_key=KEY))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = capsys.readouterr().out
+    assert "Gateway already running at http://127.0.0.1:18081." in output
+    assert "client key accepted" in output
+
+
 def test_existing_anonymous_env_stays_keyless(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -321,6 +372,22 @@ def test_existing_env_empty_key_is_repaired(tmp_path: Path) -> None:
     assert f"FP_API_KEYS={plan.client_key}" in env_file.read_text(encoding="utf-8")
 
 
+def test_lowercase_placeholder_is_repaired_in_place(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "fp_api_keys=replace-with-a-long-random-key-0123456789\n",
+        encoding="utf-8",
+    )
+
+    plan = up.ensure_env(tmp_path)
+
+    assert plan.action == "repaired"
+    content = env_file.read_text(encoding="utf-8")
+    assert f"fp_api_keys={plan.client_key}\n" in content
+    assert "FP_API_KEYS=" not in content
+    assert "replace-with" not in content
+
+
 def test_placeholder_is_dropped_when_a_real_key_exists(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -348,6 +415,34 @@ def test_placeholder_key_is_repaired_in_dry_run(tmp_path: Path) -> None:
     assert plan.client_key
     assert env_file.read_bytes() == before
     assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_missing_effective_key_fails_before_touching_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_bytes()
+    # The process environment wins over .env, so this blanks the effective key
+    # while leaving .env itself valid and untouched.
+    monkeypatch.setenv("FP_API_KEYS", "")
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    _serve(monkeypatch, handler)
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    assert "no client API key" in capsys.readouterr().err
+    assert requested == []
+    assert env_file.read_bytes() == before
 
 
 def test_up_refuses_public_key_from_process_env(
@@ -1334,6 +1429,26 @@ def test_gateway_health_timeout_terminates_spawned_process(
     assert "did not become healthy" in error
     assert "address already in use" in error
     assert "Traceback" not in captured.out + error
+
+
+def test_models_check_failure_stops_spawned_gateway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None, models=401))
+    process = _RecordingProcess()
+    _spawn_recording(monkeypatch, process)
+    monkeypatch.setattr(up, "_wait_for_health", lambda client, origin, timeout: True)
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    assert process.terminated is True
+    assert not (tmp_path / "state" / "gateway.pid").exists()
+    assert "does not accept the key" in capsys.readouterr().err
 
 
 def test_gateway_health_timeout_kills_stubborn_process(
