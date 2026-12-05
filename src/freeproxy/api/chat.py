@@ -75,8 +75,11 @@ _CHAT_REQUEST_SCHEMA = {
 async def chat_completions(
     request: Request,
     _identity: Annotated[ClientIdentity, Depends(authenticate)],
-    limits: Annotated[ClientLimitResult, Depends(enforce_client_limits)],
+    # Concurrency is admitted first: a rejected concurrent request must not
+    # consume RPM/daily/global quota. The slot is released by FastAPI cleanup
+    # if a later dependency rejects the request.
     _concurrency: Annotated[None, Depends(enforce_client_concurrency)],
+    limits: Annotated[ClientLimitResult, Depends(enforce_client_limits)],
 ) -> Response:
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/json":
