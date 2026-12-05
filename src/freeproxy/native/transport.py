@@ -105,11 +105,13 @@ class _StreamingASGIByteStream(httpx.AsyncByteStream):
         task: asyncio.Task[None],
         read_timeout: float | None,
         request: httpx.Request,
+        disconnected: asyncio.Event,
     ) -> None:
         self._queue = queue
         self._task = task
         self._read_timeout = read_timeout
         self._request = request
+        self._disconnected = disconnected
         self._closed = False
 
     async def _next_chunk(self) -> bytes | _EndOfBody | _AppError:
@@ -142,6 +144,9 @@ class _StreamingASGIByteStream(httpx.AsyncByteStream):
         if self._closed:
             return
         self._closed = True
+        # Wake a pending ``receive`` in the app so it can observe the
+        # disconnect before the app task is cancelled.
+        self._disconnected.set()
         await _cancel_task(self._task)
 
 
@@ -183,12 +188,17 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
         )
         start_future: asyncio.Future[tuple[int, list[tuple[bytes, bytes]]]] = loop.create_future()
         body_complete = asyncio.Event()
+        disconnected = asyncio.Event()
         response_started = False
         receive_done = False
 
         async def receive() -> Message:
             nonlocal receive_done
             if receive_done:
+                # Do not fake a disconnect: streaming frameworks listen for
+                # ``http.disconnect`` to stop the response early.  Block until
+                # the consumer actually closes the stream (or cancels the app).
+                await disconnected.wait()
                 return {"type": "http.disconnect"}
             receive_done = True
             return {
@@ -286,6 +296,7 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
             task=task,
             read_timeout=read_timeout,
             request=request,
+            disconnected=disconnected,
         )
         return httpx.Response(
             status_code=status,
