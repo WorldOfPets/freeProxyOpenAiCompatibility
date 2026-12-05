@@ -32,6 +32,7 @@ from .config import (
     resolve_auth_store_path_layers,
     resolve_giga_env,
 )
+from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_urls
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -388,6 +389,45 @@ def _local_config(
         )
 
 
+def _egress_payload(
+    config: ProxyConfig | None,
+    settings: Settings | None,
+    raw: dict[str, str],
+) -> dict[str, Any]:
+    """Summarise the egress pool without echoing proxy URLs or credentials."""
+    error: str | None = None
+    if settings is not None:
+        mode = settings.proxy_mode
+        urls = settings.proxy_urls.get_secret_value()
+    else:
+        mode_text = (raw.get("FP_PROXY_MODE") or "").strip()
+        try:
+            mode = EgressProxyMode(mode_text) if mode_text else EgressProxyMode.OFF
+        except ValueError:
+            mode = EgressProxyMode.OFF
+            error = "FP_PROXY_MODE must be one of: off, egress, all"
+        urls = raw.get("FP_PROXY_URLS") or ""
+
+    endpoints: list[ProxyEndpoint] = []
+    try:
+        endpoints = parse_proxy_urls(urls, allow_private=True)
+    except ValueError as exc:
+        # parse_proxy_urls never includes the URL or its userinfo in errors.
+        error = str(exc) if error is None else f"{error}; {exc}"
+
+    providers = (
+        [provider.id for provider in config.providers if provider.egress_proxy]
+        if config is not None
+        else []
+    )
+    return {
+        "mode": mode.value,
+        "configured": len(endpoints),
+        "providers": providers,
+        "error": error,
+    }
+
+
 def _safe_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -639,6 +679,7 @@ def collect(
             "providers_file": str(providers_file),
             "error": config_error,
         },
+        "egress_proxy": _egress_payload(config, settings, raw),
         "settings": {
             "error": settings_error,
         },
@@ -777,6 +818,14 @@ def render(data: dict[str, Any], *, color: bool = False) -> str:
                 f"{provider['model_count']:<7} {_health_cell(provider['health']):<10} "
                 f"{_breaker_cell(provider['breaker']):<14} {_rpm_cell(provider['rpm'])}"
             )
+
+    egress = data["egress_proxy"]
+    lines.extend(["", "Egress proxy"])
+    lines.append(f"  Mode       {egress['mode']}")
+    lines.append(f"  Configured {egress['configured']}")
+    lines.append(f"  Providers  {', '.join(egress['providers']) or 'none'}")
+    if egress["error"]:
+        lines.append(f"  ERROR      {egress['error']}")
 
     lines.extend(["", "Aliases"])
     if not data["aliases"]:

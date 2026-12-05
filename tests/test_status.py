@@ -29,7 +29,12 @@ def _write_env(root: Path, values: dict[str, str]) -> Path:
     return path
 
 
-def _write_providers(root: Path, *, enabled: bool = True) -> Path:
+def _write_providers(
+    root: Path,
+    *,
+    enabled: bool = True,
+    egress_proxy: bool = False,
+) -> Path:
     config = {
         "version": 1,
         "providers": [
@@ -44,6 +49,7 @@ def _write_providers(root: Path, *, enabled: bool = True) -> Path:
                 "enabled": enabled,
                 "models": ["deepseek-chat"],
                 "default_model": "deepseek-chat",
+                "egress_proxy": egress_proxy,
             },
             {
                 "id": "qwen",
@@ -56,6 +62,7 @@ def _write_providers(root: Path, *, enabled: bool = True) -> Path:
                 "enabled": enabled,
                 "models": ["qwen3-max", "qwen3-plus"],
                 "default_model": "qwen3-max",
+                "egress_proxy": egress_proxy,
             },
         ],
         "aliases": {"auto": ["deepseek/deepseek-chat", "qwen/qwen3-max"]},
@@ -757,3 +764,74 @@ def test_empty_admin_provider_list_is_still_admin_source(
     assert data["gateway"]["admin"]["accepted"] is True
     assert data["gateway"]["admin"]["provider_count"] == 0
     assert "no providers reported" in status.render(data)
+
+
+def test_egress_proxy_defaults_to_off(tmp_path: Path) -> None:
+    _setup(tmp_path)
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+
+    assert data["egress_proxy"] == {
+        "mode": "off",
+        "configured": 0,
+        "providers": [],
+        "error": None,
+    }
+    human = status.render(data)
+    assert "Egress proxy" in human
+    assert "Mode       off" in human
+    assert "Configured 0" in human
+    assert "Providers  none" in human
+
+
+def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": (
+                "http://proxy-user:proxy-pass@proxy-one.example:8080,http://proxy-two.example:8081"
+            ),
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+
+    assert data["egress_proxy"] == {
+        "mode": "egress",
+        "configured": 2,
+        "providers": ["deepseek", "qwen"],
+        "error": None,
+    }
+    human = status.render(data)
+    machine = json.dumps(data)
+    for output in (human, machine):
+        assert "proxy-user" not in output
+        assert "proxy-pass" not in output
+        assert "proxy-one.example" not in output
+        assert "proxy-two.example" not in output
+    assert "Egress proxy" in human
+    assert "deepseek, qwen" in human
+
+
+def test_egress_proxy_invalid_url_reports_error_without_secrets(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy-user:proxy-pass@proxy.example:8080/path",
+        },
+    )
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+    egress = data["egress_proxy"]
+
+    assert egress["mode"] == "egress"
+    assert egress["configured"] == 0
+    assert egress["error"]
+    assert "proxy entry 1" in egress["error"]
+    for output in (json.dumps(data), status.render(data)):
+        assert "proxy-user" not in output
+        assert "proxy-pass" not in output
+        assert "proxy.example" not in output

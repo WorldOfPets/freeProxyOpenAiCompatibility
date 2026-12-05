@@ -416,9 +416,12 @@ uv run freeproxy-doctor --no-network
 
 Доктор проверяет расположение и права `.env`, загрузку `Settings`, клиентские
 и admin-ключи (только длины), токены в auth store, GigaChat CA bundle,
-Playwright/Chromium, `config/providers.json` и запущенный шлюз (`/health`,
-`/readyz`, `/v1/models`). Exit code `0` — нет ERROR, `1` — есть хотя бы одна
-ERROR. Секреты в вывод не попадают. `FP_HOST` — это голое имя хоста или IP
+Playwright/Chromium, `config/providers.json`, egress-пул (`FP_PROXY_MODE` /
+`FP_PROXY_URLS`: пустой или невалидный URL, private/loopback без
+`FP_PROXY_ALLOW_PRIVATE`, отсутствие opt-in, несовместимость giga с
+`GIGA_VERIFY_SSL=false`) и запущенный шлюз (`/health`, `/readyz`,
+`/v1/models`). Exit code `0` — нет ERROR, `1` — есть хотя бы одна ERROR.
+Секреты в вывод не попадают. `FP_HOST` — это голое имя хоста или IP
 без схемы и порта; IPv6 можно писать как `::1` или `[::1]`. Подробнее:
 [docs/troubleshooting.md](docs/troubleshooting.md).
 
@@ -427,7 +430,9 @@ ERROR. Секреты в вывод не попадают. `FP_HOST` — это 
 `freeproxy-status` показывает, что реально запущено сейчас: адрес шлюза,
 `/health`, `/readyz`, здоровье провайдеров и breaker/RPM из
 `/admin/providers` (или количество моделей из `/v1/models`), а также
-провайдеров из конфига, alias'ы, auth store и лимиты.
+провайдеров из конфига, alias'ы, egress-пул, auth store и лимиты. Секция
+`Egress proxy` показывает mode, количество валидных URL и провайдеров с
+`egress_proxy=true`, но никогда не печатает сами URL или credentials.
 
 ```bash
 uv run freeproxy-status            # человекочитаемый отчёт

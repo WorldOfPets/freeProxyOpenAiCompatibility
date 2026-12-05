@@ -56,6 +56,7 @@ def _write_providers(
     enabled: bool = True,
     native: str = "deepseek",
     provider_id: str | None = None,
+    egress_proxy: bool = False,
 ) -> Path:
     provider_id = provider_id or native
     model = f"{provider_id}-chat"
@@ -73,6 +74,7 @@ def _write_providers(
                 "enabled": enabled,
                 "models": [model],
                 "default_model": model,
+                "egress_proxy": egress_proxy,
             }
         ],
         "aliases": {"auto": [f"{provider_id}/{model}"]},
@@ -1329,3 +1331,142 @@ def test_output_never_contains_secret_values(
     assert code == 1  # missing GIGA_CA_BUNDLE is an ERROR
     for secret in (secret_key, secret_admin, secret_giga, secret_token, "cookie-secret-value"):
         assert secret not in output
+
+
+def test_egress_mode_without_urls_is_error(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_PROXY_MODE": "egress"})
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+
+    assert errors
+    assert "FP_PROXY_MODE=egress" in errors[0].message
+    assert "FP_PROXY_URLS is empty" in errors[0].message
+
+
+def test_egress_invalid_url_is_error_without_credentials(tmp_path: Path) -> None:
+    secret_user = "egress-user-sentinel"
+    secret_pass = "egress-pass-sentinel"
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": f"http://{secret_user}:{secret_pass}@proxy.example:8080/path",
+        },
+    )
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+    messages = _messages(findings)
+
+    assert errors
+    assert "proxy entry 1" in errors[0].message
+    assert secret_user not in messages
+    assert secret_pass not in messages
+
+
+def test_egress_private_literal_requires_allow_private(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://127.0.0.1:3128",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+
+    assert errors
+    assert "private or local" in errors[0].message
+
+
+def test_egress_private_literal_allowed_when_configured(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://127.0.0.1:3128",
+            "FP_PROXY_ALLOW_PRIVATE": "true",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+
+    assert not [item for item in findings if item.level == ERROR and item.check == "egress"]
+
+
+def test_egress_mode_without_opt_in_warns_pool_unused(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+
+    findings = _run(tmp_path)
+    warnings = [item for item in findings if item.level == WARN and item.check == "egress"]
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+
+    assert warnings
+    assert "unused" in warnings[0].message
+    assert not errors
+
+
+def test_egress_opt_in_with_mode_off_warns_ignored(tmp_path: Path) -> None:
+    _setup(tmp_path)
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    warnings = [item for item in findings if item.level == WARN and item.check == "egress"]
+
+    assert warnings
+    assert "ignored" in warnings[0].message
+
+
+def test_giga_egress_opt_in_with_tls_verification_disabled_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "GIGA_VERIFY_SSL": "false",
+        },
+    )
+    _write_providers(tmp_path, native="giga", egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+
+    assert errors
+    assert "GIGA_VERIFY_SSL" in errors[0].message
+
+
+def test_egress_output_never_contains_proxy_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret_user = "egress-user-sentinel"
+    secret_pass = "egress-pass-sentinel"
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": f"http://{secret_user}:{secret_pass}@proxy.example:8080",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network"])
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert secret_user not in output
+    assert secret_pass not in output
+    assert "proxy.example" not in output
+    assert "1 valid proxy URL" in output
