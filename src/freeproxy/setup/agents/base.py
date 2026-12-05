@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,7 +85,7 @@ def commit_write(
     """
     from ..backup import atomic_write, backup_file
 
-    backup = backup_file(path) if path.exists() else None
+    backup = backup_file(path) if os.path.lexists(path) else None
     atomic_write(path, content)
     return ApplyResult(agent=agent, action=action, path=path, backup=backup, message=message)
 
@@ -119,9 +120,14 @@ def apply_overwrite(
     refusal: str,
     next_steps: Iterable[str] = (),
 ) -> ApplyResult:
-    """Refuse an existing file unless ``--force``; otherwise back up and replace."""
+    """Refuse an existing file unless ``--force``; otherwise back up and replace.
+
+    Any path present via ``lexists`` counts as existing, so a dangling symlink
+    is refused without ``--force`` and with ``--force`` is backed up as a link
+    and replaced without ever writing to its target.
+    """
     steps = list(next_steps)
-    if not path.exists():
+    if not os.path.lexists(path):
         return create_config(agent, path, content, ctx, next_steps=steps)
     if not ctx.force:
         if ctx.print_only:

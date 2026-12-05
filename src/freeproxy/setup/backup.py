@@ -4,6 +4,7 @@ import os
 import shutil
 import stat
 import tempfile
+from collections.abc import Iterator
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -13,18 +14,66 @@ def timestamp(now: datetime | None = None) -> str:
     return (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
 
 
-def backup_file(path: Path) -> Path | None:
-    """Copy ``path`` to ``<name>.bak-YYYYmmdd-HHMMSS`` and return the copy."""
-    if not path.exists():
-        return None
+def _backup_name_candidates(path: Path) -> Iterator[Path]:
+    """Yield ``<name>.bak-YYYYmmdd-HHMMSS[-N]`` names in order.
+
+    ``lexists`` is used by the caller so a dangling ``.bak-*`` symlink counts as
+    occupied and the next free name is chosen instead of following it.
+    """
     base = f"{path.name}.bak-{timestamp()}"
-    backup = path.with_name(base)
-    counter = 1
-    while backup.exists():
-        backup = path.with_name(f"{base}-{counter}")
+    counter = 0
+    while True:
+        yield path.with_name(base if counter == 0 else f"{base}-{counter}")
         counter += 1
-    shutil.copy2(path, backup)
-    return backup
+
+
+def _free_backup_candidates(path: Path) -> Iterator[Path]:
+    for candidate in _backup_name_candidates(path):
+        if not os.path.lexists(candidate):
+            yield candidate
+
+
+def _copy_regular_file(source: Path, backup: Path) -> None:
+    """Copy a regular file into a fresh, non-symlink ``backup`` path."""
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | no_follow
+    fd = os.open(backup, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            src_fd = os.open(source, os.O_RDONLY | no_follow)
+            with os.fdopen(src_fd, "rb") as src:
+                shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(backup)
+        raise
+    with suppress(OSError):
+        shutil.copystat(source, backup, follow_symlinks=False)
+
+
+def backup_file(path: Path) -> Path | None:
+    """Back up ``path`` to ``<name>.bak-YYYYmmdd-HHMMSS`` and return the copy.
+
+    A symlink (including a dangling one) is backed up as a link preserving
+    ``os.readlink``; its target is never read, copied or written. Backups are
+    created exclusively and never follow an existing ``.bak-*`` symlink.
+    """
+    if not os.path.lexists(path):
+        return None
+    link_target = os.readlink(path) if path.is_symlink() else None
+    for backup in _free_backup_candidates(path):
+        try:
+            if link_target is not None:
+                os.symlink(link_target, backup)
+            else:
+                _copy_regular_file(path, backup)
+        except FileExistsError:
+            # Raced with another writer; try the next free name.
+            continue
+        return backup
+    raise AssertionError("unreachable: infinite backup-name candidates")
 
 
 def _replace_file(source: Path, destination: Path, previous_mode: int | None) -> None:
@@ -57,9 +106,18 @@ def _remove_quietly(path: Path) -> None:
 def _atomic_replace(path: Path, payload: bytes, *, mode: int | None = None) -> None:
     """Write bytes via a same-directory temp file and ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    # ``stat`` the destination before the swap: ``mode`` may be inherited from
-    # it, and Windows needs the old bits to restore them if the replace fails.
-    previous_mode = (path.stat().st_mode & 0o777) if path.exists() else None
+    # ``lstat`` the destination before the swap: ``mode`` may be inherited from
+    # a regular file, and Windows needs the old bits to restore them if the
+    # replace fails. A symlink (even dangling) is never followed here, so its
+    # target's mode is not inherited; ``os.replace`` swaps the link itself.
+    previous_mode: int | None = None
+    if os.path.lexists(path):
+        try:
+            destination_stat = os.lstat(path)
+        except OSError:
+            destination_stat = None
+        if destination_stat is not None and stat.S_ISREG(destination_stat.st_mode):
+            previous_mode = destination_stat.st_mode & 0o777
     if mode is None:
         mode = previous_mode if previous_mode is not None else 0o644
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")

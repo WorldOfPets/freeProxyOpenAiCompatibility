@@ -56,6 +56,10 @@ uv run freeproxy-ca check
 `giga-ca-bundle.pem` с правами `600` и в конце печатает
 `GIGA_CA_BUNDLE=<путь>`. Повторный запуск без `--force` существующие файлы не
 перезаписывает; с `--force` рядом остаётся бэкап `.bak-YYYYmmdd-HHMMSS`.
+Симлинк в целевом пути (висячий или рабочий) считается существующим: без
+`--force` установка отказывается, с `--force` сохраняет саму ссылку как
+`.bak-*`, не читая и не меняя её цель, и заменяет путь обычным файлом `600`.
+Занятое висячее `.bak-*` имя пропускается (`-1`, `-2`, ...).
 `check --json` возвращает `{ok, path, size, error?}`.
 
 Ручная сборка возможна, но обычно не нужна: Root CA и Sub CA с
@@ -162,6 +166,10 @@ uv run freeproxy-up
 бэкапом), `--opencode` (запустить OpenCode). OpenCode по умолчанию **не**
 запускается, а в не-TTY терминале не стартует даже с `--opencode`. Остановка —
 `uv run freeproxy-down`, логи — `uv run freeproxy-logs`.
+`.env` должен быть обычным файлом: симлинк (висячий или рабочий) отклоняется
+без `--force-env`. С флагом сама ссылка сохраняется как `.env.bak-*`, а новый
+обычный `.env` пишется с правами `0600`, без чтения и изменения цели ссылки;
+висячее имя `.env.bak-*` пропускается в пользу `-1`, `-2`, ....
 
 Если нужен полный контроль, остаётся ручной путь:
 
@@ -314,6 +322,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 |---|---|
 | `CERTIFICATE_VERIFY_FAILED`, `unable to get local issuer certificate` | Нет российского CA. Соберите `giga-ca-bundle.pem` (шаг 2) и укажите `GIGA_CA_BUNDLE`. `GIGA_VERIFY_SSL=false` — только для отладки. |
 | `GIGA_CA_BUNDLE` не найден | Путь не существует или файл не читается. Шлюз стартует, но провайдер unhealthy: `/health` → `503`, chat → `503 provider_not_configured`. Исправьте путь и перезапустите. |
+| `.env` или CA-путь — симлинк | `freeproxy-up` без `--force-env` и `freeproxy-ca install` без `--force` отказываются. Флаг сохраняет саму ссылку как `.bak-*` и пишет обычный файл, не трогая цель. |
 | `401` после обновления токена | Адаптер уже обновил OAuth-токен, значит отклонены креденшелы или scope. Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и `GIGA_SCOPE`; при необходимости перевыпустите ключ и перезапустите шлюз. Шлюз отдаёт `verification_reason=auth`, `verification_action=env_config`, но HITL-сессию не создаёт. |
 | `429 upstream_rate_limited` | Квота аккаунта, а не клиентский лимит. Смотрите `Retry-After`, держите один поток для `GIGACHAT_API_PERS`, уменьшите `max_rpm`/параллелизм. Это обычная ошибка fallback, не `auth_required`. |
 | `5xx upstream_unavailable`/`upstream_error` | Временная ошибка OAuth/chat; verification-полей нет. Работает обычный fallback/breaker. |
