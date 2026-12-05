@@ -42,11 +42,27 @@ def _session_payload(session: VerificationSession) -> dict[str, Any]:
     return payload
 
 
+_PREPARE_PROFILE_KEYS = (
+    "store_path",
+    "profile_dir",
+    "browser_channel",
+    "timeout_seconds",
+)
+
+
+def _allowed_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the fields the verification CLI is allowed to use.
+
+    An allowlist is safer than a denylist: new secret or executable settings
+    added elsewhere are not exposed by accident. Chrome is always resolved
+    locally from FP_AUTH_CHROME_PATH/CHROME_PATH.
+    """
+    return {key: profile[key] for key in _PREPARE_PROFILE_KEYS if key in profile}
+
+
 def _prepare_payload(session: VerificationSession, profile: dict[str, Any]) -> dict[str, Any]:
     instruction = instructions_for(session)
-    # The CLI must never receive a path to an executable. Chrome is always
-    # resolved locally from FP_AUTH_CHROME_PATH/CHROME_PATH.
-    safe_profile = {key: value for key, value in profile.items() if key != "chrome_path"}
+    safe_profile = _allowed_profile(profile)
     payload = {
         "session": _session_payload(session),
         "provider": session.provider,

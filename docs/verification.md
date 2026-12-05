@@ -27,6 +27,7 @@ upstream требует действия человека, шлюз может *
 ```dotenv
 FP_VERIFICATION_MODE=hybrid
 FP_VERIFICATION_HOLD_SECONDS=90
+FP_VERIFICATION_MAX_PARKED_PER_CLIENT=2
 FP_VERIFICATION_TTL_SECONDS=600
 FP_VERIFICATION_MAX_ATTEMPTS=3
 FP_VERIFICATION_RETRY_AFTER_SECONDS=5
@@ -37,6 +38,7 @@ FP_VERIFICATION_FALLBACK_ON_TIMEOUT=false
 |---|---:|---|---|
 | `FP_VERIFICATION_MODE` | `hybrid` | `off`, `async`, `hybrid` | режим ожидания |
 | `FP_VERIFICATION_HOLD_SECONDS` | `90` | `> 0`, `<= 600`, строго меньше TTL | сколько держать HTTP-запрос |
+| `FP_VERIFICATION_MAX_PARKED_PER_CLIENT` | `2` | `1..32` | сколько ожидающих запросов один ключ может держать одновременно |
 | `FP_VERIFICATION_TTL_SECONDS` | `600` | `30..3600` | срок жизни сессии |
 | `FP_VERIFICATION_MAX_ATTEMPTS` | `3` | `1..10` | сколько раундов «проверка → повтор» допускается |
 | `FP_VERIFICATION_RETRY_AFTER_SECONDS` | `5` | `1..120` | заголовок `Retry-After` в `503` |
@@ -101,6 +103,10 @@ POST /v1/chat/completions
   запрос не блокировал остальные запросы того же ключа. Перед повтором слот
   берётся заново; если он занят — `429 client_concurrency` с `Retry-After`.
   Лимит не превышается, завершённая верификация не теряется.
+- `FP_VERIFICATION_MAX_PARKED_PER_CLIENT` ограничивает число одновременно
+  удерживаемых запросов одного ключа: каждый такой запрос держит тело в
+  памяти, поэтому при достижении лимита новый запрос сразу получает
+  `503 provider_busy` с `Retry-After`, не создавая сессию.
 
 ## CLI `freeproxy-verify`
 
