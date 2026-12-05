@@ -1304,6 +1304,130 @@ async def test_verify_retry_429_returns_rate_limit_not_503(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_verification_retry_restores_global_bookkeeping(auth_headers):
+    retry_started = asyncio.Event()
+    release_retry = asyncio.Event()
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _verification_error()
+        retry_started.set()
+        await release_retry.wait()
+        return completion(model="glm-4.7", content="after verification")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+        global_max_concurrency=2,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+        await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        await asyncio.wait_for(retry_started.wait(), timeout=3)
+
+        # The retry holds one of the two global permits and must say so.
+        proxy = app.state.proxy
+        assert proxy._global_active == 1
+        assert proxy._global_queued == 0
+        assert proxy._global_semaphore._value == 1
+
+        release_retry.set()
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "after verification"
+        assert proxy._global_active == 0
+        assert proxy._global_queued == 0
+        assert proxy.global_max_concurrency == 2
+        assert proxy._global_semaphore._value == 2
+
+
+@pytest.mark.asyncio
+async def test_global_concurrency_change_is_pending_during_verification_retry(auth_headers):
+    retry_started = asyncio.Event()
+    release_retry = asyncio.Event()
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _verification_error()
+        retry_started.set()
+        await release_retry.wait()
+        return completion(model="glm-4.7", content="after verification")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+        proxy = app.state.proxy
+        semaphore = proxy._global_semaphore
+        await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        await asyncio.wait_for(retry_started.wait(), timeout=3)
+
+        # The retry owns the only permit, so the resize must stay pending and
+        # must not replace the semaphore that still holds it.
+        assert proxy._global_active == 1
+        assert proxy.apply_global_max_concurrency(3) is False
+        assert proxy.pending_global_concurrency is True
+        assert proxy.global_max_concurrency == 1
+        assert proxy._global_semaphore is semaphore
+        assert semaphore._value == 0
+
+        status = await client.get("/admin/status", headers=ADMIN_HEADERS)
+        assert status.status_code == 200
+        assert status.json()["rate_limit_pending"] is True
+
+        release_retry.set()
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "after verification"
+        assert proxy._global_active == 0
+        assert proxy._global_queued == 0
+        assert proxy.pending_global_concurrency is False
+        assert proxy.global_max_concurrency == 3
+        assert proxy._global_semaphore._value == 3
+
+
+@pytest.mark.asyncio
+async def test_fallback_timeout_next_alias_keeps_global_bookkeeping(auth_headers):
+    observed: list[tuple[int, int]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "glm.test":
+            return _verification_error()
+        proxy = app.state.proxy
+        observed.append((proxy._global_active, proxy._global_semaphore._value))
+        return completion(model="qwen3.7-max", content="qwen answer")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=0.05,
+        verification_ttl_seconds=30,
+        verification_fallback_on_timeout=True,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, _config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 200
+        assert response.headers["x-freeproxy-provider"] == "qwen"
+        assert observed == [(1, 0)]
+
+        proxy = app.state.proxy
+        assert proxy._global_active == 0
+        assert proxy._global_queued == 0
+        assert proxy._global_semaphore._value == 1
+
+
+@pytest.mark.asyncio
 async def test_verify_retry_state_is_per_target(auth_headers):
     counts: dict[str, int] = {}
 
