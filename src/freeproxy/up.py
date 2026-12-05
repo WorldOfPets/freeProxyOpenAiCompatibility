@@ -647,6 +647,28 @@ def _blank_ca_process_var(env: Mapping[str, str]) -> str | None:
     return None
 
 
+def _unloadable_ca_process_var(env: Mapping[str, str]) -> str | None:
+    """Return a non-blank process CA variable that is not a loadable bundle.
+
+    Process environment values win over ``.env`` in the gateway, so installing
+    a bundle and recording it in ``.env`` cannot fix a bad process value: the
+    effective setting would still point at a missing or unloadable file. The
+    canonical ``GIGA_CA_BUNDLE`` wins over ``FP_GIGA_CA_BUNDLE``, matching
+    :func:`resolve_giga_env`; a blank canonical value is left to
+    :func:`_blank_ca_process_var`.
+    """
+    value = resolve_giga_env(env, "GIGA_CA_BUNDLE")
+    if value is None or not value.strip():
+        return None
+    if _bundle_loads(Path(value).expanduser()):
+        return None
+    for name in ("GIGA_CA_BUNDLE", "FP_GIGA_CA_BUNDLE"):
+        candidate = env_value(env, name)
+        if candidate is not None and candidate.strip():
+            return name
+    return None
+
+
 def blocking_errors(findings: Sequence[Finding], *, ca_pending: bool) -> list[Finding]:
     """ERROR findings that must stop the run.
 
@@ -1012,6 +1034,21 @@ def _run(args: argparse.Namespace) -> UpResult:
             "Set GIGA_VERIFY_SSL to true/false (or yes/no, on/off, 1/0) in .env "
             "or the process environment.",
         ) from None
+    if ca_pending:
+        # A non-blank process value overrides .env in the gateway, so installing
+        # and recording a bundle would still leave the gateway pointing at the
+        # missing/unloadable path. Refuse before prompting or writing anything.
+        bad_process_ca = _unloadable_ca_process_var(process_env)
+        if bad_process_ca is not None:
+            bad_value = resolve_giga_env(process_env, "GIGA_CA_BUNDLE") or ""
+            raise UpError(
+                f"{bad_process_ca} is set in the process environment to "
+                f"{Path(bad_value).expanduser()} but is not a loadable PEM bundle; "
+                f"it would override .env in the gateway.",
+                f"Unset {bad_process_ca} or point it to a loadable PEM bundle, then "
+                "re-run. Installing the GigaChat CA bundle would not fix the "
+                "gateway while this process value is set.",
+            )
     origin, host, port = _resolve_target(args, raw)
     anonymous = env_flag(raw, "FP_ALLOW_ANONYMOUS")
 

@@ -365,6 +365,34 @@ def test_force_ignores_non_freeproxy_health_payload(
     assert "not running" in capsys.readouterr().out.lower()
 
 
+def test_configured_target_reads_lowercase_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("fp_host=localhost\nfp_port=19090\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    assert down._configured_target() == ("localhost", 19090)
+
+
+def test_configured_target_process_env_overrides_lowercase_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("fp_host=localhost\nfp_port=19090\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_PORT", "19091")
+
+    assert down._configured_target() == ("localhost", 19091)
+
+
+def test_configured_target_lowercase_invalid_port_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("fp_port=not-a-port\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    assert down._configured_target() == (down.DEFAULT_HOST, down.DEFAULT_PORT)
+
+
 # ---------------------------------------------------------------------------
 # /proc listener discovery and signal errors
 

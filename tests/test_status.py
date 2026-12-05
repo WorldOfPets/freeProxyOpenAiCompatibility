@@ -494,6 +494,59 @@ def test_client_limits_come_from_settings(tmp_path: Path, monkeypatch: pytest.Mo
     }
 
 
+def test_status_fallback_helpers_read_lowercase_dotenv(tmp_path: Path) -> None:
+    providers_path = _write_providers(tmp_path)
+    _write_env(
+        tmp_path,
+        {
+            "fp_host": "localhost",
+            "fp_port": "19090",
+            "fp_client_rpm": "5",
+            "fp_admin_api_key": ADMIN,
+            "fp_api_keys": KEY,
+            "fp_providers_file": str(providers_path),
+            "fp_default_alias": "auto",
+        },
+    )
+    raw, _error = status._read_env(tmp_path)
+
+    assert status._host_port(None, raw) == ("localhost", 19090)
+    assert status._limit(raw, "client_rpm") == 5
+    assert status._admin_key(None, raw) == ADMIN
+    assert status._client_key(None, raw) == KEY
+    config, providers_file, default_alias, config_error = status._local_config(tmp_path, None, raw)
+    assert config_error is None
+    assert config is not None
+    assert providers_file == providers_path
+    assert default_alias == "auto"
+
+
+def test_collect_fallback_reads_lowercase_dotenv_when_settings_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    providers_path = _write_providers(tmp_path)
+    _write_env(
+        tmp_path,
+        {
+            "fp_host": "localhost",
+            "fp_port": "19090",
+            "fp_api_keys": KEY,
+            "fp_providers_file": str(providers_path),
+            "fp_default_alias": "auto",
+            "fp_global_rpm": "17",
+        },
+    )
+    monkeypatch.setattr(status, "_load_settings", lambda env_file: (None, "invalid settings"))
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+
+    assert data["gateway"]["url"] == "http://localhost:19090"
+    assert data["settings"]["error"] == "invalid settings"
+    assert data["default_alias"] == "auto"
+    assert data["config"]["providers_file"] == str(providers_path)
+    assert data["limits"]["global_rpm"] == 17
+
+
 def test_invalid_json_is_graceful(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup(tmp_path)
 

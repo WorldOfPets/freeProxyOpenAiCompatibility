@@ -265,6 +265,40 @@ def test_inspect_env_detects_real_key_and_giga(tmp_path: Path) -> None:
     assert state.giga_configured
 
 
+def test_inspect_env_reads_lowercase_dotenv_keys(tmp_path: Path) -> None:
+    key = "lowercase-key-" + "x" * 40
+    (tmp_path / ".env").write_text(
+        "fp_host=localhost\nfp_port=9090\nfp_api_keys=" + key + "\nfp_admin_api_key=admin-key\n",
+        encoding="utf-8",
+    )
+    state = envfile.inspect_env(tmp_path, {}, read_dotenv(tmp_path))
+    assert (state.host, state.port) == ("localhost", 9090)
+    assert state.has_client_key
+    assert state.client_key_length == len(key)
+    assert state.has_admin_key
+    assert not state.allow_anonymous
+
+
+def test_inspect_env_reads_lowercase_anonymous_flag(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("fp_api_keys=\nfp_allow_anonymous=true\n", encoding="utf-8")
+    state = envfile.inspect_env(tmp_path, {}, read_dotenv(tmp_path))
+    assert not state.has_client_key
+    assert state.allow_anonymous
+    assert "анонимный режим" in state.summary()
+
+
+def test_inspect_env_process_env_overrides_lowercase_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("fp_host=localhost\nfp_port=9090\n", encoding="utf-8")
+    monkeypatch.setenv("FP_PORT", "7777")
+
+    state = envfile.inspect_env(tmp_path, dict(os.environ), read_dotenv(tmp_path))
+
+    assert state.port == 7777
+    assert state.host == "localhost"
+
+
 def test_giga_configured_accepts_fp_alias_with_blank_dotenv_canonical() -> None:
     dotenv = {"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": "fake-giga-auth-key"}
     assert envfile.giga_configured({}, dotenv)
@@ -536,6 +570,36 @@ def test_setup_print_codex_responses(tmp_path: Path, capsys: pytest.CaptureFixtu
 # --------------------------------------------------------------------------- #
 def test_gateway_origin_defaults() -> None:
     assert launch.gateway_origin({}) == "http://127.0.0.1:8080"
+
+
+def test_gateway_origin_reads_lowercase_dotenv(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("fp_host=localhost\nfp_port=9090\n", encoding="utf-8")
+    assert launch.gateway_origin(read_dotenv(tmp_path)) == "http://localhost:9090"
+
+
+def test_gateway_origin_process_env_overrides_lowercase_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("fp_host=localhost\nfp_port=9090\n", encoding="utf-8")
+    monkeypatch.setenv("FP_PORT", "7777")
+    assert launch.gateway_origin(merged_env(tmp_path)) == "http://localhost:7777"
+
+
+def test_start_or_reuse_gateway_uses_lowercase_dotenv_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_port_free(host: str, port: int) -> bool:
+        seen.update(host=host, port=port)
+        return False
+
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
+    monkeypatch.setattr(launch, "_port_free", fake_port_free)
+    with pytest.raises(InitializerError) as excinfo:
+        launch.start_or_reuse_gateway(cwd=tmp_path, raw={"fp_host": "localhost", "fp_port": "9091"})
+    assert seen == {"host": "localhost", "port": 9091}
+    assert "9091" in excinfo.value.message
 
 
 def test_launch_reuses_running_gateway(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

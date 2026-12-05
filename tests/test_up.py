@@ -813,7 +813,7 @@ def test_ca_install_preserves_loadable_existing_bundle_path(tmp_path: Path) -> N
     assert env_file.read_bytes() == before
 
 
-def test_ca_install_reports_preserved_for_loadable_env_value(
+def test_ca_install_preserves_loadable_dotenv_when_process_env_shadows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     no_spawn: None,
@@ -828,24 +828,83 @@ def test_ca_install_reports_preserved_for_loadable_env_value(
             f"GIGA_CLIENT_ID=client-id\nGIGA_CLIENT_SECRET=client-secret\nGIGA_CA_BUNDLE={valid}\n"
         ),
     )
-    # Process env shadows .env for ca_needed(), so the install path runs while
-    # the .env value stays loadable and must be preserved.
+    before = env_file.read_bytes()
+    # The process value wins over the loadable .env bundle in the gateway, so
+    # `up` must refuse instead of installing a bundle the gateway would ignore.
     monkeypatch.setenv("GIGA_CA_BUNDLE", str(tmp_path / "missing.pem"))
     _serve(monkeypatch, _handler())
-    new_bundle = tmp_path / "secrets" / "certs" / "giga-ca-bundle.pem"
-    new_bundle.parent.mkdir(parents=True)
-    new_bundle.write_text(TEST_CA_PEM, encoding="utf-8")
     monkeypatch.setattr(
-        up, "install_ca", lambda target, **kwargs: SimpleNamespace(bundle=new_bundle)
+        up, "install_ca", lambda target, **kwargs: pytest.fail("CA install must not run")
     )
+    monkeypatch.setattr(up, "_confirm_ca_install", lambda target: pytest.fail("must not prompt"))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 1
+    assert env_file.read_bytes() == before
+    error = capsys.readouterr().err
+    assert "GIGA_CA_BUNDLE" in error
+    assert "would override .env in the gateway" in error
+    assert "loadable PEM bundle" in error
+
+
+@pytest.mark.parametrize("shadow", ["GIGA_CA_BUNDLE", "FP_GIGA_CA_BUNDLE"])
+@pytest.mark.parametrize("kind", ["missing", "unloadable"])
+def test_ca_install_refuses_unloadable_nonblank_process_ca(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+    shadow: str,
+    kind: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _giga_env(tmp_path)
+    before = env_file.read_bytes()
+    process_path = tmp_path / "process-ca.pem"
+    if kind == "unloadable":
+        process_path.write_text("not a real bundle", encoding="utf-8")
+    monkeypatch.setenv(shadow, str(process_path))
+    _serve(monkeypatch, _handler())
+    calls: list[Path] = []
+    monkeypatch.setattr(
+        up,
+        "install_ca",
+        lambda target, **kwargs: calls.append(target),
+    )
+    monkeypatch.setattr(up, "_confirm_ca_install", lambda target: pytest.fail("must not prompt"))
 
     code = up.main(["--yes", "--no-opencode"])
 
+    assert code == 1
+    assert calls == []
+    assert env_file.read_bytes() == before
+    error = capsys.readouterr().err
+    assert shadow in error
+    assert "would override .env in the gateway" in error
+    assert f"Unset {shadow}" in error
+
+
+def test_valid_process_ca_bundle_skips_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    bundle = tmp_path / "giga-ca.pem"
+    bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+    env_file = _giga_env(tmp_path)
+    before = env_file.read_bytes()
+    monkeypatch.setenv("GIGA_CA_BUNDLE", str(bundle))
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(
+        up, "install_ca", lambda target, **kwargs: pytest.fail("CA install must not run")
+    )
+    monkeypatch.setattr(up, "_confirm_ca_install", lambda target: pytest.fail("must not prompt"))
+
+    code = up.main(["--no-opencode"])
+
     assert code == 0
-    assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == str(valid)
-    output = capsys.readouterr().out
-    assert "already points to a loadable bundle; preserved" in output
-    assert "GIGA_CA_BUNDLE recorded" not in output
+    assert env_file.read_bytes() == before
+    assert dotenv_values(env_file).get("GIGA_CA_BUNDLE") is None
 
 
 def test_ca_declined_reports_existing_state(
