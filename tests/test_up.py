@@ -15,6 +15,8 @@ from freeproxy import up
 from freeproxy.doctor import ERROR, WARN, Finding
 from tests.test_doctor import TEST_CA_PEM
 
+from ._platform import assert_mode, assert_private_mode, requires_posix
+
 KEY = "client-key-0123456789abcdef"
 ADMIN_KEY = "admin-key-0123456789abcdef"
 
@@ -180,7 +182,7 @@ def test_creates_env_with_private_mode_and_keys(
     assert code == 0
     env_file = tmp_path / ".env"
     assert env_file.is_file()
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
     values = dict(
         line.split("=", 1)
         for line in env_file.read_text(encoding="utf-8").splitlines()
@@ -390,6 +392,7 @@ def test_up_repairs_placeholder_key_before_start(
     assert "missing or public keys replaced" in capsys.readouterr().out
 
 
+@requires_posix
 def test_existing_env_permissions_are_tightened(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -404,7 +407,7 @@ def test_existing_env_permissions_are_tightened(
     code = up.main(["--no-opencode"])
 
     assert code == 0
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
     assert "Tightened permissions" in capsys.readouterr().out
 
 
@@ -418,7 +421,7 @@ def test_existing_env_permissions_untouched_in_dry_run(
     code = up.main(["--dry-run"])
 
     assert code == 0
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o644
+    assert_mode(env_file, 0o644)
     assert "Tightened permissions" not in capsys.readouterr().out
 
 
@@ -438,8 +441,8 @@ def test_force_env_backs_up_and_regenerates(
     assert len(backups) == 1
     assert backups[0].read_text(encoding="utf-8") == before
     assert f"FP_API_KEYS={KEY}" in backups[0].read_text(encoding="utf-8")
-    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(backups[0])
+    assert_private_mode(env_file)
     assert f"FP_API_KEYS={KEY}" not in env_file.read_text(encoding="utf-8")
 
 
@@ -483,7 +486,7 @@ def test_missing_env_example_uses_fallback_template(tmp_path: Path) -> None:
     assert "FreeProxyAPI gateway settings" in content
     assert "FP_HOST=127.0.0.1" in content
     assert "FP_ALLOW_ANONYMOUS=false" in content
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
     assert plan.client_key
     assert plan.client_key in content
 
@@ -627,7 +630,7 @@ def test_ca_install_records_bundle_path(
     assert code == 0
     content = env_file.read_text(encoding="utf-8")
     assert f"GIGA_CA_BUNDLE={bundle}\n" in content
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
     output = capsys.readouterr().out
     assert f"GIGA_CA_BUNDLE recorded in {env_file}" in output
     assert KEY not in output
@@ -900,7 +903,11 @@ def test_gateway_down_starts_and_verifies(
     args, kwargs = calls[0]
     assert args == [up.sys.executable, "-m", "freeproxy"]
     assert kwargs["cwd"] == str(tmp_path)
-    assert kwargs["start_new_session"] is True
+    if os.name == "nt":
+        assert isinstance(kwargs.get("creationflags"), int)
+        assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        assert kwargs["start_new_session"] is True
     state = tmp_path / "state"
     assert (state / "gateway.log").is_file()
     assert (state / "gateway.pid").read_text(encoding="utf-8") == "4242\n"

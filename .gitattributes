@@ -1,2 +1,17 @@
+* text=auto
+
+# Shell launchers must keep LF even when the repository is checked out on
+# Windows; otherwise bash reports "bad interpreter".
 *.sh text eol=lf
+packaging/portable/_bootstrap.sh text eol=lf
+packaging/portable/install-systemd.sh text eol=lf
+
+# Windows batch launchers use CRLF.
 *.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary release artefacts are never converted.
+*.zip binary
+*.tar.gz binary
+*.png binary
+*.jpg binary

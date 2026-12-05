@@ -4,9 +4,9 @@ Safety rules:
 
 - only a PID recorded in the state ``gateway.pid`` (or, with ``--force``, the
   PID that listens on the configured port) is considered;
-- the process must look like a FreeProxyAPI gateway: its ``/proc/<pid>/cmdline``
-  must contain a ``freeproxy`` or ``uvicorn`` marker, otherwise it is never
-  signalled;
+- the process must look like a FreeProxyAPI gateway: its command line (from
+  ``/proc/<pid>/cmdline`` on Linux or ``Win32_Process`` on Windows) must
+  contain a ``freeproxy`` or ``uvicorn`` marker, otherwise it is never signalled;
 - the PID file is removed only when it still records the PID that was stopped.
 
 ``--dry-run`` prints the action without sending a signal. ``--json`` prints
@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -28,7 +29,7 @@ from pathlib import Path
 import httpx
 from dotenv import dotenv_values
 
-from . import state
+from . import paths, state
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -39,6 +40,14 @@ _NETWORK_TIMEOUT_SECONDS = 3.0
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
 _MARKERS = ("freeproxy", "uvicorn")
 PROC_ROOT = Path("/proc")
+_TERM_SIGNAL = getattr(signal, "SIGTERM", 15)
+_KILL_SIGNAL = getattr(signal, "SIGKILL", _TERM_SIGNAL)
+if sys.platform == "win32":
+    _TERM_LABEL = "terminate"
+    _KILL_LABEL = "force terminate"
+else:
+    _TERM_LABEL = "SIGTERM"
+    _KILL_LABEL = "SIGKILL"
 
 
 class DownError(Exception):
@@ -80,16 +89,52 @@ def pid_path() -> Path:
 # Process inspection
 
 
+def _cmdline_windows(pid: int) -> list[str] | None:
+    """Return ``argv`` for *pid* through the Windows process inventory.
+
+    ``Win32_Process.CommandLine`` needs no extra package and works on Windows
+    PowerShell 5.1 and 7.  The result is only used to match the gateway marker;
+    it is never executed.
+    """
+    script = (
+        "$p = Get-CimInstance Win32_Process -Filter "
+        f"'ProcessId = {int(pid)}' -ErrorAction SilentlyContinue; "
+        "if ($p) { [Console]::Out.Write($p.CommandLine) }"
+    )
+    try:
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    text = completed.stdout.strip()
+    return text.split() if text else None
+
+
 def _cmdline(pid: int, proc_root: Path | None = None) -> list[str] | None:
-    """Return ``argv`` for *pid* or ``None`` when ``/proc`` cannot be read."""
+    """Return ``argv`` for *pid* or ``None`` when it cannot be inspected."""
     root = PROC_ROOT if proc_root is None else proc_root
     try:
         raw = (root / str(pid) / "cmdline").read_bytes()
     except OSError:
-        return None
-    if not raw:
-        return []
-    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+        raw = None
+    if raw is not None:
+        if not raw:
+            return []
+        return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+    if proc_root is None and sys.platform == "win32":
+        return _cmdline_windows(pid)
+    return None
 
 
 def _looks_like_gateway(argv: Sequence[str]) -> bool:
@@ -109,6 +154,9 @@ def _exited(pid: int) -> bool:
     """True when *pid* is gone or is a zombie (already finished)."""
     if not state.pid_alive(pid):
         return True
+    if sys.platform == "win32":
+        # Windows has no zombies: a live handle means a live process.
+        return False
     try:
         stat = (PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -145,13 +193,13 @@ def _wait_for_exit(pid: int, timeout: float) -> bool:
 
 
 def _stop(pid: int) -> tuple[bool, str]:
-    """SIGTERM, wait, then SIGKILL; return ``(stopped, signal used)``."""
-    _send_signal(pid, signal.SIGTERM)
+    """Ask the process to exit, wait, then force it; return the action used."""
+    _send_signal(pid, _TERM_SIGNAL)
     if _wait_for_exit(pid, TERM_TIMEOUT_SECONDS):
-        return True, "SIGTERM"
-    _send_signal(pid, signal.SIGKILL)
+        return True, _TERM_LABEL
+    _send_signal(pid, _KILL_SIGNAL)
     if _wait_for_exit(pid, KILL_TIMEOUT_SECONDS):
-        return True, "SIGKILL"
+        return True, _KILL_LABEL
     return False, ""
 
 
@@ -170,7 +218,7 @@ def _dotenv(path: Path) -> dict[str, str]:
 
 
 def _configured_target() -> tuple[str, int]:
-    values: Mapping[str, str] = _dotenv(Path.cwd() / ".env")
+    values: Mapping[str, str] = _dotenv(paths.env_file())
     merged = dict(values)
     merged.update(os.environ)
     host = (merged.get("FP_HOST") or "").strip() or DEFAULT_HOST
@@ -249,30 +297,60 @@ def _listener_inodes(port: int, proc_root: Path | None = None) -> set[str]:
     return inodes
 
 
-def _listener_pid(port: int, proc_root: Path | None = None) -> int | None:
-    """Best-effort PID owning the listening socket for *port* (Linux only)."""
-    targets = {f"socket:[{inode}]" for inode in _listener_inodes(port, proc_root)}
-    if not targets:
-        return None
-    root = PROC_ROOT if proc_root is None else proc_root
+def _listener_pid_windows(port: int) -> int | None:
+    """Return the PID listening on *port* using ``netstat -ano``."""
     try:
-        entries = list(root.iterdir())
-    except OSError:
+        completed = subprocess.run(
+            ["netstat", "-ano", "-p", "tcp"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    for entry in entries:
-        if not entry.name.isdigit():
+    for line in completed.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[0].upper() != "TCP":
+            continue
+        local = fields[1]
+        if not local.endswith(f":{port}"):
+            continue
+        if fields[3].upper() not in {"LISTENING", "LISTEN"}:
             continue
         try:
-            fds = list((entry / "fd").iterdir())
-        except OSError:
+            pid = int(fields[4])
+        except ValueError:
             continue
-        for fd in fds:
+        return pid if pid > 0 else None
+    return None
+
+
+def _listener_pid(port: int, proc_root: Path | None = None) -> int | None:
+    """Best-effort PID owning the listening socket for *port*."""
+    targets = {f"socket:[{inode}]" for inode in _listener_inodes(port, proc_root)}
+    if targets:
+        root = PROC_ROOT if proc_root is None else proc_root
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
             try:
-                link = os.readlink(fd)
+                fds = list((entry / "fd").iterdir())
             except OSError:
                 continue
-            if link in targets:
-                return int(entry.name)
+            for fd in fds:
+                try:
+                    link = os.readlink(fd)
+                except OSError:
+                    continue
+                if link in targets:
+                    return int(entry.name)
+    if proc_root is None and sys.platform == "win32":
+        return _listener_pid_windows(port)
     return None
 
 
@@ -294,7 +372,7 @@ def _render(result: DownResult) -> None:
     if result.action == "would-stop":
         print(
             f"Would stop gateway PID {result.pid} "
-            f"(SIGTERM, then SIGKILL after {TERM_TIMEOUT_SECONDS:g}s)."
+            f"({_TERM_LABEL}, then {_KILL_LABEL} after {TERM_TIMEOUT_SECONDS:g}s)."
         )
         return
     if result.action == "stop" and result.stopped:
@@ -311,10 +389,16 @@ def _render(result: DownResult) -> None:
     if result.action == "manual":
         print(f"freeproxy-down: error: {result.error}", file=sys.stderr)
         print("  hint: stop the listener manually, for example:", file=sys.stderr)
-        print(
-            "        ss -ltnp | grep <port>   # or: lsof -iTCP:<port> -sTCP:LISTEN",
-            file=sys.stderr,
-        )
+        if sys.platform == "win32":
+            print(
+                "        netstat -ano | findstr :<port>   # then: taskkill /PID <pid>",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "        ss -ltnp | grep <port>   # or: lsof -iTCP:<port> -sTCP:LISTEN",
+                file=sys.stderr,
+            )
         return
     print(f"freeproxy-down: error: {result.error}", file=sys.stderr)
 
@@ -349,7 +433,7 @@ def _stop_verified(pid: int, *, pid_file: Path | None) -> DownResult:
             pid,
             "stop",
             False,
-            f"PID {pid} did not exit after SIGTERM and SIGKILL.",
+            f"PID {pid} did not exit after {_TERM_LABEL} and {_KILL_LABEL}.",
         )
     if pid_file is not None:
         state.remove_pid_file(pid_file, pid)

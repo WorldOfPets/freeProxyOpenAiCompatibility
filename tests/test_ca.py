@@ -21,6 +21,8 @@ from freeproxy.ca import (
 )
 from tests.test_doctor import TEST_CA_PEM
 
+from ._platform import assert_mode, requires_posix
+
 ROOT_PEM = TEST_CA_PEM.encode()
 # A distinct trailing marker keeps root/sub order observable without a second
 # certificate; OpenSSL ignores text outside the PEM block.
@@ -76,7 +78,7 @@ def test_install_writes_three_files_and_prints_bundle_line(
     for name in (ROOT_NAME, SUB_NAME, BUNDLE_NAME):
         path = target / name
         assert path.is_file()
-        assert _mode(path) == 0o600
+        assert_mode(path, 0o600)
     bundle = target / BUNDLE_NAME
     ssl.create_default_context(cafile=str(bundle))
     assert bundle.read_bytes() == ROOT_PEM.strip() + b"\n" + SUB_PEM.strip() + b"\n"
@@ -767,6 +769,7 @@ def test_remove_path_wins_over_dotenv(
     assert local.is_file()
 
 
+@requires_posix
 def test_remove_symlink_removes_link_not_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -782,6 +785,7 @@ def test_remove_symlink_removes_link_not_target(
     assert target.is_file()
 
 
+@requires_posix
 def test_remove_refuses_symlink_to_credential_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

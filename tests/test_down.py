@@ -9,6 +9,8 @@ import pytest
 
 from freeproxy import down, state
 
+from ._platform import requires_posix
+
 PID = 900001
 OTHER_PID = 900002
 GATEWAY_CMDLINE = b"/usr/bin/python3\0-m\0freeproxy\0"
@@ -177,7 +179,7 @@ def test_live_gateway_is_terminated_and_pid_file_removed(
     assert code == 0
     assert recorded == [(PID, signal.SIGTERM)]
     assert not pid_file.exists()
-    assert f"Stopped gateway PID {PID} (SIGTERM)" in capsys.readouterr().out
+    assert f"Stopped gateway PID {PID} ({down._TERM_LABEL})" in capsys.readouterr().out
 
 
 def test_foreign_process_is_refused_without_signal(
@@ -220,6 +222,7 @@ def test_unverifiable_process_is_refused(
     assert "refusing" in capsys.readouterr().err
 
 
+@requires_posix
 def test_sigkill_is_used_when_sigterm_is_ignored(
     tmp_path: Path,
     isolated_state: Path,
@@ -336,7 +339,11 @@ def test_force_without_listener_pid_prints_manual_hint(
     assert code == 1
     error = capsys.readouterr().err
     assert "could not be determined" in error
-    assert "lsof" in error
+    if os.name == "nt":
+        assert "netstat" in error
+        assert "taskkill" in error
+    else:
+        assert "lsof" in error
 
 
 def test_force_without_health_reports_not_running(
@@ -408,6 +415,7 @@ def test_listener_inodes_keeps_only_listening_entries_for_port(tmp_path: Path) -
     assert down._listener_inodes(8080, root) == {"111", "444"}
 
 
+@requires_posix
 def test_listener_pid_finds_socket_owner(tmp_path: Path) -> None:
     root = tmp_path / "proc"
     _fake_proc_net(
@@ -420,6 +428,7 @@ def test_listener_pid_finds_socket_owner(tmp_path: Path) -> None:
     assert down._listener_pid(8080, root) == PID
 
 
+@requires_posix
 def test_listener_pid_returns_none_without_match(tmp_path: Path) -> None:
     root = tmp_path / "proc"
 
