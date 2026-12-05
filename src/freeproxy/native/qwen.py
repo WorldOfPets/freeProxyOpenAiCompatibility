@@ -37,6 +37,20 @@ MODELS_PATH = "/api/v2/models"
 DEFAULT_MODEL = "qwen3.7-max"
 MAX_PROMPT_CHARS = 80_000
 WAF_MARKERS = ("_____tmd_____", "punish")
+# A phase-scoped ``status: finished`` only closes that phase: Qwen emits a
+# ``thinking_summary`` finish first and the answer afterwards, so these phases
+# must not terminate the whole completion. Any other phase (including none)
+# still ends the stream.
+NON_FINAL_PHASES = frozenset(
+    {
+        "thinking",
+        "thinking_summary",
+        "reasoning",
+        "reasoning_summary",
+        "search",
+        "web_search",
+    }
+)
 # Discovered models are cached per process. /v1/models never launches a
 # browser: it reports the account list only while the page is already warm.
 MODEL_CACHE_TTL_SECONDS = 300.0
@@ -326,7 +340,8 @@ def build_chat_payload(
 class QwenStreamParser:
     """Accumulates Qwen web SSE chunks and exposes provider-agnostic deltas."""
 
-    def __init__(self) -> None:
+    def __init__(self, model: str = DEFAULT_MODEL) -> None:
+        self.model = model
         self.content = ""
         self.reasoning = ""
         self.response_id: str | None = None
@@ -334,32 +349,95 @@ class QwenStreamParser:
         self.usage: dict[str, Any] | None = None
         self.error: NativeError | None = None
         self.finished = False
+        # Only a real answer/final finish counts as usable output for the
+        # empty-stream guard; a phase-scoped ``thinking_summary`` finish does
+        # not make an otherwise empty completion successful.
+        self.saw_finish = False
+
+    def _inline_error(self, data: dict[str, Any]) -> NativeError | None:
+        """Map a top-level or nested Qwen error envelope.
+
+        Callers only invoke this for frames without ``choices`` so ordinary
+        answer deltas can never be mistaken for errors.
+        """
+        nested = data.get("data")
+        nested_data = nested.get("data") if isinstance(nested, dict) else None
+        nested_error = nested.get("error") if isinstance(nested, dict) else None
+        nested_data_error = nested_data.get("error") if isinstance(nested_data, dict) else None
+        fragments = (
+            data,
+            nested,
+            data.get("error"),
+            nested_error,
+            nested_data,
+            nested_data_error,
+        )
+        if _looks_model_not_found(*fragments):
+            return _model_not_found_error(self.model)
+        if _looks_waf(*fragments):
+            return _waf_error(*fragments)
+        if _looks_auth_expired(*fragments):
+            return _auth_expired_error()
+        code, details = _error_facts(data)
+        if not code:
+            for candidate in (
+                data.get("error"),
+                nested,
+                nested_error,
+                nested_data,
+                nested_data_error,
+            ):
+                if isinstance(candidate, dict):
+                    code, nested_details = _error_facts(candidate)
+                    details = details or nested_details
+                    if code:
+                        break
+        if code:
+            normalized = code.casefold().replace("_", "").replace("-", "")
+            if normalized in {"ratelimited", "ratelimitexceeded", "toomanyrequests"}:
+                return NativeError(
+                    429,
+                    details or "Qwen rate limit",
+                    "upstream_rate_limited",
+                )
+            return NativeError(502, details or "Qwen error", "upstream_error")
+        if data.get("error"):
+            error = data["error"]
+            if isinstance(error, dict):
+                _, nested_details = _error_facts(error)
+                message = nested_details or json.dumps(error)[:500]
+            else:
+                message = str(error)
+            return NativeError(502, message[:500], "upstream_error")
+        if data.get("success") is False:
+            return NativeError(502, details or "Qwen error", "upstream_error")
+        return None
+
+    def check_empty(self) -> None:
+        """Reject a 200 SSE response that produced no content and no finish frame.
+
+        A body with no recognizable ``data:`` frames (HTML login/WAF page, plain
+        text) leaves the parser completely empty; without this guard it would
+        become a successful completion with ``content: null``.
+        """
+        if self.error is not None:
+            raise self.error
+        if self.content or self.reasoning or self.saw_finish:
+            return
+        raise NativeError(502, "Qwen empty upstream response", "upstream_error")
 
     def handle_payload(self, data: dict[str, Any]) -> tuple[str, str]:
         if not isinstance(data, dict):
             return "", ""
 
-        code = data.get("code")
-        if code == "RateLimited" or (code and data.get("detail")):
-            self.error = NativeError(
-                429,
-                str(data.get("detail") or data.get("message") or "Qwen rate limit"),
-                "upstream_rate_limited",
-            )
-            self.finished = True
-            return "", ""
-        if data.get("error") and not data.get("choices"):
-            self.error = NativeError(502, str(data.get("error"))[:500], "upstream_error")
-            self.finished = True
-            return "", ""
-        if data.get("success") is False:
-            self.error = NativeError(
-                502,
-                str(data.get("message") or data.get("detail") or "Qwen error")[:500],
-                "upstream_error",
-            )
-            self.finished = True
-            return "", ""
+        choices = data.get("choices")
+        has_choices = isinstance(choices, list) and bool(choices)
+        if not has_choices:
+            error = self._inline_error(data)
+            if error is not None:
+                self.error = error
+                self.finished = True
+                return "", ""
 
         created = data.get("response.created")
         if isinstance(created, dict) and created.get("response_id"):
@@ -367,7 +445,6 @@ class QwenStreamParser:
 
         content_delta = ""
         reasoning_delta = ""
-        choices = data.get("choices")
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             choice = choices[0]
             delta = choice.get("delta")
@@ -382,11 +459,21 @@ class QwenStreamParser:
                         reasoning_delta += reasoning
                         self.reasoning += reasoning
                 if delta.get("status") == "finished":
-                    self.finished = True
+                    phase = str(delta.get("phase") or "").strip().casefold()
+                    if phase not in NON_FINAL_PHASES:
+                        self.finished = True
+                        self.saw_finish = True
             finish_reason = choice.get("finish_reason")
             if isinstance(finish_reason, str) and finish_reason:
-                self.finish_reason = finish_reason
-                self.finished = True
+                # A summary phase may carry its own ``finish_reason``; do not
+                # let it terminate the answer phase.
+                phase = ""
+                if isinstance(delta, dict):
+                    phase = str(delta.get("phase") or "").strip().casefold()
+                if phase not in NON_FINAL_PHASES:
+                    self.finish_reason = finish_reason
+                    self.finished = True
+                    self.saw_finish = True
 
         usage = data.get("usage")
         if isinstance(usage, dict):
@@ -544,6 +631,9 @@ class QwenBrowserCompletion:
                 yield content_delta, reasoning_delta
             if self.parser.finished:
                 break
+        # A 200 SSE body with no usable frames must not become an empty
+        # successful completion.
+        self.parser.check_empty()
 
     async def aclose(self) -> None:
         if self._closed:
@@ -1236,7 +1326,7 @@ class QwenBrowserTransport:
                 queue,
                 request_id,
                 chat_id,
-                QwenStreamParser(),
+                QwenStreamParser(model),
                 model=model,
                 idle_seconds=self._timeout_seconds,
             )
@@ -1531,6 +1621,7 @@ class QwenService:
         try:
             async for _content, _reasoning in completion.deltas():
                 pass
+            completion.parser.check_empty()
         finally:
             await completion.aclose()
         return prompt, completion.parser
@@ -1584,6 +1675,7 @@ class QwenService:
                         buffered.append(content_delta)
                     else:
                         yield openai_chunk(response_id, created, model, {"content": content_delta})
+            parser.check_empty()
         except NativeError as exc:
             failure = exc
         except httpx.HTTPError as exc:

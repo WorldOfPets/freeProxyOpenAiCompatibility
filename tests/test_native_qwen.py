@@ -124,6 +124,134 @@ def test_qwen_parser_error_chunk():
     assert parser.error.status_code == 429
 
 
+def test_qwen_parser_thinking_summary_finish_keeps_completion_open():
+    parser = QwenStreamParser()
+    content, reasoning = parser.handle_payload(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "reasoning_content": "why",
+                        "phase": "thinking_summary",
+                        "status": "finished",
+                    },
+                }
+            ]
+        }
+    )
+    assert (content, reasoning) == ("", "why")
+    assert parser.finished is False
+    assert parser.saw_finish is False
+
+    content, _ = parser.handle_payload(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": "answer", "phase": "answer", "status": "finished"},
+                }
+            ]
+        }
+    )
+    assert content == "answer"
+    assert parser.finished is True
+    assert parser.saw_finish is True
+    assert parser.content == "answer"
+
+
+@pytest.mark.parametrize(
+    ("payload", "status", "code"),
+    [
+        (
+            {"data": {"code": "Unauthorized", "details": "Token has expired"}},
+            401,
+            "upstream_auth_error",
+        ),
+        (
+            {"success": False, "data": {"code": "Not_Found", "details": "Model not found"}},
+            404,
+            "model_not_found",
+        ),
+        ({"code": "RateLimited", "detail": "slow down"}, 429, "upstream_rate_limited"),
+        ({"code": "Internal_Error", "detail": "boom"}, 502, "upstream_error"),
+    ],
+)
+def test_qwen_parser_maps_inline_error_envelopes(payload, status, code):
+    parser = QwenStreamParser()
+    assert parser.handle_payload(payload) == ("", "")
+    assert parser.error is not None
+    assert (parser.error.status_code, parser.error.code) == (status, code)
+    assert parser.finished is True
+
+
+def test_qwen_parser_maps_inline_waf_with_verification_fields():
+    parser = QwenStreamParser()
+    parser.handle_payload({"data": {"details": "_____tmd_____/punish"}})
+
+    assert parser.error is not None
+    assert parser.error.status_code == 503
+    assert parser.error.code == "upstream_waf_blocked"
+    assert parser.error.verification_reason == "waf"
+    assert parser.error.verification_action == "browser_captcha"
+    assert parser.finished is True
+
+
+def test_qwen_parser_does_not_flag_answer_frames_as_errors():
+    parser = QwenStreamParser()
+    content, _ = parser.handle_payload(
+        {
+            "choices": [{"index": 0, "delta": {"content": "hi"}}],
+            "code": "text",
+            "detail": "x",
+        }
+    )
+    assert content == "hi"
+    assert parser.error is None
+    assert parser.finished is False
+
+
+def test_qwen_parser_maps_nested_data_error():
+    parser = QwenStreamParser()
+    parser.handle_payload(
+        {"data": {"error": {"code": "Unauthorized", "details": "Token has expired"}}}
+    )
+    assert parser.error is not None
+    assert (parser.error.status_code, parser.error.code) == (401, "upstream_auth_error")
+
+
+def test_qwen_parser_ignores_finish_reason_only_on_summary_phase():
+    parser = QwenStreamParser()
+    parser.handle_payload(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"phase": "thinking_summary"},
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+    )
+    assert parser.finished is False
+    assert parser.saw_finish is False
+
+    content, _ = parser.handle_payload(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": "answer", "phase": "answer"},
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+    )
+    assert content == "answer"
+    assert parser.finished is True
+    assert parser.saw_finish is True
+
+
 def test_qwen_model_aliases():
     assert normalize_model("qwen3-coder") == "qwen3.7-plus"
     assert normalize_model("QWEN3.7-PLUS") == "qwen3.7-plus"

@@ -166,6 +166,15 @@ account-only модель сохраняется и не заменяется д
 non-2xx/сетевую ошибку, чат может остаться. Оба случая — best-effort: они
 логируются, но не подменяют исходную ошибку запроса.
 
+Qwen присылает phase-scoped `status=finished` для `thinking_summary` и других
+не-answer фаз; провайдер не завершает на них весь стрим и продолжает ждать
+answer. Inline-ошибки в 200-кадре (`Unauthorized`, `Not_Found`, WAF, rate limit)
+маппятся в 401/404/503/429, а пустой SSE без content/reasoning/finish даёт
+`502 Qwen empty upstream response`. Если после summary-finish upstream держит
+соединение открытым и молчит, действует обычный idle timeout (до
+`timeout_seconds` провайдера); это ограничение upstream, а не отдельный
+десятиминутный дедлайн.
+
 ## DeepSeek Web
 
 `src/freeproxy/native/deepseek.py` + `pow.py`:
