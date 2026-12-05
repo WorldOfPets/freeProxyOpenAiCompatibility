@@ -167,3 +167,30 @@ def test_export_falls_back_to_secrets_when_repo_missing(tmp_path):
     files = export_all(store, paths)["deepseek"]
     assert files == [str(paths.export_dir / "deepseek" / "deepseek-auth.json")]
     assert Path(files[0]).is_file()
+
+
+def test_export_blank_repo_env_does_not_write_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in (
+        "FP_AUTH_BROWSER_DIR",
+        "FP_DEEPSEEK_REPO",
+        "FP_QWEN_REPO",
+        "FP_GLM_REPO",
+    ):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(tmp_path / "secrets" / "tokens.json"))
+
+    paths = AuthPaths.from_env()
+    store = TokenStore(paths.store)
+    store.upsert("deepseek", {"token": "deepseek-token", "cookie": "a=b"})
+    store.upsert("qwen", {"token": "qwen-token"})
+    store.upsert("glm", {"token": "glm-token"})
+
+    exported = export_all(store, paths)
+
+    assert {"deepseek", "qwen", "glm"} <= set(exported)
+    assert not (tmp_path / "deepseek-auth.json").exists()
+    assert not (tmp_path / "session").exists()
+    assert exported["deepseek"] == [str(paths.export_dir / "deepseek" / "deepseek-auth.json")]
+    assert exported["qwen"]
+    assert exported["glm"] == [str(paths.upstream_env_path)]
