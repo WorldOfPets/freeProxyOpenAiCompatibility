@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -32,6 +33,22 @@ DEFAULT_GIGA_SCOPE = "GIGACHAT_API_PERS"
 DEFAULT_GIGA_MODEL = "GigaChat-3-Ultra"
 DEFAULT_GIGA_BASE_URL = "https://api.giga.chat/v1"
 DEFAULT_GIGA_TOKEN_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+
+
+class RateLimitProfile(StrEnum):
+    """Gateway-side pacing policy presets.
+
+    ``balanced`` preserves every configured limit (the historical behaviour).
+    ``safe`` caps limits and spaces upstream requests to reduce ban risk.
+    ``max`` disables gateway limits; upstream quotas and 429 responses still
+    apply and are never bypassed.
+    """
+
+    SAFE = "safe"
+    BALANCED = "balanced"
+    MAX = "max"
+
+
 # The auth CLI documented `FP_AUTH_STORE` while `Settings.auth_store_path`
 # auto-mapped to `FP_AUTH_STORE_PATH`, so the gateway and `freeproxy-auth`
 # could read different stores. Both names are accepted everywhere; the
@@ -140,6 +157,7 @@ class ProviderConfig(BaseModel):
     models_path: str = "/models"
     chat_path: str = "/chat/completions"
     health_url: str | None = None
+    rate_limit_profile: RateLimitProfile | None = None
     max_rpm: int = Field(default=20, ge=1, le=600)
     max_requests_per_day: int = Field(default=0, ge=0, le=1_000_000)
     max_concurrency: int = Field(default=2, ge=1, le=64)
@@ -420,6 +438,7 @@ class Settings(BaseSettings):
     default_alias: str = "auto"
     strict_models: bool = False
 
+    rate_limit_profile: RateLimitProfile = RateLimitProfile.BALANCED
     client_rpm: int = Field(default=30, ge=1, le=6000)
     client_daily_requests: int = Field(default=1000, ge=0, le=1_000_000)
     anonymous_daily_requests: int = Field(default=1000, ge=0, le=1_000_000)
