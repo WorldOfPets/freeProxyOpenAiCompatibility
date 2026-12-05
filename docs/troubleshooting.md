@@ -31,7 +31,123 @@ credentials и пути.
 Внутренние HTTP-клиенты провайдеров, auth/captcha и браузеры запускаются с
 `trust_env=False` / `--no-proxy-server` и **намеренно не используют**
 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` из окружения. Так токены и cookies не
-уходят в чужой прокси. Явный egress-прокси — отдельная задача (issue #11).
+уходят в чужой прокси. Если egress-прокси действительно нужен, включайте его
+явно через `FP_PROXY_*`: см. [egress-proxy.md](egress-proxy.md).
+
+## Egress-прокси
+
+Функция экспериментальная; перед production пройдите чек-лист в
+[egress-proxy.md](egress-proxy.md#статус-и-обязательная-ручная-проверка).
+
+Пул `FP_PROXY_*` — явный opt-in и по умолчанию выключен. Сначала проверьте
+конфигурацию и состояние:
+
+```bash
+uv run freeproxy-doctor
+uv run freeproxy-status
+curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
+```
+
+Без `FP_ADMIN_API_KEY` GET-запрос к админке разрешён только с loopback.
+Полная матрица трафика, безопасность и рекомендуемая инфраструктура:
+[egress-proxy.md](egress-proxy.md).
+
+### `proxy_unavailable` / все прокси unhealthy
+
+Qwen/Arena возвращают внутренний `proxy_unavailable`, когда пул не может
+выбрать здоровый endpoint. На уровне alias клиент часто видит
+`503 provider_unavailable` (если нет другого кандидата). В `/admin/providers`
+смотрите `egress_proxy.endpoints`: `healthy`, `failures`, `cooldown_remaining`,
+`last_error`.
+
+Что проверить:
+
+- `FP_PROXY_MODE` не `off`, URL действительно заданы;
+- `FP_PROXY_HEALTH_URL` доступен **через прокси** (провайдер прокси может
+  блокировать `1.1.1.1`; укажите свой URL);
+- прокси отвечает с этой машины и принимает credentials;
+- `last_error` (`timeout`, `connect error`, `proxy error`, `HTTP 407`, ...);
+- `cooldown_remaining`: подождите или исправьте причину и перезапустите шлюз.
+
+Direct-fallback для opted-in провайдера нет. Чтобы временно вернуть прямое
+соединение, поставьте `FP_PROXY_MODE=off` (или уберите `egress_proxy` у
+провайдера) и перезапустите шлюз.
+
+### `FP_PROXY_MODE=... requires at least one proxy URL`
+
+`FP_PROXY_MODE=egress` или `all` без `FP_PROXY_URLS`. На старте `Settings`
+падает с этой ошибкой, а `freeproxy-doctor` показывает ERROR. Задайте хотя бы
+один URL (несколько — через запятую или перевод строки) или верните
+`FP_PROXY_MODE=off`.
+
+### `private or local address rejected`
+
+При `FP_PROXY_ALLOW_PRIVATE=false` запрещены literal non-global адреса
+(loopback/private/CGNAT/link-local/reserved/multicast/unspecified), `localhost`
+и DNS-ответы с приватными адресами. При старте пула шлюз не запустится;
+doctor пишет `FP_PROXY_URLS contains a private or local proxy address`. При
+`FP_PROXY_MODE=off` эта проверка не блокирует запуск: пул не создаётся.
+
+Для локального WARP/сайдкара это ожидаемо: включите
+`FP_PROXY_ALLOW_PRIVATE=true` только если прокси действительно доверенный и
+локальный. Для публичного VPS оставьте `false`.
+
+### `407 Proxy Authentication Required`
+
+Прокси отклонил логин/пароль. Проверьте:
+
+- credentials в `FP_PROXY_URLS` и их percent-encoding (`@` → `%40`,
+  `:` → `%3A`);
+- не истекла ли учётная запись прокси и не включён ли allowlist по IP шлюза;
+- не перепутаны ли HTTP- и HTTPS-прокси.
+
+`407` нормализован в пассивную ошибку прокси: для HTTP-target пул закрывает
+ответ, помечает endpoint через `mark_failure("HTTP 407")` и, если тело запроса
+replayable, пробует следующий прокси; не-replayable запрос завершается fail
+closed без direct-fallback. Для HTTPS-target `407` на `CONNECT` приходит как
+`httpx.ProxyError` и тоже помечает endpoint unhealthy. Пассивные
+read/write/timeout (кроме connect) и `RemoteProtocolError` также учитываются,
+но сам запрос не повторяется: upstream мог его получить.
+
+**Любой `407` через пул трактуется как ошибка самого прокси (proxy auth).**
+Если origin вернул `407` внутри уже установленного HTTPS-туннеля, пул тоже
+посчитает это proxy failure. Это осознанное решение: origin-`407` и
+proxy-`407` нельзя надёжно различить после `CONNECT`, а fail closed
+безопаснее, чем принять сомнительный ответ. Такой endpoint уйдёт в
+`failures`/cooldown, а в `last_error` будет `HTTP 407`.
+
+Ошибка чтения/закрытия тела уже полученного ответа (обрыв или таймаут после
+заголовков, включая SSE) также помечает endpoint unhealthy, но запрос не
+повторяется.
+
+### `invalid FP_PROXY_URLS`
+
+Каждый entry должен быть абсолютным `http://` или `https://` URL без path
+(пустой path и `/` допустимы), query и fragment; порт — `1..65535`;
+credentials не должны содержать управляющих символов. Сообщение называет
+только номер entry и причину, без самого URL и пароля. Проверьте
+запятые/переводы строк и схему (SOCKS5 не поддерживается).
+
+### Qwen/Arena: WAF после смены IP
+
+Новый IP прокси может быть уже помечен Cloudflare/Aliyun WAF. В этом случае
+chat отвечает challenge/`403`/`503 upstream_waf_blocked`. HITL-проверка
+`freeproxy-verify` открывает браузер **напрямую**, поэтому:
+- проверка может пройти с прямого IP, а последующий gateway-браузер через
+  прокси снова получит challenge;
+- cookies/сессия могут быть привязаны к IP, возможен конфликт IP-сессии.
+
+При проблемах временно уберите `egress_proxy` у Qwen/Arena, перезапустите
+шлюз и пройдите проверку в обычном режиме. Не повторяйте запросы в цикле:
+это продлевает WAF-блокировку.
+
+### Почему нельзя использовать публичные прокси
+
+Бесплатные списки (ProxyScrape и аналоги) не интегрированы. Их операторы видят
+метаданные трафика, могут блокировать запросы, менять IP и логировать
+соединения; такие адреса часто уже в блоклистах upstream. Для chat-трафика с
+токенами и cookies это недопустимый риск. Используйте только собственные или
+явно доверенные прокси с авторизацией.
 
 ## Дальше три проверки
 

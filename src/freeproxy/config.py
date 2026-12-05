@@ -29,6 +29,7 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from .egress import DEFAULT_PROXY_HEALTH_URL, EgressProxyMode, parse_proxy_urls
 from .errors import ConfigurationError
 
 logger = logging.getLogger("freeproxy.config")
@@ -201,6 +202,9 @@ class ProviderConfig(BaseModel):
     # When true, captcha/WAF/auth errors from this provider may pause the
     # request and create a human-in-the-loop verification session.
     verification: bool = False
+    # Opt-in to the managed egress proxy pool. Auth, captcha, login and
+    # verification traffic never uses the pool even when this is true.
+    egress_proxy: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -590,6 +594,20 @@ class Settings(BaseSettings):
     verification_max_parked_per_client: int = Field(default=2, ge=1, le=32)
     verification_fallback_on_timeout: bool = False
 
+    # Opt-in managed egress proxies. Disabled by default; ambient HTTP(S)_PROXY
+    # variables are still ignored. FP_PROXY_URLS holds the credentials and is
+    # never logged. The private-address policy is enforced by ProxyPool.start()
+    # so a disabled pool stays valid while configured.
+    proxy_urls: SecretStr = SecretStr("")
+    proxy_mode: EgressProxyMode = EgressProxyMode.OFF
+    proxy_allow_private: bool = False
+    proxy_health_url: str = DEFAULT_PROXY_HEALTH_URL
+    proxy_health_interval_seconds: float = Field(default=60.0, gt=0, le=3600)
+    proxy_health_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    proxy_failure_threshold: int = Field(default=2, ge=1, le=10)
+    proxy_cooldown_seconds: float = Field(default=60.0, gt=0, le=3600)
+    proxy_max_attempts: int = Field(default=2, ge=1, le=5)
+
     cors_origins: str = ""
     log_level: str = "INFO"
     log_format: Literal["json", "text"] = "json"
@@ -708,6 +726,19 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("proxy_health_url")
+    @classmethod
+    def _validate_proxy_health_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        parts = urlsplit(value)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            raise ValueError("proxy_health_url must be an absolute http(s) URL")
+        if parts.username or parts.password:
+            raise ValueError("proxy_health_url must not contain credentials")
+        if parts.query or parts.fragment:
+            raise ValueError("proxy_health_url must not contain a query or fragment")
+        return value
+
     @field_validator("default_alias")
     @classmethod
     def _validate_default_alias(cls, value: str) -> str:
@@ -715,6 +746,22 @@ class Settings(BaseSettings):
         if not _ALIAS_PATTERN.fullmatch(value):
             raise ValueError("default_alias must match ^[a-z][a-z0-9_-]{0,31}$")
         return value
+
+    @model_validator(mode="after")
+    def _validate_egress_proxy(self) -> Settings:
+        try:
+            endpoints = parse_proxy_urls(
+                self.proxy_urls.get_secret_value(),
+                allow_private=True,
+            )
+        except ValueError as exc:
+            raise ValueError(f"invalid FP_PROXY_URLS: {exc}") from None
+        if self.proxy_mode is not EgressProxyMode.OFF and not endpoints:
+            raise ValueError(
+                f"FP_PROXY_MODE={self.proxy_mode.value} requires at least one proxy URL "
+                "in FP_PROXY_URLS"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_limits(self) -> Settings:

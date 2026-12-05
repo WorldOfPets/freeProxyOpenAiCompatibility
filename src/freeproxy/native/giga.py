@@ -92,6 +92,38 @@ def _ca_bundle_problem(path: Path) -> str | None:
     return None
 
 
+def resolve_giga_verify(
+    verify_ssl: bool,
+    ca_bundle: Path | None,
+) -> tuple[bool | str, str | None]:
+    """Resolve the httpx ``verify`` value and a safe configuration error.
+
+    The same value is used by the direct clients and by the egress proxy
+    transport: httpx ignores an AsyncClient's ``verify`` when a custom
+    transport is supplied, so the proxy transport must receive it explicitly.
+    A missing/unreadable bundle fails closed with ``verify=True`` instead of
+    handing an invalid path to httpx or silently disabling TLS verification.
+    """
+    if not verify_ssl:
+        logger.warning(
+            "GigaChat TLS certificate verification is disabled "
+            "(GIGA_VERIFY_SSL=false); this is insecure"
+        )
+        return False, None
+    if ca_bundle is not None:
+        problem = _ca_bundle_problem(Path(ca_bundle))
+        if problem:
+            logger.warning(
+                "GigaChat CA bundle is missing or unreadable (%s); the "
+                "provider stays up but chat and token requests fail closed "
+                "until GIGA_CA_BUNDLE is fixed",
+                ca_bundle,
+            )
+            return True, problem
+        return str(ca_bundle), None
+    return True, None
+
+
 def _json_error_message(value: Any) -> str:
     if not isinstance(value, dict):
         return ""
@@ -816,6 +848,7 @@ class GigaService:
         verify_ssl: bool = True,
         timeout_seconds: float = 120.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        token_transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], float] = time.time,
         client_factory: ClientFactory = build_http_client,
         model: str = DEFAULT_MODEL,
@@ -828,36 +861,21 @@ class GigaService:
         self.client_secret = client_secret.strip()
         self.ca_bundle = ca_bundle
         self.verify_ssl = verify_ssl
-        self.config_error: str | None = None
-        if not verify_ssl:
-            self.verify: bool | str = False
-            logger.warning(
-                "GigaChat TLS certificate verification is disabled "
-                "(GIGA_VERIFY_SSL=false); this is insecure"
-            )
-        elif ca_bundle is not None:
-            self.config_error = _ca_bundle_problem(Path(ca_bundle))
-            if self.config_error:
-                logger.warning(
-                    "GigaChat CA bundle is missing or unreadable (%s); the "
-                    "provider stays up but chat and token requests fail closed "
-                    "until GIGA_CA_BUNDLE is fixed",
-                    ca_bundle,
-                )
-                # Do not hand a missing path to httpx (it raises at client
-                # construction) and do not silently disable TLS verification.
-                self.verify = True
-            else:
-                self.verify = str(ca_bundle)
-        else:
-            self.verify = True
+        self.verify, self.config_error = resolve_giga_verify(verify_ssl, ca_bundle)
         self._client = client_factory(
             transport=transport,
             verify=self.verify,
             timeout_seconds=timeout_seconds,
         )
+        # OAuth traffic must stay off the egress proxy pool: the token request
+        # carries the provider credentials and is never routed through it.
+        self._token_client = client_factory(
+            transport=token_transport,
+            verify=self.verify,
+            timeout_seconds=timeout_seconds,
+        )
         self.tokens = GigaTokenManager(
-            self._client,
+            self._token_client,
             auth_key=self.auth_key,
             client_id=self.client_id,
             client_secret=self.client_secret,
@@ -866,6 +884,7 @@ class GigaService:
             clock=clock,
             config_error=self.config_error,
         )
+        self._closed = False
 
     @property
     def configured(self) -> bool:
@@ -1000,7 +1019,20 @@ class GigaService:
             await completion.aclose()
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._closed:
+            return
+        self._closed = True
+        results = await asyncio.gather(
+            self._client.aclose(),
+            self._token_client.aclose(),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                logger.warning(
+                    "native GigaChat client close failed: %s",
+                    type(result).__name__,
+                )
 
 
 def _native_error_response(exc: NativeError) -> JSONResponse:
@@ -1025,6 +1057,7 @@ def create_giga_app(
     timeout_seconds: float = 120.0,
     model: str = DEFAULT_MODEL,
     transport: httpx.AsyncBaseTransport | None = None,
+    token_transport: httpx.AsyncBaseTransport | None = None,
     clock: Callable[[], float] = time.time,
     client_factory: ClientFactory = build_http_client,
 ) -> FastAPI:
@@ -1039,6 +1072,7 @@ def create_giga_app(
         verify_ssl=verify_ssl,
         timeout_seconds=timeout_seconds,
         transport=transport,
+        token_transport=token_transport,
         clock=clock,
         client_factory=client_factory,
         model=model,

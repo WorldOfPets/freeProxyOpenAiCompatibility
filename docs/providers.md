@@ -26,6 +26,17 @@ uv run freeproxy
 подтверждения, затем сохраняет токены/cookies в `secrets/tokens.json`. Подробно:
 [auth.md](auth.md).
 
+## Egress-прокси (opt-in)
+
+По умолчанию провайдеры работают напрямую, а `HTTP_PROXY`/`HTTPS_PROXY` из
+окружения игнорируются. Флаг `"egress_proxy": true` в записи провайдера
+направляет его chat-трафик через доверенный пул HTTP(S)-прокси (`FP_PROXY_*`).
+Для native-провайдеров это работает так: GLM/DeepSeek/GigaChat проксируют
+chat-транспорт, Qwen/Arena — весь gateway-браузер. Login, captcha, OAuth
+GigaChat и `freeproxy-verify` остаются прямыми; при отсутствии здоровых прокси
+провайдер не переключается на direct. Настройка, режимы и ограничения:
+[egress-proxy.md](egress-proxy.md).
+
 ## Модели и alias'ы
 
 Список моделей, префиксов и alias'ов без догадок:

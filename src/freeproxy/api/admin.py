@@ -60,6 +60,16 @@ def _allowed_profile(profile: dict[str, Any]) -> dict[str, Any]:
     return {key: profile[key] for key in _PREPARE_PROFILE_KEYS if key in profile}
 
 
+def _egress_payload(state: Any) -> dict[str, Any]:
+    """Report the egress pool without usernames, passwords or proxy URLs with userinfo."""
+    pool = getattr(state, "egress_pool", None)
+    return {
+        "enabled": bool(pool is not None and pool.enabled),
+        "mode": pool.mode.value if pool is not None else state.settings.proxy_mode.value,
+        "endpoints": pool.snapshot() if pool is not None else [],
+    }
+
+
 def _prepare_payload(session: VerificationSession, profile: dict[str, Any]) -> dict[str, Any]:
     instruction = instructions_for(session)
     safe_profile = _allowed_profile(profile)
@@ -105,6 +115,7 @@ async def admin_status(request: Request) -> dict[str, Any]:
         "rate_limit_source": state.client_policy.source,
         "rate_limit_warning": state.client_policy.warning,
         "aliases": state.proxy_config.aliases,
+        "egress_proxy": _egress_payload(state),
         "client_limits": {
             "rpm": state.client_policy.client_rpm,
             "daily_requests": state.client_policy.daily_requests,
@@ -138,7 +149,11 @@ class RateLimitProfileRequest(BaseModel):
 
 @router.get("/providers")
 async def admin_providers(request: Request) -> dict[str, Any]:
-    return {"providers": [runtime.status() for runtime in request.app.state.runtimes.values()]}
+    state = request.app.state
+    return {
+        "providers": [runtime.status() for runtime in state.runtimes.values()],
+        "egress_proxy": _egress_payload(state),
+    }
 
 
 @router.post("/rate-limit-profile")

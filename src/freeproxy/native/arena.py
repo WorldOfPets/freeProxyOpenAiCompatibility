@@ -23,7 +23,7 @@ import re
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -42,6 +42,9 @@ from .common import (
     openai_chunk,
     openai_error_event,
     openai_response,
+)
+from .common import (
+    is_proxy_error as _is_proxy_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -354,6 +357,12 @@ class ArenaBrowserCompletion:
                 with contextlib.suppress(asyncio.CancelledError):
                     await getter
                 self._aborted = True
+                # Invalidate before abort_request releases the request lock:
+                # a queued request must never observe the page that is about
+                # to be closed.  The active id is unchanged here, so
+                # abort_request still owns the slot, cancels the reader and
+                # releases the lock last.
+                await self.transport._invalidate_browser_after_proxy_failure("stream stalled")
                 await self.transport.abort_request(self.request_id, self.task)
                 raise NativeError(
                     503,
@@ -428,6 +437,8 @@ class ArenaBrowserTransport:
         timeout_ms: int = 600_000,
         first_response_timeout_ms: int = 60_000,
         profile_dir: Path | None = None,
+        proxy_provider: Callable[[], tuple[int, dict[str, str]] | None] | None = None,
+        proxy_failure: Callable[[int, str], None] | None = None,
     ) -> None:
         self.store_path = Path(store_path)
         self.headless = headless
@@ -435,6 +446,11 @@ class ArenaBrowserTransport:
         self.timeout_ms = timeout_ms
         self.first_response_timeout_ms = first_response_timeout_ms
         self.profile_dir = Path(profile_dir) if profile_dir else None
+        # The pool hands out ``(index, playwright_proxy)``; only the index is
+        # ever logged, never the credential-bearing mapping.
+        self._proxy_provider = proxy_provider
+        self._proxy_failure = proxy_failure
+        self._proxy_index: int | None = None
         self._playwright: Any | None = None
         self._browser: Any | None = None
         self._context: Any | None = None
@@ -570,6 +586,7 @@ class ArenaBrowserTransport:
         self._context = None
         self._browser = None
         self._playwright = None
+        self._proxy_index = None
         if context is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(context.close(), timeout=self._cleanup_timeout_seconds)
@@ -579,6 +596,51 @@ class ArenaBrowserTransport:
         if playwright is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(playwright.stop(), timeout=self._cleanup_timeout_seconds)
+
+    def _select_proxy(self) -> tuple[int | None, dict[str, str] | None]:
+        """Resolve the egress proxy for this browser start.
+
+        ``proxy_provider`` returns ``(pool_index, playwright_proxy)`` or
+        ``None`` when no healthy proxy is available.  In the latter case the
+        browser must not start: falling back to a direct connection would
+        defeat the operator's egress policy.
+        """
+        if self._proxy_provider is None:
+            return None, None
+        selection = self._proxy_provider()
+        if selection is None:
+            raise NativeError(
+                503,
+                "No healthy egress proxy is available",
+                "proxy_unavailable",
+            )
+        index, proxy = selection
+        logger.info("Arena: starting browser through egress proxy #%s", index)
+        return index, proxy
+
+    def _mark_proxy_failure(self, index: int, reason: str) -> None:
+        if self._proxy_failure is None:
+            return
+        try:
+            self._proxy_failure(index, reason)
+        except Exception as exc:
+            # Never log exc_info here: the callback receives Playwright's
+            # credential-bearing proxy mapping.
+            logger.warning("Arena: egress proxy failure callback failed: %s", type(exc).__name__)
+
+    async def _invalidate_browser_after_proxy_failure(self, reason: str) -> None:
+        """Mark the selected proxy unhealthy and drop the dead browser.
+
+        The next request calls ``_ensure_started`` again, so it performs a new
+        proxy selection instead of reusing a page whose proxy path is gone.
+        Direct mode (no proxy index) is a no-op: a local browser/WAF/stall
+        failure must not close a healthy page or punish the pool.
+        """
+        index = self._proxy_index
+        if index is None:
+            return
+        self._mark_proxy_failure(index, reason)
+        await self._close_browser()
 
     async def _ensure_started(self) -> None:
         if self._closed:
@@ -621,14 +683,19 @@ class ArenaBrowserTransport:
                 await self._close_browser()
             auth = await self._auth_async()
             cookies = self._normalize_cookies(auth.get("cookies"))
+            proxy_index, proxy = self._select_proxy()
+            self._proxy_index = proxy_index
             from playwright.async_api import async_playwright
 
             try:
                 self._playwright = await async_playwright().start()
-                launch_args = [
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-proxy-server",
-                ]
+                launch_args = ["--disable-blink-features=AutomationControlled"]
+                context_options: dict[str, Any] = {}
+                if proxy is None:
+                    # No managed proxy: keep ambient HTTP(S)_PROXY variables out.
+                    launch_args.append("--no-proxy-server")
+                else:
+                    context_options["proxy"] = proxy
 
                 if self.profile_dir is not None and self.profile_dir.is_dir():
                     try:
@@ -640,6 +707,7 @@ class ArenaBrowserTransport:
                             user_agent=USER_AGENT,
                             locale="en-US",
                             viewport={"width": 1920, "height": 1080},
+                            **context_options,
                         )
                         self._browser = self._context.browser
                         if cookies:
@@ -658,11 +726,15 @@ class ArenaBrowserTransport:
                         await page.expose_function("__fp_arena_emit", self._emit)
                         self._page = page
                         return
-                    except Exception:
+                    except Exception as exc:
+                        # Do not log exc_info here: Chromium's error text and
+                        # the nearby context_options can contain proxy
+                        # credentials. Only the type is safe.
                         logger.warning(
-                            "Arena: persistent profile %s is unusable; using an isolated context",
+                            "Arena: persistent profile %s is unusable (%s); "
+                            "using an isolated context",
                             self.profile_dir,
-                            exc_info=True,
+                            type(exc).__name__,
                         )
                         await self._close_context()
 
@@ -685,6 +757,7 @@ class ArenaBrowserTransport:
                     user_agent=USER_AGENT,
                     locale="en-US",
                     viewport={"width": 1920, "height": 1080},
+                    **context_options,
                 )
                 if cookies:
                     with contextlib.suppress(Exception):
@@ -697,7 +770,13 @@ class ArenaBrowserTransport:
                 )
                 await page.expose_function("__fp_arena_emit", self._emit)
                 self._page = page
-            except BaseException:
+            except BaseException as exc:
+                if (
+                    proxy_index is not None
+                    and not isinstance(exc, asyncio.CancelledError)
+                    and _is_proxy_error(exc)
+                ):
+                    self._mark_proxy_failure(proxy_index, type(exc).__name__)
                 await self._close_browser()
                 raise
 
@@ -776,57 +855,67 @@ class ArenaBrowserTransport:
                     verification_reason="waf",
                     verification_action="browser_captcha",
                 )
+            if self._page is None or self._page.is_closed():
+                # The previous request may have invalidated the browser after
+                # this one queued for the request lock.
+                await self._ensure_started()
             recaptcha_token = await self._recaptcha_token()
             payload = build_evaluation_payload(prompt, model_id, recaptcha_token)
             request_id = uuid.uuid4().hex
             page = self._page
             assert page is not None
-            started = await self._bounded_evaluate(
-                page,
-                """async ({id, url, payload, headers}) => {
-                    try {
-                        const res = await fetch(url, {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers,
-                            body: JSON.stringify(payload),
-                        });
-                        const contentType = res.headers.get('content-type') || '';
-                        const retryAfter = res.headers.get('retry-after');
-                        if (!res.ok) {
-                            const text = await res.text();
-                            return {
-                                status: res.status,
-                                contentType,
-                                retryAfter,
-                                errorText: text.slice(0, 4000),
-                            };
+            try:
+                started = await self._bounded_evaluate(
+                    page,
+                    """async ({id, url, payload, headers}) => {
+                        try {
+                            const res = await fetch(url, {
+                                method: 'POST',
+                                credentials: 'include',
+                                headers,
+                                body: JSON.stringify(payload),
+                            });
+                            const contentType = res.headers.get('content-type') || '';
+                            const retryAfter = res.headers.get('retry-after');
+                            if (!res.ok) {
+                                const text = await res.text();
+                                return {
+                                    status: res.status,
+                                    contentType,
+                                    retryAfter,
+                                    errorText: text.slice(0, 4000),
+                                };
+                            }
+                            if (!res.body) {
+                                const text = await res.text();
+                                return {status: res.status, contentType, nonStream: text.slice(0, 8000)};
+                            }
+                            window.__fp_arena_responses = window.__fp_arena_responses || {};
+                            window.__fp_arena_responses[id] = res;
+                            return {status: res.status, contentType, ok: true};
+                        } catch (error) {
+                            return {status: 0, error: String(error)};
                         }
-                        if (!res.body) {
-                            const text = await res.text();
-                            return {status: res.status, contentType, nonStream: text.slice(0, 8000)};
-                        }
-                        window.__fp_arena_responses = window.__fp_arena_responses || {};
-                        window.__fp_arena_responses[id] = res;
-                        return {status: res.status, contentType, ok: true};
-                    } catch (error) {
-                        return {status: 0, error: String(error)};
-                    }
-                }""",
-                {
-                    "id": request_id,
-                    "url": BASE_URL + CREATE_EVALUATION_PATH,
-                    "payload": payload,
-                    "headers": {
-                        "Content-Type": "application/json",
-                        "Accept": "text/event-stream",
+                    }""",
+                    {
+                        "id": request_id,
+                        "url": BASE_URL + CREATE_EVALUATION_PATH,
+                        "payload": payload,
+                        "headers": {
+                            "Content-Type": "application/json",
+                            "Accept": "text/event-stream",
+                        },
                     },
-                },
-                action="completion",
-                timeout_seconds=self._first_response_timeout_seconds,
-            )
+                    action="completion",
+                    timeout_seconds=self._first_response_timeout_seconds,
+                )
+            except NativeError as exc:
+                if exc.code == "upstream_unavailable":
+                    await self._invalidate_browser_after_proxy_failure("browser request failed")
+                raise
             status = int(started.get("status") or 0)
             if status == 0:
+                await self._invalidate_browser_after_proxy_failure("browser request failed")
                 raise NativeError(
                     503,
                     f"Arena browser request failed: {str(started.get('error'))[:300]}",
@@ -1219,6 +1308,8 @@ def create_arena_app(
     http_transport: httpx.AsyncBaseTransport | None = None,
     headless: bool = True,
     model_ttl_seconds: float = MODEL_CACHE_TTL_SECONDS,
+    proxy_provider: Callable[[], tuple[int, dict[str, str]] | None] | None = None,
+    proxy_failure: Callable[[int, str], None] | None = None,
 ) -> FastAPI:
     paths = AuthPaths.from_env()
     resolved_store = Path(store_path or paths.store)
@@ -1229,6 +1320,8 @@ def create_arena_app(
             channel=paths.browser_channel,
             timeout_ms=paths.timeout_seconds * 1000,
             profile_dir=paths.browser_profile("arena"),
+            proxy_provider=proxy_provider,
+            proxy_failure=proxy_failure,
         )
     if catalog is None:
         catalog = ArenaCatalog(

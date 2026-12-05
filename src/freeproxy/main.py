@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
@@ -22,13 +23,14 @@ from .api import admin, chat, health, models, responses
 from .auth.paths import AuthPaths
 from .cli_io import make_output_robust
 from .config import ProviderConfig, ProxyConfig, Settings, load_proxy_config
+from .egress import EgressProxyMode, ProxyPool
 from .errors import ConfigurationError, ProxyError, VerificationRequired
 from .logging import configure_logging
 from .metrics import Metrics
 from .middleware import RequestContextMiddleware
 from .native.arena import create_arena_app
 from .native.deepseek import create_deepseek_app
-from .native.giga import create_giga_app
+from .native.giga import create_giga_app, resolve_giga_verify
 from .native.glm import create_glm_app
 from .native.qwen import create_qwen_app
 from .native.transport import StreamingASGITransport
@@ -96,6 +98,45 @@ def _giga_provider_config(provider: ProviderConfig, settings: Settings) -> Provi
     return provider
 
 
+def _browser_proxy_provider(
+    pool: ProxyPool, provider_id: str
+) -> Callable[[], tuple[int, dict[str, str]] | None]:
+    """Bind the egress pool to a Playwright ``proxy=`` selector.
+
+    The returned callable yields ``(index, playwright_proxy)`` or ``None``
+    when no healthy proxy is available; the browser transport fails closed in
+    that case.  Only the index is ever logged.
+    """
+
+    def select() -> tuple[int, dict[str, str]] | None:
+        state = pool.select(provider_id)
+        if state is None:
+            return None
+        return state.index, state.endpoint.playwright_proxy
+
+    return select
+
+
+def _require_https_egress_urls(provider: ProviderConfig) -> None:
+    """Reject cleartext generic-provider URLs when the egress proxy is on.
+
+    An HTTP upstream reached through an HTTP proxy sends the provider API key
+    in cleartext to the proxy.  Requiring HTTPS preserves TLS end-to-end so
+    the trusted proxy only sees a CONNECT tunnel.
+    """
+    for label, url in (
+        ("base_url", provider.base_url),
+        ("models_url", provider.models_url),
+        ("health_check_url", provider.health_check_url),
+    ):
+        if urlsplit(url).scheme.lower() != "https":
+            raise ConfigurationError(
+                f"Provider '{provider.id}' uses the egress proxy but {label} is not "
+                "HTTPS; provider credentials must not cross a plaintext proxy. "
+                "Use https:// for the upstream."
+            )
+
+
 def create_app(
     settings: Settings | None = None,
     proxy_config: ProxyConfig | None = None,
@@ -104,6 +145,7 @@ def create_app(
     native_http_transports: dict[str, httpx.AsyncBaseTransport] | None = None,
     native_transports: dict[str, Any] | None = None,
     start_discovery: bool = True,
+    egress_pool: ProxyPool | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     proxy_config = proxy_config or load_proxy_config(settings.providers_file)
@@ -117,181 +159,273 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        pool = egress_pool if egress_pool is not None else ProxyPool.from_settings(settings)
         client = _build_client(settings, http_transport)
         native_clients: list[httpx.AsyncClient] = []
+        provider_clients: list[httpx.AsyncClient] = []
         native_closers: list[Any] = []
-        metrics = Metrics(started_at=time.time())
-        runtimes: dict[str, ProviderRuntime] = {}
-        client_policy = build_client_policy(settings)
-        for provider in proxy_config.providers:
-            provider_config = _giga_provider_config(provider, settings)
-            provider_client = client
-            profile_controller = None
-            if provider.native is not None:
-                if provider.native == "deepseek":
-                    native_app = create_deepseek_app(
-                        settings.auth_store_path,
-                        transport=(native_http_transports or {}).get("deepseek"),
-                    )
-                elif provider.native == "qwen":
-                    native_app = create_qwen_app(
-                        settings.auth_store_path,
-                        transport=(native_transports or {}).get("qwen"),
-                        headless=settings.qwen_headless,
-                        model_ttl_seconds=settings.model_discovery_ttl_seconds,
-                    )
-                elif provider.native == "glm":
-                    native_app = create_glm_app(
-                        settings.auth_store_path,
-                        transport=(native_transports or {}).get("glm"),
-                        http_transport=(native_http_transports or {}).get("glm"),
-                        captcha_access_key=(settings.aliyun_captcha_access_key.get_secret_value()),
-                        captcha_secret_key=(settings.aliyun_captcha_secret_key.get_secret_value()),
-                        tokens_db=settings.glm_tokens_db,
-                    )
-                elif provider.native == "arena":
-                    native_app = create_arena_app(
-                        settings.auth_store_path,
-                        transport=(native_transports or {}).get("arena"),
-                        http_transport=(native_http_transports or {}).get("arena"),
-                        headless=settings.arena_headless,
-                        model_ttl_seconds=settings.model_discovery_ttl_seconds,
-                    )
-                elif provider.native == "giga":
-                    native_app = create_giga_app(
-                        auth_key=settings.giga_auth_key.get_secret_value(),
-                        client_id=settings.giga_client_id.get_secret_value(),
-                        client_secret=settings.giga_client_secret.get_secret_value(),
-                        scope=settings.giga_scope,
-                        token_url=settings.giga_token_url,
-                        base_url=settings.giga_base_url,
-                        ca_bundle=settings.giga_ca_bundle,
-                        verify_ssl=settings.giga_verify_ssl,
-                        timeout_seconds=settings.giga_timeout_seconds,
-                        model=provider_config.default_model,
-                        transport=(native_http_transports or {}).get("giga"),
-                    )
-                else:
-                    raise ConfigurationError(
-                        f"Native provider '{provider.native}' is not implemented"
-                    )
-                provider_client = httpx.AsyncClient(
-                    transport=StreamingASGITransport(native_app),
-                    base_url=provider.base_url,
-                    timeout=httpx.Timeout(
-                        provider.timeout_seconds,
-                        connect=settings.request_connect_timeout_seconds,
-                    ),
-                    trust_env=False,
-                )
-                profile_controller = getattr(native_app.state, "profile_controller", None)
-                native_clients.append(provider_client)
-                closer = getattr(native_app.state, "close", None)
-                if closer is not None:
-                    native_closers.append(closer)
-            http = ProviderHTTP(provider_client, provider_config)
-            runtimes[provider.id] = ProviderRuntime(
-                provider_config,
-                http,
-                metrics,
-                health_timeout_seconds=settings.model_discovery_timeout_seconds,
-                limit_policy=build_provider_policy(settings, provider_config),
-                profile_controller=profile_controller,
-            )
-
-        router = ModelRouter(
-            proxy_config,
-            runtimes,
-            default_alias=settings.default_alias,
-            strict_models=settings.strict_models,
-        )
-        client_limiter = ClientLimiter(
-            client_rpm=client_policy.client_rpm,
-            daily_requests=client_policy.daily_requests,
-            anonymous_daily_requests=client_policy.anonymous_daily_requests,
-            global_rpm=client_policy.global_rpm,
-            max_concurrency=client_policy.max_concurrency,
-            profile=client_policy.profile.value,
-        )
-        verification = VerificationBroker(
-            mode=settings.verification_mode,
-            hold_seconds=settings.verification_hold_seconds,
-            ttl_seconds=settings.verification_ttl_seconds,
-            max_attempts=settings.verification_max_attempts,
-            retry_after_seconds=settings.verification_retry_after_seconds,
-            metrics=metrics,
-        )
-
-        async def validate_verification(session: Any) -> tuple[bool, str]:
-            return await asyncio.to_thread(
-                validate_refreshed_credentials,
-                session.provider,
-                settings.auth_store_path,
-            )
-
-        async def resume_profile(provider_id: str) -> None:
-            runtime = runtimes.get(provider_id)
-            if runtime is not None:
-                await runtime.resume_profile()
-                runtime.clear_verification()
-
-        verification.set_completion_validator(validate_verification)
-        verification.set_resume_callback(resume_profile)
-        verification.start()
-        proxy = ProxyService(
-            settings,
-            router,
-            runtimes,
-            metrics,
-            global_max_concurrency=client_policy.global_max_concurrency,
-            verification=verification,
-        )
-
-        app.state.settings = settings
-        app.state.proxy_config = proxy_config
-        app.state.metrics = metrics
-        app.state.runtimes = runtimes
-        app.state.router = router
-        app.state.client_limiter = client_limiter
-        app.state.client_policy = client_policy
-        app.state.proxy = proxy
-        app.state.verification_broker = verification
-        app.state.auth_paths_loader = AuthPaths.from_env
-        app.state.started_at = time.time()
-
         discovery_task: asyncio.Task[None] | None = None
-        if start_discovery:
-            discovery_task = asyncio.create_task(
-                _discover_loop(
-                    runtimes,
-                    settings.model_discovery_ttl_seconds,
-                    settings.model_discovery_timeout_seconds,
+        verification: VerificationBroker | None = None
+        try:
+            if pool is not None:
+                await pool.start()
+            app.state.egress_pool = pool
+
+            metrics = Metrics(started_at=time.time())
+            runtimes: dict[str, ProviderRuntime] = {}
+            client_policy = build_client_policy(settings)
+            for provider in proxy_config.providers:
+                provider_config = _giga_provider_config(provider, settings)
+                provider_client = client
+                control_client: httpx.AsyncClient | None = None
+                profile_controller = None
+                proxy_opt_in = pool is not None and pool.enabled and provider.egress_proxy
+                if proxy_opt_in and provider.native is None:
+                    _require_https_egress_urls(provider)
+                proxy_verify: bool | str = True
+                if provider.native == "giga":
+                    if proxy_opt_in:
+                        if not settings.giga_verify_ssl:
+                            raise ConfigurationError(
+                                "GigaChat egress proxying requires TLS verification; "
+                                "set GIGA_VERIFY_SSL=true (or remove it) before enabling "
+                                "egress_proxy for the giga provider"
+                            )
+                        if urlsplit(settings.giga_base_url).scheme.lower() != "https":
+                            raise ConfigurationError(
+                                "GigaChat egress proxying requires an HTTPS GIGA_BASE_URL; "
+                                "the access token must not be sent through a plaintext proxy."
+                            )
+                    # The same CA/verify decision must reach the proxy
+                    # transport: httpx ignores a custom transport's client
+                    # ``verify`` argument.
+                    proxy_verify, _ = resolve_giga_verify(
+                        settings.giga_verify_ssl, settings.giga_ca_bundle
+                    )
+                proxy_transport = (
+                    pool.transport(provider.id, verify=proxy_verify) if proxy_opt_in else None
                 )
+                browser_proxy_provider = None
+                browser_proxy_failure = None
+                if proxy_opt_in and pool is not None:
+                    browser_proxy_provider = _browser_proxy_provider(pool, provider.id)
+                    browser_proxy_failure = pool.mark_failure
+                if provider.native is not None:
+                    # Test transports double as the direct token path for
+                    # providers whose auth must never use the egress pool.
+                    injected = (native_http_transports or {}).get(provider.native)
+                    chat_transport = injected or proxy_transport
+                    if provider.native == "deepseek":
+                        native_app = create_deepseek_app(
+                            settings.auth_store_path,
+                            transport=chat_transport,
+                        )
+                    elif provider.native == "qwen":
+                        native_app = create_qwen_app(
+                            settings.auth_store_path,
+                            transport=(native_transports or {}).get("qwen"),
+                            headless=settings.qwen_headless,
+                            model_ttl_seconds=settings.model_discovery_ttl_seconds,
+                            proxy_provider=browser_proxy_provider,
+                            proxy_failure=browser_proxy_failure,
+                        )
+                    elif provider.native == "glm":
+                        native_app = create_glm_app(
+                            settings.auth_store_path,
+                            transport=(native_transports or {}).get("glm"),
+                            http_transport=chat_transport,
+                            captcha_access_key=(
+                                settings.aliyun_captcha_access_key.get_secret_value()
+                            ),
+                            captcha_secret_key=(
+                                settings.aliyun_captcha_secret_key.get_secret_value()
+                            ),
+                            tokens_db=settings.glm_tokens_db,
+                        )
+                    elif provider.native == "arena":
+                        injected_arena_http = (native_http_transports or {}).get("arena")
+                        catalog_transport = injected_arena_http or (
+                            proxy_transport
+                            if proxy_opt_in
+                            and pool is not None
+                            and pool.mode is EgressProxyMode.ALL
+                            else None
+                        )
+                        native_app = create_arena_app(
+                            settings.auth_store_path,
+                            transport=(native_transports or {}).get("arena"),
+                            http_transport=catalog_transport,
+                            headless=settings.arena_headless,
+                            model_ttl_seconds=settings.model_discovery_ttl_seconds,
+                            proxy_provider=browser_proxy_provider,
+                            proxy_failure=browser_proxy_failure,
+                        )
+                    elif provider.native == "giga":
+                        native_app = create_giga_app(
+                            auth_key=settings.giga_auth_key.get_secret_value(),
+                            client_id=settings.giga_client_id.get_secret_value(),
+                            client_secret=settings.giga_client_secret.get_secret_value(),
+                            scope=settings.giga_scope,
+                            token_url=settings.giga_token_url,
+                            base_url=settings.giga_base_url,
+                            ca_bundle=settings.giga_ca_bundle,
+                            verify_ssl=settings.giga_verify_ssl,
+                            timeout_seconds=settings.giga_timeout_seconds,
+                            model=provider_config.default_model,
+                            transport=chat_transport,
+                            # OAuth never uses the egress pool, even when chat does.
+                            token_transport=injected,
+                        )
+                    else:
+                        raise ConfigurationError(
+                            f"Native provider '{provider.native}' is not implemented"
+                        )
+                    provider_client = httpx.AsyncClient(
+                        transport=StreamingASGITransport(native_app),
+                        base_url=provider.base_url,
+                        timeout=httpx.Timeout(
+                            provider.timeout_seconds,
+                            connect=settings.request_connect_timeout_seconds,
+                        ),
+                        trust_env=False,
+                    )
+                    profile_controller = getattr(native_app.state, "profile_controller", None)
+                    native_clients.append(provider_client)
+                    closer = getattr(native_app.state, "close", None)
+                    if closer is not None:
+                        native_closers.append(closer)
+                else:
+                    injected = http_transport
+                    chat_transport = injected or proxy_transport
+                    control_transport = injected or (
+                        proxy_transport
+                        if proxy_opt_in and pool is not None and pool.mode is EgressProxyMode.ALL
+                        else None
+                    )
+                    if chat_transport is None or chat_transport is injected:
+                        chat_client = client
+                    else:
+                        chat_client = _build_client(settings, chat_transport)
+                        provider_clients.append(chat_client)
+                    if control_transport is None or control_transport is injected:
+                        control_client = client
+                    elif control_transport is chat_transport:
+                        control_client = chat_client
+                    else:
+                        control_client = _build_client(settings, control_transport)
+                        provider_clients.append(control_client)
+                    provider_client = chat_client
+
+                http = ProviderHTTP(
+                    provider_client,
+                    provider_config,
+                    control_client=control_client,
+                )
+                runtimes[provider.id] = ProviderRuntime(
+                    provider_config,
+                    http,
+                    metrics,
+                    health_timeout_seconds=settings.model_discovery_timeout_seconds,
+                    limit_policy=build_provider_policy(settings, provider_config),
+                    profile_controller=profile_controller,
+                )
+
+            router = ModelRouter(
+                proxy_config,
+                runtimes,
+                default_alias=settings.default_alias,
+                strict_models=settings.strict_models,
+            )
+            client_limiter = ClientLimiter(
+                client_rpm=client_policy.client_rpm,
+                daily_requests=client_policy.daily_requests,
+                anonymous_daily_requests=client_policy.anonymous_daily_requests,
+                global_rpm=client_policy.global_rpm,
+                max_concurrency=client_policy.max_concurrency,
+                profile=client_policy.profile.value,
+            )
+            verification = VerificationBroker(
+                mode=settings.verification_mode,
+                hold_seconds=settings.verification_hold_seconds,
+                ttl_seconds=settings.verification_ttl_seconds,
+                max_attempts=settings.verification_max_attempts,
+                retry_after_seconds=settings.verification_retry_after_seconds,
+                metrics=metrics,
             )
 
-        logger.info(
-            "gateway started with providers: %s",
-            ", ".join(
-                f"{provider.id}({provider.route_prefix})"
-                for provider in proxy_config.providers
-                if provider.enabled
-            ),
-            extra={"rate_limit_profile": settings.rate_limit_profile.value},
-        )
-        try:
+            async def validate_verification(session: Any) -> tuple[bool, str]:
+                return await asyncio.to_thread(
+                    validate_refreshed_credentials,
+                    session.provider,
+                    settings.auth_store_path,
+                )
+
+            async def resume_profile(provider_id: str) -> None:
+                runtime = runtimes.get(provider_id)
+                if runtime is not None:
+                    await runtime.resume_profile()
+                    runtime.clear_verification()
+
+            verification.set_completion_validator(validate_verification)
+            verification.set_resume_callback(resume_profile)
+            verification.start()
+            proxy = ProxyService(
+                settings,
+                router,
+                runtimes,
+                metrics,
+                global_max_concurrency=client_policy.global_max_concurrency,
+                verification=verification,
+            )
+
+            app.state.settings = settings
+            app.state.proxy_config = proxy_config
+            app.state.metrics = metrics
+            app.state.runtimes = runtimes
+            app.state.router = router
+            app.state.client_limiter = client_limiter
+            app.state.client_policy = client_policy
+            app.state.proxy = proxy
+            app.state.verification_broker = verification
+            app.state.auth_paths_loader = AuthPaths.from_env
+            app.state.started_at = time.time()
+
+            if start_discovery:
+                discovery_task = asyncio.create_task(
+                    _discover_loop(
+                        runtimes,
+                        settings.model_discovery_ttl_seconds,
+                        settings.model_discovery_timeout_seconds,
+                    )
+                )
+
+            logger.info(
+                "gateway started with providers: %s",
+                ", ".join(
+                    f"{provider.id}({provider.route_prefix})"
+                    for provider in proxy_config.providers
+                    if provider.enabled
+                ),
+                extra={"rate_limit_profile": settings.rate_limit_profile.value},
+            )
             yield
         finally:
             if discovery_task is not None:
                 discovery_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await discovery_task
-            await verification.aclose()
+            if verification is not None:
+                await verification.aclose()
             for closer in native_closers:
                 with suppress(Exception):
                     await closer()
             for native_client in native_clients:
                 await native_client.aclose()
+            for provider_client in provider_clients:
+                await provider_client.aclose()
             await client.aclose()
+            if pool is not None:
+                await pool.aclose()
             logger.info("gateway stopped")
 
     app = FastAPI(
@@ -500,11 +634,28 @@ def create_app(
     return app
 
 
+def _validation_error_summary(exc: ValidationError) -> str:
+    """Format only pydantic locations and messages.
+
+    ``str(ValidationError)`` includes ``input_value`` (and can echo secrets such
+    as credentials in ``FP_PROXY_HEALTH_URL``); startup diagnostics must never
+    print configuration values.
+    """
+    parts: list[str] = []
+    for error in exc.errors():
+        location = ".".join(str(part) for part in error.get("loc", ())) or "settings"
+        message = " ".join(str(error.get("msg", "invalid value")).split()) or "invalid value"
+        parts.append(f"{location}: {message}")
+    return ("; ".join(parts) or "invalid settings")[:1500]
+
+
 def main() -> None:
     make_output_robust()
     try:
         settings = Settings()
-    except (ValidationError, ConfigurationError) as exc:
+    except ValidationError as exc:
+        raise SystemExit(f"Configuration error: {_validation_error_summary(exc)}") from None
+    except ConfigurationError as exc:
         raise SystemExit(f"Configuration error: {exc}") from None
     uvicorn.run(
         "freeproxy.main:create_app",

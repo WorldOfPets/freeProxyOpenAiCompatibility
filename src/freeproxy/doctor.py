@@ -40,6 +40,7 @@ from .config import (
     resolve_auth_store_path_layers,
     resolve_giga_env,
 )
+from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_urls
 
 Level = Literal["ok", "warn", "error"]
 
@@ -1066,6 +1067,162 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
     return findings
 
 
+def _egress_findings(
+    ctx: _Context,
+    *,
+    process_env: dict[str, str] | None = None,
+    env_file_values: dict[str, str] | None = None,
+) -> list[Finding]:
+    findings: list[Finding] = []
+
+    if ctx.settings is not None:
+        mode = ctx.settings.proxy_mode
+        urls = ctx.settings.proxy_urls.get_secret_value()
+        allow_private = ctx.settings.proxy_allow_private
+    else:
+        # Raw fallback when Settings failed: match pydantic-settings'
+        # case-insensitive environment lookup.
+        mode_text = (env_value(ctx.raw, "FP_PROXY_MODE") or "").strip()
+        try:
+            mode = EgressProxyMode(mode_text) if mode_text else EgressProxyMode.OFF
+        except ValueError:
+            # The settings error already names the invalid value.
+            mode = EgressProxyMode.OFF
+        urls = env_value(ctx.raw, "FP_PROXY_URLS") or ""
+        allow_private = env_flag(ctx.raw, "FP_PROXY_ALLOW_PRIVATE")
+
+    endpoints: list[ProxyEndpoint] | None = None
+    if not urls.strip():
+        if mode is not EgressProxyMode.OFF:
+            findings.append(
+                Finding(
+                    ERROR,
+                    "egress",
+                    f"FP_PROXY_MODE={mode.value} requires at least one proxy URL, "
+                    "but FP_PROXY_URLS is empty.",
+                    "Set FP_PROXY_URLS to a comma-separated list of http(s) proxy URLs, "
+                    "or set FP_PROXY_MODE=off.",
+                )
+            )
+        else:
+            findings.append(
+                Finding(OK, "egress", "Egress proxy pool is disabled (FP_PROXY_MODE=off).")
+            )
+    else:
+        try:
+            endpoints = parse_proxy_urls(urls, allow_private=True)
+        except ValueError as exc:
+            # parse_proxy_urls never echoes the URL or its credentials.
+            findings.append(
+                Finding(
+                    ERROR,
+                    "egress",
+                    f"FP_PROXY_URLS is invalid: {_clip(exc, 200)}.",
+                    "Every entry must be an absolute http(s) proxy URL without a path, "
+                    "query or fragment.",
+                )
+            )
+        else:
+            if mode is EgressProxyMode.OFF:
+                findings.append(
+                    Finding(
+                        OK,
+                        "egress",
+                        f"FP_PROXY_URLS: {len(endpoints)} valid proxy URL(s); "
+                        "the pool is disabled (FP_PROXY_MODE=off).",
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        OK,
+                        "egress",
+                        f"FP_PROXY_URLS: {len(endpoints)} valid proxy URL(s), mode={mode.value}.",
+                    )
+                )
+                if not allow_private:
+                    try:
+                        parse_proxy_urls(urls, allow_private=False)
+                    except ValueError as exc:
+                        findings.append(
+                            Finding(
+                                ERROR,
+                                "egress",
+                                "FP_PROXY_URLS contains a private or local proxy address: "
+                                f"{_clip(exc, 200)}.",
+                                "Use a public proxy address, or set FP_PROXY_ALLOW_PRIVATE=true "
+                                "only for a trusted local proxy.",
+                            )
+                        )
+
+    try:
+        config = load_proxy_config(_providers_file(ctx), env=ctx.raw)
+    except (ConfigurationError, OSError, UnicodeError):
+        # The providers check already reports an unreadable/invalid registry.
+        config = None
+    if config is None:
+        return findings
+
+    opted_in = [provider for provider in config.providers if provider.egress_proxy]
+    enabled_opted_in = [provider for provider in opted_in if provider.enabled]
+    if mode is not EgressProxyMode.OFF:
+        if not enabled_opted_in:
+            findings.append(
+                Finding(
+                    WARN,
+                    "egress",
+                    f"Egress proxy pool (mode={mode.value}) is configured, but no enabled "
+                    "provider sets egress_proxy=true; the pool is unused.",
+                    'Set "egress_proxy": true for at least one enabled provider in '
+                    "config/providers.json, or set FP_PROXY_MODE=off.",
+                )
+            )
+    elif opted_in:
+        findings.append(
+            Finding(
+                WARN,
+                "egress",
+                f"FP_PROXY_MODE=off, but {len(opted_in)} provider(s) set "
+                "egress_proxy=true; the opt-in is ignored.",
+                "Set FP_PROXY_MODE=egress (or all) with FP_PROXY_URLS, or remove "
+                "egress_proxy from config/providers.json.",
+            )
+        )
+
+    giga_opted_in = [
+        provider
+        for provider in config.providers
+        if provider.native == "giga" and provider.egress_proxy
+    ]
+    if mode is not EgressProxyMode.OFF and giga_opted_in:
+        if ctx.settings is not None:
+            verify_ssl = ctx.settings.giga_verify_ssl
+        else:
+            verify_raw = resolve_giga_env(
+                process_env if process_env is not None else ctx.raw,
+                "GIGA_VERIFY_SSL",
+                env_file_values,
+            )
+            try:
+                verify_ssl = parse_env_bool(verify_raw, name="GIGA_VERIFY_SSL")
+            except ValueError:
+                # The settings error already explains the invalid value.
+                verify_ssl = True
+        if not verify_ssl:
+            findings.append(
+                Finding(
+                    ERROR,
+                    "egress",
+                    "The giga provider opts into the egress proxy, but "
+                    "GIGA_VERIFY_SSL=false; proxied GigaChat traffic would skip TLS "
+                    "verification.",
+                    "Set GIGA_VERIFY_SSL=true (or remove it) before enabling "
+                    "egress_proxy for the giga provider.",
+                )
+            )
+    return findings
+
+
 def _gateway_base(host: str, port: int) -> str:
     if host in {"0.0.0.0", "::", "*"}:
         host = "127.0.0.1"
@@ -1346,6 +1503,13 @@ def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list
     )
     findings.extend(_browser_findings(raw))
     findings.extend(_providers_findings(ctx))
+    findings.extend(
+        _egress_findings(
+            ctx,
+            process_env=process_env,
+            env_file_values=env_file_values,
+        )
+    )
     if include_network:
         findings.extend(_gateway_findings(ctx))
     return findings

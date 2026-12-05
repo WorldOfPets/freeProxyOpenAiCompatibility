@@ -335,8 +335,8 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 
 | Метод | Путь | Что возвращает |
 |---|---|---|
-| `GET` | `/admin/status` | конфиг без секретов, лимиты, состояние провайдеров |
-| `GET` | `/admin/providers` | health, breaker, RPM, concurrency |
+| `GET` | `/admin/status` | конфиг без секретов, лимиты, состояние провайдеров, egress-пул |
+| `GET` | `/admin/providers` | health, breaker, RPM, concurrency, egress-пул |
 | `GET` | `/admin/stats` | счётчики запросов/ошибок/токенов |
 | `GET` | `/admin/limits` | использование клиентских лимитов (хэши ключей) |
 | `POST` | `/admin/rate-limit-profile` | временно переключить `safe`/`balanced`/`max`; отдаёт `restart_required` |
@@ -349,6 +349,33 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 | `POST` | `/admin/auth/export` | повторный экспорт native-файлов |
 | `POST` | `/admin/providers/{id}/reset` | сброс breaker/RPM/суточной квоты провайдера |
 | `POST` | `/admin/limits/reset` | сброс клиентских лимитов |
+
+`GET /admin/status` и `GET /admin/providers` содержат `egress_proxy`:
+
+```json
+{
+  "enabled": true,
+  "mode": "egress",
+  "endpoints": [
+    {
+      "index": 0,
+      "safe_url": "http://proxy.example:8080",
+      "healthy": true,
+      "latency_ms": 42.5,
+      "failures": 0,
+      "cooldown_remaining": 0.0,
+      "last_error": null
+    }
+  ]
+}
+```
+
+`mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo;
+`username`, `password` и credential-bearing `httpx_proxy` в ответ не
+попадают. Без активного пула возвращается `enabled=false`,
+`mode` из настроек и пустой `endpoints`. `last_error` — короткая безопасная
+причина сбоя, без URL и traceback. Полное описание режимов, переменных и
+диагностики: [egress-proxy.md](egress-proxy.md).
 
 Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) дополнительно требуют
 `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым

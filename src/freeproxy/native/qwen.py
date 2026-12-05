@@ -7,7 +7,7 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Callable, Collection
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -26,6 +26,9 @@ from .common import (
     openai_error_event,
     openai_response,
     parse_tool_call,
+)
+from .common import (
+    is_proxy_error as _is_proxy_error,
 )
 
 logger = logging.getLogger("freeproxy.native.qwen")
@@ -529,7 +532,17 @@ class QwenBrowserCompletion:
         self._closed = False
 
     async def _abort_stalled(self) -> None:
-        """Cancel the reader, drop the in-page handle and release the lock."""
+        """Drop the dead browser, then cancel the reader and release the lock.
+
+        Invalidation must happen while this request still owns the slot:
+        ``abort_request`` releases ``_request_lock``, and a request queued
+        behind it must never see the page that is about to be closed.  By the
+        time the lock is released ``_page`` is already ``None``, so
+        ``_drop_response_handle`` is a no-op and the reader is cancelled.
+        """
+        # The page may still be alive but its proxy path is not: reuse would
+        # pin every later request to a dead browser.
+        await self.transport._invalidate_browser_after_proxy_failure("stream stalled")
         await self.transport.abort_request(self.request_id, self.task)
 
     async def _next(self) -> dict[str, Any]:
@@ -665,12 +678,19 @@ class QwenBrowserTransport:
         channel: str = "chrome",
         timeout_ms: int = 60_000,
         profile_dir: Path | None = None,
+        proxy_provider: Callable[[], tuple[int, dict[str, str]] | None] | None = None,
+        proxy_failure: Callable[[int, str], None] | None = None,
     ) -> None:
         self.store_path = Path(store_path)
         self.headless = headless
         self.channel = channel
         self.timeout_ms = timeout_ms
         self.profile_dir = Path(profile_dir) if profile_dir else None
+        # The pool hands out ``(index, playwright_proxy)``; only the index is
+        # ever logged, never the credential-bearing mapping.
+        self._proxy_provider = proxy_provider
+        self._proxy_failure = proxy_failure
+        self._proxy_index: int | None = None
         self._playwright: Any | None = None
         self._browser: Any | None = None
         self._context: Any | None = None
@@ -679,6 +699,11 @@ class QwenBrowserTransport:
         self._request_lock = asyncio.Lock()
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._active_id: str | None = None
+        # Server-side chat created for the in-flight request. Kept here so a
+        # proxy failure can delete it before the page/browser is closed, when
+        # ``finish_request`` can no longer reach the page.
+        self._active_chat_id: str | None = None
+        self._active_headers: dict[str, str] = {}
         self._closed = False
         self._verification_paused = False
         # Per-page discovery cache. A ``None`` result is cached too, for the
@@ -831,6 +856,10 @@ class QwenBrowserTransport:
         self._context = None
         self._browser = None
         self._playwright = None
+        self._proxy_index = None
+        # The page is gone, so a server-side chat can no longer be deleted.
+        self._active_chat_id = None
+        self._active_headers = {}
         self._invalidate_models_cache()
         if context is not None:
             with contextlib.suppress(Exception):
@@ -841,6 +870,62 @@ class QwenBrowserTransport:
         if playwright is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(playwright.stop(), timeout=self._cleanup_timeout_seconds)
+
+    def _select_proxy(self) -> tuple[int | None, dict[str, str] | None]:
+        """Resolve the egress proxy for this browser start.
+
+        ``proxy_provider`` returns ``(pool_index, playwright_proxy)`` or
+        ``None`` when no healthy proxy is available.  In the latter case the
+        browser must not start: falling back to a direct connection would
+        defeat the operator's egress policy.
+        """
+        if self._proxy_provider is None:
+            return None, None
+        selection = self._proxy_provider()
+        if selection is None:
+            raise NativeError(
+                503,
+                "No healthy egress proxy is available",
+                "proxy_unavailable",
+            )
+        index, proxy = selection
+        logger.info("Qwen: starting browser through egress proxy #%s", index)
+        return index, proxy
+
+    def _mark_proxy_failure(self, index: int, reason: str) -> None:
+        if self._proxy_failure is None:
+            return
+        try:
+            self._proxy_failure(index, reason)
+        except Exception as exc:
+            # Never log exc_info here: the callback receives Playwright's
+            # credential-bearing proxy mapping.
+            logger.warning("Qwen: egress proxy failure callback failed: %s", type(exc).__name__)
+
+    async def _invalidate_browser_after_proxy_failure(self, reason: str) -> None:
+        """Mark the selected proxy unhealthy and drop the dead browser.
+
+        The next request calls ``_ensure_started`` again, so it performs a new
+        proxy selection instead of reusing a page whose proxy path is gone.
+        Direct mode (no proxy index) is a no-op: a local browser/WAF/stall
+        failure must not close a healthy page or punish the pool.
+        """
+        index = self._proxy_index
+        if index is None:
+            return
+        chat_id = self._active_chat_id
+        headers = self._active_headers
+        if chat_id and headers and self._page is not None:
+            # Delete the server-side chat while the page can still send the
+            # request; ``finish_request`` runs after the browser is gone.
+            await self._bounded_cleanup(
+                self._delete_chat(chat_id, headers),
+                "chat delete",
+            )
+        self._active_chat_id = None
+        self._active_headers = {}
+        self._mark_proxy_failure(index, reason)
+        await self._close_browser()
 
     async def _ensure_started(self) -> None:
         if self._closed:
@@ -889,14 +974,19 @@ class QwenBrowserTransport:
             auth = await self._auth_async()
             cookies = self._normalize_cookies(auth.get("cookies"))
             token = str(auth.get("token") or "")
+            proxy_index, proxy = self._select_proxy()
+            self._proxy_index = proxy_index
             from playwright.async_api import async_playwright
 
             try:
                 self._playwright = await async_playwright().start()
-                launch_args = [
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-proxy-server",
-                ]
+                launch_args = ["--disable-blink-features=AutomationControlled"]
+                context_options: dict[str, Any] = {}
+                if proxy is None:
+                    # No managed proxy: keep ambient HTTP(S)_PROXY variables out.
+                    launch_args.append("--no-proxy-server")
+                else:
+                    context_options["proxy"] = proxy
 
                 if self.profile_dir is not None and self.profile_dir.is_dir():
                     try:
@@ -909,6 +999,7 @@ class QwenBrowserTransport:
                             locale="en-US",
                             timezone_id="Europe/Paris",
                             viewport={"width": 1920, "height": 1080},
+                            **context_options,
                         )
                         self._browser = self._context.browser
                         if cookies:
@@ -934,11 +1025,15 @@ class QwenBrowserTransport:
                         self._page = page
                         self._invalidate_models_cache()
                         return
-                    except Exception:
+                    except Exception as exc:
+                        # Do not log exc_info here: Chromium's error text and
+                        # the nearby context_options can contain proxy
+                        # credentials. Only the type is safe.
                         logger.warning(
-                            "Qwen: persistent profile %s is unusable; using an isolated context",
+                            "Qwen: persistent profile %s is unusable (%s); "
+                            "using an isolated context",
                             self.profile_dir,
-                            exc_info=True,
+                            type(exc).__name__,
                         )
                         await self._close_context()
 
@@ -959,6 +1054,7 @@ class QwenBrowserTransport:
                     locale="en-US",
                     timezone_id="Europe/Paris",
                     viewport={"width": 1920, "height": 1080},
+                    **context_options,
                 )
                 if cookies:
                     with contextlib.suppress(Exception):
@@ -978,8 +1074,14 @@ class QwenBrowserTransport:
                 )
                 await page.expose_function("__fp_qwen_emit", self._emit)
                 self._page = page
+            except BaseException as exc:
+                if (
+                    proxy_index is not None
+                    and not isinstance(exc, asyncio.CancelledError)
+                    and _is_proxy_error(exc)
+                ):
+                    self._mark_proxy_failure(proxy_index, type(exc).__name__)
                 self._invalidate_models_cache()
-            except BaseException:
                 await self._close_browser()
                 raise
 
@@ -1138,35 +1240,41 @@ class QwenBrowserTransport:
         if page is None:
             raise NativeError(503, "Qwen browser is not started", "upstream_unavailable")
         payload = build_create_chat_payload(model, title)
-        result = await self._bounded_evaluate(
-            page,
-            """async ({url, payload, headers}) => {
-                try {
-                    const res = await fetch(url, {
-                        method: 'POST',
-                        credentials: 'include',
-                        headers,
-                        body: JSON.stringify(payload),
-                    });
-                    const text = await res.text();
-                    let data = null;
-                    try { data = JSON.parse(text); } catch (e) {}
-                    return {status: res.status, data, text: text.slice(0, 4000)};
-                } catch (error) {
-                    return {status: 0, error: String(error)};
-                }
-            }""",
-            {
-                "url": BASE_URL + CREATE_CHAT_PATH,
-                "payload": payload,
-                "headers": headers,
-            },
-            action="create-chat",
-            timeout_seconds=self._first_response_timeout_seconds,
-        )
+        try:
+            result = await self._bounded_evaluate(
+                page,
+                """async ({url, payload, headers}) => {
+                    try {
+                        const res = await fetch(url, {
+                            method: 'POST',
+                            credentials: 'include',
+                            headers,
+                            body: JSON.stringify(payload),
+                        });
+                        const text = await res.text();
+                        let data = null;
+                        try { data = JSON.parse(text); } catch (e) {}
+                        return {status: res.status, data, text: text.slice(0, 4000)};
+                    } catch (error) {
+                        return {status: 0, error: String(error)};
+                    }
+                }""",
+                {
+                    "url": BASE_URL + CREATE_CHAT_PATH,
+                    "payload": payload,
+                    "headers": headers,
+                },
+                action="create-chat",
+                timeout_seconds=self._first_response_timeout_seconds,
+            )
+        except NativeError as exc:
+            if exc.code == "upstream_unavailable":
+                await self._invalidate_browser_after_proxy_failure("browser request failed")
+            raise
         status = int(result.get("status") or 0)
         data = result.get("data")
         if status == 0:
+            await self._invalidate_browser_after_proxy_failure("browser request failed")
             raise NativeError(
                 503,
                 f"Qwen create-chat failed: {str(result.get('error'))[:300]}",
@@ -1248,6 +1356,10 @@ class QwenBrowserTransport:
                     verification_reason="waf",
                     verification_action="browser_captcha",
                 )
+            if self._page is None or self._page.is_closed():
+                # The previous request may have invalidated the browser after
+                # this one queued for the request lock.
+                await self._ensure_started()
             # An explicit model outside the static lineup is passed upstream as
             # requested (cold start cannot know the account list yet). Now that
             # the page is warm, one best-effort discovery call can reject a name
@@ -1264,50 +1376,65 @@ class QwenBrowserTransport:
                 if known and model.casefold() not in {candidate.casefold() for candidate in known}:
                     raise _model_not_found_error(model)
             auth = await self._auth_async()
-            token = await self._token()
+            try:
+                token = await self._token()
+            except NativeError as exc:
+                if exc.code == "upstream_unavailable":
+                    await self._invalidate_browser_after_proxy_failure("browser request failed")
+                raise
             headers = self._headers(token, auth)
             chat_id = await self._create_chat(model, headers, "OpenAI request")
+            # Remember the server-side chat before any step that can fail:
+            # proxy invalidation must delete it while the page still exists.
+            self._active_chat_id = chat_id
+            self._active_headers = dict(headers)
             payload = build_chat_payload(prompt, model, chat_id)
             request_id = uuid.uuid4().hex
             page = self._page
             assert page is not None
-            started = await self._bounded_evaluate(
-                page,
-                """async ({id, url, payload, headers}) => {
-                    try {
-                        const res = await fetch(url, {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers,
-                            body: JSON.stringify(payload),
-                        });
-                        const contentType = res.headers.get('content-type') || '';
-                        if (!res.ok) {
-                            const text = await res.text();
-                            return {status: res.status, contentType, errorText: text.slice(0, 4000)};
+            try:
+                started = await self._bounded_evaluate(
+                    page,
+                    """async ({id, url, payload, headers}) => {
+                        try {
+                            const res = await fetch(url, {
+                                method: 'POST',
+                                credentials: 'include',
+                                headers,
+                                body: JSON.stringify(payload),
+                            });
+                            const contentType = res.headers.get('content-type') || '';
+                            if (!res.ok) {
+                                const text = await res.text();
+                                return {status: res.status, contentType, errorText: text.slice(0, 4000)};
+                            }
+                            if (!contentType.includes('text/event-stream')) {
+                                const text = await res.text();
+                                return {status: res.status, contentType, nonSse: text.slice(0, 4000)};
+                            }
+                            window.__fp_qwen_responses = window.__fp_qwen_responses || {};
+                            window.__fp_qwen_responses[id] = res;
+                            return {status: res.status, contentType, ok: true};
+                        } catch (error) {
+                            return {status: 0, error: String(error)};
                         }
-                        if (!contentType.includes('text/event-stream')) {
-                            const text = await res.text();
-                            return {status: res.status, contentType, nonSse: text.slice(0, 4000)};
-                        }
-                        window.__fp_qwen_responses = window.__fp_qwen_responses || {};
-                        window.__fp_qwen_responses[id] = res;
-                        return {status: res.status, contentType, ok: true};
-                    } catch (error) {
-                        return {status: 0, error: String(error)};
-                    }
-                }""",
-                {
-                    "id": request_id,
-                    "url": BASE_URL + f"{CHAT_API_PATH}?chat_id={chat_id}",
-                    "payload": payload,
-                    "headers": headers,
-                },
-                action="completion",
-                timeout_seconds=self._first_response_timeout_seconds,
-            )
+                    }""",
+                    {
+                        "id": request_id,
+                        "url": BASE_URL + f"{CHAT_API_PATH}?chat_id={chat_id}",
+                        "payload": payload,
+                        "headers": headers,
+                    },
+                    action="completion",
+                    timeout_seconds=self._first_response_timeout_seconds,
+                )
+            except NativeError as exc:
+                if exc.code == "upstream_unavailable":
+                    await self._invalidate_browser_after_proxy_failure("browser request failed")
+                raise
             status = int(started.get("status") or 0)
             if status == 0:
+                await self._invalidate_browser_after_proxy_failure("browser request failed")
                 raise NativeError(
                     503,
                     f"Qwen browser request failed: {str(started.get('error'))[:300]}",
@@ -1356,13 +1483,17 @@ class QwenBrowserTransport:
                 try:
                     # A chat created before the failed start would otherwise
                     # leak server-side; delete it while the slot is still ours,
-                    # bounded so a wedged page cannot hang the error path. No
-                    # chat id means ``_create_chat`` itself failed, so there is
-                    # nothing to delete.
-                    if chat_id is not None:
-                        delete_headers = {**headers, "X-Request-Id": str(uuid.uuid4())}
+                    # bounded so a wedged page cannot hang the error path. If a
+                    # proxy invalidation already closed the browser it has
+                    # cleared these fields and performed the delete itself.
+                    if self._active_chat_id is not None:
+                        delete_headers = {
+                            **self._active_headers,
+                            "X-Request-Id": str(uuid.uuid4()),
+                        }
                         await self._bounded_cleanup(
-                            self._delete_chat(chat_id, delete_headers), "chat delete"
+                            self._delete_chat(self._active_chat_id, delete_headers),
+                            "chat delete",
                         )
                 finally:
                     # A second cancellation can land inside the bounded delete
@@ -1370,6 +1501,8 @@ class QwenBrowserTransport:
                     # clear state and release the slot before awaiting the
                     # response-handle cleanup, so a cancelled request cannot
                     # leave the transport locked.
+                    self._active_chat_id = None
+                    self._active_headers = {}
                     self._queue = None
                     self._active_id = None
                     if self._request_lock.locked():
@@ -1447,6 +1580,9 @@ class QwenBrowserTransport:
                 headers = self._headers(str(token), auth if isinstance(auth, dict) else {})
                 await self._bounded_cleanup(self._delete_chat(chat_id, headers), "chat delete")
         finally:
+            if owned or self._active_chat_id == chat_id:
+                self._active_chat_id = None
+                self._active_headers = {}
             # Only release the slot we still own; a stalled request may have
             # freed it already and a newer request may hold it now.
             if owned and self._request_lock.locked():
@@ -1767,6 +1903,8 @@ def create_qwen_app(
     transport: QwenTransport | None = None,
     headless: bool = True,
     model_ttl_seconds: float = MODEL_CACHE_TTL_SECONDS,
+    proxy_provider: Callable[[], tuple[int, dict[str, str]] | None] | None = None,
+    proxy_failure: Callable[[int, str], None] | None = None,
 ) -> FastAPI:
     paths = AuthPaths.from_env()
     resolved_store = Path(store_path or paths.store)
@@ -1777,6 +1915,8 @@ def create_qwen_app(
             channel=paths.browser_channel,
             timeout_ms=paths.timeout_seconds * 1000,
             profile_dir=paths.browser_profile("qwen"),
+            proxy_provider=proxy_provider,
+            proxy_failure=proxy_failure,
         )
     service = QwenService(resolved_store, transport, model_ttl_seconds=model_ttl_seconds)
     app = FastAPI()

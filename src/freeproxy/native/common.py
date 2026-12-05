@@ -19,6 +19,27 @@ TOOL_CALL_FORMAT = '{"tool_call":{"name":"<function_name>","arguments":{...}}}'
 INLINE_ERROR_BODY_LIMIT = 64 * 1024
 INLINE_ERROR_MESSAGE_LIMIT = 500
 
+# Playwright surfaces proxy/tunnel failures as the Chromium network error name
+# embedded in the exception text.  A local Chrome/profile/WAF failure does not
+# contain these markers, so the egress pool only punishes the proxy for a
+# genuine proxy path failure.
+PROXY_ERROR_MARKERS: tuple[str, ...] = (
+    "ERR_PROXY_CONNECTION_FAILED",
+    "ERR_TUNNEL_CONNECTION_FAILED",
+    "ERR_PROXY_AUTH_UNSUPPORTED",
+    "ERR_PROXY_AUTH_REQUESTED",
+    "ERR_PROXY_CERTIFICATE_INVALID",
+    "ERR_MANDATORY_PROXY_CONFIGURATION_FAILED",
+    "ERR_SOCKS_CONNECTION_FAILED",
+    "ERR_SOCKS_CONNECTION_HOST_UNREACHABLE",
+)
+
+
+def is_proxy_error(exc: BaseException) -> bool:
+    """Return True when *exc* reports a Chromium proxy/tunnel failure."""
+    text = str(exc)
+    return any(marker in text for marker in PROXY_ERROR_MARKERS)
+
 
 class NativeError(RuntimeError):
     def __init__(

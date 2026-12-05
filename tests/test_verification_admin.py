@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
 from freeproxy.api.admin import _prepare_payload
 from freeproxy.auth.paths import AuthPaths
+from freeproxy.egress import EgressProxyMode, ProxyPool, parse_proxy_urls
 from freeproxy.verification.broker import VerificationNotFound, VerificationStateError
 from freeproxy.verification.detector import VerificationSignal
 from freeproxy.verification.models import VerificationAction, VerificationReason
@@ -215,6 +217,56 @@ async def test_verification_required_error_does_not_leak_profile_path(tmp_path, 
         assert str(tmp_path) not in response.text
         assert "secret-browser" not in response.text
         assert "tokens.json" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_admin_status_and_providers_expose_egress_pool(auth_headers):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    pool = ProxyPool(
+        parse_proxy_urls("http://proxy-user:proxy-secret@proxy.test:8080,http://proxy.test:8081"),
+        mode=EgressProxyMode.EGRESS,
+    )
+    async with gateway(make_settings(), _config(), handler) as (app, client):
+        app.state.egress_pool = pool
+
+        status_response = await client.get("/admin/status", headers=ADMIN_HEADERS)
+        assert status_response.status_code == 200
+        status_payload = status_response.json()
+        egress = status_payload["egress_proxy"]
+        assert egress["enabled"] is True
+        assert egress["mode"] == "egress"
+        assert [item["safe_url"] for item in egress["endpoints"]] == [
+            "http://proxy.test:8080",
+            "http://proxy.test:8081",
+        ]
+        for endpoint in egress["endpoints"]:
+            assert "username" not in endpoint
+            assert "password" not in endpoint
+            assert "httpx_proxy" not in endpoint
+
+        providers_response = await client.get("/admin/providers", headers=ADMIN_HEADERS)
+        assert providers_response.status_code == 200
+        assert providers_response.json()["egress_proxy"] == egress
+
+        rendered = json.dumps(status_payload)
+        for secret in ("proxy-user", "proxy-secret", "httpx_proxy"):
+            assert secret not in rendered
+
+
+@pytest.mark.asyncio
+async def test_admin_egress_is_disabled_without_a_pool(auth_headers):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), _config(), handler) as (_app, client):
+        status_payload = (await client.get("/admin/status", headers=ADMIN_HEADERS)).json()
+        providers_payload = (await client.get("/admin/providers", headers=ADMIN_HEADERS)).json()
+
+    expected = {"enabled": False, "mode": "off", "endpoints": []}
+    assert status_payload["egress_proxy"] == expected
+    assert providers_payload["egress_proxy"] == expected
 
 
 @pytest.mark.asyncio

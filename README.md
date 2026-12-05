@@ -51,6 +51,13 @@ GigaChat. Все провайдеры работают **внутри одног
   на каждого провайдера, очередь и circuit breaker.
 - `429` с `Retry-After` и стандартными `X-RateLimit-*` заголовками.
 - Health/readiness и админ-статистика без утечки ключей.
+- Opt-in egress-прокси пул (`FP_PROXY_*`): chat-трафик выбранных провайдеров
+  идёт через доверенные HTTP(S)-прокси; по умолчанию выключен. `freeproxy-auth`,
+  `freeproxy-verify`, OAuth/captcha и CA всегда напрямую; gateway-браузер
+  Qwen/Arena с opt-in идёт через прокси целиком (осознанный риск доверенного
+  прокси). При отсутствии здоровых прокси — fail closed без direct-fallback.
+  Экспериментальная функция, требует ручной проверки; гайд и чек-лист:
+  [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
   забирает токены/cookies (localStorage и cookie jar) в `secrets/tokens.json`.
 - Шифрованный перенос авторизации: `freeproxy-auth profile export/import`
@@ -424,9 +431,12 @@ uv run freeproxy-doctor --no-network
 
 Доктор проверяет расположение и права `.env`, загрузку `Settings`, клиентские
 и admin-ключи (только длины), токены в auth store, GigaChat CA bundle,
-Playwright/Chromium, `config/providers.json` и запущенный шлюз (`/health`,
-`/readyz`, `/v1/models`). Exit code `0` — нет ERROR, `1` — есть хотя бы одна
-ERROR. Секреты в вывод не попадают. `FP_HOST` — это голое имя хоста или IP
+Playwright/Chromium, `config/providers.json`, egress-пул (`FP_PROXY_MODE` /
+`FP_PROXY_URLS`: пустой или невалидный URL, private/loopback без
+`FP_PROXY_ALLOW_PRIVATE`, отсутствие opt-in, несовместимость giga с
+`GIGA_VERIFY_SSL=false`) и запущенный шлюз (`/health`, `/readyz`,
+`/v1/models`). Exit code `0` — нет ERROR, `1` — есть хотя бы одна ERROR.
+Секреты в вывод не попадают. `FP_HOST` — это голое имя хоста или IP
 без схемы и порта; IPv6 можно писать как `::1` или `[::1]`. Подробнее:
 [docs/troubleshooting.md](docs/troubleshooting.md).
 
@@ -435,7 +445,9 @@ ERROR. Секреты в вывод не попадают. `FP_HOST` — это 
 `freeproxy-status` показывает, что реально запущено сейчас: адрес шлюза,
 `/health`, `/readyz`, здоровье провайдеров и breaker/RPM из
 `/admin/providers` (или количество моделей из `/v1/models`), а также
-провайдеров из конфига, alias'ы, auth store и лимиты.
+провайдеров из конфига, alias'ы, egress-пул, auth store и лимиты. Секция
+`Egress proxy` показывает mode, количество валидных URL и провайдеров с
+`egress_proxy=true`, но никогда не печатает сами URL или credentials.
 
 ```bash
 uv run freeproxy-status            # человекочитаемый отчёт
@@ -558,6 +570,35 @@ Exit codes:
 `freeproxy-down` и `freeproxy-logs` используют `/proc` (`cmdline`, `net/tcp`,
 `fd`), поэтому управление фоновым шлюзом поддержано только на Linux.
 `freeproxy-down --json` печатает `{running, pid, action, stopped, error?}`.
+
+### Egress-прокси
+
+> **⚠️ Экспериментальная функция. Требует серьезной ручной проверки перед
+> production:** реальный доверенный прокси, Chrome/Playwright для Qwen/Arena,
+> WAF/Cloudflare, streaming, rate limits и ToS. Автотесты не заменяют e2e.
+> Чек-лист: [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
+
+Пул доверенных HTTP(S)-прокси для chat-трафика включается только opt-in и по
+умолчанию выключен (`FP_PROXY_MODE=off`). Укажите прокси в `.env`:
+
+```dotenv
+FP_PROXY_URLS=http://proxy1.example:3128,http://proxy2.example:3128
+FP_PROXY_MODE=egress
+```
+
+Добавьте `"egress_proxy": true` нужному провайдеру в
+`config/providers.json` и перезапустите шлюз. `egress` проксирует только
+chat/completions (у Qwen/Arena — весь gateway-браузер, включая загрузку
+страницы, in-page `fetch`, localStorage-токен и WAF/Cloudflare-челлендж,
+которые браузер проходит во время запроса), `all` — ещё models/health.
+`freeproxy-auth`, `freeproxy-verify`, OAuth token endpoint GigaChat, Aliyun
+captcha SDK и установка CA всегда идут напрямую. Если все прокси недоступны,
+запрос к opted-in провайдеру не переключается на direct: попытка завершается
+ошибкой, а alias переходит к следующему кандидату (если он есть).
+
+Проверка: `uv run freeproxy-doctor`, `uv run freeproxy-status` и
+`GET /admin/providers` (credentials не выводятся, в админке только `safe_url`
+без userinfo). Полный гайд: [docs/egress-proxy.md](docs/egress-proxy.md).
 
 ## Модели и alias'ы
 
@@ -1113,6 +1154,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
 - [docs/architecture.md](docs/architecture.md) — устройство и поток запроса.
+- [docs/egress-proxy.md](docs/egress-proxy.md) — opt-in egress-прокси пул: режимы, матрица провайдеров, безопасность и диагностика.
 - [docs/troubleshooting.md](docs/troubleshooting.md) — диагностика.
 
 ## Лицензия
