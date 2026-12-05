@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from starlette.datastructures import MutableHeaders
@@ -22,8 +23,14 @@ def _safe_request_id(raw: str | None) -> str:
 class RequestContextMiddleware:
     """Adds a request ID, security headers and one structured access log line."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        profile_ref: Callable[[], str] | None = None,
+    ) -> None:
         self.app = app
+        self._profile_ref = profile_ref or (lambda: "balanced")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -74,6 +81,8 @@ class RequestContextMiddleware:
                 "provider": state.get("provider"),
                 "model": state.get("model"),
                 "route": state.get("route"),
+                "rate_limit_profile": state.get("rate_limit_profile") or self._profile_ref(),
+                "provider_rate_limit_profile": state.get("provider_rate_limit_profile"),
             }
             level = logging.DEBUG if path in {"/health", "/readyz"} else logging.INFO
             logger.log(

@@ -4,13 +4,14 @@ import asyncio
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from ..config import ProviderConfig
+from ..config import ProviderConfig, RateLimitProfile
 from ..errors import ProviderBusy, ProviderUnavailable, RateLimitExceeded
 from ..metrics import Metrics
-from ..rate_limit import DailyQuota, SlidingWindowLimiter
+from ..profiles import ProviderLimitPolicy
+from ..rate_limit import DailyQuota, RequestPacer, SlidingWindowLimiter
 from .http import HealthResult, ProviderHTTP
 
 logger = logging.getLogger("freeproxy.provider")
@@ -91,13 +92,14 @@ class _CircuitBreaker:
 @dataclass
 class ProviderSlot:
     runtime: ProviderRuntime
+    semaphore: asyncio.Semaphore
     released: bool = False
 
     def release(self) -> None:
         if self.released:
             return
         self.released = True
-        self.runtime._release_slot()
+        self.runtime._release_slot(self.semaphore)
 
 
 class ProviderRuntime:
@@ -110,15 +112,33 @@ class ProviderRuntime:
         metrics: Metrics,
         *,
         health_timeout_seconds: float = 5.0,
+        limit_policy: ProviderLimitPolicy | None = None,
+        pacer: RequestPacer | None = None,
     ) -> None:
         self.config = config
         self.http = http
         self.metrics = metrics
-        self.rpm = SlidingWindowLimiter(config.max_rpm)
-        self.daily = DailyQuota(config.max_requests_per_day)
+        self.limit_policy = limit_policy or ProviderLimitPolicy(
+            profile=RateLimitProfile.BALANCED,
+            source="config",
+            max_rpm=config.max_rpm,
+            max_requests_per_day=config.max_requests_per_day,
+            max_concurrency=config.max_concurrency,
+            queue_timeout_seconds=config.queue_timeout_seconds,
+        )
+        self._desired_policy = self.limit_policy
+        self.rpm = SlidingWindowLimiter(self.limit_policy.max_rpm)
+        self.daily = DailyQuota(self.limit_policy.max_requests_per_day)
+        self.pacer = pacer or RequestPacer(
+            self.limit_policy.min_interval_seconds,
+            self.limit_policy.jitter_seconds,
+        )
         self.breaker = _CircuitBreaker()
-        self._semaphore = asyncio.Semaphore(config.max_concurrency)
+        self._semaphore = asyncio.Semaphore(self.limit_policy.max_concurrency)
+        self._semaphore_limit = self.limit_policy.max_concurrency
         self._active_requests = 0
+        self._slots_held = 0
+        self._queued_requests = 0
         self._discovered_models: set[str] = set()
         self._health_checked_at = 0.0
         self._health = HealthResult(ok=False, status_code=None, latency_ms=0, detail="not checked")
@@ -150,17 +170,22 @@ class ProviderRuntime:
     def active_requests(self) -> int:
         return self._active_requests
 
+    @property
+    def rate_limit_pending(self) -> bool:
+        return self._desired_policy.max_concurrency != self._semaphore_limit
+
     def _rate_limit_error(self) -> RateLimitExceeded:
         rpm_preview = self.rpm.preview(self.id)
         daily_preview = self.daily.preview(self.id)
         self.metrics.record_provider_rate_limit(self.id)
         if not rpm_preview.allowed:
             return RateLimitExceeded(
-                f"Provider '{self.id}' rate limit exceeded ({self.config.max_rpm} requests/minute)",
+                f"Provider '{self.id}' rate limit exceeded "
+                f"({self.limit_policy.max_rpm} requests/minute)",
                 retry_after=rpm_preview.retry_after,
                 scope=f"provider:{self.id}",
                 headers={
-                    "X-RateLimit-Provider-Limit": str(self.config.max_rpm),
+                    "X-RateLimit-Provider-Limit": str(self.limit_policy.max_rpm),
                     "X-RateLimit-Provider-Remaining": "0",
                     "X-RateLimit-Provider-Reset": str(rpm_preview.reset_at),
                     "X-Provider": self.id,
@@ -169,7 +194,7 @@ class ProviderRuntime:
             )
         return RateLimitExceeded(
             f"Provider '{self.id}' daily quota exceeded "
-            f"({self.config.max_requests_per_day} requests/day)",
+            f"({self.limit_policy.max_requests_per_day} requests/day)",
             retry_after=daily_preview.retry_after,
             scope=f"provider:{self.id}:daily",
             headers={"X-Provider": self.id},
@@ -187,17 +212,30 @@ class ProviderRuntime:
         if not rpm_preview.allowed or not daily_preview.allowed:
             raise self._rate_limit_error()
 
+        semaphore = self._semaphore
         try:
-            await asyncio.wait_for(
-                self._semaphore.acquire(),
-                timeout=self.config.queue_timeout_seconds,
-            )
+            self._queued_requests += 1
+            try:
+                await asyncio.wait_for(
+                    semaphore.acquire(),
+                    timeout=self.limit_policy.queue_timeout_seconds,
+                )
+            finally:
+                self._queued_requests = max(0, self._queued_requests - 1)
         except TimeoutError:
+            self._apply_pending_concurrency()
             raise ProviderBusy(self.id, retry_after=2) from None
 
+        # The permit is held from this point, including the pacer wait below.
+        # apply_policy must not replace the semaphore while it is held.
+        self._slots_held += 1
+        self._active_requests += 1
         try:
-            # The breaker or limits may have changed while queued. Preview and
-            # consume both limits without an await in between.
+            # Safe profile spaces upstream calls; it holds the provider slot so
+            # concurrent requests cannot bunch up after a single wait.
+            await self.pacer.wait()
+            # The breaker or limits may have changed while queued/paced. Preview
+            # and consume both limits without an await in between.
             self.breaker.ensure_closed(self.id)
             rpm_preview = self.rpm.preview(self.id)
             daily_preview = self.daily.preview(self.id)
@@ -208,15 +246,62 @@ class ProviderRuntime:
             if not (rpm.allowed and daily.allowed):
                 raise self._rate_limit_error()
         except BaseException:
-            self._semaphore.release()
+            self._slots_held = max(0, self._slots_held - 1)
+            self._active_requests = max(0, self._active_requests - 1)
+            semaphore.release()
+            self._apply_pending_concurrency()
             raise
 
-        self._active_requests += 1
-        return ProviderSlot(self)
+        return ProviderSlot(self, semaphore)
 
-    def _release_slot(self) -> None:
+    def _release_slot(self, semaphore: asyncio.Semaphore) -> None:
+        self._slots_held = max(0, self._slots_held - 1)
         self._active_requests = max(0, self._active_requests - 1)
-        self._semaphore.release()
+        semaphore.release()
+        self._apply_pending_concurrency()
+
+    def _apply_pending_concurrency(self) -> None:
+        desired = self._desired_policy
+        if desired.max_concurrency == self._semaphore_limit:
+            self.limit_policy = desired
+            return
+        if self._slots_held or self._queued_requests:
+            return
+        self._semaphore = asyncio.Semaphore(desired.max_concurrency)
+        self._semaphore_limit = desired.max_concurrency
+        self.limit_policy = desired
+
+    def apply_policy(self, policy: ProviderLimitPolicy) -> bool:
+        """Apply a new profile live; return False while concurrency is pending.
+
+        Non-concurrency fields (RPM, daily, pacer) apply immediately.  A new
+        concurrency value is published only when the semaphore can actually be
+        replaced; until then the effective policy keeps the old limit and the
+        desired value is applied from the last release.
+        """
+        self._desired_policy = policy
+        self.rpm.limit = policy.max_rpm
+        self.daily.limit = max(0, policy.max_requests_per_day)
+        if (
+            policy.min_interval_seconds,
+            policy.jitter_seconds,
+        ) != (
+            self.pacer.min_interval_seconds,
+            self.pacer.jitter_seconds,
+        ):
+            self.pacer = RequestPacer(policy.min_interval_seconds, policy.jitter_seconds)
+
+        if policy.max_concurrency == self._semaphore_limit:
+            self.limit_policy = policy
+            return True
+
+        self.limit_policy = replace(policy, max_concurrency=self._semaphore_limit)
+        if self._slots_held or self._queued_requests:
+            return False
+        self._semaphore = asyncio.Semaphore(policy.max_concurrency)
+        self._semaphore_limit = policy.max_concurrency
+        self.limit_policy = policy
+        return True
 
     def record_success(self) -> None:
         self.breaker.record_success()
@@ -281,6 +366,16 @@ class ProviderRuntime:
             "default_model": self.config.default_model,
             "supports_tools": self.config.supports_tools,
             "demo": self.config.demo,
+            "rate_limit_profile": self.limit_policy.profile.value,
+            "rate_limit_profile_desired": self._desired_policy.profile.value,
+            "rate_limit_source": self.limit_policy.source,
+            "rate_limit_warning": self.limit_policy.warning,
+            "rate_limit_pending": self._desired_policy.max_concurrency != self._semaphore_limit,
+            "queue_timeout_seconds": self.limit_policy.queue_timeout_seconds,
+            "pacer": {
+                "min_interval_seconds": self.pacer.min_interval_seconds,
+                "jitter_seconds": self.pacer.jitter_seconds,
+            },
             "health": {
                 "ok": self._health.ok,
                 "status_code": self._health.status_code,
@@ -289,22 +384,28 @@ class ProviderRuntime:
             },
             "breaker": self.breaker.status(),
             "rpm": {
-                "limit": self.config.max_rpm,
+                "limit": self.limit_policy.max_rpm,
                 "used": rpm_used,
-                "remaining": max(0, self.config.max_rpm - rpm_used),
+                "remaining": (
+                    max(0, self.limit_policy.max_rpm - rpm_used)
+                    if self.limit_policy.max_rpm
+                    else None
+                ),
             },
             "daily": {
-                "limit": self.config.max_requests_per_day,
+                "limit": self.limit_policy.max_requests_per_day,
                 "used": daily_used,
                 "remaining": (
-                    max(0, self.config.max_requests_per_day - daily_used)
-                    if self.config.max_requests_per_day
+                    max(0, self.limit_policy.max_requests_per_day - daily_used)
+                    if self.limit_policy.max_requests_per_day
                     else None
                 ),
             },
             "concurrency": {
-                "limit": self.config.max_concurrency,
+                "limit": self._semaphore_limit,
                 "active": self._active_requests,
+                "desired_limit": self._desired_policy.max_concurrency,
+                "pending": self._desired_policy.max_concurrency != self._semaphore_limit,
             },
             "last_discovery_error": self._last_discovery_error,
         }

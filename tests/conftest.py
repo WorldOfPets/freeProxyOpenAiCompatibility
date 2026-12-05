@@ -47,6 +47,7 @@ def make_provider(
     session_header: bool = False,
     supports_tools: bool = True,
     demo: bool = False,
+    rate_limit_profile: str | None = None,
 ) -> ProviderConfig:
     return ProviderConfig(
         id=provider_id,
@@ -66,6 +67,7 @@ def make_provider(
         session_header=session_header,
         supports_tools=supports_tools,
         demo=demo,
+        rate_limit_profile=rate_limit_profile,
     )
 
 

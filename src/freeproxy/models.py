@@ -16,7 +16,6 @@ first client key is only used in the ``Authorization`` header of the probe.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
@@ -27,6 +26,7 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
+from .cli_io import json_dumps, make_output_robust
 from .config import (
     ConfigurationError,
     ProviderConfig,
@@ -275,6 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    make_output_robust()
     args = build_parser().parse_args(argv)
 
     try:
@@ -288,7 +289,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.json:
         payload = {key: value for key, value in data.items() if key != "note"}
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json_dumps(payload, indent=2))
     else:
         print(render(data, aliases_only=args.aliases))
     return 0

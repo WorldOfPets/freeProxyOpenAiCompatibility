@@ -12,7 +12,6 @@ reported.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections.abc import Sequence
@@ -21,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+from .cli_io import json_dumps, make_output_robust
 
 # Reuse the same .env/settings resolution as `freeproxy-status` so the two CLIs
 # never disagree about which gateway or client key is configured.
@@ -369,6 +370,7 @@ def main(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
+    make_output_robust()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -387,7 +389,7 @@ def main(
     report.settings_error = settings_error
 
     if args.json:
-        print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+        print(json_dumps(report.as_dict(), indent=2))
     else:
         print(render(report))
     return 0 if report.ok else 1

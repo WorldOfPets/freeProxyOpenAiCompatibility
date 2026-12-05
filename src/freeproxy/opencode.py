@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import ValidationError
 
+from .cli_io import make_output_robust
 from .config import Settings
 from .setup.backup import atomic_write_bytes
 from .tty import can_launch_tui
@@ -463,6 +464,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    make_output_robust()
     args_list = list(sys.argv[1:] if argv is None else argv)
     own_args, passthrough = _split_passthrough(args_list)
     args = build_parser().parse_args(own_args)

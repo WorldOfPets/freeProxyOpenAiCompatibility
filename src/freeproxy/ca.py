@@ -15,7 +15,6 @@ enabled. The downloaded files are then validated locally before they are used.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import shutil
 import ssl
@@ -31,6 +30,7 @@ from typing import Any
 import httpx
 from dotenv import dotenv_values
 
+from .cli_io import json_dumps, make_output_robust
 from .config import resolve_giga_env
 
 ROOT_URL = "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
@@ -551,7 +551,7 @@ def _check_command(args: argparse.Namespace) -> int:
     path = resolve_bundle_path(path=args.path, env=values)
     result = check_bundle(path)
     if args.json:
-        print(json.dumps(result.as_json(), ensure_ascii=False))
+        print(json_dumps(result.as_json()))
     elif result.ok:
         print(f"CA bundle OK: {result.path} ({result.size} bytes)")
     else:
@@ -608,7 +608,7 @@ def _remove_command(args: argparse.Namespace) -> int:
         print(_render_remove(plan, preview=not args.dry_run))
     if args.dry_run:
         if args.json:
-            print(json.dumps(plan.as_json(), ensure_ascii=False))
+            print(json_dumps(plan.as_json()))
         return 0
 
     if not args.yes and plan.would_remove and not _confirm_removal():
@@ -622,7 +622,7 @@ def _remove_command(args: argparse.Namespace) -> int:
         return 1
 
     if args.json:
-        print(json.dumps(result.as_json(), ensure_ascii=False))
+        print(json_dumps(result.as_json()))
     elif args.yes:
         print(_render_remove(result))
     else:
@@ -689,6 +689,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    make_output_robust()
     args = build_parser().parse_args(argv)
     if args.command == "install":
         return _install_command(args)
