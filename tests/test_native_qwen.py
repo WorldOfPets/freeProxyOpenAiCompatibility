@@ -200,11 +200,56 @@ def test_qwen_parser_maps_inline_waf_with_verification_fields():
 def test_qwen_parser_does_not_flag_answer_frames_as_errors():
     parser = QwenStreamParser()
     content, _ = parser.handle_payload(
-        {"choices": [{"index": 0, "delta": {"content": "hi", "code": "text", "detail": "x"}}]}
+        {
+            "choices": [{"index": 0, "delta": {"content": "hi"}}],
+            "code": "text",
+            "detail": "x",
+        }
     )
     assert content == "hi"
     assert parser.error is None
     assert parser.finished is False
+
+
+def test_qwen_parser_maps_nested_data_error():
+    parser = QwenStreamParser()
+    parser.handle_payload(
+        {"data": {"error": {"code": "Unauthorized", "details": "Token has expired"}}}
+    )
+    assert parser.error is not None
+    assert (parser.error.status_code, parser.error.code) == (401, "upstream_auth_error")
+
+
+def test_qwen_parser_ignores_finish_reason_only_on_summary_phase():
+    parser = QwenStreamParser()
+    parser.handle_payload(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"phase": "thinking_summary"},
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+    )
+    assert parser.finished is False
+    assert parser.saw_finish is False
+
+    content, _ = parser.handle_payload(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": "answer", "phase": "answer"},
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+    )
+    assert content == "answer"
+    assert parser.finished is True
+    assert parser.saw_finish is True
 
 
 def test_qwen_model_aliases():

@@ -360,7 +360,18 @@ class QwenStreamParser:
         Callers only invoke this for frames without ``choices`` so ordinary
         answer deltas can never be mistaken for errors.
         """
-        fragments = (data, data.get("data"), data.get("error"))
+        nested = data.get("data")
+        nested_data = nested.get("data") if isinstance(nested, dict) else None
+        nested_error = nested.get("error") if isinstance(nested, dict) else None
+        nested_data_error = nested_data.get("error") if isinstance(nested_data, dict) else None
+        fragments = (
+            data,
+            nested,
+            data.get("error"),
+            nested_error,
+            nested_data,
+            nested_data_error,
+        )
         if _looks_model_not_found(*fragments):
             return _model_not_found_error(self.model)
         if _looks_waf(*fragments):
@@ -368,9 +379,19 @@ class QwenStreamParser:
         if _looks_auth_expired(*fragments):
             return _auth_expired_error()
         code, details = _error_facts(data)
-        if not code and isinstance(data.get("error"), dict):
-            code, nested_details = _error_facts(data["error"])
-            details = details or nested_details
+        if not code:
+            for candidate in (
+                data.get("error"),
+                nested,
+                nested_error,
+                nested_data,
+                nested_data_error,
+            ):
+                if isinstance(candidate, dict):
+                    code, nested_details = _error_facts(candidate)
+                    details = details or nested_details
+                    if code:
+                        break
         if code:
             normalized = code.casefold().replace("_", "").replace("-", "")
             if normalized in {"ratelimited", "ratelimitexceeded", "toomanyrequests"}:
@@ -444,9 +465,15 @@ class QwenStreamParser:
                         self.saw_finish = True
             finish_reason = choice.get("finish_reason")
             if isinstance(finish_reason, str) and finish_reason:
-                self.finish_reason = finish_reason
-                self.finished = True
-                self.saw_finish = True
+                # A summary phase may carry its own ``finish_reason``; do not
+                # let it terminate the answer phase.
+                phase = ""
+                if isinstance(delta, dict):
+                    phase = str(delta.get("phase") or "").strip().casefold()
+                if phase not in NON_FINAL_PHASES:
+                    self.finish_reason = finish_reason
+                    self.finished = True
+                    self.saw_finish = True
 
         usage = data.get("usage")
         if isinstance(usage, dict):
