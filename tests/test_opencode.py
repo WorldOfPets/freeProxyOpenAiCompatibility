@@ -231,6 +231,9 @@ def test_dry_run_works_without_tty(
 
     assert code == 0
     assert "args" not in calls
+    # Dry run must not write the config even when it is missing.
+    assert not (tmp_path / "opencode.jsonc").exists()
+    assert not list(tmp_path.glob("opencode.jsonc.bak-*"))
     captured = capsys.readouterr()
     output = captured.out + captured.err
     assert "dry run" in output
@@ -557,6 +560,56 @@ def test_dry_run_does_not_exec_and_hides_key(
     assert "--standalone" in output
     assert "freeproxy/giga-ultra" in output
     assert KEY not in output
+
+
+def test_dry_run_creates_no_config_or_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+
+    code = main(["--dry-run"])
+
+    assert code == 0
+    assert not (tmp_path / "opencode.jsonc").exists()
+    assert not list(tmp_path.glob("opencode.jsonc.bak-*"))
+    out = capsys.readouterr().out
+    assert "Copied" not in out
+    assert "Backed up" not in out
+    assert "command: /usr/bin/opencode --standalone" in out
+
+
+def test_dry_run_force_leaves_existing_config_and_backups_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+    target = tmp_path / "opencode.jsonc"
+    payload = b'{\n  "model": "custom/model"\n}\n'
+    target.write_bytes(payload)
+
+    code = main(["--dry-run", "--force"])
+
+    assert code == 0
+    assert target.read_bytes() == payload
+    assert not list(tmp_path.glob("opencode.jsonc.bak-*"))
+    out = capsys.readouterr().out
+    assert "Copied" not in out
+    assert "Backed up" not in out
+    assert "command: /usr/bin/opencode --standalone" in out
+
+
+def test_dry_run_does_not_require_the_example_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch, example=False)
+    monkeypatch.setattr(opencode, "_example_path", lambda: None)
+
+    code = main(["--dry-run"])
+
+    assert code == 0
+    assert not (tmp_path / "opencode.jsonc").exists()
+    out = capsys.readouterr().out
+    assert "command: /usr/bin/opencode --standalone" in out
+    assert KEY not in out
 
 
 def test_passthrough_after_double_dash(
