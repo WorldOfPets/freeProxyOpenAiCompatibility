@@ -88,6 +88,38 @@ def test_parser_delta_is_incremental():
     assert parser.delta() == ("ok", "")
 
 
+def test_parser_maps_sse_auth_error_event():
+    parser = DeepSeekStreamParser()
+    parser.handle_line("data: " + json.dumps({"code": 40003, "msg": "session expired"}))
+    assert parser.error is not None
+    assert parser.error.status_code == 401
+    assert parser.error.code == "upstream_auth_error"
+    assert "session expired" in parser.error.message
+    assert parser.content == ""
+
+
+def test_parser_maps_nested_biz_code():
+    parser = DeepSeekStreamParser()
+    parser.handle_line(
+        "data: " + json.dumps({"code": 0, "data": {"biz_code": 40003, "biz_msg": "login required"}})
+    )
+    assert parser.error is not None
+    assert parser.error.status_code == 401
+    assert parser.error.code == "upstream_auth_error"
+    assert "login required" in parser.error.message
+    assert parser.content == ""
+
+
+def test_parser_keeps_explicit_error_code_off_auth_heuristic():
+    parser = DeepSeekStreamParser()
+    parser.handle_line(
+        "data: " + json.dumps({"type": "error", "code": 500, "message": "login expired"})
+    )
+    assert parser.error is not None
+    assert parser.error.status_code == 502
+    assert parser.error.code == "upstream_error"
+
+
 def test_parse_tool_call_accepts_envelope_and_fenced_json():
     content = '```json\n{"tool_call":{"name":"read_file","arguments":{"path":"a.txt"}}}\n```'
     parsed = parse_tool_call(content)
