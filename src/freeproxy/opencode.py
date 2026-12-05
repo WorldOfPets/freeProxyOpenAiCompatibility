@@ -385,12 +385,14 @@ def prepare(
     standalone: bool = True,
     passthrough: Sequence[str] = (),
     force_config: bool = False,
+    dry_run: bool = False,
     cwd: Path | None = None,
 ) -> tuple[LaunchPlan, list[str]]:
     """Validate settings/gateway/binary and return a launch plan plus notes.
 
     Raises :class:`OpenCodeError` for any user-facing problem. The plan keeps the
-    key inside its ``env`` mapping; callers must never print it.
+    key inside its ``env`` mapping; callers must never print it. With
+    ``dry_run`` the config is never created, replaced or backed up.
     """
     settings = _load_settings()
     resolved = base_url or normalise_base_url(_gateway_base(settings))
@@ -404,7 +406,7 @@ def prepare(
     if binary is None:
         raise OpenCodeError("the `opencode` binary was not found on PATH.", INSTALL_HINT)
 
-    notes = ensure_config(force=force_config, cwd=cwd)
+    notes = [] if dry_run else ensure_config(force=force_config, cwd=cwd)
     command = build_command(binary, model=model, standalone=standalone, passthrough=passthrough)
     env = os.environ.copy()
     env[KEY_ENV_NAME] = api_key
@@ -442,12 +444,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="print the command and environment key name without starting OpenCode",
+        help="print the command and environment key name without starting OpenCode "
+        f"or writing {CONFIG_NAME}",
     )
     parser.add_argument(
         "--force",
         action="store_true",
-        help=f"recopy {EXAMPLE_RELATIVE.as_posix()} and back up an existing {CONFIG_NAME}",
+        help=f"recopy {EXAMPLE_RELATIVE.as_posix()} and back up an existing {CONFIG_NAME} "
+        "(ignored with --dry-run)",
     )
     parser.add_argument(
         "--base-url",
@@ -487,6 +491,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             standalone=not args.no_standalone,
             passthrough=passthrough,
             force_config=args.force,
+            dry_run=args.dry_run,
         )
         for note in notes:
             print(note)

@@ -361,11 +361,11 @@ wire-протокол по версии: современные версии (0.
 
 ### Быстрый запуск: `freeproxy-opencode`
 
-Лаунчер делает всё перечисленное выше за один шаг: проверяет запущенный шлюз
-(`/health` и `/v1/models` с ключом), создаёт `opencode.jsonc` из
-`examples/opencode.jsonc`, если файла ещё нет, экспортирует первый клиентский
-ключ из `FP_API_KEYS` в `FREEPROXY_API_KEY` и запускает `opencode --standalone`.
-Значение ключа нигде не печатается.
+При обычном запуске лаунчер делает всё перечисленное выше за один шаг:
+проверяет запущенный шлюз (`/health` и `/v1/models` с ключом), создаёт
+`opencode.jsonc` из `examples/opencode.jsonc`, если файла ещё нет, экспортирует
+первый клиентский ключ из `FP_API_KEYS` в `FREEPROXY_API_KEY` и запускает
+`opencode --standalone`. Значение ключа нигде не печатается.
 
 TUI запускается только из интерактивного терминала: stdin и stdout должны быть
 TTY. В неинтерактивном окружении (CI, pipe) без `--dry-run` команда завершится
@@ -373,18 +373,22 @@ TTY. В неинтерактивном окружении (CI, pipe) без `--d
 
 ```bash
 uv run freeproxy-opencode                  # проверить шлюз и запустить OpenCode
-uv run freeproxy-opencode --dry-run        # показать команду и имя env-переменной
+uv run freeproxy-opencode --dry-run        # показать команду, адрес и имя env-переменной
 uv run freeproxy-opencode --model freeproxy/giga-ultra
 uv run freeproxy-opencode --base-url http://127.0.0.1:8080/v1
 uv run freeproxy-opencode --force          # перезаписать opencode.jsonc (с бэкапом)
 ```
 
 Шлюз лаунчер не запускает: если `/health` недоступен, он подскажет
-`uv run freeproxy`. Существующий `opencode.jsonc` не перезаписывается без
-`--force`; при `--force` рядом остаётся `opencode.jsonc.bak-YYYYmmdd-HHMMSS`.
-Аргументы после `--` передаются OpenCode как есть. Exit code: `0` — запуск или
-`--dry-run`, `1` — ошибка конфигурации/шлюза/бинарника или неинтерактивный
-терминал, `2` — неверные аргументы. Полная генерация конфига остаётся за
+`uv run freeproxy`. Обычный запуск создаёт отсутствующий `opencode.jsonc`;
+существующий файл не перезаписывается без `--force`, а с `--force` рядом
+остаётся бэкап `opencode.jsonc.bak-YYYYmmdd-HHMMSS`. `--dry-run` печатает
+команду запуска, адрес шлюза и имя env-переменной: он не создаёт, не
+перезаписывает и не бэкапит `opencode.jsonc`, поэтому `--dry-run --force`
+работает как обычный dry-run (`--force` игнорируется). Аргументы после `--`
+передаются OpenCode как есть. Exit code: `0` — запуск или `--dry-run`, `1` —
+ошибка конфигурации/шлюза/бинарника или неинтерактивный терминал, `2` — неверные
+аргументы. Полная генерация конфига остаётся за
 `freeproxy-setup --agent opencode`; этот лаунчер только использует готовый
 пример.
 
