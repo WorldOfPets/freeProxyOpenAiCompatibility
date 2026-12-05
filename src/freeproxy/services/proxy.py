@@ -65,6 +65,7 @@ _INLINE_ERROR_STATUS = {
     "rate_limit_exceeded": 429,
     "rate_limited": 429,
     "too_many_requests": 429,
+    "malformed_tool_call": 400,
 }
 
 
@@ -133,23 +134,28 @@ def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
     return obj.get("type") == "response.completed"
 
 
-def _scan_sse_line(line: bytes) -> tuple[bool, bool, bool]:
-    """Return ``(has_data, is_terminal, is_error)`` for one SSE line."""
+def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None]:
+    """Return ``(has_data, is_terminal, error_status)`` for one SSE line."""
     stripped = line.strip()
     if not stripped.startswith(b"data:"):
-        return False, False, False
+        return False, False, None
     data = stripped[len(b"data:") :].strip()
     if not data:
-        return False, False, False
+        return False, False, None
     if data == b"[DONE]":
-        return False, True, False
+        return False, True, None
     try:
         obj = json.loads(data)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-        return False, False, False
+        return False, False, None
     if not isinstance(obj, dict):
-        return False, False, False
-    return True, _stream_terminal_frame(obj), bool(obj.get("error"))
+        return False, False, None
+    error = obj.get("error")
+    if isinstance(error, dict):
+        return True, False, _inline_error_status(error)
+    if error:
+        return True, False, 502
+    return True, _stream_terminal_frame(obj), None
 
 
 class ProxyStreamingResponse(StreamingResponse):
@@ -1333,15 +1339,16 @@ class ProxyService:
         sent = 0
         saw_data = False
         saw_terminal = False
-        saw_error = False
+        saw_error_status: int | None = None
         buffer = b""
 
         def consume(line: bytes) -> None:
-            nonlocal saw_data, saw_terminal, saw_error
-            has_data, is_terminal, is_error = _scan_sse_line(line)
+            nonlocal saw_data, saw_terminal, saw_error_status
+            has_data, is_terminal, error_status = _scan_sse_line(line)
             saw_data = saw_data or has_data
             saw_terminal = saw_terminal or is_terminal
-            saw_error = saw_error or is_error
+            if error_status is not None:
+                saw_error_status = error_status
 
         try:
             async for chunk in upstream.aiter_bytes():
@@ -1369,11 +1376,13 @@ class ProxyService:
                 yield chunk
             if buffer.strip():
                 consume(buffer)
-            if saw_error:
+            if saw_error_status is not None:
                 # An SSE error frame is terminal even if the provider appends
                 # [DONE]/finish_reason after it. Never record success for a
-                # stream the client already saw as an error.
-                runtime.record_failure(status_code=502, detail="stream_error")
+                # stream the client already saw as an error. Use the frame's
+                # code so client/request errors do not open the provider
+                # breaker.
+                runtime.record_failure(status_code=saw_error_status, detail="stream_error")
                 self.metrics.record_error(target.provider_id)
                 error_payload = {
                     "error": {
