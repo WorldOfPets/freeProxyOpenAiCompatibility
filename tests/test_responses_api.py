@@ -9,7 +9,7 @@ import pytest
 from freeproxy.errors import InvalidRequest
 from freeproxy.services import responses as adapter
 
-from .conftest import gateway, make_config, make_settings
+from .conftest import SlowSSEStream, completion, gateway, make_config, make_settings
 
 
 def _settings():
@@ -612,6 +612,50 @@ async def test_responses_streaming_roundtrip(auth_headers):
         assert "Hel" in text and "lo" in text
         # slots released after stream completes
         assert app.state.runtimes["glm"].active_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_responses_concurrency_rejection_does_not_consume_quota(auth_headers):
+    started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=SlowSSEStream(started),
+            )
+        return completion()
+
+    settings = make_settings(client_max_concurrency=1)
+    stream_payload = {"model": "glm/glm-4.7", "input": "hello", "stream": True}
+    nonstream_payload = {**stream_payload, "stream": False}
+    async with gateway(settings, make_config(), handler) as (app, client):
+
+        async def consume_first() -> None:
+            async with client.stream(
+                "POST", "/v1/responses", json=stream_payload, headers=auth_headers
+            ) as response:
+                assert response.status_code == 200
+                async for _chunk in response.aiter_bytes():
+                    pass
+
+        first = asyncio.create_task(consume_first())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        second = await client.post("/v1/responses", json=stream_payload, headers=auth_headers)
+        assert second.status_code == 429
+        assert second.headers["x-ratelimit-scope"] == "client_concurrency"
+        # The rejected concurrent request must not consume RPM/daily/global.
+        snapshot = app.state.client_limiter.snapshot()
+        assert snapshot["clients_rpm"][0]["used"] == 1
+        assert snapshot["clients_daily"][0]["used"] == 1
+        assert snapshot["global"][0]["used"] == 1
+        assert snapshot["active_concurrency"][0]["used"] == 1
+        await first
+        third = await client.post("/v1/responses", json=nonstream_payload, headers=auth_headers)
+        assert third.status_code == 200
+        assert app.state.client_limiter.snapshot()["active_concurrency"] == []
 
 
 @pytest.mark.asyncio

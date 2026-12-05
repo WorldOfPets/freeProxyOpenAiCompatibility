@@ -31,6 +31,7 @@ from .native.deepseek import create_deepseek_app
 from .native.giga import create_giga_app
 from .native.glm import create_glm_app
 from .native.qwen import create_qwen_app
+from .native.transport import StreamingASGITransport
 from .profiles import build_client_policy, build_provider_policy
 from .providers.base import ProviderRuntime
 from .providers.http import ProviderHTTP
@@ -175,8 +176,12 @@ def create_app(
                         f"Native provider '{provider.native}' is not implemented"
                     )
                 provider_client = httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=native_app),
+                    transport=StreamingASGITransport(native_app),
                     base_url=provider.base_url,
+                    timeout=httpx.Timeout(
+                        provider.timeout_seconds,
+                        connect=settings.request_connect_timeout_seconds,
+                    ),
                     trust_env=False,
                 )
                 profile_controller = getattr(native_app.state, "profile_controller", None)

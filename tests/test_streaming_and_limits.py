@@ -118,7 +118,7 @@ async def test_per_client_concurrency_covers_stream_lifetime(auth_headers):
         "stream": True,
     }
     nonstream_payload = {**stream_payload, "stream": False}
-    async with gateway(settings, make_config(), handler) as (_app, client):
+    async with gateway(settings, make_config(), handler) as (app, client):
 
         async def consume_first() -> None:
             async with client.stream(
@@ -138,11 +138,68 @@ async def test_per_client_concurrency_covers_stream_lifetime(auth_headers):
         )
         assert second.status_code == 429
         assert second.headers["x-ratelimit-scope"] == "client_concurrency"
+        # The rejected concurrent request must not consume RPM/daily/global.
+        snapshot = app.state.client_limiter.snapshot()
+        assert snapshot["clients_rpm"][0]["used"] == 1
+        assert snapshot["clients_daily"][0]["used"] == 1
+        assert snapshot["global"][0]["used"] == 1
+        assert snapshot["active_concurrency"][0]["used"] == 1
         await first
         third = await client.post(
             "/v1/chat/completions", json=nonstream_payload, headers=auth_headers
         )
         assert third.status_code == 200
+        assert app.state.client_limiter.snapshot()["active_concurrency"] == []
+
+
+@pytest.mark.asyncio
+async def test_client_limits_rejection_releases_concurrency_slot(auth_headers):
+    started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=SlowSSEStream(started),
+            )
+        return completion()
+
+    # Two concurrency slots, but the active stream consumes the only RPM token.
+    settings = make_settings(client_rpm=1, client_max_concurrency=2)
+    stream_payload = {
+        "model": "glm/glm-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+    }
+    async with gateway(settings, make_config(), handler) as (app, client):
+
+        async def consume_first() -> None:
+            async with client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json=stream_payload,
+                headers=auth_headers,
+            ) as response:
+                assert response.status_code == 200
+                async for _chunk in response.aiter_bytes():
+                    pass
+
+        first = asyncio.create_task(consume_first())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        # Concurrency admits this request, then the client RPM layer rejects it.
+        second = await client.post(
+            "/v1/chat/completions", json=stream_payload, headers=auth_headers
+        )
+        assert second.status_code == 429
+        assert second.headers["x-ratelimit-scope"] == "client_rpm"
+        snapshot = app.state.client_limiter.snapshot()
+        assert snapshot["clients_rpm"][0]["used"] == 1
+        # FastAPI cleanup must release the slot acquired before the quota layer.
+        assert snapshot["active_concurrency"][0]["used"] == 1
+        await first
+        assert app.state.client_limiter.snapshot()["active_concurrency"] == []
 
 
 @pytest.mark.asyncio

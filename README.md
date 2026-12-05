@@ -813,6 +813,7 @@ print(response.choices[0].message.content)
 | `FP_GLOBAL_RPM` | `60` | запросов/мин на весь шлюз |
 | `FP_GLOBAL_MAX_CONCURRENCY` | `8` | одновременных запросов |
 | `FP_GLOBAL_QUEUE_TIMEOUT_SECONDS` | `10` | сколько ждать общий слот |
+| `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` | `10` | connect-таймаут сетевых клиентов провайдеров (read — `timeout_seconds`; у in-process ASGI-транспорта фазы connect нет) |
 | `FP_MODEL_DISCOVERY_TTL_SECONDS` | `300` | период обновления `/models` |
 | `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса |
 | `FP_BODY_READ_TIMEOUT_SECONDS` | `30` | таймаут чтения тела |
@@ -913,7 +914,10 @@ upstream-ключей. GigaChat — официальный API, поэтому �
 `true`) не даёт запуститься с пустым ключом; для нативных провайдеров
 используется `false` и `auth_mode: none`. Поле `"native": "glm" | "qwen" |
 "deepseek" | "giga"` включает встроенный провайдер; его `base_url` — только
-синтетический хост для внутреннего ASGI-клиента. `health_url` для нативных
+синтетический хост для внутреннего `StreamingASGITransport`, который отдаёт SSE
+по мере генерации. `timeout_seconds` задаёт read-таймаут запроса;
+`FP_REQUEST_CONNECT_TIMEOUT_SECONDS` относится к сетевым клиентам, а у
+in-process ASGI-транспорта фазы connect нет. `health_url` для нативных
 провайдеров не нужен: health проверяет token store (для `giga` — наличие
 `GIGA_*` креденшелов). Алиасы находятся в конце файла в `aliases`.
 
