@@ -50,9 +50,9 @@ Egress-прокси нужен, когда upstream важно видеть др
   `/admin/*` отдаётся `safe_url` без userinfo. Не коммитьте `.env` и не
   дублируйте пароль прокси в `config/providers.json`.
 - **Приватные адреса по умолчанию запрещены.** `FP_PROXY_ALLOW_PRIVATE=false`
-  блокирует literal loopback/private/link-local/reserved/multicast/unspecified
-  и DNS-ответы с приватными адресами. Включайте `true` только для доверенного
-  локального sidecar (например, WARP).
+  блокирует literal non-global адреса (loopback/private/CGNAT/link-local/
+  reserved/multicast/unspecified) и DNS-ответы с приватными адресами.
+  Включайте `true` только для доверенного локального sidecar (например, WARP).
 - **Fail closed.** Для провайдера с `egress_proxy: true` нет direct-fallback.
   Alias fallback на другого провайдера всё ещё работает; если тот провайдер не
   opted-in, его трафик пойдёт напрямую.
@@ -120,7 +120,9 @@ Egress-прокси нужен, когда upstream важно видеть др
 | `freeproxy-auth`, `freeproxy-verify`, captcha, login, CA | напрямую | напрямую | напрямую |
 
 - `off` — значение по умолчанию. Пул не создаётся, даже если
-  `FP_PROXY_URLS` заполнен; `egress_proxy: true` игнорируется.
+  `FP_PROXY_URLS` заполнен; `egress_proxy: true` игнорируется. Синтаксис
+  `FP_PROXY_URLS` при этом всё равно проверяется `Settings` при старте:
+  невалидный URL завершает запуск ошибкой, даже когда пул выключен (fail-fast).
 - `egress` — консервативный режим: проксируется только chat/completions
   (у Qwen/Arena — весь браузер, потому что Playwright не умеет выбирать прокси
   на отдельный запрос).
@@ -165,10 +167,10 @@ Egress-прокси нужен, когда upstream важно видеть др
 | `FP_PROXY_COOLDOWN_SECONDS` | `60` | длительность cooldown; `> 0`, `<= 3600` |
 | `FP_PROXY_MAX_ATTEMPTS` | `2` | сколько endpoint'ов пробовать на один запрос; `1..5` |
 
-Каждый URL должен быть абсолютным `http://` или `https://` без path, query и
-fragment. Порт по умолчанию — `80` для HTTP и `443` для HTTPS. IPv6
-записывается в скобках: `http://[2001:db8::1]:8080`. Схема `socks5` не
-поддерживается.
+Каждый URL должен быть абсолютным `http://` или `https://` без path (пустой
+path и `/` допустимы), query и fragment. Порт по умолчанию — `80` для HTTP и
+`443` для HTTPS. IPv6 записывается в скобках: `http://[2001:db8::1]:8080`.
+Схема `socks5` не поддерживается.
 
 ## Health-check, sticky и fail closed
 
@@ -179,10 +181,12 @@ fragment. Порт по умолчанию — `80` для HTTP и `443` для 
   `FP_PROXY_HEALTH_TIMEOUT_SECONDS`; успех — статус `2xx`/`3xx`. Остальные
   ответы и сетевые ошибки считаются неудачей. Probe повторяется каждые
   `FP_PROXY_HEALTH_INTERVAL_SECONDS`.
-- Пассивные ошибки реальных запросов тоже учитываются: connect/timeout/proxy
-  error транспорта и неудачный запуск браузера. HTTP-ответ (включая `407` от
-  прокси) в пассивном пути не помечает endpoint как сбой; `407` нужно
-  исправлять в конфигурации.
+- Пассивные ошибки реальных запросов тоже учитываются: connect/proxy error,
+  пассивный timeout/read/write, `RemoteProtocolError`, `407` от HTTP-прокси и
+  неудачный запуск браузера. `407` закрывается, помечает endpoint unhealthy и
+  при replayable теле пробует следующий прокси; для HTTPS-target `407` на
+  `CONNECT` приходит как `httpx.ProxyError`. Если запрос нельзя безопасно
+  повторить, он завершается ошибкой без direct-fallback.
 - `failures` растут до `FP_PROXY_FAILURE_THRESHOLD`, после чего endpoint
   помечается unhealthy и уходит в cooldown на
   `FP_PROXY_COOLDOWN_SECONDS`. Успех сбрасывает `failures`, `last_error` и
@@ -269,11 +273,14 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 credentials не выводятся. `freeproxy-doctor` проверяет:
 
 - пустой `FP_PROXY_URLS` при `FP_PROXY_MODE != off`;
-- невалидный URL и неподдерживаемую схему;
-- private/loopback без `FP_PROXY_ALLOW_PRIVATE`;
+- невалидный URL и неподдерживаемую схему (Settings проверяет синтаксис и при
+  `off`);
+- private/loopback без `FP_PROXY_ALLOW_PRIVATE` — только при активном пуле
+  (`FP_PROXY_MODE != off`);
 - `FP_PROXY_MODE != off` без ни одного enabled-провайдера с opt-in;
 - `egress_proxy: true` при `FP_PROXY_MODE=off`;
-- `giga` + `egress_proxy: true` при `GIGA_VERIFY_SSL=false`.
+- `giga` + `egress_proxy: true` при `GIGA_VERIFY_SSL=false` — только при
+  активном пуле.
 
 Типовые ошибки и их разбор — в
 [troubleshooting.md](troubleshooting.md#egress-прокси).

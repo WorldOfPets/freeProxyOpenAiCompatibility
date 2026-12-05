@@ -1121,27 +1121,37 @@ def _egress_findings(
                 )
             )
         else:
-            findings.append(
-                Finding(
-                    OK,
-                    "egress",
-                    f"FP_PROXY_URLS: {len(endpoints)} valid proxy URL(s), mode={mode.value}.",
-                )
-            )
-            if not allow_private:
-                try:
-                    parse_proxy_urls(urls, allow_private=False)
-                except ValueError as exc:
-                    findings.append(
-                        Finding(
-                            ERROR,
-                            "egress",
-                            "FP_PROXY_URLS contains a private or local proxy address: "
-                            f"{_clip(exc, 200)}.",
-                            "Use a public proxy address, or set FP_PROXY_ALLOW_PRIVATE=true "
-                            "only for a trusted local proxy.",
-                        )
+            if mode is EgressProxyMode.OFF:
+                findings.append(
+                    Finding(
+                        OK,
+                        "egress",
+                        f"FP_PROXY_URLS: {len(endpoints)} valid proxy URL(s); "
+                        "the pool is disabled (FP_PROXY_MODE=off).",
                     )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        OK,
+                        "egress",
+                        f"FP_PROXY_URLS: {len(endpoints)} valid proxy URL(s), mode={mode.value}.",
+                    )
+                )
+                if not allow_private:
+                    try:
+                        parse_proxy_urls(urls, allow_private=False)
+                    except ValueError as exc:
+                        findings.append(
+                            Finding(
+                                ERROR,
+                                "egress",
+                                "FP_PROXY_URLS contains a private or local proxy address: "
+                                f"{_clip(exc, 200)}.",
+                                "Use a public proxy address, or set FP_PROXY_ALLOW_PRIVATE=true "
+                                "only for a trusted local proxy.",
+                            )
+                        )
 
     try:
         config = load_proxy_config(_providers_file(ctx), env=ctx.raw)
@@ -1182,7 +1192,7 @@ def _egress_findings(
         for provider in config.providers
         if provider.native == "giga" and provider.egress_proxy
     ]
-    if giga_opted_in:
+    if mode is not EgressProxyMode.OFF and giga_opted_in:
         if ctx.settings is not None:
             verify_ssl = ctx.settings.giga_verify_ssl
         else:

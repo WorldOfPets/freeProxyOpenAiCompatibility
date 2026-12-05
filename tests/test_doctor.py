@@ -1427,6 +1427,43 @@ def test_egress_opt_in_with_mode_off_warns_ignored(tmp_path: Path) -> None:
     assert "ignored" in warnings[0].message
 
 
+def test_egress_private_url_with_mode_off_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "off",
+            "FP_PROXY_URLS": "http://127.0.0.1:3128",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+    warnings = [item for item in findings if item.level == WARN and item.check == "egress"]
+
+    assert not errors
+    assert any("ignored" in item.message for item in warnings)
+
+
+def test_giga_egress_with_mode_off_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "off",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "GIGA_VERIFY_SSL": "false",
+        },
+    )
+    _write_providers(tmp_path, native="giga", egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+    warnings = [item for item in findings if item.level == WARN and item.check == "egress"]
+
+    assert not errors
+    assert any("ignored" in item.message for item in warnings)
+
+
 def test_giga_egress_opt_in_with_tls_verification_disabled_is_error(tmp_path: Path) -> None:
     _setup(
         tmp_path,

@@ -835,3 +835,61 @@ def test_egress_proxy_invalid_url_reports_error_without_secrets(tmp_path: Path) 
         assert "proxy-user" not in output
         assert "proxy-pass" not in output
         assert "proxy.example" not in output
+
+
+def test_egress_proxy_private_url_reports_policy_error_when_enabled(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://127.0.0.1:3128",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+    egress = data["egress_proxy"]
+
+    assert egress["mode"] == "egress"
+    assert egress["configured"] == 1
+    assert egress["error"]
+    assert "private or local" in egress["error"]
+    assert "127.0.0.1:3128" not in json.dumps(data)
+    assert "127.0.0.1:3128" not in status.render(data)
+
+
+def test_egress_proxy_private_url_is_not_error_when_mode_off(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "off",
+            "FP_PROXY_URLS": "http://127.0.0.1:3128",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+    egress = data["egress_proxy"]
+
+    assert egress["mode"] == "off"
+    assert egress["configured"] == 1
+    assert egress["error"] is None
+
+
+def test_egress_proxy_private_url_is_allowed_when_opted_in(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://127.0.0.1:3128",
+            "FP_PROXY_ALLOW_PRIVATE": "true",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+    egress = data["egress_proxy"]
+
+    assert egress["mode"] == "egress"
+    assert egress["configured"] == 1
+    assert egress["error"] is None

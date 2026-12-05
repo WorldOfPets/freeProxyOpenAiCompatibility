@@ -29,6 +29,7 @@ from .config import (
     Settings,
     is_placeholder_key,
     load_proxy_config,
+    parse_env_bool,
     resolve_auth_store_path_layers,
     resolve_giga_env,
 )
@@ -399,6 +400,7 @@ def _egress_payload(
     if settings is not None:
         mode = settings.proxy_mode
         urls = settings.proxy_urls.get_secret_value()
+        allow_private = settings.proxy_allow_private
     else:
         mode_text = (raw.get("FP_PROXY_MODE") or "").strip()
         try:
@@ -407,6 +409,14 @@ def _egress_payload(
             mode = EgressProxyMode.OFF
             error = "FP_PROXY_MODE must be one of: off, egress, all"
         urls = raw.get("FP_PROXY_URLS") or ""
+        allow_raw = raw.get("FP_PROXY_ALLOW_PRIVATE")
+        if allow_raw is None:
+            allow_private = False
+        else:
+            try:
+                allow_private = parse_env_bool(allow_raw, name="FP_PROXY_ALLOW_PRIVATE")
+            except ValueError:
+                allow_private = False
 
     endpoints: list[ProxyEndpoint] = []
     try:
@@ -414,6 +424,14 @@ def _egress_payload(
     except ValueError as exc:
         # parse_proxy_urls never includes the URL or its userinfo in errors.
         error = str(exc) if error is None else f"{error}; {exc}"
+    else:
+        if mode is not EgressProxyMode.OFF and not allow_private:
+            # The pool enforces this policy at startup; status must not claim a
+            # configured pool without surfacing the pending failure.
+            try:
+                parse_proxy_urls(urls, allow_private=False)
+            except ValueError as exc:
+                error = str(exc) if error is None else f"{error}; {exc}"
 
     providers = (
         [provider.id for provider in config.providers if provider.egress_proxy]

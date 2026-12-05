@@ -441,6 +441,7 @@ class ArenaBrowserTransport:
         # ever logged, never the credential-bearing mapping.
         self._proxy_provider = proxy_provider
         self._proxy_failure = proxy_failure
+        self._proxy_index: int | None = None
         self._playwright: Any | None = None
         self._browser: Any | None = None
         self._context: Any | None = None
@@ -569,6 +570,7 @@ class ArenaBrowserTransport:
         self._context = None
         self._browser = None
         self._playwright = None
+        self._proxy_index = None
         if context is not None:
             with contextlib.suppress(Exception):
                 await context.close()
@@ -605,8 +607,21 @@ class ArenaBrowserTransport:
             return
         try:
             self._proxy_failure(index, reason)
-        except Exception:
-            logger.warning("Arena: egress proxy failure callback failed", exc_info=True)
+        except Exception as exc:
+            # Never log exc_info here: the callback receives Playwright's
+            # credential-bearing proxy mapping.
+            logger.warning("Arena: egress proxy failure callback failed: %s", type(exc).__name__)
+
+    async def _invalidate_browser_after_proxy_failure(self, reason: str) -> None:
+        """Mark the selected proxy unhealthy and drop the dead browser.
+
+        The next request calls ``_ensure_started`` again, so it performs a new
+        proxy selection instead of reusing a page whose proxy path is gone.
+        """
+        index = self._proxy_index
+        if index is not None:
+            self._mark_proxy_failure(index, reason)
+        await self._close_browser()
 
     async def _ensure_started(self) -> None:
         if self._closed:
@@ -639,6 +654,7 @@ class ArenaBrowserTransport:
             auth = await self._auth_async()
             cookies = self._normalize_cookies(auth.get("cookies"))
             proxy_index, proxy = self._select_proxy()
+            self._proxy_index = proxy_index
             from playwright.async_api import async_playwright
 
             try:
@@ -801,57 +817,67 @@ class ArenaBrowserTransport:
                     verification_reason="waf",
                     verification_action="browser_captcha",
                 )
+            if self._page is None or self._page.is_closed():
+                # The previous request may have invalidated the browser after
+                # this one queued for the request lock.
+                await self._ensure_started()
             recaptcha_token = await self._recaptcha_token()
             payload = build_evaluation_payload(prompt, model_id, recaptcha_token)
             request_id = uuid.uuid4().hex
             page = self._page
             assert page is not None
-            started = await self._bounded_evaluate(
-                page,
-                """async ({id, url, payload, headers}) => {
-                    try {
-                        const res = await fetch(url, {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers,
-                            body: JSON.stringify(payload),
-                        });
-                        const contentType = res.headers.get('content-type') || '';
-                        const retryAfter = res.headers.get('retry-after');
-                        if (!res.ok) {
-                            const text = await res.text();
-                            return {
-                                status: res.status,
-                                contentType,
-                                retryAfter,
-                                errorText: text.slice(0, 4000),
-                            };
+            try:
+                started = await self._bounded_evaluate(
+                    page,
+                    """async ({id, url, payload, headers}) => {
+                        try {
+                            const res = await fetch(url, {
+                                method: 'POST',
+                                credentials: 'include',
+                                headers,
+                                body: JSON.stringify(payload),
+                            });
+                            const contentType = res.headers.get('content-type') || '';
+                            const retryAfter = res.headers.get('retry-after');
+                            if (!res.ok) {
+                                const text = await res.text();
+                                return {
+                                    status: res.status,
+                                    contentType,
+                                    retryAfter,
+                                    errorText: text.slice(0, 4000),
+                                };
+                            }
+                            if (!res.body) {
+                                const text = await res.text();
+                                return {status: res.status, contentType, nonStream: text.slice(0, 8000)};
+                            }
+                            window.__fp_arena_responses = window.__fp_arena_responses || {};
+                            window.__fp_arena_responses[id] = res;
+                            return {status: res.status, contentType, ok: true};
+                        } catch (error) {
+                            return {status: 0, error: String(error)};
                         }
-                        if (!res.body) {
-                            const text = await res.text();
-                            return {status: res.status, contentType, nonStream: text.slice(0, 8000)};
-                        }
-                        window.__fp_arena_responses = window.__fp_arena_responses || {};
-                        window.__fp_arena_responses[id] = res;
-                        return {status: res.status, contentType, ok: true};
-                    } catch (error) {
-                        return {status: 0, error: String(error)};
-                    }
-                }""",
-                {
-                    "id": request_id,
-                    "url": BASE_URL + CREATE_EVALUATION_PATH,
-                    "payload": payload,
-                    "headers": {
-                        "Content-Type": "application/json",
-                        "Accept": "text/event-stream",
+                    }""",
+                    {
+                        "id": request_id,
+                        "url": BASE_URL + CREATE_EVALUATION_PATH,
+                        "payload": payload,
+                        "headers": {
+                            "Content-Type": "application/json",
+                            "Accept": "text/event-stream",
+                        },
                     },
-                },
-                action="completion",
-                timeout_seconds=self._first_response_timeout_seconds,
-            )
+                    action="completion",
+                    timeout_seconds=self._first_response_timeout_seconds,
+                )
+            except NativeError as exc:
+                if exc.code == "upstream_unavailable":
+                    await self._invalidate_browser_after_proxy_failure("browser request failed")
+                raise
             status = int(started.get("status") or 0)
             if status == 0:
+                await self._invalidate_browser_after_proxy_failure("browser request failed")
                 raise NativeError(
                     503,
                     f"Arena browser request failed: {str(started.get('error'))[:300]}",

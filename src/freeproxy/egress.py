@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import ipaddress
 import logging
+import re
 import socket
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -44,6 +45,9 @@ TransportFactory = Callable[["ProxyEndpoint"], httpx.AsyncBaseTransport]
 _PROXY_URL_SEPARATOR = ","
 _PROXY_SCHEMES = {"http", "https"}
 _MAX_REASON_LENGTH = 200
+# Passive failure reasons can embed a proxy URL with userinfo. Redact it even
+# though callers are supposed to pass only safe text.
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
 
 
 class EgressProxyMode(StrEnum):
@@ -80,8 +84,11 @@ def _parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | Non
 
 
 def _is_restricted_ip(value: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    # ``is_global`` also covers CGNAT (100.64.0.0/10), documentation ranges
+    # and other non-routable blocks that ``is_private`` misses.
     return (
-        value.is_private
+        not value.is_global
+        or value.is_private
         or value.is_loopback
         or value.is_link_local
         or value.is_reserved
@@ -117,6 +124,12 @@ def _safe_reason(exc: BaseException) -> str:
         reason = "proxy error"
     elif isinstance(exc, httpx.ConnectError):
         reason = "connect error"
+    elif isinstance(exc, httpx.ReadError):
+        reason = "read error"
+    elif isinstance(exc, httpx.WriteError):
+        reason = "write error"
+    elif isinstance(exc, httpx.RemoteProtocolError):
+        reason = "protocol error"
     else:
         reason = type(exc).__name__
     return _sanitize_reason(reason)
@@ -124,6 +137,7 @@ def _safe_reason(exc: BaseException) -> str:
 
 def _sanitize_reason(reason: str) -> str:
     cleaned = " ".join(str(reason).split())
+    cleaned = _URL_USERINFO_RE.sub(r"\1[redacted]@", cleaned)
     return (cleaned or "unknown error")[:_MAX_REASON_LENGTH]
 
 
@@ -248,10 +262,10 @@ def parse_proxy_urls(raw: str, *, allow_private: bool = True) -> list[ProxyEndpo
     """Parse comma/newline-separated proxy URLs.
 
     Empty input yields no endpoints.  Every entry must be an absolute HTTP(S)
-    proxy URL without a path, query or fragment.  With ``allow_private=False``
-    literal loopback/private/link-local/reserved/multicast/unspecified
-    addresses and ``localhost`` are rejected.  Hostnames are resolved later by
-    :meth:`ProxyPool.start`.
+    proxy URL with an empty path (or ``/``) and no query or fragment.  With
+    ``allow_private=False`` literal non-global addresses (loopback/private/
+    CGNAT/link-local/reserved/multicast/unspecified) and ``localhost`` are
+    rejected.  Hostnames are resolved later by :meth:`ProxyPool.start`.
 
     Errors name only the entry index and the reason: they never echo the URL
     or its credentials.
@@ -650,6 +664,25 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
                 self._pool.mark_failure(state.index, _safe_reason(exc))
                 if not replayable:
                     raise
+                continue
+            except (
+                httpx.TimeoutException,
+                httpx.ReadError,
+                httpx.WriteError,
+                httpx.RemoteProtocolError,
+            ) as exc:
+                # The request may already have reached upstream. Marking the
+                # proxy unhealthy is safe; replaying the request is not.
+                self._pool.mark_failure(state.index, _safe_reason(exc))
+                raise
+            if response.status_code == 407:
+                # An HTTP proxy rejected its credentials. This is a proxy
+                # failure, not an upstream response: close it and fail over
+                # when the body can be sent again.
+                await response.aclose()
+                self._pool.mark_failure(state.index, "HTTP 407")
+                if not replayable:
+                    raise EgressProxyUnavailable("Egress proxy returned HTTP 407")
                 continue
             latency_ms = (time.perf_counter() - started) * 1000.0
             self._pool.mark_success(state.index, latency_ms)

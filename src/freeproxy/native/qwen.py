@@ -570,6 +570,7 @@ class QwenBrowserTransport:
         # ever logged, never the credential-bearing mapping.
         self._proxy_provider = proxy_provider
         self._proxy_failure = proxy_failure
+        self._proxy_index: int | None = None
         self._playwright: Any | None = None
         self._browser: Any | None = None
         self._context: Any | None = None
@@ -713,6 +714,7 @@ class QwenBrowserTransport:
         self._context = None
         self._browser = None
         self._playwright = None
+        self._proxy_index = None
         if context is not None:
             with contextlib.suppress(Exception):
                 await context.close()
@@ -749,8 +751,21 @@ class QwenBrowserTransport:
             return
         try:
             self._proxy_failure(index, reason)
-        except Exception:
-            logger.warning("Qwen: egress proxy failure callback failed", exc_info=True)
+        except Exception as exc:
+            # Never log exc_info here: the callback receives Playwright's
+            # credential-bearing proxy mapping.
+            logger.warning("Qwen: egress proxy failure callback failed: %s", type(exc).__name__)
+
+    async def _invalidate_browser_after_proxy_failure(self, reason: str) -> None:
+        """Mark the selected proxy unhealthy and drop the dead browser.
+
+        The next request calls ``_ensure_started`` again, so it performs a new
+        proxy selection instead of reusing a page whose proxy path is gone.
+        """
+        index = self._proxy_index
+        if index is not None:
+            self._mark_proxy_failure(index, reason)
+        await self._close_browser()
 
     async def _ensure_started(self) -> None:
         if self._closed:
@@ -787,6 +802,7 @@ class QwenBrowserTransport:
             cookies = self._normalize_cookies(auth.get("cookies"))
             token = str(auth.get("token") or "")
             proxy_index, proxy = self._select_proxy()
+            self._proxy_index = proxy_index
             from playwright.async_api import async_playwright
 
             try:
@@ -1027,35 +1043,41 @@ class QwenBrowserTransport:
         if page is None:
             raise NativeError(503, "Qwen browser is not started", "upstream_unavailable")
         payload = build_create_chat_payload(model, title)
-        result = await self._bounded_evaluate(
-            page,
-            """async ({url, payload, headers}) => {
-                try {
-                    const res = await fetch(url, {
-                        method: 'POST',
-                        credentials: 'include',
-                        headers,
-                        body: JSON.stringify(payload),
-                    });
-                    const text = await res.text();
-                    let data = null;
-                    try { data = JSON.parse(text); } catch (e) {}
-                    return {status: res.status, data, text: text.slice(0, 4000)};
-                } catch (error) {
-                    return {status: 0, error: String(error)};
-                }
-            }""",
-            {
-                "url": BASE_URL + CREATE_CHAT_PATH,
-                "payload": payload,
-                "headers": headers,
-            },
-            action="create-chat",
-            timeout_seconds=self._first_response_timeout_seconds,
-        )
+        try:
+            result = await self._bounded_evaluate(
+                page,
+                """async ({url, payload, headers}) => {
+                    try {
+                        const res = await fetch(url, {
+                            method: 'POST',
+                            credentials: 'include',
+                            headers,
+                            body: JSON.stringify(payload),
+                        });
+                        const text = await res.text();
+                        let data = null;
+                        try { data = JSON.parse(text); } catch (e) {}
+                        return {status: res.status, data, text: text.slice(0, 4000)};
+                    } catch (error) {
+                        return {status: 0, error: String(error)};
+                    }
+                }""",
+                {
+                    "url": BASE_URL + CREATE_CHAT_PATH,
+                    "payload": payload,
+                    "headers": headers,
+                },
+                action="create-chat",
+                timeout_seconds=self._first_response_timeout_seconds,
+            )
+        except NativeError as exc:
+            if exc.code == "upstream_unavailable":
+                await self._invalidate_browser_after_proxy_failure("browser request failed")
+            raise
         status = int(result.get("status") or 0)
         data = result.get("data")
         if status == 0:
+            await self._invalidate_browser_after_proxy_failure("browser request failed")
             raise NativeError(
                 503,
                 f"Qwen create-chat failed: {str(result.get('error'))[:300]}",
@@ -1121,6 +1143,10 @@ class QwenBrowserTransport:
                     verification_reason="waf",
                     verification_action="browser_captcha",
                 )
+            if self._page is None or self._page.is_closed():
+                # The previous request may have invalidated the browser after
+                # this one queued for the request lock.
+                await self._ensure_started()
             auth = await self._auth_async()
             token = await self._token()
             headers = self._headers(token, auth)
@@ -1129,43 +1155,49 @@ class QwenBrowserTransport:
             request_id = uuid.uuid4().hex
             page = self._page
             assert page is not None
-            started = await self._bounded_evaluate(
-                page,
-                """async ({id, url, payload, headers}) => {
-                    try {
-                        const res = await fetch(url, {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers,
-                            body: JSON.stringify(payload),
-                        });
-                        const contentType = res.headers.get('content-type') || '';
-                        if (!res.ok) {
-                            const text = await res.text();
-                            return {status: res.status, contentType, errorText: text.slice(0, 4000)};
+            try:
+                started = await self._bounded_evaluate(
+                    page,
+                    """async ({id, url, payload, headers}) => {
+                        try {
+                            const res = await fetch(url, {
+                                method: 'POST',
+                                credentials: 'include',
+                                headers,
+                                body: JSON.stringify(payload),
+                            });
+                            const contentType = res.headers.get('content-type') || '';
+                            if (!res.ok) {
+                                const text = await res.text();
+                                return {status: res.status, contentType, errorText: text.slice(0, 4000)};
+                            }
+                            if (!contentType.includes('text/event-stream')) {
+                                const text = await res.text();
+                                return {status: res.status, contentType, nonSse: text.slice(0, 4000)};
+                            }
+                            window.__fp_qwen_responses = window.__fp_qwen_responses || {};
+                            window.__fp_qwen_responses[id] = res;
+                            return {status: res.status, contentType, ok: true};
+                        } catch (error) {
+                            return {status: 0, error: String(error)};
                         }
-                        if (!contentType.includes('text/event-stream')) {
-                            const text = await res.text();
-                            return {status: res.status, contentType, nonSse: text.slice(0, 4000)};
-                        }
-                        window.__fp_qwen_responses = window.__fp_qwen_responses || {};
-                        window.__fp_qwen_responses[id] = res;
-                        return {status: res.status, contentType, ok: true};
-                    } catch (error) {
-                        return {status: 0, error: String(error)};
-                    }
-                }""",
-                {
-                    "id": request_id,
-                    "url": BASE_URL + f"{CHAT_API_PATH}?chat_id={chat_id}",
-                    "payload": payload,
-                    "headers": headers,
-                },
-                action="completion",
-                timeout_seconds=self._first_response_timeout_seconds,
-            )
+                    }""",
+                    {
+                        "id": request_id,
+                        "url": BASE_URL + f"{CHAT_API_PATH}?chat_id={chat_id}",
+                        "payload": payload,
+                        "headers": headers,
+                    },
+                    action="completion",
+                    timeout_seconds=self._first_response_timeout_seconds,
+                )
+            except NativeError as exc:
+                if exc.code == "upstream_unavailable":
+                    await self._invalidate_browser_after_proxy_failure("browser request failed")
+                raise
             status = int(started.get("status") or 0)
             if status == 0:
+                await self._invalidate_browser_after_proxy_failure("browser request failed")
                 raise NativeError(
                     503,
                     f"Qwen browser request failed: {str(started.get('error'))[:300]}",

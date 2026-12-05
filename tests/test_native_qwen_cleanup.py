@@ -13,7 +13,11 @@ from typing import Any
 import pytest
 
 from freeproxy.native.common import NativeError
-from freeproxy.native.qwen import QwenBrowserTransport
+from freeproxy.native.qwen import (
+    CHAT_API_PATH,
+    CREATE_CHAT_PATH,
+    QwenBrowserTransport,
+)
 
 
 class FakePage:
@@ -22,12 +26,15 @@ class FakePage:
         *,
         goto_error: BaseException | None = None,
         expose_error: BaseException | None = None,
+        evaluate_handler: Any = None,
     ) -> None:
         self.closed = False
         self.goto_count = 0
         self.exposed: list[str] = []
+        self.evaluate_calls: list[tuple[str, Any]] = []
         self._goto_error = goto_error
         self._expose_error = expose_error
+        self._evaluate_handler = evaluate_handler
 
     def is_closed(self) -> bool:
         return self.closed
@@ -36,6 +43,12 @@ class FakePage:
         self.goto_count += 1
         if self._goto_error is not None:
             raise self._goto_error
+
+    async def evaluate(self, script: str, arg: Any = None) -> Any:
+        self.evaluate_calls.append((script, arg))
+        if self._evaluate_handler is not None:
+            return await self._evaluate_handler(script, arg)
+        return None
 
     async def expose_function(self, name: str, fn: Any) -> None:
         if self._expose_error is not None:
@@ -55,6 +68,7 @@ class FakeContext:
         page_error: BaseException | None = None,
         goto_error: BaseException | None = None,
         expose_error: BaseException | None = None,
+        evaluate_handler: Any = None,
     ) -> None:
         self.browser = browser
         self.pages: list[FakePage] = list(pages or [])
@@ -65,12 +79,17 @@ class FakeContext:
         self._page_error = page_error
         self._goto_error = goto_error
         self._expose_error = expose_error
+        self._evaluate_handler = evaluate_handler
 
     async def new_page(self) -> FakePage:
         self.new_page_count += 1
         if self._page_error is not None:
             raise self._page_error
-        page = FakePage(goto_error=self._goto_error, expose_error=self._expose_error)
+        page = FakePage(
+            goto_error=self._goto_error,
+            expose_error=self._expose_error,
+            evaluate_handler=self._evaluate_handler,
+        )
         self.pages.append(page)
         return page
 
@@ -92,6 +111,7 @@ class FakeBrowser:
         page_error: BaseException | None = None,
         goto_error: BaseException | None = None,
         expose_error: BaseException | None = None,
+        evaluate_handler: Any = None,
     ) -> None:
         self.close_count = 0
         self.contexts: list[FakeContext] = []
@@ -100,6 +120,7 @@ class FakeBrowser:
         self._page_error = page_error
         self._goto_error = goto_error
         self._expose_error = expose_error
+        self._evaluate_handler = evaluate_handler
 
     async def new_context(self, **kwargs: Any) -> FakeContext:
         if self._context_error is not None:
@@ -110,6 +131,7 @@ class FakeBrowser:
             page_error=self._page_error,
             goto_error=self._goto_error,
             expose_error=self._expose_error,
+            evaluate_handler=self._evaluate_handler,
         )
         self.contexts.append(context)
         return context
@@ -492,3 +514,119 @@ async def test_cancelled_startup_does_not_mark_proxy_failure(tmp_path, monkeypat
     assert browser.close_count == 1
     assert fake.stop_count == 1
     assert_clean(transport)
+
+
+def _qwen_page_handler(
+    completion: dict[str, Any] | None = None,
+    *,
+    delay: float = 0.0,
+):
+    async def handler(script: str, arg: Any) -> Any:
+        if "localStorage.getItem('token')" in script:
+            return "qwen-token"
+        if isinstance(arg, dict):
+            url = str(arg.get("url") or "")
+            if url.endswith(CREATE_CHAT_PATH):
+                return {"status": 200, "data": {"data": {"id": "chat-1"}}}
+            if CHAT_API_PATH in url:
+                if delay:
+                    await asyncio.sleep(delay)
+                return completion
+        return None
+
+    return handler
+
+
+async def test_qwen_status_zero_resets_browser_and_reselects_proxy(tmp_path, monkeypatch):
+    failures: list[tuple[int, str]] = []
+    selections = [3, 4]
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(
+        evaluate_handler=_qwen_page_handler({"status": 0, "error": "proxy dead"})
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = QwenBrowserTransport(
+        tmp_path / "tokens.json",
+        proxy_provider=lambda: (selections.pop(0), dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "qwen3.7-max", [])
+
+    assert info.value.code == "upstream_unavailable"
+    assert failures == [(3, "browser request failed")]
+    assert transport._page is None
+    assert transport._playwright is None
+    assert transport._proxy_index is None
+    assert chromium.launch_count == 1
+
+    await transport._ensure_started()
+
+    assert transport._page is not None
+    assert transport._proxy_index == 4
+    assert chromium.launch_count == 2
+    assert selections == []
+    await transport.aclose()
+
+
+async def test_qwen_evaluate_timeout_resets_browser_and_reselects_proxy(tmp_path, monkeypatch):
+    failures: list[tuple[int, str]] = []
+    selections = [0, 1]
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(
+        evaluate_handler=_qwen_page_handler({"status": 200, "ok": True}, delay=1.0)
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = QwenBrowserTransport(
+        tmp_path / "tokens.json",
+        timeout_ms=20,
+        proxy_provider=lambda: (selections.pop(0), dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "qwen3.7-max", [])
+
+    assert info.value.code == "upstream_unavailable"
+    assert failures == [(0, "browser request failed")]
+    assert transport._page is None
+    assert transport._playwright is None
+    assert transport._proxy_index is None
+
+    await transport._ensure_started()
+
+    assert transport._page is not None
+    assert transport._proxy_index == 1
+    assert selections == []
+    await transport.aclose()
+
+
+@pytest.mark.parametrize(
+    ("completion", "expected_code"),
+    [
+        ({"status": 401, "errorText": "unauthorized"}, "upstream_auth_error"),
+        ({"status": 200, "nonSse": '{"code":"Not_Found"}'}, "model_not_found"),
+    ],
+)
+async def test_qwen_auth_and_model_errors_keep_browser(
+    tmp_path, monkeypatch, completion, expected_code
+):
+    failures: list[tuple[int, str]] = []
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(evaluate_handler=_qwen_page_handler(completion))
+    install_playwright(monkeypatch, chromium)
+    transport = QwenBrowserTransport(
+        tmp_path / "tokens.json",
+        proxy_provider=lambda: (0, dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "qwen3.7-max", [])
+
+    assert info.value.code == expected_code
+    assert failures == []
+    assert transport._page is not None
+    assert chromium.launch_count == 1
+    await transport.aclose()

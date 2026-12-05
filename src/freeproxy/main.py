@@ -595,11 +595,28 @@ def create_app(
     return app
 
 
+def _validation_error_summary(exc: ValidationError) -> str:
+    """Format only pydantic locations and messages.
+
+    ``str(ValidationError)`` includes ``input_value`` (and can echo secrets such
+    as credentials in ``FP_PROXY_HEALTH_URL``); startup diagnostics must never
+    print configuration values.
+    """
+    parts: list[str] = []
+    for error in exc.errors():
+        location = ".".join(str(part) for part in error.get("loc", ())) or "settings"
+        message = " ".join(str(error.get("msg", "invalid value")).split()) or "invalid value"
+        parts.append(f"{location}: {message}")
+    return ("; ".join(parts) or "invalid settings")[:1500]
+
+
 def main() -> None:
     make_output_robust()
     try:
         settings = Settings()
-    except (ValidationError, ConfigurationError) as exc:
+    except ValidationError as exc:
+        raise SystemExit(f"Configuration error: {_validation_error_summary(exc)}") from None
+    except ConfigurationError as exc:
         raise SystemExit(f"Configuration error: {exc}") from None
     uvicorn.run(
         "freeproxy.main:create_app",

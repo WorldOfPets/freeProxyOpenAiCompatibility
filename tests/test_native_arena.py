@@ -16,6 +16,8 @@ import freeproxy.native.arena as arena_module
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig, load_proxy_config
 from freeproxy.native.arena import (
+    BASE_URL,
+    CREATE_EVALUATION_PATH,
     DEFAULT_MODEL,
     MODELS,
     ArenaBrowserCompletion,
@@ -984,3 +986,114 @@ async def test_create_arena_app_forwards_proxy_callbacks(tmp_path):
         assert transport._proxy_failure is failure
     finally:
         await app.state.close()
+
+
+def _arena_page_handler(completion: dict[str, Any], *, delay: float = 0.0):
+    async def handler(script: str, arg: Any) -> Any:
+        if "grecaptcha" in script:
+            return ""
+        if isinstance(arg, dict) and arg.get("url") == BASE_URL + CREATE_EVALUATION_PATH:
+            if delay:
+                await asyncio.sleep(delay)
+            return completion
+        return None
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_arena_status_zero_resets_browser_and_reselects_proxy(tmp_path, monkeypatch):
+    failures: list[tuple[int, str]] = []
+    selections = [2, 5]
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(
+        evaluate_handler=_arena_page_handler({"status": 0, "error": "proxy dead"})
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(
+        _store(tmp_path),
+        proxy_provider=lambda: (selections.pop(0), dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "model-uuid")
+
+    assert info.value.code == "upstream_unavailable"
+    assert failures == [(2, "browser request failed")]
+    assert transport._page is None
+    assert transport._playwright is None
+    assert transport._proxy_index is None
+    assert chromium.launch_count == 1
+
+    await transport._ensure_started()
+
+    assert transport._page is not None
+    assert transport._proxy_index == 5
+    assert chromium.launch_count == 2
+    assert selections == []
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_evaluate_timeout_resets_browser_and_reselects_proxy(tmp_path, monkeypatch):
+    failures: list[tuple[int, str]] = []
+    selections = [0, 1]
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(
+        evaluate_handler=_arena_page_handler({"status": 200, "ok": True}, delay=1.0)
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(
+        _store(tmp_path),
+        timeout_ms=20,
+        proxy_provider=lambda: (selections.pop(0), dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "model-uuid")
+
+    assert info.value.code == "upstream_unavailable"
+    assert failures == [(0, "browser request failed")]
+    assert transport._page is None
+    assert transport._playwright is None
+    assert transport._proxy_index is None
+
+    await transport._ensure_started()
+
+    assert transport._page is not None
+    assert transport._proxy_index == 1
+    assert selections == []
+    await transport.aclose()
+
+
+@pytest.mark.parametrize(
+    ("completion", "expected_code"),
+    [
+        ({"status": 401, "errorText": "unauthorized"}, "upstream_auth_error"),
+        ({"status": 404, "errorText": "model not available"}, "upstream_error"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_arena_auth_and_model_errors_keep_browser(
+    tmp_path, monkeypatch, completion, expected_code
+):
+    failures: list[tuple[int, str]] = []
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(evaluate_handler=_arena_page_handler(completion))
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(
+        _store(tmp_path),
+        proxy_provider=lambda: (0, dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "model-uuid")
+
+    assert info.value.code == expected_code
+    assert failures == []
+    assert transport._page is not None
+    assert chromium.launch_count == 1
+    await transport.aclose()

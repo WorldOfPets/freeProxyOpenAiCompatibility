@@ -79,10 +79,11 @@ Direct-fallback для opted-in провайдера нет. Чтобы врем
 
 ### `private or local address rejected`
 
-При `FP_PROXY_ALLOW_PRIVATE=false` запрещены literal private/loopback/
-link-local/reserved/multicast/unspecified адреса, `localhost` и DNS-ответы с
-приватными адресами. При старте пула шлюз не запустится; doctor пишет
-`FP_PROXY_URLS contains a private or local proxy address`.
+При `FP_PROXY_ALLOW_PRIVATE=false` запрещены literal non-global адреса
+(loopback/private/CGNAT/link-local/reserved/multicast/unspecified), `localhost`
+и DNS-ответы с приватными адресами. При старте пула шлюз не запустится;
+doctor пишет `FP_PROXY_URLS contains a private or local proxy address`. При
+`FP_PROXY_MODE=off` эта проверка не блокирует запуск: пул не создаётся.
 
 Для локального WARP/сайдкара это ожидаемо: включите
 `FP_PROXY_ALLOW_PRIVATE=true` только если прокси действительно доверенный и
@@ -97,17 +98,21 @@ link-local/reserved/multicast/unspecified адреса, `localhost` и DNS-от�
 - не истекла ли учётная запись прокси и не включён ли allowlist по IP шлюза;
 - не перепутаны ли HTTP- и HTTPS-прокси.
 
-`407` — это HTTP-ответ, а не сетевая ошибка транспорта: пул может не пометить
-endpoint unhealthy, поэтому не ждите cooldown, исправьте конфигурацию и
-перезапустите шлюз.
+`407` нормализован в пассивную ошибку прокси: для HTTP-target пул закрывает
+ответ, помечает endpoint через `mark_failure("HTTP 407")` и, если тело запроса
+replayable, пробует следующий прокси; не-replayable запрос завершается fail
+closed без direct-fallback. Для HTTPS-target `407` на `CONNECT` приходит как
+`httpx.ProxyError` и тоже помечает endpoint unhealthy. Пассивные
+read/write/timeout (кроме connect) и `RemoteProtocolError` также учитываются,
+но сам запрос не повторяется: upstream мог его получить.
 
 ### `invalid FP_PROXY_URLS`
 
-Каждый entry должен быть абсолютным `http://` или `https://` URL без path,
-query и fragment; порт — `1..65535`; credentials не должны содержать
-управляющих символов. Сообщение называет только номер entry и причину, без
-самого URL и пароля. Проверьте запятые/переводы строк и схему (SOCKS5 не
-поддерживается).
+Каждый entry должен быть абсолютным `http://` или `https://` URL без path
+(пустой path и `/` допустимы), query и fragment; порт — `1..65535`;
+credentials не должны содержать управляющих символов. Сообщение называет
+только номер entry и причину, без самого URL и пароля. Проверьте
+запятые/переводы строк и схему (SOCKS5 не поддерживается).
 
 ### Qwen/Arena: WAF после смены IP
 
