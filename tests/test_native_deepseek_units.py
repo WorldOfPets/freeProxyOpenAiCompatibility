@@ -110,6 +110,16 @@ def test_parser_maps_nested_biz_code():
     assert parser.content == ""
 
 
+def test_parser_keeps_explicit_error_code_off_auth_heuristic():
+    parser = DeepSeekStreamParser()
+    parser.handle_line(
+        "data: " + json.dumps({"type": "error", "code": 500, "message": "login expired"})
+    )
+    assert parser.error is not None
+    assert parser.error.status_code == 502
+    assert parser.error.code == "upstream_error"
+
+
 def test_parse_tool_call_accepts_envelope_and_fenced_json():
     content = '```json\n{"tool_call":{"name":"read_file","arguments":{"path":"a.txt"}}}\n```'
     parsed = parse_tool_call(content)

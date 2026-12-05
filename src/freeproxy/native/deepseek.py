@@ -108,7 +108,9 @@ def _native_error(
     """Map an inline DeepSeek error to a structured NativeError."""
     text = clean_inline_message(message) or "DeepSeek upstream error"
     lowered = text.lower()
-    if code == 40003 or any(hint in lowered for hint in _AUTH_HINTS):
+    # Substring hints only apply when the upstream gave no explicit numeric code,
+    # so a 500 whose message mentions "login"/"expired" stays a 502.
+    if code in {401, 403, 40003} or (code is None and any(hint in lowered for hint in _AUTH_HINTS)):
         return NativeError(
             401,
             "DeepSeek web session is invalid or expired; "
@@ -116,7 +118,7 @@ def _native_error(
             f"Upstream: {text}",
             "upstream_auth_error",
         )
-    if code == 429 or any(hint in lowered for hint in _RATE_HINTS):
+    if code == 429 or (code is None and any(hint in lowered for hint in _RATE_HINTS)):
         return NativeError(
             429,
             f"DeepSeek rate limit: {text}",
@@ -434,6 +436,7 @@ class DeepSeekStreamParser:
         self.content = ""
         self.reasoning = ""
         self.finish_reason: str | None = None
+        self.saw_finish = False
         self.status = ""
         self.message_id: str | None = None
         self.error: NativeError | None = None
@@ -482,6 +485,7 @@ class DeepSeekStreamParser:
             return
         if event.get("finish_reason"):
             self.finish_reason = str(event["finish_reason"])
+            self.saw_finish = True
         if event.get("p") is not None:
             self.last_path = str(event["p"])
         value = event.get("v")
@@ -501,6 +505,7 @@ class DeepSeekStreamParser:
                 self._rebuild()
             if response.get("finish_reason") is not None:
                 self.finish_reason = str(response["finish_reason"])
+                self.saw_finish = True
             if isinstance(response.get("status"), str):
                 self.status = response["status"]
 
@@ -532,6 +537,7 @@ class DeepSeekStreamParser:
             self.content += str(value)
         elif self.last_path == "response/finish_reason" and value is not None:
             self.finish_reason = str(value)
+            self.saw_finish = True
         elif self.last_path == "response/status" and isinstance(value, str):
             self.status = value
 
@@ -557,6 +563,24 @@ class DeepSeekStreamParser:
             else:
                 self.finish_reason = "stop"
         return self.finish_reason
+
+    def check_empty(self) -> None:
+        """Reject a 200 SSE response that produced no content and no finish frame.
+
+        A body with no recognizable ``data:`` frames (HTML login/WAF page, plain
+        text) leaves the parser completely empty; without this guard it would
+        become a successful completion with ``content: null``.
+        """
+        if self.error is not None:
+            raise self.error
+        if self.content or self.reasoning or self.saw_finish:
+            return
+        raise NativeError(
+            502,
+            "DeepSeek empty upstream response",
+            "upstream_error",
+            retry_after=self.retry_after,
+        )
 
 
 class DeepSeekCompletion:
@@ -586,6 +610,7 @@ class DeepSeekCompletion:
         tail = self.parser.delta()
         if tail != ("", ""):
             yield tail
+        self.parser.check_empty()
 
     async def aclose(self) -> None:
         if self._closed:

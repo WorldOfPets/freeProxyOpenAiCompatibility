@@ -159,6 +159,7 @@ class GlmStreamParser:
         self.error: NativeError | None = None
         self.retry_after = retry_after
         self.finished = False
+        self.saw_finish = False
         self._content_emitter = _Emitter()
         self._reasoning_emitter = _Emitter()
 
@@ -171,6 +172,7 @@ class GlmStreamParser:
             return "", ""
         if payload == "[DONE]":
             self.finished = True
+            self.saw_finish = True
             return self._flush(final=True)
         try:
             event = json.loads(payload)
@@ -189,6 +191,7 @@ class GlmStreamParser:
         if isinstance(data, dict):
             if data.get("phase") == "done":
                 self.finished = True
+                self.saw_finish = True
                 return self._flush(final=True)
             edit_content = data.get("edit_content")
             if isinstance(edit_content, str) and edit_content:
@@ -226,6 +229,29 @@ class GlmStreamParser:
         if self.finish_reason:
             return self.finish_reason
         return "stop"
+
+    def finish(self) -> tuple[str, str]:
+        """Flush the tail at end-of-stream without marking an upstream finish frame."""
+        self.finished = True
+        return self._flush(final=True)
+
+    def check_empty(self) -> None:
+        """Reject a 200 SSE response that produced no content and no finish frame.
+
+        A body with no recognizable ``data:`` frames (HTML login/WAF page, plain
+        text) leaves the parser completely empty; without this guard it would
+        become a successful completion with ``content: null``.
+        """
+        if self.error is not None:
+            raise self.error
+        if self.content or self.reasoning or self.saw_finish:
+            return
+        raise NativeError(
+            502,
+            "GLM empty upstream response",
+            "upstream_error",
+            retry_after=self.retry_after,
+        )
 
 
 class _Emitter:
@@ -340,7 +366,9 @@ def _native_error(
     """Map an inline GLM error to a structured NativeError."""
     text = clean_inline_message(message) or "GLM upstream error"
     lowered = text.lower()
-    if code in {401, 403, 40003} or any(hint in lowered for hint in _AUTH_HINTS):
+    # Substring hints only apply when the upstream gave no explicit numeric code,
+    # so a 500 whose message mentions "login"/"expired" stays a 502.
+    if code in {401, 403, 40003} or (code is None and any(hint in lowered for hint in _AUTH_HINTS)):
         return NativeError(
             401,
             "GLM web session is invalid or expired; "
@@ -348,7 +376,7 @@ def _native_error(
             f"Upstream: {text}",
             "upstream_auth_error",
         )
-    if code == 429 or any(hint in lowered for hint in _RATE_HINTS):
+    if code == 429 or (code is None and any(hint in lowered for hint in _RATE_HINTS)):
         return NativeError(
             429,
             f"GLM rate limit: {text}",
@@ -391,13 +419,13 @@ def _extract_error(event: dict[str, Any]) -> tuple[int | None, str]:
 
         data_code = _as_code(data.get("code"))
         data_message = data.get("message") or data.get("detail")
-        if (
-            data_code is not None
-            and data_code >= 400
-            and isinstance(data_message, str)
-            and data_message
-        ):
-            return data_code, data_message
+        if isinstance(data_message, str) and data_message:
+            if data_code is not None and data_code >= 400:
+                return data_code, data_message
+            if data_code is None and data.get("code") is not None:
+                # Present but non-numeric code: keep the message and use a
+                # sentinel so _native_error maps it to 502 without heuristics.
+                return -1, data_message
 
         nested = data.get("data")
         if isinstance(nested, dict):
@@ -482,9 +510,10 @@ class GlmCompletion:
             if self.parser.finished:
                 break
         if not self.parser.finished and self.parser.error is None:
-            content_delta, reasoning_delta = self.parser.handle_line("data: [DONE]")
+            content_delta, reasoning_delta = self.parser.finish()
             if content_delta or reasoning_delta:
                 yield content_delta, reasoning_delta
+        self.parser.check_empty()
 
     async def aclose(self) -> None:
         if self._closed:

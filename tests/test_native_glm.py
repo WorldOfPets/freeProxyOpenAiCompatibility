@@ -141,6 +141,31 @@ def test_glm_parser_maps_auth_code_and_message():
     assert "session expired" in parser.error.message
 
 
+def test_glm_parser_maps_nested_data_auth_code():
+    parser = GlmStreamParser()
+    parser.handle_line(_sse({"data": {"code": 40003, "message": "session expired"}}))
+    assert parser.error is not None
+    assert parser.error.status_code == 401
+    assert parser.error.code == "upstream_auth_error"
+
+
+def test_glm_parser_non_numeric_data_code_is_502_with_message():
+    parser = GlmStreamParser()
+    parser.handle_line(_sse({"data": {"code": "E42", "message": "upstream exploded"}}))
+    assert parser.error is not None
+    assert parser.error.status_code == 502
+    assert parser.error.code == "upstream_error"
+    assert "upstream exploded" in parser.error.message
+
+
+def test_glm_parser_keeps_explicit_error_code_off_auth_heuristic():
+    parser = GlmStreamParser()
+    parser.handle_line(_sse({"error": {"code": 500, "message": "login expired"}}))
+    assert parser.error is not None
+    assert parser.error.status_code == 502
+    assert parser.error.code == "upstream_error"
+
+
 def test_glm_parser_rate_limit_keeps_retry_after():
     parser = GlmStreamParser(retry_after=12)
     parser.handle_line(_sse({"error": {"code": 429, "message": "rate limit exceeded"}}))
@@ -394,6 +419,38 @@ async def test_glm_non_sse_2xx_is_mapped(
     assert error.code == code
     assert needle in error.message
     assert error.retry_after == retry_after
+
+
+@pytest.mark.asyncio
+async def test_glm_empty_sse_200_is_502(tmp_path):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b"<html><body>no sse frames</body></html>\n",
+            )
+        if request.url.path.startswith("/api/v1/chats/"):
+            return httpx.Response(200, text="true")
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    transport = GlmHttpTransport(
+        _store(tmp_path),
+        captcha_solver=_FakeSolver(),  # type: ignore[arg-type]
+        transport=httpx.MockTransport(handler),
+    )
+    app = create_glm_app(_store(tmp_path), transport=transport)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "glm-5.3", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "upstream_error"
+    assert "empty upstream response" in error["message"]
 
 
 @pytest.mark.asyncio

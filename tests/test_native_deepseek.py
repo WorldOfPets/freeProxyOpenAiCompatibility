@@ -172,6 +172,35 @@ async def test_native_deepseek_html_200_is_mapped(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_native_deepseek_empty_sse_200_is_502(tmp_path, monkeypatch):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(
+            _non_sse_handler(b"<html><body>no sse frames</body></html>\n", "text/event-stream")
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "upstream_error"
+    assert "empty upstream response" in error["message"]
+
+
+@pytest.mark.asyncio
 async def test_native_deepseek_nonstream(tmp_path, monkeypatch):
     async def fake_solve(self, challenge):
         return 42
