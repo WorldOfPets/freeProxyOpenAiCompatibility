@@ -1275,10 +1275,10 @@ async def test_stream_idle_timeout_aborts_reader_and_aclose_is_idempotent(tmp_pa
     assert transport._request_lock.locked() is False
     assert transport._queue is None
     assert transport._active_id is None
-    # The stalled page is invalidated wholesale before the lock is released,
-    # so abort must not touch it again (no in-page handle cleanup).
-    assert transport._page is None
-    assert not any(
+    # Direct mode has no proxy to invalidate: a stalled stream must not close
+    # the healthy browser. Abort still drops the in-page response handle.
+    assert transport._page is page
+    assert any(
         "delete responses[id]" in script and "getReader" not in script for script in page.calls
     ), page.calls
 
@@ -1290,6 +1290,7 @@ async def test_stream_idle_timeout_aborts_reader_and_aclose_is_idempotent(tmp_pa
     await completion.aclose()
     assert deletes == [("chat-1", "Bearer qwen-token")]
     assert transport._request_lock.locked() is False
+    assert transport._page is page
 
 
 async def test_finish_request_clears_state_and_releases_lock(tmp_path, monkeypatch):

@@ -7,15 +7,19 @@ only providers that opt in may route their traffic through it, and when every
 proxy is unavailable requests fail closed instead of falling back to a direct
 connection.
 
-Auth, captcha, login and verification flows must never use this pool.  The
-module is intentionally independent of the provider and API layers so that
-integration can be added separately.
+Interactive auth and captcha helpers stay direct: ``freeproxy-auth``,
+``freeproxy-verify``, the GigaChat OAuth token endpoint, the Aliyun captcha SDK
+and CA installation never use this pool.  The Qwen/Arena gateway browser
+context is different: when a provider opts in, the whole Playwright browser
+(page load, in-page ``fetch`` and any WAF/Cloudflare challenge it triggers)
+uses the proxy, because Playwright cannot select a proxy per request.  That is
+an accepted risk for a trusted proxy.  The module is intentionally independent
+of the provider and API layers so that integration can be added separately.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import ipaddress
 import logging
 import re
@@ -40,7 +44,11 @@ DEFAULT_PROXY_HEALTH_URL = "https://1.1.1.1/cdn-cgi/trace"
 
 Clock = Callable[[], float]
 HealthProbe = Callable[["ProxyEndpoint"], Awaitable[float]]
-TransportFactory = Callable[["ProxyEndpoint"], httpx.AsyncBaseTransport]
+# ``verify`` mirrors ``httpx.AsyncClient(verify=...)``: ``True``, ``False`` or
+# a CA bundle path.  It must reach ``httpx.AsyncHTTPTransport`` directly:
+# httpx ignores an async client's ``verify`` argument when a custom transport
+# is supplied, so the proxy transport owns TLS policy.
+TransportFactory = Callable[["ProxyEndpoint", bool | str], httpx.AsyncBaseTransport]
 
 _PROXY_URL_SEPARATOR = ","
 _PROXY_SCHEMES = {"http", "https"}
@@ -370,7 +378,7 @@ class ProxyPool:
         self._clock = clock
         self._transport_factory = transport_factory or self._default_transport_factory
         self._health_probe = health_probe or self._default_health_probe
-        self._transports: dict[int, httpx.AsyncBaseTransport] = {}
+        self._transports: dict[tuple[int, bool | str], httpx.AsyncBaseTransport] = {}
         self._sticky: dict[str, int] = {}
         self._cursor = 0
         self._health_task: asyncio.Task[None] | None = None
@@ -438,8 +446,15 @@ class ProxyPool:
                     if not task.cancelled():
                         raise
             else:
-                with contextlib.suppress(asyncio.CancelledError):
-                    task.exception()
+                try:
+                    error = task.exception()
+                except asyncio.CancelledError:
+                    error = None
+                if error is not None:
+                    logger.warning(
+                        "egress proxy health task failed: %s",
+                        type(error).__name__,
+                    )
         transports = list(self._transports.values())
         self._transports.clear()
         if transports:
@@ -506,11 +521,32 @@ class ProxyPool:
             state.cooldown_until = self._clock() + self._cooldown
 
     def mark_success(self, index: int, latency_ms: float) -> None:
-        """Record a successful attempt and clear any degradation."""
+        """Record a fully successful exchange (health probe) and clear history."""
         state = self._state(index)
         state.healthy = True
         state.failures = 0
         state.latency_ms = round(max(0.0, float(latency_ms)), 2)
+        state.cooldown_until = 0.0
+        state.last_error = None
+
+    def mark_headers_success(self, index: int, latency_ms: float) -> None:
+        """Record that a request reached upstream and produced headers.
+
+        The exchange is not over: a proxy can still stall or drop the body.
+        Keep the failure history so ``failure_threshold`` consecutive body
+        failures eventually open the cooldown instead of being reset by every
+        successful header exchange.
+        """
+        state = self._state(index)
+        state.healthy = True
+        state.latency_ms = round(max(0.0, float(latency_ms)), 2)
+        state.cooldown_until = 0.0
+
+    def mark_body_success(self, index: int) -> None:
+        """Record a fully read response body: the exchange really succeeded."""
+        state = self._state(index)
+        state.healthy = True
+        state.failures = 0
         state.cooldown_until = 0.0
         state.last_error = None
 
@@ -530,16 +566,32 @@ class ProxyPool:
             for state in self._states
         ]
 
-    def transport(self, provider_id: str) -> ProxyPoolTransport | None:
-        """Return a transport bound to this pool, or ``None`` when disabled."""
+    def transport(
+        self,
+        provider_id: str,
+        *,
+        verify: bool | str = True,
+    ) -> ProxyPoolTransport | None:
+        """Return a transport bound to this pool, or ``None`` when disabled.
+
+        ``verify`` is forwarded to the proxy transport factory.  It is needed
+        because httpx ignores a custom transport's client-level ``verify``.
+        """
         if not self.enabled:
             return None
-        return ProxyPoolTransport(self, provider_id)
+        return ProxyPoolTransport(self, provider_id, verify=verify)
 
-    def _default_transport_factory(self, endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def _default_transport_factory(
+        self, endpoint: ProxyEndpoint, verify: bool | str
+    ) -> httpx.AsyncBaseTransport:
         # Explicit proxy only: ``trust_env=False`` keeps ambient proxy and
-        # ``NO_PROXY`` settings out of the decision.
-        return httpx.AsyncHTTPTransport(proxy=endpoint.httpx_proxy, trust_env=False)
+        # ``NO_PROXY`` settings out of the decision.  ``verify`` must be set
+        # here: with a custom transport an AsyncClient's ``verify`` is ignored.
+        return httpx.AsyncHTTPTransport(
+            proxy=endpoint.httpx_proxy,
+            verify=verify,
+            trust_env=False,
+        )
 
     async def _default_health_probe(self, endpoint: ProxyEndpoint) -> float:
         started = time.perf_counter()
@@ -571,13 +623,18 @@ class ProxyPool:
             if _is_localhost_name(host):
                 raise ConfigurationError(f"{label} points to a private or local address")
             try:
-                info = await asyncio.to_thread(
-                    socket.getaddrinfo,
-                    host,
-                    state.endpoint.port,
-                    type=socket.SOCK_STREAM,
+                info = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        socket.getaddrinfo,
+                        host,
+                        state.endpoint.port,
+                        type=socket.SOCK_STREAM,
+                    ),
+                    timeout=self._health_timeout,
                 )
-            except OSError:
+            except (OSError, TimeoutError):
+                # ``to_thread`` cannot be cancelled; the thread may outlive the
+                # timeout, but the startup probe must not hang on DNS.
                 self.mark_failure(state.index, "DNS resolution failed")
                 continue
             for entry in info:
@@ -629,11 +686,12 @@ class ProxyPool:
             raise IndexError("egress proxy index out of range")
         return self._states[index]
 
-    def _get_transport(self, index: int) -> httpx.AsyncBaseTransport:
-        transport = self._transports.get(index)
+    def _get_transport(self, index: int, verify: bool | str) -> httpx.AsyncBaseTransport:
+        key = (index, verify)
+        transport = self._transports.get(key)
         if transport is None:
-            transport = self._transport_factory(self._state(index).endpoint)
-            self._transports[index] = transport
+            transport = self._transport_factory(self._state(index).endpoint, verify)
+            self._transports[key] = transport
         return transport
 
 
@@ -655,10 +713,12 @@ class _ProxyBodyStream(httpx.AsyncByteStream):
     A proxy can return ``200 OK`` and then stall or drop the connection while
     the body is streamed.  Such failures still mean the endpoint is unhealthy,
     but the request must never be replayed: upstream may already have processed
-    it.  The wrapper records only the first failure.  Iteration keeps
-    re-raising the original error; ``aclose`` only records it, because a
-    failure while releasing an already-finished exchange must not mask the
-    caller's own result during cleanup.
+    it.  The wrapper records only the first failure and reports a clean end of
+    iteration as a body success.  Iteration keeps re-raising the original
+    error; ``aclose`` only records a failure, because a failure while releasing
+    an already-finished exchange must not mask the caller's own result during
+    cleanup, and a successful ``aclose`` after a client disconnect is not
+    evidence that the body was received.
     """
 
     def __init__(
@@ -685,6 +745,11 @@ class _ProxyBodyStream(httpx.AsyncByteStream):
         except _BODY_FAILURE_EXCEPTIONS as exc:
             self._record_failure(exc)
             raise
+        else:
+            # Only a fully iterated body proves the exchange worked; an early
+            # close (client disconnect) deliberately does not clear failures.
+            if not self._failed:
+                self._pool.mark_body_success(self._index)
 
     async def aclose(self) -> None:
         try:
@@ -699,9 +764,16 @@ class _ProxyBodyStream(httpx.AsyncByteStream):
 class ProxyPoolTransport(httpx.AsyncBaseTransport):
     """httpx transport that routes requests through the pool with failover."""
 
-    def __init__(self, pool: ProxyPool, provider_id: str) -> None:
+    def __init__(
+        self,
+        pool: ProxyPool,
+        provider_id: str,
+        *,
+        verify: bool | str = True,
+    ) -> None:
         self._pool = pool
         self._provider_id = provider_id
+        self._verify = verify
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         tried: set[int] = set()
@@ -714,9 +786,18 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
             tried.add(state.index)
             started = time.perf_counter()
             try:
-                response = await self._pool._get_transport(state.index).handle_async_request(
-                    request
-                )
+                proxy_transport = self._pool._get_transport(state.index, self._verify)
+            except (httpx.InvalidURL, ValueError) as exc:
+                # A malformed proxy URL or CA configuration is a proxy-side
+                # failure: mark it, move on (or fail closed) instead of a 500.
+                self._pool.mark_failure(state.index, _safe_reason(exc))
+                continue
+            try:
+                response = await proxy_transport.handle_async_request(request)
+            except httpx.PoolTimeout:
+                # The per-endpoint connection pool is busy, not the proxy.
+                # Do not punish the endpoint and do not replay the request.
+                raise
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
                 self._pool.mark_failure(state.index, _safe_reason(exc))
                 if not replayable:
@@ -742,10 +823,10 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
                     raise EgressProxyUnavailable("Egress proxy returned HTTP 407")
                 continue
             latency_ms = (time.perf_counter() - started) * 1000.0
-            self._pool.mark_success(state.index, latency_ms)
-            # Headers are not the whole exchange.  Mark the endpoint healthy
-            # now (the request did reach upstream), but keep monitoring the
-            # body so a later stall/drop is attributed to this proxy.
+            # Headers are not the whole exchange. The request did reach
+            # upstream, but keep failure history untouched until the body is
+            # fully read, so repeated body stalls still trip the threshold.
+            self._pool.mark_headers_success(state.index, latency_ms)
             response.stream = _ProxyBodyStream(response.stream, self._pool, state.index)
             return response
 

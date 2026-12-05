@@ -1080,14 +1080,16 @@ def _egress_findings(
         urls = ctx.settings.proxy_urls.get_secret_value()
         allow_private = ctx.settings.proxy_allow_private
     else:
-        mode_text = (ctx.raw.get("FP_PROXY_MODE") or "").strip()
+        # Raw fallback when Settings failed: match pydantic-settings'
+        # case-insensitive environment lookup.
+        mode_text = (env_value(ctx.raw, "FP_PROXY_MODE") or "").strip()
         try:
             mode = EgressProxyMode(mode_text) if mode_text else EgressProxyMode.OFF
         except ValueError:
             # The settings error already names the invalid value.
             mode = EgressProxyMode.OFF
-        urls = ctx.raw.get("FP_PROXY_URLS") or ""
-        allow_private = _flag(ctx.raw.get("FP_PROXY_ALLOW_PRIVATE"))
+        urls = env_value(ctx.raw, "FP_PROXY_URLS") or ""
+        allow_private = env_flag(ctx.raw, "FP_PROXY_ALLOW_PRIVATE")
 
     endpoints: list[ProxyEndpoint] | None = None
     if not urls.strip():

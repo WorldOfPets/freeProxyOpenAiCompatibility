@@ -893,3 +893,34 @@ def test_egress_proxy_private_url_is_allowed_when_opted_in(tmp_path: Path) -> No
     assert egress["mode"] == "egress"
     assert egress["configured"] == 1
     assert egress["error"] is None
+
+
+def test_egress_raw_fallback_env_keys_are_case_insensitive() -> None:
+    payload = status._egress_payload(
+        None,
+        None,
+        {
+            "fp_proxy_mode": "egress",
+            "fp_proxy_urls": "http://127.0.0.1:3128",
+            "fp_proxy_allow_private": "true",
+        },
+    )
+
+    assert payload["mode"] == "egress"
+    assert payload["configured"] == 1
+    assert payload["error"] is None
+
+
+def test_egress_raw_fallback_private_flag_still_defaults_to_false() -> None:
+    payload = status._egress_payload(
+        None,
+        None,
+        {
+            "fp_proxy_mode": "egress",
+            "fp_proxy_urls": "http://127.0.0.1:3128",
+        },
+    )
+
+    assert payload["configured"] == 1
+    assert payload["error"] is not None
+    assert "private or local" in payload["error"]

@@ -1,10 +1,16 @@
 # Egress-прокси (opt-in пул)
 
 FreeProxyAPI умеет направлять часть исходящего трафика через **управляемый пул
-доверенных HTTP(S)-прокси**. Пул выключен по умолчанию, включается только
-явным opt-in и **никогда не проксирует** браузерный вход, captcha, OAuth или
-human-in-the-loop верификацию. Если все прокси недоступны, запросы выбранного
-провайдера завершаются ошибкой, а не уходят напрямую: это fail closed.
+доверенных HTTP(S)-прокси**. Пул выключен по умолчанию и включается только
+явным opt-in. Интерактивный вход (`freeproxy-auth`), проверка
+(`freeproxy-verify`), OAuth token endpoint GigaChat, Aliyun captcha SDK и
+установка CA **всегда идут напрямую**. Gateway-браузер Qwen/Arena при opt-in,
+наоборот, использует прокси целиком: загрузку страницы, in-page `fetch`,
+localStorage-токен и WAF/Cloudflare-челлендж, который браузер проходит во время
+запроса. Playwright не умеет выбирать прокси на отдельный запрос, поэтому это
+осознанный риск доверенного прокси, а не «auth всегда direct». Если все прокси
+недоступны, запросы выбранного провайдера завершаются ошибкой, а не уходят
+напрямую: это fail closed.
 
 Пул не связан с `HTTP_PROXY`/`HTTPS_PROXY` из окружения. Внутренние
 HTTP-клиенты по-прежнему работают с `trust_env=False`, а браузеры без
@@ -40,18 +46,32 @@ Egress-прокси нужен, когда upstream важно видеть др
 
 - **Что видит прокси.** Прокси видит адрес назначения (`host:port`), время и
   объём запросов и может их блокировать. При корректной проверке TLS
-  содержимое HTTPS остаётся зашифрованным, но chat-запросы GLM, DeepSeek, Qwen
-  и GigaChat сами содержат провайдерские токены/cookies/access token в
-  заголовках. Поэтому прокси — доверенный элемент пути, а не «слепой туннель
-  без секретов».
+  содержимое HTTPS остаётся зашифрованным, но chat-запросы GLM, DeepSeek,
+  GigaChat и браузерные запросы Qwen/Arena сами содержат провайдерские
+  токены/cookies/access token в заголовках. Поэтому прокси — доверенный
+  элемент пути, а не «слепой туннель без секретов».
 - **TLS-проверка обязательна.** Не отключайте её. Для GigaChat egress-прокси
   запрещён при `GIGA_VERIFY_SSL=false`: шлюз не стартует, а
   `freeproxy-doctor` показывает ERROR. Иначе прокси мог бы стать MITM и
   увидеть OAuth-токен.
-- **«Auth не через прокси» — это про login/captcha/OAuth/verification.**
-  `freeproxy-auth`, `freeproxy-verify`, Aliyun captcha, OAuth token endpoint
-  GigaChat и установка CA всегда идут напрямую. Это не означает, что
-  проксируемый chat-трафик не содержит секретов.
+- **Только HTTPS для секретов.** Generic HTTP-провайдер с `egress_proxy: true`
+  обязан иметь `https://` в `base_url`, `models_url` и `health_check_url`:
+  иначе API-ключ ушёл бы через HTTP-прокси открытым текстом. Для `giga` при
+  opt-in `GIGA_BASE_URL` тоже должен быть `https://` (OAuth token endpoint в
+  любом случае идёт напрямую). Шлюз отказывается стартовать при нарушении.
+- **«Auth не через прокси» — это про CLI, OAuth и captcha.** `freeproxy-auth`,
+  `freeproxy-verify`, Aliyun captcha SDK, OAuth token endpoint GigaChat и
+  установка CA всегда идут напрямую. Это не относится к gateway-браузеру
+  Qwen/Arena: при opt-in он целиком работает через пул, включая in-page
+  WAF/Cloudflare-челлендж и localStorage-токен. Это осознанный риск
+  доверенного прокси; если такая модель не подходит, не включайте
+  `egress_proxy` для Qwen/Arena.
+- **Модель угроз для Qwen/Arena.** Прокси видит адреса назначения и весь
+  сетевой путь браузерной сессии, включая загрузку страницы, in-page `fetch`,
+  WAF/Cloudflare-челлендж и запросы с localStorage-токеном. При корректной
+  TLS-проверке HTTPS-содержимое остаётся зашифрованным (CONNECT-туннель), но
+  прокси всё равно может блокировать, логировать метаданные или подменять
+  ответы при ослабленном TLS. Считайте его доверенным участником сессии.
 - **Учётные данные только в `FP_PROXY_URLS`.** Значение хранится как
   `SecretStr`, не печатается в логах, `freeproxy-status` и админке. В
   `/admin/*` отдаётся `safe_url` без userinfo. Не коммитьте `.env` и не
@@ -192,8 +212,8 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 | DeepSeek (`native: deepseek`) | создание сессии, PoW-challenge, completion/SSE и cleanup | token store, login, verification |
 | GigaChat (`native: giga`) | `chat/completions` | OAuth token endpoint, CA bundle/download; HITL-сессий для GigaChat нет |
 | Generic HTTP / Pollinations | chat; в `all` — ещё models/health/discovery | в `egress` — models/health/discovery |
-| Qwen (`native: qwen`) | весь Playwright-контекст: страница, `/api/v2/*`, SSE | `freeproxy-auth`, `freeproxy-verify`, token store |
-| Arena (`native: arena`) | весь Playwright-контекст; в `all` — ещё catalog HTTP | в `egress` — catalog HTTP; `freeproxy-auth`, `freeproxy-verify` |
+| Qwen (`native: qwen`) | весь Playwright-контекст: страница, WAF/Cloudflare-челлендж, localStorage-токен, `/api/v2/*`, SSE | `freeproxy-auth`, `freeproxy-verify`, token store |
+| Arena (`native: arena`) | весь Playwright-контекст: страница, Cloudflare/reCAPTCHA-челлендж, SSE; в `all` — ещё catalog HTTP | в `egress` — catalog HTTP; `freeproxy-auth`, `freeproxy-verify` |
 
 У native-провайдеров health/models часто считаются локально по token store и
 не делают сетевой запрос. Поэтому `all` для GLM/DeepSeek/GigaChat почти не
@@ -234,9 +254,12 @@ path и `/` допустимы), query и fragment. Порт по умолчан
   `FP_PROXY_HEALTH_INTERVAL_SECONDS`.
 - Пассивные ошибки реальных запросов тоже учитываются: connect/proxy error,
   пассивный timeout/read/write, `RemoteProtocolError`, `407` от HTTP-прокси и
-  неудачный запуск браузера. Ошибка чтения или закрытия тела уже полученного
-  ответа (обрыв/таймаут после заголовков, в том числе в SSE) тоже помечает
-  endpoint unhealthy; запрос при этом не повторяется.
+  запуск браузера, завершившийся Chromium-ошибкой прокси/туннеля
+  (`ERR_PROXY_CONNECTION_FAILED`, `ERR_TUNNEL_CONNECTION_FAILED` и т.п.).
+  Локальная ошибка Chrome/профиля/WAF и direct-режим прокси не штрафуют, а
+  стрим-застой в direct-режиме не закрывает здоровый браузер. Ошибка чтения
+  или закрытия тела уже полученного ответа (обрыв/таймаут после заголовков, в
+  том числе в SSE) помечает endpoint unhealthy; запрос при этом не повторяется.
 - **Любой `407` через пул — это ошибка прокси (proxy auth).** Для HTTP-target
   пул закрывает ответ, помечает endpoint через `mark_failure("HTTP 407")` и,
   если тело запроса replayable, пробует следующий прокси; для HTTPS-target
@@ -248,8 +271,10 @@ path и `/` допустимы), query и fragment. Порт по умолчан
   direct-fallback.
 - `failures` растут до `FP_PROXY_FAILURE_THRESHOLD`, после чего endpoint
   помечается unhealthy и уходит в cooldown на
-  `FP_PROXY_COOLDOWN_SECONDS`. Успех сбрасывает `failures`, `last_error` и
-  cooldown.
+  `FP_PROXY_COOLDOWN_SECONDS`. Успешные заголовки обновляют latency и снимают
+  cooldown, но **не сбрасывают** `failures`/`last_error`: иначе серия ответов
+  `200` с оборванным телом никогда не достигла бы порога. Счётчик обнуляют
+  только полностью прочитанное тело ответа и успешный active health probe.
 - После cooldown endpoint снова доступен для пробной попытки. Если она
   успешна — здоровье восстанавливается; если нет — снова cooldown.
 - Выбор **sticky per provider**: провайдер по возможности ходит через тот же
@@ -355,7 +380,14 @@ credentials не выводятся. `freeproxy-doctor` проверяет:
   напрямую. У generic HTTP-провайдеров upstream может видеть два разных IP; для
   IP-привязанных сессий это иногда мешает.
 - Проверка приватных DNS-ответов выполняется при старте пула; последующая
-  смена DNS не перепроверяется. Используйте доверенные прокси и DNS.
+  смена DNS (в том числе DNS rebinding) не перепроверяется, peer IP после
+  подключения не сверяется. Используйте доверенные прокси и DNS.
+- Half-open после cooldown допускает одну пробную попытку на провайдера, но
+  несколько провайдеров могут одновременно попасть на один endpoint. Счётчик
+  `failures` общий, поэтому возможны гонки между параллельными запросами.
+- Автотесты используют mock и plain-HTTP локальный прокси. Реальный HTTPS
+  `CONNECT`-туннель, прокси с auth и поведение настоящего Chrome проверяются
+  только вручную по чек-листу выше.
 - Состояние пула (health, cooldown, sticky) хранится в памяти процесса и
   сбрасывается при перезапуске.
 - `FP_PROXY_URLS` с credentials — секрет. Он не должен попадать в логи,

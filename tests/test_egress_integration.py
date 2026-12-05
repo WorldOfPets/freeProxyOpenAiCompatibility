@@ -29,6 +29,7 @@ from freeproxy.main import create_app
 from freeproxy.native.giga import GIGA_MODELS, create_giga_app
 
 from .conftest import completion, make_provider, make_settings
+from .test_doctor import TEST_CA_PEM
 
 Handler = Callable[[httpx.Request], httpx.Response]
 CHAT_PAYLOAD = {
@@ -52,7 +53,7 @@ def _pool(
     return ProxyPool(
         parse_proxy_urls("http://proxy.test:8080"),
         mode=mode,
-        transport_factory=lambda endpoint: httpx.MockTransport(handler),
+        transport_factory=lambda endpoint, verify: httpx.MockTransport(handler),
         health_probe=_healthy_probe,
         health_interval_seconds=3600.0,
         failure_threshold=failure_threshold,
@@ -61,10 +62,10 @@ def _pool(
     )
 
 
-def _provider_config(*, egress_proxy: bool) -> ProxyConfig:
+def _provider_config(*, egress_proxy: bool, base_url: str = "https://glm.test/v1") -> ProxyConfig:
     provider = make_provider(
         "glm",
-        base_url="http://glm.test/v1",
+        base_url=base_url,
         prefix="glm",
         models=["glm-4.7"],
         default_model="glm-4.7",
@@ -320,6 +321,52 @@ async def test_fail_closed_when_all_proxies_fail(
 
 
 @pytest.mark.asyncio
+async def test_generic_http_upstream_is_rejected_with_egress_proxy() -> None:
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
+    app = create_app(
+        make_settings(),
+        _provider_config(egress_proxy=True, base_url="http://glm.test/v1"),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+
+    with pytest.raises(ConfigurationError, match="HTTPS"):
+        async with LifespanManager(app):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_generic_https_upstream_is_allowed_with_egress_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        return completion(model="glm-4.7", content="secure")
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json=MODELS_PAYLOAD)
+        raise AssertionError(f"unexpected direct request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, proxy_handler)
+    async with _gateway(
+        monkeypatch,
+        pool=pool,
+        config=_provider_config(egress_proxy=True, base_url="https://glm.test/v1"),
+        direct_handler=direct_handler,
+    ) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions", json=CHAT_PAYLOAD, headers=auth_headers
+        )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "secure"
+
+
+@pytest.mark.asyncio
 async def test_native_deepseek_and_glm_chat_use_proxy_transport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -426,6 +473,7 @@ async def test_giga_separates_oauth_and_chat_transports() -> None:
 @pytest.mark.asyncio
 async def test_create_app_gives_giga_proxy_chat_and_direct_token_transport(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
 ) -> None:
     captured: dict[str, Any] = {}
     real_create_giga_app = gateway_main.create_giga_app
@@ -439,9 +487,12 @@ async def test_create_app_gives_giga_proxy_chat_and_direct_token_transport(
     def unused_proxy(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"unexpected proxy request: {request.url}")
 
+    ca_bundle = tmp_path / "giga-ca.pem"
+    ca_bundle.write_text(TEST_CA_PEM)
+
     pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
     app = create_app(
-        make_settings(giga_auth_key="auth-key"),
+        make_settings(giga_auth_key="auth-key", giga_ca_bundle=str(ca_bundle)),
         _giga_config(),
         egress_pool=pool,
         start_discovery=False,
@@ -450,6 +501,9 @@ async def test_create_app_gives_giga_proxy_chat_and_direct_token_transport(
         assert app.state.egress_pool is pool
 
     assert isinstance(captured["transport"], ProxyPoolTransport)
+    # The CA path must reach the proxy transport: httpx ignores a custom
+    # transport's client-level ``verify``.
+    assert captured["transport"]._verify == str(ca_bundle)
     # OAuth keeps the injected/direct transport; the pool must never carry it.
     assert captured["token_transport"] is None
 
@@ -468,6 +522,27 @@ async def test_giga_egress_proxy_requires_tls_verification() -> None:
     )
 
     with pytest.raises(ConfigurationError, match="TLS verification"):
+        async with LifespanManager(app):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_giga_egress_proxy_requires_https_base_url() -> None:
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
+    app = create_app(
+        make_settings(
+            giga_auth_key="auth-key",
+            giga_base_url="http://api.giga.test/v1",
+        ),
+        _giga_config(),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+
+    with pytest.raises(ConfigurationError, match="HTTPS GIGA_BASE_URL"):
         async with LifespanManager(app):
             pass
 

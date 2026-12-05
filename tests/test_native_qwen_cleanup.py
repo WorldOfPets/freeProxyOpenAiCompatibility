@@ -7,6 +7,7 @@ call is made.
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -594,20 +595,61 @@ async def test_no_healthy_proxy_fails_closed(tmp_path, monkeypatch):
 
 
 async def test_proxy_failure_is_marked_on_navigation_error(tmp_path, monkeypatch):
-    browser = FakeBrowser(goto_error=RuntimeError("goto boom"))
+    browser = FakeBrowser(goto_error=RuntimeError("net::ERR_PROXY_CONNECTION_FAILED"))
     chromium = FakeChromium()
     chromium.browser_factory = lambda: browser
     fake = install_playwright(monkeypatch, chromium)
     failures: list[tuple[int, str]] = []
     transport = make_proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
 
-    with pytest.raises(RuntimeError, match="goto boom"):
+    with pytest.raises(RuntimeError, match="ERR_PROXY_CONNECTION_FAILED"):
         await transport._ensure_started()
 
     assert failures == [(1, "RuntimeError")]
     assert browser.close_count == 1
     assert fake.stop_count == 1
     assert_clean(transport)
+
+
+async def test_local_launch_error_does_not_mark_proxy_failure(tmp_path, monkeypatch):
+    browser = FakeBrowser(goto_error=RuntimeError("chrome missing"))
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: browser
+    install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = make_proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
+
+    with pytest.raises(RuntimeError, match="chrome missing"):
+        await transport._ensure_started()
+
+    assert failures == []
+    assert browser.close_count == 1
+    assert_clean(transport)
+
+
+async def test_proxy_credential_error_text_is_not_logged(tmp_path, monkeypatch, caplog):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    chromium = FakeChromium()
+    chromium.persistent_error = RuntimeError(
+        "net::ERR_PROXY_CONNECTION_FAILED http://user:secret@proxy.example:3128"
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = make_proxied_transport(
+        tmp_path,
+        proxy=(1, dict(PROXY)),
+        failures=[],
+        profile_dir=profile,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="freeproxy.native.qwen"):
+        await transport._ensure_started()
+
+    assert "RuntimeError" in caplog.text
+    assert "secret" not in caplog.text
+    assert "user@" not in caplog.text
+    assert "Traceback" not in caplog.text
+    await transport.aclose()
 
 
 async def test_cancelled_startup_does_not_mark_proxy_failure(tmp_path, monkeypatch):
@@ -850,6 +892,117 @@ async def test_qwen_stream_idle_timeout_invalidates_browser_and_reselects_proxy(
     assert chromium.launch_count == 2
     assert selections == []
     await transport.aclose()
+
+
+def _qwen_stalling_stream_handler_with_events(
+    events: list[str],
+    state: dict[str, Any] | None = None,
+):
+    state = state if state is not None else {}
+
+    async def handler(script: str, arg: Any) -> Any:
+        if "localStorage.getItem('token')" in script:
+            return "qwen-token"
+        if "getReader" in script:
+            events.append("read")
+            await asyncio.Event().wait()
+        if isinstance(arg, dict):
+            url = str(arg.get("url") or "")
+            if url.endswith(CREATE_CHAT_PATH):
+                events.append("create")
+                return {"status": 200, "data": {"data": {"id": "chat-1"}}}
+            if url.endswith("/api/v2/chats/chat-1"):
+                transport = state.get("transport")
+                state["page_open_at_delete"] = bool(
+                    transport is not None
+                    and transport._page is not None
+                    and transport._context is not None
+                )
+                events.append("delete")
+                return 200
+            if CHAT_API_PATH in url:
+                events.append("chat")
+                return {"status": 200, "contentType": "text/event-stream", "ok": True}
+        return None
+
+    return handler
+
+
+async def test_qwen_proxy_stream_stall_deletes_chat_before_closing_browser(tmp_path, monkeypatch):
+    failures: list[tuple[int, str]] = []
+    events: list[str] = []
+    state: dict[str, Any] = {}
+    browsers: list[FakeBrowser] = []
+    chromium = FakeChromium()
+
+    def browser_factory() -> FakeBrowser:
+        browser = FakeBrowser(
+            evaluate_handler=_qwen_stalling_stream_handler_with_events(events, state)
+        )
+        browsers.append(browser)
+        return browser
+
+    chromium.browser_factory = browser_factory
+    install_playwright(monkeypatch, chromium)
+    transport = QwenBrowserTransport(
+        tmp_path / "tokens.json",
+        timeout_ms=20,
+        proxy_provider=lambda: (2, dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+    state["transport"] = transport
+
+    completion = await transport.open_completion("hello", "qwen3.7-max", [])
+
+    async def collect() -> None:
+        async for _ in completion.deltas():
+            pass
+
+    with pytest.raises(NativeError):
+        await asyncio.wait_for(collect(), timeout=2)
+
+    assert failures == [(2, "stream stalled")]
+    assert events == ["create", "chat", "read", "delete"]
+    assert state["page_open_at_delete"] is True
+    assert transport._page is None
+    assert browsers[0].close_count == 1
+    await completion.aclose()
+    await transport.aclose()
+
+
+async def test_qwen_direct_stream_stall_keeps_browser_and_deletes_chat(tmp_path, monkeypatch):
+    events: list[str] = []
+    browsers: list[FakeBrowser] = []
+    chromium = FakeChromium()
+
+    def browser_factory() -> FakeBrowser:
+        browser = FakeBrowser(evaluate_handler=_qwen_stalling_stream_handler_with_events(events))
+        browsers.append(browser)
+        return browser
+
+    chromium.browser_factory = browser_factory
+    install_playwright(monkeypatch, chromium)
+    transport = QwenBrowserTransport(tmp_path / "tokens.json", timeout_ms=20)
+
+    completion = await transport.open_completion("hello", "qwen3.7-max", [])
+
+    async def collect() -> None:
+        async for _ in completion.deltas():
+            pass
+
+    with pytest.raises(NativeError):
+        await asyncio.wait_for(collect(), timeout=2)
+
+    assert events[0] == "create"
+    assert transport._page is not None
+    assert browsers[0].close_count == 0
+
+    await completion.aclose()
+
+    assert events[-1] == "delete"
+    assert transport._page is not None
+    await transport.aclose()
+    assert browsers[0].close_count == 1
 
 
 async def test_qwen_queued_request_never_reuses_stalled_page(tmp_path, monkeypatch):

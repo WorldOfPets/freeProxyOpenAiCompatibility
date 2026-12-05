@@ -52,10 +52,11 @@ GigaChat. Все провайдеры работают **внутри одног
 - `429` с `Retry-After` и стандартными `X-RateLimit-*` заголовками.
 - Health/readiness и админ-статистика без утечки ключей.
 - Opt-in egress-прокси пул (`FP_PROXY_*`): chat-трафик выбранных провайдеров
-  идёт через доверенные HTTP(S)-прокси; по умолчанию выключен,
-  login/captcha/auth/verification всегда напрямую, при отсутствии здоровых
-  прокси — fail closed без direct-fallback. Экспериментальная функция, требует
-  ручной проверки; гайд и чек-лист:
+  идёт через доверенные HTTP(S)-прокси; по умолчанию выключен. `freeproxy-auth`,
+  `freeproxy-verify`, OAuth/captcha и CA всегда напрямую; gateway-браузер
+  Qwen/Arena с opt-in идёт через прокси целиком (осознанный риск доверенного
+  прокси). При отсутствии здоровых прокси — fail closed без direct-fallback.
+  Экспериментальная функция, требует ручной проверки; гайд и чек-лист:
   [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
   забирает токены/cookies (localStorage и cookie jar) в `secrets/tokens.json`.
@@ -587,11 +588,13 @@ FP_PROXY_MODE=egress
 
 Добавьте `"egress_proxy": true` нужному провайдеру в
 `config/providers.json` и перезапустите шлюз. `egress` проксирует только
-chat/completions (у Qwen/Arena — весь gateway-браузер), `all` — ещё
-models/health; `freeproxy-auth`, captcha, OAuth и `freeproxy-verify` всегда
-идут напрямую. Если все прокси недоступны, запрос к opted-in провайдеру не
-переключается на direct: попытка завершается ошибкой, а alias переходит к
-следующему кандидату (если он есть).
+chat/completions (у Qwen/Arena — весь gateway-браузер, включая загрузку
+страницы, in-page `fetch`, localStorage-токен и WAF/Cloudflare-челлендж,
+которые браузер проходит во время запроса), `all` — ещё models/health.
+`freeproxy-auth`, `freeproxy-verify`, OAuth token endpoint GigaChat, Aliyun
+captcha SDK и установка CA всегда идут напрямую. Если все прокси недоступны,
+запрос к opted-in провайдеру не переключается на direct: попытка завершается
+ошибкой, а alias переходит к следующему кандидату (если он есть).
 
 Проверка: `uv run freeproxy-doctor`, `uv run freeproxy-status` и
 `GET /admin/providers` (credentials не выводятся, в админке только `safe_url`

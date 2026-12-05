@@ -92,6 +92,38 @@ def _ca_bundle_problem(path: Path) -> str | None:
     return None
 
 
+def resolve_giga_verify(
+    verify_ssl: bool,
+    ca_bundle: Path | None,
+) -> tuple[bool | str, str | None]:
+    """Resolve the httpx ``verify`` value and a safe configuration error.
+
+    The same value is used by the direct clients and by the egress proxy
+    transport: httpx ignores an AsyncClient's ``verify`` when a custom
+    transport is supplied, so the proxy transport must receive it explicitly.
+    A missing/unreadable bundle fails closed with ``verify=True`` instead of
+    handing an invalid path to httpx or silently disabling TLS verification.
+    """
+    if not verify_ssl:
+        logger.warning(
+            "GigaChat TLS certificate verification is disabled "
+            "(GIGA_VERIFY_SSL=false); this is insecure"
+        )
+        return False, None
+    if ca_bundle is not None:
+        problem = _ca_bundle_problem(Path(ca_bundle))
+        if problem:
+            logger.warning(
+                "GigaChat CA bundle is missing or unreadable (%s); the "
+                "provider stays up but chat and token requests fail closed "
+                "until GIGA_CA_BUNDLE is fixed",
+                ca_bundle,
+            )
+            return True, problem
+        return str(ca_bundle), None
+    return True, None
+
+
 def _json_error_message(value: Any) -> str:
     if not isinstance(value, dict):
         return ""
@@ -829,29 +861,7 @@ class GigaService:
         self.client_secret = client_secret.strip()
         self.ca_bundle = ca_bundle
         self.verify_ssl = verify_ssl
-        self.config_error: str | None = None
-        if not verify_ssl:
-            self.verify: bool | str = False
-            logger.warning(
-                "GigaChat TLS certificate verification is disabled "
-                "(GIGA_VERIFY_SSL=false); this is insecure"
-            )
-        elif ca_bundle is not None:
-            self.config_error = _ca_bundle_problem(Path(ca_bundle))
-            if self.config_error:
-                logger.warning(
-                    "GigaChat CA bundle is missing or unreadable (%s); the "
-                    "provider stays up but chat and token requests fail closed "
-                    "until GIGA_CA_BUNDLE is fixed",
-                    ca_bundle,
-                )
-                # Do not hand a missing path to httpx (it raises at client
-                # construction) and do not silently disable TLS verification.
-                self.verify = True
-            else:
-                self.verify = str(ca_bundle)
-        else:
-            self.verify = True
+        self.verify, self.config_error = resolve_giga_verify(verify_ssl, ca_bundle)
         self._client = client_factory(
             transport=transport,
             verify=self.verify,

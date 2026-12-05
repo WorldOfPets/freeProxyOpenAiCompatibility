@@ -1398,6 +1398,45 @@ def test_egress_private_literal_allowed_when_configured(tmp_path: Path) -> None:
     assert not [item for item in findings if item.level == ERROR and item.check == "egress"]
 
 
+def test_egress_raw_fallback_env_keys_are_case_insensitive(tmp_path: Path) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = doctor._Context(
+        cwd=tmp_path,
+        raw={
+            "fp_proxy_mode": "egress",
+            "fp_proxy_urls": "http://127.0.0.1:3128",
+            "fp_proxy_allow_private": "true",
+            "fp_providers_file": str(providers_path),
+        },
+        env_file=None,
+        settings=None,
+    )
+
+    findings = doctor._egress_findings(ctx)
+
+    assert not [item for item in findings if item.level == ERROR and item.check == "egress"]
+
+
+def test_egress_raw_fallback_private_flag_still_defaults_to_false(tmp_path: Path) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = doctor._Context(
+        cwd=tmp_path,
+        raw={
+            "fp_proxy_mode": "egress",
+            "fp_proxy_urls": "http://127.0.0.1:3128",
+            "fp_providers_file": str(providers_path),
+        },
+        env_file=None,
+        settings=None,
+    )
+
+    findings = doctor._egress_findings(ctx)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+
+    assert errors
+    assert "private or local" in errors[0].message
+
+
 def test_egress_mode_without_opt_in_warns_pool_unused(tmp_path: Path) -> None:
     _setup(
         tmp_path,

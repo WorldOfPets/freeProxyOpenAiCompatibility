@@ -43,6 +43,9 @@ from .common import (
     openai_error_event,
     openai_response,
 )
+from .common import (
+    is_proxy_error as _is_proxy_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -630,10 +633,13 @@ class ArenaBrowserTransport:
 
         The next request calls ``_ensure_started`` again, so it performs a new
         proxy selection instead of reusing a page whose proxy path is gone.
+        Direct mode (no proxy index) is a no-op: a local browser/WAF/stall
+        failure must not close a healthy page or punish the pool.
         """
         index = self._proxy_index
-        if index is not None:
-            self._mark_proxy_failure(index, reason)
+        if index is None:
+            return
+        self._mark_proxy_failure(index, reason)
         await self._close_browser()
 
     async def _ensure_started(self) -> None:
@@ -720,11 +726,15 @@ class ArenaBrowserTransport:
                         await page.expose_function("__fp_arena_emit", self._emit)
                         self._page = page
                         return
-                    except Exception:
+                    except Exception as exc:
+                        # Do not log exc_info here: Chromium's error text and
+                        # the nearby context_options can contain proxy
+                        # credentials. Only the type is safe.
                         logger.warning(
-                            "Arena: persistent profile %s is unusable; using an isolated context",
+                            "Arena: persistent profile %s is unusable (%s); "
+                            "using an isolated context",
                             self.profile_dir,
-                            exc_info=True,
+                            type(exc).__name__,
                         )
                         await self._close_context()
 
@@ -761,7 +771,11 @@ class ArenaBrowserTransport:
                 await page.expose_function("__fp_arena_emit", self._emit)
                 self._page = page
             except BaseException as exc:
-                if proxy_index is not None and not isinstance(exc, asyncio.CancelledError):
+                if (
+                    proxy_index is not None
+                    and not isinstance(exc, asyncio.CancelledError)
+                    and _is_proxy_error(exc)
+                ):
                     self._mark_proxy_failure(proxy_index, type(exc).__name__)
                 await self._close_browser()
                 raise

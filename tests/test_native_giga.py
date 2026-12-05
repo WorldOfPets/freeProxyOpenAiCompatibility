@@ -20,6 +20,7 @@ from freeproxy.native.giga import (
     GIGA_MODELS,
     GigaService,
     create_giga_app,
+    resolve_giga_verify,
 )
 from scripts.check_upstreams import giga_status
 
@@ -521,6 +522,21 @@ async def test_giga_unconfigured_health_and_chat():
     assert health.json()["healthy"] is False
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "provider_not_configured"
+
+
+def test_resolve_giga_verify_variants(tmp_path: Path) -> None:
+    assert resolve_giga_verify(False, None) == (False, None)
+    assert resolve_giga_verify(True, None) == (True, None)
+
+    ca_bundle = tmp_path / "giga-ca.pem"
+    ca_bundle.write_text("test bundle")
+    assert resolve_giga_verify(True, ca_bundle) == (str(ca_bundle), None)
+
+    missing = tmp_path / "missing-ca.pem"
+    verify, error = resolve_giga_verify(True, missing)
+    assert verify is True
+    assert error is not None
+    assert "not found" in error
 
 
 @pytest.mark.asyncio

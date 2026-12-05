@@ -6,6 +6,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
@@ -29,7 +30,7 @@ from .metrics import Metrics
 from .middleware import RequestContextMiddleware
 from .native.arena import create_arena_app
 from .native.deepseek import create_deepseek_app
-from .native.giga import create_giga_app
+from .native.giga import create_giga_app, resolve_giga_verify
 from .native.glm import create_glm_app
 from .native.qwen import create_qwen_app
 from .native.transport import StreamingASGITransport
@@ -116,6 +117,26 @@ def _browser_proxy_provider(
     return select
 
 
+def _require_https_egress_urls(provider: ProviderConfig) -> None:
+    """Reject cleartext generic-provider URLs when the egress proxy is on.
+
+    An HTTP upstream reached through an HTTP proxy sends the provider API key
+    in cleartext to the proxy.  Requiring HTTPS preserves TLS end-to-end so
+    the trusted proxy only sees a CONNECT tunnel.
+    """
+    for label, url in (
+        ("base_url", provider.base_url),
+        ("models_url", provider.models_url),
+        ("health_check_url", provider.health_check_url),
+    ):
+        if urlsplit(url).scheme.lower() != "https":
+            raise ConfigurationError(
+                f"Provider '{provider.id}' uses the egress proxy but {label} is not "
+                "HTTPS; provider credentials must not cross a plaintext proxy. "
+                "Use https:// for the upstream."
+            )
+
+
 def create_app(
     settings: Settings | None = None,
     proxy_config: ProxyConfig | None = None,
@@ -159,7 +180,31 @@ def create_app(
                 control_client: httpx.AsyncClient | None = None
                 profile_controller = None
                 proxy_opt_in = pool is not None and pool.enabled and provider.egress_proxy
-                proxy_transport = pool.transport(provider.id) if proxy_opt_in else None
+                if proxy_opt_in and provider.native is None:
+                    _require_https_egress_urls(provider)
+                proxy_verify: bool | str = True
+                if provider.native == "giga":
+                    if proxy_opt_in:
+                        if not settings.giga_verify_ssl:
+                            raise ConfigurationError(
+                                "GigaChat egress proxying requires TLS verification; "
+                                "set GIGA_VERIFY_SSL=true (or remove it) before enabling "
+                                "egress_proxy for the giga provider"
+                            )
+                        if urlsplit(settings.giga_base_url).scheme.lower() != "https":
+                            raise ConfigurationError(
+                                "GigaChat egress proxying requires an HTTPS GIGA_BASE_URL; "
+                                "the access token must not be sent through a plaintext proxy."
+                            )
+                    # The same CA/verify decision must reach the proxy
+                    # transport: httpx ignores a custom transport's client
+                    # ``verify`` argument.
+                    proxy_verify, _ = resolve_giga_verify(
+                        settings.giga_verify_ssl, settings.giga_ca_bundle
+                    )
+                proxy_transport = (
+                    pool.transport(provider.id, verify=proxy_verify) if proxy_opt_in else None
+                )
                 browser_proxy_provider = None
                 browser_proxy_failure = None
                 if proxy_opt_in and pool is not None:
@@ -216,12 +261,6 @@ def create_app(
                             proxy_failure=browser_proxy_failure,
                         )
                     elif provider.native == "giga":
-                        if proxy_opt_in and not settings.giga_verify_ssl:
-                            raise ConfigurationError(
-                                "GigaChat egress proxying requires TLS verification; "
-                                "set GIGA_VERIFY_SSL=true (or remove it) before enabling "
-                                "egress_proxy for the giga provider"
-                            )
                         native_app = create_giga_app(
                             auth_key=settings.giga_auth_key.get_secret_value(),
                             client_id=settings.giga_client_id.get_secret_value(),

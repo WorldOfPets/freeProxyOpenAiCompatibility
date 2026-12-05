@@ -1079,14 +1079,14 @@ async def test_arena_no_healthy_proxy_fails_closed(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_arena_proxy_failure_is_marked_on_navigation_error(tmp_path, monkeypatch):
-    browser = FakeBrowser(goto_error=RuntimeError("goto boom"))
+    browser = FakeBrowser(goto_error=RuntimeError("net::ERR_TUNNEL_CONNECTION_FAILED"))
     chromium = FakeChromium()
     chromium.browser_factory = lambda: browser
     fake = install_playwright(monkeypatch, chromium)
     failures: list[tuple[int, str]] = []
     transport = _proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
 
-    with pytest.raises(RuntimeError, match="goto boom"):
+    with pytest.raises(RuntimeError, match="ERR_TUNNEL_CONNECTION_FAILED"):
         await transport._ensure_started()
 
     assert failures == [(1, "RuntimeError")]
@@ -1095,6 +1095,49 @@ async def test_arena_proxy_failure_is_marked_on_navigation_error(tmp_path, monke
     assert transport._playwright is None
     assert transport._context is None
     assert transport._page is None
+
+
+@pytest.mark.asyncio
+async def test_arena_local_launch_error_does_not_mark_proxy_failure(tmp_path, monkeypatch):
+    browser = FakeBrowser(goto_error=RuntimeError("chrome missing"))
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: browser
+    fake = install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = _proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
+
+    with pytest.raises(RuntimeError, match="chrome missing"):
+        await transport._ensure_started()
+
+    assert failures == []
+    assert browser.close_count == 1
+    assert fake.stop_count == 1
+
+
+@pytest.mark.asyncio
+async def test_arena_proxy_credential_error_text_is_not_logged(tmp_path, monkeypatch, caplog):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    chromium = FakeChromium()
+    chromium.persistent_error = RuntimeError(
+        "net::ERR_PROXY_CONNECTION_FAILED http://user:secret@proxy.example:3128"
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = _proxied_transport(
+        tmp_path,
+        proxy=(1, dict(PROXY)),
+        failures=[],
+        profile_dir=profile,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="freeproxy.native.arena"):
+        await transport._ensure_started()
+
+    assert "RuntimeError" in caplog.text
+    assert "secret" not in caplog.text
+    assert "user@" not in caplog.text
+    assert "Traceback" not in caplog.text
+    await transport.aclose()
 
 
 @pytest.mark.asyncio
@@ -1310,6 +1353,39 @@ async def test_arena_stream_idle_timeout_invalidates_browser_and_reselects_proxy
     assert chromium.launch_count == 2
     assert selections == []
     await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_direct_stream_stall_keeps_browser(tmp_path, monkeypatch):
+    browsers: list[FakeBrowser] = []
+    chromium = FakeChromium()
+
+    def browser_factory() -> FakeBrowser:
+        browser = FakeBrowser(evaluate_handler=_arena_stalling_stream_handler())
+        browsers.append(browser)
+        return browser
+
+    chromium.browser_factory = browser_factory
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path), timeout_ms=20)
+
+    completion = await transport.open_completion("hello", "model-uuid")
+
+    async def collect() -> None:
+        async for _ in completion.deltas():
+            pass
+
+    with pytest.raises(NativeError) as info:
+        await asyncio.wait_for(collect(), timeout=2)
+
+    assert info.value.code == "upstream_unavailable"
+    assert transport._page is not None
+    assert browsers[0].close_count == 0
+
+    await completion.aclose()
+    assert transport._page is not None
+    await transport.aclose()
+    assert browsers[0].close_count == 1
 
 
 @pytest.mark.asyncio

@@ -438,7 +438,7 @@ async def test_transport_fails_over_to_the_next_proxy() -> None:
         "b.example": FakeTransport(second_handler),
     }
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -466,7 +466,7 @@ async def test_transport_fails_closed_when_all_proxies_fail() -> None:
         "b.example": FakeTransport(_failing_handler),
     }
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -491,7 +491,7 @@ async def test_transport_does_not_retry_after_a_response() -> None:
     )
     second = FakeTransport(_ok_handler)
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return first if endpoint.host == "a.example" else second
 
     pool = _pool(
@@ -521,7 +521,7 @@ async def test_body_failure_after_headers_marks_proxy_unhealthy() -> None:
     fake = FakeTransport(failing_body)
     pool = _pool(
         "http://a.example:8080",
-        transport_factory=lambda endpoint: fake,
+        transport_factory=lambda endpoint, verify: fake,
         failure_threshold=1,
     )
     transport = pool.transport("provider")
@@ -548,7 +548,7 @@ async def test_successful_body_does_not_mark_failure() -> None:
         return httpx.Response(200, stream=httpx.ByteStream(b"hello"), request=request)
 
     fake = FakeTransport(streaming_body)
-    pool = _pool("http://a.example:8080", transport_factory=lambda endpoint: fake)
+    pool = _pool("http://a.example:8080", transport_factory=lambda endpoint, verify: fake)
     transport = pool.transport("provider")
     assert transport is not None
 
@@ -564,6 +564,62 @@ async def test_successful_body_does_not_mark_failure() -> None:
     assert snapshot["healthy"] is True
 
 
+async def test_two_body_failures_at_threshold_two_mark_proxy_unhealthy() -> None:
+    async def failing_body(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=FailingBodyStream(), request=request)
+
+    fake = FakeTransport(failing_body)
+    pool = _pool(
+        "http://a.example:8080",
+        transport_factory=lambda endpoint, verify: fake,
+        failure_threshold=2,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    for _ in range(2):
+        response = await transport.handle_async_request(
+            httpx.Request("GET", "https://upstream.test/v1/chat")
+        )
+        with pytest.raises(httpx.ReadError):
+            await response.aread()
+
+    snapshot = pool.snapshot()[0]
+    assert snapshot["healthy"] is False
+    assert snapshot["failures"] == 2
+    assert snapshot["cooldown_remaining"] == 60.0
+    assert snapshot["last_error"] == "read error"
+    assert pool.select("provider") is None
+
+
+def test_headers_success_keeps_failure_history() -> None:
+    pool = _pool("http://a.example:8080", failure_threshold=2)
+
+    pool.mark_failure(0, "read error")
+    pool.mark_headers_success(0, 12.5)
+
+    snapshot = pool.snapshot()[0]
+    assert snapshot["healthy"] is True
+    assert snapshot["failures"] == 1
+    assert snapshot["last_error"] == "read error"
+    assert snapshot["latency_ms"] == 12.5
+    assert snapshot["cooldown_remaining"] == 0.0
+
+
+def test_body_success_clears_failure_history() -> None:
+    pool = _pool("http://a.example:8080", failure_threshold=2)
+
+    pool.mark_failure(0, "read error")
+    pool.mark_headers_success(0, 12.5)
+    pool.mark_body_success(0)
+
+    snapshot = pool.snapshot()[0]
+    assert snapshot["healthy"] is True
+    assert snapshot["failures"] == 0
+    assert snapshot["last_error"] is None
+    assert snapshot["cooldown_remaining"] == 0.0
+
+
 async def test_body_stream_aclose_without_reading_is_safe() -> None:
     stream = TrackingBodyStream()
 
@@ -571,7 +627,7 @@ async def test_body_stream_aclose_without_reading_is_safe() -> None:
         return httpx.Response(200, stream=stream, request=request)
 
     fake = FakeTransport(streaming_body)
-    pool = _pool("http://a.example:8080", transport_factory=lambda endpoint: fake)
+    pool = _pool("http://a.example:8080", transport_factory=lambda endpoint, verify: fake)
     transport = pool.transport("provider")
     assert transport is not None
 
@@ -596,7 +652,7 @@ async def test_body_stream_aclose_failure_is_recorded_without_raising() -> None:
     fake = FakeTransport(streaming_body)
     pool = _pool(
         "http://a.example:8080",
-        transport_factory=lambda endpoint: fake,
+        transport_factory=lambda endpoint, verify: fake,
         failure_threshold=1,
     )
     transport = pool.transport("provider")
@@ -626,7 +682,7 @@ async def test_streaming_request_body_is_not_replayed() -> None:
     first = FakeTransport(_failing_handler)
     second = FakeTransport(_ok_handler)
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return first if endpoint.host == "a.example" else second
 
     pool = _pool(
@@ -675,7 +731,7 @@ async def test_passive_errors_mark_failure_without_retry(error_factory) -> None:
         "b.example": FakeTransport(other),
     }
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -714,7 +770,7 @@ async def test_http_407_fails_over_to_the_next_proxy() -> None:
         "b.example": FakeTransport(other),
     }
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -756,7 +812,7 @@ async def test_http_407_fails_over_and_replays_post_body() -> None:
         "b.example": FakeTransport(other),
     }
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -795,7 +851,7 @@ async def test_https_connect_proxy_error_fails_over() -> None:
         "b.example": FakeTransport(other),
     }
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -827,7 +883,7 @@ async def test_http_407_everywhere_fails_closed() -> None:
         "b.example": FakeTransport(unauthorized),
     }
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -853,7 +909,7 @@ async def test_http_407_for_streaming_body_fails_closed_without_retry() -> None:
     first = FakeTransport(unauthorized)
     second = FakeTransport(_ok_handler)
 
-    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         return first if endpoint.host == "a.example" else second
 
     pool = _pool(
@@ -880,7 +936,7 @@ async def test_wrapper_aclose_does_not_close_pool_transports() -> None:
     fake = FakeTransport(_ok_handler)
     pool = _pool(
         "http://a.example:8080",
-        transport_factory=lambda endpoint: fake,
+        transport_factory=lambda endpoint, verify: fake,
     )
     transport = pool.transport("provider")
     assert transport is not None
@@ -892,6 +948,102 @@ async def test_wrapper_aclose_does_not_close_pool_transports() -> None:
     assert fake.closed == 0
     await pool.aclose()
     assert fake.closed == 1
+
+
+async def test_transport_passes_verify_to_factory_and_caches_per_variant() -> None:
+    seen: list[tuple[str, bool | str]] = []
+    fake = FakeTransport(_ok_handler)
+
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+        seen.append((endpoint.host, verify))
+        return fake
+
+    pool = _pool("http://a.example:8080", transport_factory=factory)
+    ca_bundle = "/tmp/giga-ca.pem"
+
+    ca_transport = pool.transport("provider", verify=ca_bundle)
+    assert ca_transport is not None
+    await ca_transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+    await ca_transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    default_transport = pool.transport("provider")
+    assert default_transport is not None
+    await default_transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    no_verify_transport = pool.transport("provider", verify=False)
+    assert no_verify_transport is not None
+    await no_verify_transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    assert seen == [
+        ("a.example", ca_bundle),
+        ("a.example", True),
+        ("a.example", False),
+    ]
+
+
+async def test_aclose_closes_every_verify_variant() -> None:
+    transports: dict[bool | str, FakeTransport] = {}
+
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+        transport = FakeTransport(_ok_handler)
+        transports[verify] = transport
+        return transport
+
+    pool = _pool("http://a.example:8080", transport_factory=factory)
+    ca_bundle = "/tmp/giga-ca.pem"
+    for verify in (ca_bundle, True):
+        transport = pool.transport("provider", verify=verify)
+        assert transport is not None
+        await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    await pool.aclose()
+
+    assert set(transports) == {ca_bundle, True}
+    assert all(transport.closed == 1 for transport in transports.values())
+
+
+async def test_pool_timeout_does_not_punish_the_proxy() -> None:
+    async def pool_timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.PoolTimeout("pool exhausted", request=request)
+
+    fake = FakeTransport(pool_timeout)
+    pool = _pool(
+        "http://a.example:8080",
+        transport_factory=lambda endpoint, verify: fake,
+        failure_threshold=1,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    with pytest.raises(httpx.PoolTimeout):
+        await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    snapshot = pool.snapshot()[0]
+    assert snapshot["failures"] == 0
+    assert snapshot["healthy"] is None
+    assert snapshot["last_error"] is None
+
+
+@pytest.mark.parametrize("error_type", [httpx.InvalidURL, ValueError])
+async def test_invalid_transport_factory_fails_closed_without_500(error_type) -> None:
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+        raise error_type("invalid proxy configuration")
+
+    pool = _pool(
+        "http://a.example:8080",
+        transport_factory=factory,
+        failure_threshold=1,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    with pytest.raises(EgressProxyUnavailable):
+        await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    snapshot = pool.snapshot()[0]
+    assert snapshot["healthy"] is False
+    assert snapshot["failures"] == 1
+    assert snapshot["last_error"] == error_type.__name__
 
 
 # --- health checks ----------------------------------------------------------
@@ -993,7 +1145,7 @@ async def test_aclose_closes_transports_once_and_cancels_health_loop() -> None:
     pool = ProxyPool(
         parse_proxy_urls("http://proxy.example:8080"),
         health_probe=probe,
-        transport_factory=lambda endpoint: fake,
+        transport_factory=lambda endpoint, verify: fake,
         health_interval_seconds=3600,
         allow_private=True,
     )

@@ -27,9 +27,10 @@ from .config import (
     ConfigurationError,
     ProxyConfig,
     Settings,
+    env_flag,
+    env_value,
     is_placeholder_key,
     load_proxy_config,
-    parse_env_bool,
     resolve_auth_store_path_layers,
     resolve_giga_env,
 )
@@ -402,21 +403,16 @@ def _egress_payload(
         urls = settings.proxy_urls.get_secret_value()
         allow_private = settings.proxy_allow_private
     else:
-        mode_text = (raw.get("FP_PROXY_MODE") or "").strip()
+        # Raw fallback when Settings failed: pydantic-settings matches these
+        # names case-insensitively, so the raw view must too.
+        mode_text = (env_value(raw, "FP_PROXY_MODE") or "").strip()
         try:
             mode = EgressProxyMode(mode_text) if mode_text else EgressProxyMode.OFF
         except ValueError:
             mode = EgressProxyMode.OFF
             error = "FP_PROXY_MODE must be one of: off, egress, all"
-        urls = raw.get("FP_PROXY_URLS") or ""
-        allow_raw = raw.get("FP_PROXY_ALLOW_PRIVATE")
-        if allow_raw is None:
-            allow_private = False
-        else:
-            try:
-                allow_private = parse_env_bool(allow_raw, name="FP_PROXY_ALLOW_PRIVATE")
-            except ValueError:
-                allow_private = False
+        urls = env_value(raw, "FP_PROXY_URLS") or ""
+        allow_private = env_flag(raw, "FP_PROXY_ALLOW_PRIVATE")
 
     endpoints: list[ProxyEndpoint] = []
     try:

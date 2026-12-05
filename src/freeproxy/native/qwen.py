@@ -27,6 +27,9 @@ from .common import (
     openai_response,
     parse_tool_call,
 )
+from .common import (
+    is_proxy_error as _is_proxy_error,
+)
 
 logger = logging.getLogger("freeproxy.native.qwen")
 
@@ -696,6 +699,11 @@ class QwenBrowserTransport:
         self._request_lock = asyncio.Lock()
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._active_id: str | None = None
+        # Server-side chat created for the in-flight request. Kept here so a
+        # proxy failure can delete it before the page/browser is closed, when
+        # ``finish_request`` can no longer reach the page.
+        self._active_chat_id: str | None = None
+        self._active_headers: dict[str, str] = {}
         self._closed = False
         self._verification_paused = False
         # Per-page discovery cache. A ``None`` result is cached too, for the
@@ -849,6 +857,9 @@ class QwenBrowserTransport:
         self._browser = None
         self._playwright = None
         self._proxy_index = None
+        # The page is gone, so a server-side chat can no longer be deleted.
+        self._active_chat_id = None
+        self._active_headers = {}
         self._invalidate_models_cache()
         if context is not None:
             with contextlib.suppress(Exception):
@@ -896,10 +907,24 @@ class QwenBrowserTransport:
 
         The next request calls ``_ensure_started`` again, so it performs a new
         proxy selection instead of reusing a page whose proxy path is gone.
+        Direct mode (no proxy index) is a no-op: a local browser/WAF/stall
+        failure must not close a healthy page or punish the pool.
         """
         index = self._proxy_index
-        if index is not None:
-            self._mark_proxy_failure(index, reason)
+        if index is None:
+            return
+        chat_id = self._active_chat_id
+        headers = self._active_headers
+        if chat_id and headers and self._page is not None:
+            # Delete the server-side chat while the page can still send the
+            # request; ``finish_request`` runs after the browser is gone.
+            await self._bounded_cleanup(
+                self._delete_chat(chat_id, headers),
+                "chat delete",
+            )
+        self._active_chat_id = None
+        self._active_headers = {}
+        self._mark_proxy_failure(index, reason)
         await self._close_browser()
 
     async def _ensure_started(self) -> None:
@@ -1000,11 +1025,15 @@ class QwenBrowserTransport:
                         self._page = page
                         self._invalidate_models_cache()
                         return
-                    except Exception:
+                    except Exception as exc:
+                        # Do not log exc_info here: Chromium's error text and
+                        # the nearby context_options can contain proxy
+                        # credentials. Only the type is safe.
                         logger.warning(
-                            "Qwen: persistent profile %s is unusable; using an isolated context",
+                            "Qwen: persistent profile %s is unusable (%s); "
+                            "using an isolated context",
                             self.profile_dir,
-                            exc_info=True,
+                            type(exc).__name__,
                         )
                         await self._close_context()
 
@@ -1046,7 +1075,11 @@ class QwenBrowserTransport:
                 await page.expose_function("__fp_qwen_emit", self._emit)
                 self._page = page
             except BaseException as exc:
-                if proxy_index is not None and not isinstance(exc, asyncio.CancelledError):
+                if (
+                    proxy_index is not None
+                    and not isinstance(exc, asyncio.CancelledError)
+                    and _is_proxy_error(exc)
+                ):
                     self._mark_proxy_failure(proxy_index, type(exc).__name__)
                 self._invalidate_models_cache()
                 await self._close_browser()
@@ -1351,6 +1384,10 @@ class QwenBrowserTransport:
                 raise
             headers = self._headers(token, auth)
             chat_id = await self._create_chat(model, headers, "OpenAI request")
+            # Remember the server-side chat before any step that can fail:
+            # proxy invalidation must delete it while the page still exists.
+            self._active_chat_id = chat_id
+            self._active_headers = dict(headers)
             payload = build_chat_payload(prompt, model, chat_id)
             request_id = uuid.uuid4().hex
             page = self._page
@@ -1446,13 +1483,17 @@ class QwenBrowserTransport:
                 try:
                     # A chat created before the failed start would otherwise
                     # leak server-side; delete it while the slot is still ours,
-                    # bounded so a wedged page cannot hang the error path. No
-                    # chat id means ``_create_chat`` itself failed, so there is
-                    # nothing to delete.
-                    if chat_id is not None:
-                        delete_headers = {**headers, "X-Request-Id": str(uuid.uuid4())}
+                    # bounded so a wedged page cannot hang the error path. If a
+                    # proxy invalidation already closed the browser it has
+                    # cleared these fields and performed the delete itself.
+                    if self._active_chat_id is not None:
+                        delete_headers = {
+                            **self._active_headers,
+                            "X-Request-Id": str(uuid.uuid4()),
+                        }
                         await self._bounded_cleanup(
-                            self._delete_chat(chat_id, delete_headers), "chat delete"
+                            self._delete_chat(self._active_chat_id, delete_headers),
+                            "chat delete",
                         )
                 finally:
                     # A second cancellation can land inside the bounded delete
@@ -1460,6 +1501,8 @@ class QwenBrowserTransport:
                     # clear state and release the slot before awaiting the
                     # response-handle cleanup, so a cancelled request cannot
                     # leave the transport locked.
+                    self._active_chat_id = None
+                    self._active_headers = {}
                     self._queue = None
                     self._active_id = None
                     if self._request_lock.locked():
@@ -1537,6 +1580,9 @@ class QwenBrowserTransport:
                 headers = self._headers(str(token), auth if isinstance(auth, dict) else {})
                 await self._bounded_cleanup(self._delete_chat(chat_id, headers), "chat delete")
         finally:
+            if owned or self._active_chat_id == chat_id:
+                self._active_chat_id = None
+                self._active_headers = {}
             # Only release the slot we still own; a stalled request may have
             # freed it already and a newer request may hold it now.
             if owned and self._request_lock.locked():
