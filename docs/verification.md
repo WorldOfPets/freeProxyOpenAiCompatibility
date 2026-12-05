@@ -281,9 +281,13 @@ Audit пишется в общий structured log через logger `freeproxy.a
   captcha/WAF объективной проверки нет, истина — следующий upstream-запрос.
 - `prepare`/`complete`/`cancel` — admin-only. Путь профиля возвращается только
   в admin-ответе и никогда — в клиентской ошибке. CLI принимает `store_path` и
-  `profile_dir` из admin-ответа только если они находятся внутри настроенных
+  `profile_dir` из admin-ответа только если они строго вложены в настроенные
   `secrets/`/`FP_AUTH_STORE_PATH`/`FP_AUTH_BROWSER_DIR`; иначе пути игнорируются
   и используются безопасные значения из локального `AuthPaths`.
+- Путь к исполняемому файлу Chrome **не** передаётся из admin-ответа: CLI всегда
+  берёт его локально из `FP_AUTH_CHROME_PATH`/`CHROME_PATH`. `browser_channel`
+  принимается только как `chrome`/`chromium`, `timeout_seconds` — только целое
+  `30..3600`; остальные значения игнорируются.
 - Профиль Qwen/Arena блокируется на время верификации: активный запрос должен
   завершиться, иначе `prepare` вернёт `503 provider_unavailable` с просьбой
   повторить позже.

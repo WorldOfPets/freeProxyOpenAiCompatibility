@@ -20,7 +20,12 @@ from .conftest import completion, gateway, make_provider, make_settings, sse_res
 ADMIN_HEADERS = {"X-Admin-Key": "admin-key-0123456789abcdef"}
 
 
-def _config(*, glm_verification: bool = True, alias: list[str] | None = None) -> ProxyConfig:
+def _config(
+    *,
+    glm_verification: bool = True,
+    qwen_verification: bool = False,
+    alias: list[str] | None = None,
+) -> ProxyConfig:
     return ProxyConfig(
         providers=[
             make_provider(
@@ -39,6 +44,7 @@ def _config(*, glm_verification: bool = True, alias: list[str] | None = None) ->
                 models=["qwen3.7-max"],
                 default_model="qwen3.7-max",
                 auth_mode="none",
+                verification=qwen_verification,
             ),
         ],
         aliases={"auto": alias or ["glm/glm-4.7", "qwen/qwen3.7-max"]},
@@ -1293,5 +1299,48 @@ async def test_verify_retry_429_returns_rate_limit_not_503(auth_headers):
         assert response.headers["retry-after"] == "7"
         assert response.json()["error"]["code"] == "rate_limit_exceeded"
         assert app.state.runtimes["glm"].active_requests == 0
+        assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.client_limiter._active == {}
+
+
+@pytest.mark.asyncio
+async def test_verify_retry_state_is_per_target(auth_headers):
+    counts: dict[str, int] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        counts[host] = counts.get(host, 0) + 1
+        if host == "glm.test":
+            if counts[host] == 1:
+                return _verification_error()
+            return httpx.Response(
+                429,
+                json={"error": {"message": "slow down", "code": "rate_limited"}},
+                headers={"Retry-After": "7"},
+            )
+        if counts[host] == 1:
+            return _verification_error()
+        return httpx.Response(500, json={"error": {"message": "boom"}})
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, _config(qwen_verification=True), handler) as (app, client):
+        pending = asyncio.create_task(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        )
+        glm_session = await _wait_for_session(app, provider="glm")
+        await _admin_post(client, f"/admin/verifications/{glm_session.id}/complete")
+        qwen_session = await _wait_for_session(app, provider="qwen")
+        await _admin_post(client, f"/admin/verifications/{qwen_session.id}/complete")
+
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "provider_unavailable"
+        assert app.state.runtimes["glm"].active_requests == 0
+        assert app.state.runtimes["qwen"].active_requests == 0
         assert app.state.proxy._global_semaphore._value == 1
         assert app.state.client_limiter._active == {}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -370,3 +371,19 @@ def test_lock_refuses_precreated_symlink(tmp_path: Path) -> None:
         store.upsert("glm", {"token": "glm-token"})
 
     assert victim.read_text(encoding="utf-8") == "untouched"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlinks are POSIX-tested here")
+def test_lock_refuses_symlink_ancestor(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    linked = tmp_path / "linked"
+    try:
+        linked.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are unavailable on this platform")
+
+    store = TokenStore(linked / "nested" / "tokens.json")
+    with pytest.raises(AuthStoreError, match="symlink"):
+        store.upsert("glm", {"token": "glm-token"})
+    assert not (real / "nested").exists()

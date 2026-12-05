@@ -44,6 +44,9 @@ def _session_payload(session: VerificationSession) -> dict[str, Any]:
 
 def _prepare_payload(session: VerificationSession, profile: dict[str, Any]) -> dict[str, Any]:
     instruction = instructions_for(session)
+    # The CLI must never receive a path to an executable. Chrome is always
+    # resolved locally from FP_AUTH_CHROME_PATH/CHROME_PATH.
+    safe_profile = {key: value for key, value in profile.items() if key != "chrome_path"}
     payload = {
         "session": _session_payload(session),
         "provider": session.provider,
@@ -51,17 +54,16 @@ def _prepare_payload(session: VerificationSession, profile: dict[str, Any]) -> d
         "action": session.action.value,
         "status": session.status.value,
         "expires_at": session.to_dict()["expires_at"],
-        "browser_channel": profile.get("browser_channel"),
-        "chrome_path": profile.get("chrome_path"),
-        "timeout_seconds": profile.get("timeout_seconds"),
+        "browser_channel": safe_profile.get("browser_channel"),
+        "timeout_seconds": safe_profile.get("timeout_seconds"),
         "instructions": instruction,
         "instruction": instruction,
-        "profile": profile,
+        "profile": safe_profile,
     }
     # Flat aliases are convenient for the CLI and keep backward compatibility
     # with scripts that do not read the nested `profile` object.
-    payload["profile_dir"] = profile.get("profile_dir")
-    payload["store_path"] = profile.get("store_path")
+    payload["profile_dir"] = safe_profile.get("profile_dir")
+    payload["store_path"] = safe_profile.get("store_path")
     return payload
 
 
@@ -293,6 +295,11 @@ async def prepare_verification(request: Request, session_id: str) -> dict[str, A
             with suppress(Exception):
                 await runtime.resume_profile()
         raise VerificationConflict(str(exc)) from None
+    except BaseException:
+        if released and runtime is not None:
+            with suppress(Exception):
+                await runtime.resume_profile()
+        raise
     if released and session.status is VerificationStatus.COMPLETED and runtime is not None:
         with suppress(Exception):
             await runtime.resume_profile()

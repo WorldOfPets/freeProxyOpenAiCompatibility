@@ -17,6 +17,14 @@ _PROVIDERS = ("deepseek", "qwen", "glm", "arena")
 _ARENA_COOKIE_PREFIX = "arena-auth-prod-v1"
 
 
+def _first_link_like(path: Path) -> Path | None:
+    """Return the first link-like component of *path*, including ancestors."""
+    for candidate in (path, *path.parents):
+        if is_link_like(candidate):
+            return candidate
+    return None
+
+
 @contextmanager
 def _cross_process_lock(path: Path) -> Iterator[None]:
     """Best-effort advisory lock around a read-modify-write of the store.
@@ -26,14 +34,13 @@ def _cross_process_lock(path: Path) -> Iterator[None]:
     file lives next to the store and is created with ``0600``.
     """
     lock_path = path.with_name(path.name + ".lock")
-    if is_link_like(path.parent):
-        raise AuthStoreError(f"refusing to lock {path}: {path.parent} is a symlink or junction")
+    linked = _first_link_like(lock_path)
+    if linked is not None:
+        raise AuthStoreError(f"refusing to lock {path}: {linked} is a symlink or junction")
     parent_existed = path.parent.exists()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if not parent_existed or is_secrets_root(lock_path.parent):
         chmod_no_follow(lock_path.parent, 0o700)
-    if is_link_like(lock_path):
-        raise AuthStoreError(f"refusing to lock {path}: {lock_path} is a symlink or junction")
 
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     try:

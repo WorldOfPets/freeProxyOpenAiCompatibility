@@ -432,7 +432,6 @@ class ProxyService:
         global_owned = True
         failures: list[dict[str, Any]] = []
         retry_afters: list[int] = []
-        verification_retry_state: dict[str, Any] = {}
         had_rate_limit = False
         had_other_failure = False
         try:
@@ -550,6 +549,7 @@ class ProxyService:
                                 if global_owned:
                                     self._release_global()
                                     global_owned = False
+                                verification_retry_state: dict[str, Any] = {}
                                 response, slot, global_owned = await self._handle_verification(
                                     request=request,
                                     target=target,
@@ -814,6 +814,8 @@ class ProxyService:
                     self.verification.note_fallback(session, request_id=request_id)
                     return None, None, False
                 raise self._verification_error(session)
+            elif result.outcome is WaitOutcome.OVERLOADED:
+                raise ProviderBusy(runtime.id, retry_after=2)
             else:
                 if session.is_terminal:
                     runtime.clear_verification()

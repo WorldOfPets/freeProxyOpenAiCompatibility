@@ -23,6 +23,7 @@ from .models import (
 audit_logger = logging.getLogger("freeproxy.audit")
 
 _POLL_SECONDS = 0.2
+_MAX_WAITERS = 1000
 
 
 class WaitOutcome(StrEnum):
@@ -32,6 +33,7 @@ class WaitOutcome(StrEnum):
     CANCELLED = "cancelled"
     EXPIRED = "expired"
     FAILED = "failed"
+    OVERLOADED = "overloaded"
 
 
 class VerificationNotFound(KeyError):
@@ -224,6 +226,8 @@ class VerificationBroker:
             if session.status is VerificationStatus.EXPIRED or session.is_expired(self._clock()):
                 self._expire_locked(session)
                 return VerificationWaitResult(WaitOutcome.EXPIRED, session)
+            if session.waiters >= _MAX_WAITERS:
+                return VerificationWaitResult(WaitOutcome.OVERLOADED, session)
             event = self._events.setdefault(session.id, asyncio.Event())
             session.waiters += 1
 

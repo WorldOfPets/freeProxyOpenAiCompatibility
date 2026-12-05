@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from freeproxy.auth.paths import AuthPaths
@@ -69,6 +71,8 @@ async def test_list_get_prepare_complete_and_cancel(tmp_path, auth_headers):
         assert prepared_body["profile"]["store_path"] == str(tmp_path / "tokens.json")
         assert prepared_body["instructions"]
         assert "browser_channel" in prepared_body
+        assert "chrome_path" not in prepared_body
+        assert "chrome_path" not in prepared_body["profile"]
 
         completed = await client.post(
             f"/admin/verifications/{session.id}/complete", headers=ADMIN_HEADERS
@@ -346,3 +350,37 @@ def test_glm_zai_token_passes_auth_validation(tmp_path):
     ok, detail = validate_refreshed_credentials("glm", store.path)
     assert ok is True
     assert detail == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), asyncio.CancelledError()])
+async def test_prepare_base_exception_after_release_resumes_profile(
+    tmp_path, auth_headers, monkeypatch, error
+):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    class Controller:
+        def __init__(self) -> None:
+            self.released = 0
+            self.resumed = 0
+
+        async def release_profile(self) -> None:
+            self.released += 1
+
+        async def resume_profile(self) -> None:
+            self.resumed += 1
+
+    async with gateway(make_settings(), _config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: AuthPaths(store=tmp_path / "tokens.json")
+        controller = Controller()
+        app.state.runtimes["glm"].profile_controller = controller
+        session = await _make_session(app)
+
+        async def fail_prepare(session_id: str, *, actor: str = "cli"):
+            raise error
+
+        monkeypatch.setattr(app.state.verification_broker, "prepare", fail_prepare)
+        with pytest.raises(type(error)):
+            await client.post(f"/admin/verifications/{session.id}/prepare", headers=ADMIN_HEADERS)
+        assert (controller.released, controller.resumed) == (1, 1)

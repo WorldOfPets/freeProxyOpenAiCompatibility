@@ -337,3 +337,26 @@ async def test_waiter_rereads_replaced_event_after_new_attempt():
     await broker.complete(session.id)
     result = await asyncio.wait_for(waiter, timeout=2)
     assert result.outcome is WaitOutcome.COMPLETED
+
+
+async def test_waiters_are_bounded(monkeypatch):
+    import freeproxy.verification.broker as broker_module
+
+    monkeypatch.setattr(broker_module, "_MAX_WAITERS", 1)
+    broker = make_broker()
+    session = await broker.request(provider="glm", signal=CAPTCHA)
+    first = asyncio.create_task(broker.wait(session.id, 1.0))
+    deadline = asyncio.get_running_loop().time() + 2
+    while asyncio.get_running_loop().time() < deadline:
+        if (await broker.get(session.id)).waiters == 1:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("first waiter was not registered")
+
+    second = await broker.wait(session.id, 0.1)
+    assert second.outcome is WaitOutcome.OVERLOADED
+    assert (await broker.get(session.id)).waiters == 1
+
+    await broker.complete(session.id)
+    assert (await asyncio.wait_for(first, timeout=2)).outcome is WaitOutcome.COMPLETED

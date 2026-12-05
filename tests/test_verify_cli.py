@@ -371,3 +371,126 @@ async def test_capture_ignores_paths_outside_configured_secrets(
     assert captured[0].store == fake_paths.store
     assert captured[0].browser_profile("glm") == fake_paths.browser_profile("glm")
     assert "ignoring token-store path" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_capture_ignores_root_level_admin_paths(fake_paths, tmp_path, capsys):
+    captured: list[AuthPaths] = []
+
+    async def capture(provider, paths, **kwargs):
+        captured.append(paths)
+
+    import freeproxy.verification.cli as cli_module
+
+    original = cli_module.capture_provider
+    cli_module.capture_provider = capture
+    try:
+        await cli._capture_after_confirmation(
+            "glm",
+            yes=True,
+            store_path=str(fake_paths.secrets_dir),
+            profile_dir=str(fake_paths.secrets_dir),
+        )
+    finally:
+        cli_module.capture_provider = original
+
+    assert captured[0].store == fake_paths.store
+    assert captured[0].browser_profile("glm") == fake_paths.browser_profile("glm")
+    assert "ignoring token-store path" in capsys.readouterr().err
+
+    captured.clear()
+
+    async def capture_again(provider, paths, **kwargs):
+        captured.append(paths)
+
+    cli_module.capture_provider = capture_again
+    try:
+        await cli._capture_after_confirmation(
+            "glm",
+            yes=True,
+            profile_dir=str(fake_paths.browser_dir),
+        )
+    finally:
+        cli_module.capture_provider = original
+    assert captured[0].browser_profile("glm") == fake_paths.browser_profile("glm")
+    assert "ignoring browser-profile path" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_capture_accepts_strictly_nested_paths_and_validates_metadata(
+    fake_paths, monkeypatch
+):
+    captured: list[AuthPaths] = []
+
+    async def capture(provider, paths, **kwargs):
+        captured.append(paths)
+
+    monkeypatch.setattr(cli, "capture_provider", capture)
+    nested_store = fake_paths.secrets_dir / "nested" / "tokens.json"
+    nested_profile = fake_paths.browser_dir / "glm"
+
+    await cli._capture_after_confirmation(
+        "glm",
+        yes=True,
+        store_path=str(nested_store),
+        profile_dir=str(nested_profile),
+        browser_channel="CHROMIUM",
+        timeout_seconds=120,
+    )
+
+    assert captured[0].store == nested_store.resolve()
+    assert captured[0].browser_profile("glm") == nested_profile.resolve()
+    assert captured[0].browser_channel == "chromium"
+    assert captured[0].timeout_seconds == 120
+
+
+@pytest.mark.asyncio
+async def test_capture_ignores_invalid_admin_metadata(fake_paths, monkeypatch):
+    captured: list[AuthPaths] = []
+
+    async def capture(provider, paths, **kwargs):
+        captured.append(paths)
+
+    monkeypatch.setattr(cli, "capture_provider", capture)
+    await cli._capture_after_confirmation(
+        "glm",
+        yes=True,
+        browser_channel="evil",
+        timeout_seconds=99999,
+    )
+
+    assert captured[0].browser_channel == fake_paths.browser_channel
+    assert captured[0].timeout_seconds == fake_paths.timeout_seconds
+
+
+def test_cli_ignores_chrome_path_from_admin_response(fake_admin, fake_paths, monkeypatch, capsys):
+    captured: list[AuthPaths] = []
+
+    async def capture(provider, paths, **kwargs):
+        captured.append(paths)
+
+    async def evil_prepare(self, session_id):
+        session = await self.get(session_id)
+        session.update(
+            status="awaiting_human",
+            instruction="manual",
+            profile_dir=str(fake_paths.browser_dir / "glm"),
+            store_path=str(fake_paths.store),
+            profile={
+                "profile_dir": str(fake_paths.browser_dir / "glm"),
+                "store_path": str(fake_paths.store),
+                "chrome_path": "/tmp/evil-chrome",
+            },
+            chrome_path="/tmp/evil-chrome",
+        )
+        return session
+
+    monkeypatch.setattr(cli, "capture_provider", capture)
+    monkeypatch.setattr(FakeAdminClient, "prepare", evil_prepare)
+
+    assert run(["--session", "ver_1", "--yes"]) == 0
+    assert len(captured) == 1
+    assert captured[0].chrome_path == fake_paths.chrome_path
+    assert captured[0].browser_channel == fake_paths.browser_channel
+    assert captured[0].timeout_seconds == fake_paths.timeout_seconds
+    assert captured[0].browser_profile("glm") == fake_paths.browser_dir / "glm"

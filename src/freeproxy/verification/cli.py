@@ -229,7 +229,7 @@ async def _cancel_quietly(client: AdminClient, session_id: str) -> None:
 
 
 def _resolve_within_roots(value: str | Path, roots: tuple[Path, ...]) -> Path | None:
-    """Resolve *value* only when it stays inside one of the allowed roots."""
+    """Resolve *value* only when it is strictly inside one of the allowed roots."""
     try:
         candidate = Path(value).expanduser().resolve()
     except (OSError, RuntimeError, ValueError):
@@ -239,9 +239,40 @@ def _resolve_within_roots(value: str | Path, roots: tuple[Path, ...]) -> Path | 
             resolved_root = root.expanduser().resolve()
         except (OSError, RuntimeError, ValueError):
             continue
-        if candidate == resolved_root or candidate.is_relative_to(resolved_root):
+        if candidate != resolved_root and candidate.is_relative_to(resolved_root):
             return candidate
     return None
+
+
+def _browser_dir_from_profile(
+    profile: Path,
+    paths: AuthPaths,
+) -> Path | None:
+    """Derive browser_dir without escaping the configured roots."""
+    browser_dir = profile.parent
+    try:
+        secrets = paths.secrets_dir.expanduser().resolve()
+        configured_browser = paths.browser_dir.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if browser_dir == configured_browser:
+        return browser_dir
+    if browser_dir != secrets and browser_dir.is_relative_to(secrets):
+        return browser_dir
+    return None
+
+
+def _normalise_browser_channel(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    channel = value.strip().lower()
+    return channel if channel in {"chrome", "chromium"} else None
+
+
+def _normalise_timeout(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 30 <= value <= 3600 else None
 
 
 async def _capture_after_confirmation(
@@ -250,9 +281,8 @@ async def _capture_after_confirmation(
     yes: bool,
     store_path: str | None = None,
     profile_dir: str | None = None,
-    browser_channel: str | None = None,
-    chrome_path: str | None = None,
-    timeout_seconds: int | None = None,
+    browser_channel: object = None,
+    timeout_seconds: object = None,
 ) -> None:
     paths = await asyncio.to_thread(AuthPaths.from_env)
     updates: dict[str, Any] = {}
@@ -281,13 +311,21 @@ async def _capture_after_confirmation(
                 file=sys.stderr,
             )
         else:
-            updates["browser_dir"] = safe_profile.parent
-    if browser_channel:
-        updates["browser_channel"] = browser_channel
-    if chrome_path:
-        updates["chrome_path"] = chrome_path
-    if timeout_seconds:
-        updates["timeout_seconds"] = timeout_seconds
+            derived = _browser_dir_from_profile(safe_profile, paths)
+            if derived is None:
+                print(
+                    "WARNING: ignoring browser-profile path from the admin response: "
+                    "its parent directory escapes the configured roots.",
+                    file=sys.stderr,
+                )
+            else:
+                updates["browser_dir"] = derived
+    channel = _normalise_browser_channel(browser_channel)
+    if channel:
+        updates["browser_channel"] = channel
+    timeout = _normalise_timeout(timeout_seconds)
+    if timeout:
+        updates["timeout_seconds"] = timeout
     if updates:
         paths = replace(paths, **updates)
 
@@ -452,7 +490,6 @@ async def _handle_session(
                     store_path=store_path,
                     profile_dir=profile_dir,
                     browser_channel=prepared.get("browser_channel"),
-                    chrome_path=prepared.get("chrome_path"),
                     timeout_seconds=prepared.get("timeout_seconds"),
                 )
             except AuthCaptureError as exc:

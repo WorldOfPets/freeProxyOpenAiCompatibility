@@ -770,7 +770,6 @@ async def test_arena_models_endpoint(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_arena_launch_args_disable_env_proxy(tmp_path, monkeypatch):
     chromium = FakeChromium()
     install_playwright(monkeypatch, chromium)
