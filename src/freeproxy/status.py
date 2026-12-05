@@ -9,7 +9,6 @@ only paths, presence flags, lengths, counts and HTTP status codes.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import ssl
 import sys
@@ -23,6 +22,7 @@ from dotenv import dotenv_values
 from pydantic import ValidationError
 
 from .auth.store import AuthStoreError, TokenStore
+from .cli_io import json_dumps, make_output_robust
 from .config import (
     ConfigurationError,
     ProxyConfig,
@@ -836,6 +836,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    make_output_robust()
     args = build_parser().parse_args(argv)
 
     data = collect(
@@ -844,7 +845,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print(json_dumps(data, indent=2))
     else:
         print(render(data, color=_supports_color(sys.stdout)))
 

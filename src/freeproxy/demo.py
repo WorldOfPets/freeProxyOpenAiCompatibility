@@ -18,6 +18,7 @@ from contextlib import suppress
 from pathlib import Path
 from types import MappingProxyType
 
+from .cli_io import make_output_robust
 from .config import _load_env, env_flag, env_value
 from .errors import ConfigurationError
 from .opencode import CONFIG_NAME
@@ -209,6 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     """Start the demo gateway and return its exit code (or 1/130 on failure)."""
+    make_output_robust()
     root: Path | None = None
     try:
         root = _checkout_root()

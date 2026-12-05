@@ -45,6 +45,7 @@ from dotenv import dotenv_values
 from . import opencode, state
 from .ca import CAError, resolve_install_dir
 from .ca import install as install_ca
+from .cli_io import make_output_robust
 from .config import ConfigurationError, is_placeholder_key, load_proxy_config
 from .doctor import ERROR, Finding, render, run_checks
 from .tty import can_launch_tui
@@ -1107,6 +1108,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    make_output_robust()
     args = build_parser().parse_args(argv)
     try:
         _run(args)

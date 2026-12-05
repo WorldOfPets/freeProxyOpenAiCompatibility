@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TextIO
 
 from . import state
+from .cli_io import make_output_robust
 
 DEFAULT_LINES = 100
 FOLLOW_INTERVAL_SECONDS = 0.2
@@ -170,6 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    make_output_robust()
     args = build_parser().parse_args(argv)
     try:
         return _run(args)

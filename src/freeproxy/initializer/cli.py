@@ -17,6 +17,7 @@ from collections.abc import Sequence
 import httpx
 
 from .. import __version__
+from ..cli_io import make_output_robust
 from .errors import InitializerError, WizardCancelled
 from .ui import Console
 from .wizard import run_check, run_setup
@@ -69,6 +70,7 @@ def main(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
+    make_output_robust()
     parser = build_parser()
     args = parser.parse_args(argv)
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 
+from ..cli_io import make_output_robust
 from .agents import AGENTS, AGENTS_BY_NAME, AgentSpec
 from .agents.base import ApplyResult, SetupContext
 from .verify import VerifyResult, verify_gateway
@@ -139,6 +140,7 @@ def main(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
+    make_output_robust()
     parser = build_parser()
     args = parser.parse_args(argv)
 

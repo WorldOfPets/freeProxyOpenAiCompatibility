@@ -6,6 +6,8 @@ import sys
 from datetime import UTC, datetime
 from typing import Any
 
+from .cli_io import make_output_robust
+
 _EXTRA_FIELDS = (
     "request_id",
     "client",
@@ -53,6 +55,8 @@ class TextFormatter(logging.Formatter):
 
 
 def configure_logging(level: str = "INFO", log_format: str = "json") -> None:
+    # Log messages may contain non-ASCII text (provider names, paths, prompts).
+    make_output_robust()
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter() if log_format == "json" else TextFormatter())
     root = logging.getLogger()
