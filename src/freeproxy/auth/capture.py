@@ -22,7 +22,7 @@ from playwright.async_api import Error as PlaywrightError
 
 from ..cli_io import make_output_robust
 from .paths import AuthPaths
-from .store import decode_jwt_expiry
+from .store import decode_jwt_expiry, has_arena_cookie_list
 
 _DEEPSEEK_WASM = "https://fe-static.deepseek.com/chat/static/sha3_wasm_bg.7b9ca65ddd.wasm"
 
@@ -40,6 +40,7 @@ class ProviderSpec:
     cookie_domains: tuple[str, ...]
     token_keys: tuple[str, ...]
     grace_seconds: float
+    token_required: bool = True
 
 
 SPECS: dict[str, ProviderSpec] = {
@@ -78,6 +79,19 @@ SPECS: dict[str, ProviderSpec] = {
         cookie_domains=("z.ai",),
         token_keys=("token", "auth_token", "access_token", "accessToken"),
         grace_seconds=2.0,
+    ),
+    "arena": ProviderSpec(
+        provider="arena",
+        name="Arena.ai",
+        url="https://arena.ai/?mode=direct",
+        instructions=(
+            "Войдите в Arena.ai, пройдите Cloudflare/reCAPTCHA вручную и отправьте "
+            "тестовое сообщение. Нужны cookies сессии arena-auth-prod-v1.0/.1."
+        ),
+        cookie_domains=("arena.ai",),
+        token_keys=(),
+        grace_seconds=3.0,
+        token_required=False,
     ),
 }
 
@@ -202,10 +216,14 @@ def _clean_headers(headers: dict[str, str], spec: ProviderSpec) -> dict[str, str
     return cleaned
 
 
-def _find_browser(channel: str) -> str | None:
-    override = os.environ.get("FP_AUTH_CHROME_PATH") or os.environ.get("CHROME_PATH")
-    if override and Path(override).exists():
-        return override
+def _find_browser(channel: str, override: str | None = None) -> str | None:
+    for candidate in (
+        (override or "").strip(),
+        (os.environ.get("FP_AUTH_CHROME_PATH") or "").strip(),
+        (os.environ.get("CHROME_PATH") or "").strip(),
+    ):
+        if candidate and Path(candidate).exists():
+            return candidate
 
     if sys.platform == "win32":
         candidates = [
@@ -216,11 +234,16 @@ def _find_browser(channel: str) -> str | None:
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         ]
     elif sys.platform == "darwin":
-        candidates = [
+        chrome_compatible = [
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
         ]
+        chromium = ["/Applications/Chromium.app/Contents/MacOS/Chromium"]
+        candidates = (
+            chromium + chrome_compatible
+            if channel.lower() == "chromium"
+            else chrome_compatible + chromium
+        )
     else:
         candidates = []
     for candidate in candidates:
@@ -332,6 +355,10 @@ async def capture(
 
     print(f"\n[{spec.name}] Открываю браузер: {spec.url}")
     print(f"[{spec.name}] {spec.instructions}")
+    if paths.playwright_browsers_path:
+        # `.env` is not exported into the process environment, but Playwright
+        # reads the cache location from it when the driver starts.
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = paths.playwright_browsers_path
     if confirm is not None:
         print(
             f"[{spec.name}] После входа и тестового сообщения вернитесь в терминал "
@@ -372,7 +399,7 @@ async def capture(
                         f"{spec.name}: не удалось подключиться к CDP {cdp_url}: {exc}"
                     ) from exc
             elif not headless:
-                chrome_path = _find_browser(paths.browser_channel)
+                chrome_path = _find_browser(paths.browser_channel, paths.chrome_path)
                 if chrome_path:
                     port = _free_port()
                     print(f"[{spec.name}] Запускаю обычный Chrome: {chrome_path}")
@@ -405,7 +432,7 @@ async def capture(
 
             if context is None:
                 fallback_channel = paths.browser_channel
-                if _find_browser(paths.browser_channel) is None:
+                if _find_browser(paths.browser_channel, paths.chrome_path) is None:
                     fallback_channel = ""
                 channel = (
                     None
@@ -455,6 +482,30 @@ async def capture(
                 if confirm is not None:
                     await confirm()
                     print(f"[{spec.name}] Подтверждение получено; проверяю токен...")
+
+                if not spec.token_required:
+                    deadline = time.monotonic() + paths.timeout_seconds
+                    last_notice = 0.0
+                    while time.monotonic() < deadline:
+                        _active_page(context)
+                        try:
+                            state = await _read_context(context, spec)
+                        except PlaywrightError:
+                            await asyncio.sleep(1)
+                            continue
+                        cookies = state.get("cookies") or []
+                        if has_arena_cookie_list(cookies):
+                            print(f"[{spec.name}] Cookies Arena найдены.")
+                            return {"token": "", "cookies": cookies, "expires_at": None}
+                        now = time.monotonic()
+                        if now - last_notice > 15:
+                            print(f"[{spec.name}] Жду cookies Arena после входа...")
+                            last_notice = now
+                        await asyncio.sleep(1)
+                    raise AuthCaptureError(
+                        f"{spec.name}: cookies arena-auth-prod-v1 не появились за "
+                        f"{paths.timeout_seconds} секунд. Проверьте вход в браузере."
+                    )
 
                 deadline = time.monotonic() + paths.timeout_seconds
                 last_notice = 0.0

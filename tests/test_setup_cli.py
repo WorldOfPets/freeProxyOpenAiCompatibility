@@ -64,13 +64,21 @@ def test_opencode_create_if_absent(home: Path, capsys: pytest.CaptureFixture[str
     assert "FREEPROXY_API_KEY" in text
     config = json.loads(_jsonc_body(text))
     assert config["model"] == "freeproxy/auto"
-    assert set(config["providers"]["freeproxy"]["models"]) == {
+    models = config["providers"]["freeproxy"]["models"]
+    assert set(models) == {
         "auto",
         "fast",
         "coding",
         "reasoning",
         "vision",
+        "arena-ai",
     }
+    assert models["auto"]["name"] == "Auto (GLM → Qwen → DeepSeek → Arena)"
+    assert models["fast"]["name"] == "Fast (GLM Flash → Qwen Plus → DeepSeek → Arena)"
+    assert models["coding"]["name"] == "Coding (Qwen Plus → GLM → DeepSeek → Arena)"
+    assert models["arena-ai"]["name"] == ("Arena AI (opt-in; enable Arena in providers.local.json)")
+    assert models["arena-ai"]["modelID"] == "arena-ai"
+    assert models["arena-ai"]["capabilities"]["tools"] is False
     assert "created" in capsys.readouterr().out
 
 

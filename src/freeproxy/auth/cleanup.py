@@ -29,9 +29,9 @@ from .fslinks import is_link_like as _is_link_like
 from .paths import AuthPaths
 from .store import AuthStoreError, TokenStore
 
-PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek", "giga")
+PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek", "arena", "giga")
 ALL_PROVIDERS = "all"
-STORE_PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek")
+STORE_PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek", "arena")
 GIGA_ENV_KEYS: tuple[str, ...] = (
     "GIGA_AUTH_KEY",
     "GIGA_CLIENT_ID",

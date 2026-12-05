@@ -12,6 +12,37 @@ from .fslinks import chmod_no_follow, is_link_like
 from .paths import is_secrets_root
 
 _STORE_VERSION = 1
+_PROVIDERS = ("deepseek", "qwen", "glm", "arena")
+_ARENA_COOKIE_PREFIX = "arena-auth-prod-v1"
+
+
+def has_arena_cookie_list(cookies: Any) -> bool:
+    """Return True when a cookie list contains a complete Arena session."""
+    if not isinstance(cookies, list):
+        return False
+    names = {
+        str(cookie.get("name") or "").lower()
+        for cookie in cookies
+        if isinstance(cookie, dict) and cookie.get("value")
+    }
+    if _ARENA_COOKIE_PREFIX in names:
+        return True
+    chunk_prefix = _ARENA_COOKIE_PREFIX + "."
+    chunks = []
+    for name in names:
+        if not name.startswith(chunk_prefix):
+            continue
+        suffix = name[len(chunk_prefix) :]
+        if suffix.isascii() and suffix.isdigit():
+            chunks.append(name)
+    return len(chunks) >= 2
+
+
+def has_arena_cookies(value: dict[str, Any] | None) -> bool:
+    """Return True when the store contains a complete Arena session."""
+    if not isinstance(value, dict):
+        return False
+    return has_arena_cookie_list(value.get("cookies"))
 
 
 class AuthStoreError(RuntimeError):
@@ -61,7 +92,9 @@ class TokenStore:
             return {"version": _STORE_VERSION, "providers": {}}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        except UnicodeError as exc:
+            raise AuthStoreError(f"Cannot read auth store {self.path}: not valid UTF-8") from exc
+        except (OSError, json.JSONDecodeError, RecursionError) as exc:
             raise AuthStoreError(f"Cannot read auth store {self.path}: {exc}") from exc
         if not isinstance(data, dict):
             raise AuthStoreError(f"Auth store {self.path} is not a JSON object")
@@ -85,7 +118,7 @@ class TokenStore:
         return value if isinstance(value, dict) else None
 
     def upsert(self, provider: str, values: dict[str, Any]) -> dict[str, Any]:
-        if provider not in {"deepseek", "qwen", "glm"}:
+        if provider not in _PROVIDERS:
             raise AuthStoreError(f"Unknown provider: {provider}")
         data = self.load()
         provider_data = dict(data["providers"].get(provider) or {})
@@ -98,6 +131,9 @@ class TokenStore:
                 provider_data["expires_at"] = expiry
             else:
                 provider_data.pop("expires_at", None)
+        else:
+            # A cleared token must not leave a legacy expiry behind.
+            provider_data.pop("expires_at", None)
         data["providers"][provider] = provider_data
         self.save(data)
         return provider_data
@@ -106,18 +142,24 @@ class TokenStore:
         data = self.load()["providers"]
         now = int(time.time())
         result: dict[str, Any] = {}
-        for provider in ("deepseek", "qwen", "glm"):
+        for provider in _PROVIDERS:
             value = data.get(provider)
             if not isinstance(value, dict):
                 result[provider] = {"configured": False}
                 continue
             token = str(value.get("token") or "")
-            expires_at = value.get("expires_at")
-            if not isinstance(expires_at, (int, float)):
-                expires_at = decode_jwt_expiry(token) if token else None
-            expires_int = int(expires_at) if isinstance(expires_at, (int, float)) else None
+            if provider == "arena":
+                # Arena validity is defined by cookies; the JWT (when present)
+                # is legacy state and must not gate the session.
+                expires_int = None
+            else:
+                expires_at = value.get("expires_at")
+                if not isinstance(expires_at, (int, float)):
+                    expires_at = decode_jwt_expiry(token) if token else None
+                expires_int = int(expires_at) if isinstance(expires_at, (int, float)) else None
+            configured = has_arena_cookies(value) if provider == "arena" else bool(token)
             result[provider] = {
-                "configured": bool(token),
+                "configured": configured,
                 "token_length": len(token),
                 "updated_at": value.get("updated_at"),
                 "expires_at": expires_int,

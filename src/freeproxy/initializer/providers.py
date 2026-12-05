@@ -9,12 +9,19 @@ not configured with a short hint.
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..auth import cli as auth_cli
 from ..auth.store import AuthStoreError, TokenStore
-from ..config import resolve_auth_store_path
+from ..config import (
+    AUTH_STORE_ENV_NAMES,
+    resolve_auth_store_path,
+    resolve_auth_store_path_layers,
+)
+from ..up import _read_dotenv
 from .envfile import giga_configured
 
 PROVIDER_LABELS = {
@@ -44,8 +51,23 @@ class ProviderStatus:
     detail: str
 
 
-def store_path(cwd: Path, raw: dict[str, str]) -> Path:
-    resolved = resolve_auth_store_path(raw)
+def _has_auth_store_key(env: Mapping[str, str]) -> bool:
+    wanted = {name.upper() for name in AUTH_STORE_ENV_NAMES}
+    return any(str(key).upper() in wanted for key in env)
+
+
+def store_path(cwd: Path, raw: Mapping[str, str]) -> Path:
+    """Resolve the token store with the same source precedence as Settings.
+
+    Process environment wins over ``.env``; a present-but-blank value means
+    "default". Only when neither layer mentions an auth-store key do we fall
+    back to the pre-merged *raw* mapping used by legacy callers and tests.
+    """
+    dotenv = _read_dotenv(cwd / ".env")
+    if _has_auth_store_key(dotenv) or _has_auth_store_key(os.environ):
+        resolved = resolve_auth_store_path_layers(dotenv, os.environ)
+    else:
+        resolved = resolve_auth_store_path(raw)
     return resolved if resolved.is_absolute() else cwd / resolved
 
 

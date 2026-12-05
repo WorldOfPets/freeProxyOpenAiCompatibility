@@ -10,6 +10,7 @@ FreeProxyAPI не хранит пароли и не обходит captcha. `fre
 | DeepSeek | `token`, cookies, `x-hif-dliq`/`x-hif-leim`, wasm URL | `secrets/tokens.json` |
 | Qwen | JWT из `localStorage.token`, cookies, Baxia-заголовки | `secrets/tokens.json` |
 | GLM / Z.AI | `ZAI_TOKEN` (JWT из `localStorage.token`), `user_id` из JWT | `secrets/tokens.json` |
+| Arena.ai (эксперим.) | только cookies `arena-auth-prod-v1.*`; токена в `localStorage` нет | `secrets/tokens.json` |
 
 ## 1. Подготовка
 
@@ -28,15 +29,35 @@ Aliyun Access Verification: слайдер в automation-браузере мож
 FP_AUTH_CHROME_PATH=D:/Apps/Chrome/chrome.exe
 ```
 
+`freeproxy-doctor` ищет Chrome по стандартным путям macOS/Windows/Linux и в
+`FP_AUTH_CHROME_PATH`; кэш bundled Chromium он берёт из
+`PLAYWRIGHT_BROWSERS_PATH`, а по умолчанию — из `~/Library/Caches/ms-playwright`
+(macOS) или `~/.cache/ms-playwright` (Linux).
+
+Оба пути читает общий `AuthPaths` из `.env` и окружения процесса: для
+`freeproxy-auth` найденный `PLAYWRIGHT_BROWSERS_PATH` экспортируется в процесс
+перед запуском Playwright. Gateway и Docker должны получить
+`PLAYWRIGHT_BROWSERS_PATH` как переменную процесса (в образе она задана в
+`Dockerfile`), иначе Playwright будет искать кэш по умолчанию.
+
 ## 2. Вход
 
 ```bash
 uv run freeproxy-auth login deepseek
 uv run freeproxy-auth login qwen
 uv run freeproxy-auth login glm
-# или все сразу:
+uv run freeproxy-auth login arena   # экспериментальный Arena.ai
+# или все провайдеры сразу:
 uv run freeproxy-auth login all
 ```
+
+`login all` включает DeepSeek, Qwen, GLM и Arena. Для Arena нужны только
+cookies `arena-auth-prod-v1.0`/`.1`; токена в `localStorage` нет. Cloudflare/
+reCAPTCHA проходится вручную в открытом окне; после входа отправьте тестовое
+сообщение и нажмите Enter в терминале. При `login all --headless` Arena
+пропускается: для Cloudflare/reCAPTCHA нужен видимый Chrome (одиночный
+`login arena --headless` не блокируется). Подробности:
+[providers/arena-experimental.md](providers/arena-experimental.md).
 
 Что происходит:
 
@@ -76,7 +97,9 @@ uv run freeproxy-auth login qwen --cdp-url http://127.0.0.1:9222
 Путь к хранилищу задаётся `FP_AUTH_STORE_PATH` (по умолчанию
 `secrets/tokens.json`); шлюз и `freeproxy-auth` читают одну и ту же настройку.
 Устаревшее имя `FP_AUTH_STORE` тоже поддерживается, но при одновременном
-задании обоих побеждает `FP_AUTH_STORE_PATH`.
+задании обоих побеждает `FP_AUTH_STORE_PATH`. Переменные процесса важнее
+значений из `.env`; пустое или пробельное значение означает путь по умолчанию
+и не откатывается к другому источнику.
 
 `secrets/tokens.json`:
 
@@ -86,7 +109,8 @@ uv run freeproxy-auth login qwen --cdp-url http://127.0.0.1:9222
   "providers": {
     "deepseek": {"token": "...", "cookie": "...", "hif_dliq": "...", "wasm_url": "..."},
     "qwen": {"token": "...", "cookies": [], "baxia_headers": {}},
-    "glm": {"token": "...", "zai_token": "..."}
+    "glm": {"token": "...", "zai_token": "..."},
+    "arena": {"token": "", "cookies": [{"name": "arena-auth-prod-v1.0", "value": "..."}, {"name": "arena-auth-prod-v1.1", "value": "..."}]}
   }
 }
 ```
@@ -94,6 +118,8 @@ uv run freeproxy-auth login qwen --cdp-url http://127.0.0.1:9222
 - **DeepSeek:** нативный PoW/SSE читает этот файл при каждом запросе.
 - **Qwen:** нативный Playwright-сеанс подставляет cookies и `localStorage.token`.
 - **GLM:** нативный HTTP читает токен и декодирует `user_id` из JWT.
+- **Arena:** нативный Playwright читает только cookies `arena-auth-prod-v1.*`;
+  токена в store нет, поэтому `expires_at` не выставляется.
 
 Старые файлы `deepseek-auth.json`, `session/`, `upstream.env` нужны только для
 `freeproxy-auth export`; нативные провайдеры их не используют.
@@ -112,6 +138,7 @@ Auth store: secrets/tokens.json
   deepseek  : ok, token=1234 chars, expires=2026-12-01 10:00 UTC, cookies=True
   qwen      : ok, token=987 chars, expires=2026-11-22 12:30 UTC, cookies=True
   glm       : ok, token=1100 chars, expires=2026-12-01 10:00 UTC, cookies=True
+  arena     : ok, session cookies=True
 ```
 
 ## 5. Обновление токенов
@@ -151,10 +178,11 @@ Auth store: secrets/tokens.json
 | `freeproxy-auth clear --provider glm` | запись `glm` в token store, `secrets/browser/glm`, `secrets/exports/glm`, `secrets/upstream.env`, а также `glm.bak-*` внутри `secrets/` |
 | `freeproxy-auth clear --provider qwen` | запись `qwen`, браузерный профиль, экспорты Qwen и их `qwen.bak-*` внутри `secrets/` |
 | `freeproxy-auth clear --provider deepseek` | запись `deepseek`, браузерный профиль, экспорты DeepSeek и их `deepseek.bak-*` внутри `secrets/` |
+| `freeproxy-auth clear --provider arena` | запись `arena`, браузерный профиль, экспорты Arena и их `arena.bak-*` внутри `secrets/` |
 | `freeproxy-auth clear --provider giga` | `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID`, `GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` из `.env` (или `--env-file`) |
 | `freeproxy-auth clear --provider giga --include-ca` | дополнительно файл, на который указывает `GIGA_CA_BUNDLE` |
 | `freeproxy-ca remove` | CA bundle: `--path`, иначе `GIGA_CA_BUNDLE` из `.env`/окружения; `--all` — ещё root/sub; `--dry-run`, `--yes`, `--json` |
-| `freeproxy-auth clear --provider all` | всё для `glm`/`qwen`/`deepseek`, их `.bak-*`, `secrets/*.vault`, `tokens.json.bak-*`, `.env.bak-*`, временные `.vault-export-*`/`.vault-import-*`, `GIGA_*` и `FP_AUTH_PASSPHRASE` из `.env`; GigaChat в token store не хранится |
+| `freeproxy-auth clear --provider all` | всё для `glm`/`qwen`/`deepseek`/`arena`, их `.bak-*`, `secrets/*.vault`, `tokens.json.bak-*`, `.env.bak-*`, временные `.vault-export-*`/`.vault-import-*`, `GIGA_*` и `FP_AUTH_PASSPHRASE` из `.env`; GigaChat в token store не хранится |
 | `freeproxy-auth clear ... --dry-run` | ничего; только показывает, что было бы удалено |
 | `freeproxy-auth clear ... --yes` | без интерактивного подтверждения |
 

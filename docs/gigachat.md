@@ -361,10 +361,11 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
    настройки нового ключа или отключения провайдера в
    `config/providers.json`.
 5. **Остальные провайдеры** очищаются так же:
-   `uv run freeproxy-auth clear --provider glm|qwen|deepseek`, а
-   `--provider all` удаляет токены, браузерные профили и экспорты всех трёх
-   браузерных провайдеров и `GIGA_*` из `.env`. GigaChat не хранится в token
-   store, поэтому `all` удаляет его только из `.env`.
+   `uv run freeproxy-auth clear --provider glm|qwen|deepseek|arena`, а
+   `--provider all` удаляет токены/cookies, браузерные профили и экспорты всех
+   четырёх store-провайдеров (`glm`, `qwen`, `deepseek`, `arena`) и `GIGA_*`
+   из `.env`. GigaChat не хранится в token store, поэтому `all` удаляет его
+   только из `.env`.
 
 `FP_GLM_TOKENS_DB` (пул harvested device-токенов GLM) — отдельный файл, команда
 его не удаляет. Если он больше не нужен, удалите его вручную.

@@ -23,7 +23,7 @@ CLI записывает `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запас�
 комментарии. Чтобы выбрать другой файл, используйте `--path`.
 
 Значения для ручной настройки (CLI также добавляет `fast`, `coding`,
-`reasoning`, `vision` и их возможности (`capabilities`)):
+`reasoning`, `vision`, `arena-ai` и их возможности (`capabilities`)):
 
 ```jsonc
 {
@@ -45,10 +45,21 @@ CLI записывает `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запас�
       },
       "models": {
         "auto": {
-          "name": "Auto (GLM → Qwen → DeepSeek)",
+          "name": "Auto (GLM → Qwen → DeepSeek → Arena)",
           "modelID": "auto",
           "capabilities": {
             "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "freeform": []
+          },
+          "limit": { "context": 128000, "output": 8192 }
+        },
+        "arena-ai": {
+          "name": "Arena AI (opt-in; enable Arena in providers.local.json)",
+          "modelID": "arena-ai",
+          "capabilities": {
+            "tools": false,
             "input": ["text"],
             "output": ["text"],
             "freeform": []
@@ -70,6 +81,7 @@ CLI записывает `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запас�
 | `coding` | `coding` | текстовый ввод; `reasoningField` |
 | `reasoning` | `reasoning` | возможность reasoning; `reasoningField`, `requireReasoning` |
 | `vision` | `vision` | `input: ["text", "image"]` |
+| `arena-ai` | `arena-ai` | `tools: false` (Arena experimental, opt-in, ToS risk) |
 
 Чтобы увидеть полный блок до записи, выполните
 `uv run freeproxy-setup --agent opencode --print`.
@@ -103,11 +115,16 @@ streaming; переключайте модели через `/models` → `FreeP
 
 ## Модели
 
-- `auto` — GLM Flash → Qwen Max → DeepSeek Chat.
-- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat.
-- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat.
+- `auto` — GLM Flash → Qwen Max → DeepSeek Chat → Arena.
+- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat → Arena.
+- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena.
 - `reasoning` — DeepSeek Reasoner → GLM 5.3 → Qwen Max.
 - `vision` — Qwen 3.8 Max → GLM-5v.
+- `arena-ai` — Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat.
+  Arena experimental (ToS/аккаунт risk), `tools: false`.
+
+Arena в цепочках `auto`/`fast`/`coding` — local opt-in. Пока она выключена,
+эти alias'ы идут в GLM/Qwen/DeepSeek, а `arena-ai` начинается с Qwen.
 
 Модели провайдеров напрямую доступны через шлюз, но сгенерированный конфиг их
 не перечисляет. Добавьте запись, у которой `modelID` — namespaced ID, например:
@@ -145,6 +162,10 @@ Primary-агент (встроенный `build`) работает на `freepro
 | `explore` | `freeproxy/fast` | GLM 5.3 Flash → Qwen 3.7 Plus → DeepSeek Chat | `subagent`, read-only |
 | `review` | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen 3.7 Max | `subagent`, read-only |
 | `docs` | `freeproxy/glm-flash` | GLM 5.3 Flash (напрямую) | `subagent`, только `docs/**` |
+
+Arena не входит в `auto`/`fast`/`coding`, пока она выключена; после локального
+opt-in она становится последним кандидатом этих alias'ов (для `reasoning`/
+`vision` — нет), но `build`/`explore` по-прежнему начинают с GLM.
 
 `model` у субагента обязателен: без него OpenCode наследует модель родительской
 сессии, и вся схема снова упирается в один лимит. `explore` — встроенный
@@ -212,7 +233,8 @@ PowerShell: `$env:FREEPROXY_API_KEY = "<client key>"` (значение не п�
 - Нативные провайдеры не загружают изображения; части с изображениями
   заменяются на `[image]`. Alias `vision` выбирает модели с поддержкой
   изображений, но не восстанавливает пиксели.
-- Tool calling шлюз пересылает; нативные провайдеры используют prompt shim.
+- Tool calling шлюз пересылает; нативные провайдеры используют prompt shim,
+  кроме Arena: с непустым `tools` она не выбирается, а демо-провайдер вычищает tools.
   Вызовы инструментов не входили в живую проверку OpenCode, поэтому если
   модель ломает JSON tool calls, начните с `coding`.
 - `reasoning_content` появляется, только когда upstream-модель его возвращает

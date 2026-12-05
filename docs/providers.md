@@ -9,6 +9,7 @@ Node.js и Go в runtime не нужны.
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
+| Arena.ai (эксперим.) | браузер Playwright + cookies | — | `freeproxy-auth login arena`; выключен по умолчанию, локальный opt-in, нарушает ToS |
 | Pollinations Classic | обычный HTTP-провайдер, OpenAI-compatible | — | **только opt-in**: `FP_DEMO_PROVIDER=true`, без ключа; локальный лимит 60/мин, 1000/день |
 
 ## Быстрый старт
@@ -22,7 +23,7 @@ uv run freeproxy
 ```
 
 `freeproxy-auth` открывает обычный Chrome, ждёт вашего входа и **Enter** как
-подтверждения, затем сохраняет токены в `secrets/tokens.json`. Подробно:
+подтверждения, затем сохраняет токены/cookies в `secrets/tokens.json`. Подробно:
 [auth.md](auth.md).
 
 ## Модели и alias'ы
@@ -397,6 +398,29 @@ OpenAI-совместимым телом; `401` upstream не даёт утеч�
 Исследование кандидатов (DuckDuckGo AI Chat, AI Horde и другие):
 [demo-research.md](providers/demo-research.md).
 
+## Исследованные кандидаты
+
+### Arena.ai — экспериментальный провайдер
+
+Arena.ai — платформа сравнения и рейтинга моделей, а не официальный
+inference-провайдер. В upstream-проекте решение по issue #14 — `not planned`:
+ToS запрещают автоматизированный доступ. В этом форке добавлен экспериментальный
+браузерный провайдер `native: "arena"`, но в `config/providers.json` и
+`config/providers.docker.json` он **выключен по умолчанию**
+(`"enabled": false`), поэтому репозиторий остаётся safe-by-default.
+Локальный opt-in — через gitignored `config/providers.local.json`
+(`FP_PROVIDERS_FILE`); подробности в
+[providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in).
+При непустом `tools` Arena исключается из target'ов и не выбирается даже
+после opt-in; пустой `tools: []` и `tool_choice` без `tools` фильтр не
+включают. Демо-провайдер tools принимает и вычищает сам. `/health` и
+`/readyz` Arena проверяют только наличие cookies, без проверки валидности.
+
+- [providers/arena-experimental.md](providers/arena-experimental.md) — запуск,
+  ограничения и предупреждение о ToS.
+- [providers/arena-research.md](providers/arena-research.md) — исследование,
+  ссылки и обоснование решения для upstream.
+
 ## Конфигурация
 
 ```json
@@ -419,14 +443,16 @@ OpenAI-совместимым телом; `401` upstream не даёт утеч�
 }
 ```
 
-- `native`: `glm`, `qwen`, `deepseek` или `giga`.
+- `native`: `glm`, `qwen`, `deepseek`, `giga` или `arena`.
 - `base_url`: синтетический хост для внутреннего `httpx.ASGITransport`
   (`http://glm.native`, `http://qwen.native`, `http://deepseek.native`,
-  `http://giga.native`). Сетевых запросов на него нет.
+  `http://giga.native`, `http://arena.native`). Сетевых запросов на него нет.
 - `models_path`/`chat_path`: `/v1/models` и `/v1/chat/completions`.
-- `max_concurrency`: для Qwen и GLM рекомендуется `1` (браузер/captcha).
+- `max_concurrency`: для Qwen, GLM и Arena рекомендуется `1` (браузер/captcha).
 - `health_url` не нужен: health нативного провайдера проверяет token store
   (для `giga` — наличие `GIGA_*` креденшелов).
+- `demo`: `true` только у демо-провайдера (Pollinations); такие провайдеры не
+  считаются нативными и включаются только явным opt-in.
 
 ## Как шлюз общается с провайдерами
 
@@ -466,8 +492,11 @@ OAuth-креденшелы из окружения (`GIGA_*`) и не испол
 
 ## Research
 
-- [arena.ai](providers/arena-research.md) — not planned: нет публичного API,
-  ToS запрещает автоматизацию и прокси-доступ третьих лиц.
+- [arena.ai](providers/arena-research.md) — upstream `not planned`; в этом форке
+  реализован экспериментальный opt-in (`native: "arena"`), но ToS по-прежнему
+  запрещают автоматизацию и прокси-доступ третьих лиц.
+- [Pollinations Classic](providers/demo-research.md) — сравнение демо-провайдеров
+  без авторизации.
 
 ## Проверка
 
@@ -478,6 +507,7 @@ curl http://127.0.0.1:8080/health
 curl -H "Authorization: Bearer <ключ>" http://127.0.0.1:8080/v1/models
 ```
 
-`check_upstreams.py` проверяет веб-провайдеры по token store, GigaChat — по
-наличию `GIGA_*` креденшелов, а внешние — по health URL. Ключи и токены не
-печатаются.
+`check_upstreams.py` проверяет веб-провайдеры по token store, Arena — по
+cookies `arena-auth-prod-v1` или числовым чанкам `arena-auth-prod-v1.0`,
+`.1`, ...; GigaChat — по наличию `GIGA_*` креденшелов, а внешние — по health
+URL. Ключи и токены не печатаются.

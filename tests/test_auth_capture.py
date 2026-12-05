@@ -7,9 +7,32 @@ import pytest
 
 from freeproxy.auth import capture
 from freeproxy.auth.capture import SPECS, ProviderSpec
+from freeproxy.auth.cli import _login_providers
+from freeproxy.auth.paths import AuthPaths
 
 
-@pytest.mark.parametrize("provider", ["deepseek", "qwen", "glm"])
+def test_login_all_includes_every_store_provider():
+    assert _login_providers("all") == ("deepseek", "qwen", "glm", "arena")
+    assert _login_providers("arena") == ("arena",)
+
+
+def test_login_all_matches_store_and_specs():
+    providers = _login_providers("all")
+    assert providers == AuthPaths.providers()
+    assert set(providers) == set(SPECS)
+
+
+def test_login_all_skips_arena_in_headless_mode():
+    providers = _login_providers("all", headless=True)
+    assert providers == ("deepseek", "qwen", "glm")
+    assert "arena" not in providers
+
+
+def test_single_arena_login_is_not_skipped_in_headless_mode():
+    assert _login_providers("arena", headless=True) == ("arena",)
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "qwen", "glm", "arena"])
 def test_specs_are_complete(provider: str):
     spec = SPECS[provider]
     assert isinstance(spec, ProviderSpec)
@@ -18,12 +41,13 @@ def test_specs_are_complete(provider: str):
     assert spec.url.startswith("https://")
     assert spec.instructions
     assert spec.cookie_domains and all(spec.cookie_domains)
-    assert spec.token_keys and all(spec.token_keys)
+    if spec.token_required:
+        assert spec.token_keys and all(spec.token_keys)
     assert spec.grace_seconds > 0
 
 
 def test_specs_registry_keys_match_provider_ids():
-    assert set(SPECS) == {"deepseek", "qwen", "glm"}
+    assert set(SPECS) == {"deepseek", "qwen", "glm", "arena"}
     for key, spec in SPECS.items():
         assert spec.provider == key
 
@@ -183,6 +207,131 @@ def test_find_browser_prefers_existing_env_override(tmp_path, monkeypatch):
     monkeypatch.delenv("CHROME_PATH", raising=False)
     monkeypatch.setattr(capture.shutil, "which", lambda name: pytest.fail("which called"))
     assert capture._find_browser("chrome") == str(chrome)
+
+
+def test_find_browser_explicit_override_beats_env(tmp_path, monkeypatch):
+    explicit = tmp_path / "explicit"
+    explicit.write_text("", encoding="utf-8")
+    env_chrome = tmp_path / "env-chrome"
+    env_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_CHROME_PATH", str(env_chrome))
+    monkeypatch.delenv("CHROME_PATH", raising=False)
+    monkeypatch.setattr(capture.shutil, "which", lambda name: pytest.fail("which called"))
+
+    assert capture._find_browser("chrome", str(explicit)) == str(explicit)
+
+
+def test_find_browser_falls_back_to_env_when_override_is_missing(tmp_path, monkeypatch):
+    env_chrome = tmp_path / "env-chrome"
+    env_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_CHROME_PATH", str(env_chrome))
+    monkeypatch.delenv("CHROME_PATH", raising=False)
+    monkeypatch.setattr(capture.shutil, "which", lambda name: pytest.fail("which called"))
+
+    assert capture._find_browser("chrome", str(tmp_path / "missing")) == str(env_chrome)
+
+
+def test_auth_paths_read_browser_paths_from_dotenv(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("FP_AUTH_CHROME_PATH", "CHROME_PATH", "PLAYWRIGHT_BROWSERS_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        "FP_AUTH_CHROME_PATH=/dotenv/chrome\nPLAYWRIGHT_BROWSERS_PATH=/dotenv/browsers\n",
+        encoding="utf-8",
+    )
+
+    paths = AuthPaths.from_env()
+
+    assert paths.chrome_path == "/dotenv/chrome"
+    assert paths.playwright_browsers_path == "/dotenv/browsers"
+
+
+def test_auth_paths_chrome_path_falls_back_to_chrome_env(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FP_AUTH_CHROME_PATH", raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.setenv("CHROME_PATH", "/generic/chrome")
+
+    assert AuthPaths.from_env().chrome_path == "/generic/chrome"
+
+
+def test_auth_paths_explicit_browser_paths_beat_env(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_AUTH_CHROME_PATH", "/env/chrome")
+    monkeypatch.setenv("CHROME_PATH", "/env/generic-chrome")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/env/browsers")
+
+    paths = AuthPaths.from_env(
+        chrome_path="/explicit/chrome",
+        playwright_browsers_path="/explicit/browsers",
+    )
+
+    assert paths.chrome_path == "/explicit/chrome"
+    assert paths.playwright_browsers_path == "/explicit/browsers"
+
+
+class _StopCapture(Exception):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "initial", "expected"),
+    [
+        (None, "/existing/browsers", "/existing/browsers"),
+        ("0", None, "0"),
+        ("/custom/browsers", None, "/custom/browsers"),
+    ],
+)
+async def test_capture_exports_playwright_browsers_path_before_launch(
+    tmp_path, monkeypatch, value, initial, expected
+):
+    seen: list[str | None] = []
+
+    class FakePlaywright:
+        async def __aenter__(self):
+            seen.append(capture.os.environ.get("PLAYWRIGHT_BROWSERS_PATH"))
+            raise _StopCapture
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    if initial is None:
+        monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    else:
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", initial)
+    monkeypatch.setattr(capture, "async_playwright", lambda: FakePlaywright())
+    paths = AuthPaths(browser_dir=tmp_path / "browser", playwright_browsers_path=value)
+
+    with pytest.raises(_StopCapture):
+        await capture.capture("deepseek", paths)
+
+    assert seen == [expected]
+
+
+def test_find_browser_chromium_channel_prefers_chromium_on_darwin(monkeypatch):
+    chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    chromium = "/Applications/Chromium.app/Contents/MacOS/Chromium"
+    existing = {chrome, chromium}
+
+    class FakePath:
+        def __init__(self, value: object) -> None:
+            self._value = str(value)
+
+        def is_file(self) -> bool:
+            return self._value in existing
+
+        def exists(self) -> bool:
+            return self._value in existing
+
+    monkeypatch.delenv("FP_AUTH_CHROME_PATH", raising=False)
+    monkeypatch.delenv("CHROME_PATH", raising=False)
+    monkeypatch.setattr(capture.sys, "platform", "darwin")
+    monkeypatch.setattr(capture, "Path", FakePath)
+    monkeypatch.setattr(capture.shutil, "which", lambda name: pytest.fail("which called"))
+
+    assert capture._find_browser("chromium") == chromium
+    assert capture._find_browser("chrome") == chrome
 
 
 def test_find_browser_ignores_missing_override_and_uses_path_lookup(tmp_path, monkeypatch):

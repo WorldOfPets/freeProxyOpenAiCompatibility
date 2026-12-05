@@ -6,9 +6,9 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
-from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path
+from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path_layers
 
-_PROVIDERS = ("deepseek", "qwen", "glm")
+_PROVIDERS = ("deepseek", "qwen", "glm", "arena")
 
 
 def is_secrets_root(path: Path) -> bool:
@@ -23,20 +23,58 @@ def is_secrets_root(path: Path) -> bool:
         return False
 
 
-def _env() -> dict[str, str]:
+def _dotenv_values() -> dict[str, str]:
     values: dict[str, str] = {}
     env_path = Path(".env")
     if env_path.is_file():
         for key, value in dotenv_values(env_path).items():
             if value is not None:
                 values[str(key)] = str(value)
+    return values
+
+
+def _env() -> dict[str, str]:
+    values = _dotenv_values()
     values.update(os.environ)
     return values
+
+
+def _first_env(env: dict[str, str], *names: str) -> str | None:
+    for name in names:
+        value = (env.get(name) or "").strip()
+        if value:
+            return value
+    return None
 
 
 def auth_env() -> dict[str, str]:
     """Return ``.env`` values overlaid with the process environment."""
     return _env()
+
+
+def _explicit_store_path(store: str | Path) -> Path:
+    """Normalize an explicit store override.
+
+    Blank strings are rejected because ``--store ""`` is usually a shell
+    mistake. ``Path`` arguments keep normal path semantics, so ``Path(".")``
+    remains an intentional current-directory store.
+    """
+    if isinstance(store, str):
+        stripped = store.strip()
+        if not stripped:
+            raise ValueError("auth store path must not be blank")
+        return Path(stripped)
+    return Path(store)
+
+
+def _timeout_seconds(value: str | None) -> int:
+    if value is None:
+        return 600
+    try:
+        return int(value)
+    except ValueError:
+        # Do not echo the raw value: it may be a typo pasted near secrets.
+        raise ValueError("FP_AUTH_TIMEOUT_SECONDS must be an integer") from None
 
 
 @dataclass(frozen=True)
@@ -49,6 +87,8 @@ class AuthPaths:
     qwen_repo: Path = Path("../FreeQwenApi")
     glm_repo: Path = Path("../GLM-Free-API")
     browser_channel: str = "chrome"
+    chrome_path: str | None = None
+    playwright_browsers_path: str | None = None
     timeout_seconds: int = 600
 
     @classmethod
@@ -60,17 +100,28 @@ class AuthPaths:
         qwen_repo: str | Path | None = None,
         glm_repo: str | Path | None = None,
         browser_channel: str | None = None,
+        chrome_path: str | None = None,
+        playwright_browsers_path: str | None = None,
         timeout_seconds: int | None = None,
     ) -> AuthPaths:
-        env = _env()
+        dotenv = _dotenv_values()
+        env = {**dotenv, **os.environ}
+        store_path = (
+            resolve_auth_store_path_layers(dotenv, os.environ)
+            if store is None
+            else _explicit_store_path(store)
+        )
         return cls(
-            store=Path(store) if store else resolve_auth_store_path(env),
+            store=store_path,
             browser_dir=Path(env.get("FP_AUTH_BROWSER_DIR", "secrets/browser")),
             deepseek_repo=Path(deepseek_repo or env.get("FP_DEEPSEEK_REPO", "../FreeDeepseekAPI")),
             qwen_repo=Path(qwen_repo or env.get("FP_QWEN_REPO", "../FreeQwenApi")),
             glm_repo=Path(glm_repo or env.get("FP_GLM_REPO", "../GLM-Free-API")),
             browser_channel=browser_channel or env.get("FP_AUTH_BROWSER_CHANNEL", "chrome"),
-            timeout_seconds=timeout_seconds or int(env.get("FP_AUTH_TIMEOUT_SECONDS", "600")),
+            chrome_path=chrome_path or _first_env(env, "FP_AUTH_CHROME_PATH", "CHROME_PATH"),
+            playwright_browsers_path=playwright_browsers_path
+            or _first_env(env, "PLAYWRIGHT_BROWSERS_PATH"),
+            timeout_seconds=timeout_seconds or _timeout_seconds(env.get("FP_AUTH_TIMEOUT_SECONDS")),
         )
 
     @property
@@ -104,6 +155,7 @@ class AuthPaths:
             "deepseek": self.deepseek_repo,
             "qwen": self.qwen_repo,
             "glm": self.glm_repo,
+            "arena": Path("."),
         }[provider]
 
     @staticmethod
