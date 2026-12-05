@@ -323,11 +323,67 @@ async def test_completion_deltas_stops_on_successful_done_item():
     completion = await _queue_completion(
         RecordingTransport(),
         [
+            {"id": "req-1", "line": json.dumps({"choices": [{"delta": {"content": "ok"}}]})},
             {"id": "req-1", "done": True, "status": 200},
             {"id": "req-1", "line": json.dumps({"choices": [{"delta": {"content": "late"}}]})},
         ],
     )
-    assert await _collect(completion) == []
+    assert await _collect(completion) == [("ok", "")]
+
+
+async def test_completion_empty_stream_is_502():
+    completion = await _queue_completion(
+        RecordingTransport(),
+        [{"id": "req-1", "done": True, "status": 200}],
+    )
+    with pytest.raises(NativeError) as info:
+        await _collect(completion)
+    assert (info.value.status_code, info.value.code) == (502, "upstream_error")
+    assert info.value.message == "Qwen empty upstream response"
+
+
+async def test_completion_consumes_answer_after_thinking_summary_finish():
+    completion = await _queue_completion(
+        RecordingTransport(),
+        [
+            {
+                "id": "req-1",
+                "line": json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "reasoning_content": "why",
+                                    "phase": "thinking_summary",
+                                    "status": "finished",
+                                },
+                            }
+                        ]
+                    }
+                ),
+            },
+            {
+                "id": "req-1",
+                "line": json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "content": "answer",
+                                    "phase": "answer",
+                                    "status": "finished",
+                                },
+                            }
+                        ]
+                    }
+                ),
+            },
+            {"id": "req-1", "done": True, "status": 200},
+        ],
+    )
+    assert await _collect(completion) == [("", "why"), ("answer", "")]
 
 
 async def test_completion_deltas_stops_on_parser_error():
@@ -1580,6 +1636,31 @@ async def test_service_stream_chat_maps_httpx_errors_to_unavailable(tmp_path):
     assert events[-2]["error"]["code"] == "upstream_unavailable"
     assert "ReadError" in events[-2]["error"]["message"]
     assert events[-1] is None
+
+
+async def test_service_chat_empty_completion_is_502(tmp_path):
+    completion = ScriptedCompletion([])
+    service = QwenService(tmp_path / "tokens.json", ScriptedTransport(completion))
+
+    with pytest.raises(NativeError) as info:
+        await service.chat(_payload())
+
+    assert (info.value.status_code, info.value.code) == (502, "upstream_error")
+    assert info.value.message == "Qwen empty upstream response"
+    assert completion.closed is True
+
+
+async def test_service_stream_chat_reports_empty_completion(tmp_path):
+    completion = ScriptedCompletion([])
+    service = QwenService(tmp_path / "tokens.json", ScriptedTransport(completion))
+
+    chunks = [chunk async for chunk in service.stream_chat(_payload(), completion)]
+    events = _sse_events(chunks)
+
+    assert events[-2]["error"]["code"] == "upstream_error"
+    assert events[-2]["error"]["message"] == "Qwen empty upstream response"
+    assert events[-1] is None
+    assert completion.closed is True
 
 
 # --- app -------------------------------------------------------------------
