@@ -29,6 +29,7 @@ from dotenv import dotenv_values
 
 from . import state
 from .cli_io import json_dumps, make_output_robust
+from .config import env_value
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -173,9 +174,9 @@ def _configured_target() -> tuple[str, int]:
     values: Mapping[str, str] = _dotenv(Path.cwd() / ".env")
     merged = dict(values)
     merged.update(os.environ)
-    host = (merged.get("FP_HOST") or "").strip() or DEFAULT_HOST
+    host = (env_value(merged, "FP_HOST") or "").strip() or DEFAULT_HOST
     try:
-        port = int((merged.get("FP_PORT") or str(DEFAULT_PORT)).strip())
+        port = int((env_value(merged, "FP_PORT") or str(DEFAULT_PORT)).strip())
     except ValueError:
         port = DEFAULT_PORT
     if not 1 <= port <= 65535:

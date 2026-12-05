@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..config import is_placeholder_key, resolve_giga_env
+from ..config import env_flag, env_value, is_placeholder_key, resolve_giga_env
 from ..up import EnvPlan, ensure_env
 
 
@@ -49,7 +49,7 @@ class EnvState:
 
 
 def _first_key(values: dict[str, str]) -> str:
-    for item in (values.get("FP_API_KEYS") or "").split(","):
+    for item in (env_value(values, "FP_API_KEYS") or "").split(","):
         key = item.strip()
         if key and not is_placeholder_key(key):
             return key
@@ -64,14 +64,10 @@ def giga_configured(values: dict[str, str], env_file: dict[str, str] | None = No
     return bool(auth_key) or bool(client_id and client_secret)
 
 
-def _flag(value: str | None) -> bool:
-    return (value or "").strip().lower() in {"1", "true", "t", "yes", "y", "on"}
-
-
 def _host_port(values: dict[str, str]) -> tuple[str, int]:
-    host = (values.get("FP_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    host = (env_value(values, "FP_HOST") or "127.0.0.1").strip() or "127.0.0.1"
     try:
-        port = int((values.get("FP_PORT") or "8080").strip())
+        port = int((env_value(values, "FP_PORT") or "8080").strip())
     except ValueError:
         port = 8080
     if not 1 <= port <= 65535:
@@ -100,11 +96,11 @@ def inspect_env(
         exists=path.is_file(),
         has_client_key=bool(key),
         client_key_length=len(key),
-        has_admin_key=bool((merged.get("FP_ADMIN_API_KEY") or "").strip()),
+        has_admin_key=bool((env_value(merged, "FP_ADMIN_API_KEY") or "").strip()),
         host=host,
         port=port,
         giga_configured=giga_configured(values, env_file),
-        allow_anonymous=_flag(merged.get("FP_ALLOW_ANONYMOUS")),
+        allow_anonymous=env_flag(merged, "FP_ALLOW_ANONYMOUS"),
     )
 
 
