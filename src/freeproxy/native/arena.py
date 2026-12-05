@@ -23,7 +23,7 @@ import re
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -428,6 +428,8 @@ class ArenaBrowserTransport:
         timeout_ms: int = 600_000,
         first_response_timeout_ms: int = 60_000,
         profile_dir: Path | None = None,
+        proxy_provider: Callable[[], tuple[int, dict[str, str]] | None] | None = None,
+        proxy_failure: Callable[[int, str], None] | None = None,
     ) -> None:
         self.store_path = Path(store_path)
         self.headless = headless
@@ -435,6 +437,10 @@ class ArenaBrowserTransport:
         self.timeout_ms = timeout_ms
         self.first_response_timeout_ms = first_response_timeout_ms
         self.profile_dir = Path(profile_dir) if profile_dir else None
+        # The pool hands out ``(index, playwright_proxy)``; only the index is
+        # ever logged, never the credential-bearing mapping.
+        self._proxy_provider = proxy_provider
+        self._proxy_failure = proxy_failure
         self._playwright: Any | None = None
         self._browser: Any | None = None
         self._context: Any | None = None
@@ -573,6 +579,35 @@ class ArenaBrowserTransport:
             with contextlib.suppress(Exception):
                 await playwright.stop()
 
+    def _select_proxy(self) -> tuple[int | None, dict[str, str] | None]:
+        """Resolve the egress proxy for this browser start.
+
+        ``proxy_provider`` returns ``(pool_index, playwright_proxy)`` or
+        ``None`` when no healthy proxy is available.  In the latter case the
+        browser must not start: falling back to a direct connection would
+        defeat the operator's egress policy.
+        """
+        if self._proxy_provider is None:
+            return None, None
+        selection = self._proxy_provider()
+        if selection is None:
+            raise NativeError(
+                503,
+                "No healthy egress proxy is available",
+                "proxy_unavailable",
+            )
+        index, proxy = selection
+        logger.info("Arena: starting browser through egress proxy #%s", index)
+        return index, proxy
+
+    def _mark_proxy_failure(self, index: int, reason: str) -> None:
+        if self._proxy_failure is None:
+            return
+        try:
+            self._proxy_failure(index, reason)
+        except Exception:
+            logger.warning("Arena: egress proxy failure callback failed", exc_info=True)
+
     async def _ensure_started(self) -> None:
         if self._closed:
             raise NativeError(503, "Arena browser transport is closed", "native_closed")
@@ -603,14 +638,18 @@ class ArenaBrowserTransport:
                 return
             auth = await self._auth_async()
             cookies = self._normalize_cookies(auth.get("cookies"))
+            proxy_index, proxy = self._select_proxy()
             from playwright.async_api import async_playwright
 
             try:
                 self._playwright = await async_playwright().start()
-                launch_args = [
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-proxy-server",
-                ]
+                launch_args = ["--disable-blink-features=AutomationControlled"]
+                context_options: dict[str, Any] = {}
+                if proxy is None:
+                    # No managed proxy: keep ambient HTTP(S)_PROXY variables out.
+                    launch_args.append("--no-proxy-server")
+                else:
+                    context_options["proxy"] = proxy
 
                 if self.profile_dir is not None and self.profile_dir.is_dir():
                     try:
@@ -622,6 +661,7 @@ class ArenaBrowserTransport:
                             user_agent=USER_AGENT,
                             locale="en-US",
                             viewport={"width": 1920, "height": 1080},
+                            **context_options,
                         )
                         self._browser = self._context.browser
                         if cookies:
@@ -667,6 +707,7 @@ class ArenaBrowserTransport:
                     user_agent=USER_AGENT,
                     locale="en-US",
                     viewport={"width": 1920, "height": 1080},
+                    **context_options,
                 )
                 if cookies:
                     with contextlib.suppress(Exception):
@@ -679,7 +720,9 @@ class ArenaBrowserTransport:
                 )
                 await page.expose_function("__fp_arena_emit", self._emit)
                 self._page = page
-            except BaseException:
+            except BaseException as exc:
+                if proxy_index is not None and not isinstance(exc, asyncio.CancelledError):
+                    self._mark_proxy_failure(proxy_index, type(exc).__name__)
                 await self._close_browser()
                 raise
 
@@ -1201,6 +1244,8 @@ def create_arena_app(
     http_transport: httpx.AsyncBaseTransport | None = None,
     headless: bool = True,
     model_ttl_seconds: float = MODEL_CACHE_TTL_SECONDS,
+    proxy_provider: Callable[[], tuple[int, dict[str, str]] | None] | None = None,
+    proxy_failure: Callable[[int, str], None] | None = None,
 ) -> FastAPI:
     paths = AuthPaths.from_env()
     resolved_store = Path(store_path or paths.store)
@@ -1211,6 +1256,8 @@ def create_arena_app(
             channel=paths.browser_channel,
             timeout_ms=paths.timeout_seconds * 1000,
             profile_dir=paths.browser_profile("arena"),
+            proxy_provider=proxy_provider,
+            proxy_failure=proxy_failure,
         )
     if catalog is None:
         catalog = ArenaCatalog(

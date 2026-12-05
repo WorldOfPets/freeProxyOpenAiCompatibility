@@ -95,6 +95,7 @@ class FakeBrowser:
     ) -> None:
         self.close_count = 0
         self.contexts: list[FakeContext] = []
+        self.context_kwargs: list[dict[str, Any]] = []
         self._context_error = context_error
         self._page_error = page_error
         self._goto_error = goto_error
@@ -103,6 +104,7 @@ class FakeBrowser:
     async def new_context(self, **kwargs: Any) -> FakeContext:
         if self._context_error is not None:
             raise self._context_error
+        self.context_kwargs.append(kwargs)
         context = FakeContext(
             self,
             page_error=self._page_error,
@@ -377,6 +379,116 @@ async def test_cancelled_startup_still_cleans_up(tmp_path, monkeypatch):
         await transport._ensure_started()
 
     assert browser.contexts and browser.contexts[0].close_count == 1
+    assert browser.close_count == 1
+    assert fake.stop_count == 1
+    assert_clean(transport)
+
+
+PROXY = {"server": "http://proxy.example:8080"}
+
+
+def make_proxied_transport(
+    tmp_path: Path,
+    *,
+    proxy: tuple[int, dict[str, str]] | None,
+    failures: list[tuple[int, str]],
+    profile_dir: Path | None = None,
+) -> QwenBrowserTransport:
+    return QwenBrowserTransport(
+        tmp_path / "tokens.json",
+        profile_dir=profile_dir,
+        proxy_provider=lambda: proxy,
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+
+async def test_proxy_is_used_for_isolated_context(tmp_path, monkeypatch):
+    browser = FakeBrowser()
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: browser
+    install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = make_proxied_transport(tmp_path, proxy=(2, dict(PROXY)), failures=failures)
+
+    await transport._ensure_started()
+
+    assert chromium.launch_count == 1
+    assert "--no-proxy-server" not in chromium.launch_kwargs[0]["args"]
+    assert "proxy" not in chromium.launch_kwargs[0]
+    assert browser.context_kwargs[0]["proxy"] == PROXY
+    assert failures == []
+    await transport.aclose()
+
+
+async def test_proxy_is_used_for_persistent_context(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    chromium = FakeChromium()
+    chromium.persistent_context = FakeContext(FakeBrowser())
+    install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = make_proxied_transport(
+        tmp_path,
+        proxy=(0, dict(PROXY)),
+        failures=failures,
+        profile_dir=profile,
+    )
+
+    await transport._ensure_started()
+
+    assert chromium.persistent_count == 1
+    assert "--no-proxy-server" not in chromium.persistent_kwargs[0]["args"]
+    assert chromium.persistent_kwargs[0]["proxy"] == PROXY
+    assert failures == []
+    await transport.aclose()
+
+
+async def test_no_healthy_proxy_fails_closed(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    fake = install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = make_proxied_transport(tmp_path, proxy=None, failures=failures)
+
+    with pytest.raises(NativeError) as info:
+        await transport._ensure_started()
+
+    assert info.value.status_code == 503
+    assert info.value.code == "proxy_unavailable"
+    assert fake.start_count == 0
+    assert chromium.launch_count == 0
+    assert failures == []
+    assert_clean(transport)
+
+
+async def test_proxy_failure_is_marked_on_navigation_error(tmp_path, monkeypatch):
+    browser = FakeBrowser(goto_error=RuntimeError("goto boom"))
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: browser
+    fake = install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = make_proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
+
+    with pytest.raises(RuntimeError, match="goto boom"):
+        await transport._ensure_started()
+
+    assert failures == [(1, "RuntimeError")]
+    assert browser.close_count == 1
+    assert fake.stop_count == 1
+    assert_clean(transport)
+
+
+async def test_cancelled_startup_does_not_mark_proxy_failure(tmp_path, monkeypatch):
+    browser = FakeBrowser(goto_error=asyncio.CancelledError())
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: browser
+    fake = install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = make_proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
+
+    with pytest.raises(asyncio.CancelledError):
+        await transport._ensure_started()
+
+    assert failures == []
     assert browser.close_count == 1
     assert fake.stop_count == 1
     assert_clean(transport)

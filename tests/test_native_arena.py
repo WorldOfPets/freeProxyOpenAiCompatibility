@@ -845,3 +845,142 @@ async def test_arena_app_exposes_cloudflare_verification_fields(tmp_path):
     assert body["code"] == "captcha_failed"
     assert body["verification_reason"] == "waf"
     assert body["verification_action"] == "browser_captcha"
+
+
+PROXY = {"server": "http://proxy.example:8080"}
+
+
+def _proxied_transport(
+    tmp_path: Path,
+    *,
+    proxy: tuple[int, dict[str, str]] | None,
+    failures: list[tuple[int, str]],
+    profile_dir: Path | None = None,
+) -> ArenaBrowserTransport:
+    return ArenaBrowserTransport(
+        _store(tmp_path),
+        profile_dir=profile_dir,
+        proxy_provider=lambda: proxy,
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_arena_browser_uses_proxy_for_isolated_context(tmp_path, monkeypatch):
+    browser = FakeBrowser()
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: browser
+    install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = _proxied_transport(tmp_path, proxy=(2, dict(PROXY)), failures=failures)
+
+    await transport._ensure_started()
+
+    assert chromium.launch_count == 1
+    assert "--no-proxy-server" not in chromium.launch_kwargs[0]["args"]
+    assert "proxy" not in chromium.launch_kwargs[0]
+    assert browser.context_kwargs[0]["proxy"] == PROXY
+    assert failures == []
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_browser_uses_proxy_for_persistent_context(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    chromium = FakeChromium()
+    chromium.persistent_context = FakeContext(FakeBrowser())
+    install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = _proxied_transport(
+        tmp_path,
+        proxy=(0, dict(PROXY)),
+        failures=failures,
+        profile_dir=profile,
+    )
+
+    await transport._ensure_started()
+
+    assert chromium.persistent_count == 1
+    assert "--no-proxy-server" not in chromium.persistent_kwargs[0]["args"]
+    assert chromium.persistent_kwargs[0]["proxy"] == PROXY
+    assert failures == []
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_no_healthy_proxy_fails_closed(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    fake = install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = _proxied_transport(tmp_path, proxy=None, failures=failures)
+
+    with pytest.raises(NativeError) as info:
+        await transport._ensure_started()
+
+    assert info.value.status_code == 503
+    assert info.value.code == "proxy_unavailable"
+    assert fake.start_count == 0
+    assert chromium.launch_count == 0
+    assert failures == []
+    assert transport._playwright is None
+    assert transport._context is None
+    assert transport._page is None
+
+
+@pytest.mark.asyncio
+async def test_arena_proxy_failure_is_marked_on_navigation_error(tmp_path, monkeypatch):
+    browser = FakeBrowser(goto_error=RuntimeError("goto boom"))
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: browser
+    fake = install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = _proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
+
+    with pytest.raises(RuntimeError, match="goto boom"):
+        await transport._ensure_started()
+
+    assert failures == [(1, "RuntimeError")]
+    assert browser.close_count == 1
+    assert fake.stop_count == 1
+    assert transport._playwright is None
+    assert transport._context is None
+    assert transport._page is None
+
+
+@pytest.mark.asyncio
+async def test_arena_cancelled_startup_does_not_mark_proxy_failure(tmp_path, monkeypatch):
+    browser = FakeBrowser(goto_error=asyncio.CancelledError())
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: browser
+    fake = install_playwright(monkeypatch, chromium)
+    failures: list[tuple[int, str]] = []
+    transport = _proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
+
+    with pytest.raises(asyncio.CancelledError):
+        await transport._ensure_started()
+
+    assert failures == []
+    assert browser.close_count == 1
+    assert fake.stop_count == 1
+    assert transport._playwright is None
+    assert transport._context is None
+    assert transport._page is None
+
+
+@pytest.mark.asyncio
+async def test_create_arena_app_forwards_proxy_callbacks(tmp_path):
+    def provider() -> tuple[int, dict[str, str]]:
+        return 1, dict(PROXY)
+
+    def failure(index: int, reason: str) -> None:
+        return None
+
+    app = create_arena_app(_store(tmp_path), proxy_provider=provider, proxy_failure=failure)
+    try:
+        transport = app.state.profile_controller
+        assert isinstance(transport, ArenaBrowserTransport)
+        assert transport._proxy_provider is provider
+        assert transport._proxy_failure is failure
+    finally:
+        await app.state.close()

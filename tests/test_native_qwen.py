@@ -11,6 +11,7 @@ from freeproxy.config import ProxyConfig
 from freeproxy.native.qwen import (
     MODEL_ALIASES,
     MODELS,
+    QwenBrowserTransport,
     QwenStreamParser,
     build_chat_payload,
     build_create_chat_payload,
@@ -304,3 +305,35 @@ async def test_gateway_routes_qwen_native_in_process(tmp_path):
     assert response.status_code == 200
     assert response.json()["choices"][0]["message"]["content"] == "hello world"
     assert response.headers["x-freeproxy-provider"] == "qwen"
+
+
+def test_create_qwen_app_forwards_proxy_callbacks(tmp_path):
+    def provider() -> tuple[int, dict[str, str]]:
+        return 1, {"server": "http://proxy.example:8080"}
+
+    def failure(index: int, reason: str) -> None:
+        return None
+
+    app = create_qwen_app(
+        tmp_path / "tokens.json",
+        proxy_provider=provider,
+        proxy_failure=failure,
+    )
+    transport = app.state.profile_controller
+    assert isinstance(transport, QwenBrowserTransport)
+    assert transport._proxy_provider is provider
+    assert transport._proxy_failure is failure
+
+
+def test_create_qwen_app_ignores_proxy_callbacks_with_injected_transport(tmp_path):
+    def provider() -> tuple[int, dict[str, str]] | None:
+        return 0, {"server": "http://proxy.example:8080"}
+
+    injected = FakeQwenTransport()
+    app = create_qwen_app(
+        tmp_path / "tokens.json",
+        transport=injected,
+        proxy_provider=provider,
+        proxy_failure=lambda index, reason: None,
+    )
+    assert app.state.profile_controller is injected

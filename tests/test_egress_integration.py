@@ -470,3 +470,156 @@ async def test_giga_egress_proxy_requires_tls_verification() -> None:
     with pytest.raises(ConfigurationError, match="TLS verification"):
         async with LifespanManager(app):
             pass
+
+
+class _StubNativeApp:
+    def __init__(self) -> None:
+        self.state = SimpleNamespace()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        raise AssertionError("native app must not be called")
+
+
+def _native_browser_config(
+    provider_id: str,
+    *,
+    egress_proxy: bool,
+    model: str,
+) -> ProxyConfig:
+    provider = make_provider(
+        provider_id,
+        base_url=f"http://{provider_id}.native",
+        prefix=provider_id,
+        models=[model],
+        default_model=model,
+        auth_mode="none",
+        supports_tools=False,
+        health_url=f"http://{provider_id}.native/health",
+    ).model_copy(
+        update={
+            "native": provider_id,
+            "egress_proxy": egress_proxy,
+            "auth_required": False,
+            "models_path": "/v1/models",
+            "chat_path": "/v1/chat/completions",
+        }
+    )
+    return ProxyConfig(
+        providers=[provider],
+        aliases={"auto": [f"{provider_id}/{model}"]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_app_passes_egress_proxy_to_qwen_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_qwen_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_qwen_app", fake_create_qwen_app)
+
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
+    app = create_app(
+        make_settings(),
+        _native_browser_config("qwen", egress_proxy=True, model="qwen3.7-max"),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        provider = captured["proxy_provider"]
+        assert callable(provider)
+        assert provider() == (0, {"server": "http://proxy.test:8080"})
+        assert captured["proxy_failure"] == pool.mark_failure
+        assert captured["transport"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_app_keeps_qwen_browser_direct_without_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_qwen_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_qwen_app", fake_create_qwen_app)
+
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
+    app = create_app(
+        make_settings(),
+        _native_browser_config("qwen", egress_proxy=False, model="qwen3.7-max"),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        assert captured["proxy_provider"] is None
+        assert captured["proxy_failure"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_app_arena_catalog_stays_direct_in_egress_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_arena_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_arena_app", fake_create_arena_app)
+
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
+    app = create_app(
+        make_settings(),
+        _native_browser_config("arena", egress_proxy=True, model="model-one"),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        assert captured["http_transport"] is None
+        assert captured["transport"] is None
+        provider = captured["proxy_provider"]
+        assert callable(provider)
+        assert provider() == (0, {"server": "http://proxy.test:8080"})
+        assert captured["proxy_failure"] == pool.mark_failure
+
+
+@pytest.mark.asyncio
+async def test_create_app_arena_catalog_uses_pool_in_all_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_arena_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_arena_app", fake_create_arena_app)
+
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.ALL, unused_proxy)
+    app = create_app(
+        make_settings(),
+        _native_browser_config("arena", egress_proxy=True, model="model-one"),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        assert isinstance(captured["http_transport"], ProxyPoolTransport)
+        assert callable(captured["proxy_provider"])

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -97,6 +97,25 @@ def _giga_provider_config(provider: ProviderConfig, settings: Settings) -> Provi
     return provider
 
 
+def _browser_proxy_provider(
+    pool: ProxyPool, provider_id: str
+) -> Callable[[], tuple[int, dict[str, str]] | None]:
+    """Bind the egress pool to a Playwright ``proxy=`` selector.
+
+    The returned callable yields ``(index, playwright_proxy)`` or ``None``
+    when no healthy proxy is available; the browser transport fails closed in
+    that case.  Only the index is ever logged.
+    """
+
+    def select() -> tuple[int, dict[str, str]] | None:
+        state = pool.select(provider_id)
+        if state is None:
+            return None
+        return state.index, state.endpoint.playwright_proxy
+
+    return select
+
+
 def create_app(
     settings: Settings | None = None,
     proxy_config: ProxyConfig | None = None,
@@ -141,6 +160,11 @@ def create_app(
                 profile_controller = None
                 proxy_opt_in = pool is not None and pool.enabled and provider.egress_proxy
                 proxy_transport = pool.transport(provider.id) if proxy_opt_in else None
+                browser_proxy_provider = None
+                browser_proxy_failure = None
+                if proxy_opt_in and pool is not None:
+                    browser_proxy_provider = _browser_proxy_provider(pool, provider.id)
+                    browser_proxy_failure = pool.mark_failure
                 if provider.native is not None:
                     # Test transports double as the direct token path for
                     # providers whose auth must never use the egress pool.
@@ -157,6 +181,8 @@ def create_app(
                             transport=(native_transports or {}).get("qwen"),
                             headless=settings.qwen_headless,
                             model_ttl_seconds=settings.model_discovery_ttl_seconds,
+                            proxy_provider=browser_proxy_provider,
+                            proxy_failure=browser_proxy_failure,
                         )
                     elif provider.native == "glm":
                         native_app = create_glm_app(
@@ -172,12 +198,22 @@ def create_app(
                             tokens_db=settings.glm_tokens_db,
                         )
                     elif provider.native == "arena":
+                        injected_arena_http = (native_http_transports or {}).get("arena")
+                        catalog_transport = injected_arena_http or (
+                            proxy_transport
+                            if proxy_opt_in
+                            and pool is not None
+                            and pool.mode is EgressProxyMode.ALL
+                            else None
+                        )
                         native_app = create_arena_app(
                             settings.auth_store_path,
                             transport=(native_transports or {}).get("arena"),
-                            http_transport=(native_http_transports or {}).get("arena"),
+                            http_transport=catalog_transport,
                             headless=settings.arena_headless,
                             model_ttl_seconds=settings.model_discovery_ttl_seconds,
+                            proxy_provider=browser_proxy_provider,
+                            proxy_failure=browser_proxy_failure,
                         )
                     elif provider.native == "giga":
                         if proxy_opt_in and not settings.giga_verify_ssl:
