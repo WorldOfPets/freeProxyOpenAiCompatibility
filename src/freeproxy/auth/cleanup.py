@@ -214,6 +214,51 @@ def _inside(path: Path, root: Path) -> bool:
     return True
 
 
+def _safe_browser_root(browser_dir: Path) -> tuple[Path, str | None]:
+    """Return a profile root that is never the working directory.
+
+    A blank ``FP_AUTH_BROWSER_DIR`` is ``Path("")``, which resolves to the
+    current working directory. Using that as a removal root would let ``clear``
+    delete ``./<provider>`` from the checkout, so fall back to the default
+    ``secrets/browser`` instead.
+    """
+    default = Path("secrets/browser")
+    try:
+        resolved = browser_dir.resolve()
+        cwd = Path.cwd().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return default, _browser_root_note(browser_dir, default)
+    blocked = {cwd}
+    if resolved.anchor:
+        with suppress(OSError, RuntimeError, ValueError):
+            blocked.add(Path(resolved.anchor).resolve())
+    if resolved in blocked:
+        return default, _browser_root_note(browser_dir, default)
+    return browser_dir, None
+
+
+def _browser_root_note(browser_dir: Path, default: Path) -> str:
+    return (
+        "refusing to use the working directory as the browser profile root; "
+        f"using {default} instead of {browser_dir}"
+    )
+
+
+def _blocked_removal_root(root: Path) -> bool:
+    """Return True when *root* must never authorise a removal (CWD/root)."""
+    try:
+        resolved = root.resolve()
+        cwd = Path.cwd().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return True
+    if resolved == cwd:
+        return True
+    if resolved.anchor:
+        with suppress(OSError, RuntimeError, ValueError):
+            return resolved == Path(resolved.anchor).resolve()
+    return False
+
+
 def _unique_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
     seen: set[Path] = set()
     unique: list[Path] = []
@@ -270,7 +315,8 @@ def plan(
     env_values = environment if environment is not None else os.environ
 
     store_entries = tuple(item for item in selected if item in STORE_PROVIDERS)
-    profiles = tuple(paths.browser_profile(item) for item in selected if item in STORE_PROVIDERS)
+    browser_root, browser_root_note = _safe_browser_root(paths.browser_dir)
+    profiles = tuple(browser_root / item for item in selected if item in STORE_PROVIDERS)
 
     exports: list[Path] = []
     for item in selected:
@@ -282,7 +328,7 @@ def plan(
 
     allowed_roots = _unique_paths([paths.secrets_dir, Path("secrets")])
     browser_parents = _unique_paths(
-        [paths.browser_dir, paths.secrets_dir / "browser", Path("secrets/browser")]
+        [browser_root, paths.secrets_dir / "browser", Path("secrets/browser")]
     )
     export_parents = _unique_paths([paths.export_dir, Path("secrets/exports")])
 
@@ -326,6 +372,8 @@ def plan(
     if wants_giga:
         file_values, env_read_error = _load_env_file(env_path)
     notes: list[str] = []
+    if browser_root_note is not None:
+        notes.append(browser_root_note)
     if include_ca and not wants_giga:
         notes.append("--include-ca only applies to --provider giga or all; ignored")
 
@@ -354,7 +402,7 @@ def plan(
         ca_bundle=ca_bundle,
         include_ca=include_ca and wants_giga,
         dry_run=dry_run,
-        browser_root=paths.browser_dir,
+        browser_root=browser_root,
         export_root=paths.export_dir,
         browser_parents=browser_parents,
         export_parents=export_parents,
@@ -518,12 +566,13 @@ def _removal_refusal(path: Path, roots: Iterable[Path]) -> tuple[str, bool] | No
     The boolean is True for a link-like refusal, which is a security error, and
     False for a path that is merely outside the configured roots.
     """
+    safe_roots = [root for root in roots if not _blocked_removal_root(root)]
     if _is_link_like(path):
         return "path is a symlink or junction", True
-    for root in roots:
+    for root in safe_roots:
         if _is_link_like(root) and _within_unresolved(path, root):
             return "configured auth directory is a symlink or junction", True
-    if any(_inside(path, root) for root in roots):
+    if any(_inside(path, root) for root in safe_roots):
         return None
     return "path is outside the configured root", False
 
