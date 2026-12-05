@@ -161,6 +161,8 @@ def _inline_error_details(payload: dict[str, Any]) -> tuple[int | None, str]:
         value = payload.get(key)
         if isinstance(value, dict):
             nested_code = _as_code(value.get("code")) or _as_code(value.get("status"))
+            if nested_code is not None and code is None:
+                code = nested_code
             message = _json_error_message(value) or _json_error_message(payload)
             if message:
                 return nested_code or code, message
@@ -221,6 +223,8 @@ def _error_from_body(
         code, message = _inline_error_details(payload)
         detail = _redact(clean_inline_message(message), secrets)
         detail = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", detail)).strip()
+        if not detail and code is not None:
+            detail = f"upstream error (code {code})"
         if detail:
             return _inline_native_error(code, detail, retry_after=retry_after)
     detail = _short_error_detail(response, body, secrets)

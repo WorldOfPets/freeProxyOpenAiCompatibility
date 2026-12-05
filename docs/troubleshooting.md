@@ -392,7 +392,7 @@ GigaChat иногда отвечает `200`, но телом ошибки.
   остальное → `502 upstream_error`. Пустое тело, `204`, не-JSON и HTML —
   `502 upstream_error`; HTML-разметка не выводится.
 - Со `stream: true`: ответ не с `text/event-stream` или `204` даёт обычную
-  JSON-ошибку до начала потока; SSE без кадров `data:` — событие `error`
+  JSON-ошибку до начала потока; SSE без кадров `data:` — data-кадр с `error`
   (`upstream_error`) и `data: [DONE]`. Upstream-ответ закрывается.
 
 Полный разбор — [gigachat.md](gigachat.md#ответы-2xx-и-ошибки-стриминга).

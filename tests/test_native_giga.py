@@ -1706,6 +1706,9 @@ def _fixed_chat_handler(response: httpx.Response):
         ({"error": {"message": "bad credentials", "code": 40003}}, 401, "upstream_auth_error"),
         ({"error": {"message": "slow down", "code": 429}}, 429, "upstream_rate_limited"),
         ({"message": "error-only shape"}, 502, "upstream_error"),
+        ({"code": 40003}, 401, "upstream_auth_error"),
+        ({"status": 429}, 429, "upstream_rate_limited"),
+        ({"error": {"code": 40003}}, 401, "upstream_auth_error"),
     ],
 )
 async def test_giga_non_stream_inline_error_is_not_success(

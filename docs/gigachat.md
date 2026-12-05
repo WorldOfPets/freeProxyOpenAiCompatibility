@@ -234,8 +234,8 @@ legacy `function_call` из раздела 7), но `2xx` от GigaChat боль
 
 - ответ не с `text/event-stream` (JSON, HTML, plain text) или `204` даёт
   обычную JSON-ошибку до начала потока, а не пустой успешный стрим;
-- SSE без единого кадра `data:` завершается событием `error` с
-  `code=upstream_error` и `data: [DONE]`, а не пустым успехом;
+- SSE без единого кадра `data:` завершается data-кадром с `error`
+  (`code=upstream_error`) и `data: [DONE]`, а не пустым успехом;
 - upstream-ответ закрывается в обоих случаях.
 
 ## 5. Модели
@@ -342,7 +342,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `401` после обновления токена | Адаптер уже обновил OAuth-токен, значит отклонены креденшелы или scope. Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и `GIGA_SCOPE`; при необходимости перевыпустите ключ и перезапустите шлюз. Шлюз отдаёт `verification_reason=auth`, `verification_action=env_config`, но HITL-сессию не создаёт. |
 | `429 upstream_rate_limited` | Квота аккаунта, а не клиентский лимит. Смотрите `Retry-After`, держите один поток для `GIGACHAT_API_PERS`, уменьшите `max_rpm`/параллелизм. Это обычная ошибка fallback, не `auth_required`. |
 | `2xx` с inline-ошибкой или пустым/HTML телом (без `stream`) | Inline-ошибка без `choices` не считается успехом: `40003`/`401`/`403` → `upstream_auth_error` (`verification_reason=auth`, `verification_action=env_config`), `429` → `upstream_rate_limited`, остальное → `502 upstream_error`. Пустое тело, `204`, не-JSON и HTML — `502 upstream_error`; HTML-разметка не выводится. |
-| `2xx`, но стрим не начинается или пустой | Ответ не с `text/event-stream` или `204` даёт обычную JSON-ошибку до старта потока; SSE без кадров `data:` отдаёт событие `error` (`upstream_error`) и `data: [DONE]`. Upstream-ответ закрывается. |
+| `2xx`, но стрим не начинается или пустой | Ответ не с `text/event-stream` или `204` даёт обычную JSON-ошибку до старта потока; SSE без кадров `data:` отдаёт data-кадр с `error` (`upstream_error`) и `data: [DONE]`. Upstream-ответ закрывается. |
 | `5xx upstream_unavailable`/`upstream_error` | Временная ошибка OAuth/chat; verification-полей нет. Работает обычный fallback/breaker. |
 | `404 model_not_found` / ошибка модели | Возьмите имя из `GET /v1/models` (`giga/...`) или проверьте `GIGA_MODEL`. |
 | `503 provider_not_configured` | Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`; либо не читается CA bundle при `GIGA_VERIFY_SSL=true`. |
