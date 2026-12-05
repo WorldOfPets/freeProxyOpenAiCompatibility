@@ -198,7 +198,11 @@ class Wizard:
         # Stage 1 ------------------------------------------------------
         self.console.stage(1, TOTAL_STAGES, STAGE_TITLES[0])
         self.console.progress(1, TOTAL_STAGES)
-        preflight = run_preflight(self.cwd, include_network=True)
+        preflight = run_preflight(
+            self.cwd,
+            include_network=True,
+            probe_writes=not self.dry_run,
+        )
         repairable = [item for item in preflight.findings if _is_repairable_placeholder(item)]
         displayed = [item for item in preflight.findings if item not in repairable]
         _print_findings(self.console, displayed)
