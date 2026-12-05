@@ -232,7 +232,9 @@ def _safe_browser_root(browser_dir: Path) -> tuple[Path, str | None]:
     if resolved.anchor:
         with suppress(OSError, RuntimeError, ValueError):
             blocked.add(Path(resolved.anchor).resolve())
-    if resolved in blocked:
+    # ``..`` (or any ancestor of CWD) must not become a profile root: the
+    # provider directory could then resolve back to the checkout itself.
+    if resolved in blocked or cwd.is_relative_to(resolved):
         return default, _browser_root_note(browser_dir, default)
     return browser_dir, None
 
@@ -251,7 +253,7 @@ def _blocked_removal_root(root: Path) -> bool:
         cwd = Path.cwd().resolve()
     except (OSError, RuntimeError, ValueError):
         return True
-    if resolved == cwd:
+    if resolved == cwd or cwd.is_relative_to(resolved):
         return True
     if resolved.anchor:
         with suppress(OSError, RuntimeError, ValueError):
@@ -566,12 +568,21 @@ def _removal_refusal(path: Path, roots: Iterable[Path]) -> tuple[str, bool] | No
     The boolean is True for a link-like refusal, which is a security error, and
     False for a path that is merely outside the configured roots.
     """
-    safe_roots = [root for root in roots if not _blocked_removal_root(root)]
     if _is_link_like(path):
         return "path is a symlink or junction", True
-    for root in safe_roots:
+    try:
+        target = path.resolve()
+        cwd = Path.cwd().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return "cannot resolve path", True
+    # Defense in depth: even if a root slipped through (or a symlink changed
+    # after validation), never remove CWD or one of its ancestors.
+    if target == cwd or cwd.is_relative_to(target):
+        return "path resolves to the working directory or its ancestor", True
+    for root in roots:
         if _is_link_like(root) and _within_unresolved(path, root):
             return "configured auth directory is a symlink or junction", True
+    safe_roots = [root for root in roots if not _blocked_removal_root(root)]
     if any(_inside(path, root) for root in safe_roots):
         return None
     return "path is outside the configured root", False

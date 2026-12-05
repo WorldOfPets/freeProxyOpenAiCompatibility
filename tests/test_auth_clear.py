@@ -990,6 +990,54 @@ def test_clear_blank_browser_dir_object_keeps_cwd_decoy(tmp_path):
     assert decoy not in outcome.removed
 
 
+def test_clear_parent_browser_root_cannot_target_cwd(tmp_path, monkeypatch):
+    project = tmp_path / "deepseek"
+    project.mkdir()
+    marker = project / "marker"
+    marker.write_text("keep", encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    paths = AuthPaths(
+        store=tmp_path / "store" / "tokens.json",
+        browser_dir=Path(".."),
+    )
+    _seed_store(paths, ("deepseek",))
+
+    cleanup_plan = plan(paths=paths, provider="deepseek")
+    assert cleanup_plan.browser_root.resolve() != project.resolve()
+    outcome = execute(cleanup_plan)
+
+    assert project.is_dir()
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert project not in outcome.removed
+
+
+def test_removal_refusal_rejects_target_cwd_and_ancestors(tmp_path, monkeypatch):
+    project = tmp_path / "deepseek"
+    project.mkdir()
+    monkeypatch.chdir(project)
+
+    for target in (Path("../deepseek"), Path("..")):
+        refusal = cleanup._removal_refusal(target, (Path(".."),))
+        assert refusal is not None
+        assert refusal[1] is True
+        assert "working directory" in refusal[0] or "symlink" in refusal[0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks are exercised on POSIX")
+def test_removal_refusal_keeps_symlink_root_security_signal(tmp_path, monkeypatch):
+    project = tmp_path / "deepseek"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    link = tmp_path / "browser-link"
+    link.symlink_to(project, target_is_directory=True)
+
+    refusal = cleanup._removal_refusal(link / "qwen", (link,))
+    assert refusal is not None
+    assert refusal[1] is True
+    assert "symlink" in refusal[0]
+
+
 def test_clear_custom_non_cwd_browser_dir_still_works(tmp_path):
     custom = tmp_path / "custom-browser"
     paths = AuthPaths(store=tmp_path / "secrets" / "tokens.json", browser_dir=custom)
