@@ -15,7 +15,7 @@ uv run freeproxy-setup --agent all --yes
 
 ## Матрица поддержки
 
-Проверка указана на 2026-11-28. `auto` — CLI пишет конфиг, `manual` — печатает
+Даты проверок указаны в таблице. `auto` — CLI пишет конфиг, `manual` — печатает
 значения для GUI, `incompatible` — объясняет мост и ничего не пишет.
 
 | Агент | Режим | Проверка | Гайд |
@@ -26,7 +26,7 @@ uv run freeproxy-setup --agent all --yes
 | Cline | `manual` | проверено вручную в UI, 2026-11-28 | [cline.md](agents/cline.md) |
 | Roo Code | `manual` | проверено вручную в UI, 2026-11-28 | [roo.md](agents/roo.md) |
 | Cursor | `incompatible` | 3.32.10: нет Override Base URL; CLI использует свой API | [cursor.md](agents/cursor.md) |
-| Claude Code | `incompatible` | нужен мост; не проверен | [claude.md](agents/claude.md) |
+| Claude Code | `incompatible` | мост LiteLLM 1.112.2 + Claude Code 2.1.337 (2026-12-05): чат и streaming; tool use ждёт #89 | [claude.md](agents/claude.md) |
 
 ## Гайды по агентам
 
@@ -39,7 +39,7 @@ uv run freeproxy-setup --agent all --yes
 - [Roo Code](agents/roo.md) — проверено вручную в UI.
 - [Cursor](agents/cursor.md) — несовместим в 3.32.10 (нет base URL override;
   CLI использует собственный API).
-- [Claude Code](agents/claude.md) — несовместим без моста.
+- [Claude Code](agents/claude.md) — прямого подключения нет, проверен мост LiteLLM: чат и streaming работают, tool use ждёт исправления #89.
 
 ## CLI
 
@@ -118,7 +118,20 @@ Stateless-подмножество Responses API: `input` (строка/items), 
   вручную.
 - **Backup.** Копия `<path>.bak-YYYYmmdd-HHMMSS` создаётся только когда файл
   действительно перезаписывается (создание нового файла, no-op, `--dry-run` и
-  `--print` backup не делают). Права исходного файла сохраняются.
+  `--print` backup не делают). Права обычного файла сохраняются на POSIX; на
+  Windows перенос mode пропускается, и бэкап сохраняет режим, выставленный при
+  создании; если путь — симлинк, backup хранит саму ссылку, а путь заменяется
+  обычным файлом с режимом по умолчанию, цель ссылки не изменяется.
+- **Симлинки.** Симлинк в целевом пути конфига (висячий или рабочий) считается
+  существующим (для проверки и backup) и не разыменовывается при записи.
+  OpenCode и Continue без `--force` отказываются
+  (`refused`/`would-refuse`), даже если ссылка висячая. Codex читает
+  существующий файл для TOML-мержа: без `--force` это no-op или добавление
+  недостающих таблиц без перезаписи существующих, с `--force` — перезапись
+  таблиц; висячую ссылку он создаёт заново в обоих режимах. При записи backup
+  сохраняет саму ссылку как `<path>.bak-YYYYmmdd-HHMMSS`, а путь заменяется
+  обычным файлом; цель ссылки не перезаписывается (Codex может прочитать её
+  для мержа). Занятое висячее имя `.bak-*` пропускается в пользу `-1`, `-2`, ...
 - **`--dry-run`** показывает реальный исход: `would-create`, `would-update`
   (включая точные блоки, которые будут добавлены в Codex-конфиг),
   `would-noop` (обе таблицы уже есть) или `would-refuse` (существующий

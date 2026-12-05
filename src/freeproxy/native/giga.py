@@ -26,7 +26,14 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .common import NativeError, native_error_body, openai_error_event, retry_after_seconds
+from .common import (
+    NativeError,
+    clean_inline_message,
+    native_error_body,
+    openai_error_event,
+    read_bounded_body,
+    retry_after_seconds,
+)
 
 logger = logging.getLogger("freeproxy.native.giga")
 
@@ -133,6 +140,113 @@ def _upstream_message(
     detail = _short_error_detail(response, body, secrets)
     message = f"GigaChat upstream error (HTTP {status})"
     return f"{message}: {detail}" if detail else message
+
+
+def _as_code(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _inline_error_details(payload: dict[str, Any]) -> tuple[int | None, str]:
+    """Return ``(code, message)`` for a 2xx inline error envelope."""
+    code = _as_code(payload.get("code")) or _as_code(payload.get("status"))
+    for key in ("error", "detail", "message"):
+        value = payload.get(key)
+        if isinstance(value, dict):
+            nested_code = _as_code(value.get("code")) or _as_code(value.get("status"))
+            if nested_code is not None and code is None:
+                code = nested_code
+            message = _json_error_message(value) or _json_error_message(payload)
+            if message:
+                return nested_code or code, message
+        elif isinstance(value, str) and value.strip():
+            return code, value.strip()
+    return code, _json_error_message(payload)
+
+
+def _inline_native_error(
+    code: int | None,
+    message: str,
+    *,
+    retry_after: int | None = None,
+) -> NativeError:
+    """Map an explicit inline GigaChat error code to a structured NativeError."""
+    if code in {401, 40003, 403}:
+        status = 403 if code == 403 else 401
+        return NativeError(
+            status,
+            f"GigaChat upstream authentication error: {message}",
+            "upstream_auth_error",
+            retry_after=retry_after,
+            verification_reason="auth",
+            verification_action="env_config",
+        )
+    if code == 429:
+        return NativeError(
+            429,
+            f"GigaChat rate limit: {message}",
+            "upstream_rate_limited",
+            retry_after=retry_after,
+        )
+    return NativeError(
+        502,
+        f"GigaChat error: {message}",
+        "upstream_error",
+        retry_after=retry_after,
+    )
+
+
+def _has_usable_choices(payload: dict[str, Any]) -> bool:
+    choices = payload.get("choices")
+    return isinstance(choices, list) and any(isinstance(choice, dict) for choice in choices)
+
+
+def _error_from_body(
+    response: httpx.Response,
+    body: bytes,
+    secrets: Sequence[str],
+) -> NativeError:
+    """Map a 2xx non-SSE/inline-error body to a structured NativeError."""
+    retry_after = retry_after_seconds(response)
+    text = body.decode("utf-8", "replace")
+    payload: Any = None
+    with contextlib.suppress(ValueError):
+        payload = json.loads(text)
+    if isinstance(payload, dict):
+        code, message = _inline_error_details(payload)
+        detail = _redact(clean_inline_message(message), secrets)
+        detail = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", detail)).strip()
+        if not detail and code is not None:
+            detail = f"upstream error (code {code})"
+        if detail:
+            return _inline_native_error(code, detail, retry_after=retry_after)
+    detail = _short_error_detail(response, body, secrets)
+    if not detail:
+        return NativeError(
+            502,
+            "GigaChat returned an empty response",
+            "upstream_error",
+            retry_after=retry_after,
+        )
+    lowered = text.lower()
+    hint = (
+        " (HTML error page)"
+        if any(marker in lowered for marker in ("<html", "<!doctype", "<body"))
+        else ""
+    )
+    return NativeError(
+        502,
+        f"GigaChat returned an unexpected upstream response{hint}: {detail}",
+        "upstream_error",
+        retry_after=retry_after,
+    )
 
 
 def _request_arguments(arguments: Any) -> Any:
@@ -830,20 +944,24 @@ class GigaService:
             body = await response.aread()
         finally:
             await response.aclose()
+        if not body.strip():
+            raise NativeError(
+                502,
+                "GigaChat returned an empty response",
+                "upstream_error",
+            )
         try:
             data = json.loads(body)
         except ValueError:
-            raise NativeError(
-                502,
-                "GigaChat returned a non-JSON response",
-                "upstream_error",
-            ) from None
+            raise _error_from_body(response, body, self._secrets()) from None
         if not isinstance(data, dict):
             raise NativeError(
                 502,
                 "GigaChat returned an unexpected JSON value",
                 "upstream_error",
             )
+        if not _has_usable_choices(data):
+            raise _error_from_body(response, body, self._secrets())
         return translate_response(data)
 
     async def open_stream(self, payload: dict[str, Any]) -> GigaCompletion:
@@ -851,19 +969,35 @@ class GigaService:
         response = await self._send(payload, stream=True)
         if response.status_code >= 400:
             await self._raise_for_error(response)
+        content_type = response.headers.get("content-type", "").lower()
+        if response.status_code == 204 or "text/event-stream" not in content_type:
+            try:
+                body = await read_bounded_body(response)
+            finally:
+                await response.aclose()
+            raise _error_from_body(response, body, self._secrets())
         return GigaCompletion(response)
 
     async def stream_chat(self, completion: GigaCompletion) -> AsyncIterator[bytes]:
         buffer = b""
+        saw_data = False
         try:
             async for chunk in completion.chunks():
                 buffer += chunk
                 while (index := buffer.find(b"\n")) >= 0:
                     line = buffer[: index + 1]
                     buffer = buffer[index + 1 :]
+                    saw_data = saw_data or line.lstrip().startswith(b"data:")
                     yield _translate_sse_line(line)
             if buffer:
+                saw_data = saw_data or buffer.lstrip().startswith(b"data:")
                 yield _translate_sse_line(buffer)
+            if not saw_data:
+                yield openai_error_event(
+                    "GigaChat returned an empty stream",
+                    "upstream_error",
+                )
+                yield b"data: [DONE]\n\n"
         except httpx.HTTPError as exc:
             logger.warning("native GigaChat stream error: %s", type(exc).__name__)
             yield openai_error_event(

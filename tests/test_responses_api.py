@@ -955,6 +955,43 @@ async def test_responses_requires_auth(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_responses_200_inline_error_is_not_completed(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"error": {"message": "not logged in", "code": "upstream_error"}},
+        )
+
+    payload = {"model": "glm/glm-4.7", "input": "hello"}
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.post("/v1/responses", json=payload, headers=auth_headers)
+
+    assert response.status_code == 503
+    assert "response.completed" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_responses_empty_stream_is_not_completed(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b"",
+        )
+
+    payload = {"model": "glm/glm-4.7", "input": "hello", "stream": True}
+    async with (
+        gateway(make_settings(), make_config(), handler) as (_app, client),
+        client.stream("POST", "/v1/responses", json=payload, headers=auth_headers) as response,
+    ):
+        raw = b"".join([chunk async for chunk in response.aiter_bytes()])
+
+    text = raw.decode()
+    assert "response.completed" not in text
+    assert "response.failed" in text or "event: error" in text
+
+
+@pytest.mark.asyncio
 async def test_chat_completions_still_works_after_change(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

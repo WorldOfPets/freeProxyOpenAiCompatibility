@@ -1695,3 +1695,169 @@ async def test_giga_oauth_status_mapping(status, expected_status, expected_code,
         assert error.verification_action is None
     if status == 429:
         assert error.retry_after == 7
+
+
+def _fixed_chat_handler(response: httpx.Response):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/oauth"):
+            return _oauth()
+        return response
+
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "expected_status", "expected_code"),
+    [
+        ({"error": {"message": "upstream broke", "code": 500}}, 502, "upstream_error"),
+        ({"error": {"message": "expired token", "code": 401}}, 401, "upstream_auth_error"),
+        ({"error": {"message": "forbidden token", "code": 403}}, 403, "upstream_auth_error"),
+        ({"error": {"message": "bad credentials", "code": 40003}}, 401, "upstream_auth_error"),
+        ({"error": {"message": "slow down", "code": 429}}, 429, "upstream_rate_limited"),
+        ({"message": "error-only shape"}, 502, "upstream_error"),
+        ({"code": 40003}, 401, "upstream_auth_error"),
+        ({"status": 429}, 429, "upstream_rate_limited"),
+        ({"error": {"code": 40003}}, 401, "upstream_auth_error"),
+    ],
+)
+async def test_giga_non_stream_inline_error_is_not_success(
+    payload: dict[str, Any],
+    expected_status: int,
+    expected_code: str,
+):
+    app = _tool_app(_fixed_chat_handler(httpx.Response(200, json=payload)))
+    try:
+        response = await _post_chat(app)
+    finally:
+        await app.state.close()
+
+    assert response.status_code == expected_status
+    error = response.json()["error"]
+    assert error["code"] == expected_code
+    if expected_code == "upstream_auth_error":
+        assert error["verification_reason"] == "auth"
+        assert error["verification_action"] == "env_config"
+    assert "choices" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_giga_non_stream_html_2xx_is_rejected_without_dumping_markup():
+    app = _tool_app(
+        _fixed_chat_handler(
+            httpx.Response(
+                200,
+                text="<html><body>WAF blocked this request</body></html>",
+                headers={"content-type": "text/html"},
+            )
+        )
+    )
+    try:
+        response = await _post_chat(app)
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "upstream_error"
+    assert "WAF blocked this request" in error["message"]
+    assert "<html" not in response.text
+    assert "<body" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream",
+    [
+        httpx.Response(200, content=b""),
+        httpx.Response(204),
+    ],
+)
+async def test_giga_non_stream_empty_and_204_are_rejected(upstream: httpx.Response):
+    app = _tool_app(_fixed_chat_handler(upstream))
+    try:
+        response = await _post_chat(app)
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "upstream_error"
+    assert upstream.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "content_type"),
+    [
+        (b'{"error": {"message": "not sse", "code": 500}}', "application/json"),
+        (b"<html><body>WAF</body></html>", "text/html"),
+        (b"plain text error", "text/plain"),
+    ],
+)
+async def test_giga_stream_non_sse_2xx_is_rejected_before_streaming(
+    body: bytes,
+    content_type: str,
+):
+    recording = RecordingStream([body])
+    upstream = httpx.Response(
+        200,
+        stream=recording,
+        headers={"content-type": content_type},
+    )
+    app = _tool_app(_fixed_chat_handler(upstream))
+    try:
+        response = await _post_chat(
+            app,
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            },
+        )
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 502
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["error"]["code"] == "upstream_error"
+    assert "<html" not in response.text
+    assert recording.closed
+
+
+@pytest.mark.asyncio
+async def test_giga_empty_sse_stream_emits_error_event_and_done():
+    recording = RecordingStream([b": keepalive\n\n"])
+    upstream = httpx.Response(
+        200,
+        stream=recording,
+        headers={"content-type": "text/event-stream"},
+    )
+    app = _tool_app(_fixed_chat_handler(upstream))
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://native"
+            ) as client,
+            client.stream(
+                "POST",
+                "/v1/chat/completions",
+                json={
+                    "model": "GigaChat-3-Ultra",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
+                },
+            ) as response,
+        ):
+            body = b"".join([chunk async for chunk in response.aiter_bytes()])
+    finally:
+        await app.state.close()
+
+    assert response.status_code == 200
+    events = [
+        json.loads(line[len(b"data: ") :])
+        for line in body.splitlines()
+        if line.startswith(b"data: ") and b"[DONE]" not in line
+    ]
+    assert events and events[-1]["error"]["code"] == "upstream_error"
+    assert b"data: [DONE]\n\n" in body
+    assert recording.closed

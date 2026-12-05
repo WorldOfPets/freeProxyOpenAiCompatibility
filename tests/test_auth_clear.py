@@ -946,6 +946,114 @@ def test_clear_one_provider_keeps_store_backup_and_vault(tmp_path):
     assert vault.exists()
 
 
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_clear_blank_browser_dir_env_keeps_cwd_decoy(tmp_path, monkeypatch, blank):
+    decoy = tmp_path / "deepseek"
+    decoy.mkdir()
+    (decoy / "marker").write_text("keep", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(tmp_path / "secrets" / "tokens.json"))
+    monkeypatch.setenv("FP_AUTH_BROWSER_DIR", blank)
+
+    paths = AuthPaths.from_env()
+    assert paths.browser_dir == Path("secrets/browser")
+    _seed_store(paths, ("deepseek",))
+
+    cleanup_plan = plan(paths=paths, provider="deepseek")
+    assert cleanup_plan.browser_root.resolve() != Path.cwd().resolve()
+    outcome = execute(cleanup_plan)
+
+    assert outcome.errors == []
+    assert decoy.is_dir()
+    assert (decoy / "marker").read_text(encoding="utf-8") == "keep"
+    assert decoy not in outcome.removed
+    assert decoy not in outcome.would_remove
+
+
+def test_clear_blank_browser_dir_object_keeps_cwd_decoy(tmp_path):
+    decoy = tmp_path / "deepseek"
+    decoy.mkdir()
+    (decoy / "marker").write_text("keep", encoding="utf-8")
+    paths = AuthPaths(
+        store=tmp_path / "secrets" / "tokens.json",
+        browser_dir=Path(""),
+    )
+    _seed_store(paths, ("deepseek",))
+
+    cleanup_plan = plan(paths=paths, provider="deepseek")
+    assert cleanup_plan.browser_root.resolve() != Path.cwd().resolve()
+    assert any("working directory" in note for note in cleanup_plan.notes)
+    outcome = execute(cleanup_plan)
+
+    assert outcome.errors == []
+    assert decoy.is_dir()
+    assert (decoy / "marker").read_text(encoding="utf-8") == "keep"
+    assert decoy not in outcome.removed
+
+
+def test_clear_parent_browser_root_cannot_target_cwd(tmp_path, monkeypatch):
+    project = tmp_path / "deepseek"
+    project.mkdir()
+    marker = project / "marker"
+    marker.write_text("keep", encoding="utf-8")
+    monkeypatch.chdir(project)
+
+    paths = AuthPaths(
+        store=tmp_path / "store" / "tokens.json",
+        browser_dir=Path(".."),
+    )
+    _seed_store(paths, ("deepseek",))
+
+    cleanup_plan = plan(paths=paths, provider="deepseek")
+    assert cleanup_plan.browser_root.resolve() != project.resolve()
+    outcome = execute(cleanup_plan)
+
+    assert project.is_dir()
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert project not in outcome.removed
+
+
+def test_removal_refusal_rejects_target_cwd_and_ancestors(tmp_path, monkeypatch):
+    project = tmp_path / "deepseek"
+    project.mkdir()
+    monkeypatch.chdir(project)
+
+    for target in (Path("../deepseek"), Path("..")):
+        refusal = cleanup._removal_refusal(target, (Path(".."),))
+        assert refusal is not None
+        assert refusal[1] is True
+        assert "working directory" in refusal[0] or "symlink" in refusal[0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks are exercised on POSIX")
+def test_removal_refusal_keeps_symlink_root_security_signal(tmp_path, monkeypatch):
+    project = tmp_path / "deepseek"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    link = tmp_path / "browser-link"
+    link.symlink_to(project, target_is_directory=True)
+
+    refusal = cleanup._removal_refusal(link / "qwen", (link,))
+    assert refusal is not None
+    assert refusal[1] is True
+    assert "symlink" in refusal[0]
+
+
+def test_clear_custom_non_cwd_browser_dir_still_works(tmp_path):
+    custom = tmp_path / "custom-browser"
+    paths = AuthPaths(store=tmp_path / "secrets" / "tokens.json", browser_dir=custom)
+    _seed_store(paths, ("qwen",))
+    profile = paths.browser_profile("qwen")
+    profile.mkdir(parents=True)
+    (profile / "marker").write_text("profile", encoding="utf-8")
+
+    outcome = execute(plan(paths=paths, provider="qwen"))
+
+    assert outcome.errors == []
+    assert not outcome.warnings
+    assert not profile.exists()
+    assert profile in outcome.removed
+
+
 def test_clear_absolute_default_store_deduplicates_backups(tmp_path):
     paths = AuthPaths(
         store=(tmp_path / "secrets" / "tokens.json").resolve(),

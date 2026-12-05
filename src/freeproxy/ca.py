@@ -16,14 +16,12 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import ssl
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -225,14 +223,18 @@ def _validate_pems(entries: Mapping[str, bytes]) -> None:
 
 
 def _backup(path: Path) -> Path:
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    candidate = path.with_name(f"{path.name}.bak-{stamp}")
-    counter = 1
-    while candidate.exists():
-        candidate = path.with_name(f"{path.name}.bak-{stamp}-{counter}")
-        counter += 1
-    shutil.copy2(path, candidate)
-    return candidate
+    """Back up ``path`` without following a symlink or an existing ``.bak-*`` link.
+
+    Delegating to :func:`freeproxy.setup.backup.backup_file` keeps the same
+    ``<name>.bak-YYYYmmdd-HHMMSS[-N]`` naming while storing a symlink as a link
+    (including dangling links) and creating backups exclusively.
+    """
+    from .setup.backup import backup_file
+
+    backup = backup_file(path)
+    if backup is None:
+        raise CAError(f"cannot back up {path}: it no longer exists.")
+    return backup
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -431,7 +433,9 @@ def install(
     bundle_path = target_dir / BUNDLE_NAME
     targets = (root_path, sub_path, bundle_path)
 
-    existing = [path for path in targets if path.exists()]
+    # ``lexists`` treats a dangling symlink as an existing target, so it is
+    # refused without ``--force`` and backed up as a link under ``--force``.
+    existing = [path for path in targets if os.path.lexists(path)]
     if existing and not force:
         listed = "\n".join(f"  {path}" for path in existing)
         raise CAError(

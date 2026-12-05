@@ -14,6 +14,7 @@ from freeproxy.config import ProxyConfig
 from freeproxy.native.common import NativeError
 from freeproxy.native.glm import (
     GlmHttpTransport,
+    GlmService,
     GlmStreamParser,
     create_glm_app,
     generate_signature,
@@ -220,6 +221,22 @@ async def test_glm_native_stream_tool_call(tmp_path):
     assert b'"tool_calls"' in body
     assert b'"read_file"' in body
     assert b"[DONE]" in body
+
+
+@pytest.mark.asyncio
+async def test_glm_stream_chat_closes_completion_on_early_close(tmp_path):
+    completion = FakeGlmCompletion([_sse({"data": {"delta_content": "hello"}}), "data: [DONE]"])
+    service = GlmService(tmp_path / "tokens.json", FakeGlmTransport([]))
+
+    stream = service.stream_chat(
+        {"model": "glm-5.3", "messages": [{"role": "user", "content": "hi"}]},
+        completion,
+    )
+    first = await anext(stream)
+    await stream.aclose()
+
+    assert first.startswith(b"data: ")
+    assert completion.closed is True
 
 
 @pytest.mark.asyncio

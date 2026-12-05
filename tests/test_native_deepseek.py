@@ -8,7 +8,11 @@ import pytest
 
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig
-from freeproxy.native.deepseek import create_deepseek_app
+from freeproxy.native.deepseek import (
+    DeepSeekService,
+    DeepSeekStreamParser,
+    create_deepseek_app,
+)
 from freeproxy.native.pow import PowSolver
 
 from .conftest import gateway, make_provider, make_settings
@@ -286,6 +290,34 @@ async def test_native_deepseek_stream_and_tool_call(tmp_path, monkeypatch):
     assert b'"tool_calls"' in body
     assert b'"read_file"' in body
     assert b"[DONE]" in body
+
+
+class _EarlyCloseCompletion:
+    def __init__(self) -> None:
+        self.parser = DeepSeekStreamParser()
+        self.closed = False
+
+    async def deltas(self):
+        yield "content", ""
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_deepseek_stream_chat_closes_completion_on_early_close(tmp_path):
+    completion = _EarlyCloseCompletion()
+    service = DeepSeekService(tmp_path / "tokens.json")
+
+    stream = service.stream_chat(
+        {"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]},
+        completion,  # type: ignore[arg-type]
+    )
+    first = await anext(stream)
+    await stream.aclose()
+
+    assert first.startswith(b"data: ")
+    assert completion.closed is True
 
 
 @pytest.mark.asyncio

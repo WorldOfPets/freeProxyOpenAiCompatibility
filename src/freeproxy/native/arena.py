@@ -571,6 +571,13 @@ class ArenaBrowserTransport:
                 await browser.close()
 
     async def _close_browser(self) -> None:
+        """Release page/context/browser/Playwright, tolerating partial startup.
+
+        Every step is bounded and best-effort so a closed window or crashed
+        browser cannot hang ``aclose`` or a restart. References are cleared
+        before touching the objects, so a failed close cannot leave half-old
+        state behind.
+        """
         context, browser, playwright = self._context, self._browser, self._playwright
         self._page = None
         self._context = None
@@ -579,13 +586,13 @@ class ArenaBrowserTransport:
         self._proxy_index = None
         if context is not None:
             with contextlib.suppress(Exception):
-                await context.close()
+                await asyncio.wait_for(context.close(), timeout=self._cleanup_timeout_seconds)
         if browser is not None and browser is not context:
             with contextlib.suppress(Exception):
-                await browser.close()
+                await asyncio.wait_for(browser.close(), timeout=self._cleanup_timeout_seconds)
         if playwright is not None:
             with contextlib.suppress(Exception):
-                await playwright.stop()
+                await asyncio.wait_for(playwright.stop(), timeout=self._cleanup_timeout_seconds)
 
     def _select_proxy(self) -> tuple[int | None, dict[str, str] | None]:
         """Resolve the egress proxy for this browser start.
@@ -657,6 +664,17 @@ class ArenaBrowserTransport:
                 )
             if self._page is not None and not self._page.is_closed():
                 return
+            # A closed page or a partially started browser must be released
+            # before the new Playwright/browser/context/page are created; else
+            # the new references orphan the old browser process. References are
+            # cleared first, so a failed reopen cannot leave half-old state.
+            if (
+                self._page is not None
+                or self._context is not None
+                or self._browser is not None
+                or self._playwright is not None
+            ):
+                await self._close_browser()
             auth = await self._auth_async()
             cookies = self._normalize_cookies(auth.get("cookies"))
             proxy_index, proxy = self._select_proxy()

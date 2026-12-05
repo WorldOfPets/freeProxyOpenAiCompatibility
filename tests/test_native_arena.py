@@ -39,6 +39,7 @@ from .test_native_qwen_cleanup import (
     FakeBrowser,
     FakeChromium,
     FakeContext,
+    HangingClose,
     install_playwright,
 )
 
@@ -857,6 +858,108 @@ async def test_arena_persistent_launch_args_disable_env_proxy(tmp_path, monkeypa
     assert chromium.persistent_count == 1
     assert "--no-proxy-server" in chromium.persistent_kwargs[0]["args"]
     await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_closed_page_restart_releases_old_resources(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    fake = install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    await transport._ensure_started()
+    old_browser = transport._browser
+    old_context = transport._context
+    old_page = transport._page
+    assert old_browser is not None and old_context is not None and old_page is not None
+
+    old_page.closed = True
+    await transport._ensure_started()
+
+    assert fake.start_count == 2
+    assert chromium.launch_count == 2
+    assert old_context.close_count == 1
+    assert old_browser.close_count == 1
+    assert fake.stop_count == 1
+    assert transport._browser is not old_browser
+    assert transport._context is not old_context
+    assert transport._page is not old_page
+    assert transport._page is not None and not transport._page.is_closed()
+
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_repeated_closed_page_restarts_do_not_accumulate(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    fake = install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    await transport._ensure_started()
+    released = []
+    for _ in range(3):
+        old_browser = transport._browser
+        old_context = transport._context
+        assert old_browser is not None and old_context is not None
+        assert transport._page is not None
+        released.append((old_browser, old_context))
+
+        transport._page.closed = True
+        await transport._ensure_started()
+
+        assert old_browser.close_count == 1
+        assert old_context.close_count == 1
+
+    assert fake.start_count == 4
+    assert chromium.launch_count == 4
+    assert fake.stop_count == 3
+    assert all(browser.close_count == 1 for browser, _ in released)
+    assert all(context.close_count == 1 for _, context in released)
+
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_aclose_after_closed_page_restart_is_idempotent(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    fake = install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    await transport._ensure_started()
+    assert transport._page is not None
+    transport._page.closed = True
+    await transport._ensure_started()
+    new_browser = transport._browser
+    new_context = transport._context
+    assert new_browser is not None and new_context is not None
+
+    await transport.aclose()
+    await transport.aclose()
+
+    assert new_context.close_count == 1
+    assert new_browser.close_count == 1
+    assert fake.stop_count == 2
+    assert transport._closed is True
+    assert transport._page is None
+    assert transport._browser is None
+    assert transport._context is None
+    assert transport._playwright is None
+
+
+@pytest.mark.asyncio
+async def test_arena_close_browser_propagates_cancellation(tmp_path):
+    transport = ArenaBrowserTransport(_store(tmp_path))
+    context = HangingClose()
+    transport._context = context
+
+    task = asyncio.create_task(transport._close_browser())
+    await asyncio.wait_for(context.started.wait(), timeout=1)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert context.close_count == 1
+    assert transport._context is None
 
 
 @pytest.mark.asyncio

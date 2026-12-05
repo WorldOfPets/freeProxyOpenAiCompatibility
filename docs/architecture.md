@@ -7,7 +7,7 @@
 - GLM: подпись, Aliyun captcha/device-token pool, WAF-ошибки, SSE;
 - Qwen: встроенный Playwright-page для WAF-защищённых запросов, SSE;
 - DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim;
-- GigaChat: OAuth-токен и проброс OpenAI-compatible JSON/SSE без разбора.
+- GigaChat: OAuth-токен, валидация `2xx` и проброс валидных OpenAI JSON/SSE.
 
 Дополнительно в форке есть экспериментальный браузерный провайдер Arena.ai:
 в общих конфигах он выключен (`enabled: false`) и включается только локальным

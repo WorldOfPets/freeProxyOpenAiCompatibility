@@ -276,6 +276,9 @@ uv run freeproxy
 аккаунта), но её нет у аккаунта: Qwen web отвечает `Not_Found` /
 `Model not found` на создание чата или completion. Сообщение содержит имя
 модели, а в ответе есть `X-FreeProxy-Upstream-Status: 404`.
+Для Qwen явно запрошенное имя, которого нет ни в статическом списке, ни в
+списке аккаунта, тоже даёт `404 model_not_found` — тихой подмены на
+`DEFAULT_MODEL` больше нет.
 
 Выберите модель из `GET /v1/models` (после первого чата там список именно
 вашего аккаунта) или запросите другого провайдера через `X-FreeProxy-Provider`.
@@ -493,6 +496,23 @@ upstream_rate_limited`. Физлицам доступен один поток �
 Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`.
 Chat отвечает `503`, health — `503`. `uv run python scripts/check_upstreams.py`
 показывает строку `native giga` с detail об отсутствующих креденшелах.
+
+### `2xx` с ошибкой вместо ответа
+
+GigaChat иногда отвечает `200`, но телом ошибки.
+
+- Без `stream`: inline-ошибка без пригодных `choices` возвращается как
+  OpenAI-ошибка, а не пустой успех. `40003`/`401`/`403` →
+  `upstream_auth_error` (`verification_reason=auth`,
+  `verification_action=env_config`), `429` → `upstream_rate_limited`,
+  остальное → `502 upstream_error`. Пустое тело, `204`, не-JSON и HTML —
+  `502 upstream_error`; HTML-разметка не выводится.
+- Со `stream: true`: ответ не с `text/event-stream` или `204` даёт обычную
+  JSON-ошибку до начала потока; SSE без кадров `data:` — data-кадр с `error`
+  (`upstream_error`) и `data: [DONE]`. Upstream-ответ закрывается.
+
+Полный разбор — [gigachat.md](gigachat.md#ответы-2xx-и-ошибки-стриминга).
+
 ## OpenCode
 
 ### После `freeproxy-up` терминал заполняется буквами/символами

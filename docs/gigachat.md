@@ -56,6 +56,10 @@ uv run freeproxy-ca check
 `giga-ca-bundle.pem` с правами `600` и в конце печатает
 `GIGA_CA_BUNDLE=<путь>`. Повторный запуск без `--force` существующие файлы не
 перезаписывает; с `--force` рядом остаётся бэкап `.bak-YYYYmmdd-HHMMSS`.
+Симлинк в целевом пути (висячий или рабочий) считается существующим: без
+`--force` установка отказывается, с `--force` сохраняет саму ссылку как
+`.bak-*`, не читая и не меняя её цель, и заменяет путь обычным файлом `600`.
+Занятое висячее `.bak-*` имя пропускается (`-1`, `-2`, ...).
 `check --json` возвращает `{ok, path, size, error?}`.
 
 Ручная сборка возможна, но обычно не нужна: Root CA и Sub CA с
@@ -162,6 +166,10 @@ uv run freeproxy-up
 бэкапом), `--opencode` (запустить OpenCode). OpenCode по умолчанию **не**
 запускается, а в не-TTY терминале не стартует даже с `--opencode`. Остановка —
 `uv run freeproxy-down`, логи — `uv run freeproxy-logs`.
+`.env` должен быть обычным файлом: симлинк (висячий или рабочий) отклоняется
+без `--force-env`. С флагом сама ссылка сохраняется как `.env.bak-*`, а новый
+обычный `.env` пишется с правами `0600`, без чтения и изменения цели ссылки;
+висячее имя `.env.bak-*` пропускается в пользу `-1`, `-2`, ....
 
 Если нужен полный контроль, остаётся ручной путь:
 
@@ -200,7 +208,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-Стриминг (SSE проходит насквозь; `-N` отключает буферизацию curl):
+Стриминг (`-N` отключает буферизацию curl):
 
 ```bash
 curl -N http://127.0.0.1:8080/v1/chat/completions \
@@ -212,6 +220,31 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
     "messages": [{"role": "user", "content": "Считай до пяти"}]
   }'
 ```
+
+### Ответы `2xx` и ошибки стриминга
+
+Валидный JSON и SSE по-прежнему проходят без изменений (кроме перевода
+legacy `function_call` из раздела 7), но `2xx` от GigaChat больше не считается
+успехом автоматически.
+
+Без `stream`:
+
+- JSON с пригодными `choices` отдаётся как есть;
+- inline-ошибка (`error`/`message`/`code` без пригодных `choices`) возвращается
+  OpenAI-совместимой ошибкой, а не пустым успешным completion;
+- коды авторизации `40003`/`401`/`403` → `upstream_auth_error` с
+  `verification_reason=auth` и `verification_action=env_config`; `429` →
+  `upstream_rate_limited`; остальные inline-ошибки → `502 upstream_error`;
+- пустое тело, `204`, не-JSON и HTML отклоняются как `502 upstream_error`;
+  HTML-разметка в ответ не попадает, остаётся короткий фрагмент без тегов.
+
+С `stream: true`:
+
+- ответ не с `text/event-stream` (JSON, HTML, plain text) или `204` даёт
+  обычную JSON-ошибку до начала потока, а не пустой успешный стрим;
+- SSE без единого кадра `data:` завершается data-кадром с `error`
+  (`code=upstream_error`) и `data: [DONE]`, а не пустым успехом;
+- upstream-ответ закрывается в обоих случаях.
 
 ## 5. Модели
 
@@ -314,8 +347,11 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 |---|---|
 | `CERTIFICATE_VERIFY_FAILED`, `unable to get local issuer certificate` | Нет российского CA. Соберите `giga-ca-bundle.pem` (шаг 2) и укажите `GIGA_CA_BUNDLE`. `GIGA_VERIFY_SSL=false` — только для отладки. |
 | `GIGA_CA_BUNDLE` не найден | Путь не существует или файл не читается. Шлюз стартует, но провайдер unhealthy: `/health` → `503`, chat → `503 provider_not_configured`. Исправьте путь и перезапустите. |
+| `.env` или CA-путь — симлинк | `freeproxy-up` без `--force-env` и `freeproxy-ca install` без `--force` отказываются. Флаг сохраняет саму ссылку как `.bak-*` и пишет обычный файл, не трогая цель. |
 | `401` после обновления токена | Адаптер уже обновил OAuth-токен, значит отклонены креденшелы или scope. Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и `GIGA_SCOPE`; при необходимости перевыпустите ключ и перезапустите шлюз. Шлюз отдаёт `verification_reason=auth`, `verification_action=env_config`, но HITL-сессию не создаёт. |
 | `429 upstream_rate_limited` | Квота аккаунта, а не клиентский лимит. Смотрите `Retry-After`, держите один поток для `GIGACHAT_API_PERS`, уменьшите `max_rpm`/параллелизм. Это обычная ошибка fallback, не `auth_required`. |
+| `2xx` с inline-ошибкой или пустым/HTML телом (без `stream`) | Inline-ошибка без `choices` не считается успехом: `40003`/`401`/`403` → `upstream_auth_error` (`verification_reason=auth`, `verification_action=env_config`), `429` → `upstream_rate_limited`, остальное → `502 upstream_error`. Пустое тело, `204`, не-JSON и HTML — `502 upstream_error`; HTML-разметка не выводится. |
+| `2xx`, но стрим не начинается или пустой | Ответ не с `text/event-stream` или `204` даёт обычную JSON-ошибку до старта потока; SSE без кадров `data:` отдаёт data-кадр с `error` (`upstream_error`) и `data: [DONE]`. Upstream-ответ закрывается. |
 | `5xx upstream_unavailable`/`upstream_error` | Временная ошибка OAuth/chat; verification-полей нет. Работает обычный fallback/breaker. |
 | `404 model_not_found` / ошибка модели | Возьмите имя из `GET /v1/models` (`giga/...`) или проверьте `GIGA_MODEL`. |
 | `503 provider_not_configured` | Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`; либо не читается CA bundle при `GIGA_VERIFY_SSL=true`. |
