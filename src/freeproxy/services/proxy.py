@@ -40,6 +40,111 @@ logger = logging.getLogger("freeproxy.proxy")
 stream_logger = logging.getLogger("freeproxy.stream")
 _MAX_ERROR_BODY_BYTES = 64 * 1024
 _MODEL_MISMATCH_CODES = frozenset({"model_not_found", "invalid_model"})
+_SSE_MEDIA_TYPE = "text/event-stream"
+# Inline 2xx errors must be handled like the equivalent non-2xx response. Only
+# codes with an unambiguous HTTP class are mapped; everything else is treated
+# as a protocol/upstream failure (502) so the alias may fall back.
+_INLINE_ERROR_STATUS = {
+    "bad_request": 400,
+    "invalid_request_error": 400,
+    "invalid_model": 404,
+    "model_not_found": 404,
+    "authentication_error": 401,
+    "auth_required": 401,
+    "invalid_api_key": 401,
+    "unauthorized": 401,
+    "upstream_auth_error": 401,
+    "captcha_failed": 403,
+    "captcha_required": 403,
+    "forbidden": 403,
+    "permission_error": 403,
+    "upstream_waf_blocked": 403,
+    "waf_challenge": 403,
+    "insufficient_quota": 429,
+    "rate_limit_error": 429,
+    "rate_limit_exceeded": 429,
+    "rate_limited": 429,
+    "too_many_requests": 429,
+}
+
+
+class _InlineUpstreamFailure(Exception):
+    """A nominal 2xx upstream body that is really an error or protocol failure."""
+
+    def __init__(self, status_code: int, raw: bytes, *, detail: str | None = None) -> None:
+        super().__init__(detail or f"HTTP {status_code}")
+        self.status_code = status_code
+        self.raw = raw
+        self.detail = detail or f"HTTP {status_code}"
+
+
+def _is_sse_content_type(value: str) -> bool:
+    return value.split(";", 1)[0].strip().lower() == _SSE_MEDIA_TYPE
+
+
+def _payload_from_bytes(raw: bytes) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(raw[:_MAX_ERROR_BODY_BYTES])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _inline_error_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the error object for an inline 2xx error, or ``None``.
+
+    Handles the OpenAI ``{"error": {...}}`` envelope plus the flat error shape
+    that ``_error_facts_from_body`` understands (top-level ``code``/
+    ``verification_*`` without a completion body).
+    """
+    if "error" in payload and payload["error"] is not None:
+        error = payload["error"]
+        if isinstance(error, dict):
+            return error
+        if isinstance(error, str) and error.strip():
+            return {"message": error.strip()}
+        return {"message": "Upstream returned an inline error"}
+    if "choices" in payload or "output" in payload:
+        return None
+    if any(payload.get(key) for key in ("code", "verification_reason", "verification_action")):
+        return payload
+    return None
+
+
+def _inline_error_status(error: dict[str, Any]) -> int:
+    key = str(error.get("code") or error.get("type") or "").strip().lower()
+    return _INLINE_ERROR_STATUS.get(key, 502)
+
+
+def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
+    if obj.get("error"):
+        return False
+    choices = obj.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if isinstance(choice, dict) and choice.get("finish_reason"):
+                return True
+    # Responses-style providers may terminate with an explicit event.
+    return obj.get("type") == "response.completed"
+
+
+def _scan_sse_line(line: bytes) -> tuple[bool, bool]:
+    """Return ``(has_data, is_terminal)`` for one SSE line."""
+    stripped = line.strip()
+    if not stripped.startswith(b"data:"):
+        return False, False
+    data = stripped[len(b"data:") :].strip()
+    if not data:
+        return False, False
+    if data == b"[DONE]":
+        return False, True
+    try:
+        obj = json.loads(data)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False, False
+    if not isinstance(obj, dict):
+        return False, False
+    return True, _stream_terminal_frame(obj)
 
 
 class ProxyStreamingResponse(StreamingResponse):
@@ -551,116 +656,128 @@ class ProxyService:
                                 continue
                             break
 
+                        failure: _InlineUpstreamFailure | None = None
                         if upstream.status_code >= 300:
-                            raw = await self._read_response(upstream)
-                            retry_after = ProviderHTTP.retry_after_seconds(upstream)
-                            signal = self._verification_signal(runtime, upstream.status_code, raw)
-                            if signal is not None:
-                                if slot is not None:
-                                    slot.release()
-                                    slot = None
-                                if global_owned:
-                                    self._release_global()
-                                    global_owned = False
-                                verification_retry_state: dict[str, Any] = {}
-                                response, slot, global_owned = await self._handle_verification(
-                                    request=request,
-                                    identity_id=identity_id,
-                                    target=target,
+                            failure = _InlineUpstreamFailure(
+                                upstream.status_code,
+                                await self._read_response(upstream),
+                            )
+                        else:
+                            try:
+                                response, transferred = await self._success_response(
+                                    upstream,
+                                    slot=slot,
                                     runtime=runtime,
-                                    signal=signal,
-                                    stream=stream,
+                                    target=target,
+                                    started=started,
                                     request_id=request_id,
                                     limits=limits,
                                     target_index=target_index,
+                                    stream=stream,
                                     transform_response=transform_response,
                                     transform_stream=transform_stream,
-                                    upstream_request=upstream_request,
-                                    failures=failures,
-                                    retry_afters=retry_afters,
-                                    retry_state=verification_retry_state,
                                 )
-                                if response is not None:
-                                    return response
-                                if not global_owned:
-                                    await self._acquire_global()
-                                    global_owned = True
-                                if verification_retry_state.get("rate_limited"):
-                                    had_rate_limit = True
-                                else:
-                                    had_other_failure = True
-                                break
-                            runtime.record_failure(
-                                status_code=upstream.status_code,
-                                retry_after=retry_after,
-                                detail=f"HTTP {upstream.status_code}",
+                            except _InlineUpstreamFailure as exc:
+                                failure = exc
+                            else:
+                                if transferred:
+                                    slot = None
+                                    global_owned = False
+                                runtime.clear_verification()
+                                return response
+
+                        assert failure is not None
+                        status_code = failure.status_code
+                        raw = failure.raw
+                        retry_after = ProviderHTTP.retry_after_seconds(upstream)
+                        signal = self._verification_signal(runtime, status_code, raw)
+                        if signal is not None:
+                            if slot is not None:
+                                slot.release()
+                                slot = None
+                            if global_owned:
+                                self._release_global()
+                                global_owned = False
+                            verification_retry_state: dict[str, Any] = {}
+                            response, slot, global_owned = await self._handle_verification(
+                                request=request,
+                                identity_id=identity_id,
+                                target=target,
+                                runtime=runtime,
+                                signal=signal,
+                                stream=stream,
+                                request_id=request_id,
+                                limits=limits,
+                                target_index=target_index,
+                                transform_response=transform_response,
+                                transform_stream=transform_stream,
+                                upstream_request=upstream_request,
+                                failures=failures,
+                                retry_afters=retry_afters,
+                                retry_state=verification_retry_state,
                             )
-                            self.metrics.record_error(
-                                target.provider_id,
-                                rate_limited=upstream.status_code == 429,
-                            )
-                            if upstream.status_code == 429:
+                            if response is not None:
+                                return response
+                            if not global_owned:
+                                await self._acquire_global()
+                                global_owned = True
+                            if verification_retry_state.get("rate_limited"):
                                 had_rate_limit = True
                             else:
                                 had_other_failure = True
-                            if retry_after:
-                                retry_afters.append(retry_after)
-                            failures.append(
-                                {
-                                    "provider": target.provider_id,
-                                    "status": upstream.status_code,
-                                    "kind": "http",
-                                }
-                            )
-                            if 400 <= upstream.status_code < 500 and upstream.status_code not in {
-                                401,
-                                403,
-                                408,
-                                429,
-                            }:
-                                if (
-                                    upstream.status_code == 404
-                                    and target_index + 1 < len(targets)
-                                    and _error_code_from_body(raw) in _MODEL_MISMATCH_CODES
-                                ):
-                                    # The alias listed a model this provider no
-                                    # longer has; try the next target instead of
-                                    # failing the whole request.
-                                    break
-                                return self._client_error_response(
-                                    upstream.status_code,
-                                    raw,
-                                    target,
-                                    request_id,
-                                    limits,
-                                    target_index,
-                                    retry_after=retry_after,
-                                )
-                            if upstream.status_code == 429:
-                                break
-                            if attempt < runtime.config.max_retries:
-                                await asyncio.sleep(0.5 * (attempt + 1))
-                                continue
                             break
-
-                        response, transferred = await self._success_response(
-                            upstream,
-                            slot=slot,
-                            runtime=runtime,
-                            target=target,
-                            started=started,
-                            request_id=request_id,
-                            limits=limits,
-                            target_index=target_index,
-                            stream=stream,
-                            transform_response=transform_response,
-                            transform_stream=transform_stream,
+                        runtime.record_failure(
+                            status_code=status_code,
+                            retry_after=retry_after,
+                            detail=failure.detail,
                         )
-                        if transferred:
-                            slot = None
-                            global_owned = False
-                        runtime.clear_verification()
-                        return response
+                        self.metrics.record_error(
+                            target.provider_id,
+                            rate_limited=status_code == 429,
+                        )
+                        if status_code == 429:
+                            had_rate_limit = True
+                        else:
+                            had_other_failure = True
+                        if retry_after:
+                            retry_afters.append(retry_after)
+                        failures.append(
+                            {
+                                "provider": target.provider_id,
+                                "status": status_code,
+                                "kind": "http",
+                            }
+                        )
+                        if 400 <= status_code < 500 and status_code not in {
+                            401,
+                            403,
+                            408,
+                            429,
+                        }:
+                            if (
+                                status_code == 404
+                                and target_index + 1 < len(targets)
+                                and _error_code_from_body(raw) in _MODEL_MISMATCH_CODES
+                            ):
+                                # The alias listed a model this provider no
+                                # longer has; try the next target instead of
+                                # failing the whole request.
+                                break
+                            return self._client_error_response(
+                                status_code,
+                                raw,
+                                target,
+                                request_id,
+                                limits,
+                                target_index,
+                                retry_after=retry_after,
+                            )
+                        if status_code == 429:
+                            break
+                        if attempt < runtime.config.max_retries:
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                            continue
+                        break
                     finally:
                         if slot is not None:
                             slot.release()
@@ -938,85 +1055,97 @@ class ProxyService:
                     runtime.clear_verification()
                     return None, None, False
 
+                failure: _InlineUpstreamFailure | None = None
                 if upstream.status_code >= 300:
-                    raw = await self._read_response(upstream)
-                    retry_after = ProviderHTTP.retry_after_seconds(upstream)
-                    repeated = self._verification_signal(runtime, upstream.status_code, raw)
-                    if repeated is not None:
-                        session = await self.verification.request(
-                            provider=runtime.id,
-                            signal=repeated,
+                    failure = _InlineUpstreamFailure(
+                        upstream.status_code,
+                        await self._read_response(upstream),
+                    )
+                else:
+                    try:
+                        response, transferred = await self._success_response(
+                            upstream,
+                            slot=slot,
+                            runtime=runtime,
+                            target=target,
+                            started=started,
                             request_id=request_id,
-                            model=target.model,
-                            route=target.route_label,
+                            limits=limits,
+                            target_index=target_index,
+                            stream=stream,
+                            transform_response=transform_response,
+                            transform_stream=transform_stream,
                         )
-                        self.verification.note_retried(session, request_id=request_id)
-                        if session.is_terminal:
-                            runtime.clear_verification()
-                            raise self._verification_error(session)
-                        continue
-
-                    runtime.record_failure(
-                        status_code=upstream.status_code,
-                        retry_after=retry_after,
-                        detail=f"HTTP {upstream.status_code}",
-                    )
-                    self.metrics.record_error(
-                        target.provider_id,
-                        rate_limited=upstream.status_code == 429,
-                    )
-                    failures.append(
-                        {
-                            "provider": target.provider_id,
-                            "status": upstream.status_code,
-                            "kind": "http",
-                        }
-                    )
-                    if upstream.status_code == 429:
-                        retry_state["rate_limited"] = True
-                        if retry_after:
-                            retry_afters.append(retry_after)
-                    if 400 <= upstream.status_code < 500 and upstream.status_code not in {
-                        401,
-                        403,
-                        408,
-                        429,
-                    }:
+                    except _InlineUpstreamFailure as exc:
+                        failure = exc
+                    else:
+                        if transferred:
+                            slot = None
+                            global_owned = False
                         runtime.clear_verification()
-                        return (
-                            self._client_error_response(
-                                upstream.status_code,
-                                raw,
-                                target,
-                                request_id,
-                                limits,
-                                target_index,
-                                retry_after=retry_after,
-                            ),
-                            slot,
-                            global_owned,
-                        )
-                    runtime.clear_verification()
-                    return None, slot, global_owned
+                        return response, slot, global_owned
 
-                response, transferred = await self._success_response(
-                    upstream,
-                    slot=slot,
-                    runtime=runtime,
-                    target=target,
-                    started=started,
-                    request_id=request_id,
-                    limits=limits,
-                    target_index=target_index,
-                    stream=stream,
-                    transform_response=transform_response,
-                    transform_stream=transform_stream,
+                assert failure is not None
+                status_code = failure.status_code
+                raw = failure.raw
+                retry_after = ProviderHTTP.retry_after_seconds(upstream)
+                repeated = self._verification_signal(runtime, status_code, raw)
+                if repeated is not None:
+                    session = await self.verification.request(
+                        provider=runtime.id,
+                        signal=repeated,
+                        request_id=request_id,
+                        model=target.model,
+                        route=target.route_label,
+                    )
+                    self.verification.note_retried(session, request_id=request_id)
+                    if session.is_terminal:
+                        runtime.clear_verification()
+                        raise self._verification_error(session)
+                    continue
+
+                runtime.record_failure(
+                    status_code=status_code,
+                    retry_after=retry_after,
+                    detail=failure.detail,
                 )
-                if transferred:
-                    slot = None
-                    global_owned = False
+                self.metrics.record_error(
+                    target.provider_id,
+                    rate_limited=status_code == 429,
+                )
+                failures.append(
+                    {
+                        "provider": target.provider_id,
+                        "status": status_code,
+                        "kind": "http",
+                    }
+                )
+                if status_code == 429:
+                    retry_state["rate_limited"] = True
+                    if retry_after:
+                        retry_afters.append(retry_after)
+                if 400 <= status_code < 500 and status_code not in {
+                    401,
+                    403,
+                    408,
+                    429,
+                }:
+                    runtime.clear_verification()
+                    return (
+                        self._client_error_response(
+                            status_code,
+                            raw,
+                            target,
+                            request_id,
+                            limits,
+                            target_index,
+                            retry_after=retry_after,
+                        ),
+                        slot,
+                        global_owned,
+                    )
                 runtime.clear_verification()
-                return response, slot, global_owned
+                return None, slot, global_owned
             except BaseException:
                 if slot is not None:
                     slot.release()
@@ -1044,6 +1173,19 @@ class ProxyService:
     ) -> tuple[Response, bool]:
         """Build a JSON/SSE response; the bool is True when slots transferred."""
         if stream:
+            if not _is_sse_content_type(upstream.headers.get("content-type", "")):
+                # A nominal 2xx that is not an SSE stream must not be committed:
+                # read a bounded body so inline errors/verification still work
+                # and an alias may fall back before the first byte is sent.
+                raw = await self._read_response(upstream)
+                payload = _payload_from_bytes(raw)
+                error = _inline_error_payload(payload) if payload is not None else None
+                status_code = _inline_error_status(error) if error is not None else 502
+                raise _InlineUpstreamFailure(
+                    status_code,
+                    raw,
+                    detail=f"non-SSE stream ({status_code})",
+                )
             headers_out = self._response_headers(
                 target, request_id, limits, target_index, stream=True
             )
@@ -1099,6 +1241,16 @@ class ProxyService:
             raise UpstreamError(
                 "Upstream returned an unexpected JSON payload",
                 provider=target.provider_id,
+            )
+        inline_error = _inline_error_payload(response_payload)
+        if inline_error is not None:
+            # A 2xx error envelope is a failure: never reset the breaker, record
+            # usage or report success for it.
+            status_code = _inline_error_status(inline_error)
+            raise _InlineUpstreamFailure(
+                status_code,
+                raw,
+                detail=f"inline error ({status_code})",
             )
         runtime.record_success()
         self.metrics.record_success(target.provider_id, latency_ms)
@@ -1174,6 +1326,16 @@ class ProxyService:
     ) -> AsyncIterator[bytes]:
         ok = False
         sent = 0
+        saw_data = False
+        saw_terminal = False
+        buffer = b""
+
+        def consume(line: bytes) -> None:
+            nonlocal saw_data, saw_terminal
+            has_data, is_terminal = _scan_sse_line(line)
+            saw_data = saw_data or has_data
+            saw_terminal = saw_terminal or is_terminal
+
         try:
             async for chunk in upstream.aiter_bytes():
                 if not chunk:
@@ -1193,7 +1355,35 @@ class ProxyService:
                     }
                     yield (b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n")
                     return
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, _, buffer = buffer.partition(b"\n")
+                    consume(line)
                 yield chunk
+            if buffer.strip():
+                consume(buffer)
+            if not saw_data or not saw_terminal:
+                # An empty stream or a clean EOF without a terminal frame is a
+                # truncated response, not a successful completion.
+                code = "stream_empty" if not saw_data else "stream_incomplete"
+                message = (
+                    "Upstream stream ended without any SSE data"
+                    if not saw_data
+                    else "Upstream stream ended without a terminal frame"
+                )
+                runtime.record_failure(status_code=502, detail=code)
+                self.metrics.record_error(target.provider_id)
+                error_payload = {
+                    "error": {
+                        "message": message,
+                        "type": "upstream_error",
+                        "code": code,
+                        "param": None,
+                        "provider": target.provider_id,
+                    }
+                }
+                yield b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n"
+                return
             ok = True
         except asyncio.CancelledError:
             raise

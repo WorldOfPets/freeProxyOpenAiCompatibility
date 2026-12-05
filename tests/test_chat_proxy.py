@@ -308,6 +308,137 @@ async def test_deeply_nested_json_is_rejected_not_500(auth_headers):
         assert response.json()["error"]["code"] == "invalid_request_error"
 
 
+@pytest.mark.asyncio
+async def test_200_inline_error_is_not_a_success(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"error": {"message": "not logged in", "code": "upstream_error"}},
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "provider_unavailable"
+    assert app.state.metrics.providers["glm"].successes == 0
+
+
+@pytest.mark.asyncio
+async def test_non_sse_200_stream_is_not_a_success(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text="<html>login</html>",
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 503
+    assert app.state.metrics.providers["glm"].successes == 0
+
+
+@pytest.mark.asyncio
+async def test_empty_sse_stream_emits_terminal_error(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b"",
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert "event: error" in response.text
+    assert "stream_empty" in response.text
+    assert app.state.metrics.providers["glm"].successes == 0
+
+
+@pytest.mark.asyncio
+async def test_partial_sse_clean_eof_emits_terminal_error(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert "stream_incomplete" in response.text
+    assert app.state.metrics.providers["glm"].successes == 0
+
+
+@pytest.mark.asyncio
+async def test_sse_inline_error_frame_emits_terminal_error(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"error":{"message":"not logged in","code":"upstream_error"}}\n\n',
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert "event: error" in response.text
+    assert app.state.metrics.providers["glm"].successes == 0
+
+
+@pytest.mark.asyncio
+async def test_sse_finish_reason_without_done_is_a_success(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert "hi" in response.text
+    assert "event: error" not in response.text
+    assert app.state.metrics.providers["glm"].successes == 1
+
+
 def _tools_config() -> ProxyConfig:
     """GLM (tools) plus an Arena-like provider without tool support."""
 
