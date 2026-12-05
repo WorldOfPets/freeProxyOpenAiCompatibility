@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import stat
+import sys
 from typing import Any
 
 import pytest
@@ -8,6 +10,7 @@ import pytest
 import freeproxy.verification.cli as cli
 from freeproxy.auth.capture import AuthCaptureError
 from freeproxy.auth.paths import AuthPaths
+from freeproxy.verification.browser import _ensure_profile_dir
 
 
 def _session(
@@ -494,3 +497,30 @@ def test_cli_ignores_chrome_path_from_admin_response(fake_admin, fake_paths, mon
     assert captured[0].browser_channel == fake_paths.browser_channel
     assert captured[0].timeout_seconds == fake_paths.timeout_seconds
     assert captured[0].browser_profile("glm") == fake_paths.browser_dir / "glm"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows does not expose POSIX directory modes; chmod only toggles read-only",
+)
+def test_browser_profile_dir_is_owner_only(tmp_path):
+    paths = AuthPaths(store=tmp_path / "tokens.json", browser_dir=tmp_path / "browser")
+
+    profile_dir = _ensure_profile_dir("glm", paths)
+
+    assert profile_dir.is_dir()
+    assert stat.S_IMODE(profile_dir.stat().st_mode) == 0o700
+
+
+def test_browser_profile_dir_creates_private_profile_tree(tmp_path):
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "nested" / "browser",
+    )
+
+    profile_dir = _ensure_profile_dir("glm", paths)
+
+    assert profile_dir == paths.browser_profile("glm")
+    assert profile_dir.is_dir()
+    assert profile_dir.parent.is_dir()
+    assert _ensure_profile_dir("glm", paths) == profile_dir

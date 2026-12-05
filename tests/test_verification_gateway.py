@@ -677,8 +677,12 @@ async def _wait_for_waiters(app: Any, session_id: str, count: int, wait_seconds:
     raise AssertionError(f"session {session_id} did not reach {count} waiters")
 
 
+def _client_id_for_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
 def _client_id_for_test_key() -> str:
-    return hashlib.sha256(b"test-key-0123456789abcdef").hexdigest()[:16]
+    return _client_id_for_token("test-key-0123456789abcdef")
 
 
 @pytest.mark.asyncio
@@ -794,6 +798,300 @@ async def test_client_cancel_during_hold_leaves_no_client_slot(auth_headers):
         assert app.state.client_limiter._active == {}
         assert app.state.proxy._global_semaphore._value == 1
         await app.state.verification_broker.cancel(session.id)
+
+
+@pytest.mark.asyncio
+async def test_parked_verification_cap_rejects_with_provider_busy(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _verification_error()
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=10,
+        verification_ttl_seconds=60,
+        verification_max_parked_per_client=1,
+        verification_retry_after_seconds=7,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending = asyncio.create_task(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        )
+        session = await _wait_for_session(app)
+        await _wait_for_waiters(app, session.id, 1)
+
+        proxy = app.state.proxy
+        client_id = _client_id_for_test_key()
+        assert proxy._parked_by_client == {client_id: 1}
+
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "7"
+        assert response.json()["error"]["code"] == "provider_busy"
+        sessions = await app.state.verification_broker.list_sessions()
+        assert len(sessions) == 1
+        assert proxy._parked_by_client == {client_id: 1}
+
+        pending.cancel()
+        with suppress(asyncio.CancelledError):
+            await pending
+        await asyncio.sleep(0.05)
+        assert proxy._parked_by_client == {}
+
+
+@pytest.mark.asyncio
+async def test_parked_counter_clears_after_completed_hold(auth_headers):
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _verification_error()
+        return completion(model="glm-4.7", content="after verification")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+        proxy = app.state.proxy
+        assert proxy._parked_by_client == {_client_id_for_test_key(): 1}
+
+        await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 200
+        assert proxy._parked_by_client == {}
+
+
+@pytest.mark.asyncio
+async def test_parked_counter_clears_after_hold_timeout(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _verification_error()
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=0.05,
+        verification_ttl_seconds=30,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 503
+        assert response.json()["error"]["type"] == "verification_required"
+        assert app.state.proxy._parked_by_client == {}
+
+
+@pytest.mark.asyncio
+async def test_parked_counter_clears_after_client_cancel(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _verification_error()
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=5,
+        verification_ttl_seconds=30,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+        await _wait_for_waiters(app, session.id, 1)
+        proxy = app.state.proxy
+        assert proxy._parked_by_client == {_client_id_for_test_key(): 1}
+
+        pending.cancel()
+        with suppress(asyncio.CancelledError):
+            await pending
+        await asyncio.sleep(0.05)
+        assert proxy._parked_by_client == {}
+        await app.state.verification_broker.cancel(session.id)
+
+
+@pytest.mark.asyncio
+async def test_parked_counter_clears_on_timeout_fallback(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "glm.test":
+            return _verification_error()
+        return completion(model="qwen3.7-max", content="qwen answer")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=0.05,
+        verification_ttl_seconds=30,
+        verification_fallback_on_timeout=True,
+    )
+    async with gateway(settings, _config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 200
+        assert response.headers["x-freeproxy-provider"] == "qwen"
+        assert app.state.proxy._parked_by_client == {}
+
+
+@pytest.mark.asyncio
+async def test_async_verification_mode_does_not_count_parked(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _verification_error()
+
+    settings = make_settings(
+        verification_mode="async",
+        verification_hold_seconds=60,
+        verification_ttl_seconds=120,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 503
+        assert app.state.proxy._parked_by_client == {}
+        sessions = await app.state.verification_broker.list_sessions()
+        assert len(sessions) == 1
+
+
+@pytest.mark.asyncio
+async def test_parked_cap_two_admits_two_and_rejects_third(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _verification_error()
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=10,
+        verification_ttl_seconds=60,
+        verification_max_parked_per_client=2,
+        verification_retry_after_seconds=7,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        first = asyncio.create_task(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        )
+        session = await _wait_for_session(app)
+        await _wait_for_waiters(app, session.id, 1)
+
+        second = asyncio.create_task(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        )
+        await _wait_for_waiters(app, session.id, 2)
+
+        proxy = app.state.proxy
+        client_id = _client_id_for_test_key()
+        assert proxy._parked_by_client == {client_id: 2}
+
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "7"
+        body = response.json()["error"]
+        assert body["code"] == "provider_busy"
+        assert "parked verification requests" in body["message"]
+        assert "FP_VERIFICATION_MAX_PARKED_PER_CLIENT" in body["message"]
+        assert proxy._parked_by_client == {client_id: 2}
+        assert app.state.metrics.snapshot()["verification_requests"] == 2
+
+        for pending in (first, second):
+            pending.cancel()
+            with suppress(asyncio.CancelledError):
+                await pending
+        await asyncio.sleep(0.05)
+        assert proxy._parked_by_client == {}
+
+
+@pytest.mark.asyncio
+async def test_parked_cap_is_per_client_api_key():
+    first_headers = {"Authorization": "Bearer test-key-0123456789abcdef"}
+    second_token = "second-key-0123456789abcdef"
+    second_headers = {"Authorization": f"Bearer {second_token}"}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _verification_error()
+
+    settings = make_settings(
+        api_keys=f"test-key-0123456789abcdef,{second_token}",
+        verification_mode="hybrid",
+        verification_hold_seconds=10,
+        verification_ttl_seconds=60,
+        verification_max_parked_per_client=1,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        first = asyncio.create_task(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=first_headers)
+        )
+        session = await _wait_for_session(app)
+        await _wait_for_waiters(app, session.id, 1)
+
+        second = asyncio.create_task(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=second_headers)
+        )
+        await _wait_for_waiters(app, session.id, 2)
+
+        proxy = app.state.proxy
+        first_id = _client_id_for_token("test-key-0123456789abcdef")
+        second_id = _client_id_for_token(second_token)
+        assert proxy._parked_by_client == {first_id: 1, second_id: 1}
+
+        first_response = await client.post(
+            "/v1/chat/completions", json=PAYLOAD, headers=first_headers
+        )
+        second_response = await client.post(
+            "/v1/chat/completions", json=PAYLOAD, headers=second_headers
+        )
+        assert first_response.status_code == 503
+        assert second_response.status_code == 503
+        assert proxy._parked_by_client == {first_id: 1, second_id: 1}
+        assert app.state.metrics.snapshot()["verification_requests"] == 2
+
+        for pending in (first, second):
+            pending.cancel()
+            with suppress(asyncio.CancelledError):
+                await pending
+        await asyncio.sleep(0.05)
+        assert proxy._parked_by_client == {}
+
+
+@pytest.mark.asyncio
+async def test_parked_counter_clears_when_broker_request_raises(auth_headers, monkeypatch):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _verification_error()
+
+    async def boom(**kwargs: Any) -> Any:
+        raise RuntimeError("broker exploded")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=10,
+        verification_ttl_seconds=60,
+        verification_max_parked_per_client=2,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        monkeypatch.setattr(app.state.verification_broker, "request", boom)
+        with pytest.raises(RuntimeError, match="broker exploded"):
+            await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert app.state.proxy._parked_by_client == {}
+
+
+@pytest.mark.asyncio
+async def test_repeated_verification_signal_keeps_one_parked_slot(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _verification_error()
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=10,
+        verification_ttl_seconds=60,
+        verification_max_attempts=3,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+        proxy = app.state.proxy
+        client_id = _client_id_for_test_key()
+        assert proxy._parked_by_client == {client_id: 1}
+
+        for attempt in (2, 3):
+            completed = await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+            assert completed.status_code == 200
+            session = await _wait_for_status(app, session.id, "pending", attempts=attempt)
+            assert proxy._parked_by_client == {client_id: 1}
+
+        completed = await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        assert completed.status_code == 200
+        await _wait_for_status(app, session.id, "failed", attempts=3)
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 503
+        assert proxy._parked_by_client == {}
 
 
 def _native_qwen_config() -> ProxyConfig:

@@ -23,6 +23,7 @@ from ..errors import (
     ProviderUnavailable,
     RateLimitExceeded,
     UpstreamError,
+    VerificationParkedLimit,
     VerificationRequired,
 )
 from ..metrics import Metrics
@@ -283,6 +284,9 @@ class ProxyService:
         self._desired_global_max_concurrency = self._global_max_concurrency
         self._global_active = 0
         self._global_queued = 0
+        # Requests currently parked in a HITL verification hold, per client.
+        # The holds keep request bodies in memory, so they are capped.
+        self._parked_by_client: dict[str, int] = {}
 
     @property
     def global_max_concurrency(self) -> int:
@@ -310,6 +314,13 @@ class ProxyService:
         self._global_active = max(0, self._global_active - 1)
         self._global_semaphore.release()
         self._apply_pending_global_concurrency()
+
+    def _release_parked_client(self, identity_id: str) -> None:
+        remaining = self._parked_by_client.get(identity_id, 0) - 1
+        if remaining > 0:
+            self._parked_by_client[identity_id] = remaining
+        else:
+            self._parked_by_client.pop(identity_id, None)
 
     def _apply_pending_global_concurrency(self) -> None:
         desired = self._desired_global_max_concurrency
@@ -554,6 +565,7 @@ class ProxyService:
                                 verification_retry_state: dict[str, Any] = {}
                                 response, slot, global_owned = await self._handle_verification(
                                     request=request,
+                                    identity_id=identity_id,
                                     target=target,
                                     runtime=runtime,
                                     signal=signal,
@@ -730,6 +742,74 @@ class ProxyService:
         self,
         *,
         request: Request,
+        identity_id: str,
+        target: ModelTarget,
+        runtime: ProviderRuntime,
+        signal: VerificationSignal,
+        stream: bool,
+        request_id: str,
+        limits: ClientLimitResult,
+        target_index: int,
+        transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
+        transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
+        upstream_request: httpx.Request,
+        failures: list[dict[str, Any]],
+        retry_afters: list[int],
+        retry_state: dict[str, Any],
+    ) -> tuple[Response | None, ProviderSlot | None, bool]:
+        """Cap parked requests per client, then wait for a human.
+
+        A request parked in a HITL hold keeps its body and upstream request in
+        memory, so one client may hold only a bounded number of them.
+        """
+        # An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
+        # cannot be solved by opening a browser profile: no session is created.
+        if signal.reason is VerificationReason.WAF_IP or signal.action in {
+            VerificationAction.ENV_CONFIG,
+            VerificationAction.WAIT,
+            VerificationAction.NONE,
+        }:
+            raise self._verification_error_without_session(runtime.id, signal)
+
+        parked = self._parked_by_client.get(identity_id, 0)
+        if parked >= self.settings.verification_max_parked_per_client:
+            # Reject before marking the provider as verifying: nothing is parked,
+            # so a stale "verification pending" flag must not survive.
+            raise VerificationParkedLimit(
+                runtime.id,
+                limit=self.settings.verification_max_parked_per_client,
+                retry_after=self.settings.verification_retry_after_seconds,
+            )
+        self.metrics.record_verification_request(runtime.id, signal.reason.value)
+        runtime.record_verification(signal.reason.value)
+        parks = self.settings.verification_mode != "async"
+        if parks:
+            self._parked_by_client[identity_id] = parked + 1
+        try:
+            return await self._handle_verification_body(
+                request=request,
+                target=target,
+                runtime=runtime,
+                signal=signal,
+                stream=stream,
+                request_id=request_id,
+                limits=limits,
+                target_index=target_index,
+                transform_response=transform_response,
+                transform_stream=transform_stream,
+                upstream_request=upstream_request,
+                failures=failures,
+                retry_afters=retry_afters,
+                retry_state=retry_state,
+            )
+        finally:
+            if parks:
+                self._release_parked_client(identity_id)
+
+    async def _handle_verification_body(
+        self,
+        *,
+        request: Request,
         target: ModelTarget,
         runtime: ProviderRuntime,
         signal: VerificationSignal,
@@ -749,19 +829,8 @@ class ProxyService:
         The normal caller ``finally`` must not release them twice. A return of
         ``(None, slot, global_owned)`` means "continue with the next alias".
         """
-        self.metrics.record_verification_request(runtime.id, signal.reason.value)
         slot: ProviderSlot | None = None
         global_owned = False
-
-        # An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
-        # cannot be solved by opening a browser profile: no session is created.
-        if signal.reason is VerificationReason.WAF_IP or signal.action in {
-            VerificationAction.ENV_CONFIG,
-            VerificationAction.WAIT,
-            VerificationAction.NONE,
-        }:
-            raise self._verification_error_without_session(runtime.id, signal)
-        runtime.record_verification(signal.reason.value)
 
         assert self.verification is not None
         session = await self.verification.request(

@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from freeproxy.api.admin import _prepare_payload
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.verification.broker import VerificationNotFound, VerificationStateError
 from freeproxy.verification.detector import VerificationSignal
@@ -86,6 +87,36 @@ async def test_list_get_prepare_complete_and_cancel(tmp_path, auth_headers):
         )
         assert cancelled.status_code == 200
         assert cancelled.json()["session"]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_prepare_payload_uses_profile_allowlist(tmp_path, auth_headers):
+    async def handler(request):
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), _config(), handler) as (app, _client):
+        session = await _make_session(app)
+        profile = {
+            "store_path": "tokens.json",
+            "profile_dir": "browser/glm",
+            "browser_channel": "chrome",
+            "timeout_seconds": 600,
+            "chrome_path": "C:/secret/chrome.exe",
+            "unexpected": "drop-me",
+        }
+
+        payload = _prepare_payload(session, profile)
+
+        assert payload["profile"] == {
+            "store_path": "tokens.json",
+            "profile_dir": "browser/glm",
+            "browser_channel": "chrome",
+            "timeout_seconds": 600,
+        }
+        assert payload["profile_dir"] == "browser/glm"
+        assert payload["store_path"] == "tokens.json"
+        assert "chrome_path" not in payload["profile"]
+        assert "unexpected" not in payload["profile"]
 
 
 @pytest.mark.asyncio

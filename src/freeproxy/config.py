@@ -587,6 +587,7 @@ class Settings(BaseSettings):
     verification_ttl_seconds: int = Field(default=600, ge=30, le=3600)
     verification_max_attempts: int = Field(default=3, ge=1, le=10)
     verification_retry_after_seconds: int = Field(default=5, ge=1, le=120)
+    verification_max_parked_per_client: int = Field(default=2, ge=1, le=32)
     verification_fallback_on_timeout: bool = False
 
     cors_origins: str = ""

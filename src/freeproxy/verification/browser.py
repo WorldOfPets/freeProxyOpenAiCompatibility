@@ -11,6 +11,7 @@ from typing import Any
 
 from ..auth.capture import capture
 from ..auth.exporters import export_provider
+from ..auth.fslinks import ensure_private_dir
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore, has_arena_cookies
 from .instructions import instruction_for
@@ -30,6 +31,15 @@ class CaptureOutcome:
     cookie_count: int = 0
     expires_at: int | None = None
     exported: tuple[str, ...] = field(default_factory=tuple)
+
+
+def _ensure_profile_dir(provider: str, paths: AuthPaths) -> Path:
+    """Create the browser profile directory with owner-only permissions.
+
+    Chrome writes cookies and tokens into this directory, so it is created
+    privately before the browser starts by the shared filesystem helper.
+    """
+    return ensure_private_dir(paths.browser_profile(provider))
 
 
 async def capture_provider(
@@ -58,6 +68,7 @@ async def capture_provider(
         data = await asyncio.to_thread(_load_provider, store, provider)
         return _outcome(provider, store, data, opened=False)
 
+    _ensure_profile_dir(provider, paths)
     data = await (capture_func or capture)(
         provider,
         paths,
