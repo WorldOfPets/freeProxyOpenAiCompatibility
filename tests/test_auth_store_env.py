@@ -22,6 +22,13 @@ def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
     monkeypatch.chdir(tmp_path)
     for name in AUTH_STORE_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
+    for name in (
+        "FP_AUTH_BROWSER_DIR",
+        "FP_DEEPSEEK_REPO",
+        "FP_QWEN_REPO",
+        "FP_GLM_REPO",
+    ):
+        monkeypatch.delenv(name, raising=False)
     yield
 
 
@@ -171,6 +178,76 @@ def test_explicit_store_argument_beats_layered_env(
     (tmp_path / ".env").write_text("FP_AUTH_STORE=dotenv-legacy.json\n", encoding="utf-8")
     monkeypatch.setenv("FP_AUTH_STORE_PATH", "env-canonical.json")
     assert AuthPaths.from_env(store="explicit.json").store == Path("explicit.json")
+
+
+_PATH_ENV_ATTRIBUTES = {
+    "FP_AUTH_BROWSER_DIR": "browser_dir",
+    "FP_DEEPSEEK_REPO": "deepseek_repo",
+    "FP_QWEN_REPO": "qwen_repo",
+    "FP_GLM_REPO": "glm_repo",
+}
+
+_PATH_DEFAULTS = {
+    "browser_dir": Path("secrets/browser"),
+    "deepseek_repo": Path("../FreeDeepseekAPI"),
+    "qwen_repo": Path("../FreeQwenApi"),
+    "glm_repo": Path("../GLM-Free-API"),
+}
+
+
+@pytest.mark.parametrize(("name", "attribute"), _PATH_ENV_ATTRIBUTES.items())
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_blank_path_env_falls_back_to_default(
+    name: str,
+    attribute: str,
+    blank: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(name, blank)
+    assert getattr(AuthPaths.from_env(), attribute) == _PATH_DEFAULTS[attribute]
+
+
+def test_empty_process_env_wins_over_dotenv_but_uses_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / ".env").write_text(
+        "FP_AUTH_BROWSER_DIR=dotenv/browser\n"
+        "FP_DEEPSEEK_REPO=dotenv/deepseek\n"
+        "FP_QWEN_REPO=dotenv/qwen\n"
+        "FP_GLM_REPO=dotenv/glm\n",
+        encoding="utf-8",
+    )
+    for name in _PATH_ENV_ATTRIBUTES:
+        monkeypatch.setenv(name, "")
+    paths = AuthPaths.from_env()
+    for attribute, expected in _PATH_DEFAULTS.items():
+        assert getattr(paths, attribute) == expected
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_blank_explicit_path_overrides_use_defaults(blank: str) -> None:
+    paths = AuthPaths.from_env(
+        browser_dir=blank,
+        deepseek_repo=blank,
+        qwen_repo=blank,
+        glm_repo=blank,
+    )
+    for attribute, expected in _PATH_DEFAULTS.items():
+        assert getattr(paths, attribute) == expected
+
+
+def test_explicit_custom_browser_dir_beats_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FP_AUTH_BROWSER_DIR", "env/browser")
+    assert AuthPaths.from_env(browser_dir="explicit/browser").browser_dir == Path(
+        "explicit/browser"
+    )
+
+
+def test_explicit_path_dot_overrides_keep_normal_semantics() -> None:
+    paths = AuthPaths.from_env(browser_dir=Path("."), deepseek_repo=Path("."))
+    assert paths.browser_dir == Path(".")
+    assert paths.deepseek_repo == Path(".")
 
 
 @pytest.mark.parametrize("name", ["fp_auth_store_path", "Fp_Auth_Store_Path"])

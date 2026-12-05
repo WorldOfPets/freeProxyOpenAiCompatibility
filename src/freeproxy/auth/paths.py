@@ -47,6 +47,33 @@ def _first_env(env: dict[str, str], *names: str) -> str | None:
     return None
 
 
+def _path_from_env(env: dict[str, str], name: str, default: Path) -> Path:
+    """Resolve a path option, treating blank/whitespace values as unset.
+
+    ``Path("")`` is the current working directory, so a blank
+    ``FP_AUTH_BROWSER_DIR`` used to point browser profiles at the project root.
+    """
+    raw = (env.get(name) or "").strip()
+    return Path(raw) if raw else default
+
+
+def _explicit_path(value: str | Path | None, default: Path) -> Path:
+    """Normalize an explicit path override.
+
+    Blank/whitespace strings mean "not supplied" and fall back to *default*.
+    ``Path`` arguments keep normal path semantics, so ``Path(".")`` is still an
+    intentional current-directory override.
+    """
+    if value is None:
+        return default
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return default
+        return Path(stripped)
+    return Path(value)
+
+
 def auth_env() -> dict[str, str]:
     """Return ``.env`` values overlaid with the process environment."""
     return _env()
@@ -96,6 +123,7 @@ class AuthPaths:
         cls,
         *,
         store: str | Path | None = None,
+        browser_dir: str | Path | None = None,
         deepseek_repo: str | Path | None = None,
         qwen_repo: str | Path | None = None,
         glm_repo: str | Path | None = None,
@@ -113,10 +141,19 @@ class AuthPaths:
         )
         return cls(
             store=store_path,
-            browser_dir=Path(env.get("FP_AUTH_BROWSER_DIR", "secrets/browser")),
-            deepseek_repo=Path(deepseek_repo or env.get("FP_DEEPSEEK_REPO", "../FreeDeepseekAPI")),
-            qwen_repo=Path(qwen_repo or env.get("FP_QWEN_REPO", "../FreeQwenApi")),
-            glm_repo=Path(glm_repo or env.get("FP_GLM_REPO", "../GLM-Free-API")),
+            browser_dir=_explicit_path(
+                browser_dir, _path_from_env(env, "FP_AUTH_BROWSER_DIR", Path("secrets/browser"))
+            ),
+            deepseek_repo=_explicit_path(
+                deepseek_repo,
+                _path_from_env(env, "FP_DEEPSEEK_REPO", Path("../FreeDeepseekAPI")),
+            ),
+            qwen_repo=_explicit_path(
+                qwen_repo, _path_from_env(env, "FP_QWEN_REPO", Path("../FreeQwenApi"))
+            ),
+            glm_repo=_explicit_path(
+                glm_repo, _path_from_env(env, "FP_GLM_REPO", Path("../GLM-Free-API"))
+            ),
             browser_channel=browser_channel or env.get("FP_AUTH_BROWSER_CHANNEL", "chrome"),
             chrome_path=chrome_path or _first_env(env, "FP_AUTH_CHROME_PATH", "CHROME_PATH"),
             playwright_browsers_path=playwright_browsers_path
