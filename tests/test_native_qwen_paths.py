@@ -1489,6 +1489,18 @@ async def test_service_stream_chat_schedules_models_refresh_after_completion(tmp
     assert refreshes == [None]
 
 
+async def test_service_stream_chat_closes_completion_on_early_close(tmp_path):
+    completion = ScriptedCompletion([_content_payload("answer")])
+    service = QwenService(tmp_path / "tokens.json", ScriptedTransport(completion))
+
+    stream = service.stream_chat(_payload(), completion)
+    first = await anext(stream)
+    await stream.aclose()
+
+    assert first.startswith(b"data: ")
+    assert completion.closed is True
+
+
 async def test_service_stream_chat_buffers_tool_call_markup(tmp_path):
     content = '{"tool_call":{"name":"read_file","arguments":{"path":"a.txt"}}}'
     completion = ScriptedCompletion([_content_payload(content)])
