@@ -128,23 +128,23 @@ def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
     return obj.get("type") == "response.completed"
 
 
-def _scan_sse_line(line: bytes) -> tuple[bool, bool]:
-    """Return ``(has_data, is_terminal)`` for one SSE line."""
+def _scan_sse_line(line: bytes) -> tuple[bool, bool, bool]:
+    """Return ``(has_data, is_terminal, is_error)`` for one SSE line."""
     stripped = line.strip()
     if not stripped.startswith(b"data:"):
-        return False, False
+        return False, False, False
     data = stripped[len(b"data:") :].strip()
     if not data:
-        return False, False
+        return False, False, False
     if data == b"[DONE]":
-        return False, True
+        return False, True, False
     try:
         obj = json.loads(data)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return False, False
+        return False, False, False
     if not isinstance(obj, dict):
-        return False, False
-    return True, _stream_terminal_frame(obj)
+        return False, False, False
+    return True, _stream_terminal_frame(obj), bool(obj.get("error"))
 
 
 class ProxyStreamingResponse(StreamingResponse):
@@ -1328,13 +1328,15 @@ class ProxyService:
         sent = 0
         saw_data = False
         saw_terminal = False
+        saw_error = False
         buffer = b""
 
         def consume(line: bytes) -> None:
-            nonlocal saw_data, saw_terminal
-            has_data, is_terminal = _scan_sse_line(line)
+            nonlocal saw_data, saw_terminal, saw_error
+            has_data, is_terminal, is_error = _scan_sse_line(line)
             saw_data = saw_data or has_data
             saw_terminal = saw_terminal or is_terminal
+            saw_error = saw_error or is_error
 
         try:
             async for chunk in upstream.aiter_bytes():
@@ -1362,6 +1364,23 @@ class ProxyService:
                 yield chunk
             if buffer.strip():
                 consume(buffer)
+            if saw_error:
+                # An SSE error frame is terminal even if the provider appends
+                # [DONE]/finish_reason after it. Never record success for a
+                # stream the client already saw as an error.
+                runtime.record_failure(status_code=502, detail="stream_error")
+                self.metrics.record_error(target.provider_id)
+                error_payload = {
+                    "error": {
+                        "message": "Upstream stream contained an error frame",
+                        "type": "upstream_error",
+                        "code": "stream_error",
+                        "param": None,
+                        "provider": target.provider_id,
+                    }
+                }
+                yield b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n"
+                return
             if not saw_data or not saw_terminal:
                 # An empty stream or a clean EOF without a terminal frame is a
                 # truncated response, not a successful completion.
