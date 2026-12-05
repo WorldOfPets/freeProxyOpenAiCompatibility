@@ -38,7 +38,7 @@ POST /v1/chat/completions   (или /v1/responses)
   └─ for each candidate:
        ├─ acquire provider slot (breaker, daily, RPM, semaphore)
        ├─ build OpenAI request (model, max_tokens, session)
-       ├─ send to native ASGI app (or external HTTP provider)
+       ├─ send to native ASGI app via StreamingASGITransport (or external HTTP provider)
        ├─ 2xx + stream → ProxyStreamingResponse (+ Responses SSE translation)
        ├─ 2xx + JSON   → JSONResponse (+ Responses object translation)
        ├─ verification → broker: hold/async, release slots, retry on complete
@@ -63,6 +63,7 @@ POST /v1/chat/completions   (или /v1/responses)
 | `services/proxy.py` | валидация, retry/fallback, SSE, слоты, ошибки |
 | `providers/base.py` | breaker, RPM/квота/concurrency, health, discovery |
 | `providers/http.py` | auth-заголовки, `/models`, `/health`, URL'ы |
+| `native/transport.py` | `StreamingASGITransport`: ответ на `http.response.start`, потоковая передача тела с back-pressure |
 | `native/deepseek.py` | DeepSeek: сессия, completion, SSE, tools, OpenAI JSON/SSE |
 | `native/pow.py` | DeepSeek PoW: WASM через `wasmtime`, `X-DS-PoW-Response` |
 | `native/qwen.py` | Qwen: Playwright page context, chat/SSE, tools |
@@ -115,6 +116,14 @@ native-провайдер возвращает структурированны�
 - upstream-соединение и slot передаются в объект ответа;
 - `__call__` в `finally` закрывает upstream, освобождает slot и общий слот;
 - это работает и при нормальном завершении, и при отмене клиентом.
+
+Внутренний переход gateway → native-приложение идёт через
+`StreamingASGITransport` (`native/transport.py`), а не через
+`httpx.ASGITransport`: ответ возвращается на `http.response.start`, тело
+передаётся чанками с back-pressure. Read-таймаут — `timeout_seconds` провайдера,
+connect — `FP_REQUEST_CONNECT_TIMEOUT_SECONDS`; health/discovery используют свои
+per-request таймауты. Закрытие upstream-стрима (включая disconnect клиента)
+отменяет задачу native-приложения.
 
 Fallback возможен только **до** отправки первого байта. Если стрим уже начался,
 ошибка upstream'а обрывает ответ; повторять запрос нельзя без дублирования

@@ -456,10 +456,13 @@ ToS запрещают автоматизированный доступ. В э�
 ```
 
 - `native`: `glm`, `qwen`, `deepseek`, `giga` или `arena`.
-- `base_url`: синтетический хост для внутреннего `httpx.ASGITransport`
+- `base_url`: синтетический хост для внутреннего `StreamingASGITransport`
   (`http://glm.native`, `http://qwen.native`, `http://deepseek.native`,
   `http://giga.native`, `http://arena.native`). Сетевых запросов на него нет.
 - `models_path`/`chat_path`: `/v1/models` и `/v1/chat/completions`.
+- `timeout_seconds`: таймаут чтения ответа; для нативных провайдеров это
+  read-таймаут внутреннего клиента, connect берётся из
+  `FP_REQUEST_CONNECT_TIMEOUT_SECONDS`.
 - `max_concurrency`: для Qwen, GLM и Arena рекомендуется `1` (браузер/captcha).
 - `health_url` не нужен: health нативного провайдера проверяет token store
   (для `giga` — наличие `GIGA_*` креденшелов).
@@ -473,9 +476,21 @@ ToS запрещают автоматизированный доступ. В э�
 ## Как шлюз общается с провайдерами
 
 Для нативного провайдера создаётся внутреннее FastAPI-приложение и
-подключается через `httpx.ASGITransport`. Снаружи порт не открывается, но
+подключается через `StreamingASGITransport`
+(`src/freeproxy/native/transport.py`). Снаружи порт не открывается, но
 сохраняются все преимущества `ProviderRuntime`: RPM, суточная квота,
 concurrency, circuit breaker и fallback до первого байта ответа.
+
+Транспорт возвращает ответ сразу после `http.response.start` и передаёт чанки
+тела по мере того, как native-приложение их создаёт, поэтому SSE-дельты доходят
+до клиента без ожидания полного ответа. Буферизация ограничена небольшой
+очередью, которая создаёт back-pressure. Read-таймаут на один запрос берётся из
+`timeout_seconds` провайдера, connect — из
+`FP_REQUEST_CONNECT_TIMEOUT_SECONDS`; health/discovery передают собственный
+per-request таймаут. При отключении клиента задача native-приложения
+отменяется, а слоты и upstream-ресурсы освобождаются. `FP_MAX_UPSTREAM_BYTES`
+проверяется во время чтения потока, а не после полной буферизации: превышение
+завершает стрим событием `error` с кодом `stream_too_large`.
 
 Клиентский `Authorization`/`X-API-Key` **никогда** не пересылается провайдеру.
 Веб-адаптеры сами читают токены из `secrets/tokens.json`; GigaChat берёт
