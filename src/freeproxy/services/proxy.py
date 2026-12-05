@@ -23,6 +23,7 @@ from ..errors import (
     ProviderUnavailable,
     RateLimitExceeded,
     UpstreamError,
+    VerificationParkedLimit,
     VerificationRequired,
 )
 from ..metrics import Metrics
@@ -765,7 +766,6 @@ class ProxyService:
         A request parked in a HITL hold keeps its body and upstream request in
         memory, so one client may hold only a bounded number of them.
         """
-        self.metrics.record_verification_request(runtime.id, signal.reason.value)
         # An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
         # cannot be solved by opening a browser profile: no session is created.
         if signal.reason is VerificationReason.WAF_IP or signal.action in {
@@ -779,10 +779,12 @@ class ProxyService:
         if parked >= self.settings.verification_max_parked_per_client:
             # Reject before marking the provider as verifying: nothing is parked,
             # so a stale "verification pending" flag must not survive.
-            raise ProviderBusy(
+            raise VerificationParkedLimit(
                 runtime.id,
+                limit=self.settings.verification_max_parked_per_client,
                 retry_after=self.settings.verification_retry_after_seconds,
             )
+        self.metrics.record_verification_request(runtime.id, signal.reason.value)
         runtime.record_verification(signal.reason.value)
         parks = self.settings.verification_mode != "async"
         if parks:

@@ -11,7 +11,7 @@ from typing import Any
 
 from ..auth.capture import capture
 from ..auth.exporters import export_provider
-from ..auth.fslinks import chmod_no_follow
+from ..auth.fslinks import ensure_private_dir
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore, has_arena_cookies
 from .instructions import instruction_for
@@ -37,13 +37,9 @@ def _ensure_profile_dir(provider: str, paths: AuthPaths) -> Path:
     """Create the browser profile directory with owner-only permissions.
 
     Chrome writes cookies and tokens into this directory, so it is created
-    before the browser starts. ``chmod_no_follow`` keeps the command working on
-    platforms where POSIX modes are unsupported and never follows a link.
+    privately before the browser starts by the shared filesystem helper.
     """
-    profile_dir = paths.browser_profile(provider)
-    profile_dir.mkdir(parents=True, exist_ok=True)
-    chmod_no_follow(profile_dir, 0o700)
-    return profile_dir
+    return ensure_private_dir(paths.browser_profile(provider))
 
 
 async def capture_provider(

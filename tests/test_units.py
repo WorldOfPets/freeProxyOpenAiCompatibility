@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
@@ -11,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from freeproxy import doctor, up
+from freeproxy.auth import fslinks
 from freeproxy.config import (
     GIGA_ENV_FIELDS,
     GIGA_ENV_NAMES,
@@ -805,3 +808,26 @@ def test_session_id_is_stable_and_supports_explicit_header():
     )
     assert sanitized.startswith("fp-")
     assert sanitized != explicit
+
+
+def test_ensure_private_dir_creates_nested_directory(tmp_path):
+    target = tmp_path / "secrets" / "browser" / "glm"
+
+    created = fslinks.ensure_private_dir(target)
+
+    assert created == target
+    assert target.is_dir()
+    assert fslinks.ensure_private_dir(target) == target
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+def test_ensure_private_dir_fails_closed_when_mode_not_applied(tmp_path, monkeypatch):
+    target = tmp_path / "profile"
+    target.mkdir()
+    target.chmod(0o755)
+    monkeypatch.setattr(fslinks, "chmod_no_follow", lambda path, mode: None)
+
+    with pytest.raises(PermissionError, match="expected 700"):
+        fslinks.ensure_private_dir(target)

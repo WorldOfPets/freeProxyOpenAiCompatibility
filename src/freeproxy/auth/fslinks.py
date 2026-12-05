@@ -55,3 +55,28 @@ def chmod_no_follow(path: Path, mode: int) -> None:
         return
     with suppress(OSError):
         os.chmod(path, mode)
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """Create *path* (and parents) owner-only, failing closed on POSIX.
+
+    ``mkdir(mode=0o700)`` applies the mode as the directory is created, so
+    there is no window where a browser profile exists with wider permissions.
+    On POSIX the resulting mode is read back after ``chmod_no_follow``; a
+    mismatch raises ``PermissionError`` instead of being ignored, because this
+    directory holds cookies and session tokens.
+
+    Windows does not enforce POSIX mode bits: the mode is only a hint there
+    and access is governed by the inherited ACL. Existing directories are
+    handled the same way, so a pre-existing profile is tightened too.
+    """
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if is_link_like(path):
+        return path
+    chmod_no_follow(path, 0o700)
+    if os.name == "nt":
+        return path
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    if mode != 0o700:
+        raise PermissionError(f"profile directory {path} has mode {mode:o}, expected 700")
+    return path

@@ -510,3 +510,17 @@ def test_browser_profile_dir_is_owner_only(tmp_path):
 
     assert profile_dir.is_dir()
     assert stat.S_IMODE(profile_dir.stat().st_mode) == 0o700
+
+
+def test_browser_profile_dir_creates_private_profile_tree(tmp_path):
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "nested" / "browser",
+    )
+
+    profile_dir = _ensure_profile_dir("glm", paths)
+
+    assert profile_dir == paths.browser_profile("glm")
+    assert profile_dir.is_dir()
+    assert profile_dir.parent.is_dir()
+    assert _ensure_profile_dir("glm", paths) == profile_dir

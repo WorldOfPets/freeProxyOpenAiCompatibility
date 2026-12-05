@@ -187,15 +187,29 @@ class ProviderUnavailable(ProxyError):
 
 
 class ProviderBusy(ProxyError):
-    def __init__(self, provider: str, retry_after: int = 2) -> None:
+    def __init__(self, provider: str, retry_after: int = 2, *, message: str | None = None) -> None:
         super().__init__(
-            f"Provider '{provider}' is at its concurrency limit; retry shortly",
+            message or f"Provider '{provider}' is at its concurrency limit; retry shortly",
             status_code=503,
             code="provider_busy",
             error_type="service_unavailable_error",
             retry_after=retry_after,
             provider=provider,
             hint=PROVIDER_UNAVAILABLE_HINT,
+        )
+
+
+class VerificationParkedLimit(ProviderBusy):
+    """The client already holds its maximum number of parked verification requests."""
+
+    def __init__(self, provider: str, *, limit: int, retry_after: int = 2) -> None:
+        super().__init__(
+            provider,
+            retry_after,
+            message=(
+                f"Client already has {limit} parked verification requests "
+                "(FP_VERIFICATION_MAX_PARKED_PER_CLIENT); retry after they complete"
+            ),
         )
 
 

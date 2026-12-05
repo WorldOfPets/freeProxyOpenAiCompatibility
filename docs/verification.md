@@ -106,7 +106,9 @@ POST /v1/chat/completions
 - `FP_VERIFICATION_MAX_PARKED_PER_CLIENT` ограничивает число одновременно
   удерживаемых запросов одного ключа: каждый такой запрос держит тело в
   памяти, поэтому при достижении лимита новый запрос сразу получает
-  `503 provider_busy` с `Retry-After`, не создавая сессию.
+  `503 provider_busy` с `Retry-After`, не создавая сессию. Сообщение ошибки
+  говорит, что у клиента слишком много parked verification requests, и
+  ссылается на эту настройку.
 
 ## CLI `freeproxy-verify`
 
@@ -240,7 +242,9 @@ GLM solver не удалён и не отключён: HITL включается
 `prepare` транзакционен: сначала проверяется сессия, затем освобождается профиль,
 и только после успешного release сессия переходит в `awaiting_human` с audit
 `verification.opened`. Если release упал, сессия остаётся `pending`; если
-`prepare` упал после release, профиль возобновляется.
+`prepare` упал после release, профиль возобновляется. Ответ `prepare` содержит
+абсолютные `store_path` и `profile_dir`, он доступен только admin, а CLI заново
+проверяет оба пути по разрешённым корням.
 
 `/admin/status` содержит `verifications` (`pending`, `awaiting_human`,
 `active`, `oldest_pending_seconds`, `mode`). `/admin/stats` — счётчики
@@ -271,7 +275,8 @@ Audit пишется в общий structured log через logger `freeproxy.a
 
 `GET /admin/stats`:
 
-- `verification_requests` — сколько upstream-ошибок распознано как verification;
+- `verification_requests` — сколько запросов реально допущено в верификацию
+  (после ранних отказов и лимита parked на клиента);
 - `verification_sessions` — сколько сессий создано;
 - `verification_completed` / `verification_failed` / `verification_expired`;
 - `verification_hold_timeouts` — сколько раз hold истёк;
@@ -289,7 +294,9 @@ Audit пишется в общий structured log через logger `freeproxy.a
   в admin-ответе и никогда — в клиентской ошибке. CLI принимает `store_path` и
   `profile_dir` из admin-ответа только если они строго вложены в настроенные
   `secrets/`/`FP_AUTH_STORE_PATH`/`FP_AUTH_BROWSER_DIR`; иначе пути игнорируются
-  и используются безопасные значения из локального `AuthPaths`.
+  и используются безопасные значения из локального `AuthPaths`. На Windows
+  POSIX-режим `0700` для каталога профиля не применяется: доступ определяется
+  унаследованным ACL, а код не считает это ошибкой.
 - Путь к исполняемому файлу Chrome **не** передаётся из admin-ответа: CLI всегда
   берёт его локально из `FP_AUTH_CHROME_PATH`/`CHROME_PATH`. `browser_channel`
   принимается только как `chrome`/`chromium`, `timeout_seconds` — только целое

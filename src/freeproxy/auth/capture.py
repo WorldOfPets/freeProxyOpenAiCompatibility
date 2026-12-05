@@ -21,6 +21,7 @@ from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from ..cli_io import make_output_robust
+from .fslinks import ensure_private_dir
 from .paths import AuthPaths
 from .store import decode_jwt_expiry, has_arena_cookie_list
 
@@ -368,8 +369,7 @@ async def capture(
         print(f"[{spec.name}] Ожидаю токен автоматически (Ctrl+C для отмены).\n")
 
     captured_headers: dict[str, str] = {}
-    profile_dir = paths.browser_profile(provider).resolve()
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    profile_dir = ensure_private_dir(paths.browser_profile(provider).resolve())
 
     browser: Browser | None = None
     context: BrowserContext | None = None
