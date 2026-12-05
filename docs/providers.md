@@ -191,8 +191,9 @@ answer. Inline-ошибки в 200-кадре (`Unauthorized`, `Not_Found`, WAF,
 ## GigaChat (Sber)
 
 `src/freeproxy/native/giga.py` — единственный провайдер с официальным
-OpenAI-совместимым API. Запрос и SSE-поток пересылаются без разбора; адаптер
-отвечает только за OAuth-токен и маппинг ошибок. Браузерный вход не нужен:
+OpenAI-совместимым API. Валидный OpenAI JSON/SSE пересылается без изменений;
+помимо OAuth-токена адаптер валидирует `2xx` (non-SSE, HTML/пустое тело,
+inline-конверты ошибок) и маппит их в ошибки. Браузерный вход не нужен:
 креденшелы задаются в окружении.
 
 Подробный гайд: [gigachat.md](gigachat.md).
@@ -216,10 +217,10 @@ OpenAI-совместимым API. Запрос и SSE-поток пересыл
   `/chat/completions`). Запросы без tool-полей пересылаются как есть; `tools`
   и `tool_calls` транслируются в legacy `functions` (см. ниже).
   `reasoning_content` и usage не переписываются.
-- `stream: true` — SSE проходит насквозь, кроме чанков с legacy
-  `function_call`, которые переводятся в OpenAI `tool_calls`; при сетевой
-  ошибке в середине потока клиент получает OpenAI-shaped error event и
-  `[DONE]`.
+- `stream: true` — валидный SSE проходит без изменений, кроме чанков с legacy
+  `function_call`, которые переводятся в OpenAI `tool_calls`; не-SSE `2xx` или
+  `204` отклоняется до старта потока, SSE без `data:` завершается OpenAI-shaped
+  error event и `[DONE]`, как и сетевая ошибка в середине потока.
 - Модели: `GigaChat-3-Ultra`, `GigaChat-3-Pro`, `GigaChat-3-Lightning`,
   `GigaChat-2-Max`, `GigaChat-2-Pro`, `GigaChat-2`. Неизвестное имя уходит
   upstream как есть; `/v1/models` отдаёт этот статический список (discovery
