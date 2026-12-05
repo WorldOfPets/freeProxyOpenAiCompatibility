@@ -1,124 +1,180 @@
 # Claude Code
 
-Статус: несовместим без моста (вживую не проверялось) 2026-11-28. Claude Code
-говорит на Anthropic Messages API; FreeProxyAPI предоставляет
-OpenAI-совместимый API. Не направляйте Claude Code на шлюз напрямую.
+Статус: проверено через мост 2026-12-05. Claude Code 2.1.337, LiteLLM 1.112.2,
+Windows 11 Pro, FreeProxyAPI 0.1.0 на loopback. Чат и streaming работают;
+tool use в Claude Code пока не работает, причина и ссылка на баг ниже.
+
+Claude Code говорит на Anthropic Messages API (`POST /v1/messages`), а
+FreeProxyAPI отдаёт OpenAI-совместимые `/v1/chat/completions` и
+`/v1/responses`. Напрямую они несовместимы, нужен мост-переводчик.
+
+```text
+Claude Code  ──Anthropic Messages──▶  LiteLLM  ──OpenAI──▶  FreeProxyAPI
+```
 
 ## Предварительные требования
 
-- Claude Code установлен.
-- Доступен мост-транслятор (см. ниже).
+- Node.js 22+ и npm (для Claude Code).
+- `uv` и Python 3.12 (для LiteLLM).
 - FreeProxyAPI запущен на `http://127.0.0.1:8080`.
-- У вас есть клиентский ключ из `FP_API_KEYS`.
+- Клиентский ключ из `FP_API_KEYS`.
 
-## Зачем нужен мост
-
-Claude Code отправляет запросы Anthropic Messages на `POST /v1/messages` с
-сообщениями в формате Anthropic, tool use и событиями streaming. FreeProxyAPI
-обслуживает `POST /v1/chat/completions` с сообщениями в формате OpenAI,
-`tool_calls` и SSE-чанками. Протоколы невзаимозаменяемы, поэтому прямая
-настройка не работает; шлюз не предоставляет `/v1/messages`.
-
-```text
-Claude Code  ──Anthropic Messages──▶  bridge  ──OpenAI chat──▶  FreeProxyAPI
-```
-
-## 1. Настройка
-
-`freeproxy-setup` намеренно ничего не пишет для Claude Code:
+## 1. Мост LiteLLM
 
 ```bash
-uv run freeproxy-setup --agent claude
+uv tool install "litellm[proxy]"
 ```
 
-Он печатает информацию о несовместимости и указывает на мост. Два подхода:
+Если `pypi.org` недоступен, используйте зеркало:
 
-1. **Прокси LiteLLM** — запустите локальный прокси, который принимает запросы
-   Anthropic Messages и пересылает их на OpenAI-совместимый эндпоинт шлюза.
-   См. [документацию LiteLLM](https://docs.litellm.ai/).
-2. **claude-code-router** — направляйте запросы Claude Code в
-   OpenAI-совместимый провайдер. См.
-   [musistudio/claude-code-router](https://github.com/musistudio/claude-code-router).
+```bash
+uv tool install --default-index https://mirrors.aliyun.com/pypi/simple/ "litellm[proxy]"
+```
 
-Общая схема одна и та же:
+Конфиг `bridge.yaml`. Ключ шлюза передаётся только через переменную окружения,
+в файле его нет:
 
-- Запускайте мост на loopback.
-- Направьте мост на `http://127.0.0.1:8080/v1`.
-- Настройте Claude Code на использование моста как Anthropic-эндпоинта и
-  токена, выданного мостом.
+```yaml
+model_list:
+  - model_name: claude-sonnet-4-5
+    litellm_params:
+      model: openai/deepseek/deepseek-chat
+      api_base: http://127.0.0.1:8080/v1
+      api_key: os.environ/FREEPROXY_API_KEY
+      timeout: 600
 
-Точные настройки Claude Code и моста зависят от версии моста и **здесь не
-проверялись**; следуйте документации моста. Не копируйте непроверенную
-конфигурацию с этой страницы.
+  - model_name: claude-haiku-4-5
+    litellm_params:
+      model: openai/deepseek/deepseek-chat
+      api_base: http://127.0.0.1:8080/v1
+      api_key: os.environ/FREEPROXY_API_KEY
+      timeout: 600
 
-Нативный эндпоинт `/v1/messages` в шлюзе отмечен как будущая задача; до его
-появления поддерживаемый путь — мост.
+general_settings:
+  master_key: sk-bridge-local-change-me
+```
 
-## 2. Установка ключа API
+`master_key` это пароль самого моста. Claude Code ходит с ним, а не с ключом
+шлюза. Смените значение перед использованием и не коммитьте `bridge.yaml`:
+в нём лежит этот пароль. То же значение указывается в `ANTHROPIC_AUTH_TOKEN`,
+меняйте оба места.
 
-Мосту нужен ключ шлюза:
+Запуск:
 
 ```bash
 export FREEPROXY_API_KEY="<client key>"
+litellm --config bridge.yaml --host 127.0.0.1 --port 4000
 ```
 
-Claude Code должен аутентифицироваться в мосте его собственным токеном, а не
-ключом шлюза. Храните оба значения в окружении или в secret store моста;
-никогда не кладите их в закоммиченный конфиг или на скриншот.
+## 2. Claude Code
+
+```bash
+npm install -g @anthropic-ai/claude-code
+```
+
+Переменные окружения:
+
+```text
+ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+ANTHROPIC_AUTH_TOKEN=sk-bridge-local-change-me
+ANTHROPIC_MODEL=claude-sonnet-4-5
+ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-4-5
+CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+DISABLE_TELEMETRY=1
+DISABLE_AUTOUPDATER=1
+```
+
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS` обязателен: Claude Code запрашивает больше
+8192 токенов, а шлюз отклоняет такой запрос с `400` и текстом
+`'max_tokens' exceeds the gateway limit`. Значение должно быть не больше
+`FP_MAX_OUTPUT_TOKENS`.
+
+`ANTHROPIC_MODEL` и `ANTHROPIC_DEFAULT_HAIKU_MODEL` должны совпадать с
+`model_name` из `bridge.yaml`. Иначе мост вернёт `400` с текстом
+`Invalid model name passed in model=...`.
+
+Старое имя `ANTHROPIC_SMALL_FAST_MODEL` в 2.1.337 ещё работает, но в
+документации Claude Code помечено как устаревшее. Примеры выше даны для bash;
+в PowerShell те же значения задаются через `$env:NAME = "..."`.
 
 ## 3. Проверка
 
-После запуска моста и настройки Claude Code на него отправьте короткий промпт
-через Claude Code:
-
-```text
-Reply with exactly: claude-ok
+```bash
+claude -p "Reply with exactly: claude-ok" --output-format text
 ```
 
-Ожидаемый ответ: `claude-ok`. Это **ручной, непроверенный** путь; мост и
-Claude Code не устанавливались в среде проверки.
+Ожидаемый ответ: `claude-ok`. В проверке 2026-12-05 заняло около 3 секунд.
+
+Streaming виден по событиям, без ожидания одного куска:
+
+```bash
+claude -p "Count from 1 to 5" --output-format stream-json --include-partial-messages --verbose
+```
+
+В выводе присутствуют `message_start`, `content_block_delta` с `text_delta`,
+`message_delta` и `message_stop`.
+
+Ошибки видны в ответе явно:
+
+| Сценарий | Ответ |
+| --- | --- |
+| Неверный `ANTHROPIC_AUTH_TOKEN` | `401` от моста |
+| Больше запросов в минуту, чем `FP_CLIENT_RPM` (по умолчанию 30) | `429`, `rate_limit_exceeded`, `Retry-After` до 60 секунд |
+| Провайдер недоступен | `503`, `Retry-After` (в проверке было 5), заголовки `X-RateLimit-*` |
+
+Точные значения `Retry-After` зависят от окна лимита и причины отказа; в
+таблице то, что наблюдалось 2026-12-05. `X-RateLimit-*` приходят от клиентских
+лимитов, отдельно от лимитов провайдера.
 
 ## Модели
 
-Мост сопоставляет имена моделей Claude Code с моделями шлюза. Сопоставьте их с:
+Мост сопоставляет имена Claude Code с моделями шлюза. Проще всего завести
+несколько `model_name` в `bridge.yaml` и переключаться через `ANTHROPIC_MODEL`:
 
-- `auto` — GLM Flash → Qwen Max → DeepSeek Chat → Arena.
-- `fast` — GLM Flash → Qwen Plus → DeepSeek Chat → Arena.
-- `coding` — Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena.
-- `reasoning` — DeepSeek Reasoner → GLM 5.3 → Qwen Max.
-- `vision` — Qwen 3.8 Max → GLM-5v.
-- `arena-ai` — Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat.
-  Arena experimental (ToS/аккаунт risk), `tools: false`.
+```text
+claude-sonnet-4-5  ->  deepseek/deepseek-chat
+claude-haiku-4-5   ->  deepseek/deepseek-chat
+```
 
-Arena в цепочках `auto`/`fast`/`coding` — local opt-in. Пока она выключена,
-эти alias'ы идут в GLM/Qwen/DeepSeek, а `arena-ai` начинается с Qwen.
-
-Namespaced ID, например `deepseek/deepseek-reasoner`, обходят alias-fallback.
-Точный синтаксис сопоставления задаёт сам мост.
+Вместо DeepSeek можно указать любую модель шлюза, например
+`openai/qwen/qwen3.7-max` или `openai/glm/glm-5.3-flash`, когда эти провайдеры
+авторизованы. Alias'ы шлюза (`auto`, `fast`, `coding`, `reasoning`, `vision`)
+тоже подходят: `openai/fast`.
 
 ## Ограничения
 
-- Прямой поддержки нет: Claude Code не может использовать OpenAI-совместимый
-  эндпоинт без слоя трансляции.
-- Трансляция tool use, блоков thinking/reasoning и событий streaming целиком
-  зависит от моста и здесь не проверялась.
-- Нативные провайдеры понижают изображения до `[image]`, даже когда мост
-  пересылает изображения.
-- Специфичные для Anthropic возможности мост может отбрасывать или
-  эмулировать.
-- Будущий нативный эндпоинт `/v1/messages` может убрать необходимость в мосте;
-  сейчас его нет.
+- **Tool use в Claude Code не работает.** Модель отвечает своим форматом
+  `<｜｜DSML｜｜ calls>`, шлюз его не распознаёт и отдаёт клиенту как текст,
+  поэтому Claude Code не вызывает инструмент. Короткие прямые запросы с
+  `tools` работают, сбой проявляется на длинном системном промпте Claude Code.
+  Подробности и воспроизведение: issue #89. Проверяйте после исправления.
+- Qwen и GLM на момент проверки не были авторизованы, поэтому их поведение с
+  мостом не проверено. Если они войдут, tool use стоит перепроверить.
+- Vision: нативные провайдеры заменяют изображения на `[image]`.
+- Windows: инструмент Bash требует Git Bash; Read и Write работают без него.
+- Claude Code отправляет собственный системный промпт и много инструментов,
+  поэтому запросы крупные. Учитывайте `FP_MAX_BODY_BYTES` и
+  `FP_MAX_OUTPUT_TOKENS`.
+- Anthropic-специфичные возможности (thinking, кэширование промптов, server
+  tools) мост может отбрасывать или эмулировать.
 
 ## Устранение неполадок
 
-- **404 на `/v1/messages`** — Claude Code направлен прямо на шлюз. Направьте
-  его на мост.
-- **401 `invalid_api_key`** — мост использует неверный ключ шлюза или Claude
-  Code передаёт ключ шлюза туда, где мост ждёт собственный токен.
-- **429 `rate_limit_exceeded`** — повторы моста или Claude Code могут умножать
-  запросы; смотрите `Retry-After` и `X-RateLimit-*`.
-- **503 `provider_unavailable`** — все кандидаты alias'а недоступны или в
-  cooldown. Проверьте `/readyz` и лог шлюза.
-- **Streaming останавливается или ломаются tool calls** — вероятная причина в
-  трансляции Anthropic/OpenAI на стороне моста; прежде чем менять настройки
-  шлюза, проверьте шлюз напрямую через `curl`.
+- **`400 'max_tokens' exceeds the gateway limit`** — задайте
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` не больше `FP_MAX_OUTPUT_TOKENS`.
+- **`400 Invalid model name passed in model=...`** — `ANTHROPIC_MODEL` или
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL` не совпадает ни с одним `model_name` из
+  `bridge.yaml`. Не путать с ошибкой модели внутри `litellm_params.model`:
+  её уже возвращает шлюз своим кодом.
+- **Вызов инструмента приходит текстом с `｜｜DSML｜｜`** — баг шлюза, issue
+  #89. Проверьте шлюз напрямую через `curl` с `tools`, чтобы убедиться, что
+  проблема не в мосте.
+- **`401 invalid_api_key`** — перепутаны ключи: Claude Code должен получать
+  `master_key` моста, а мост в `FREEPROXY_API_KEY` ключ шлюза.
+- **`429` с `Retry-After`** — лимит клиента (`FP_CLIENT_RPM`) или провайдера.
+  Подождите указанное время; область видна в `X-RateLimit-Scope`.
+- **`503` с `Retry-After`** — все кандидаты alias'а недоступны или в cooldown.
+  Проверьте `/readyz` и лог шлюза.
+- **Streaming обрывается** — сначала проверьте шлюз напрямую (`curl`), затем
+  трансляцию на стороне моста.

@@ -15,7 +15,7 @@ uv run freeproxy-setup --agent all --yes
 
 ## Матрица поддержки
 
-Проверка указана на 2026-11-28. `auto` — CLI пишет конфиг, `manual` — печатает
+Даты проверок указаны в таблице. `auto` — CLI пишет конфиг, `manual` — печатает
 значения для GUI, `incompatible` — объясняет мост и ничего не пишет.
 
 | Агент | Режим | Проверка | Гайд |
@@ -26,7 +26,7 @@ uv run freeproxy-setup --agent all --yes
 | Cline | `manual` | проверено вручную в UI, 2026-11-28 | [cline.md](agents/cline.md) |
 | Roo Code | `manual` | проверено вручную в UI, 2026-11-28 | [roo.md](agents/roo.md) |
 | Cursor | `incompatible` | 3.32.10: нет Override Base URL; CLI использует свой API | [cursor.md](agents/cursor.md) |
-| Claude Code | `incompatible` | нужен мост; не проверен | [claude.md](agents/claude.md) |
+| Claude Code | `incompatible` | мост LiteLLM 1.112.2 + Claude Code 2.1.337 (2026-12-05): чат и streaming; tool use ждёт #89 | [claude.md](agents/claude.md) |
 
 ## Гайды по агентам
 
@@ -39,7 +39,7 @@ uv run freeproxy-setup --agent all --yes
 - [Roo Code](agents/roo.md) — проверено вручную в UI.
 - [Cursor](agents/cursor.md) — несовместим в 3.32.10 (нет base URL override;
   CLI использует собственный API).
-- [Claude Code](agents/claude.md) — несовместим без моста.
+- [Claude Code](agents/claude.md) — прямого подключения нет, проверен мост LiteLLM: чат и streaming работают, tool use ждёт исправления #89.
 
 ## CLI
 
