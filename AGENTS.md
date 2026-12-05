@@ -25,6 +25,7 @@ uv run ruff format --check .
 uv run pytest -q
 uv run freeproxy
 uv run freeproxy-auth status
+uv run freeproxy-verify --list
 uv run python scripts/check_upstreams.py
 uv run python scripts/smoke.py --api-key <key>
 ```
@@ -68,6 +69,14 @@ Use `uv add` / `uv remove` for dependencies and commit the updated `uv.lock`.
     call real upstreams.
 11. **Docs**: update `README.md` and the relevant `docs/*.md` when behavior,
     endpoints, env vars or limits change.
+12. **Human verification**: never solve or bypass captcha/WAF/login
+    automatically and never integrate third-party captcha solvers. HITL
+    sessions are in-memory; the gateway only coordinates them and returns
+    `verification_required` with an operator command. Release and resume
+    Qwen/Arena browser profiles on every complete/cancel/expire/error path.
+    Audit through `freeproxy.audit` without tokens, cookies, prompts, request
+    bodies or profile paths. `verification_reason`/`action` come from native
+    providers, not from parsing prompts.
 
 ## Code style
 

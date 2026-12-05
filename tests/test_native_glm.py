@@ -11,6 +11,7 @@ import pytest
 
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig
+from freeproxy.native.common import NativeError
 from freeproxy.native.glm import (
     GlmHttpTransport,
     GlmStreamParser,
@@ -357,3 +358,50 @@ def test_captcha_credentials_from_env(monkeypatch):
         "setting-access",
         "setting-secret",
     )
+
+
+@pytest.mark.asyncio
+async def test_app_exposes_verification_signal_fields(tmp_path):
+    class FailingTransport:
+        async def open_completion(self, prompt, model, tools):
+            raise NativeError(
+                503,
+                "captcha",
+                "captcha_failed",
+                verification_reason="captcha",
+                verification_action="browser_captcha",
+            )
+
+        async def aclose(self):
+            return None
+
+    app = create_glm_app(_store(tmp_path), transport=FailingTransport())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "glm-4.7", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    body = response.json()["error"]
+    assert response.status_code == 503
+    assert body["code"] == "captcha_failed"
+    assert body["verification_reason"] == "captcha"
+    assert body["verification_action"] == "browser_captcha"
+
+
+@pytest.mark.asyncio
+async def test_missing_token_is_reported_as_auth_verification(tmp_path):
+    app = create_glm_app(tmp_path / "missing.json")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "glm-4.7", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    body = response.json()["error"]
+    assert response.status_code == 503
+    assert body["code"] == "provider_not_configured"
+    assert body["verification_reason"] == "auth"
+    assert body["verification_action"] == "browser_login"

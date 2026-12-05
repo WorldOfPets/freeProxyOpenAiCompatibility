@@ -56,6 +56,11 @@ GigaChat. Все провайдеры работают **внутри одног
 - Шифрованный перенос авторизации: `freeproxy-auth profile export/import`
   (AES-256-GCM + scrypt) и журнал операций `secrets/audit.log` (по умолчанию
   рядом с token store).
+- Human-in-the-loop верификация (`freeproxy-verify`): при captcha/WAF/истёкшей
+  авторизации шлюз может приостановить запрос, вернуть `503` с
+  `verification_id` и дождаться ручного прохода в браузерном профиле. Капча не
+  обходится автоматически; режимы `hybrid`/`async`/`off`. Подробно:
+  [docs/verification.md](docs/verification.md).
 - `freeproxy-setup` подключает OpenCode, Codex и Continue (и печатает шаги для
   Cline/Roo/Cursor), не записывая API-ключи в конфиги.
 - JSON-логи с `X-Request-ID`, без логирования промптов и секретов.
@@ -225,6 +230,19 @@ Cloudflare/reCAPTCHA и тестовое сообщение в чате; `login 
 uv run freeproxy-auth status
 ```
 
+Если шлюз вернул `503 captcha_required`/`waf_challenge`/`auth_required`,
+пройдите проверку вручную по сессии:
+
+```bash
+uv run freeproxy-verify --list
+uv run freeproxy-verify --provider glm
+# или: uv run freeproxy-verify --session ver_...
+```
+
+CLI откроет обычный Chrome с сохранённым профилем только после подтверждения.
+`--dry-run` и `--no-open` браузер не открывают. Подробно:
+[docs/verification.md](docs/verification.md).
+
 Удалить сохранённые креденшелы можно командой
 `uv run freeproxy-auth clear --provider <glm|qwen|deepseek|arena|giga|all>` (см.
 [docs/auth.md](docs/auth.md#7-отзыв-доступа-и-очистка)). Для `all` команда также
@@ -267,7 +285,9 @@ FP_ALLOW_ANONYMOUS=false
 `FP_ALIYUN_CAPTCHA_ACCESS_KEY` и `FP_ALIYUN_CAPTCHA_SECRET_KEY` в `.env`
 (в репозиторий они не попадают). Если есть `tokens.sqlite` от старого
 token-collector, дополнительно укажите `FP_GLM_TOKENS_DB=...`. Без credentials
-GLM вернёт `captcha_failed`; при risk-отказе Aliyun соберите пул токенов.
+GLM вернёт `503` с `verification_action=env_config`; при risk-отказе Aliyun
+соберите пул токенов или пройдите проверку через `freeproxy-verify`.
+`FP_VERIFICATION_MODE=off` возвращает legacy-поведение без HITL-сессий.
 
 Достаточно авторизовать **один** провайдер: `/readyz` вернёт `200`, если хотя бы
 один провайдер здоров, а alias'ы с fallback обойдут недоступные. `FP_API_KEYS`
@@ -714,6 +734,11 @@ Retry-After: 60          # только при 429/503
 | `GET` | `/admin/stats` | admin | счётчики |
 | `GET` | `/admin/limits` | admin | использование лимитов |
 | `GET` | `/admin/auth` | admin | статус захваченных токенов/cookies (`glm`, `qwen`, `deepseek`, `arena`) |
+| `GET` | `/admin/verifications` | admin | сессии ручной верификации без секретов |
+| `GET` | `/admin/verifications/{id}` | admin | детали сессии и инструкция |
+| `POST` | `/admin/verifications/{id}/prepare` | admin | подготовить профиль и показать инструкцию |
+| `POST` | `/admin/verifications/{id}/complete` | admin | подтвердить ручное завершение |
+| `POST` | `/admin/verifications/{id}/cancel` | admin | отменить сессию |
 | `POST` | `/admin/auth/export` | admin | повторный экспорт auth-файлов |
 | `POST` | `/admin/providers/{id}/reset` | admin | сброс breaker/лимитов |
 
@@ -800,6 +825,12 @@ print(response.choices[0].message.content)
 | `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
 | `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа |
 | `FP_AUTH_PASSPHRASE` | пусто | парольная фраза для `freeproxy-auth profile export/import` (окружение или `.env`); если не задана, CLI спросит скрыто. `clear --provider all` удаляет её из `.env`; лучше не держать фразу рядом с архивом |
+| `FP_VERIFICATION_MODE` | `hybrid` | `hybrid`, `async` или `off` для human-in-the-loop |
+| `FP_VERIFICATION_HOLD_SECONDS` | `90` | сколько держать запрос в `hybrid` (меньше TTL) |
+| `FP_VERIFICATION_TTL_SECONDS` | `600` | срок жизни сессии верификации |
+| `FP_VERIFICATION_MAX_ATTEMPTS` | `3` | максимум раундов проверки до `failed` |
+| `FP_VERIFICATION_RETRY_AFTER_SECONDS` | `5` | `Retry-After` для `503 verification_required` |
+| `FP_VERIFICATION_FALLBACK_ON_TIMEOUT` | `false` | продолжить alias fallback после hold-timeout |
 | `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
 | `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
 | `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; значение из `.env` применяется к gateway и важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
@@ -849,7 +880,8 @@ upstream-ключей. GigaChat — официальный API, поэтому �
   "max_rpm": 6,
   "max_requests_per_day": 300,
   "max_concurrency": 1,
-  "timeout_seconds": 600
+  "timeout_seconds": 600,
+  "verification": true
 }
 ```
 
@@ -911,6 +943,7 @@ src/freeproxy/
 ├── metrics.py
 ├── providers/           # HTTP-адаптер и runtime провайдера
 ├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
+├── verification/        # HITL captcha/WAF/auth broker, CLI and profile handoff
 ├── services/            # routing + proxy/streaming
 ├── auth/                # Playwright capture, token store, encrypted profile export/import
 └── api/                 # chat, models, health, admin
@@ -999,7 +1032,8 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
   нарушать ToS провайдеров; аккаунты могут получить ограничения. Решение для
   локальных экспериментов, а не для production.
 - Upstream'ы должны быть авторизованы вручную; шлюз не открывает браузер и не
-  обходит captcha.
+  обходит captcha. Для просроченной сессии/captcha используйте
+  `freeproxy-verify`: он открывает профиль только после вашего подтверждения.
 - GLM, Qwen, DeepSeek и GigaChat могут менять внутренние API, лимиты и названия
   моделей. При поломке сначала проверяйте upstream, затем
   `scripts/check_upstreams.py`.
@@ -1023,6 +1057,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 ## Документация
 
 - [docs/auth.md](docs/auth.md) — вход в браузере, захват токенов/cookies и экспорт.
+- [docs/verification.md](docs/verification.md) — human-in-the-loop captcha/WAF/auth.
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
 - [docs/providers.md](docs/providers.md) — запуск и настройка четырёх upstream'ов.

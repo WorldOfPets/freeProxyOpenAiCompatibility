@@ -1644,3 +1644,44 @@ async def test_giga_function_call_response_malformed_arguments_pass_through():
             assert json.loads(arguments) == expected
         else:
             assert arguments == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "expected_status", "expected_code", "auth_verification"),
+    [
+        (401, 502, "upstream_auth_error", True),
+        (403, 502, "upstream_auth_error", True),
+        (429, 429, "upstream_rate_limited", False),
+        (500, 503, "upstream_unavailable", False),
+        (503, 503, "upstream_unavailable", False),
+    ],
+)
+async def test_giga_oauth_status_mapping(status, expected_status, expected_code, auth_verification):
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers = {"Retry-After": "7"} if status == 429 else {}
+        return httpx.Response(status, json={"message": "oauth failed"}, headers=headers)
+
+    service = GigaService(
+        auth_key="auth-key",
+        transport=httpx.MockTransport(handler),
+        clock=lambda: 1000.0,
+        timeout_seconds=5,
+    )
+    try:
+        with pytest.raises(NativeError) as info:
+            await service.tokens.access_token()
+    finally:
+        await service.aclose()
+
+    error = info.value
+    assert error.status_code == expected_status
+    assert error.code == expected_code
+    if auth_verification:
+        assert error.verification_reason == "auth"
+        assert error.verification_action == "env_config"
+    else:
+        assert error.verification_reason is None
+        assert error.verification_action is None
+    if status == 429:
+        assert error.retry_after == 7

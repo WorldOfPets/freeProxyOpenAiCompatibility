@@ -23,11 +23,16 @@ from ..errors import (
     ProviderUnavailable,
     RateLimitExceeded,
     UpstreamError,
+    VerificationRequired,
 )
 from ..metrics import Metrics
 from ..providers.base import ProviderRuntime, ProviderSlot
 from ..providers.http import ProviderHTTP
 from ..rate_limit import ClientLimitResult
+from ..verification.broker import VerificationBroker, WaitOutcome
+from ..verification.detector import VerificationSignal, classify_error
+from ..verification.instructions import instruction_for
+from ..verification.models import VerificationAction, VerificationReason
 from .routing import ModelRouter, ModelTarget
 
 logger = logging.getLogger("freeproxy.proxy")
@@ -70,21 +75,39 @@ class ProxyStreamingResponse(StreamingResponse):
 
 def _error_code_from_body(raw: bytes) -> str | None:
     """Safely extract ``error.code`` from a bounded upstream JSON error body."""
+    return _error_facts_from_body(raw)[0]
+
+
+def _error_facts_from_body(
+    raw: bytes,
+) -> tuple[str | None, str | None, str | None, bool | None, str]:
+    """Extract verification facts from a bounded upstream JSON error body.
+
+    Returns ``(code, reason, action, retryable, text)``. The text is only used
+    for conservative challenge-marker heuristics, never for prompt content.
+    """
     if not raw:
-        return None
+        return None, None, None, None, ""
+    text = raw[:_MAX_ERROR_BODY_BYTES].decode("utf-8", "replace")
     try:
-        payload = json.loads(raw[:_MAX_ERROR_BODY_BYTES])
+        payload = json.loads(text)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return None
+        return None, None, None, None, text
     if not isinstance(payload, dict):
-        return None
+        return None, None, None, None, text
     error = payload.get("error")
-    if isinstance(error, dict):
-        code = error.get("code")
-        if isinstance(code, str) and code.strip():
-            return code.strip()
-    code = payload.get("code")
-    return code.strip() if isinstance(code, str) and code.strip() else None
+    source = error if isinstance(error, dict) else payload
+    code = source.get("code")
+    reason = source.get("verification_reason")
+    action = source.get("verification_action")
+    retryable = source.get("verification_retryable")
+    return (
+        code.strip() if isinstance(code, str) and code.strip() else None,
+        reason.strip() if isinstance(reason, str) and reason.strip() else None,
+        action.strip() if isinstance(action, str) and action.strip() else None,
+        retryable if isinstance(retryable, bool) else None,
+        text,
+    )
 
 
 def _extract_text(content: Any, limit: int = 4000) -> str:
@@ -246,11 +269,13 @@ class ProxyService:
         metrics: Metrics,
         *,
         global_max_concurrency: int | None = None,
+        verification: VerificationBroker | None = None,
     ) -> None:
         self.settings = settings
         self.router = router
         self.runtimes = runtimes
         self.metrics = metrics
+        self.verification = verification
         self._global_semaphore = asyncio.Semaphore(
             global_max_concurrency or settings.global_max_concurrency
         )
@@ -292,6 +317,26 @@ class ProxyService:
         self._global_max_concurrency = value
         self._global_semaphore = asyncio.Semaphore(value)
         return True
+
+    @staticmethod
+    def _client_concurrency_lease(request: Request) -> Any:
+        state = getattr(request, "state", None)
+        return getattr(state, "client_concurrency_lease", None) if state is not None else None
+
+    def _release_client_concurrency(self, request: Request) -> None:
+        lease = self._client_concurrency_lease(request)
+        if lease is not None:
+            lease.release()
+
+    def _reacquire_client_concurrency(self, request: Request) -> None:
+        lease = self._client_concurrency_lease(request)
+        if lease is None:
+            return
+        try:
+            lease.acquire()
+        except RateLimitExceeded:
+            self.metrics.record_client_rate_limit()
+            raise
 
     async def chat(
         self,
@@ -408,6 +453,10 @@ class ProxyService:
                     stream=stream,
                     session_id=session_id if runtime.config.session_header else None,
                 )
+                if runtime.config.native is not None:
+                    # Internal correlation only; the ASGI app never exposes it
+                    # to the upstream and client auth headers are not forwarded.
+                    headers["X-FreeProxy-Request-ID"] = request_id
                 upstream_request = runtime.http.client.build_request(
                     "POST",
                     runtime.config.chat_url,
@@ -492,6 +541,47 @@ class ProxyService:
                         if upstream.status_code >= 300:
                             raw = await self._read_response(upstream)
                             retry_after = ProviderHTTP.retry_after_seconds(upstream)
+                            signal = self._verification_signal(runtime, upstream.status_code, raw)
+                            if signal is not None:
+                                if slot is not None:
+                                    slot.release()
+                                    slot = None
+                                if global_owned:
+                                    self._release_global()
+                                    global_owned = False
+                                verification_retry_state: dict[str, Any] = {}
+                                response, slot, global_owned = await self._handle_verification(
+                                    request=request,
+                                    target=target,
+                                    runtime=runtime,
+                                    signal=signal,
+                                    stream=stream,
+                                    request_id=request_id,
+                                    limits=limits,
+                                    target_index=target_index,
+                                    transform_response=transform_response,
+                                    transform_stream=transform_stream,
+                                    upstream_request=upstream_request,
+                                    failures=failures,
+                                    retry_afters=retry_afters,
+                                    retry_state=verification_retry_state,
+                                )
+                                if response is not None:
+                                    return response
+                                if not global_owned:
+                                    try:
+                                        await asyncio.wait_for(
+                                            self._global_semaphore.acquire(),
+                                            timeout=self.settings.global_queue_timeout_seconds,
+                                        )
+                                    except TimeoutError:
+                                        raise GatewayBusy() from None
+                                    global_owned = True
+                                if verification_retry_state.get("rate_limited"):
+                                    had_rate_limit = True
+                                else:
+                                    had_other_failure = True
+                                break
                             runtime.record_failure(
                                 status_code=upstream.status_code,
                                 retry_after=retry_after,
@@ -545,77 +635,24 @@ class ProxyService:
                                 continue
                             break
 
-                        if stream:
-                            headers_out = self._response_headers(
-                                target, request_id, limits, target_index, stream=True
-                            )
-                            if transform_stream is not None:
-                                headers_out["Content-Type"] = "text/event-stream; charset=utf-8"
-                            generator = self._stream_body(
-                                upstream,
-                                runtime,
-                                target,
-                                started,
-                                request_id,
-                                self.settings.max_upstream_bytes,
-                            )
-                            content: AsyncIterator[bytes] = generator
-                            if transform_stream is not None:
-                                content = transform_stream(generator)
-                            streaming_response = ProxyStreamingResponse(
-                                content,
-                                upstream=upstream,
-                                slot=slot,
-                                release_global=self._release_global,
-                                status_code=upstream.status_code,
-                                media_type=upstream.headers.get(
-                                    "content-type", "text/event-stream"
-                                ),
-                                headers=headers_out,
-                            )
+                        response, transferred = await self._success_response(
+                            upstream,
+                            slot=slot,
+                            runtime=runtime,
+                            target=target,
+                            started=started,
+                            request_id=request_id,
+                            limits=limits,
+                            target_index=target_index,
+                            stream=stream,
+                            transform_response=transform_response,
+                            transform_stream=transform_stream,
+                        )
+                        if transferred:
                             slot = None
                             global_owned = False
-                            return streaming_response
-
-                        try:
-                            raw = await self._read_full_response(
-                                upstream,
-                                self.settings.max_upstream_bytes,
-                                target.provider_id,
-                            )
-                        except UpstreamError:
-                            runtime.record_failure(status_code=502, detail="response_read")
-                            self.metrics.record_error(target.provider_id)
-                            raise
-                        latency_ms = (time.perf_counter() - started) * 1000
-                        try:
-                            response_payload = json.loads(raw)
-                        except (json.JSONDecodeError, UnicodeDecodeError):
-                            runtime.record_failure(status_code=502, detail="invalid_json")
-                            self.metrics.record_error(target.provider_id)
-                            raise UpstreamError(
-                                "Upstream returned a non-JSON response",
-                                provider=target.provider_id,
-                            ) from None
-                        if not isinstance(response_payload, dict):
-                            runtime.record_failure(status_code=502, detail="invalid_json")
-                            self.metrics.record_error(target.provider_id)
-                            raise UpstreamError(
-                                "Upstream returned an unexpected JSON payload",
-                                provider=target.provider_id,
-                            )
-                        runtime.record_success()
-                        self.metrics.record_success(target.provider_id, latency_ms)
-                        self._record_usage(target.provider_id, response_payload)
-                        if transform_response is not None:
-                            response_payload = transform_response(response_payload)
-                        return JSONResponse(
-                            content=response_payload,
-                            status_code=upstream.status_code,
-                            headers=self._response_headers(
-                                target, request_id, limits, target_index, stream=False
-                            ),
-                        )
+                        runtime.clear_verification()
+                        return response
                     finally:
                         if slot is not None:
                             slot.release()
@@ -639,6 +676,383 @@ class ProxyService:
         finally:
             if global_owned:
                 self._release_global()
+
+    def _verification_signal(
+        self,
+        runtime: ProviderRuntime,
+        status_code: int,
+        raw: bytes,
+    ) -> VerificationSignal | None:
+        if self.verification is None or self.settings.verification_mode == "off":
+            return None
+        if (
+            not runtime.config.verification
+            and runtime.config.native != "giga"
+            and runtime.id != "giga"
+        ):
+            return None
+        code, reason, action, retryable, text = _error_facts_from_body(raw)
+        return classify_error(
+            runtime.id,
+            status_code=status_code,
+            code=code,
+            verification_reason=reason,
+            verification_action=action,
+            verification_retryable=retryable,
+            body=text,
+        )
+
+    def _verification_error(self, session: Any) -> VerificationRequired:
+        payload = session.to_dict()
+        return VerificationRequired(
+            provider=session.provider,
+            reason=session.reason,
+            action=session.action,
+            instruction=instruction_for(session.provider, session.reason, session.action),
+            session_id=session.id,
+            status=session.status.value,
+            expires_at=payload.get("expires_at"),
+            command=session.command(),
+            retry_after=self.settings.verification_retry_after_seconds,
+        )
+
+    def _verification_error_without_session(
+        self,
+        provider: str,
+        signal: VerificationSignal,
+    ) -> VerificationRequired:
+        return VerificationRequired(
+            provider=provider,
+            reason=signal.reason,
+            action=signal.action,
+            instruction=instruction_for(provider, signal.reason, signal.action),
+            status="failed",
+            retry_after=self.settings.verification_retry_after_seconds,
+        )
+
+    async def _handle_verification(
+        self,
+        *,
+        request: Request,
+        target: ModelTarget,
+        runtime: ProviderRuntime,
+        signal: VerificationSignal,
+        stream: bool,
+        request_id: str,
+        limits: ClientLimitResult,
+        target_index: int,
+        transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
+        transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
+        upstream_request: httpx.Request,
+        failures: list[dict[str, Any]],
+        retry_afters: list[int],
+        retry_state: dict[str, Any],
+    ) -> tuple[Response | None, ProviderSlot | None, bool]:
+        """Pause for a human, then retry the same target once per attempt.
+
+        The normal caller ``finally`` must not release them twice. A return of
+        ``(None, slot, global_owned)`` means "continue with the next alias".
+        """
+        self.metrics.record_verification_request(runtime.id, signal.reason.value)
+        slot: ProviderSlot | None = None
+        global_owned = False
+
+        # An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
+        # cannot be solved by opening a browser profile: no session is created.
+        if signal.reason is VerificationReason.WAF_IP or signal.action in {
+            VerificationAction.ENV_CONFIG,
+            VerificationAction.WAIT,
+            VerificationAction.NONE,
+        }:
+            raise self._verification_error_without_session(runtime.id, signal)
+        runtime.record_verification(signal.reason.value)
+
+        assert self.verification is not None
+        session = await self.verification.request(
+            provider=runtime.id,
+            signal=signal,
+            request_id=request_id,
+            model=target.model,
+            route=target.route_label,
+        )
+        if session.is_terminal:
+            # A late ``verification_paused`` after complete/cancel/failure must
+            # not start another wait/retry loop, and must not leave a stale
+            # "verification pending" flag in /admin/status.
+            runtime.clear_verification()
+            raise self._verification_error(session)
+        if self.settings.verification_mode == "async":
+            raise self._verification_error(session)
+
+        while True:
+            # A held request is parked: release the client concurrency slot so
+            # the same client can keep working. It is reacquired before the
+            # upstream retry; a failure is returned as a normal 429.
+            self._release_client_concurrency(request)
+            if slot is not None:
+                slot.release()
+                slot = None
+            if global_owned:
+                self._release_global()
+                global_owned = False
+
+            result = await self.verification.wait(
+                session.id,
+                self.settings.verification_hold_seconds,
+                request=request,
+            )
+            session = result.session
+            if result.outcome is WaitOutcome.COMPLETED:
+                try:
+                    self._reacquire_client_concurrency(request)
+                except BaseException:
+                    runtime.clear_verification()
+                    raise
+            elif result.outcome is WaitOutcome.TIMEOUT:
+                if self.settings.verification_fallback_on_timeout:
+                    self._reacquire_client_concurrency(request)
+                    self.verification.note_fallback(session, request_id=request_id)
+                    return None, None, False
+                raise self._verification_error(session)
+            elif result.outcome is WaitOutcome.OVERLOADED:
+                raise ProviderBusy(runtime.id, retry_after=2)
+            else:
+                if session.is_terminal:
+                    runtime.clear_verification()
+                raise self._verification_error(session)
+
+            try:
+                await asyncio.wait_for(
+                    self._global_semaphore.acquire(),
+                    timeout=self.settings.global_queue_timeout_seconds,
+                )
+            except TimeoutError:
+                runtime.clear_verification()
+                raise GatewayBusy() from None
+            global_owned = True
+            try:
+                slot = await runtime.acquire()
+            except BaseException:
+                self._release_global()
+                global_owned = False
+                runtime.clear_verification()
+                raise
+
+            # Everything below owns a provider slot and the global semaphore.
+            # Any exception (including CancelledError while reading the retry
+            # response) must return both to the pool; normal returns transfer
+            # ownership to the caller/streaming response.
+            try:
+                self.metrics.record_attempt(target.provider_id, stream=stream)
+                started = time.perf_counter()
+                try:
+                    upstream = await runtime.http.client.send(upstream_request, stream=True)
+                except httpx.TimeoutException:
+                    runtime.record_failure(status_code=None, detail="timeout")
+                    self.metrics.record_error(target.provider_id)
+                    failures.append(
+                        {"provider": target.provider_id, "status": None, "kind": "timeout"}
+                    )
+                    slot.release()
+                    slot = None
+                    self._release_global()
+                    global_owned = False
+                    runtime.clear_verification()
+                    return None, None, False
+                except httpx.RequestError as exc:
+                    runtime.record_failure(status_code=None, detail=type(exc).__name__)
+                    self.metrics.record_error(target.provider_id)
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": None,
+                            "kind": type(exc).__name__,
+                        }
+                    )
+                    slot.release()
+                    slot = None
+                    self._release_global()
+                    global_owned = False
+                    runtime.clear_verification()
+                    return None, None, False
+
+                if upstream.status_code >= 300:
+                    raw = await self._read_response(upstream)
+                    retry_after = ProviderHTTP.retry_after_seconds(upstream)
+                    repeated = self._verification_signal(runtime, upstream.status_code, raw)
+                    if repeated is not None:
+                        session = await self.verification.request(
+                            provider=runtime.id,
+                            signal=repeated,
+                            request_id=request_id,
+                            model=target.model,
+                            route=target.route_label,
+                        )
+                        self.verification.note_retried(session, request_id=request_id)
+                        if session.is_terminal:
+                            runtime.clear_verification()
+                            raise self._verification_error(session)
+                        continue
+
+                    runtime.record_failure(
+                        status_code=upstream.status_code,
+                        retry_after=retry_after,
+                        detail=f"HTTP {upstream.status_code}",
+                    )
+                    self.metrics.record_error(
+                        target.provider_id,
+                        rate_limited=upstream.status_code == 429,
+                    )
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": upstream.status_code,
+                            "kind": "http",
+                        }
+                    )
+                    if upstream.status_code == 429:
+                        retry_state["rate_limited"] = True
+                        if retry_after:
+                            retry_afters.append(retry_after)
+                    if 400 <= upstream.status_code < 500 and upstream.status_code not in {
+                        401,
+                        403,
+                        408,
+                        429,
+                    }:
+                        runtime.clear_verification()
+                        return (
+                            self._client_error_response(
+                                upstream.status_code,
+                                raw,
+                                target,
+                                request_id,
+                                limits,
+                                target_index,
+                                retry_after=retry_after,
+                            ),
+                            slot,
+                            global_owned,
+                        )
+                    runtime.clear_verification()
+                    return None, slot, global_owned
+
+                response, transferred = await self._success_response(
+                    upstream,
+                    slot=slot,
+                    runtime=runtime,
+                    target=target,
+                    started=started,
+                    request_id=request_id,
+                    limits=limits,
+                    target_index=target_index,
+                    stream=stream,
+                    transform_response=transform_response,
+                    transform_stream=transform_stream,
+                )
+                if transferred:
+                    slot = None
+                    global_owned = False
+                runtime.clear_verification()
+                return response, slot, global_owned
+            except BaseException:
+                if slot is not None:
+                    slot.release()
+                    slot = None
+                if global_owned:
+                    self._release_global()
+                    global_owned = False
+                runtime.clear_verification()
+                raise
+
+    async def _success_response(
+        self,
+        upstream: httpx.Response,
+        *,
+        slot: ProviderSlot,
+        runtime: ProviderRuntime,
+        target: ModelTarget,
+        started: float,
+        request_id: str,
+        limits: ClientLimitResult,
+        target_index: int,
+        stream: bool,
+        transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
+        transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
+    ) -> tuple[Response, bool]:
+        """Build a JSON/SSE response; the bool is True when slots transferred."""
+        if stream:
+            headers_out = self._response_headers(
+                target, request_id, limits, target_index, stream=True
+            )
+            if transform_stream is not None:
+                headers_out["Content-Type"] = "text/event-stream; charset=utf-8"
+            generator = self._stream_body(
+                upstream,
+                runtime,
+                target,
+                started,
+                request_id,
+                self.settings.max_upstream_bytes,
+            )
+            content: AsyncIterator[bytes] = generator
+            if transform_stream is not None:
+                content = transform_stream(generator)
+            return (
+                ProxyStreamingResponse(
+                    content,
+                    upstream=upstream,
+                    slot=slot,
+                    release_global=self._release_global,
+                    status_code=upstream.status_code,
+                    media_type=upstream.headers.get("content-type", "text/event-stream"),
+                    headers=headers_out,
+                ),
+                True,
+            )
+
+        try:
+            raw = await self._read_full_response(
+                upstream,
+                self.settings.max_upstream_bytes,
+                target.provider_id,
+            )
+        except UpstreamError:
+            runtime.record_failure(status_code=502, detail="response_read")
+            self.metrics.record_error(target.provider_id)
+            raise
+        latency_ms = (time.perf_counter() - started) * 1000
+        try:
+            response_payload = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            runtime.record_failure(status_code=502, detail="invalid_json")
+            self.metrics.record_error(target.provider_id)
+            raise UpstreamError(
+                "Upstream returned a non-JSON response",
+                provider=target.provider_id,
+            ) from None
+        if not isinstance(response_payload, dict):
+            runtime.record_failure(status_code=502, detail="invalid_json")
+            self.metrics.record_error(target.provider_id)
+            raise UpstreamError(
+                "Upstream returned an unexpected JSON payload",
+                provider=target.provider_id,
+            )
+        runtime.record_success()
+        self.metrics.record_success(target.provider_id, latency_ms)
+        self._record_usage(target.provider_id, response_payload)
+        if transform_response is not None:
+            response_payload = transform_response(response_payload)
+        return (
+            JSONResponse(
+                content=response_payload,
+                status_code=upstream.status_code,
+                headers=self._response_headers(
+                    target, request_id, limits, target_index, stream=False
+                ),
+            ),
+            False,
+        )
 
     @staticmethod
     async def _read_response(response: httpx.Response) -> bytes:

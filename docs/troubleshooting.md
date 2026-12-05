@@ -188,6 +188,47 @@ curl -i -H "Authorization: Bearer <key>" \
 
 ## 503 / 502
 
+### `verification_required`
+
+Шлюз распознал captcha/WAF/истёкшую авторизацию и (в режиме `hybrid` или
+`async`) создал сессию ручной проверки. Это не сбой шлюза: клиент не может
+исправить это ключом прокси.
+
+```json
+{
+  "error": {
+    "type": "verification_required",
+    "code": "captcha_required",
+    "provider": "glm",
+    "verification": {
+      "id": "ver_abc123",
+      "reason": "captcha",
+      "action": "browser_captcha",
+      "status": "pending",
+      "command": "uv run freeproxy-verify --session ver_abc123"
+    }
+  }
+}
+```
+
+Что делать:
+
+```bash
+uv run freeproxy-verify --list
+uv run freeproxy-verify --provider glm
+# или: uv run freeproxy-verify --session ver_abc123
+```
+
+CLI откроет профиль только после подтверждения. `--dry-run`/`--no-open`
+браузер не открывают. Сессия живёт `FP_VERIFICATION_TTL_SECONDS`; после
+перезапуска шлюза она теряется. Если `verification.action=env_config` —
+исправьте `.env` и перезапустите шлюз; если `waf_ip`/`wait` — ждите или
+смените сеть, браузер не поможет. GigaChat всегда `env_config` и не создаёт
+сессию. Полная матрица: [verification.md](verification.md).
+
+`FP_VERIFICATION_MODE=off` возвращает legacy-поведение: вместо
+`verification_required` клиент увидит `provider_unavailable`/fallback.
+
 ### `provider_unavailable`
 
 Upstream не отвечает, в cooldown или health не `ok`.
@@ -197,12 +238,12 @@ curl http://127.0.0.1:8080/readyz
 uv run freeproxy-auth status
 ```
 
-- GLM: `captcha_failed` — нет `FP_ALIYUN_CAPTCHA_ACCESS_KEY`/
-  `FP_ALIYUN_CAPTCHA_SECRET_KEY`, Aliyun risk/flow rejection или нет device-токенов.
-  Задайте credentials, затем при необходимости `FP_GLM_TOKENS_DB` с `tokens.sqlite`.
-  Значение из `.env` применяется к работающему gateway и имеет приоритет над
-  путями по умолчанию (`../GLM-Free-API/tokens.sqlite`,
-  `secrets/glm-tokens.sqlite`) или повторите вход.
+- GLM: при `FP_VERIFICATION_MODE=off` нет `FP_ALIYUN_CAPTCHA_ACCESS_KEY`/
+  `FP_ALIYUN_CAPTCHA_SECRET_KEY`, Aliyun risk/flow rejection или нет
+  device-токенов. Задайте credentials, затем при необходимости
+  `FP_GLM_TOKENS_DB` с `tokens.sqlite`. В HITL-режиме вместо этого приходит
+  `verification_required` (`captcha`/`env_config`, `wait` или
+  `browser_captcha`).
   Если Aliyun отвечает `RGV587_ERROR` («too many requests»), это risk-блокировка
   по частоте: выдержите cooldown и не повторяйте запросы подряд — иначе
   блокировка продлевается.
@@ -223,32 +264,37 @@ Upstream вернул `200`, но не JSON (или сломанный JSON). С
 провайдера: часто это HTML captcha/WAF или страница логина.
 
 - Qwen: тело с `_____tmd_____/punish` — это Aliyun WAF Access Verification.
-  Ошибка приходит как `502 upstream_error` с подсказкой `(Aliyun WAF challenge)`
-  вместо зависания. Первый round-trip (токен, создание чата и заголовки
-  completion POST) ограничен 90 секундами, поэтому challenge не ждёт полный
-  `timeout_ms`. Запустите сервис с `FP_QWEN_HEADLESS=false`, пройдите
-  слайдер в открывшемся окне (или `uv run freeproxy-auth login qwen`) и
-  повторите запрос. Стрим без событий дольше `timeout_ms` падает с
-  `503 upstream_unavailable` (`Qwen stream stalled`), а не висит бесконечно.
-  Очистка (снятие handle, удаление чата) ограничена 5 секундами на шаг и не
-  блокирует завершение запроса или disconnect.
+  Теперь оно приходит как `503 upstream_waf_blocked` с
+  `verification_reason=waf` (раньше было `502 upstream_error`). Запустите
+  `uv run freeproxy-verify --provider qwen` или сервис с
+  `FP_QWEN_HEADLESS=false`, пройдите слайдер вручную и повторите запрос.
+  Первый round-trip (токен, создание чата и заголовки completion POST)
+  ограничен 90 секундами, поэтому challenge не ждёт полный `timeout_ms`.
+  Стрим без событий дольше `timeout_ms` падает с `503 upstream_unavailable`
+  (`Qwen stream stalled`), а не висит бесконечно. Очистка (снятие handle,
+  удаление чата) ограничена 5 секундами на шаг и не блокирует завершение
+  запроса или disconnect.
 
 ### Upstream вернул 401/403
 
-Шлюз отдаёт `503`, потому что клиент не может исправить авторизацию прокси.
-Проверьте:
+В HITL-режиме (`hybrid`/`async`) шлюз возвращает `503 verification_required` с
+`reason=auth` и предлагает `freeproxy-verify`; в `off` — прежний `503` с
+`provider_unavailable`, потому что клиент не может исправить авторизацию
+прокси. Проверьте:
 
 - GLM: `ZAI_TOKEN` читается из `secrets/tokens.json`; при `401` повторите вход.
 - DeepSeek: веб-токен истёк — `uv run freeproxy-auth login deepseek`.
 - Qwen: токен короткоживущий — повторите `uv run freeproxy-auth login qwen`.
   Провайдер различает истечение сессии (`unauthorized` / `Token has expired`)
-  и отдаёт `401 upstream_auth_error` с подсказкой про повторный вход; для
-  клиента шлюза это по-прежнему `503`.
+  и отдаёт `401 upstream_auth_error`.
 - Arena: `401`/`403` — истекли cookies или сработал Cloudflare/reCAPTCHA.
-  Повторите `uv run freeproxy-auth login arena`, для запросов держите
+  `uv run freeproxy-verify --provider arena`, для запросов держите
   `FP_ARENA_HEADLESS=false` и пройдите challenge вручную. `404 model_not_found`
   (модели нет в каталоге) до первого байта фолбэкается на следующий target,
   поэтому `arena-ai` уходит в Qwen/DeepSeek.
+- GigaChat: `401/403` — `verification_action=env_config`, `hint` просит
+  обновить `GIGA_*`; сессия не создаётся, перезапустите шлюз после правки
+  `.env`.
 
 ### Arena
 

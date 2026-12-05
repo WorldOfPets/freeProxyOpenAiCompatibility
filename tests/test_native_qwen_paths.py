@@ -773,8 +773,10 @@ async def test_open_completion_punish_body_reports_waf_hint_and_caps_body(tmp_pa
     with pytest.raises(NativeError) as info:
         await transport.open_completion("hi", "qwen3.7-max", [])
 
-    assert (info.value.status_code, info.value.code) == (502, "upstream_error")
+    assert (info.value.status_code, info.value.code) == (503, "upstream_waf_blocked")
     assert "Aliyun WAF challenge" in info.value.message
+    assert info.value.verification_reason == "waf"
+    assert info.value.verification_action == "browser_captcha"
     assert len(info.value.message.split(": ", 1)[1]) <= 300
     assert transport._request_lock.locked() is False
 
@@ -809,8 +811,10 @@ async def test_open_completion_punish_error_branch_reports_waf_hint_and_caps_bod
     with pytest.raises(NativeError) as info:
         await transport.open_completion("hi", "qwen3.7-max", [])
 
-    assert (info.value.status_code, info.value.code) == (502, "upstream_error")
+    assert (info.value.status_code, info.value.code) == (503, "upstream_waf_blocked")
     assert "Aliyun WAF challenge" in info.value.message
+    assert info.value.verification_reason == "waf"
+    assert info.value.verification_action == "browser_captcha"
     assert len(info.value.message.split(": ", 1)[1]) <= 300
 
 
@@ -1956,3 +1960,21 @@ async def test_app_maps_create_chat_model_not_found_to_404(tmp_path, monkeypatch
     assert error["code"] == "model_not_found"
     assert "qwen3.8-max" in error["message"]
     assert transport._request_lock.locked() is False
+
+
+async def test_app_exposes_waf_verification_fields(tmp_path):
+    error = NativeError(
+        503,
+        "Qwen WAF challenge",
+        "upstream_waf_blocked",
+        verification_reason="waf",
+        verification_action="browser_captcha",
+    )
+    app = create_qwen_app(_store_with_token(tmp_path), transport=AppTransport(error=error))
+    async with _client(app) as client:
+        response = await client.post("/v1/chat/completions", json=_payload())
+    body = response.json()["error"]
+    assert response.status_code == 503
+    assert body["code"] == "upstream_waf_blocked"
+    assert body["verification_reason"] == "waf"
+    assert body["verification_action"] == "browser_captcha"

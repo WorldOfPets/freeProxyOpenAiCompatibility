@@ -35,6 +35,7 @@ def make_provider(
     supports_tools: bool = True,
     demo: bool = False,
     rate_limit_profile: str | None = None,
+    verification: bool = False,
 ) -> ProviderConfig:
     return ProviderConfig(
         id=provider_id,
@@ -55,6 +56,7 @@ def make_provider(
         supports_tools=supports_tools,
         demo=demo,
         rate_limit_profile=rate_limit_profile,
+        verification=verification,
     )
 
 

@@ -288,8 +288,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 |---|---|
 | `CERTIFICATE_VERIFY_FAILED`, `unable to get local issuer certificate` | Нет российского CA. Соберите `giga-ca-bundle.pem` (шаг 2) и укажите `GIGA_CA_BUNDLE`. `GIGA_VERIFY_SSL=false` — только для отладки. |
 | `GIGA_CA_BUNDLE` не найден | Путь не существует или файл не читается. Шлюз стартует, но провайдер unhealthy: `/health` → `503`, chat → `503 provider_not_configured`. Исправьте путь и перезапустите. |
-| `401` после обновления токена | Адаптер уже обновил OAuth-токен, значит отклонены креденшелы или scope. Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и `GIGA_SCOPE`; при необходимости перевыпустите ключ и перезапустите шлюз. |
-| `429 upstream_rate_limited` | Квота аккаунта, а не клиентский лимит. Смотрите `Retry-After`, держите один поток для `GIGACHAT_API_PERS`, уменьшите `max_rpm`/параллелизм. |
+| `401` после обновления токена | Адаптер уже обновил OAuth-токен, значит отклонены креденшелы или scope. Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и `GIGA_SCOPE`; при необходимости перевыпустите ключ и перезапустите шлюз. Шлюз отдаёт `verification_reason=auth`, `verification_action=env_config`, но HITL-сессию не создаёт. |
+| `429 upstream_rate_limited` | Квота аккаунта, а не клиентский лимит. Смотрите `Retry-After`, держите один поток для `GIGACHAT_API_PERS`, уменьшите `max_rpm`/параллелизм. Это обычная ошибка fallback, не `auth_required`. |
+| `5xx upstream_unavailable`/`upstream_error` | Временная ошибка OAuth/chat; verification-полей нет. Работает обычный fallback/breaker. |
 | `404 model_not_found` / ошибка модели | Возьмите имя из `GET /v1/models` (`giga/...`) или проверьте `GIGA_MODEL`. |
 | `503 provider_not_configured` | Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`; либо не читается CA bundle при `GIGA_VERIFY_SSL=true`. |
 | `502 upstream_error` про `function_call without a name` | GigaChat вернул legacy-вызов без имени; OpenAI-клиент такую форму использовать не может. Повторите запрос; если повторяется — проверьте описание функции. |

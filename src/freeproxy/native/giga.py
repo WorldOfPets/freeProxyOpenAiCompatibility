@@ -26,7 +26,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .common import NativeError, openai_error_event, retry_after_seconds
+from .common import NativeError, native_error_body, openai_error_event, retry_after_seconds
 
 logger = logging.getLogger("freeproxy.native.giga")
 
@@ -528,7 +528,13 @@ class GigaTokenManager:
 
     def _authorization(self) -> str:
         if self.config_error:
-            raise NativeError(503, self.config_error, "provider_not_configured")
+            raise NativeError(
+                503,
+                self.config_error,
+                "provider_not_configured",
+                verification_reason="auth",
+                verification_action="env_config",
+            )
         if self.auth_key:
             return f"Bearer {self.auth_key}"
         if self.client_id and self.client_secret:
@@ -539,6 +545,8 @@ class GigaTokenManager:
             "GigaChat credentials are not configured. Set GIGA_AUTH_KEY or "
             "GIGA_CLIENT_ID and GIGA_CLIENT_SECRET.",
             "provider_not_configured",
+            verification_reason="auth",
+            verification_action="env_config",
         )
 
     def _fresh(self, now: float) -> bool:
@@ -597,8 +605,37 @@ class GigaTokenManager:
                 self._secrets(),
             )
             retry_after = retry_after_seconds(response)
+            status = response.status_code
             await response.aclose()
-            raise NativeError(502, message, "upstream_auth_error", retry_after=retry_after)
+            if status in {401, 403}:
+                raise NativeError(
+                    502,
+                    message,
+                    "upstream_auth_error",
+                    retry_after=retry_after,
+                    verification_reason="auth",
+                    verification_action="env_config",
+                )
+            if status == 429:
+                raise NativeError(
+                    429,
+                    message,
+                    "upstream_rate_limited",
+                    retry_after=retry_after,
+                )
+            if status >= 500:
+                raise NativeError(
+                    503,
+                    message,
+                    "upstream_unavailable",
+                    retry_after=retry_after,
+                )
+            raise NativeError(
+                502,
+                message,
+                "upstream_error",
+                retry_after=retry_after,
+            )
 
         try:
             data = response.json()
@@ -766,6 +803,8 @@ class GigaService:
                 message,
                 "upstream_auth_error",
                 retry_after=retry_after,
+                verification_reason="auth",
+                verification_action="env_config",
             )
         if status == 429:
             raise NativeError(429, message, "upstream_rate_limited", retry_after=retry_after)
@@ -834,14 +873,7 @@ def _native_error_response(exc: NativeError) -> JSONResponse:
     headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
     return JSONResponse(
         status_code=exc.status_code,
-        content={
-            "error": {
-                "message": exc.message,
-                "type": "upstream_error",
-                "code": exc.code,
-                "param": None,
-            }
-        },
+        content=native_error_body(exc),
         headers=headers,
     )
 
@@ -948,6 +980,8 @@ def create_giga_app(
                     503,
                     service.config_error,
                     "provider_not_configured",
+                    verification_reason="auth",
+                    verification_action="env_config",
                 )
             if not service.configured:
                 raise NativeError(
@@ -955,6 +989,8 @@ def create_giga_app(
                     "GigaChat credentials are not configured. Set GIGA_AUTH_KEY or "
                     "GIGA_CLIENT_ID and GIGA_CLIENT_SECRET.",
                     "provider_not_configured",
+                    verification_reason="auth",
+                    verification_action="env_config",
                 )
             if payload.get("stream") is True:
                 completion = await service.open_stream(payload)

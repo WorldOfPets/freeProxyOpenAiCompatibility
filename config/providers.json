@@ -32,6 +32,7 @@
       "session_header": false,
       "supports_tools": true,
       "inject_max_tokens": true,
+      "verification": true,
       "extra_headers": {}
     },
     {
@@ -61,6 +62,7 @@
       "session_header": false,
       "supports_tools": true,
       "inject_max_tokens": true,
+      "verification": true,
       "extra_headers": {}
     },
     {
@@ -92,6 +94,7 @@
       "session_header": true,
       "supports_tools": true,
       "inject_max_tokens": true,
+      "verification": true,
       "extra_headers": {}
     },
     {
@@ -124,6 +127,7 @@
       "session_header": false,
       "supports_tools": true,
       "inject_max_tokens": true,
+      "verification": false,
       "extra_headers": {}
     },
     {
@@ -175,6 +179,7 @@
       "session_header": false,
       "supports_tools": false,
       "inject_max_tokens": false,
+      "verification": true,
       "extra_headers": {}
     },
     {
@@ -201,7 +206,8 @@
       "extra_headers": {},
       "session_header": false,
       "supports_tools": false,
-      "inject_max_tokens": false
+      "inject_max_tokens": false,
+      "verification": false
     }
   ],
   "aliases": {

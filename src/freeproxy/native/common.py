@@ -23,12 +23,36 @@ class NativeError(RuntimeError):
         message: str,
         code: str,
         retry_after: int | None = None,
+        *,
+        verification_reason: str | None = None,
+        verification_action: str | None = None,
+        verification_retryable: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
         self.code = code
         self.retry_after = retry_after
+        self.verification_reason = verification_reason
+        self.verification_action = verification_action
+        self.verification_retryable = verification_retryable
+
+
+def native_error_body(exc: NativeError) -> dict[str, Any]:
+    """OpenAI-shaped error body, including optional verification signals."""
+    error: dict[str, Any] = {
+        "message": exc.message,
+        "type": "upstream_error",
+        "code": exc.code,
+        "param": None,
+    }
+    if exc.verification_reason is not None:
+        error["verification_reason"] = exc.verification_reason
+    if exc.verification_action is not None:
+        error["verification_action"] = exc.verification_action
+    if exc.verification_retryable is not None:
+        error["verification_retryable"] = exc.verification_retryable
+    return {"error": error}
 
 
 def retry_after_seconds(response: Any) -> int | None:

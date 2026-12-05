@@ -31,6 +31,7 @@ dev = [
 [project.scripts]
 freeproxy = "freeproxy.main:main"
 freeproxy-auth = "freeproxy.auth.cli:main"
+freeproxy-verify = "freeproxy.verification.cli:main"
 freeproxy-setup = "freeproxy.setup.cli:main"
 freeproxy-doctor = "freeproxy.doctor:main"
 freeproxy-status = "freeproxy.status:main"
