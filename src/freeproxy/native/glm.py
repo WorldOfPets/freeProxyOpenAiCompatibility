@@ -23,6 +23,7 @@ from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
 from .common import (
     NativeError,
+    clean_inline_message,
     format_prompt,
     looks_like_tool_markup,
     native_error_body,
@@ -30,6 +31,7 @@ from .common import (
     openai_error_event,
     openai_response,
     parse_tool_call,
+    read_bounded_body,
     retry_after_seconds,
 )
 from .glm_captcha.solver import CaptchaError, GlmCaptchaSolver
@@ -149,12 +151,13 @@ def generate_signature(
 class GlmStreamParser:
     """Parses Z.AI's edit-based SSE stream into reasoning/content deltas."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, retry_after: int | None = None) -> None:
         self.raw = ""
         self.content = ""
         self.reasoning = ""
         self.finish_reason: str | None = None
         self.error: NativeError | None = None
+        self.retry_after = retry_after
         self.finished = False
         self._content_emitter = _Emitter()
         self._reasoning_emitter = _Emitter()
@@ -176,9 +179,9 @@ class GlmStreamParser:
         if not isinstance(event, dict):
             return "", ""
 
-        error = _extract_error(event)
-        if error:
-            self.error = NativeError(502, error[:500], "upstream_error")
+        code, message = _extract_error(event)
+        if message:
+            self.error = _native_error(code, message, retry_after=self.retry_after)
             self.finished = True
             return "", ""
 
@@ -286,27 +289,171 @@ def _hold_back(text: str, count: int) -> str:
     return text[:-count]
 
 
-def _extract_error(event: dict[str, Any]) -> str:
+_AUTH_HINTS = (
+    "not authenticated",
+    "unauthorized",
+    "please login",
+    "login",
+    "expired",
+    "token has expired",
+    "session invalid",
+)
+_RATE_HINTS = ("rate limit", "too many", "频繁", "rate-limit")
+
+
+def _as_code(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _message_from(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        for key in ("detail", "message", "msg", "error"):
+            nested = value.get(key)
+            if isinstance(nested, str) and nested:
+                return nested
+            if isinstance(nested, dict):
+                deeper = _message_from(nested)
+                if deeper:
+                    return deeper
+        return json.dumps(value, ensure_ascii=False)
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _native_error(
+    code: int | None,
+    message: str,
+    *,
+    retry_after: int | None = None,
+) -> NativeError:
+    """Map an inline GLM error to a structured NativeError."""
+    text = clean_inline_message(message) or "GLM upstream error"
+    lowered = text.lower()
+    if code in {401, 403, 40003} or any(hint in lowered for hint in _AUTH_HINTS):
+        return NativeError(
+            401,
+            "GLM web session is invalid or expired; "
+            "run `uv run freeproxy-auth login glm`. "
+            f"Upstream: {text}",
+            "upstream_auth_error",
+        )
+    if code == 429 or any(hint in lowered for hint in _RATE_HINTS):
+        return NativeError(
+            429,
+            f"GLM rate limit: {text}",
+            "upstream_rate_limited",
+            retry_after=retry_after,
+        )
+    return NativeError(
+        502,
+        f"GLM error: {text}",
+        "upstream_error",
+        retry_after=retry_after,
+    )
+
+
+def _extract_error(event: dict[str, Any]) -> tuple[int | None, str]:
+    """Return ``(code, message)`` for a GLM inline error event, else ``(None, "")``."""
     for key in ("error", "detail", "message"):
         value = event.get(key)
-        if isinstance(value, dict):
-            detail = value.get("detail") or value.get("message")
-            if detail:
-                return str(detail)
+        if isinstance(value, dict) and value:
+            message = _message_from(value)
+            if message:
+                return _as_code(value.get("code")), message
         elif isinstance(value, str) and value:
             if key == "message" and event.get("data"):
                 continue
-            return value
+            return _as_code(event.get("code")), value
+
+    code = _as_code(event.get("code"))
+    message = event.get("message")
+    if code is not None and code >= 400 and isinstance(message, str) and message:
+        return code, message
+
     data = event.get("data")
     if isinstance(data, dict):
         value = data.get("error")
-        if isinstance(value, dict):
-            return str(value.get("detail") or value.get("message") or value)
-        if isinstance(value, str) and value:
-            return value
-        if data.get("code") and data.get("detail"):
-            return str(data["detail"])
-    return ""
+        if isinstance(value, dict) and value:
+            return _as_code(value.get("code")) or _as_code(data.get("code")), _message_from(value)
+        if isinstance(value, str) and value.strip():
+            return _as_code(data.get("code")), value
+
+        data_code = _as_code(data.get("code"))
+        data_message = data.get("message") or data.get("detail")
+        if (
+            data_code is not None
+            and data_code >= 400
+            and isinstance(data_message, str)
+            and data_message
+        ):
+            return data_code, data_message
+
+        nested = data.get("data")
+        if isinstance(nested, dict):
+            value = nested.get("error")
+            if isinstance(value, dict) and value:
+                return (
+                    _as_code(value.get("code")) or _as_code(nested.get("code")),
+                    _message_from(value),
+                )
+            if isinstance(value, str) and value.strip():
+                return _as_code(nested.get("code")), value
+            nested_code = _as_code(nested.get("code"))
+            nested_message = nested.get("message") or nested.get("detail")
+            if (
+                nested_code is not None
+                and nested_code >= 400
+                and isinstance(nested_message, str)
+                and nested_message
+            ):
+                return nested_code, nested_message
+    return None, ""
+
+
+def _error_from_body(body: bytes, *, retry_after: int | None = None) -> NativeError:
+    """Map a 2xx non-SSE body (JSON error envelope, HTML or plain text)."""
+    text = body.decode("utf-8", "replace")
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = None
+
+    if isinstance(payload, dict):
+        code, message = _extract_error(payload)
+        if message:
+            return _native_error(code, message, retry_after=retry_after)
+        snippet = clean_inline_message(text) or "<empty body>"
+        return NativeError(
+            502,
+            f"GLM returned JSON instead of SSE: {snippet}",
+            "upstream_error",
+            retry_after=retry_after,
+        )
+
+    snippet = clean_inline_message(text) or "<empty body>"
+    lowered = text.lower()
+    hint = (
+        " (HTML error page)"
+        if any(marker in lowered for marker in ("<html", "<!doctype", "<body"))
+        else ""
+    )
+    return NativeError(
+        502,
+        f"GLM returned a non-SSE/HTML error{hint}: {snippet}",
+        "upstream_error",
+        retry_after=retry_after,
+    )
 
 
 class GlmCompletion:
@@ -469,7 +616,6 @@ class GlmHttpTransport:
             if response.status_code >= 400:
                 raw = (await response.aread()).decode("utf-8", "replace")
                 await response.aclose()
-                await client.aclose()
                 snippet = re.sub(r"\s+", " ", raw)[:500]
                 status = response.status_code
                 if status in {401, 403} or "not authenticated" in snippet.lower():
@@ -499,7 +645,19 @@ class GlmHttpTransport:
                 raise NativeError(
                     502, f"GLM completion failed (HTTP {status}): {snippet}", "upstream_error"
                 )
-            return GlmCompletion(client, response, GlmStreamParser(), chat_id, headers)
+            content_type = response.headers.get("content-type", "").lower()
+            if "text/event-stream" not in content_type:
+                retry_after = retry_after_seconds(response)
+                body = await read_bounded_body(response)
+                await response.aclose()
+                raise _error_from_body(body, retry_after=retry_after)
+            return GlmCompletion(
+                client,
+                response,
+                GlmStreamParser(retry_after=retry_after_seconds(response)),
+                chat_id,
+                headers,
+            )
         except BaseException:
             await client.aclose()
             raise

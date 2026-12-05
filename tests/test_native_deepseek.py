@@ -74,6 +74,103 @@ def _upstream_handler(events: list[dict], seen: list[httpx.Request]):
     return handler
 
 
+def _non_sse_handler(body: bytes, content_type: str):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/chat_session/create"):
+            return httpx.Response(
+                200,
+                json={"data": {"biz_data": {"chat_session": {"id": "session-1"}}}},
+            )
+        if path.endswith("/create_pow_challenge"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "biz_data": {
+                            "challenge": {
+                                "algorithm": "sha3",
+                                "challenge": "challenge",
+                                "salt": "salt",
+                                "expire_at": 2_000_000_000,
+                                "difficulty": 100,
+                                "signature": "sig",
+                            }
+                        }
+                    }
+                },
+            )
+        if path.endswith("/chat/completion"):
+            return httpx.Response(
+                200,
+                headers={"content-type": content_type},
+                content=body,
+            )
+        raise AssertionError(f"unexpected upstream path: {path}")
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_non_sse_json_is_mapped(tmp_path, monkeypatch):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(
+            _non_sse_handler(b'{"code":40003,"msg":"session expired"}', "application/json")
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 401
+    error = response.json()["error"]
+    assert error["code"] == "upstream_auth_error"
+    assert "session expired" in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_html_200_is_mapped(tmp_path, monkeypatch):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(
+            _non_sse_handler(b"<html><body>Access denied</body></html>", "text/html")
+        ),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "upstream_error"
+    assert "Access denied" in error["message"]
+
+
 @pytest.mark.asyncio
 async def test_native_deepseek_nonstream(tmp_path, monkeypatch):
     async def fake_solve(self, challenge):

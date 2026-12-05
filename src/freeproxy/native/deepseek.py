@@ -18,7 +18,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
 from ..retry import parse_retry_after
-from .common import NativeError, native_error_body
+from .common import (
+    NativeError,
+    clean_inline_message,
+    native_error_body,
+    read_bounded_body,
+)
 from .pow import POW_DEFAULT_WASM, PowError, PowSolver
 
 logger = logging.getLogger("freeproxy.native.deepseek")
@@ -54,6 +59,161 @@ MODEL_CONFIGS: dict[str, dict[str, Any]] = {
 
 def _retry_after(response: httpx.Response) -> int | None:
     return parse_retry_after(response.headers.get("retry-after"))
+
+
+_AUTH_HINTS = (
+    "not authenticated",
+    "not logged in",
+    "please login",
+    "login",
+    "expired",
+    "unauthorized",
+    "session invalid",
+)
+_RATE_HINTS = ("rate limit", "too many", "频繁", "rate-limit")
+
+
+def _as_code(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _event_message(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        for key in ("biz_msg", "msg", "message", "detail", "error", "content"):
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate:
+                return candidate
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _native_error(
+    code: int | None,
+    message: Any,
+    *,
+    retry_after: int | None = None,
+) -> NativeError:
+    """Map an inline DeepSeek error to a structured NativeError."""
+    text = clean_inline_message(message) or "DeepSeek upstream error"
+    lowered = text.lower()
+    if code == 40003 or any(hint in lowered for hint in _AUTH_HINTS):
+        return NativeError(
+            401,
+            "DeepSeek web session is invalid or expired; "
+            "run `uv run freeproxy-auth login deepseek`. "
+            f"Upstream: {text}",
+            "upstream_auth_error",
+        )
+    if code == 429 or any(hint in lowered for hint in _RATE_HINTS):
+        return NativeError(
+            429,
+            f"DeepSeek rate limit: {text}",
+            "upstream_rate_limited",
+            retry_after=retry_after,
+        )
+    return NativeError(
+        502,
+        f"DeepSeek error: {text}",
+        "upstream_error",
+        retry_after=retry_after,
+    )
+
+
+def _error_from_event(
+    event: dict[str, Any], *, retry_after: int | None = None
+) -> NativeError | None:
+    """Detect DeepSeek errors that arrive as SSE/JSON events instead of HTTP 4xx."""
+    if event.get("type") == "error":
+        return _native_error(
+            _as_code(event.get("code")),
+            event.get("content") or event.get("message") or event.get("msg"),
+            retry_after=retry_after,
+        )
+
+    code = _as_code(event.get("code"))
+    if code is not None and (code >= 40000 or code == 429):
+        return _native_error(code, _event_message(event), retry_after=retry_after)
+
+    data = event.get("data")
+    if isinstance(data, dict):
+        biz_code = _as_code(data.get("biz_code"))
+        if biz_code is not None and (biz_code >= 40000 or biz_code == 429):
+            return _native_error(biz_code, _event_message(data), retry_after=retry_after)
+
+        error = data.get("error")
+        if isinstance(error, dict) and error:
+            return _native_error(
+                _as_code(error.get("code")),
+                _event_message(error),
+                retry_after=retry_after,
+            )
+        if isinstance(error, str) and error.strip():
+            return _native_error(None, error, retry_after=retry_after)
+
+        nested = data.get("data")
+        if isinstance(nested, dict):
+            error = nested.get("error")
+            if isinstance(error, dict) and error:
+                return _native_error(
+                    _as_code(error.get("code")),
+                    _event_message(error),
+                    retry_after=retry_after,
+                )
+            if isinstance(error, str) and error.strip():
+                return _native_error(None, error, retry_after=retry_after)
+    return None
+
+
+def _error_from_body(
+    body: bytes,
+    *,
+    retry_after: int | None = None,
+) -> NativeError:
+    """Map a 2xx non-SSE body (JSON error envelope, HTML or plain text)."""
+    text = body.decode("utf-8", "replace")
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = None
+
+    if isinstance(payload, dict):
+        error = _error_from_event(payload, retry_after=retry_after)
+        if error is not None:
+            return error
+        snippet = clean_inline_message(text)
+        suffix = f": {snippet}" if snippet else ""
+        return NativeError(
+            502,
+            f"DeepSeek returned JSON instead of SSE{suffix}",
+            "upstream_error",
+            retry_after=retry_after,
+        )
+
+    snippet = clean_inline_message(text) or "<empty body>"
+    lowered = text.lower()
+    hint = (
+        " (HTML error page)"
+        if any(marker in lowered for marker in ("<html", "<!doctype", "<body"))
+        else ""
+    )
+    return NativeError(
+        502,
+        f"DeepSeek returned a non-SSE/HTML error{hint}: {snippet}",
+        "upstream_error",
+        retry_after=retry_after,
+    )
 
 
 def _content_text(content: Any) -> str:
@@ -269,14 +429,15 @@ def parse_tool_call(content: str) -> tuple[str, list[dict[str, Any]]] | None:
 
 
 class DeepSeekStreamParser:
-    def __init__(self) -> None:
+    def __init__(self, *, retry_after: int | None = None) -> None:
         self.fragments: list[dict[str, Any]] = []
         self.content = ""
         self.reasoning = ""
         self.finish_reason: str | None = None
         self.status = ""
         self.message_id: str | None = None
-        self.model_error = ""
+        self.error: NativeError | None = None
+        self.retry_after = retry_after
         self.last_path: str | None = None
         self._emitted_content = ""
         self._emitted_reasoning = ""
@@ -315,8 +476,10 @@ class DeepSeekStreamParser:
             return
         if event.get("response_message_id") and not self.message_id:
             self.message_id = str(event["response_message_id"])
-        if event.get("type") == "error":
-            self.model_error = str(event.get("content") or event.get("message") or "DeepSeek error")
+        error = _error_from_event(event, retry_after=self.retry_after)
+        if error is not None:
+            self.error = error
+            return
         if event.get("finish_reason"):
             self.finish_reason = str(event["finish_reason"])
         if event.get("p") is not None:
@@ -413,11 +576,13 @@ class DeepSeekCompletion:
     async def deltas(self) -> AsyncIterator[tuple[str, str]]:
         async for line in self.response.aiter_lines():
             self.parser.handle_line(line)
+            if self.parser.error is not None:
+                raise self.parser.error
             delta = self.parser.delta()
             if delta != ("", ""):
                 yield delta
-        if self.parser.model_error:
-            raise NativeError(502, self.parser.model_error, "upstream_error")
+        if self.parser.error is not None:
+            raise self.parser.error
         tail = self.parser.delta()
         if tail != ("", ""):
             yield tail
@@ -649,7 +814,17 @@ class DeepSeekService:
                     verification_reason="auth" if status in {401, 403} else None,
                     verification_action="browser_login" if status in {401, 403} else None,
                 )
-            return DeepSeekCompletion(client, response, DeepSeekStreamParser())
+            content_type = response.headers.get("content-type", "").lower()
+            if "text/event-stream" not in content_type:
+                retry_after = _retry_after(response)
+                body = await read_bounded_body(response)
+                await response.aclose()
+                raise _error_from_body(body, retry_after=retry_after)
+            return DeepSeekCompletion(
+                client,
+                response,
+                DeepSeekStreamParser(retry_after=_retry_after(response)),
+            )
         except BaseException:
             await client.aclose()
             raise

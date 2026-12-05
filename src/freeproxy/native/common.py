@@ -9,11 +9,15 @@ import time
 import uuid
 from typing import Any
 
+import httpx
+
 from ..retry import parse_retry_after
 
 MAX_TOOL_SCHEMA_CHARS = 24_000
 MAX_PROMPT_CHARS = 80_000
 TOOL_CALL_FORMAT = '{"tool_call":{"name":"<function_name>","arguments":{...}}}'
+INLINE_ERROR_BODY_LIMIT = 64 * 1024
+INLINE_ERROR_MESSAGE_LIMIT = 500
 
 
 class NativeError(RuntimeError):
@@ -57,6 +61,39 @@ def native_error_body(exc: NativeError) -> dict[str, Any]:
 
 def retry_after_seconds(response: Any) -> int | None:
     return parse_retry_after(response.headers.get("retry-after"))
+
+
+async def read_bounded_body(
+    response: httpx.Response, limit: int = INLINE_ERROR_BODY_LIMIT
+) -> bytes:
+    """Read at most ``limit`` bytes from a streamed response.
+
+    Upstreams sometimes answer a completion request with an HTML login/WAF page
+    or a small JSON error envelope instead of SSE. Cap the read so a huge body
+    cannot be buffered in memory while we try to find the embedded error.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        async for chunk in response.aiter_bytes():
+            if not chunk:
+                continue
+            remaining = limit - total
+            if remaining <= 0:
+                break
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except httpx.HTTPError:
+        pass
+    return b"".join(chunks)
+
+
+def clean_inline_message(text: Any, limit: int = INLINE_ERROR_MESSAGE_LIMIT) -> str:
+    """Collapse whitespace and truncate an upstream error snippet."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:limit]
 
 
 def content_text(content: Any) -> str:

@@ -120,7 +120,34 @@ def test_glm_parser_error():
     parser = GlmStreamParser()
     parser.handle_line(_sse({"error": {"detail": "blocked"}}))
     assert parser.error is not None
+    assert parser.error.status_code == 502
     assert "blocked" in parser.error.message
+
+
+def test_glm_parser_nested_data_error():
+    parser = GlmStreamParser()
+    parser.handle_line(_sse({"data": {"error": {"code": 500, "detail": "boom"}}}))
+    assert parser.error is not None
+    assert parser.error.status_code == 502
+    assert "boom" in parser.error.message
+
+
+def test_glm_parser_maps_auth_code_and_message():
+    parser = GlmStreamParser()
+    parser.handle_line(_sse({"code": 40003, "message": "session expired"}))
+    assert parser.error is not None
+    assert parser.error.status_code == 401
+    assert parser.error.code == "upstream_auth_error"
+    assert "session expired" in parser.error.message
+
+
+def test_glm_parser_rate_limit_keeps_retry_after():
+    parser = GlmStreamParser(retry_after=12)
+    parser.handle_line(_sse({"error": {"code": 429, "message": "rate limit exceeded"}}))
+    assert parser.error is not None
+    assert parser.error.status_code == 429
+    assert parser.error.code == "upstream_rate_limited"
+    assert parser.error.retry_after == 12
 
 
 @pytest.mark.asyncio
@@ -286,6 +313,87 @@ async def test_glm_http_transport_builds_signed_request(tmp_path):
     assert body["signature_prompt"] == "hello"
     assert body["captcha_verify_param"] == "captcha-param"
     assert body["features"]["enable_thinking"] is True
+
+
+class _FakeSolver:
+    async def get(self) -> str:
+        return "captcha-param"
+
+    async def warm(self) -> str:
+        return await self.get()
+
+
+@pytest.mark.parametrize(
+    ("body", "content_type", "headers", "status", "code", "needle", "retry_after"),
+    [
+        (
+            b'{"code":40003,"message":"session expired"}',
+            "application/json",
+            {},
+            401,
+            "upstream_auth_error",
+            "session expired",
+            None,
+        ),
+        (
+            b'{"error":{"code":429,"message":"rate limit exceeded"}}',
+            "application/json",
+            {"retry-after": "5"},
+            429,
+            "upstream_rate_limited",
+            "rate limit exceeded",
+            5,
+        ),
+        (
+            b'{"data":{"error":{"detail":"blocked"}}}',
+            "application/json",
+            {},
+            502,
+            "upstream_error",
+            "blocked",
+            None,
+        ),
+        (
+            b"<html><body>Access denied</body></html>",
+            "text/html",
+            {},
+            502,
+            "upstream_error",
+            "Access denied",
+            None,
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_glm_non_sse_2xx_is_mapped(
+    tmp_path,
+    body,
+    content_type,
+    headers,
+    status,
+    code,
+    needle,
+    retry_after,
+):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": content_type, **headers},
+            content=body,
+        )
+
+    transport = GlmHttpTransport(
+        _store(tmp_path),
+        captcha_solver=_FakeSolver(),  # type: ignore[arg-type]
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "glm-5.3", [])
+    error = info.value
+    assert error.status_code == status
+    assert error.code == code
+    assert needle in error.message
+    assert error.retry_after == retry_after
 
 
 @pytest.mark.asyncio
