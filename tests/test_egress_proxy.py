@@ -1,0 +1,600 @@
+from __future__ import annotations
+
+import socket
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from freeproxy.config import Settings
+from freeproxy.egress import (
+    EgressProxyMode,
+    EgressProxyUnavailable,
+    ProxyEndpoint,
+    ProxyPool,
+    ProxyPoolTransport,
+    parse_proxy_urls,
+)
+from freeproxy.errors import ConfigurationError
+
+from .conftest import make_provider
+
+API_KEY = "test-key-0123456789abcdef"
+
+
+class FakeClock:
+    def __init__(self, now: float = 100.0) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class FakeTransport(httpx.AsyncBaseTransport):
+    def __init__(self, handler) -> None:
+        self.handler = handler
+        self.calls = 0
+        self.closed = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.calls += 1
+        return await self.handler(request)
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+class OneShotStream(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.consumed = False
+
+    async def __aiter__(self):
+        if self.consumed:
+            raise AssertionError("streaming request body was replayed")
+        self.consumed = True
+        yield b"payload"
+
+
+async def _ok_handler(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, content=b"ok", request=request)
+
+
+async def _failing_handler(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+def _pool(
+    raw: str,
+    *,
+    transport_factory=None,
+    health_probe=None,
+    max_attempts: int = 2,
+    failure_threshold: int = 2,
+    clock=None,
+    allow_private: bool = True,
+) -> ProxyPool:
+    return ProxyPool(
+        parse_proxy_urls(raw),
+        transport_factory=transport_factory,
+        health_probe=health_probe,
+        max_attempts=max_attempts,
+        failure_threshold=failure_threshold,
+        clock=clock.monotonic if clock else FakeClock().monotonic,
+        allow_private=allow_private,
+    )
+
+
+# --- configuration defaults -------------------------------------------------
+
+
+def test_egress_proxy_is_disabled_by_default() -> None:
+    settings = Settings(_env_file=None, api_keys=API_KEY)
+
+    assert settings.proxy_mode is EgressProxyMode.OFF
+    assert settings.proxy_urls.get_secret_value() == ""
+    assert settings.proxy_allow_private is False
+    assert settings.proxy_max_attempts == 2
+
+    provider = make_provider(
+        "glm",
+        base_url="http://glm.test/v1",
+        prefix="glm",
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        api_key="upstream-key",
+    )
+    assert provider.egress_proxy is False
+
+
+def test_egress_proxy_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FP_PROXY_MODE", "egress")
+    monkeypatch.setenv("FP_PROXY_URLS", "http://proxy.example:8080")
+
+    settings = Settings(_env_file=None, api_keys=API_KEY)
+
+    assert settings.proxy_mode is EgressProxyMode.EGRESS
+    assert settings.proxy_urls.get_secret_value() == "http://proxy.example:8080"
+
+
+def test_mode_requires_at_least_one_proxy_url() -> None:
+    with pytest.raises(ValidationError, match="FP_PROXY_MODE=egress"):
+        Settings(_env_file=None, api_keys=API_KEY, proxy_mode="egress")
+
+
+def test_mode_off_allows_configured_proxy_urls() -> None:
+    settings = Settings(
+        _env_file=None,
+        api_keys=API_KEY,
+        proxy_mode="off",
+        proxy_urls="http://proxy.example:8080",
+    )
+
+    assert settings.proxy_mode is EgressProxyMode.OFF
+    assert "proxy.example" not in str(settings.proxy_urls)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "proxy.example",
+        "ftp://proxy.example/health",
+        "https://user:pass@proxy.example/health",
+        "https://proxy.example/health?check=1",
+        "https://proxy.example/health#fragment",
+    ],
+)
+def test_invalid_health_url_is_rejected(url: str) -> None:
+    with pytest.raises(ValidationError, match="proxy_health_url"):
+        Settings(_env_file=None, api_keys=API_KEY, proxy_health_url=url)
+
+
+def test_invalid_proxy_url_does_not_leak_credentials() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            api_keys=API_KEY,
+            proxy_mode="egress",
+            proxy_urls="http://user:hunter2@proxy.example:8080/path",
+        )
+
+    assert "hunter2" not in str(exc_info.value)
+
+
+def test_unknown_proxy_mode_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, api_keys=API_KEY, proxy_mode="socks5")
+
+
+def test_from_settings_returns_none_when_disabled() -> None:
+    settings = Settings(
+        _env_file=None,
+        api_keys=API_KEY,
+        proxy_urls="http://proxy.example:8080",
+    )
+
+    assert ProxyPool.from_settings(settings) is None
+
+
+def test_from_settings_builds_enabled_pool() -> None:
+    settings = Settings(
+        _env_file=None,
+        api_keys=API_KEY,
+        proxy_mode="all",
+        proxy_urls="http://proxy.example:8080",
+    )
+
+    pool = ProxyPool.from_settings(settings)
+
+    assert pool is not None
+    assert pool.enabled is True
+    assert pool.mode is EgressProxyMode.ALL
+
+
+# --- parsing ----------------------------------------------------------------
+
+
+def test_parse_multiple_urls_and_deduplicate() -> None:
+    endpoints = parse_proxy_urls(
+        " http://proxy-a:8080 ,\n https://user:p%40ss@proxy-b:8443/ \n\nhttp://proxy-a:8080\n"
+    )
+
+    assert [endpoint.safe_url for endpoint in endpoints] == [
+        "http://proxy-a:8080",
+        "https://proxy-b:8443",
+    ]
+    assert endpoints[1].username == "user"
+    assert endpoints[1].password == "p@ss"
+    assert endpoints[1].httpx_proxy == "https://user:p%40ss@proxy-b:8443"
+
+
+def test_parse_default_ports_and_ipv6() -> None:
+    assert parse_proxy_urls("http://proxy.example")[0].port == 80
+    assert parse_proxy_urls("https://proxy.example")[0].port == 443
+
+    endpoint = parse_proxy_urls("http://[::1]:8080", allow_private=True)[0]
+    assert endpoint.safe_url == "http://[::1]:8080"
+
+
+def test_parse_empty_input() -> None:
+    assert parse_proxy_urls("") == []
+    assert parse_proxy_urls(" , \n ") == []
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        ("ftp://proxy.example:8080", "unsupported scheme"),
+        ("http://", "host is required"),
+        ("http://proxy.example:notaport", "invalid port"),
+        ("http://proxy.example:70000", "invalid port"),
+        ("http://proxy.example:8080/path", "path is not allowed"),
+        ("http://proxy.example:8080?query=1", "query and fragment"),
+        ("http://proxy.example:8080#fragment", "query and fragment"),
+    ],
+)
+def test_invalid_proxy_urls(url: str, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        parse_proxy_urls(url)
+
+
+def test_parse_errors_never_include_the_url_or_credentials() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        parse_proxy_urls("http://user:topsecret@proxy.example:8080/path")
+
+    message = str(exc_info.value)
+    assert "topsecret" not in message
+    assert "http://" not in message
+    assert "@" not in message
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://10.0.0.1:8080",
+        "http://192.168.1.10:8080",
+        "http://169.254.1.1:8080",
+        "http://0.0.0.0:8080",
+        "http://224.0.0.1:8080",
+        "http://240.0.0.1:8080",
+        "http://[::1]:8080",
+    ],
+)
+def test_private_addresses_are_rejected_when_disallowed(url: str) -> None:
+    with pytest.raises(ValueError, match="private or local"):
+        parse_proxy_urls(url, allow_private=False)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://10.0.0.1:8080",
+        "http://[::1]:8080",
+    ],
+)
+def test_private_addresses_are_allowed_when_opted_in(url: str) -> None:
+    endpoint = parse_proxy_urls(url, allow_private=True)[0]
+    assert endpoint.host
+
+
+# --- credentials and redaction ---------------------------------------------
+
+
+def test_credentials_are_redacted_everywhere_except_httpx_url() -> None:
+    endpoint = parse_proxy_urls("https://alice:s3cr3t@proxy.example:8443")[0]
+
+    assert endpoint.safe_url == "https://proxy.example:8443"
+    assert endpoint.httpx_proxy == "https://alice:s3cr3t@proxy.example:8443"
+    assert endpoint.playwright_proxy == {
+        "server": "https://proxy.example:8443",
+        "username": "alice",
+        "password": "s3cr3t",
+    }
+    assert "s3cr3t" not in str(endpoint)
+    assert "s3cr3t" not in repr(endpoint)
+
+    pool = ProxyPool([endpoint], allow_private=True)
+    snapshot = pool.snapshot()
+    assert "s3cr3t" not in repr(snapshot)
+    assert snapshot[0]["safe_url"] == "https://proxy.example:8443"
+
+
+def test_endpoint_without_credentials_has_no_playwright_auth() -> None:
+    endpoint: ProxyEndpoint = parse_proxy_urls("http://proxy.example:8080")[0]
+
+    assert endpoint.httpx_proxy == endpoint.safe_url
+    assert endpoint.playwright_proxy is None
+
+
+# --- sticky selection -------------------------------------------------------
+
+
+def test_sticky_selection_and_failure_shift() -> None:
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080,http://c.example:8080",
+        failure_threshold=1,
+    )
+
+    first = pool.select("alpha")
+    assert first is not None and first.index == 0
+    again = pool.select("alpha")
+    assert again is not None and again.index == 0
+
+    other = pool.select("beta")
+    assert other is not None and other.index == 1
+
+    pool.mark_failure(0, "ConnectError")
+    shifted = pool.select("alpha")
+    assert shifted is not None and shifted.index == 1
+
+    excluded = pool.select("alpha", exclude={1})
+    assert excluded is not None and excluded.index == 2
+    assert pool.select("alpha", exclude={0, 1, 2}) is None
+
+
+def test_selection_returns_none_when_every_proxy_is_unhealthy() -> None:
+    pool = _pool("http://a.example:8080,http://b.example:8080", failure_threshold=1)
+    pool.mark_failure(0, "ConnectError")
+    pool.mark_failure(1, "timeout")
+
+    assert pool.select("alpha") is None
+
+
+# --- transport failover -----------------------------------------------------
+
+
+async def test_transport_fails_over_to_the_next_proxy() -> None:
+    calls: list[str] = []
+
+    async def first_handler(request: httpx.Request) -> httpx.Response:
+        calls.append("a")
+        raise httpx.ConnectError("connection refused", request=request)
+
+    async def second_handler(request: httpx.Request) -> httpx.Response:
+        calls.append("b")
+        return httpx.Response(200, content=b"ok", request=request)
+
+    fake = {
+        "a.example": FakeTransport(first_handler),
+        "b.example": FakeTransport(second_handler),
+    }
+
+    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        return fake[endpoint.host]
+
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080",
+        transport_factory=factory,
+        failure_threshold=1,
+        max_attempts=2,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://upstream.test/v1/chat")
+    )
+
+    assert response.status_code == 200
+    assert calls == ["a", "b"]
+    assert fake["a.example"].calls == 1
+    assert fake["b.example"].calls == 1
+
+
+async def test_transport_fails_closed_when_all_proxies_fail() -> None:
+    fake = {
+        "a.example": FakeTransport(_failing_handler),
+        "b.example": FakeTransport(_failing_handler),
+    }
+
+    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        return fake[endpoint.host]
+
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080",
+        transport_factory=factory,
+        failure_threshold=1,
+        max_attempts=3,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    with pytest.raises(EgressProxyUnavailable):
+        await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/v1/chat"))
+
+    assert fake["a.example"].calls == 1
+    assert fake["b.example"].calls == 1
+
+
+async def test_transport_does_not_retry_after_a_response() -> None:
+    first = FakeTransport(
+        lambda request: _response_with_stream(request),
+    )
+    second = FakeTransport(_ok_handler)
+
+    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        return first if endpoint.host == "a.example" else second
+
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080",
+        transport_factory=factory,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://upstream.test/v1/chat")
+    )
+
+    assert response.status_code == 200
+    assert first.calls == 1
+    assert second.calls == 0
+
+
+async def _response_with_stream(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, stream=httpx.ByteStream(b"ok"), request=request)
+
+
+async def test_streaming_request_body_is_not_replayed() -> None:
+    first = FakeTransport(_failing_handler)
+    second = FakeTransport(_ok_handler)
+
+    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        return first if endpoint.host == "a.example" else second
+
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080",
+        transport_factory=factory,
+        failure_threshold=1,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+    request = httpx.Request(
+        "POST",
+        "https://upstream.test/v1/chat",
+        stream=OneShotStream(),
+    )
+
+    with pytest.raises(httpx.ConnectError):
+        await transport.handle_async_request(request)
+
+    assert first.calls == 1
+    assert second.calls == 0
+
+
+async def test_wrapper_aclose_does_not_close_pool_transports() -> None:
+    fake = FakeTransport(_ok_handler)
+    pool = _pool(
+        "http://a.example:8080",
+        transport_factory=lambda endpoint: fake,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+    await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    wrapper: ProxyPoolTransport = transport
+    await wrapper.aclose()
+
+    assert fake.closed == 0
+    await pool.aclose()
+    assert fake.closed == 1
+
+
+# --- health checks ----------------------------------------------------------
+
+
+async def test_health_check_transitions_and_cooldown() -> None:
+    clock = FakeClock()
+    outcomes: list[float | BaseException] = [
+        12.5,
+        RuntimeError("http://user:hunter2@proxy.example"),
+        RuntimeError("boom"),
+    ]
+
+    async def probe(endpoint: ProxyEndpoint) -> float:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    pool = _pool(
+        "http://proxy.example:8080",
+        health_probe=probe,
+        failure_threshold=2,
+        clock=clock,
+    )
+
+    await pool.check_all()
+    snapshot = pool.snapshot()[0]
+    assert snapshot["healthy"] is True
+    assert snapshot["latency_ms"] == 12.5
+    assert snapshot["failures"] == 0
+
+    await pool.check_all()
+    snapshot = pool.snapshot()[0]
+    assert snapshot["healthy"] is True
+    assert snapshot["failures"] == 1
+    assert snapshot["last_error"] == "RuntimeError"
+    assert "hunter2" not in repr(snapshot)
+
+    await pool.check_all()
+    snapshot = pool.snapshot()[0]
+    assert snapshot["healthy"] is False
+    assert snapshot["failures"] == 2
+    assert snapshot["cooldown_remaining"] == 60.0
+
+    clock.now += 15
+    assert pool.snapshot()[0]["cooldown_remaining"] == 45.0
+
+
+async def test_start_rejects_literal_private_proxy_when_not_allowed() -> None:
+    async def probe(endpoint: ProxyEndpoint) -> float:
+        raise AssertionError("health probe must not run for a rejected endpoint")
+
+    pool = _pool(
+        "http://127.0.0.1:8080",
+        health_probe=probe,
+        allow_private=False,
+    )
+
+    with pytest.raises(ConfigurationError, match="private or local"):
+        await pool.start()
+
+
+async def test_start_rejects_private_dns_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_getaddrinfo(host, port, **kwargs):
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("10.0.0.7", 8080),
+            )
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    async def probe(endpoint: ProxyEndpoint) -> float:
+        raise AssertionError("health probe must not run for a rejected endpoint")
+
+    pool = _pool(
+        "http://proxy.example:8080",
+        health_probe=probe,
+        allow_private=False,
+    )
+
+    with pytest.raises(ConfigurationError, match="resolves to a private"):
+        await pool.start()
+
+
+async def test_aclose_closes_transports_once_and_cancels_health_loop() -> None:
+    fake = FakeTransport(_ok_handler)
+
+    async def probe(endpoint: ProxyEndpoint) -> float:
+        return 1.0
+
+    pool = ProxyPool(
+        parse_proxy_urls("http://proxy.example:8080"),
+        health_probe=probe,
+        transport_factory=lambda endpoint: fake,
+        health_interval_seconds=3600,
+        allow_private=True,
+    )
+    await pool.start()
+
+    transport = pool.transport("provider")
+    assert transport is not None
+    await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    await pool.aclose()
+    assert fake.closed == 1
+    assert pool._health_task is None
+
+    await pool.aclose()
+    assert fake.closed == 1
