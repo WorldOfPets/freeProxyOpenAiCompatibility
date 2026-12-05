@@ -135,7 +135,7 @@ class _StreamingASGIByteStream(httpx.AsyncByteStream):
                     raise httpx.ReadError(
                         "ASGI application raised after response start",
                         request=self._request,
-                    ) from item.exception
+                    ) from None
                 yield item
         finally:
             await self.aclose()
@@ -161,6 +161,10 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
     The task that drives the app is owned by the returned response stream and
     is cancelled when the stream is closed, so consumers that stop iterating
     early do not leak tasks.
+
+    The request body is read fully from ``request.content`` and delivered in a
+    single ``http.request`` message; streaming uploads are not supported
+    (native provider requests are JSON or empty).
     """
 
     def __init__(
@@ -214,12 +218,16 @@ class StreamingASGITransport(httpx.AsyncBaseTransport):
             if message_type == "http.response.start":
                 if response_started:
                     raise RuntimeError("Duplicate http.response.start message")
-                response_started = True
+                # Parse before flipping ``response_started``: a malformed
+                # start must propagate to ``run_app`` so it fails
+                # ``start_future`` fast instead of hanging the client until
+                # the read timeout.
                 status = int(message["status"])
                 headers = [
                     (bytes(name).lower(), bytes(value))
                     for name, value in message.get("headers", [])
                 ]
+                response_started = True
                 if not start_future.done():
                     start_future.set_result((status, headers))
                 return

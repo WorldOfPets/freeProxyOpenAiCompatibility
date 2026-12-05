@@ -6,6 +6,7 @@ import time
 
 import httpx
 import pytest
+from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse
 
 from freeproxy.native.transport import StreamingASGITransport
@@ -100,6 +101,32 @@ async def test_non_streaming_json_response() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "path": "/json"}
+
+
+async def test_malformed_response_start_fails_fast() -> None:
+    async def app(scope, receive, send) -> None:
+        # Missing ``status``: the transport must fail the start future instead
+        # of waiting for the read timeout.
+        await send({"type": "http.response.start"})
+
+    async with _client(app, timeout=0.05) as client:
+        with pytest.raises(httpx.ConnectError):
+            await client.get("/malformed-start")
+
+
+async def test_request_body_round_trips() -> None:
+    app = FastAPI()
+
+    @app.post("/echo")
+    async def echo(request: Request) -> dict:
+        payload = await request.json()
+        return {"payload": payload}
+
+    async with _client(app) as client:
+        response = await client.post("/echo", json={"hello": "world", "n": 1})
+
+    assert response.status_code == 200
+    assert response.json() == {"payload": {"hello": "world", "n": 1}}
 
 
 async def test_app_exception_before_start_is_connect_error() -> None:

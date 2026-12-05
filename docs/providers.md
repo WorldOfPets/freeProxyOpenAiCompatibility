@@ -461,8 +461,9 @@ ToS запрещают автоматизированный доступ. В э�
   `http://giga.native`, `http://arena.native`). Сетевых запросов на него нет.
 - `models_path`/`chat_path`: `/v1/models` и `/v1/chat/completions`.
 - `timeout_seconds`: таймаут чтения ответа; для нативных провайдеров это
-  read-таймаут внутреннего клиента, connect берётся из
-  `FP_REQUEST_CONNECT_TIMEOUT_SECONDS`.
+  read-таймаут внутреннего клиента. `FP_REQUEST_CONNECT_TIMEOUT_SECONDS`
+  относится к сетевым клиентам; у in-process `StreamingASGITransport` нет фазы
+  connect, поэтому действует только read-таймаут.
 - `max_concurrency`: для Qwen, GLM и Arena рекомендуется `1` (браузер/captcha).
 - `health_url` не нужен: health нативного провайдера проверяет token store
   (для `giga` — наличие `GIGA_*` креденшелов).
@@ -479,16 +480,17 @@ ToS запрещают автоматизированный доступ. В э�
 подключается через `StreamingASGITransport`
 (`src/freeproxy/native/transport.py`). Снаружи порт не открывается, но
 сохраняются все преимущества `ProviderRuntime`: RPM, суточная квота,
-concurrency, circuit breaker и fallback до первого байта ответа.
+concurrency, circuit breaker и fallback до `http.response.start`.
 
 Транспорт возвращает ответ сразу после `http.response.start` и передаёт чанки
 тела по мере того, как native-приложение их создаёт, поэтому SSE-дельты доходят
 до клиента без ожидания полного ответа. Буферизация ограничена небольшой
 очередью, которая создаёт back-pressure. Read-таймаут на один запрос берётся из
-`timeout_seconds` провайдера, connect — из
-`FP_REQUEST_CONNECT_TIMEOUT_SECONDS`; health/discovery передают собственный
-per-request таймаут. При отключении клиента задача native-приложения
-отменяется, а слоты и upstream-ресурсы освобождаются. `FP_MAX_UPSTREAM_BYTES`
+`timeout_seconds` провайдера. `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` относится к
+сетевым клиентам; у in-process ASGI-транспорта нет фазы connect, поэтому
+health/discovery передают собственный per-request таймаут. При отключении
+клиента задача native-приложения отменяется, а слоты и upstream-ресурсы
+освобождаются. `FP_MAX_UPSTREAM_BYTES`
 проверяется во время чтения потока, а не после полной буферизации: превышение
 завершает стрим событием `error` с кодом `stream_too_large`.
 

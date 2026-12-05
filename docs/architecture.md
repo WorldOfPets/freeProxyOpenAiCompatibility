@@ -120,14 +120,15 @@ native-провайдер возвращает структурированны�
 Внутренний переход gateway → native-приложение идёт через
 `StreamingASGITransport` (`native/transport.py`), а не через
 `httpx.ASGITransport`: ответ возвращается на `http.response.start`, тело
-передаётся чанками с back-pressure. Read-таймаут — `timeout_seconds` провайдера,
-connect — `FP_REQUEST_CONNECT_TIMEOUT_SECONDS`; health/discovery используют свои
-per-request таймауты. Закрытие upstream-стрима (включая disconnect клиента)
-отменяет задачу native-приложения.
+передаётся чанками с back-pressure. Read-таймаут — `timeout_seconds` провайдера;
+у in-process ASGI-транспорта фазы connect нет, а
+`FP_REQUEST_CONNECT_TIMEOUT_SECONDS` относится к сетевым клиентам.
+Health/discovery используют свои per-request таймауты. Закрытие upstream-стрима
+(включая disconnect клиента) отменяет задачу native-приложения.
 
-Fallback возможен только **до** отправки первого байта. Если стрим уже начался,
-ошибка upstream'а обрывает ответ; повторять запрос нельзя без дублирования
-контента.
+Fallback возможен только **до** `http.response.start` (заголовков ответа), а не
+до первого байта тела. После старта клиент уже получил HTTP 200 и терминальное
+событие `error`; повторять запрос через алиас нельзя.
 
 ## Лимиты и cooldown
 
