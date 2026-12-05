@@ -51,6 +51,11 @@ GigaChat. Все провайдеры работают **внутри одног
   на каждого провайдера, очередь и circuit breaker.
 - `429` с `Retry-After` и стандартными `X-RateLimit-*` заголовками.
 - Health/readiness и админ-статистика без утечки ключей.
+- Opt-in egress-прокси пул (`FP_PROXY_*`): chat-трафик выбранных провайдеров
+  идёт через доверенные HTTP(S)-прокси; по умолчанию выключен,
+  login/captcha/auth/verification всегда напрямую, при отсутствии здоровых
+  прокси — fail closed без direct-fallback. Гайд:
+  [docs/egress-proxy.md](docs/egress-proxy.md).
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
   забирает токены/cookies (localStorage и cookie jar) в `secrets/tokens.json`.
 - Шифрованный перенос авторизации: `freeproxy-auth profile export/import`
@@ -551,6 +556,28 @@ Exit codes:
 `freeproxy-down` и `freeproxy-logs` используют `/proc` (`cmdline`, `net/tcp`,
 `fd`), поэтому управление фоновым шлюзом поддержано только на Linux.
 `freeproxy-down --json` печатает `{running, pid, action, stopped, error?}`.
+
+### Egress-прокси
+
+Пул доверенных HTTP(S)-прокси для chat-трафика включается только opt-in и по
+умолчанию выключен (`FP_PROXY_MODE=off`). Укажите прокси в `.env`:
+
+```dotenv
+FP_PROXY_URLS=http://proxy1.example:3128,http://proxy2.example:3128
+FP_PROXY_MODE=egress
+```
+
+Добавьте `"egress_proxy": true` нужному провайдеру в
+`config/providers.json` и перезапустите шлюз. `egress` проксирует только
+chat/completions (у Qwen/Arena — весь gateway-браузер), `all` — ещё
+models/health; `freeproxy-auth`, captcha, OAuth и `freeproxy-verify` всегда
+идут напрямую. Если все прокси недоступны, запрос к opted-in провайдеру не
+переключается на direct: попытка завершается ошибкой, а alias переходит к
+следующему кандидату (если он есть).
+
+Проверка: `uv run freeproxy-doctor`, `uv run freeproxy-status` и
+`GET /admin/providers` (credentials не выводятся, в админке только `safe_url`
+без userinfo). Полный гайд: [docs/egress-proxy.md](docs/egress-proxy.md).
 
 ## Модели и alias'ы
 
@@ -1103,6 +1130,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
 - [docs/architecture.md](docs/architecture.md) — устройство и поток запроса.
+- [docs/egress-proxy.md](docs/egress-proxy.md) — opt-in egress-прокси пул: режимы, матрица провайдеров, безопасность и диагностика.
 - [docs/troubleshooting.md](docs/troubleshooting.md) — диагностика.
 
 ## Лицензия

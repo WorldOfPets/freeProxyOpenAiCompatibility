@@ -52,6 +52,15 @@ POST /v1/chat/completions   (или /v1/responses)
 тела ответа (JSON и SSE) выполняется чистыми функциями в
 `services/responses.py`.
 
+Сетевой транспорт провайдера может быть `ProxyPoolTransport`
+(`src/freeproxy/egress.py`), если у провайдера включён `egress_proxy` и пул
+`FP_PROXY_*` активен. Через пул идут только запросы, разрешённые режимом
+`off|egress|all`; login, captcha, OAuth и верификация всегда остаются прямыми.
+Qwen и Arena проксируют весь Playwright-контекст, потому что Playwright не
+умеет выбирать прокси на отдельный запрос. При отсутствии здоровых прокси
+транспорт fail closed и не делает direct-fallback. Детали:
+[egress-proxy.md](egress-proxy.md).
+
 ## Компоненты
 
 | Модуль | Ответственность |
@@ -63,6 +72,7 @@ POST /v1/chat/completions   (или /v1/responses)
 | `services/proxy.py` | валидация, retry/fallback, SSE, слоты, ошибки |
 | `providers/base.py` | breaker, RPM/квота/concurrency, health, discovery |
 | `providers/http.py` | auth-заголовки, `/models`, `/health`, URL'ы |
+| `egress.py` | opt-in пул HTTP(S)-прокси: health-check, sticky, cooldown, fail closed |
 | `native/transport.py` | `StreamingASGITransport`: ответ на `http.response.start`, потоковая передача тела с back-pressure |
 | `native/deepseek.py` | DeepSeek: сессия, completion, SSE, tools, OpenAI JSON/SSE |
 | `native/pow.py` | DeepSeek PoW: WASM через `wasmtime`, `X-DS-PoW-Response` |

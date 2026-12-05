@@ -31,7 +31,104 @@ credentials и пути.
 Внутренние HTTP-клиенты провайдеров, auth/captcha и браузеры запускаются с
 `trust_env=False` / `--no-proxy-server` и **намеренно не используют**
 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` из окружения. Так токены и cookies не
-уходят в чужой прокси. Явный egress-прокси — отдельная задача (issue #11).
+уходят в чужой прокси. Если egress-прокси действительно нужен, включайте его
+явно через `FP_PROXY_*`: см. [egress-proxy.md](egress-proxy.md).
+
+## Egress-прокси
+
+Пул `FP_PROXY_*` — явный opt-in и по умолчанию выключен. Сначала проверьте
+конфигурацию и состояние:
+
+```bash
+uv run freeproxy-doctor
+uv run freeproxy-status
+curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
+```
+
+Без `FP_ADMIN_API_KEY` GET-запрос к админке разрешён только с loopback.
+Полная матрица трафика, безопасность и рекомендуемая инфраструктура:
+[egress-proxy.md](egress-proxy.md).
+
+### `proxy_unavailable` / все прокси unhealthy
+
+Qwen/Arena возвращают внутренний `proxy_unavailable`, когда пул не может
+выбрать здоровый endpoint. На уровне alias клиент часто видит
+`503 provider_unavailable` (если нет другого кандидата). В `/admin/providers`
+смотрите `egress_proxy.endpoints`: `healthy`, `failures`, `cooldown_remaining`,
+`last_error`.
+
+Что проверить:
+
+- `FP_PROXY_MODE` не `off`, URL действительно заданы;
+- `FP_PROXY_HEALTH_URL` доступен **через прокси** (провайдер прокси может
+  блокировать `1.1.1.1`; укажите свой URL);
+- прокси отвечает с этой машины и принимает credentials;
+- `last_error` (`timeout`, `connect error`, `proxy error`, `HTTP 407`, ...);
+- `cooldown_remaining`: подождите или исправьте причину и перезапустите шлюз.
+
+Direct-fallback для opted-in провайдера нет. Чтобы временно вернуть прямое
+соединение, поставьте `FP_PROXY_MODE=off` (или уберите `egress_proxy` у
+провайдера) и перезапустите шлюз.
+
+### `FP_PROXY_MODE=... requires at least one proxy URL`
+
+`FP_PROXY_MODE=egress` или `all` без `FP_PROXY_URLS`. На старте `Settings`
+падает с этой ошибкой, а `freeproxy-doctor` показывает ERROR. Задайте хотя бы
+один URL (несколько — через запятую или перевод строки) или верните
+`FP_PROXY_MODE=off`.
+
+### `private or local address rejected`
+
+При `FP_PROXY_ALLOW_PRIVATE=false` запрещены literal private/loopback/
+link-local/reserved/multicast/unspecified адреса, `localhost` и DNS-ответы с
+приватными адресами. При старте пула шлюз не запустится; doctor пишет
+`FP_PROXY_URLS contains a private or local proxy address`.
+
+Для локального WARP/сайдкара это ожидаемо: включите
+`FP_PROXY_ALLOW_PRIVATE=true` только если прокси действительно доверенный и
+локальный. Для публичного VPS оставьте `false`.
+
+### `407 Proxy Authentication Required`
+
+Прокси отклонил логин/пароль. Проверьте:
+
+- credentials в `FP_PROXY_URLS` и их percent-encoding (`@` → `%40`,
+  `:` → `%3A`);
+- не истекла ли учётная запись прокси и не включён ли allowlist по IP шлюза;
+- не перепутаны ли HTTP- и HTTPS-прокси.
+
+`407` — это HTTP-ответ, а не сетевая ошибка транспорта: пул может не пометить
+endpoint unhealthy, поэтому не ждите cooldown, исправьте конфигурацию и
+перезапустите шлюз.
+
+### `invalid FP_PROXY_URLS`
+
+Каждый entry должен быть абсолютным `http://` или `https://` URL без path,
+query и fragment; порт — `1..65535`; credentials не должны содержать
+управляющих символов. Сообщение называет только номер entry и причину, без
+самого URL и пароля. Проверьте запятые/переводы строк и схему (SOCKS5 не
+поддерживается).
+
+### Qwen/Arena: WAF после смены IP
+
+Новый IP прокси может быть уже помечен Cloudflare/Aliyun WAF. В этом случае
+chat отвечает challenge/`403`/`503 upstream_waf_blocked`. HITL-проверка
+`freeproxy-verify` открывает браузер **напрямую**, поэтому:
+- проверка может пройти с прямого IP, а последующий gateway-браузер через
+  прокси снова получит challenge;
+- cookies/сессия могут быть привязаны к IP, возможен конфликт IP-сессии.
+
+При проблемах временно уберите `egress_proxy` у Qwen/Arena, перезапустите
+шлюз и пройдите проверку в обычном режиме. Не повторяйте запросы в цикле:
+это продлевает WAF-блокировку.
+
+### Почему нельзя использовать публичные прокси
+
+Бесплатные списки (ProxyScrape и аналоги) не интегрированы. Их операторы видят
+метаданные трафика, могут блокировать запросы, менять IP и логировать
+соединения; такие адреса часто уже в блоклистах upstream. Для chat-трафика с
+токенами и cookies это недопустимый риск. Используйте только собственные или
+явно доверенные прокси с авторизацией.
 
 ## Дальше три проверки
 

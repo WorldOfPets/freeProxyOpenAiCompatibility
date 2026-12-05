@@ -367,7 +367,9 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 `mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo;
 `username`, `password` и credential-bearing `httpx_proxy` в ответ не
 попадают. Без активного пула возвращается `enabled=false`,
-`mode` из настроек и пустой `endpoints`.
+`mode` из настроек и пустой `endpoints`. `last_error` — короткая безопасная
+причина сбоя, без URL и traceback. Полное описание режимов, переменных и
+диагностики: [egress-proxy.md](egress-proxy.md).
 
 Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) дополнительно требуют
 `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым
