@@ -22,6 +22,7 @@ from pathlib import Path
 import httpx
 
 from .. import up
+from ..config import env_value
 from .errors import InitializerError
 
 POLL_INTERVAL_SECONDS = 0.5
@@ -43,9 +44,9 @@ class LaunchResult:
 
 
 def gateway_origin(raw: Mapping[str, str]) -> str:
-    host = (raw.get("FP_HOST") or up.DEFAULT_HOST).strip() or up.DEFAULT_HOST
+    host = (env_value(raw, "FP_HOST") or up.DEFAULT_HOST).strip() or up.DEFAULT_HOST
     try:
-        port = int((raw.get("FP_PORT") or str(up.DEFAULT_PORT)).strip())
+        port = int((env_value(raw, "FP_PORT") or str(up.DEFAULT_PORT)).strip())
     except ValueError:
         port = up.DEFAULT_PORT
     if not 1 <= port <= 65535:
@@ -101,9 +102,9 @@ def start_or_reuse_gateway(
 ) -> LaunchResult:
     """Ensure exactly one healthy gateway answers at the configured origin."""
     origin = gateway_origin(raw)
-    host = (raw.get("FP_HOST") or up.DEFAULT_HOST).strip() or up.DEFAULT_HOST
+    host = (env_value(raw, "FP_HOST") or up.DEFAULT_HOST).strip() or up.DEFAULT_HOST
     try:
-        port = int((raw.get("FP_PORT") or str(up.DEFAULT_PORT)).strip())
+        port = int((env_value(raw, "FP_PORT") or str(up.DEFAULT_PORT)).strip())
     except ValueError:
         port = up.DEFAULT_PORT
 

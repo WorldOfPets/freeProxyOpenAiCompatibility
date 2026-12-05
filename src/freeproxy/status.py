@@ -27,6 +27,7 @@ from .config import (
     ConfigurationError,
     ProxyConfig,
     Settings,
+    env_value,
     is_placeholder_key,
     load_proxy_config,
     resolve_auth_store_path_layers,
@@ -103,7 +104,7 @@ def _default(name: str) -> Any:
 
 def _limit(raw: dict[str, str], name: str) -> Any:
     default = _default(name)
-    value = raw.get(f"FP_{name.upper()}")
+    value = env_value(raw, f"FP_{name.upper()}")
     if value is None or not value.strip():
         return default
     try:
@@ -113,12 +114,12 @@ def _limit(raw: dict[str, str], name: str) -> Any:
 
 
 def _host_port(settings: Settings | None, raw: dict[str, str]) -> tuple[str, int]:
-    host = settings.host if settings is not None else (raw.get("FP_HOST") or DEFAULT_HOST)
+    host = settings.host if settings is not None else (env_value(raw, "FP_HOST") or DEFAULT_HOST)
     if settings is not None:
         port = settings.port
     else:
         try:
-            port = int((raw.get("FP_PORT") or str(DEFAULT_PORT)).strip())
+            port = int((env_value(raw, "FP_PORT") or str(DEFAULT_PORT)).strip())
         except ValueError:
             port = DEFAULT_PORT
     if not 1 <= port <= 65535:
@@ -225,7 +226,7 @@ def _new_client() -> httpx.Client:
 def _admin_key(settings: Settings | None, raw: dict[str, str]) -> str:
     if settings is not None:
         return settings.admin_key
-    return (raw.get("FP_ADMIN_API_KEY") or "").strip()
+    return (env_value(raw, "FP_ADMIN_API_KEY") or "").strip()
 
 
 def _client_key(settings: Settings | None, raw: dict[str, str]) -> str:
@@ -233,7 +234,7 @@ def _client_key(settings: Settings | None, raw: dict[str, str]) -> str:
         for key in settings.api_key_list:
             if not is_placeholder_key(key):
                 return key
-    for item in (raw.get("FP_API_KEYS") or "").split(","):
+    for item in (env_value(raw, "FP_API_KEYS") or "").split(","):
         key = item.strip()
         if key and not is_placeholder_key(key):
             return key
@@ -373,8 +374,10 @@ def _local_config(
         providers_file = _resolve_path(cwd, settings.providers_file)
         default_alias = settings.default_alias
     else:
-        providers_file = _resolve_path(cwd, raw.get("FP_PROVIDERS_FILE") or "config/providers.json")
-        default_alias = raw.get("FP_DEFAULT_ALIAS") or "auto"
+        providers_file = _resolve_path(
+            cwd, env_value(raw, "FP_PROVIDERS_FILE") or "config/providers.json"
+        )
+        default_alias = env_value(raw, "FP_DEFAULT_ALIAS") or "auto"
     try:
         return load_proxy_config(providers_file, env=raw), providers_file, default_alias, None
     except ConfigurationError as exc:
