@@ -803,6 +803,100 @@ async def test_open_completion_cancelled_cleanup_still_releases_lock(tmp_path, m
     assert transport._active_id is None
 
 
+async def test_list_models_caches_success_and_failure(tmp_path):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    page = FakePage(
+        [
+            {
+                "status": 200,
+                "data": {"data": [{"id": "qwen3.7-max"}]},
+                "text": '{"data":{"data":[{"id":"qwen3.7-max"}]}}',
+            }
+        ]
+    )
+    transport._page = page  # type: ignore[assignment]
+    assert await transport.list_models() == ["qwen3.7-max"]
+    assert await transport.list_models() == ["qwen3.7-max"]
+    assert page.evaluations == 1
+
+    failing = QwenBrowserTransport(tmp_path / "tokens.json")
+    fail_page = FakePage([{"status": 500, "text": "boom"}])
+    failing._page = fail_page  # type: ignore[assignment]
+    assert await failing.list_models() is None
+    assert await failing.list_models() is None
+    assert fail_page.evaluations == 1
+
+
+async def test_open_completion_accepts_case_insensitive_known_model(tmp_path, monkeypatch):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    transport._page = FakePage(  # type: ignore[assignment]
+        [{"status": 200, "contentType": "text/event-stream", "ok": True}, None]
+    )
+    creates: list[str] = []
+    _patch_open_completion(
+        monkeypatch,
+        transport,
+        models=["Account-Only-Model"],
+        creates=creates,
+    )
+
+    completion = await transport.open_completion("hi", "account-only-model", [])
+    assert creates == ["account-only-model"]
+    await completion.aclose()
+
+
+async def test_open_completion_tolerates_discovery_exception(tmp_path, monkeypatch):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    transport._page = FakePage(  # type: ignore[assignment]
+        [{"status": 200, "contentType": "text/event-stream", "ok": True}, None]
+    )
+    creates: list[str] = []
+    _patch_open_completion(monkeypatch, transport, creates=creates)
+
+    async def boom() -> list[str] | None:
+        raise RuntimeError("discovery crashed")
+
+    monkeypatch.setattr(transport, "list_models", boom)
+
+    completion = await transport.open_completion("hi", "account-only-model", [])
+    assert creates == ["account-only-model"]
+    await completion.aclose()
+
+
+async def test_open_completion_success_and_aclose_deletes_chat(tmp_path, monkeypatch):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    transport._page = FakePage(  # type: ignore[assignment]
+        [{"status": 200, "contentType": "text/event-stream", "ok": True}, None]
+    )
+    deletes: list[tuple[str, str | None]] = []
+    _patch_open_completion(monkeypatch, transport, deletes=deletes)
+
+    completion = await transport.open_completion("hi", "qwen3.7-max", [])
+    await completion.aclose()
+
+    assert deletes == [("chat-1", "Bearer qwen-token")]
+    assert transport._request_lock.locked() is False
+
+
+async def test_delete_failure_does_not_mask_original_error(tmp_path, monkeypatch):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    transport._page = FakePage(  # type: ignore[assignment]
+        [{"status": 500, "errorText": "boom"}]
+    )
+    _patch_open_completion(monkeypatch, transport)
+
+    async def delete_failed(chat_id: str, headers: dict[str, str]) -> int:
+        raise RuntimeError("delete crashed")
+
+    monkeypatch.setattr(transport, "_delete_chat", delete_failed)
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hi", "qwen3.7-max", [])
+
+    assert (info.value.status_code, info.value.code) == (502, "upstream_error")
+    assert transport._request_lock.locked() is False
+
+
 async def test_open_completion_success_and_aclose_release_lock(tmp_path, monkeypatch):
     transport = QwenBrowserTransport(tmp_path / "tokens.json")
     transport._page = FakePage(  # type: ignore[assignment]

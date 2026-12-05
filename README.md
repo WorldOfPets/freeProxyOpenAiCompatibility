@@ -578,6 +578,9 @@ Arena по умолчанию выключена: пока она не вклю�
 описан в [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md#локальный-opt-in).
 
 Любую модель можно вызвать и напрямую: `"model": "qwen/qwen3.7-max"`.
+Для Qwen explicit-имя не подменяется на `DEFAULT_MODEL`: account-only модель
+сохраняется на холодном старте, а неизвестная/опечатка получает
+`404 model_not_found` после проверки по списку аккаунта.
 Заголовок `X-FreeProxy-Provider: qwen` принудительно сужает alias до одного
 провайдера.
 
