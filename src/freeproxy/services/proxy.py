@@ -255,16 +255,36 @@ class ProxyService:
             global_max_concurrency or settings.global_max_concurrency
         )
         self._global_max_concurrency = global_max_concurrency or settings.global_max_concurrency
+        self._desired_global_max_concurrency = self._global_max_concurrency
         self._global_active = 0
         self._global_queued = 0
+
+    @property
+    def global_max_concurrency(self) -> int:
+        return self._global_max_concurrency
+
+    @property
+    def pending_global_concurrency(self) -> bool:
+        return self._desired_global_max_concurrency != self._global_max_concurrency
 
     def _release_global(self) -> None:
         self._global_active = max(0, self._global_active - 1)
         self._global_semaphore.release()
+        self._apply_pending_global_concurrency()
+
+    def _apply_pending_global_concurrency(self) -> None:
+        desired = self._desired_global_max_concurrency
+        if desired == self._global_max_concurrency:
+            return
+        if self._global_active or self._global_queued:
+            return
+        self._global_max_concurrency = desired
+        self._global_semaphore = asyncio.Semaphore(desired)
 
     def apply_global_max_concurrency(self, value: int) -> bool:
-        """Apply a new global concurrency live; False means restart required."""
+        """Apply a new global concurrency live; False means it is pending."""
         value = max(1, value)
+        self._desired_global_max_concurrency = value
         if value == self._global_max_concurrency:
             return True
         if self._global_active or self._global_queued:

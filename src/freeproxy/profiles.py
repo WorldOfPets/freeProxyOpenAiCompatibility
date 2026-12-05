@@ -23,23 +23,24 @@ SAFE_CLIENT_DAILY = 200
 SAFE_ANONYMOUS_DAILY = 50
 SAFE_GLOBAL_RPM = 12
 SAFE_CLIENT_CONCURRENCY = 1
-SAFE_GLOBAL_CONCURRENCY = 2
+SAFE_GLOBAL_CONCURRENCY = 1
 SAFE_PROVIDER_RPM = 6
 SAFE_PROVIDER_DAILY = 200
 SAFE_PROVIDER_CONCURRENCY = 1
+SAFE_QUEUE_TIMEOUT_SECONDS = 12.0
 SAFE_MIN_INTERVAL_SECONDS = (3.0, 8.0)
 SAFE_JITTER_SECONDS = (0.5, 2.0)
 
 MAX_CLIENT_CONCURRENCY = 64
 MAX_GLOBAL_CONCURRENCY = 256
-MAX_PROVIDER_CONCURRENCY = 64
 
 SAFE_WARNING = (
     "safe profile: gateway requests are capped and paced to reduce ban risk; "
     "responses may be noticeably slower"
 )
 MAX_WARNING = (
-    "max profile disables gateway rate limits and concurrency caps; upstream "
+    "max profile disables gateway RPM/daily caps; provider concurrency stays at "
+    "its configured ceiling and hard client/global ceilings remain; upstream "
     "quotas and 429/Retry-After still apply, and account ban risk is real"
 )
 
@@ -68,6 +69,7 @@ class ProviderLimitPolicy:
     max_rpm: int
     max_requests_per_day: int
     max_concurrency: int
+    queue_timeout_seconds: float = 8.0
     min_interval_seconds: tuple[float, float] | None = None
     jitter_seconds: tuple[float, float] | None = None
     warning: str | None = None
@@ -111,7 +113,7 @@ def build_client_policy(settings: Settings) -> ClientLimitPolicy:
         anonymous_daily_requests=0,
         global_rpm=0,
         max_concurrency=MAX_CLIENT_CONCURRENCY,
-        global_max_concurrency=MAX_GLOBAL_CONCURRENCY,
+        global_max_concurrency=min(MAX_GLOBAL_CONCURRENCY, settings.server_limit_concurrency),
         warning=MAX_WARNING,
     )
 
@@ -129,6 +131,7 @@ def build_provider_policy(
             max_rpm=provider.max_rpm,
             max_requests_per_day=provider.max_requests_per_day,
             max_concurrency=provider.max_concurrency,
+            queue_timeout_seconds=provider.queue_timeout_seconds,
         )
     if profile is RateLimitProfile.SAFE:
         return ProviderLimitPolicy(
@@ -137,6 +140,7 @@ def build_provider_policy(
             max_rpm=min(provider.max_rpm, SAFE_PROVIDER_RPM),
             max_requests_per_day=_cap(provider.max_requests_per_day, SAFE_PROVIDER_DAILY),
             max_concurrency=SAFE_PROVIDER_CONCURRENCY,
+            queue_timeout_seconds=max(provider.queue_timeout_seconds, SAFE_QUEUE_TIMEOUT_SECONDS),
             min_interval_seconds=SAFE_MIN_INTERVAL_SECONDS,
             jitter_seconds=SAFE_JITTER_SECONDS,
             warning=SAFE_WARNING,
@@ -146,6 +150,7 @@ def build_provider_policy(
         source=source,
         max_rpm=0,
         max_requests_per_day=0,
-        max_concurrency=MAX_PROVIDER_CONCURRENCY,
+        max_concurrency=provider.max_concurrency,
+        queue_timeout_seconds=provider.queue_timeout_seconds,
         warning=MAX_WARNING,
     )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -16,7 +17,6 @@ from freeproxy.metrics import Metrics
 from freeproxy.profiles import (
     MAX_CLIENT_CONCURRENCY,
     MAX_GLOBAL_CONCURRENCY,
-    MAX_PROVIDER_CONCURRENCY,
     SAFE_CLIENT_RPM,
     SAFE_GLOBAL_RPM,
     SAFE_PROVIDER_RPM,
@@ -26,6 +26,7 @@ from freeproxy.profiles import (
 )
 from freeproxy.providers.base import ProviderRuntime
 from freeproxy.rate_limit import ClientLimiter, RequestPacer, SlidingWindowLimiter
+from freeproxy.services.proxy import ProxyService
 
 from .conftest import completion, gateway, make_config, make_provider, make_settings
 
@@ -78,7 +79,7 @@ def test_safe_client_policy_is_conservative() -> None:
     assert policy.client_rpm == min(settings.client_rpm, SAFE_CLIENT_RPM)
     assert policy.global_rpm == min(settings.global_rpm, SAFE_GLOBAL_RPM)
     assert policy.max_concurrency == 1
-    assert policy.global_max_concurrency <= 2
+    assert policy.global_max_concurrency == 1
     assert policy.warning
 
 
@@ -89,7 +90,9 @@ def test_max_client_policy_disables_gateway_limits() -> None:
     assert policy.daily_requests == 0
     assert policy.global_rpm == 0
     assert policy.max_concurrency == MAX_CLIENT_CONCURRENCY
-    assert policy.global_max_concurrency == MAX_GLOBAL_CONCURRENCY
+    assert policy.global_max_concurrency == min(
+        MAX_GLOBAL_CONCURRENCY, settings.server_limit_concurrency
+    )
     assert "upstream" in (policy.warning or "")
 
 
@@ -113,6 +116,7 @@ def test_safe_provider_policy_and_override() -> None:
     assert policy.max_concurrency == 1
     assert policy.min_interval_seconds == (3.0, 8.0)
     assert policy.jitter_seconds == (0.5, 2.0)
+    assert policy.queue_timeout_seconds >= 12.0
 
 
 def test_provider_override_from_json_is_loaded(tmp_path: Path) -> None:
@@ -190,7 +194,7 @@ def test_max_provider_policy_keeps_upstream_429_semantics() -> None:
     policy = build_provider_policy(settings, provider)
     assert policy.max_rpm == 0
     assert policy.max_requests_per_day == 0
-    assert policy.max_concurrency == MAX_PROVIDER_CONCURRENCY
+    assert policy.max_concurrency == provider.max_concurrency
     assert "429" in (policy.warning or "")
 
 
@@ -274,6 +278,301 @@ async def test_balanced_pacer_never_sleeps() -> None:
     await pacer.wait()
     await pacer.wait()
     assert clock.now == 0.0
+
+
+@pytest.mark.asyncio
+async def test_provider_apply_policy_pending_concurrency_applies_after_drain() -> None:
+    provider = make_provider(
+        "glm",
+        base_url="http://glm.test/v1",
+        prefix="glm",
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        auth_mode="none",
+        max_rpm=100,
+        max_concurrency=2,
+    )
+    runtime = ProviderRuntime(
+        provider,
+        cast(Any, object()),
+        Metrics(started_at=0.0),
+    )
+    slot = await runtime.acquire()
+
+    safe_policy = ProviderLimitPolicy(
+        profile=RateLimitProfile.SAFE,
+        source="global",
+        max_rpm=6,
+        max_requests_per_day=200,
+        max_concurrency=1,
+        queue_timeout_seconds=12.0,
+        min_interval_seconds=(3.0, 8.0),
+        jitter_seconds=(0.5, 2.0),
+    )
+    assert runtime.apply_policy(safe_policy) is False
+    assert runtime.limit_policy.max_concurrency == 2
+    assert runtime.rate_limit_pending is True
+
+    slot.release()
+    assert runtime.limit_policy.max_concurrency == 1
+    assert runtime.rate_limit_pending is False
+    assert runtime._semaphore._value == 1  # noqa: SLF001 - capacity assertion
+
+    assert runtime.apply_policy(safe_policy) is True
+
+
+@pytest.mark.asyncio
+async def test_provider_pacer_held_permit_blocks_resize_and_releases_old_semaphore() -> None:
+    class BlockingPacer:
+        min_interval_seconds = (3.0, 8.0)
+        jitter_seconds = (0.5, 2.0)
+
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.resume = asyncio.Event()
+
+        async def wait(self) -> None:
+            self.started.set()
+            await self.resume.wait()
+
+    pacer = BlockingPacer()
+    provider = make_provider(
+        "glm",
+        base_url="http://glm.test/v1",
+        prefix="glm",
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        auth_mode="none",
+        max_rpm=100,
+        max_concurrency=2,
+    )
+    runtime = ProviderRuntime(
+        provider,
+        cast(Any, object()),
+        Metrics(started_at=0.0),
+        pacer=cast(Any, pacer),
+    )
+    task = asyncio.create_task(runtime.acquire())
+    await asyncio.wait_for(pacer.started.wait(), timeout=1)
+    assert runtime.status()["concurrency"]["active"] == 1
+
+    max_policy = ProviderLimitPolicy(
+        profile=RateLimitProfile.MAX,
+        source="global",
+        max_rpm=0,
+        max_requests_per_day=0,
+        max_concurrency=4,
+    )
+    assert runtime.apply_policy(max_policy) is False
+    assert runtime._semaphore._value == 1  # noqa: SLF001 - permit still held
+
+    pacer.resume.set()
+    slot = await asyncio.wait_for(task, timeout=1)
+    slot.release()
+    assert runtime._semaphore._value == 4  # noqa: SLF001 - new semaphore is full
+
+
+@pytest.mark.asyncio
+async def test_proxy_global_concurrency_is_pending_while_active() -> None:
+    service = ProxyService(
+        make_settings(),
+        cast(Any, object()),
+        {},
+        Metrics(started_at=0.0),
+        global_max_concurrency=2,
+    )
+    await service._global_semaphore.acquire()  # noqa: SLF001 - simulate in-flight
+    service._global_active = 1  # noqa: SLF001
+
+    assert service.apply_global_max_concurrency(4) is False
+    assert service.global_max_concurrency == 2
+    assert service.pending_global_concurrency is True
+
+    service._release_global()  # noqa: SLF001
+    assert service.global_max_concurrency == 4
+    assert service.pending_global_concurrency is False
+    assert service._global_semaphore._value == 4  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_repeated_safe_apply_keeps_pacer_state() -> None:
+    clock = FakeClock()
+    pacer = RequestPacer(
+        (3.0, 8.0),
+        (0.5, 2.0),
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+        uniform=lambda low, _high: low,
+    )
+    provider = make_provider(
+        "glm",
+        base_url="http://glm.test/v1",
+        prefix="glm",
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        auth_mode="none",
+        max_rpm=100,
+        max_concurrency=1,
+    )
+    policy = ProviderLimitPolicy(
+        profile=RateLimitProfile.SAFE,
+        source="global",
+        max_rpm=6,
+        max_requests_per_day=200,
+        max_concurrency=1,
+        queue_timeout_seconds=12.0,
+        min_interval_seconds=(3.0, 8.0),
+        jitter_seconds=(0.5, 2.0),
+    )
+    runtime = ProviderRuntime(
+        provider,
+        cast(Any, object()),
+        Metrics(started_at=0.0),
+        limit_policy=policy,
+        pacer=pacer,
+    )
+
+    first = await runtime.acquire()
+    first.release()
+    assert clock.now == 0.0
+
+    assert runtime.apply_policy(policy) is True
+    assert runtime.pacer is pacer
+
+    second = await runtime.acquire()
+    second.release()
+    assert clock.now == 3.5
+
+
+@pytest.mark.asyncio
+async def test_safe_provider_concurrency_is_one() -> None:
+    provider = make_provider(
+        "glm",
+        base_url="http://glm.test/v1",
+        prefix="glm",
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        auth_mode="none",
+        max_rpm=100,
+        max_concurrency=1,
+    )
+    policy = ProviderLimitPolicy(
+        profile=RateLimitProfile.SAFE,
+        source="global",
+        max_rpm=6,
+        max_requests_per_day=200,
+        max_concurrency=1,
+    )
+    runtime = ProviderRuntime(
+        provider,
+        cast(Any, object()),
+        Metrics(started_at=0.0),
+        limit_policy=policy,
+        pacer=RequestPacer(None, None),
+    )
+    first = await runtime.acquire()
+    second_task = asyncio.create_task(runtime.acquire())
+    await asyncio.sleep(0)
+    assert not second_task.done()
+    first.release()
+    second = await asyncio.wait_for(second_task, timeout=1)
+    second.release()
+
+
+def test_client_limiter_concurrency_is_pending_while_active() -> None:
+    limiter = ClientLimiter(
+        client_rpm=10,
+        daily_requests=10,
+        global_rpm=10,
+        max_concurrency=2,
+        profile="balanced",
+    )
+    limiter.acquire_concurrency("client")
+
+    assert (
+        limiter.apply_policy(
+            profile="safe",
+            client_rpm=10,
+            daily_requests=10,
+            anonymous_daily_requests=10,
+            global_rpm=10,
+            max_concurrency=1,
+        )
+        is False
+    )
+    assert limiter.max_concurrency == 2
+    assert limiter.pending_concurrency is True
+
+    limiter.release_concurrency("client")
+    assert limiter.max_concurrency == 1
+    assert limiter.pending_concurrency is False
+
+
+def test_access_log_reads_profile_dynamically(monkeypatch: pytest.MonkeyPatch) -> None:
+    from freeproxy import middleware as middleware_module
+
+    captured: list[dict[str, Any]] = []
+
+    def fake_log(_level: int, _message: str, *, extra: dict[str, Any]) -> None:
+        captured.append(extra)
+
+    monkeypatch.setattr(middleware_module.logger, "log", fake_log)
+    profile = {"value": "balanced"}
+
+    class App:
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    async def send(_message: Any) -> None:
+        return None
+
+    scope = {
+        "type": "http",
+        "path": "/health",
+        "method": "GET",
+        "headers": [],
+        "state": {},
+        "client": ("127.0.0.1", 1),
+    }
+    mw = middleware_module.RequestContextMiddleware(App(), profile_ref=lambda: profile["value"])
+    asyncio.run(mw(scope, lambda: None, send))
+    profile["value"] = "max"
+    asyncio.run(mw(scope, lambda: None, send))
+
+    assert captured[0]["rate_limit_profile"] == "balanced"
+    assert captured[1]["rate_limit_profile"] == "max"
+
+
+@pytest.mark.asyncio
+async def test_admin_switch_returns_partial_status_when_concurrency_pending(
+    auth_headers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return completion()
+
+    settings = make_settings(rate_limit_profile="balanced")
+    admin_headers = {"Authorization": "Bearer admin-key-0123456789abcdef"}
+    async with gateway(settings, make_config(), handler) as (app, client):
+        monkeypatch.setattr(
+            app.state.proxy,
+            "apply_global_max_concurrency",
+            lambda value: False,
+        )
+        response = await client.post(
+            "/admin/rate-limit-profile",
+            json={"profile": "max"},
+            headers=admin_headers,
+        )
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body["ok"] is False
+    assert body["status"] == "partial"
+    assert "global_concurrency" in body["restart_required"]
+    assert (
+        body["client_limits_desired"]["global_max_concurrency"]
+        != body["client_limits"]["global_max_concurrency"]
+    )
 
 
 @pytest.mark.asyncio
@@ -482,5 +781,6 @@ async def test_upstream_429_retry_after_is_honoured_for_every_profile(
 
     assert first.status_code == 429
     assert second.status_code == 429
+    assert second.headers["x-ratelimit-profile"] == profile
     assert int(second.headers["retry-after"]) >= 7
     assert calls == 1

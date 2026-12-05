@@ -30,7 +30,8 @@ GigaChat. Все провайдеры работают **внутри одног
 - OpenAI-compatible `POST /v1/chat/completions` (JSON и SSE streaming).
 - Профили rate-limit `safe` / `balanced` / `max` (`FP_RATE_LIMIT_PROFILE`) и
   per-provider override `rate_limit_profile`; `safe` добавляет jitter и паузы,
-  `max` снимает лимиты шлюза, но не обходит upstream `429`.
+  `max` снимает RPM/суточные лимиты шлюза (concurrency ограничена конфигом и
+  потолками), но не обходит upstream `429`.
 - OpenAI Responses API `POST /v1/responses` (JSON и SSE streaming, function
   calling и custom tools вроде `apply_patch`) для современного Codex CLI —
   stateless-подмножество поверх того же chat-стека.

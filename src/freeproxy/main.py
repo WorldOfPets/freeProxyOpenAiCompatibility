@@ -271,7 +271,11 @@ def create_app(
 
     app.add_middleware(
         RequestContextMiddleware,
-        rate_limit_profile=settings.rate_limit_profile.value,
+        profile_ref=lambda: (
+            app.state.client_policy.profile.value
+            if getattr(app.state, "client_policy", None) is not None
+            else settings.rate_limit_profile.value
+        ),
     )
     if settings.cors_origin_list:
         app.add_middleware(

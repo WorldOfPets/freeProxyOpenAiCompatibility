@@ -346,7 +346,16 @@ class ClientLimiter:
         )
         self.global_rpm = SlidingWindowLimiter(global_rpm)
         self.max_concurrency = max(1, max_concurrency)
+        self._desired_max_concurrency = self.max_concurrency
         self._active: dict[str, int] = {}
+
+    @property
+    def active_requests(self) -> int:
+        return sum(self._active.values())
+
+    @property
+    def pending_concurrency(self) -> bool:
+        return self._desired_max_concurrency != self.max_concurrency
 
     def apply_policy(
         self,
@@ -357,14 +366,26 @@ class ClientLimiter:
         anonymous_daily_requests: int,
         global_rpm: int,
         max_concurrency: int,
-    ) -> None:
-        """Apply a new profile without dropping in-flight counters."""
+    ) -> bool:
+        """Apply a new profile; return False while client concurrency is pending."""
         self.profile = profile
         self.rpm.limit = client_rpm
         self.daily.limit = max(0, daily_requests)
         self.anonymous_daily.limit = max(0, anonymous_daily_requests)
         self.global_rpm.limit = global_rpm
-        self.max_concurrency = max(1, max_concurrency)
+        desired = max(1, max_concurrency)
+        self._desired_max_concurrency = desired
+        if desired == self.max_concurrency:
+            return True
+        if self.active_requests:
+            return False
+        self.max_concurrency = desired
+        return True
+
+    def _apply_pending_concurrency(self) -> None:
+        if self.active_requests or self._desired_max_concurrency == self.max_concurrency:
+            return
+        self.max_concurrency = self._desired_max_concurrency
 
     def acquire_concurrency(self, client_id: str) -> None:
         active = self._active.get(client_id, 0)
@@ -386,6 +407,7 @@ class ClientLimiter:
             self._active.pop(client_id, None)
         else:
             self._active[client_id] = active - 1
+        self._apply_pending_concurrency()
 
     def check(self, client_id: str, *, anonymous: bool = False) -> ClientLimitResult:
         rpm_preview = self.rpm.preview(client_id)

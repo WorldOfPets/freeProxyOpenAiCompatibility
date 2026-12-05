@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from ..auth.exporters import export_all
@@ -30,6 +32,12 @@ async def admin_status(request: Request) -> dict[str, Any]:
         "default_alias": settings.default_alias,
         "strict_models": settings.strict_models,
         "rate_limit_profile": state.client_policy.profile.value,
+        "rate_limit_profile_desired": settings.rate_limit_profile.value,
+        "rate_limit_pending": (
+            state.client_limiter.pending_concurrency
+            or state.proxy.pending_global_concurrency
+            or any(runtime.rate_limit_pending for runtime in state.runtimes.values())
+        ),
         "rate_limit_source": state.client_policy.source,
         "rate_limit_warning": state.client_policy.warning,
         "aliases": state.proxy_config.aliases,
@@ -38,8 +46,8 @@ async def admin_status(request: Request) -> dict[str, Any]:
             "daily_requests": state.client_policy.daily_requests,
             "anonymous_daily_requests": state.client_policy.anonymous_daily_requests,
             "global_rpm": state.client_policy.global_rpm,
-            "client_max_concurrency": state.client_policy.max_concurrency,
-            "global_max_concurrency": state.client_policy.global_max_concurrency,
+            "client_max_concurrency": state.client_limiter.max_concurrency,
+            "global_max_concurrency": state.proxy.global_max_concurrency,
         },
         "generation_limits": {
             "max_body_bytes": settings.max_body_bytes,
@@ -64,49 +72,75 @@ async def admin_providers(request: Request) -> dict[str, Any]:
 @router.post("/rate-limit-profile")
 async def set_rate_limit_profile(
     request: Request, payload: RateLimitProfileRequest
-) -> dict[str, Any]:
-    """Apply a profile live for limits/pacing; concurrency may need a restart."""
+) -> JSONResponse:
+    """Apply a profile live for limits/pacing; concurrency may be pending."""
     state = request.app.state
     settings = state.settings.model_copy(update={"rate_limit_profile": payload.profile})
-    client_policy = build_client_policy(settings)
-    state.settings = settings
-    state.proxy.settings = settings
-    state.client_policy = client_policy
-    state.client_limiter.apply_policy(
-        profile=client_policy.profile.value,
-        client_rpm=client_policy.client_rpm,
-        daily_requests=client_policy.daily_requests,
-        anonymous_daily_requests=client_policy.anonymous_daily_requests,
-        global_rpm=client_policy.global_rpm,
-        max_concurrency=client_policy.max_concurrency,
-    )
+    desired_policy = build_client_policy(settings)
 
+    client_applied = state.client_limiter.apply_policy(
+        profile=desired_policy.profile.value,
+        client_rpm=desired_policy.client_rpm,
+        daily_requests=desired_policy.daily_requests,
+        anonymous_daily_requests=desired_policy.anonymous_daily_requests,
+        global_rpm=desired_policy.global_rpm,
+        max_concurrency=desired_policy.max_concurrency,
+    )
     restart_required: list[str] = []
-    if not state.proxy.apply_global_max_concurrency(client_policy.global_max_concurrency):
+    if not client_applied:
+        restart_required.append("client_concurrency")
+    if not state.proxy.apply_global_max_concurrency(desired_policy.global_max_concurrency):
         restart_required.append("global_concurrency")
     for runtime in state.runtimes.values():
         policy = build_provider_policy(settings, runtime.config)
         if not runtime.apply_policy(policy):
             restart_required.append(f"provider:{runtime.id}:concurrency")
 
-    return {
-        "ok": True,
-        "profile": client_policy.profile.value,
-        "rate_limit_warning": client_policy.warning,
-        "client_limits": {
-            "rpm": client_policy.client_rpm,
-            "daily_requests": client_policy.daily_requests,
-            "anonymous_daily_requests": client_policy.anonymous_daily_requests,
-            "global_rpm": client_policy.global_rpm,
-            "client_max_concurrency": client_policy.max_concurrency,
-            "global_max_concurrency": client_policy.global_max_concurrency,
-        },
+    state.settings = settings
+    state.proxy.settings = settings
+    effective_policy = replace(
+        desired_policy,
+        max_concurrency=state.client_limiter.max_concurrency,
+        global_max_concurrency=state.proxy.global_max_concurrency,
+    )
+    state.client_policy = effective_policy
+    partial = bool(restart_required)
+
+    effective_limits = {
+        "rpm": effective_policy.client_rpm,
+        "daily_requests": effective_policy.daily_requests,
+        "anonymous_daily_requests": effective_policy.anonymous_daily_requests,
+        "global_rpm": effective_policy.global_rpm,
+        "client_max_concurrency": effective_policy.max_concurrency,
+        "global_max_concurrency": effective_policy.global_max_concurrency,
+    }
+    desired_limits = {
+        "rpm": desired_policy.client_rpm,
+        "daily_requests": desired_policy.daily_requests,
+        "anonymous_daily_requests": desired_policy.anonymous_daily_requests,
+        "global_rpm": desired_policy.global_rpm,
+        "client_max_concurrency": desired_policy.max_concurrency,
+        "global_max_concurrency": desired_policy.global_max_concurrency,
+    }
+    body = {
+        "ok": not partial,
+        "status": "partial" if partial else "applied",
+        "profile": effective_policy.profile.value,
+        "profile_desired": desired_policy.profile.value,
+        "rate_limit_warning": effective_policy.warning,
+        "client_limits": effective_limits,
+        "client_limits_desired": desired_limits,
         "restart_required": restart_required,
         "notice": (
             "Applied at runtime. Set FP_RATE_LIMIT_PROFILE (or providers.json) "
             "and restart to make it permanent."
+            if not partial
+            else "Limits/pacing applied, but concurrency is pending active "
+            "requests. It will apply when they drain; restart for an immediate "
+            "guarantee."
         ),
     }
+    return JSONResponse(status_code=202 if partial else 200, content=body)
 
 
 @router.get("/stats")

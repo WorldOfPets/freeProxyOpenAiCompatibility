@@ -51,9 +51,14 @@ Pollinations (включается только `FP_DEMO_PROVIDER=true`, или 
 
 | Профиль | Клиент | Провайдер | Поведение |
 |---|---|---|---|
-| `safe` | RPM ≤ 6, суточная ≤ 200, anonymous ≤ 50, concurrency 1 | RPM ≤ 6, суточная ≤ 200, concurrency 1 | пауза между upstream-запросами 3–8 с + jitter 0.5–2 с; без burst |
+| `safe` | RPM ≤ 6, суточная ≤ 200, anonymous ≤ 50, concurrency 1 | RPM ≤ 6, суточная ≤ 200, concurrency 1 | пауза между upstream-запросами 3–8 с + jitter 0.5–2 с; без burst; queue timeout не меньше 12 с |
 | `balanced` | значения из `FP_*` | значения из `providers.json` | историческое поведение, ничего не меняется |
-| `max` | лимиты выключены, concurrency 64 | лимиты выключены, concurrency 64 | максимум пропускной способности; upstream-квоты и `429` **не обходятся** |
+| `max` | лимиты выключены, concurrency 64 | RPM/суточные выключены, concurrency — configured `max_concurrency` | client 64 и global `min(256, FP_SERVER_LIMIT_CONCURRENCY)` — жёсткие потолки; upstream-квоты и `429` **не обходятся** |
+
+`safe` также увеличивает эффективный `queue_timeout_seconds` провайдера до
+12 с, чтобы pacer (до 10 с) не приводил к ложному `503 ProviderBusy`.
+Health-check и discovery-запросы намеренно идут мимо pacer/RPM: `/readyz`
+должен оставаться быстрым и не расходовать пользовательскую квоту.
 
 `max` не «притворяется», что обходит upstream: cooldown после `429`,
 `Retry-After` и circuit breaker работают одинаково во всех профилях. Реальный
@@ -92,12 +97,15 @@ curl -X POST http://127.0.0.1:8080/admin/rate-limit-profile \
   -d '{"profile":"safe"}'
 ```
 
-Ответ содержит `profile`, `client_limits`, `rate_limit_warning` и
-`restart_required`. Если в момент переключения есть активные запросы, новая
-concurrency применяется только после их завершения; список таких
-провайдеров/слоёв возвращается в `restart_required`. Для постоянного
-переключения задайте `FP_RATE_LIMIT_PROFILE` (или `rate_limit_profile`
-провайдера) и перезапустите шлюз.
+Ответ содержит `profile`, effective/desired `client_limits`, `rate_limit_warning`
+и `restart_required`. Если в момент переключения есть активные запросы, новые
+RPM/суточные/pacer применяются сразу, а новая concurrency становится
+**pending** и применяется при освобождении последнего слота; `/admin/status`
+показывает `rate_limit_pending` и `*_desired`. При частичном применении ответ
+имеет HTTP `202`, `status: "partial"`, `ok: false` и список
+`restart_required`; HTTP `200` и `status: "applied"` означают, что всё
+применилось. Для постоянного переключения задайте `FP_RATE_LIMIT_PROFILE`
+(или `rate_limit_profile` провайдера) и перезапустите шлюз.
 
 ## Алгоритм
 
@@ -143,6 +151,7 @@ X-RateLimit-Global-Reset: 1760000000
 HTTP/1.1 429 Too Many Requests
 Retry-After: 42
 X-RateLimit-Scope: client_rpm
+X-RateLimit-Profile: balanced
 Content-Type: application/json
 ```
 
