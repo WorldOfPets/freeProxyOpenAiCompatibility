@@ -54,8 +54,9 @@ GigaChat. Все провайдеры работают **внутри одног
 - Opt-in egress-прокси пул (`FP_PROXY_*`): chat-трафик выбранных провайдеров
   идёт через доверенные HTTP(S)-прокси; по умолчанию выключен,
   login/captcha/auth/verification всегда напрямую, при отсутствии здоровых
-  прокси — fail closed без direct-fallback. Гайд:
-  [docs/egress-proxy.md](docs/egress-proxy.md).
+  прокси — fail closed без direct-fallback. Экспериментальная функция, требует
+  ручной проверки; гайд и чек-лист:
+  [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
   забирает токены/cookies (localStorage и cookie jar) в `secrets/tokens.json`.
 - Шифрованный перенос авторизации: `freeproxy-auth profile export/import`
@@ -558,6 +559,11 @@ Exit codes:
 `freeproxy-down --json` печатает `{running, pid, action, stopped, error?}`.
 
 ### Egress-прокси
+
+> **⚠️ Экспериментальная функция. Требует серьезной ручной проверки перед
+> production:** реальный доверенный прокси, Chrome/Playwright для Qwen/Arena,
+> WAF/Cloudflare, streaming, rate limits и ToS. Автотесты не заменяют e2e.
+> Чек-лист: [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 
 Пул доверенных HTTP(S)-прокси для chat-трафика включается только opt-in и по
 умолчанию выключен (`FP_PROXY_MODE=off`). Укажите прокси в `.env`:
