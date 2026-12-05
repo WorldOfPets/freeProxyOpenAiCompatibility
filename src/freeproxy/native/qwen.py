@@ -819,7 +819,13 @@ class QwenBrowserTransport:
                 await browser.close()
 
     async def _close_browser(self) -> None:
-        """Release page/context/browser/Playwright, tolerating partial startup."""
+        """Release page/context/browser/Playwright, tolerating partial startup.
+
+        Every step is bounded and best-effort: a page, context or browser that
+        already crashed (or a closed window) must never hang ``aclose`` or a
+        restart. References are cleared before touching the objects so a failed
+        close cannot leave half-old state behind.
+        """
         context, browser, playwright = self._context, self._browser, self._playwright
         self._page = None
         self._context = None
@@ -828,13 +834,13 @@ class QwenBrowserTransport:
         self._invalidate_models_cache()
         if context is not None:
             with contextlib.suppress(Exception):
-                await context.close()
+                await asyncio.wait_for(context.close(), timeout=self._cleanup_timeout_seconds)
         if browser is not None and browser is not context:
             with contextlib.suppress(Exception):
-                await browser.close()
+                await asyncio.wait_for(browser.close(), timeout=self._cleanup_timeout_seconds)
         if playwright is not None:
             with contextlib.suppress(Exception):
-                await playwright.stop()
+                await asyncio.wait_for(playwright.stop(), timeout=self._cleanup_timeout_seconds)
 
     async def _ensure_started(self) -> None:
         if self._closed:
@@ -864,6 +870,19 @@ class QwenBrowserTransport:
                 )
             if self._page is not None and not self._page.is_closed():
                 return
+            # A closed page (for example the user closed the browser window) or
+            # a partially started browser must be released *before* the new
+            # Playwright/browser/context/page are created; otherwise the new
+            # references overwrite the old ones and orphan a browser process.
+            # ``_close_browser`` clears the references first, so a failed
+            # reopen cannot leave half-old state behind.
+            if (
+                self._page is not None
+                or self._context is not None
+                or self._browser is not None
+                or self._playwright is not None
+            ):
+                await self._close_browser()
             # Read the auth store before acquiring Playwright: the blocking read
             # must not happen after browser resources exist, so a slow or
             # cancelled read never leaves a half-started browser behind.

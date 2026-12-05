@@ -159,6 +159,19 @@ class FakePlaywright:
         self.stop_count += 1
 
 
+class HangingClose:
+    """Context stub whose ``close`` blocks until the caller is cancelled."""
+
+    def __init__(self) -> None:
+        self.close_count = 0
+        self.started = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_count += 1
+        self.started.set()
+        await asyncio.Event().wait()
+
+
 def install_playwright(monkeypatch: pytest.MonkeyPatch, chromium: FakeChromium) -> FakePlaywright:
     fake = FakePlaywright(chromium)
     monkeypatch.setattr("playwright.async_api.async_playwright", lambda: fake)
@@ -338,6 +351,104 @@ async def test_aclose_is_idempotent(tmp_path, monkeypatch):
     assert context.close_count == 1
     assert transport._closed is True
     assert transport._page is None
+
+
+async def test_closed_page_restart_releases_old_resources(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    fake = install_playwright(monkeypatch, chromium)
+    transport = make_transport(tmp_path)
+
+    await transport._ensure_started()
+    old_browser = transport._browser
+    old_context = transport._context
+    old_page = transport._page
+    assert old_browser is not None and old_context is not None and old_page is not None
+
+    old_page.closed = True
+    await transport._ensure_started()
+
+    assert fake.start_count == 2
+    assert chromium.launch_count == 2
+    assert old_context.close_count == 1
+    assert old_browser.close_count == 1
+    assert fake.stop_count == 1
+    assert transport._browser is not old_browser
+    assert transport._context is not old_context
+    assert transport._page is not old_page
+    assert transport._page is not None and not transport._page.is_closed()
+
+    await transport.aclose()
+
+
+async def test_repeated_closed_page_restarts_do_not_accumulate(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    fake = install_playwright(monkeypatch, chromium)
+    transport = make_transport(tmp_path)
+
+    await transport._ensure_started()
+    released = []
+    for _ in range(3):
+        old_browser = transport._browser
+        old_context = transport._context
+        assert old_browser is not None and old_context is not None
+        assert transport._page is not None
+        released.append((old_browser, old_context))
+
+        transport._page.closed = True
+        await transport._ensure_started()
+
+        assert old_browser.close_count == 1
+        assert old_context.close_count == 1
+
+    assert fake.start_count == 4
+    assert chromium.launch_count == 4
+    assert fake.stop_count == 3
+    assert all(browser.close_count == 1 for browser, _ in released)
+    assert all(context.close_count == 1 for _, context in released)
+
+    await transport.aclose()
+
+
+async def test_aclose_after_closed_page_restart_is_idempotent(tmp_path, monkeypatch):
+    chromium = FakeChromium()
+    fake = install_playwright(monkeypatch, chromium)
+    transport = make_transport(tmp_path)
+
+    await transport._ensure_started()
+    assert transport._page is not None
+    transport._page.closed = True
+    await transport._ensure_started()
+    new_browser = transport._browser
+    new_context = transport._context
+    assert new_browser is not None and new_context is not None
+
+    await transport.aclose()
+    await transport.aclose()
+
+    assert new_context.close_count == 1
+    assert new_browser.close_count == 1
+    assert fake.stop_count == 2
+    assert transport._closed is True
+    assert transport._page is None
+    assert transport._browser is None
+    assert transport._context is None
+    assert transport._playwright is None
+
+
+async def test_close_browser_propagates_cancellation(tmp_path):
+    transport = make_transport(tmp_path)
+    context = HangingClose()
+    transport._context = context
+
+    task = asyncio.create_task(transport._close_browser())
+    await asyncio.wait_for(context.started.wait(), timeout=1)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert context.close_count == 1
+    assert transport._context is None
 
 
 async def test_live_page_does_not_restart_playwright(tmp_path, monkeypatch):
