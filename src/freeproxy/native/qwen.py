@@ -211,8 +211,9 @@ MODELS: tuple[str, ...] = (
 # Every alias target must stay inside ``MODELS``: the account no longer
 # accepts the old coder/VL/omni IDs, so those aliases resolve to the closest
 # working model instead of a dead one. ``qwen-vl-plus`` is intentionally absent
-# because no vision model is currently available; it falls back to
-# ``DEFAULT_MODEL`` like any other unknown name.
+# because no vision model is currently available; an explicit request for it is
+# passed upstream and rejected with ``model_not_found`` (it is no longer
+# silently replaced by ``DEFAULT_MODEL``).
 MODEL_ALIASES: dict[str, str] = {
     "qwen-max": "qwen3.8-max",
     "qwen-max-latest": "qwen3.8-max",
@@ -241,17 +242,33 @@ _FILTERED_HEADERS = {
 }
 
 
-def normalize_model(model: str | None, *, known: Collection[str] | None = None) -> str:
+def normalize_model(
+    model: str | None,
+    *,
+    known: Collection[str] | None = None,
+    strict: bool = False,
+) -> str:
     """Resolve aliases and keep explicitly requested known models intact.
 
-    ``known`` extends the static list with the account's discovered models.
-    Unknown names still fall back to ``DEFAULT_MODEL`` as before; the backend
-    reports ``model_not_found`` when a known-but-unavailable model is selected.
+    ``known`` extends the static list with the account's discovered models and
+    only affects non-strict mode; the comparison is case-insensitive. Unknown
+    names fall back to ``DEFAULT_MODEL`` unless ``strict`` is set. Strict mode
+    is used by the service for explicit model names (including a cold start
+    before discovery), so an account-only model is passed upstream instead of
+    being silently replaced; ``known`` is ignored there because discovery may
+    still be empty. The transport then validates the name against the account
+    list once the browser page is warm and the backend reports
+    ``model_not_found`` when it is absent. Aliases always resolve first, and
+    empty/missing input stays on ``DEFAULT_MODEL`` in both modes.
     """
-    value = (model or DEFAULT_MODEL).strip().lower()
+    value = (model or "").strip().casefold()
+    if not value:
+        return DEFAULT_MODEL
     value = MODEL_ALIASES.get(value, value)
     allowed = MODELS if not known else (*MODELS, *known)
-    return value if value in allowed else DEFAULT_MODEL
+    if value in {candidate.casefold() for candidate in allowed}:
+        return value
+    return value if strict else DEFAULT_MODEL
 
 
 def build_create_chat_payload(model: str, title: str = "New chat") -> dict[str, Any]:
@@ -423,11 +440,9 @@ class QwenBrowserCompletion:
         # keeps emitting chunks is fine, a silent one is not.
         self.idle_seconds = max(idle_seconds, 0.001)
         self._closed = False
-        self._aborted = False
 
     async def _abort_stalled(self) -> None:
         """Cancel the reader, drop the in-page handle and release the lock."""
-        self._aborted = True
         await self.transport.abort_request(self.request_id, self.task)
 
     async def _next(self) -> dict[str, Any]:
@@ -538,8 +553,10 @@ class QwenBrowserCompletion:
             self.task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await asyncio.wait_for(self.task, timeout=CLEANUP_TIMEOUT_SECONDS)
-        if not self._aborted:
-            await self.transport.finish_request(self.request_id, self.chat_id)
+        # Always hand the request back, even after the idle/abort path freed the
+        # slot: ``finish_request`` deletes the server-side chat and only releases
+        # a lock it still owns, so this is safe and idempotent after abort.
+        await self.transport.finish_request(self.request_id, self.chat_id)
 
 
 class QwenBrowserTransport:
@@ -574,6 +591,16 @@ class QwenBrowserTransport:
         self._active_id: str | None = None
         self._closed = False
         self._verification_paused = False
+        # Per-page discovery cache. A ``None`` result is cached too, for the
+        # shorter retry window, so a failing discovery cannot add latency to
+        # every request. A cold page never reads or writes this cache.
+        self._models_cache: list[str] | None = None
+        self._models_cache_expires = 0.0
+
+    def _invalidate_models_cache(self) -> None:
+        """Drop discovery state whenever the backing page/browser changes."""
+        self._models_cache = None
+        self._models_cache_expires = 0.0
 
     def _auth(self) -> dict[str, Any]:
         try:
@@ -693,6 +720,7 @@ class QwenBrowserTransport:
         self._page = None
         self._context = None
         self._browser = None
+        self._invalidate_models_cache()
         if context is not None:
             with contextlib.suppress(Exception):
                 await context.close()
@@ -707,6 +735,7 @@ class QwenBrowserTransport:
         self._context = None
         self._browser = None
         self._playwright = None
+        self._invalidate_models_cache()
         if context is not None:
             with contextlib.suppress(Exception):
                 await context.close()
@@ -794,6 +823,7 @@ class QwenBrowserTransport:
                         )
                         await page.expose_function("__fp_qwen_emit", self._emit)
                         self._page = page
+                        self._invalidate_models_cache()
                         return
                     except Exception:
                         logger.warning(
@@ -839,6 +869,7 @@ class QwenBrowserTransport:
                 )
                 await page.expose_function("__fp_qwen_emit", self._emit)
                 self._page = page
+                self._invalidate_models_cache()
             except BaseException:
                 await self._close_browser()
                 raise
@@ -908,16 +939,30 @@ class QwenBrowserTransport:
             verification_action="browser_login",
         )
 
+    def _remember_models(self, models: list[str] | None) -> list[str] | None:
+        """Cache a discovery result: success TTL or short failure retry window."""
+        if models:
+            self._models_cache = list(models)
+            self._models_cache_expires = time.monotonic() + MODEL_CACHE_TTL_SECONDS
+            return list(models)
+        self._models_cache = None
+        self._models_cache_expires = time.monotonic() + MODEL_DISCOVERY_RETRY_SECONDS
+        return None
+
     async def list_models(self) -> list[str] | None:
         """Read the account's model list from an already-started page.
 
         Never launches a browser: ``/v1/models`` must not start Playwright.
-        Any failure (page gone, WAF, timeout, malformed body) returns ``None``
-        so the caller can keep the static fallback.
+        A successful read is cached for ``MODEL_CACHE_TTL_SECONDS``; failures
+        (page gone, WAF, timeout, malformed body) are cached for the shorter
+        ``MODEL_DISCOVERY_RETRY_SECONDS`` so they do not add latency to every
+        request. A cold page (``self._page is None``) is never cached.
         """
         page = self._page
         if page is None:
             return None
+        if time.monotonic() < self._models_cache_expires:
+            return None if self._models_cache is None else list(self._models_cache)
         try:
             result = await asyncio.wait_for(
                 page.evaluate(
@@ -942,25 +987,25 @@ class QwenBrowserTransport:
             )
         except Exception:
             logger.debug("Qwen model discovery failed", exc_info=True)
-            return None
+            return self._remember_models(None)
         if not isinstance(result, dict):
-            return None
+            return self._remember_models(None)
         status = int(result.get("status") or 0)
         body_text = result.get("text")
         if _waf_hint(body_text):
             logger.debug("Qwen model discovery hit an Aliyun WAF challenge")
-            return None
+            return self._remember_models(None)
         if status != 200:
             logger.debug("Qwen model discovery returned HTTP %s", status)
-            return None
+            return self._remember_models(None)
         data = result.get("data")
         if isinstance(data, dict) and data.get("success") is False:
             logger.debug("Qwen model discovery was rejected upstream")
-            return None
+            return self._remember_models(None)
         models = _parse_models_payload(data)
         if models is None:
             logger.debug("Qwen model discovery returned no model ids")
-        return models
+        return self._remember_models(models)
 
     def _headers(self, token: str, auth: dict[str, Any]) -> dict[str, str]:
         headers = {
@@ -1044,22 +1089,36 @@ class QwenBrowserTransport:
             raise NativeError(502, "Qwen create-chat response has no chat id", "upstream_error")
         return str(chat_id)
 
-    async def _delete_chat(self, chat_id: str, headers: dict[str, str]) -> None:
+    async def _delete_chat(self, chat_id: str, headers: dict[str, str]) -> int | None:
         page = self._page
         if page is None or not chat_id:
-            return
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(
+            return None
+        try:
+            status = await asyncio.wait_for(
                 page.evaluate(
                     """async ({url, headers}) => {
                         try {
-                            await fetch(url, {method: 'DELETE', credentials: 'include', headers});
-                        } catch (e) {}
+                            const res = await fetch(url, {
+                                method: 'DELETE',
+                                credentials: 'include',
+                                headers,
+                            });
+                            return res.status;
+                        } catch (e) {
+                            return 0;
+                        }
                     }""",
                     {"url": BASE_URL + f"/api/v2/chats/{chat_id}", "headers": headers},
                 ),
                 timeout=self._cleanup_timeout_seconds,
             )
+        except Exception:
+            logger.debug("Qwen chat cleanup failed", exc_info=True)
+            return None
+        code = status if isinstance(status, int) else 0
+        if not 200 <= code < 300:
+            logger.debug("Qwen chat cleanup returned HTTP %s", code)
+        return code
 
     async def open_completion(
         self, prompt: str, model: str, tools: list[dict[str, Any]]
@@ -1068,6 +1127,8 @@ class QwenBrowserTransport:
         await self._request_lock.acquire()
         committed = False
         request_id: str | None = None
+        chat_id: str | None = None
+        headers: dict[str, str] = {}
         try:
             if self._verification_paused:
                 raise NativeError(
@@ -1078,6 +1139,21 @@ class QwenBrowserTransport:
                     verification_reason="waf",
                     verification_action="browser_captcha",
                 )
+            # An explicit model outside the static lineup is passed upstream as
+            # requested (cold start cannot know the account list yet). Now that
+            # the page is warm, one best-effort discovery call can reject a name
+            # the account does not expose before a chat is created. The
+            # transport cache keeps this off the hot path for account-only
+            # models; a discovery exception is not allowed to turn the request
+            # into a 500.
+            if model.casefold() not in {candidate.casefold() for candidate in MODELS}:
+                try:
+                    known = await self.list_models()
+                except Exception:
+                    logger.debug("Qwen model discovery failed on request path", exc_info=True)
+                    known = None
+                if known and model.casefold() not in {candidate.casefold() for candidate in known}:
+                    raise _model_not_found_error(model)
             auth = await self._auth_async()
             token = await self._token()
             headers = self._headers(token, auth)
@@ -1168,12 +1244,29 @@ class QwenBrowserTransport:
             return completion
         finally:
             if not committed:
-                self._queue = None
-                self._active_id = None
-                if request_id is not None:
-                    await self._drop_response_handle(request_id)
-                if self._request_lock.locked():
-                    self._request_lock.release()
+                try:
+                    # A chat created before the failed start would otherwise
+                    # leak server-side; delete it while the slot is still ours,
+                    # bounded so a wedged page cannot hang the error path. No
+                    # chat id means ``_create_chat`` itself failed, so there is
+                    # nothing to delete.
+                    if chat_id is not None:
+                        delete_headers = {**headers, "X-Request-Id": str(uuid.uuid4())}
+                        await self._bounded_cleanup(
+                            self._delete_chat(chat_id, delete_headers), "chat delete"
+                        )
+                finally:
+                    # A second cancellation can land inside the bounded delete
+                    # (CancelledError is BaseException, not Exception). Always
+                    # clear state and release the slot before awaiting the
+                    # response-handle cleanup, so a cancelled request cannot
+                    # leave the transport locked.
+                    self._queue = None
+                    self._active_id = None
+                    if self._request_lock.locked():
+                        self._request_lock.release()
+                    if request_id is not None:
+                        await self._drop_response_handle(request_id)
 
     async def _read_stream(self, page: Any, request_id: str) -> None:
         """Drain the in-page SSE body.
@@ -1415,7 +1508,14 @@ class QwenService:
             await task
 
     def _model(self, payload: dict[str, Any]) -> str:
-        return normalize_model(str(payload.get("model") or DEFAULT_MODEL), known=self._models)
+        # ``strict`` preserves an explicit account-only model on a cold start;
+        # before discovery ``self._models`` is None, so the non-strict mode would
+        # silently replace it with DEFAULT_MODEL. The transport validates the
+        # name against the account list once the browser page is warm.
+        return normalize_model(
+            str(payload.get("model") or DEFAULT_MODEL),
+            strict=True,
+        )
 
     async def open_stream(self, payload: dict[str, Any]) -> QwenCompletion:
         model = self._model(payload)
