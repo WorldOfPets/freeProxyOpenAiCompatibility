@@ -31,6 +31,7 @@ import httpx
 from dotenv import dotenv_values
 
 from .cli_io import json_dumps, make_output_robust
+from .config import resolve_giga_env
 
 ROOT_URL = "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
 SUB_URL = "https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt"
@@ -255,21 +256,27 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
-def _gigachat_bundle(env: Mapping[str, str]) -> str:
-    return (env.get("GIGA_CA_BUNDLE") or "").strip()
+def _gigachat_bundle(env: Mapping[str, str], env_file: Mapping[str, str] | None = None) -> str:
+    """Canonical GIGA_CA_BUNDLE or its FP_GIGA_CA_BUNDLE alias."""
+    return resolve_giga_env(env, "GIGA_CA_BUNDLE", env_file) or ""
 
 
 def resolve_install_dir(
     *,
     directory: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    env_file: Mapping[str, str] | None = None,
     cwd: Path | None = None,
 ) -> Path:
-    """Pick the target directory: --dir, then GIGA_CA_BUNDLE parent, then CWD."""
+    """Pick the target directory: --dir, then GIGA_CA_BUNDLE parent, then CWD.
+
+    ``FP_GIGA_CA_BUNDLE`` is accepted as an alias for ``GIGA_CA_BUNDLE``.
+    Process environment wins over *env_file*.
+    """
     if directory is not None:
         return Path(directory).expanduser()
     values = env if env is not None else os.environ
-    bundle = _gigachat_bundle(values)
+    bundle = _gigachat_bundle(values, env_file)
     if bundle:
         return Path(bundle).expanduser().parent
     return (cwd if cwd is not None else Path.cwd()) / DEFAULT_DIR
@@ -279,20 +286,21 @@ def resolve_bundle_path(
     *,
     path: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    env_file: Mapping[str, str] | None = None,
     cwd: Path | None = None,
 ) -> Path:
     """Pick the bundle to check: --path, then GIGA_CA_BUNDLE, then the default dir."""
     if path is not None:
         return Path(path).expanduser()
     values = env if env is not None else os.environ
-    configured = _gigachat_bundle(values)
+    configured = _gigachat_bundle(values, env_file)
     if configured:
         return Path(configured).expanduser()
-    return resolve_install_dir(env=values, cwd=cwd) / BUNDLE_NAME
+    return resolve_install_dir(env=values, env_file=env_file, cwd=cwd) / BUNDLE_NAME
 
 
 def _dotenv_bundle(directory: Path) -> str:
-    """Return ``GIGA_CA_BUNDLE`` from ``directory/.env``, never other values."""
+    """Return ``GIGA_CA_BUNDLE`` (or its alias) from ``directory/.env``."""
     env_path = directory / DOTENV_NAME
     if not env_path.is_file():
         return ""
@@ -300,7 +308,10 @@ def _dotenv_bundle(directory: Path) -> str:
         values = dotenv_values(env_path)
     except (OSError, UnicodeDecodeError):
         return ""
-    return (values.get("GIGA_CA_BUNDLE") or "").strip()
+    env_values = {str(key): str(value) for key, value in values.items() if value is not None}
+    # ``env_values`` is a dotenv source: a blank canonical line must not hide
+    # its populated FP_GIGA_CA_BUNDLE alias.
+    return resolve_giga_env({}, "GIGA_CA_BUNDLE", env_values) or ""
 
 
 def _env_with_dotenv(

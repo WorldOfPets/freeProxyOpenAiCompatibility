@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -14,6 +15,18 @@ from freeproxy.config import ProviderConfig, ProxyConfig, Settings
 from freeproxy.main import create_app
 
 Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
+
+
+@pytest.fixture(autouse=True)
+def _clear_giga_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host-level GIGA_* exports out of every test.
+
+    Only GigaChat variables are cleared (case-insensitively); unrelated FP_*
+    variables stay available because other tests rely on them.
+    """
+    for name in list(os.environ):
+        if name.upper().startswith(("GIGA_", "FP_GIGA_")):
+            monkeypatch.delenv(name, raising=False)
 
 
 def make_provider(

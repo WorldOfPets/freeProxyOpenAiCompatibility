@@ -10,13 +10,17 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from freeproxy import doctor, up
 from freeproxy.config import (
+    GIGA_ENV_FIELDS,
+    GIGA_ENV_NAMES,
     ConfigurationError,
     ProviderConfig,
     ProxyConfig,
     Settings,
     env_flag,
     load_proxy_config,
+    resolve_giga_env,
 )
 from freeproxy.errors import InvalidRequest, ModelNotFound, RateLimitExceeded
 from freeproxy.providers.http import ProviderHTTP
@@ -309,6 +313,347 @@ def test_namespace_and_alias_collisions_are_rejected():
     )
     with pytest.raises(ValidationError):
         ProxyConfig(providers=[third], aliases={"glm": ["glm/glm-4.7"]})
+
+
+def test_settings_ignore_empty_giga_values_and_use_fp_alias(tmp_path, monkeypatch):
+    for name in (
+        "GIGA_AUTH_KEY",
+        "GIGA_CA_BUNDLE",
+        "FP_GIGA_AUTH_KEY",
+        "FP_GIGA_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    ca_path = tmp_path / "ca.pem"
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_API_KEYS=key-0123456789abcdef\n"
+        "GIGA_AUTH_KEY=\n"
+        "FP_GIGA_AUTH_KEY=alias-key\n"
+        "GIGA_CA_BUNDLE=\n"
+        f"FP_GIGA_CA_BUNDLE={ca_path}\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_auth_key.get_secret_value() == "alias-key"
+    assert settings.giga_ca_bundle == ca_path
+
+
+def test_settings_nonempty_canonical_giga_value_wins_over_alias(tmp_path, monkeypatch):
+    for name in (
+        "GIGA_AUTH_KEY",
+        "GIGA_CA_BUNDLE",
+        "FP_GIGA_AUTH_KEY",
+        "FP_GIGA_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_API_KEYS=key-0123456789abcdef\n"
+        "GIGA_AUTH_KEY=canonical-key\n"
+        "FP_GIGA_AUTH_KEY=alias-key\n"
+        f"GIGA_CA_BUNDLE={tmp_path / 'canonical.pem'}\n"
+        f"FP_GIGA_CA_BUNDLE={tmp_path / 'alias.pem'}\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_auth_key.get_secret_value() == "canonical-key"
+    assert settings.giga_ca_bundle == tmp_path / "canonical.pem"
+
+
+def test_settings_whitespace_only_giga_value_in_dotenv_falls_back_to_alias(tmp_path, monkeypatch):
+    ca_path = tmp_path / "ca.pem"
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_API_KEYS=key-0123456789abcdef\n"
+        "GIGA_AUTH_KEY=   \n"
+        "FP_GIGA_AUTH_KEY=alias-key\n"
+        "GIGA_CA_BUNDLE=\t\n"
+        f"FP_GIGA_CA_BUNDLE={ca_path}\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_auth_key.get_secret_value() == "alias-key"
+    assert settings.giga_ca_bundle == ca_path
+
+
+def test_settings_blank_process_giga_value_is_explicitly_empty(tmp_path, monkeypatch):
+    ca_path = tmp_path / "ca.pem"
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_API_KEYS=key-0123456789abcdef\nGIGA_AUTH_KEY=dotenv-key\nGIGA_CA_BUNDLE={ca_path}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIGA_AUTH_KEY", "")
+    monkeypatch.setenv("GIGA_CA_BUNDLE", "")
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_auth_key.get_secret_value() == ""
+    assert settings.giga_ca_bundle is None
+
+
+@pytest.mark.parametrize("value", ["", "   ", "\t"])
+def test_blank_process_giga_ca_bundle_is_none(value: str) -> None:
+    # Pydantic would otherwise turn "" into Path(".") (the current directory).
+    settings = Settings(
+        _env_file=None,
+        api_keys="key-0123456789abcdef",
+        GIGA_CA_BUNDLE=value,
+    )
+
+    assert settings.giga_ca_bundle is None
+
+
+@pytest.mark.parametrize("value", ["", "   ", "\t"])
+def test_blank_process_giga_ca_bundle_agrees_with_resolver(value: str) -> None:
+    settings = Settings(
+        _env_file=None,
+        api_keys="key-0123456789abcdef",
+        GIGA_CA_BUNDLE=value,
+    )
+    process_env = {"GIGA_CA_BUNDLE": value}
+
+    resolved = resolve_giga_env(process_env, "GIGA_CA_BUNDLE") or ""
+
+    assert settings.giga_ca_bundle is None
+    assert resolved == ""
+    assert up._ca_bundle_ok(process_env) is False
+    assert up._ca_bundle_state(process_env) == "GIGA_CA_BUNDLE is not set"
+
+
+@pytest.mark.parametrize("value", ["", "   ", "\t"])
+def test_blank_process_giga_verify_ssl_is_an_error(value: str) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            api_keys="key-0123456789abcdef",
+            GIGA_VERIFY_SSL=value,
+        )
+    assert [error["loc"] for error in exc_info.value.errors()] == [("GIGA_VERIFY_SSL",)]
+    assert "GIGA_VERIFY_SSL must not be blank" in str(exc_info.value)
+
+    with pytest.raises(ValueError, match="GIGA_VERIFY_SSL must not be blank"):
+        up.ssl_verification_enabled({"GIGA_VERIFY_SSL": value})
+
+    findings = doctor._gigachat_findings(
+        {},
+        process_env={"GIGA_AUTH_KEY": "key", "GIGA_VERIFY_SSL": value},
+        env_file_values={},
+    )
+    assert any(
+        item.level == "error" and "GIGA_VERIFY_SSL must not be blank" in item.message
+        for item in findings
+    )
+
+
+@pytest.mark.parametrize("value", ["", "   ", "\t"])
+def test_blank_process_giga_timeout_is_an_error(value: str) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            api_keys="key-0123456789abcdef",
+            GIGA_TIMEOUT_SECONDS=value,
+        )
+
+    errors = exc_info.value.errors()
+    assert [error["loc"] for error in errors] == [("GIGA_TIMEOUT_SECONDS",)]
+    assert "GIGA_TIMEOUT_SECONDS must not be blank" in str(exc_info.value)
+
+
+def test_blank_process_giga_model_is_an_error() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            api_keys="key-0123456789abcdef",
+            GIGA_MODEL="",
+        )
+
+    errors = exc_info.value.errors()
+    assert [error["loc"] for error in errors] == [("GIGA_MODEL",)]
+    assert "GIGA_MODEL must not be blank" in str(exc_info.value)
+
+
+def test_blank_process_giga_credentials_mean_not_configured() -> None:
+    settings = Settings(
+        _env_file=None,
+        api_keys="key-0123456789abcdef",
+        GIGA_AUTH_KEY="",
+        GIGA_CLIENT_ID="   ",
+        GIGA_CLIENT_SECRET="\t",
+    )
+
+    assert settings.giga_auth_key.get_secret_value() == ""
+    assert settings.giga_client_id.get_secret_value() == ""
+    assert settings.giga_client_secret.get_secret_value() == ""
+
+
+def test_settings_blank_giga_values_are_unset(tmp_path, monkeypatch):
+    for name in (
+        "GIGA_AUTH_KEY",
+        "GIGA_CA_BUNDLE",
+        "FP_GIGA_AUTH_KEY",
+        "FP_GIGA_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_API_KEYS=key-0123456789abcdef\n"
+        "GIGA_AUTH_KEY=\n"
+        "FP_GIGA_AUTH_KEY=\n"
+        "GIGA_CA_BUNDLE=\n"
+        "FP_GIGA_CA_BUNDLE=\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_auth_key.get_secret_value() == ""
+    assert settings.giga_ca_bundle is None
+
+
+def test_blank_dotenv_giga_timeout_uses_default(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_API_KEYS=key-0123456789abcdef\nGIGA_TIMEOUT_SECONDS=\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_timeout_seconds == 120
+
+
+def test_blank_dotenv_giga_model_and_verify_ssl_use_defaults(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_API_KEYS=key-0123456789abcdef\nGIGA_MODEL=\nGIGA_VERIFY_SSL=\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_model == "GigaChat-3-Ultra"
+    assert settings.giga_verify_ssl is True
+
+
+def test_empty_fp_port_still_raises_validation_error(monkeypatch):
+    monkeypatch.setenv("FP_PORT", "")
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(_env_file=None, api_keys="key-0123456789abcdef")
+
+    errors = exc_info.value.errors()
+    assert [error["loc"] for error in errors] == [("port",)]
+
+
+GIGA_RESOLUTION_CASES = [
+    ({}, {"GIGA_AUTH_KEY": "dotenv"}, "dotenv"),
+    ({}, {"FP_GIGA_AUTH_KEY": "alias"}, "alias"),
+    ({}, {"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": "alias"}, "alias"),
+    ({}, {"GIGA_AUTH_KEY": "   ", "FP_GIGA_AUTH_KEY": "alias"}, "alias"),
+    ({}, {"GIGA_AUTH_KEY": "dotenv", "FP_GIGA_AUTH_KEY": "alias"}, "dotenv"),
+    (
+        {"GIGA_AUTH_KEY": "process"},
+        {"GIGA_AUTH_KEY": "dotenv", "FP_GIGA_AUTH_KEY": "alias"},
+        "process",
+    ),
+    ({"FP_GIGA_AUTH_KEY": "process"}, {"GIGA_AUTH_KEY": "dotenv"}, "process"),
+    (
+        {"GIGA_AUTH_KEY": ""},
+        {"GIGA_AUTH_KEY": "dotenv", "FP_GIGA_AUTH_KEY": "alias"},
+        "",
+    ),
+    ({"FP_GIGA_AUTH_KEY": ""}, {"GIGA_AUTH_KEY": "dotenv"}, ""),
+    ({"GIGA_AUTH_KEY": "   "}, {"FP_GIGA_AUTH_KEY": "alias"}, ""),
+    ({"GIGA_AUTH_KEY": ""}, {"GIGA_AUTH_KEY": "dotenv"}, ""),
+    ({"FP_GIGA_AUTH_KEY": ""}, {"FP_GIGA_AUTH_KEY": "alias"}, ""),
+    ({"giga_auth_key": "process"}, {"FP_GIGA_AUTH_KEY": "alias"}, "process"),
+    ({}, {"giga_auth_key": "", "fp_giga_auth_key": "alias"}, "alias"),
+    (
+        {"GIGA_AUTH_KEY": "process", "FP_GIGA_AUTH_KEY": "alias"},
+        {},
+        "process",
+    ),
+    ({"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": "alias"}, {}, ""),
+    ({}, {"GIGA_AUTH_KEY": "", "FP_GIGA_AUTH_KEY": ""}, ""),
+]
+
+
+@pytest.mark.parametrize(("process_env", "dotenv_env", "expected"), GIGA_RESOLUTION_CASES)
+def test_resolve_giga_env_matches_settings(
+    tmp_path, monkeypatch, process_env, dotenv_env, expected
+):
+    env_file = tmp_path / ".env"
+    lines = ["FP_API_KEYS=key-0123456789abcdef"]
+    lines.extend(f"{key}={value}" for key, value in dotenv_env.items())
+    env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for name, value in process_env.items():
+        monkeypatch.setenv(name, value)
+
+    settings = Settings(_env_file=str(env_file))
+
+    assert settings.giga_auth_key.get_secret_value() == expected
+    assert (resolve_giga_env(process_env, "GIGA_AUTH_KEY", dotenv_env) or "") == expected
+
+
+@pytest.mark.parametrize("value", ["off", "n", "false", "0"])
+def test_giga_verify_ssl_all_call_sites_agree_on_false(value, monkeypatch):
+    monkeypatch.setenv("GIGA_VERIFY_SSL", value)
+    settings = Settings(_env_file=None, api_keys="key-0123456789abcdef")
+
+    assert settings.giga_verify_ssl is False
+    assert up.ssl_verification_enabled({"GIGA_VERIFY_SSL": value}) is False
+    findings = doctor._gigachat_findings(
+        {},
+        process_env={"GIGA_AUTH_KEY": "key", "GIGA_VERIFY_SSL": value},
+        env_file_values={},
+    )
+    assert any(
+        item.level == "warn" and "verification is disabled" in item.message for item in findings
+    )
+
+
+def test_giga_verify_ssl_invalid_is_rejected_everywhere(monkeypatch):
+    monkeypatch.setenv("GIGA_VERIFY_SSL", "maybe")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, api_keys="key-0123456789abcdef")
+    with pytest.raises(ValueError):
+        up.ssl_verification_enabled({"GIGA_VERIFY_SSL": "maybe"})
+    findings = doctor._gigachat_findings(
+        {},
+        process_env={"GIGA_AUTH_KEY": "key", "GIGA_VERIFY_SSL": "maybe"},
+        env_file_values={},
+    )
+    assert any(
+        item.level == "error" and "GIGA_VERIFY_SSL must be a boolean" in item.message
+        for item in findings
+    )
+
+
+def test_giga_env_names_cover_every_aliased_giga_field() -> None:
+    expected = {
+        f"giga_{base.removeprefix('GIGA_').lower()}": (base, f"FP_{base}")
+        for base in GIGA_ENV_FIELDS
+    }
+    aliases: set[str] = set()
+    for name, field in Settings.model_fields.items():
+        if not name.startswith("giga_"):
+            continue
+        validation_alias = field.validation_alias
+        choices = getattr(validation_alias, "choices", ())
+        names = {choice for choice in choices if isinstance(choice, str)}
+        assert names, f"{name} has no string AliasChoices"
+        assert tuple(choices) == expected[name]
+        aliases.update(names)
+
+    assert aliases == set(GIGA_ENV_NAMES)
 
 
 def test_default_alias_validation():

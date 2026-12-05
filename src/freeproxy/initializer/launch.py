@@ -122,12 +122,11 @@ def start_or_reuse_gateway(
         log_file = up.log_path()
         try:
             # Spawn with the process env only: the child must read `.env` itself
-            # so pydantic-settings source precedence matches direct/`freeproxy-up`
-            # startup. Flattening `.env` into the child env would let a dotenv
-            # value override a same-name process variable in the gateway.
+            # so source precedence matches a direct start, and blank `.env`
+            # values must not become authoritative process variables.
             process = up.start_gateway(
                 cwd=cwd,
-                env=dict(os.environ),
+                env=os.environ.copy(),
                 log_file=log_file,
                 pid_file=up.pid_path(),
             )

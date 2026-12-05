@@ -308,6 +308,39 @@ def _write_dotenv(tmp_path: Path, content: str) -> None:
     (tmp_path / ".env").write_text(content, encoding="utf-8")
 
 
+def test_default_ca_paths_stay_under_tmp_path(tmp_path: Path) -> None:
+    # The autouse conftest fixture removes host GIGA_* values, so a test must
+    # never pick up (and write to) a CA directory outside tmp_path.
+    cwd = tmp_path / "project"
+
+    assert ca.resolve_install_dir(env={}, cwd=cwd).is_relative_to(cwd)
+    assert ca.resolve_bundle_path(env={}, cwd=cwd).is_relative_to(cwd)
+    assert ca.resolve_remove_path(env={}, cwd=cwd).is_relative_to(cwd)
+
+
+def test_resolve_install_dir_accepts_fp_alias_in_environment(tmp_path: Path) -> None:
+    configured = tmp_path / "certs" / "custom.pem"
+
+    target = ca.resolve_install_dir(env={"FP_GIGA_CA_BUNDLE": str(configured)})
+
+    assert target == configured.parent
+
+
+def test_resolve_remove_path_uses_fp_alias_from_dotenv_with_empty_canonical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GIGA_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("FP_GIGA_CA_BUNDLE", raising=False)
+    _write_dotenv(
+        tmp_path,
+        f"GIGA_CA_BUNDLE=\nFP_GIGA_CA_BUNDLE={Path('secrets') / 'certs' / BUNDLE_NAME}\n",
+    )
+
+    path = ca.resolve_remove_path(cwd=tmp_path)
+
+    assert path == tmp_path / "secrets" / "certs" / BUNDLE_NAME
+
+
 def test_check_reads_relative_bundle_from_dotenv(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -500,6 +533,7 @@ def _ca_files(directory: Path) -> dict[str, Path]:
 
 def _clear_bundle_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GIGA_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("FP_GIGA_CA_BUNDLE", raising=False)
 
 
 def test_remove_path_only_removes_bundle(

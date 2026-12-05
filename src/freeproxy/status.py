@@ -30,6 +30,7 @@ from .config import (
     is_placeholder_key,
     load_proxy_config,
     resolve_auth_store_path_layers,
+    resolve_giga_env,
 )
 
 DEFAULT_HOST = "127.0.0.1"
@@ -62,10 +63,17 @@ def _dotenv(path: Path) -> tuple[dict[str, str], str | None]:
     return {str(key): str(value) for key, value in values.items() if value is not None}, None
 
 
+def _read_sources(cwd: Path) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """Return ``(process env, .env values, error)`` without merging them."""
+    file_values, error = _dotenv(cwd / ".env")
+    return dict(os.environ), file_values, error
+
+
 def _read_env(cwd: Path) -> tuple[dict[str, str], str | None]:
-    values, error = _dotenv(cwd / ".env")
+    process_env, file_values, error = _read_sources(cwd)
     # Process environment wins, matching pydantic-settings and load_proxy_config.
-    values.update(os.environ)
+    values = dict(file_values)
+    values.update(process_env)
     return values, error
 
 
@@ -481,14 +489,18 @@ def _aliases_payload(config: ProxyConfig | None) -> list[dict[str, Any]]:
     ]
 
 
-def _auth_payload(cwd: Path, settings: Settings | None, raw: dict[str, str]) -> dict[str, Any]:
+def _auth_payload(
+    cwd: Path,
+    settings: Settings | None,
+    process_env: dict[str, str],
+    file_values: dict[str, str],
+) -> dict[str, Any]:
     if settings is not None:
         store_path = settings.auth_store_path
     else:
         # Settings validation failed, but the store path still needs the same
         # layer precedence: process env over .env, canonical alias first.
-        dotenv, _ = _dotenv(cwd / ".env")
-        store_path = resolve_auth_store_path_layers(dotenv, os.environ)
+        store_path = resolve_auth_store_path_layers(file_values, process_env)
     store = TokenStore(_resolve_path(cwd, store_path))
     providers: dict[str, dict[str, Any]] = {}
     error: str | None = None
@@ -533,15 +545,20 @@ def _auth_payload(cwd: Path, settings: Settings | None, raw: dict[str, str]) -> 
     return {
         "store": str(store.path),
         "providers": providers,
-        "gigachat": _gigachat_state(raw),
+        "gigachat": _gigachat_state(process_env, file_values),
         "error": error,
     }
 
 
-def _gigachat_state(raw: dict[str, str]) -> dict[str, Any]:
-    auth_key = (raw.get("GIGA_AUTH_KEY") or "").strip()
-    client_id = (raw.get("GIGA_CLIENT_ID") or "").strip()
-    client_secret = (raw.get("GIGA_CLIENT_SECRET") or "").strip()
+def _gigachat_state(raw: dict[str, str], env_file: dict[str, str] | None = None) -> dict[str, Any]:
+    """Presence of GigaChat credentials and CA, without exposing values.
+
+    Process environment wins over *env_file*; inside each source the canonical
+    ``GIGA_*`` name wins over its ``FP_GIGA_*`` alias, matching ``Settings``.
+    """
+    auth_key = resolve_giga_env(raw, "GIGA_AUTH_KEY", env_file) or ""
+    client_id = resolve_giga_env(raw, "GIGA_CLIENT_ID", env_file) or ""
+    client_secret = resolve_giga_env(raw, "GIGA_CLIENT_SECRET", env_file) or ""
     if (client_id and client_secret) or auth_key:
         credentials = "SET"
     elif client_id or client_secret:
@@ -549,7 +566,7 @@ def _gigachat_state(raw: dict[str, str]) -> dict[str, Any]:
     else:
         credentials = "MISSING"
 
-    ca_value = (raw.get("GIGA_CA_BUNDLE") or "").strip()
+    ca_value = resolve_giga_env(raw, "GIGA_CA_BUNDLE", env_file)
     ca_path: Path | None = Path(ca_value).expanduser() if ca_value else None
     ca_ok = False
     if ca_path is not None and ca_path.is_file():
@@ -574,7 +591,8 @@ def collect(
 ) -> dict[str, Any]:
     """Collect the full status payload without printing or mutating anything."""
     root = (cwd if cwd is not None else Path.cwd()).resolve()
-    raw, env_error = _read_env(root)
+    process_env, file_values, env_error = _read_sources(root)
+    raw = {**file_values, **process_env}
     env_file = root / ".env"
     settings, settings_error = _load_settings(env_file if env_file.is_file() else None)
     if settings_error is None and env_error is not None:
@@ -616,7 +634,7 @@ def collect(
         "aliases": _aliases_payload(config),
         "default_alias": default_alias,
         "limits": limits,
-        "auth": _auth_payload(root, settings, raw),
+        "auth": _auth_payload(root, settings, process_env, file_values),
         "config": {
             "providers_file": str(providers_file),
             "error": config_error,

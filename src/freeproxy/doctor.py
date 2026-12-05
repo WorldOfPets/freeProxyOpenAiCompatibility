@@ -34,7 +34,9 @@ from .config import (
     is_loopback_host,
     is_placeholder_key,
     load_proxy_config,
+    parse_env_bool,
     resolve_auth_store_path_layers,
+    resolve_giga_env,
 )
 
 Level = Literal["ok", "warn", "error"]
@@ -47,7 +49,6 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
 PROVIDERS = ("glm", "qwen", "deepseek", "arena")
 _NETWORK_TIMEOUT_SECONDS = 3.0
-_FALSE_VALUES = {"0", "false", "no", "off"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 _LEVEL_COLORS = {OK: "\033[32m", WARN: "\033[33m", ERROR: "\033[31m"}
@@ -198,11 +199,10 @@ def _dotenv(path: Path) -> tuple[dict[str, str], str | None]:
     return {str(key): str(value) for key, value in values.items() if value is not None}, None
 
 
-def _read_env(cwd: Path) -> tuple[dict[str, str], str | None]:
-    values, error = _dotenv(cwd / ".env")
-    # Process environment wins, matching pydantic-settings and load_proxy_config.
-    values.update(os.environ)
-    return values, error
+def _read_sources(cwd: Path) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """Return ``(process env, .env values, error)`` without merging them."""
+    file_values, error = _dotenv(cwd / ".env")
+    return dict(os.environ), file_values, error
 
 
 def _is_repo_root(path: Path) -> bool:
@@ -668,6 +668,8 @@ def _gigachat_findings(
     *,
     giga_enabled: bool = False,
     settings: Settings | None = None,
+    process_env: dict[str, str] | None = None,
+    env_file_values: dict[str, str] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     if settings is not None:
@@ -678,19 +680,27 @@ def _gigachat_findings(
         ca_bundle = str(settings.giga_ca_bundle).strip() if settings.giga_ca_bundle else ""
         verify_enabled = settings.giga_verify_ssl
     else:
-        # Fall back to raw values when Settings validation failed, still
-        # honouring the FP_GIGA_* aliases with canonical names taking priority
-        # (matching the AliasChoices order in Settings).
-        def _raw_alias(name: str) -> str:
-            canonical = (raw.get(name) or "").strip()
-            return canonical or (raw.get(f"FP_{name}") or "").strip()
-
-        auth_key = _raw_alias("GIGA_AUTH_KEY")
-        client_id = _raw_alias("GIGA_CLIENT_ID")
-        client_secret = _raw_alias("GIGA_CLIENT_SECRET")
-        ca_bundle = _raw_alias("GIGA_CA_BUNDLE")
-        verify_raw = _raw_alias("GIGA_VERIFY_SSL")
-        verify_enabled = verify_raw.lower() not in _FALSE_VALUES if verify_raw else True
+        # Fall back to raw values when Settings validation failed, using the
+        # same source priority as Settings: process env, then .env.
+        source_env = process_env if process_env is not None else raw
+        auth_key = resolve_giga_env(source_env, "GIGA_AUTH_KEY", env_file_values) or ""
+        client_id = resolve_giga_env(source_env, "GIGA_CLIENT_ID", env_file_values) or ""
+        client_secret = resolve_giga_env(source_env, "GIGA_CLIENT_SECRET", env_file_values) or ""
+        ca_bundle = resolve_giga_env(source_env, "GIGA_CA_BUNDLE", env_file_values) or ""
+        verify_raw = resolve_giga_env(source_env, "GIGA_VERIFY_SSL", env_file_values)
+        try:
+            verify_enabled = parse_env_bool(verify_raw, name="GIGA_VERIFY_SSL")
+        except ValueError as exc:
+            findings.append(
+                Finding(
+                    ERROR,
+                    "gigachat",
+                    str(exc) + ".",
+                    "Use true/false, yes/no, on/off or 1/0.",
+                )
+            )
+            # Keep diagnosing the rest of the installation with the safe default.
+            verify_enabled = True
 
     has_credentials = bool(auth_key) or bool(client_id and client_secret)
     # A half client pair only matters when there is no auth key to fall back on.
@@ -1288,7 +1298,8 @@ def _gateway_findings(ctx: _Context) -> list[Finding]:
 def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list[Finding]:
     """Run every diagnostic and return findings in presentation order."""
     base = (cwd if cwd is not None else Path.cwd()).resolve()
-    raw, env_error = _read_env(base)
+    process_env, env_file_values, env_error = _read_sources(base)
+    raw = {**env_file_values, **process_env}
 
     findings: list[Finding] = []
     env_findings, env_file = _env_findings(base, raw)
@@ -1325,6 +1336,8 @@ def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list
             raw,
             giga_enabled=_giga_provider_enabled(ctx),
             settings=settings,
+            process_env=process_env,
+            env_file_values=env_file_values,
         )
     )
     findings.extend(_browser_findings(raw))

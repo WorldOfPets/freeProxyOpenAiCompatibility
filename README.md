@@ -490,6 +490,10 @@ uv run freeproxy-ca remove --all --yes      # ещё root/sub в том же к�
 текущем каталоге (относительный путь считается от него), затем окружение,
 иначе `secrets/certs`. Явные `--path`/`--dir` всегда важнее `.env`.
 
+Это историческое исключение только для `freeproxy-ca`: путь из `.env` здесь
+важнее переменной процесса. `freeproxy-up`, `freeproxy-status` и doctor
+используют обычный порядок, где переменная процесса важнее `.env`.
+
 `install` скачивает оба сертификата, валидирует их через `ssl`, атомарно
 пишет `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem` и
 `giga-ca-bundle.pem` с правами `600` и в конце печатает строку
@@ -836,7 +840,7 @@ print(response.choices[0].message.content)
 | `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; значение из `.env` применяется к gateway и важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
 | `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для встроенного GLM captcha |
 | `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для встроенного GLM captcha |
-| `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; **без** префикса `FP_` |
+| `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается |
 | `GIGA_CLIENT_ID` | пусто | client id для Basic-авторизации (альтернатива ключу) |
 | `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
 | `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope (`..._PERS`, `..._B2B`, `..._CORP`) |
@@ -852,6 +856,26 @@ print(response.choices[0].message.content)
 | `FP_LOG_LEVEL` | `INFO` | уровень логов |
 | `FP_LOG_FORMAT` | `json` | `json` или `text` |
 | `FP_CORS_ORIGINS` | пусто | origins через запятую |
+
+Для всех переменных `GIGA_*` выше принимаются псевдонимы `FP_GIGA_*` во всех
+командах, включая `freeproxy-up`, `freeproxy-status` и doctor.
+
+Порядок важнее всего перечисленного:
+
+1. переменная процесса важнее значения из `.env`;
+2. внутри одного источника каноническое `GIGA_*` важнее псевдонима `FP_GIGA_*`;
+3. пустое значение в `.env` означает «не задано»: поиск продолжается к
+   псевдониму, затем к следующему источнику;
+4. пустое значение в окружении процесса это явное пустое значение, и оно
+   важнее `.env`. Пустые `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID` или
+   `GIGA_CLIENT_SECRET` выключают GigaChat, например в systemd или Docker, без
+   редактирования `.env`; пустой `GIGA_CA_BUNDLE` означает «без своего
+   CA-бандла»; пустые `GIGA_VERIFY_SSL`, `GIGA_TIMEOUT_SECONDS` или `GIGA_MODEL`
+   это ошибка конфигурации, в которой названо имя переменной.
+
+Пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` теперь даёт значение по
+умолчанию `120`, а не ошибку валидации. Ошибкой остаются только нечисловые
+значения и значения вне диапазона.
 
 Пошаговое подключение GigaChat (Sber ID, scope, CA Минцифры, `.env`, проверка):
 [docs/gigachat.md](docs/gigachat.md).

@@ -9,6 +9,7 @@ an injected ``httpx`` transport for network-free tests.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -17,7 +18,7 @@ import httpx
 from ..check import render as render_report
 from ..doctor import ERROR, WARN, Finding, summarize
 from ..doctor import render as render_findings
-from ..up import merged_env
+from ..up import merged_env, read_dotenv
 from . import clients, providers, recovery
 from .checks import run_preflight
 from .clients import DEFAULT_API_KEY_ENV
@@ -89,6 +90,15 @@ class Wizard:
         self._input = input_fn if input_fn is not None else input
         self.transport = transport
 
+    def _env_sources(self) -> tuple[dict[str, str], dict[str, str]]:
+        """Return ``(process env, .env values)`` without merging them.
+
+        GigaChat resolution needs both sources separately: a blank process
+        value is an explicit empty value, while a blank ``.env`` value means
+        "unset" and falls through to its alias.
+        """
+        return dict(os.environ), read_dotenv(self.cwd)
+
     # -- input helpers ---------------------------------------------------
     def _prompt(self, text: str) -> str:
         try:
@@ -116,11 +126,16 @@ class Wizard:
         for line in banner():
             self.console.line(line)
 
-        raw = merged_env(self.cwd)
-        state = recovery.detect_installation(self.cwd, raw, include_network=not self.dry_run)
+        process_env, env_file = self._env_sources()
+        state = recovery.detect_installation(
+            self.cwd,
+            process_env,
+            include_network=not self.dry_run,
+            env_file=env_file,
+        )
         if state.is_first_run:
             return self._run_first_time()
-        return self._run_recovery(state, raw)
+        return self._run_recovery(state, merged_env(self.cwd))
 
     def run_check(self, *, include_chat: bool = False, probe_writes: bool = False) -> int:
         """``--check``: проверка без изменения файлов и без запроса в чат по умолчанию."""
@@ -139,7 +154,8 @@ class Wizard:
             f"{counts['error']} ошибок."
         )
 
-        env_state = inspect_env(self.cwd, raw)
+        process_env, env_file = self._env_sources()
+        env_state = inspect_env(self.cwd, process_env, env_file)
         verify_ok = True
         if not env_state.has_client_key and not env_state.allow_anonymous:
             self.console.line()
@@ -211,8 +227,8 @@ class Wizard:
                 plan = ensure_environment(self.cwd)
             except Exception as exc:  # UpError and friends
                 return self._fail(exc)
-            raw_after = merged_env(self.cwd)
-            env_state = inspect_env(self.cwd, raw_after)
+            process_env, env_file = self._env_sources()
+            env_state = inspect_env(self.cwd, process_env, env_file)
             action_text = {
                 "create": "создан новый .env",
                 "existing": "использован существующий .env",
@@ -263,8 +279,8 @@ class Wizard:
 
     # -- stage helpers ---------------------------------------------------
     def _stage_providers(self) -> bool:
-        raw = merged_env(self.cwd)
-        overview = recovery.provider_overview(self.cwd, raw)
+        process_env, env_file = self._env_sources()
+        overview = recovery.provider_overview(self.cwd, process_env, env_file)
         self.console.line("Провайдеры:")
         for index, (_name, label, configured, detail) in enumerate(overview, start=1):
             mark = "настроен" if configured else "не настроен"
@@ -378,7 +394,8 @@ class Wizard:
                 )
             return False
 
-        env_state = inspect_env(self.cwd, merged_env(self.cwd))
+        process_env, env_file = self._env_sources()
+        env_state = inspect_env(self.cwd, process_env, env_file)
         if not env_state.has_client_key and env_state.allow_anonymous:
             self.console.skip(
                 "Анонимный режим: настройка AI-клиентов пропущена — клиенту нужен ключ. "
@@ -550,9 +567,10 @@ class Wizard:
 
     def _menu_check(self) -> None:
         raw = merged_env(self.cwd)
+        process_env, env_file = self._env_sources()
         preflight = run_preflight(self.cwd, include_network=True)
         _print_findings(self.console, preflight.findings)
-        if inspect_env(self.cwd, raw).has_client_key:
+        if inspect_env(self.cwd, process_env, env_file).has_client_key:
             outcome = verify_gateway(self.cwd, raw, gateway_origin(raw), transport=self.transport)
             self.console.line()
             self.console.line(render_report(outcome.report))
@@ -573,7 +591,8 @@ class Wizard:
 
     def _menu_api(self) -> None:
         raw = merged_env(self.cwd)
-        env_state = inspect_env(self.cwd, raw)
+        process_env, env_file = self._env_sources()
+        env_state = inspect_env(self.cwd, process_env, env_file)
         if not env_state.has_client_key and not env_state.allow_anonymous:
             self.console.warn("В .env нет клиентского ключа — проверка API невозможна.")
             return
