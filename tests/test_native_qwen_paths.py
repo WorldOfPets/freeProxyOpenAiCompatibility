@@ -689,7 +689,13 @@ def test_auth_wraps_unreadable_store(tmp_path):
 
 
 def _patch_open_completion(
-    monkeypatch: pytest.MonkeyPatch, transport: QwenBrowserTransport
+    monkeypatch: pytest.MonkeyPatch,
+    transport: QwenBrowserTransport,
+    *,
+    models: list[str] | None = None,
+    creates: list[str] | None = None,
+    deletes: list[tuple[str, str | None]] | None = None,
+    list_calls: list[None] | None = None,
 ) -> None:
     async def ensure_started() -> None:
         return None
@@ -701,16 +707,25 @@ def _patch_open_completion(
         return "qwen-token"
 
     async def create_chat(model: str, headers: dict[str, str], title: str) -> str:
+        if creates is not None:
+            creates.append(model)
         return "chat-1"
 
     async def delete_chat(chat_id: str, headers: dict[str, str]) -> None:
-        return None
+        if deletes is not None:
+            deletes.append((chat_id, headers.get("Authorization")))
+
+    async def list_models() -> list[str] | None:
+        if list_calls is not None:
+            list_calls.append(None)
+        return None if models is None else list(models)
 
     monkeypatch.setattr(transport, "_ensure_started", ensure_started)
     monkeypatch.setattr(transport, "_auth_async", auth)
     monkeypatch.setattr(transport, "_token", token)
     monkeypatch.setattr(transport, "_create_chat", create_chat)
     monkeypatch.setattr(transport, "_delete_chat", delete_chat)
+    monkeypatch.setattr(transport, "list_models", list_models)
 
 
 @pytest.mark.parametrize(
@@ -729,12 +744,15 @@ async def test_open_completion_maps_start_failures_and_resets_state(
 ):
     transport = QwenBrowserTransport(tmp_path / "tokens.json")
     transport._page = FakePage([started])  # type: ignore[assignment]
-    _patch_open_completion(monkeypatch, transport)
+    deletes: list[tuple[str, str | None]] = []
+    _patch_open_completion(monkeypatch, transport, deletes=deletes)
 
     with pytest.raises(NativeError) as info:
         await transport.open_completion("hi", "qwen3.7-max", [])
 
     assert (info.value.status_code, info.value.code) == (status, code)
+    # The chat was created before the start failed, so it must be removed.
+    assert deletes == [("chat-1", "Bearer qwen-token")]
     assert transport._request_lock.locked() is False
     assert transport._queue is None
     assert transport._active_id is None
@@ -867,6 +885,91 @@ async def test_open_completion_idle_window_keeps_full_provider_timeout(tmp_path,
     await completion.aclose()
 
 
+async def test_open_completion_accepts_account_only_model_in_discovery(tmp_path, monkeypatch):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    transport._page = FakePage(  # type: ignore[assignment]
+        [{"status": 200, "contentType": "text/event-stream", "ok": True}, None]
+    )
+    creates: list[str] = []
+    _patch_open_completion(
+        monkeypatch,
+        transport,
+        models=["qwen3.7-plus", "account-only-model"],
+        creates=creates,
+    )
+
+    completion = await transport.open_completion("hi", "account-only-model", [])
+
+    assert creates == ["account-only-model"]
+    assert completion.model == "account-only-model"
+    await completion.aclose()
+
+
+async def test_open_completion_rejects_model_absent_from_discovery_before_create(
+    tmp_path, monkeypatch
+):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    transport._page = FakePage()  # type: ignore[assignment]
+    creates: list[str] = []
+    deletes: list[tuple[str, str | None]] = []
+    _patch_open_completion(
+        monkeypatch,
+        transport,
+        models=["qwen3.7-plus"],
+        creates=creates,
+        deletes=deletes,
+    )
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hi", "account-only-model", [])
+
+    assert (info.value.status_code, info.value.code) == (404, "model_not_found")
+    assert "account-only-model" in info.value.message
+    # No chat was created, so there is nothing to delete and no leak.
+    assert creates == []
+    assert deletes == []
+    assert transport._request_lock.locked() is False
+    assert transport._queue is None
+    assert transport._active_id is None
+
+
+@pytest.mark.parametrize("models", [None, []])
+async def test_open_completion_proceeds_when_discovery_unavailable(tmp_path, monkeypatch, models):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    transport._page = FakePage(  # type: ignore[assignment]
+        [{"status": 200, "contentType": "text/event-stream", "ok": True}, None]
+    )
+    creates: list[str] = []
+    _patch_open_completion(monkeypatch, transport, models=models, creates=creates)
+
+    completion = await transport.open_completion("hi", "account-only-model", [])
+
+    assert creates == ["account-only-model"]
+    await completion.aclose()
+
+
+async def test_open_completion_skips_discovery_for_static_model(tmp_path, monkeypatch):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    transport._page = FakePage(  # type: ignore[assignment]
+        [{"status": 200, "contentType": "text/event-stream", "ok": True}, None]
+    )
+    list_calls: list[None] = []
+    creates: list[str] = []
+    _patch_open_completion(
+        monkeypatch,
+        transport,
+        models=["qwen3.7-plus"],
+        creates=creates,
+        list_calls=list_calls,
+    )
+
+    completion = await transport.open_completion("hi", "qwen3.7-max", [])
+
+    assert list_calls == []
+    assert creates == ["qwen3.7-max"]
+    await completion.aclose()
+
+
 async def test_open_completion_evaluate_timeout_releases_lock_for_next_request(
     tmp_path, monkeypatch
 ):
@@ -895,7 +998,8 @@ async def test_stream_idle_timeout_aborts_reader_and_aclose_is_idempotent(tmp_pa
     transport = QwenBrowserTransport(tmp_path / "tokens.json", timeout_ms=20)
     page = StallingPage([{"status": 200, "contentType": "text/event-stream", "ok": True}, "hang"])
     transport._page = page  # type: ignore[assignment]
-    _patch_open_completion(monkeypatch, transport)
+    deletes: list[tuple[str, str | None]] = []
+    _patch_open_completion(monkeypatch, transport, deletes=deletes)
 
     completion = await transport.open_completion("hi", "qwen3.7-max", [])
 
@@ -913,8 +1017,13 @@ async def test_stream_idle_timeout_aborts_reader_and_aclose_is_idempotent(tmp_pa
         "delete responses[id]" in script and "getReader" not in script for script in page.calls
     )
 
+    # The abort path already freed the slot; aclose must still delete the
+    # server-side chat that open_completion created, exactly once.
+    assert deletes == []
     await completion.aclose()
+    assert deletes == [("chat-1", "Bearer qwen-token")]
     await completion.aclose()
+    assert deletes == [("chat-1", "Bearer qwen-token")]
     assert transport._request_lock.locked() is False
 
 
@@ -1564,6 +1673,22 @@ def test_model_aliases_resolve_inside_static_lineup():
     assert normalize_model("qwen-vl-plus") == DEFAULT_MODEL
 
 
+def test_normalize_model_strict_preserves_explicit_names():
+    # Strict mode keeps an explicit account-only name instead of replacing it
+    # with a default; non-strict keeps the historical fallback.
+    assert normalize_model("account-only-model", strict=True) == "account-only-model"
+    assert normalize_model("qwen-vl-plus", strict=True) == "qwen-vl-plus"
+    assert normalize_model("unknown-model", strict=True) == "unknown-model"
+    assert normalize_model("account-only-model") == DEFAULT_MODEL
+    assert normalize_model("qwen-vl-plus") == DEFAULT_MODEL
+    # Aliases resolve first and empty/missing input stays on the default.
+    assert normalize_model("qwen-max", strict=True) == "qwen3.8-max"
+    assert normalize_model("qwen3-coder", strict=True) == "qwen3.7-plus"
+    assert normalize_model(None, strict=True) == DEFAULT_MODEL
+    assert normalize_model("", strict=True) == DEFAULT_MODEL
+    assert normalize_model("   ", strict=True) == DEFAULT_MODEL
+
+
 async def test_service_cached_discovery_overrides_static_lineup(tmp_path):
     transport = DiscoveryTransport(["qwen3.7-plus", "account-only-model"])
     service = QwenService(tmp_path / "tokens.json", transport)
@@ -1667,9 +1792,40 @@ async def test_service_model_validation_prefers_known_models(tmp_path):
     # A discovered model and every explicitly requested static model are kept.
     assert service._model({"model": "qwen3.7-plus"}) == "qwen3.7-plus"
     assert service._model({"model": "qwen3.8-max"}) == "qwen3.8-max"
-    # Dead static IDs are no longer known, so they follow the fallback path.
-    assert service._model({"model": "qwen3-coder-plus"}) == DEFAULT_MODEL
-    assert service._model({"model": "unknown-model"}) == DEFAULT_MODEL
+    assert service._model({"model": "qwen3-coder"}) == "qwen3.7-plus"
+    # Unknown names are preserved for post-start validation, not silently
+    # replaced with the default.
+    assert service._model({"model": "qwen3-coder-plus"}) == "qwen3-coder-plus"
+    assert service._model({"model": "unknown-model"}) == "unknown-model"
+
+
+def test_service_cold_model_preserves_account_only_and_resolves_aliases(tmp_path):
+    service = QwenService(tmp_path / "tokens.json", ScriptedTransport(ScriptedCompletion()))
+    assert service._models is None
+
+    # Cold start cannot know the account list, so an explicit name survives.
+    assert service._model({"model": "account-only-model"}) == "account-only-model"
+    assert service._model({"model": "qwen3-coder"}) == "qwen3.7-plus"
+    assert service._model({"model": "qwen3.7-plus"}) == "qwen3.7-plus"
+    assert service._model({"model": "unknown-model"}) == "unknown-model"
+    # Missing/empty input still lands on the default.
+    assert service._model({}) == DEFAULT_MODEL
+    assert service._model({"model": ""}) == DEFAULT_MODEL
+
+
+async def test_service_cold_start_sends_account_only_model_to_transport(tmp_path):
+    completion = ScriptedCompletion([_content_payload("answer")])
+    transport = ScriptedTransport(completion)
+    service = QwenService(tmp_path / "tokens.json", transport)
+
+    await service.chat(_payload(model="account-only-model"))
+    assert transport.models == ["account-only-model"]
+
+    stream_transport = ScriptedTransport(ScriptedCompletion([_content_payload("answer")]))
+    stream_service = QwenService(tmp_path / "tokens.json", stream_transport)
+    completion = await stream_service.open_stream(_payload(model="account-only-model"))
+    await completion.aclose()
+    assert stream_transport.models == ["account-only-model"]
 
 
 async def test_service_warm_refresh_runs_and_can_be_cancelled(tmp_path):

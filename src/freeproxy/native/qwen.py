@@ -241,17 +241,30 @@ _FILTERED_HEADERS = {
 }
 
 
-def normalize_model(model: str | None, *, known: Collection[str] | None = None) -> str:
+def normalize_model(
+    model: str | None,
+    *,
+    known: Collection[str] | None = None,
+    strict: bool = False,
+) -> str:
     """Resolve aliases and keep explicitly requested known models intact.
 
     ``known`` extends the static list with the account's discovered models.
-    Unknown names still fall back to ``DEFAULT_MODEL`` as before; the backend
-    reports ``model_not_found`` when a known-but-unavailable model is selected.
+    Unknown names fall back to ``DEFAULT_MODEL`` unless ``strict`` is set; the
+    strict mode is used on a cold start, before discovery, so an explicit
+    account-only model is passed upstream instead of being silently replaced.
+    The backend then reports ``model_not_found`` when the account list does not
+    contain it. Aliases always resolve first, and empty/missing input stays on
+    ``DEFAULT_MODEL`` in both modes.
     """
-    value = (model or DEFAULT_MODEL).strip().lower()
+    value = (model or "").strip().lower()
+    if not value:
+        return DEFAULT_MODEL
     value = MODEL_ALIASES.get(value, value)
     allowed = MODELS if not known else (*MODELS, *known)
-    return value if value in allowed else DEFAULT_MODEL
+    if value in allowed:
+        return value
+    return value if strict else DEFAULT_MODEL
 
 
 def build_create_chat_payload(model: str, title: str = "New chat") -> dict[str, Any]:
@@ -538,8 +551,10 @@ class QwenBrowserCompletion:
             self.task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await asyncio.wait_for(self.task, timeout=CLEANUP_TIMEOUT_SECONDS)
-        if not self._aborted:
-            await self.transport.finish_request(self.request_id, self.chat_id)
+        # Always hand the request back, even after the idle/abort path freed the
+        # slot: ``finish_request`` deletes the server-side chat and only releases
+        # a lock it still owns, so this is safe and idempotent after abort.
+        await self.transport.finish_request(self.request_id, self.chat_id)
 
 
 class QwenBrowserTransport:
@@ -1068,6 +1083,8 @@ class QwenBrowserTransport:
         await self._request_lock.acquire()
         committed = False
         request_id: str | None = None
+        chat_id: str | None = None
+        headers: dict[str, str] = {}
         try:
             if self._verification_paused:
                 raise NativeError(
@@ -1078,6 +1095,14 @@ class QwenBrowserTransport:
                     verification_reason="waf",
                     verification_action="browser_captcha",
                 )
+            # An explicit model outside the static lineup is passed upstream as
+            # requested (cold start cannot know the account list yet). Now that
+            # the page is warm, one best-effort discovery call can reject a name
+            # the account does not expose before a chat is created.
+            if model not in MODELS:
+                known = await self.list_models()
+                if known and model not in known:
+                    raise _model_not_found_error(model)
             auth = await self._auth_async()
             token = await self._token()
             headers = self._headers(token, auth)
@@ -1168,6 +1193,12 @@ class QwenBrowserTransport:
             return completion
         finally:
             if not committed:
+                # A chat created before the failed start would otherwise leak
+                # server-side; delete it while the slot is still ours, bounded
+                # so a wedged page cannot hang the error path. No chat id means
+                # ``_create_chat`` itself failed, so there is nothing to delete.
+                if chat_id is not None:
+                    await self._bounded_cleanup(self._delete_chat(chat_id, headers), "chat delete")
                 self._queue = None
                 self._active_id = None
                 if request_id is not None:
@@ -1415,7 +1446,15 @@ class QwenService:
             await task
 
     def _model(self, payload: dict[str, Any]) -> str:
-        return normalize_model(str(payload.get("model") or DEFAULT_MODEL), known=self._models)
+        # ``strict`` preserves an explicit account-only model on a cold start;
+        # before discovery ``self._models`` is None, so the non-strict mode would
+        # silently replace it with DEFAULT_MODEL. The transport validates the
+        # name against the account list once the browser page is warm.
+        return normalize_model(
+            str(payload.get("model") or DEFAULT_MODEL),
+            known=self._models,
+            strict=True,
+        )
 
     async def open_stream(self, payload: dict[str, Any]) -> QwenCompletion:
         model = self._model(payload)
