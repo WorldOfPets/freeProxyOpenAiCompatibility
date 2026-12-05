@@ -144,7 +144,7 @@ def _json_stdout(completed: subprocess.CompletedProcess[bytes]) -> object:
 
 
 class _RecordingStream:
-    def __init__(self, encoding: str, errors: str = "strict") -> None:
+    def __init__(self, encoding: str, errors: str | None = "strict") -> None:
         self.encoding = encoding
         self.errors = errors
         self.reconfigured = False
@@ -247,8 +247,11 @@ def test_make_output_robust_escapes_on_cp1252_stderr(
     assert "Привет" not in written
 
 
-@pytest.mark.parametrize("errors", ["ignore", "backslashreplace", "surrogateescape"])
-def test_make_output_robust_leaves_tolerant_streams_alone(
+@pytest.mark.parametrize(
+    "errors",
+    ["replace", "backslashreplace", "ignore", "xmlcharrefreplace", "namereplace", "Replace"],
+)
+def test_make_output_robust_leaves_safe_streams_alone(
     errors: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -263,6 +266,59 @@ def test_make_output_robust_leaves_tolerant_streams_alone(
     assert stderr.errors == errors
     assert stdout.reconfigured is False
     assert stderr.reconfigured is False
+
+
+@pytest.mark.parametrize("errors", ["surrogateescape", "surrogatepass", None, "custom"])
+def test_make_output_robust_guards_unsafe_streams(
+    errors: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout = _RecordingStream("cp1252", errors=errors)
+    stderr = _RecordingStream("cp1252", errors=errors)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    make_output_robust()
+
+    assert stdout.errors == "replace"
+    assert stderr.errors == "backslashreplace"
+    assert stdout.reconfigured is True
+    assert stderr.reconfigured is True
+
+
+def test_make_output_robust_replaces_surrogateescape_cp1252_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout, raw = _text_stream("cp1252", errors="surrogateescape")
+    stderr = _RecordingStream("utf-8")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    make_output_robust()
+    stdout.write("Привет")
+    stdout.flush()
+
+    assert stdout.errors == "replace"
+    written = raw.getvalue().decode("cp1252")
+    assert written == "?" * len("Привет")
+
+
+def test_make_output_robust_escapes_surrogateescape_cp1252_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdout = _RecordingStream("utf-8")
+    stderr, raw = _text_stream("cp1252", errors="surrogateescape")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    make_output_robust()
+    stderr.write("Привет")
+    stderr.flush()
+
+    assert stderr.errors == "backslashreplace"
+    written = raw.getvalue().decode("cp1252")
+    expected = "".join(f"\\u{ord(char):04x}" for char in "Привет")
+    assert written == expected
 
 
 def test_make_output_robust_swallows_reconfigure_type_error(

@@ -4,6 +4,9 @@ Legacy Windows consoles and redirected streams may use a code page such as
 cp1252 that cannot represent Cyrillic or other non-ASCII text. Writing such
 text with ``print`` raises :class:`UnicodeEncodeError`, so CLI entry points
 make their streams tolerant first and keep JSON output ASCII-only.
+
+Only error handlers that can encode any character without raising are left
+alone; every other handler, including ``surrogateescape``, gets the fallback.
 """
 
 from __future__ import annotations
@@ -13,6 +16,10 @@ import contextlib
 import json
 import sys
 from typing import Any
+
+_SAFE_ERROR_HANDLERS = frozenset(
+    {"replace", "backslashreplace", "ignore", "xmlcharrefreplace", "namereplace"}
+)
 
 
 def _is_utf_encoding(encoding: str) -> bool:
@@ -25,15 +32,24 @@ def _is_utf_encoding(encoding: str) -> bool:
     return name.startswith("utf-")
 
 
+def _is_safe_error_handler(errors: object) -> bool:
+    """True only for handlers that never raise on an unencodable character."""
+
+    return isinstance(errors, str) and errors.lower() in _SAFE_ERROR_HANDLERS
+
+
 def make_output_robust() -> None:
     """Make non-UTF streams tolerate characters their codec cannot encode.
 
     UTF streams are left completely untouched. For every other declared
     encoding, unrepresentable characters degrade instead of aborting the
     command: ``?`` on stdout (human-readable output) and a ``\\uXXXX`` escape on
-    stderr (diagnostics keep the original code points). Streams whose ``errors``
-    is not ``"strict"`` are already tolerant and are skipped, as are streams
-    without an encoding or without a callable ``reconfigure``.
+    stderr (diagnostics keep the original code points). Only the known-safe
+    handlers (``replace``, ``backslashreplace``, ``ignore``,
+    ``xmlcharrefreplace`` and ``namereplace``, case-insensitive) are left alone;
+    every other handler, including ``surrogateescape``, still raises on
+    characters outside its repertoire and gets the fallback. Streams without an
+    encoding or without a callable ``reconfigure`` are skipped.
     """
 
     for stream, fallback in ((sys.stdout, "replace"), (sys.stderr, "backslashreplace")):
@@ -42,7 +58,7 @@ def make_output_robust() -> None:
             continue
         if _is_utf_encoding(encoding):
             continue
-        if getattr(stream, "errors", None) != "strict":
+        if _is_safe_error_handler(getattr(stream, "errors", None)):
             continue
         reconfigure = getattr(stream, "reconfigure", None)
         if not callable(reconfigure):
