@@ -251,8 +251,9 @@ def normalize_model(
 
     ``known`` extends the static list with the account's discovered models.
     Unknown names fall back to ``DEFAULT_MODEL`` unless ``strict`` is set; the
-    strict mode is used on a cold start, before discovery, so an explicit
-    account-only model is passed upstream instead of being silently replaced.
+    strict mode is used by the service for explicit model names (including a
+    cold start before discovery), so an account-only model is passed upstream
+    instead of being silently replaced.
     The backend then reports ``model_not_found`` when the account list does not
     contain it. Aliases always resolve first, and empty/missing input stays on
     ``DEFAULT_MODEL`` in both modes.
@@ -1193,18 +1194,28 @@ class QwenBrowserTransport:
             return completion
         finally:
             if not committed:
-                # A chat created before the failed start would otherwise leak
-                # server-side; delete it while the slot is still ours, bounded
-                # so a wedged page cannot hang the error path. No chat id means
-                # ``_create_chat`` itself failed, so there is nothing to delete.
-                if chat_id is not None:
-                    await self._bounded_cleanup(self._delete_chat(chat_id, headers), "chat delete")
-                self._queue = None
-                self._active_id = None
-                if request_id is not None:
-                    await self._drop_response_handle(request_id)
-                if self._request_lock.locked():
-                    self._request_lock.release()
+                try:
+                    # A chat created before the failed start would otherwise
+                    # leak server-side; delete it while the slot is still ours,
+                    # bounded so a wedged page cannot hang the error path. No
+                    # chat id means ``_create_chat`` itself failed, so there is
+                    # nothing to delete.
+                    if chat_id is not None:
+                        await self._bounded_cleanup(
+                            self._delete_chat(chat_id, headers), "chat delete"
+                        )
+                finally:
+                    # A second cancellation can land inside the bounded delete
+                    # (CancelledError is BaseException, not Exception). Always
+                    # clear state and release the slot before awaiting the
+                    # response-handle cleanup, so a cancelled request cannot
+                    # leave the transport locked.
+                    self._queue = None
+                    self._active_id = None
+                    if self._request_lock.locked():
+                        self._request_lock.release()
+                    if request_id is not None:
+                        await self._drop_response_handle(request_id)
 
     async def _read_stream(self, page: Any, request_id: str) -> None:
         """Drain the in-page SSE body.

@@ -758,6 +758,51 @@ async def test_open_completion_maps_start_failures_and_resets_state(
     assert transport._active_id is None
 
 
+async def test_open_completion_create_failure_skips_delete_and_releases_lock(tmp_path, monkeypatch):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    deletes: list[tuple[str, str | None]] = []
+    _patch_open_completion(monkeypatch, transport, deletes=deletes)
+
+    async def create_failed(model: str, headers: dict[str, str], title: str) -> str:
+        raise NativeError(502, "create rejected", "upstream_error")
+
+    monkeypatch.setattr(transport, "_create_chat", create_failed)
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hi", "qwen3.7-max", [])
+
+    assert (info.value.status_code, info.value.code) == (502, "upstream_error")
+    # No chat id was produced, so there is nothing to delete.
+    assert deletes == []
+    assert transport._request_lock.locked() is False
+    assert transport._queue is None
+    assert transport._active_id is None
+
+
+async def test_open_completion_cancelled_cleanup_still_releases_lock(tmp_path, monkeypatch):
+    transport = QwenBrowserTransport(tmp_path / "tokens.json")
+    transport._page = FakePage(  # type: ignore[assignment]
+        [{"status": 500, "errorText": "boom"}]
+    )
+    _patch_open_completion(monkeypatch, transport)
+    deletes: list[tuple[str, str | None]] = []
+
+    async def cancelled_delete(chat_id: str, headers: dict[str, str]) -> None:
+        deletes.append((chat_id, headers.get("Authorization")))
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(transport, "_delete_chat", cancelled_delete)
+
+    with pytest.raises(asyncio.CancelledError):
+        await transport.open_completion("hi", "qwen3.7-max", [])
+
+    assert deletes == [("chat-1", "Bearer qwen-token")]
+    # The delete was cancelled, but the slot and request state must be gone.
+    assert transport._request_lock.locked() is False
+    assert transport._queue is None
+    assert transport._active_id is None
+
+
 async def test_open_completion_success_and_aclose_release_lock(tmp_path, monkeypatch):
     transport = QwenBrowserTransport(tmp_path / "tokens.json")
     transport._page = FakePage(  # type: ignore[assignment]
