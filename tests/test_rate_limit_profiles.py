@@ -17,6 +17,8 @@ from freeproxy.metrics import Metrics
 from freeproxy.profiles import (
     MAX_CLIENT_CONCURRENCY,
     MAX_GLOBAL_CONCURRENCY,
+    SAFE_ANONYMOUS_DAILY,
+    SAFE_CLIENT_DAILY,
     SAFE_CLIENT_RPM,
     SAFE_GLOBAL_RPM,
     SAFE_PROVIDER_RPM,
@@ -42,7 +44,8 @@ class FakeClock:
         self.now += delay
 
 
-def test_default_profile_is_balanced() -> None:
+def test_default_profile_is_balanced(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FP_RATE_LIMIT_PROFILE", raising=False)
     settings = Settings(_env_file=None, api_keys="k" * 32)
     assert settings.rate_limit_profile is RateLimitProfile.BALANCED
     policy = build_client_policy(settings)
@@ -77,6 +80,10 @@ def test_safe_client_policy_is_conservative() -> None:
     policy = build_client_policy(settings)
     assert policy.profile is RateLimitProfile.SAFE
     assert policy.client_rpm == min(settings.client_rpm, SAFE_CLIENT_RPM)
+    assert policy.daily_requests == min(settings.client_daily_requests, SAFE_CLIENT_DAILY)
+    assert policy.anonymous_daily_requests == min(
+        settings.anonymous_daily_requests, SAFE_ANONYMOUS_DAILY
+    )
     assert policy.global_rpm == min(settings.global_rpm, SAFE_GLOBAL_RPM)
     assert policy.max_concurrency == 1
     assert policy.global_max_concurrency == 1
@@ -477,6 +484,47 @@ async def test_safe_provider_concurrency_is_one() -> None:
     first.release()
     second = await asyncio.wait_for(second_task, timeout=1)
     second.release()
+
+
+@pytest.mark.asyncio
+async def test_provider_acquire_cancellation_releases_permit() -> None:
+    class BlockingPacer:
+        min_interval_seconds = (3.0, 8.0)
+        jitter_seconds = (0.5, 2.0)
+
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+
+        async def wait(self) -> None:
+            self.started.set()
+            await asyncio.Event().wait()
+
+    pacer = BlockingPacer()
+    provider = make_provider(
+        "glm",
+        base_url="http://glm.test/v1",
+        prefix="glm",
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        auth_mode="none",
+        max_rpm=100,
+        max_concurrency=2,
+    )
+    runtime = ProviderRuntime(
+        provider,
+        cast(Any, object()),
+        Metrics(started_at=0.0),
+        pacer=cast(Any, pacer),
+    )
+    task = asyncio.create_task(runtime.acquire())
+    await asyncio.wait_for(pacer.started.wait(), timeout=1)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert runtime.active_requests == 0
+    assert runtime._semaphore._value == 2  # noqa: SLF001 - permit released
 
 
 def test_client_limiter_concurrency_is_pending_while_active() -> None:
