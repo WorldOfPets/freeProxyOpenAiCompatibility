@@ -615,16 +615,31 @@ class FakeBrowserTransport:
         self.aborted: list[str] = []
         self.finished: list[str] = []
         self.invalidated: list[str] = []
+        self.events: list[tuple[str, bool, bool, str | None]] = []
+        self._page: Any | None = object()
+        self._active_id: str | None = "request-1"
+        self._request_lock = asyncio.Lock()
 
     async def abort_request(self, request_id: str, task: asyncio.Task[Any]) -> None:
+        self.events.append(
+            ("abort", self._page is None, self._request_lock.locked(), self._active_id)
+        )
         self.aborted.append(request_id)
         if not task.done():
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await asyncio.wait_for(task, timeout=self._cleanup_timeout_seconds)
+        if self._active_id == request_id:
+            self._active_id = None
+            if self._request_lock.locked():
+                self._request_lock.release()
 
     async def _invalidate_browser_after_proxy_failure(self, reason: str) -> None:
+        self.events.append(
+            ("invalidate", self._page is None, self._request_lock.locked(), self._active_id)
+        )
         self.invalidated.append(reason)
+        self._page = None
 
     async def finish_request(self, request_id: str) -> None:
         self.finished.append(request_id)
@@ -694,6 +709,30 @@ async def test_arena_completion_idle_timeout_aborts_request():
     assert transport.aborted == ["request-1"]
     assert transport.invalidated == ["stream stalled"]
     await completion.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_completion_idle_timeout_invalidates_browser_before_abort():
+    """The page is dropped while the stalled request still owns the slot."""
+    transport = FakeBrowserTransport()
+    await transport._request_lock.acquire()
+    blocker = asyncio.Event()
+
+    task = asyncio.create_task(blocker.wait())
+    completion = _completion(transport, task, asyncio.Queue(), idle_seconds=0.01)
+
+    with pytest.raises(NativeError) as exc_info:
+        await asyncio.wait_for(completion._next(), timeout=2)
+
+    assert exc_info.value.code == "upstream_unavailable"
+    assert transport.events == [
+        # Invalidate runs first with the lock held and the slot still owned;
+        # by the time abort runs the page is already gone.
+        ("invalidate", False, True, "request-1"),
+        ("abort", True, True, "request-1"),
+    ]
+    assert transport._active_id is None
+    assert transport._request_lock.locked() is False
 
 
 @pytest.mark.asyncio
@@ -1167,4 +1206,58 @@ async def test_arena_stream_idle_timeout_invalidates_browser_and_reselects_proxy
     assert transport._proxy_index == 5
     assert chromium.launch_count == 2
     assert selections == []
+    await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_queued_request_never_reuses_stalled_page(tmp_path, monkeypatch):
+    failures: list[tuple[int, str]] = []
+    selections = [4, 5]
+    browsers: list[FakeBrowser] = []
+    chromium = FakeChromium()
+
+    def browser_factory() -> FakeBrowser:
+        browser = FakeBrowser(evaluate_handler=_arena_stalling_stream_handler())
+        browsers.append(browser)
+        return browser
+
+    chromium.browser_factory = browser_factory
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(
+        _store(tmp_path),
+        timeout_ms=20,
+        proxy_provider=lambda: (selections.pop(0), dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    first = await transport.open_completion("hello", "model-uuid")
+    stalled_page = transport._page
+
+    # Queued while the stalled completion still owns the request lock.
+    queued = asyncio.create_task(transport.open_completion("again", "model-uuid"))
+    await asyncio.sleep(0.01)
+    assert queued.done() is False
+
+    async def collect() -> None:
+        async for _ in first.deltas():
+            pass
+
+    with pytest.raises(NativeError) as info:
+        await asyncio.wait_for(collect(), timeout=2)
+    assert info.value.code == "upstream_unavailable"
+    assert "stalled" in info.value.message
+    assert failures == [(4, "stream stalled")]
+
+    second = await asyncio.wait_for(queued, timeout=2)
+
+    assert browsers[0].close_count == 1
+    assert transport._page is not None
+    assert transport._page is not stalled_page
+    assert transport._page is browsers[1].contexts[0].pages[0]
+    assert transport._proxy_index == 5
+    assert chromium.launch_count == 2
+    assert selections == []
+
+    await second.aclose()
+    await first.aclose()
     await transport.aclose()

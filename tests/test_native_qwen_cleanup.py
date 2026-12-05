@@ -739,3 +739,63 @@ async def test_qwen_stream_idle_timeout_invalidates_browser_and_reselects_proxy(
     assert chromium.launch_count == 2
     assert selections == []
     await transport.aclose()
+
+
+async def test_qwen_queued_request_never_reuses_stalled_page(tmp_path, monkeypatch):
+    """A request queued behind a stalled stream starts a fresh browser.
+
+    The stalled completion must invalidate the page before it releases the
+    request lock; otherwise the queued request can observe and reuse the old
+    page while it is being closed.
+    """
+    failures: list[tuple[int, str]] = []
+    selections = [2, 3]
+    browsers: list[FakeBrowser] = []
+    chromium = FakeChromium()
+
+    def browser_factory() -> FakeBrowser:
+        browser = FakeBrowser(evaluate_handler=_qwen_stalling_stream_handler())
+        browsers.append(browser)
+        return browser
+
+    chromium.browser_factory = browser_factory
+    install_playwright(monkeypatch, chromium)
+    transport = QwenBrowserTransport(
+        tmp_path / "tokens.json",
+        timeout_ms=20,
+        proxy_provider=lambda: (selections.pop(0), dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    first = await transport.open_completion("hello", "qwen3.7-max", [])
+    stalled_page = transport._page
+
+    # This request passes ``_ensure_started`` while the page is still open and
+    # then blocks on the request lock held by the stalled completion.
+    queued = asyncio.create_task(transport.open_completion("again", "qwen3.7-max", []))
+    await asyncio.sleep(0.01)
+    assert queued.done() is False
+
+    async def collect() -> None:
+        async for _ in first.deltas():
+            pass
+
+    with pytest.raises(NativeError) as info:
+        await asyncio.wait_for(collect(), timeout=2)
+    assert info.value.code == "upstream_unavailable"
+    assert "stream stalled" in info.value.message
+    assert failures == [(2, "stream stalled")]
+
+    second = await asyncio.wait_for(queued, timeout=2)
+
+    assert browsers[0].close_count == 1
+    assert transport._page is not None
+    assert transport._page is not stalled_page
+    assert transport._page is browsers[1].contexts[0].pages[0]
+    assert transport._proxy_index == 3
+    assert chromium.launch_count == 2
+    assert selections == []
+
+    await second.aclose()
+    await first.aclose()
+    await transport.aclose()

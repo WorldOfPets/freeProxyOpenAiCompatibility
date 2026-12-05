@@ -76,6 +76,19 @@ class TrackingBodyStream(httpx.AsyncByteStream):
         self.closed += 1
 
 
+class FailingCloseBodyStream(httpx.AsyncByteStream):
+    def __init__(self, exc: Exception | None = None) -> None:
+        self.exc = exc or httpx.ReadError("close failed")
+        self.closed = 0
+
+    async def __aiter__(self):
+        yield b"body"
+
+    async def aclose(self) -> None:
+        self.closed += 1
+        raise self.exc
+
+
 async def _ok_handler(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, content=b"ok", request=request)
 
@@ -572,6 +585,41 @@ async def test_body_stream_aclose_without_reading_is_safe() -> None:
     snapshot = pool.snapshot()[0]
     assert snapshot["failures"] == 0
     assert snapshot["last_error"] is None
+
+
+async def test_body_stream_aclose_failure_is_recorded_without_raising() -> None:
+    stream = FailingCloseBodyStream()
+
+    async def streaming_body(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=stream, request=request)
+
+    fake = FakeTransport(streaming_body)
+    pool = _pool(
+        "http://a.example:8080",
+        transport_factory=lambda endpoint: fake,
+        failure_threshold=1,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://upstream.test/v1/chat")
+    )
+
+    # Cleanup paths must not see a 500 just because closing a dead proxy
+    # connection failed after the body/headers were handled.
+    await response.aclose()
+
+    assert stream.closed == 1
+    snapshot = pool.snapshot()[0]
+    assert snapshot["healthy"] is False
+    assert snapshot["failures"] == 1
+    assert snapshot["last_error"] == "read error"
+
+    # A repeated close is swallowed and does not count the failure twice.
+    await response.stream.aclose()
+    assert stream.closed == 2
+    assert pool.snapshot()[0]["failures"] == 1
 
 
 async def test_streaming_request_body_is_not_replayed() -> None:

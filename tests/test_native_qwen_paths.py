@@ -69,6 +69,34 @@ class RecordingTransport:
         self.finished.append((request_id, chat_id))
 
 
+class OrderingTransport(RecordingTransport):
+    """Fake transport that records state at each stalled-stream teardown step."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._page: Any | None = object()
+        self._active_id: str | None = "req-1"
+        self._request_lock = asyncio.Lock()
+        self.events: list[tuple[str, bool, bool, str | None]] = []
+
+    async def abort_request(self, request_id: str, task: asyncio.Task[Any]) -> None:
+        self.events.append(
+            ("abort", self._page is None, self._request_lock.locked(), self._active_id)
+        )
+        await super().abort_request(request_id, task)
+        if self._active_id == request_id:
+            self._active_id = None
+            if self._request_lock.locked():
+                self._request_lock.release()
+
+    async def _invalidate_browser_after_proxy_failure(self, reason: str) -> None:
+        self.events.append(
+            ("invalidate", self._page is None, self._request_lock.locked(), self._active_id)
+        )
+        await super()._invalidate_browser_after_proxy_failure(reason)
+        self._page = None
+
+
 class FakePage:
     """Minimal page double: results are returned by successive evaluate calls."""
 
@@ -420,6 +448,40 @@ async def test_completion_idle_timeout_fires_when_no_events_arrive():
     assert elapsed >= IDLE_SECONDS * 0.8
     assert transport.aborted == ["req-1"]
     assert transport.invalidated == ["stream stalled"]
+    assert task.cancelled() is True
+
+
+async def test_completion_idle_timeout_invalidates_browser_before_abort():
+    """The page is dropped while the stalled request still owns the slot.
+
+    ``abort_request`` releases ``_request_lock``; invalidating afterwards
+    would let a queued request pick up the page that is about to close.
+    """
+    transport = OrderingTransport()
+    await transport._request_lock.acquire()
+    task = _pending_task()
+    completion = QwenBrowserCompletion(
+        transport,
+        task,
+        asyncio.Queue(),
+        "req-1",
+        "chat-1",
+        QwenStreamParser(),
+        idle_seconds=IDLE_SECONDS,
+    )
+
+    with pytest.raises(NativeError) as info:
+        await asyncio.wait_for(completion._next(), timeout=2)
+
+    assert info.value.code == "upstream_unavailable"
+    assert transport.events == [
+        # The lock is still held and the active id is unchanged when the
+        # browser is invalidated; the page is dropped before abort runs.
+        ("invalidate", False, True, "req-1"),
+        ("abort", True, True, "req-1"),
+    ]
+    assert transport._active_id is None
+    assert transport._request_lock.locked() is False
     assert task.cancelled() is True
 
 
@@ -914,9 +976,12 @@ async def test_stream_idle_timeout_aborts_reader_and_aclose_is_idempotent(tmp_pa
     assert transport._request_lock.locked() is False
     assert transport._queue is None
     assert transport._active_id is None
-    assert any(
+    # The stalled page is invalidated wholesale before the lock is released,
+    # so abort must not touch it again (no in-page handle cleanup).
+    assert transport._page is None
+    assert not any(
         "delete responses[id]" in script and "getReader" not in script for script in page.calls
-    )
+    ), page.calls
 
     await completion.aclose()
     await completion.aclose()

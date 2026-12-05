@@ -426,12 +426,19 @@ class QwenBrowserCompletion:
         self._aborted = False
 
     async def _abort_stalled(self) -> None:
-        """Cancel the reader, drop the in-page handle and release the lock."""
+        """Drop the dead browser, then cancel the reader and release the lock.
+
+        Invalidation must happen while this request still owns the slot:
+        ``abort_request`` releases ``_request_lock``, and a request queued
+        behind it must never see the page that is about to be closed.  By the
+        time the lock is released ``_page`` is already ``None``, so
+        ``_drop_response_handle`` is a no-op and the reader is cancelled.
+        """
         self._aborted = True
-        await self.transport.abort_request(self.request_id, self.task)
         # The page may still be alive but its proxy path is not: reuse would
         # pin every later request to a dead browser.
         await self.transport._invalidate_browser_after_proxy_failure("stream stalled")
+        await self.transport.abort_request(self.request_id, self.task)
 
     async def _next(self) -> dict[str, Any]:
         getter = asyncio.create_task(self.queue.get())

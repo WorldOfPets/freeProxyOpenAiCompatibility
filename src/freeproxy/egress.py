@@ -655,8 +655,10 @@ class _ProxyBodyStream(httpx.AsyncByteStream):
     A proxy can return ``200 OK`` and then stall or drop the connection while
     the body is streamed.  Such failures still mean the endpoint is unhealthy,
     but the request must never be replayed: upstream may already have processed
-    it.  The wrapper only records the first failure and re-raises the original
-    exception so callers keep their existing error handling.
+    it.  The wrapper records only the first failure.  Iteration keeps
+    re-raising the original error; ``aclose`` only records it, because a
+    failure while releasing an already-finished exchange must not mask the
+    caller's own result during cleanup.
     """
 
     def __init__(
@@ -688,8 +690,10 @@ class _ProxyBodyStream(httpx.AsyncByteStream):
         try:
             await self._stream.aclose()
         except _BODY_FAILURE_EXCEPTIONS as exc:
+            # Cleanup paths (native providers, client disconnects) must not
+            # turn a failed close into a second 500; the proxy is already
+            # marked unhealthy and the duplicate is filtered by ``_failed``.
             self._record_failure(exc)
-            raise
 
 
 class ProxyPoolTransport(httpx.AsyncBaseTransport):

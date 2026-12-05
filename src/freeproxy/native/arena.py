@@ -354,10 +354,13 @@ class ArenaBrowserCompletion:
                 with contextlib.suppress(asyncio.CancelledError):
                     await getter
                 self._aborted = True
-                await self.transport.abort_request(self.request_id, self.task)
-                # Reusing the still-open page would pin later requests to a
-                # browser whose proxy path just stalled.
+                # Invalidate before abort_request releases the request lock:
+                # a queued request must never observe the page that is about
+                # to be closed.  The active id is unchanged here, so
+                # abort_request still owns the slot, cancels the reader and
+                # releases the lock last.
                 await self.transport._invalidate_browser_after_proxy_failure("stream stalled")
+                await self.transport.abort_request(self.request_id, self.task)
                 raise NativeError(
                     503,
                     "Arena stream stalled (timeout waiting for the next chunk)",
