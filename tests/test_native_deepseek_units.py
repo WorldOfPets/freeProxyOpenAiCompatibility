@@ -10,14 +10,13 @@ import httpx
 import pytest
 
 from freeproxy.auth.store import TokenStore
+from freeproxy.native.common import looks_like_tool_markup, parse_tool_call
 from freeproxy.native.deepseek import (
     MODEL_CONFIGS,
     DeepSeekStreamParser,
     _retry_after,
     create_deepseek_app,
     format_prompt,
-    looks_like_tool_markup,
-    parse_tool_call,
 )
 from freeproxy.native.pow import PowSolver
 
