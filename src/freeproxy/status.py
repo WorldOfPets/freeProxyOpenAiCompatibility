@@ -29,7 +29,7 @@ from .config import (
     Settings,
     is_placeholder_key,
     load_proxy_config,
-    resolve_auth_store_path,
+    resolve_auth_store_path_layers,
     resolve_giga_env,
 )
 
@@ -492,11 +492,15 @@ def _aliases_payload(config: ProxyConfig | None) -> list[dict[str, Any]]:
 def _auth_payload(
     cwd: Path,
     settings: Settings | None,
-    raw: dict[str, str],
     process_env: dict[str, str],
     file_values: dict[str, str],
 ) -> dict[str, Any]:
-    store_path = settings.auth_store_path if settings is not None else resolve_auth_store_path(raw)
+    if settings is not None:
+        store_path = settings.auth_store_path
+    else:
+        # Settings validation failed, but the store path still needs the same
+        # layer precedence: process env over .env, canonical alias first.
+        store_path = resolve_auth_store_path_layers(file_values, process_env)
     store = TokenStore(_resolve_path(cwd, store_path))
     providers: dict[str, dict[str, Any]] = {}
     error: str | None = None
@@ -630,7 +634,7 @@ def collect(
         "aliases": _aliases_payload(config),
         "default_alias": default_alias,
         "limits": limits,
-        "auth": _auth_payload(root, settings, raw, process_env, file_values),
+        "auth": _auth_payload(root, settings, process_env, file_values),
         "config": {
             "providers_file": str(providers_file),
             "error": config_error,

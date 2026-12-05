@@ -11,12 +11,13 @@ import io
 import os
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 from freeproxy.auth.store import TokenStore
 from freeproxy.check import CheckReport, CheckResult
-from freeproxy.config import Settings
+from freeproxy.config import DEFAULT_AUTH_STORE_PATH, Settings
 from freeproxy.doctor import ERROR, OK, Finding
 from freeproxy.initializer import (
     checks,
@@ -356,6 +357,80 @@ def test_provider_statuses_giga_from_env(tmp_path: Path) -> None:
     assert statuses["giga"].configured
 
 
+def _write_token_store(path: Path, provider: str = "deepseek") -> None:
+    TokenStore(path).save({"providers": {provider: {"token": "t" * 30, "updated_at": 1}}})
+
+
+def _settings_store(cwd: Path) -> Path:
+    settings = Settings(api_keys="k" * 32, _env_file=cwd / ".env")
+    return cwd / settings.auth_store_path
+
+
+def test_store_path_raw_fallback_without_env_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, raw = _store(tmp_path)
+    monkeypatch.delenv("FP_AUTH_STORE", raising=False)
+    assert providers.store_path(tmp_path, raw) == path
+
+
+def test_provider_statuses_blank_dotenv_canonical_uses_process_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "legacy-env.json")
+    expected = tmp_path / "legacy-env.json"
+    _write_token_store(expected)
+
+    assert providers.store_path(tmp_path, {}) == expected == _settings_store(tmp_path)
+    statuses = {item.name: item for item in providers.provider_statuses(tmp_path, {})}
+    assert statuses["deepseek"].configured
+    state = recovery.detect_installation(tmp_path, {}, include_network=False)
+    assert state.auth_store_present
+    assert "deepseek" in state.providers
+
+
+def test_provider_statuses_dotenv_canonical_defers_to_process_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=dotenv-canonical.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "env-legacy.json")
+    expected = tmp_path / "env-legacy.json"
+    _write_token_store(expected)
+
+    assert providers.store_path(tmp_path, {}) == expected == _settings_store(tmp_path)
+    statuses = {item.name: item for item in providers.provider_statuses(tmp_path, {})}
+    assert statuses["deepseek"].configured
+
+
+def test_provider_statuses_blank_process_legacy_stops_dotenv_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=dotenv-canonical.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "")
+    expected = tmp_path / DEFAULT_AUTH_STORE_PATH
+    _write_token_store(expected)
+
+    assert providers.store_path(tmp_path, {}) == expected == _settings_store(tmp_path)
+    statuses = {item.name: item for item in providers.provider_statuses(tmp_path, {})}
+    assert statuses["deepseek"].configured
+    state = recovery.detect_installation(tmp_path, {}, include_network=False)
+    assert state.auth_store_present
+    assert "deepseek" in state.providers
+
+
+def test_provider_statuses_reads_lowercase_legacy_dotenv_key(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").write_text("fp_auth_store=dotenv-legacy.json\n", encoding="utf-8")
+    expected = tmp_path / "dotenv-legacy.json"
+    _write_token_store(expected)
+
+    assert providers.store_path(tmp_path, {}) == expected == _settings_store(tmp_path)
+    statuses = {item.name: item for item in providers.provider_statuses(tmp_path, {})}
+    assert statuses["deepseek"].configured
+
+
 def test_run_auth_login_delegates_and_places_store_first(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[list[str]] = []
 
@@ -542,6 +617,75 @@ def test_launch_child_env_excludes_dotenv_alias(
 
     assert raw["FP_GIGA_AUTH_KEY"] == "alias-only-key"
     assert "FP_GIGA_AUTH_KEY" not in captured["env"]
+
+
+def _capture_child_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw: dict[str, str]
+) -> dict[str, str]:
+    """Run the launch path and return the env passed to ``up.start_gateway``."""
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
+    monkeypatch.setattr(launch, "_port_free", lambda host, port: True)
+    monkeypatch.setattr(launch, "_wait_for_health", lambda client, origin, timeout: True)
+    captured: dict[str, object] = {}
+
+    def fake_start_gateway(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(launch.up, "start_gateway", fake_start_gateway)
+    monkeypatch.setattr(launch.up, "log_path", lambda: tmp_path / "gateway.log")
+    monkeypatch.setattr(launch.up, "pid_path", lambda: tmp_path / "gateway.pid")
+    launch.start_or_reuse_gateway(cwd=tmp_path, raw=raw)
+    env = captured["env"]
+    assert isinstance(env, dict)
+    return env
+
+
+def test_launch_child_env_is_process_env_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text("FP_AUTH_STORE_PATH=dotenv.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "process.json")
+    # `merged_env` flattens `.env` over the process env; the launch path must not
+    # forward that flattened mapping to the child.
+    raw = {"FP_AUTH_STORE_PATH": "dotenv.json", "FP_AUTH_STORE": "process.json"}
+
+    env = _capture_child_env(monkeypatch, tmp_path, raw)
+
+    assert env["FP_AUTH_STORE"] == "process.json"
+    assert "FP_AUTH_STORE_PATH" not in env
+
+
+@pytest.mark.parametrize(
+    "dotenv_line",
+    [
+        "FP_AUTH_STORE_PATH=dotenv.json\n",
+        "FP_AUTH_STORE_PATH=\n",
+    ],
+)
+def test_launch_child_env_preserves_store_precedence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dotenv_line: str
+) -> None:
+    """The child must resolve the auth store exactly like the parent wizard.
+
+    `up._run` (and thus `freeproxy-up`) spawns with `os.environ.copy()`, so the
+    child's Settings sees the process env plus `cwd/.env`. Modelling the child
+    with the captured env proves init matches that source precedence and would
+    fail if `.env` were flattened into the child env again.
+    """
+    (tmp_path / ".env").write_text(dotenv_line, encoding="utf-8")
+    monkeypatch.setenv("FP_AUTH_STORE", "process.json")
+    dotenv_value = dotenv_line.split("=", 1)[1].strip()
+    raw = {"FP_AUTH_STORE_PATH": dotenv_value, "FP_AUTH_STORE": "process.json"}
+
+    child_env = _capture_child_env(monkeypatch, tmp_path, raw)
+
+    assert child_env["FP_AUTH_STORE"] == "process.json"
+
+    parent_store = providers.store_path(tmp_path, {})
+    with mock.patch.dict(os.environ, child_env, clear=True):
+        child_store = _settings_store(tmp_path)
+    assert parent_store == child_store == tmp_path / "process.json"
 
 
 def test_launch_timeout_stops_spawned(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

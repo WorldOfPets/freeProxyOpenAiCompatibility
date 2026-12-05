@@ -19,7 +19,7 @@ import httpx
 from .clients import client_choices
 from .envfile import EnvState, inspect_env
 from .launch import gateway_origin
-from .providers import configured_providers, provider_statuses
+from .providers import configured_providers, provider_statuses, store_path
 
 # Menu entries shown in recovery mode: (key, label, description).
 MENU_ITEMS: tuple[tuple[str, str, str], ...] = (
@@ -95,10 +95,7 @@ def detect_installation(
     )
     clients = [client.name for client in client_choices() if client.configured]
 
-    from ..config import resolve_auth_store_path
-
-    store = resolve_auth_store_path(values)
-    store_path = store if store.is_absolute() else cwd / store
+    resolved_store = store_path(cwd, values)
 
     issues: list[str] = []
     if not env_state.has_client_key:
@@ -112,7 +109,7 @@ def detect_installation(
         providers=providers,
         clients=clients,
         gateway_healthy=gateway_healthy,
-        auth_store_present=store_path.is_file(),
+        auth_store_present=resolved_store.is_file(),
         issues=issues,
     )
 

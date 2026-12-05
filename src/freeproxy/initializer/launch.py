@@ -121,10 +121,9 @@ def start_or_reuse_gateway(
 
         log_file = up.log_path()
         try:
-            # Start from the real process environment only: the gateway reads
-            # ``.env`` itself from *cwd*. Copying the merged mapping here would
-            # pass blank ``.env`` values (for example ``GIGA_AUTH_KEY=``) as
-            # authoritative variables and hide a configured alias.
+            # Spawn with the process env only: the child must read `.env` itself
+            # so source precedence matches a direct start, and blank `.env`
+            # values must not become authoritative process variables.
             process = up.start_gateway(
                 cwd=cwd,
                 env=os.environ.copy(),

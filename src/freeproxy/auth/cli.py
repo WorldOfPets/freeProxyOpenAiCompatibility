@@ -395,8 +395,11 @@ async def _run_login(args: argparse.Namespace, paths: AuthPaths, store: TokenSto
 def _run(args: argparse.Namespace) -> int:
     try:
         paths = _paths(args)
-    except (OSError, UnicodeDecodeError) as exc:
-        print(f"ERROR: cannot read .env: {_describe_read_error(exc)}", file=sys.stderr)
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        if isinstance(exc, (OSError, UnicodeDecodeError)):
+            print(f"ERROR: cannot read .env: {_describe_read_error(exc)}", file=sys.stderr)
+        else:
+            print(f"ERROR: cannot resolve auth paths: {exc}", file=sys.stderr)
         return 1
     store = TokenStore(paths.store)
 

@@ -35,7 +35,7 @@ from .config import (
     is_placeholder_key,
     load_proxy_config,
     parse_env_bool,
-    resolve_auth_store_path,
+    resolve_auth_store_path_layers,
     resolve_giga_env,
 )
 
@@ -1313,7 +1313,13 @@ def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list
 
     findings.extend(_client_auth_findings(raw, settings, host=host))
 
-    store_path = settings.auth_store_path if settings is not None else resolve_auth_store_path(raw)
+    if settings is not None:
+        store_path = settings.auth_store_path
+    else:
+        # Settings validation failed, but the store path still needs the same
+        # layer precedence: process env over .env, canonical alias first.
+        dotenv, _ = _dotenv(env_file) if env_file is not None else ({}, None)
+        store_path = resolve_auth_store_path_layers(dotenv, os.environ)
     ctx = _Context(
         cwd=base,
         raw=raw,
