@@ -965,11 +965,10 @@ class DeepSeekService:
         created = int(time.time())
         parser = completion.parser
 
-        yield self._chunk(response_id, created, model, {"role": "assistant"})
-
         buffered: list[str] = []
         failure: NativeError | None = None
         try:
+            yield self._chunk(response_id, created, model, {"role": "assistant"})
             async for content_delta, reasoning_delta in completion.deltas():
                 if reasoning_delta:
                     yield self._chunk(

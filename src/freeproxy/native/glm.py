@@ -759,11 +759,10 @@ class GlmService:
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
 
-        yield openai_chunk(response_id, created, model, {"role": "assistant"})
-
         buffered: list[str] = []
         failure: NativeError | None = None
         try:
+            yield openai_chunk(response_id, created, model, {"role": "assistant"})
             async for content_delta, reasoning_delta in completion.deltas():
                 if reasoning_delta:
                     yield openai_chunk(
