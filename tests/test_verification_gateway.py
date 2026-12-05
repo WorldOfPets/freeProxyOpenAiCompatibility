@@ -1094,6 +1094,65 @@ async def test_repeated_verification_signal_keeps_one_parked_slot(auth_headers):
         assert proxy._parked_by_client == {}
 
 
+@pytest.mark.asyncio
+async def test_retry_non_parkable_signal_does_not_open_second_session(auth_headers):
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _verification_error()
+        return _verification_error(
+            status=403,
+            code="upstream_waf_blocked",
+            reason="waf_ip",
+            action="wait",
+            message="IP blocked",
+        )
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=10,
+        verification_ttl_seconds=60,
+        verification_max_attempts=3,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+        proxy = app.state.proxy
+        client_id = _client_id_for_test_key()
+        assert proxy._parked_by_client == {client_id: 1}
+        stats = app.state.metrics.snapshot()
+        assert stats["verification_requests"] == 1
+        assert stats["verification_sessions"] == 1
+
+        completed = await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        assert completed.status_code == 200
+
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 503
+        error = response.json()["error"]
+        assert error["type"] == "verification_required"
+        assert error["verification"]["id"] is None
+        assert error["verification"]["reason"] == "waf_ip"
+        assert error["verification"]["status"] == "failed"
+
+        # The retried non-parkable signal must not create a session or bump the
+        # attempt counter of the completed one.
+        sessions = await app.state.verification_broker.list_sessions()
+        assert [item.id for item in sessions] == [session.id]
+        assert sessions[0].attempts == 1
+        stats = app.state.metrics.snapshot()
+        assert stats["verification_requests"] == 1
+        assert stats["verification_sessions"] == 1
+
+        assert calls == 2
+        assert app.state.runtimes["glm"].active_requests == 0
+        assert proxy._global_semaphore._value == 1
+        assert proxy._parked_by_client == {}
+
+
 def _native_qwen_config() -> ProxyConfig:
     return ProxyConfig(
         providers=[
