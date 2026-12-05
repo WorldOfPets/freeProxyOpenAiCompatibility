@@ -990,6 +990,41 @@ def test_gateway_up_reports_models(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert any(item.level == OK and "1 model(s)" in item.message for item in findings)
 
 
+def test_lowercase_env_resolves_bind_and_client_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    providers = _write_providers(tmp_path)
+    _write_store(tmp_path)
+    (tmp_path / ".env").write_text(
+        f"fp_api_keys={KEY}\n"
+        f"fp_admin_api_key={ADMIN}\n"
+        f"fp_providers_file={providers}\n"
+        f"fp_auth_store_path={tmp_path / 'secrets' / 'tokens.json'}\n"
+        "fp_host=127.0.0.1\n"
+        "fp_port=18080\n",
+        encoding="utf-8",
+    )
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        if request.url.path == "/v1/models":
+            assert request.headers["authorization"] == f"Bearer {KEY}"
+            return httpx.Response(200, json={"object": "list", "data": [{"id": "auto"}]})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    findings = run_checks(include_network=True, cwd=tmp_path)
+
+    assert not [item for item in findings if item.level == ERROR]
+    assert seen and seen[0].startswith("http://127.0.0.1:18080/health")
+    assert any(item.level == OK and "1 model(s)" in item.message for item in findings)
+
+
 def test_gateway_401_on_models_is_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup(tmp_path)
 

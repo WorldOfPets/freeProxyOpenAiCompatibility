@@ -50,6 +50,7 @@ from .ca import install as install_ca
 from .cli_io import make_output_robust
 from .config import (
     ConfigurationError,
+    env_flag,
     env_value,
     is_placeholder_key,
     load_proxy_config,
@@ -67,12 +68,7 @@ LOG_TAIL_LINES = 15
 STOP_TIMEOUT_SECONDS = 5.0
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
-_TRUE_VALUES = {"1", "true", "t", "yes", "y", "on"}
 _LOCAL_HOSTS = _WILDCARD_HOSTS | {"localhost", "127.0.0.1", "::1"}
-
-
-def _flag(value: str | None) -> bool:
-    return (value or "").strip().lower() in _TRUE_VALUES
 
 
 FALLBACK_ENV = """\
@@ -207,22 +203,6 @@ def _template_text(cwd: Path) -> str:
     return FALLBACK_ENV
 
 
-def _set_values(text: str, updates: Mapping[str, str]) -> str:
-    remaining = dict(updates)
-    lines: list[str] = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            key = stripped.split("=", 1)[0].strip()
-            if key in remaining:
-                lines.append(f"{key}={remaining.pop(key)}")
-                continue
-        lines.append(line)
-    for key, value in remaining.items():
-        lines.append(f"{key}={value}")
-    return "\n".join(lines).rstrip("\n") + "\n"
-
-
 def _backup_path(target: Path) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     candidate = target.with_name(f"{target.name}.bak-{stamp}")
@@ -274,7 +254,7 @@ def _key_list(value: str) -> list[str]:
 
 def _first_client_key(values: Mapping[str, str]) -> str:
     """First configured key that is not a public placeholder."""
-    for key in _key_list(values.get("FP_API_KEYS") or ""):
+    for key in _key_list(env_value(values, "FP_API_KEYS") or ""):
         if not is_placeholder_key(key):
             return key
     return ""
@@ -288,12 +268,14 @@ def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> En
     fresh admin key when that one is a placeholder too), back up the file and
     write it atomically with mode 0600. Real keys are never touched. An existing
     explicit ``FP_ALLOW_ANONYMOUS=true`` with an empty key stays keyless.
+    Names are matched case-insensitively, like ``Settings``; repaired lines keep
+    the spelling already used by the file.
     """
-    raw_keys = _key_list(values.get("FP_API_KEYS") or "")
+    raw_keys = _key_list(env_value(values, "FP_API_KEYS") or "")
     usable = [key for key in raw_keys if not is_placeholder_key(key)]
-    admin_key = (values.get("FP_ADMIN_API_KEY") or "").strip()
+    admin_key = (env_value(values, "FP_ADMIN_API_KEY") or "").strip()
     admin_is_placeholder = bool(admin_key) and is_placeholder_key(admin_key)
-    anonymous = _flag(values.get("FP_ALLOW_ANONYMOUS"))
+    anonymous = env_flag(values, "FP_ALLOW_ANONYMOUS")
 
     updates: dict[str, str] = {}
     if not usable:
@@ -322,7 +304,9 @@ def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> En
             f"cannot read {path} ({type(exc).__name__}).",
             "Fix or restore .env, or re-run with `--force-env` to regenerate it.",
         ) from None
-    updated = _set_values(text, updates)
+    updated = text
+    for key, value in updates.items():
+        updated = _set_last_env_value(updated, key, value)
     values_after = _read_text_values(updated)
     if dry_run:
         return EnvPlan(
@@ -386,8 +370,8 @@ def ensure_env(
 
     client_key = secrets.token_urlsafe(32)
     admin_key = secrets.token_urlsafe(32)
-    host = (previous.get("FP_HOST") or "").strip() or DEFAULT_HOST
-    port_value = port if port is not None else int(previous.get("FP_PORT") or DEFAULT_PORT)
+    host = (env_value(previous, "FP_HOST") or "").strip() or DEFAULT_HOST
+    port_value = port if port is not None else int(env_value(previous, "FP_PORT") or DEFAULT_PORT)
     updates = {
         "FP_HOST": host,
         "FP_PORT": str(port_value),
@@ -395,7 +379,9 @@ def ensure_env(
         "FP_ADMIN_API_KEY": admin_key,
         "FP_ALLOW_ANONYMOUS": "false",
     }
-    text = _set_values(base_text, updates)
+    text = base_text
+    for key, value in updates.items():
+        text = _set_last_env_value(text, key, value)
     values = _read_text_values(text)
 
     if dry_run:
@@ -843,7 +829,7 @@ def check_models(client: httpx.Client, origin: str, key: str) -> None:
 
 
 def _provider_count(cwd: Path, raw: Mapping[str, str]) -> int | None:
-    providers_file = Path((raw.get("FP_PROVIDERS_FILE") or "config/providers.json").strip())
+    providers_file = Path((env_value(raw, "FP_PROVIDERS_FILE") or "config/providers.json").strip())
     if not providers_file.is_absolute():
         providers_file = cwd / providers_file
     try:
@@ -904,12 +890,12 @@ def _resolve_target(args: argparse.Namespace, raw: Mapping[str, str]) -> tuple[s
         host = parts.hostname or DEFAULT_HOST
         port = parts.port or (443 if parts.scheme == "https" else 80)
         return origin, host, port
-    host = (raw.get("FP_HOST") or "").strip() or DEFAULT_HOST
+    host = (env_value(raw, "FP_HOST") or "").strip() or DEFAULT_HOST
     if args.port is not None:
         port = args.port
     else:
         try:
-            port = int((raw.get("FP_PORT") or str(DEFAULT_PORT)).strip())
+            port = int((env_value(raw, "FP_PORT") or str(DEFAULT_PORT)).strip())
         except ValueError:
             port = DEFAULT_PORT
     if not 1 <= port <= 65535:
@@ -982,7 +968,7 @@ def _run(args: argparse.Namespace) -> UpResult:
             "or the process environment.",
         ) from None
     origin, host, port = _resolve_target(args, raw)
-    anonymous = _flag(raw.get("FP_ALLOW_ANONYMOUS"))
+    anonymous = env_flag(raw, "FP_ALLOW_ANONYMOUS")
 
     if args.dry_run:
         print()
@@ -995,7 +981,7 @@ def _run(args: argparse.Namespace) -> UpResult:
     # after .env was repaired. Refuse to start with a public key. An explicitly
     # anonymous loopback gateway is the one supported keyless mode.
     effective_key = _first_client_key(raw)
-    raw_keys = _key_list(raw.get("FP_API_KEYS") or "")
+    raw_keys = _key_list(env_value(raw, "FP_API_KEYS") or "")
     if not effective_key and raw_keys:
         raise UpError(
             "the effective client API key is a public placeholder.",
@@ -1075,6 +1061,7 @@ def _run(args: argparse.Namespace) -> UpResult:
         env["FP_PORT"] = str(port)
 
     gateway_log: Path | None = None
+    spawned: subprocess.Popen[bytes] | None = None
     client = _new_client()
     try:
         if _health_ok(client, origin):
@@ -1095,14 +1082,15 @@ def _run(args: argparse.Namespace) -> UpResult:
                 )
             gateway_log = log_path()
             print(f"Starting the gateway at {origin} (log: {gateway_log}) ...")
-            process = start_gateway(
+            spawned = start_gateway(
                 cwd=cwd,
                 env=env,
                 log_file=gateway_log,
                 pid_file=pid_path(),
             )
             if not _wait_for_health(client, origin, args.timeout):
-                _stop_spawned(process, pid_path())
+                _stop_spawned(spawned, pid_path())
+                spawned = None
                 tail = _tail(gateway_log)
                 print(f"--- {gateway_log} (last lines) ---", file=sys.stderr)
                 if tail:
@@ -1120,6 +1108,11 @@ def _run(args: argparse.Namespace) -> UpResult:
             print("GET /v1/models -> 200 (anonymous access accepted).")
         else:
             print("GET /v1/models -> 200 (client key accepted).")
+    except BaseException:
+        # Never leave a gateway this run started behind when verification fails.
+        if spawned is not None:
+            _stop_spawned(spawned, pid_path())
+        raise
     finally:
         client.close()
 
