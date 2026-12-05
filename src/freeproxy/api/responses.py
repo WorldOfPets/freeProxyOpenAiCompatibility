@@ -121,8 +121,9 @@ def _make_stream_translator(requested_model: str, custom_tools: frozenset[str]):
 async def create_response(
     request: Request,
     _identity: Annotated[ClientIdentity, Depends(authenticate)],
-    limits: Annotated[ClientLimitResult, Depends(enforce_client_limits)],
+    # Same admission order as chat: concurrency before quota consumption.
     _concurrency: Annotated[None, Depends(enforce_client_concurrency)],
+    limits: Annotated[ClientLimitResult, Depends(enforce_client_limits)],
 ) -> Response:
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/json":
