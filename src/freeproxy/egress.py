@@ -21,7 +21,7 @@ import logging
 import re
 import socket
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
@@ -46,8 +46,18 @@ _PROXY_URL_SEPARATOR = ","
 _PROXY_SCHEMES = {"http", "https"}
 _MAX_REASON_LENGTH = 200
 # Passive failure reasons can embed a proxy URL with userinfo. Redact it even
-# though callers are supposed to pass only safe text.
-_URL_USERINFO_RE = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
+# though callers are supposed to pass only safe text. The greedy match consumes
+# everything up to the last ``@`` so an unescaped ``@`` inside the password
+# cannot leak its tail.
+_URL_USERINFO_RE = re.compile(r"(https?://)[^\s]*@", re.IGNORECASE)
+# Transport failures that can surface while the response body is being read or
+# closed, after headers have already arrived.
+_BODY_FAILURE_EXCEPTIONS = (
+    httpx.TimeoutException,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.RemoteProtocolError,
+)
 
 
 class EgressProxyMode(StrEnum):
@@ -639,6 +649,49 @@ def _request_is_replayable(request: httpx.Request) -> bool:
     return isinstance(request.stream, httpx.ByteStream)
 
 
+class _ProxyBodyStream(httpx.AsyncByteStream):
+    """Watch a response body for failures that happen after the headers.
+
+    A proxy can return ``200 OK`` and then stall or drop the connection while
+    the body is streamed.  Such failures still mean the endpoint is unhealthy,
+    but the request must never be replayed: upstream may already have processed
+    it.  The wrapper only records the first failure and re-raises the original
+    exception so callers keep their existing error handling.
+    """
+
+    def __init__(
+        self,
+        stream: httpx.AsyncByteStream,
+        pool: ProxyPool,
+        index: int,
+    ) -> None:
+        self._stream = stream
+        self._pool = pool
+        self._index = index
+        self._failed = False
+
+    def _record_failure(self, exc: BaseException) -> None:
+        if self._failed:
+            return
+        self._failed = True
+        self._pool.mark_failure(self._index, _safe_reason(exc))
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._stream:
+                yield chunk
+        except _BODY_FAILURE_EXCEPTIONS as exc:
+            self._record_failure(exc)
+            raise
+
+    async def aclose(self) -> None:
+        try:
+            await self._stream.aclose()
+        except _BODY_FAILURE_EXCEPTIONS as exc:
+            self._record_failure(exc)
+            raise
+
+
 class ProxyPoolTransport(httpx.AsyncBaseTransport):
     """httpx transport that routes requests through the pool with failover."""
 
@@ -686,6 +739,10 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
                 continue
             latency_ms = (time.perf_counter() - started) * 1000.0
             self._pool.mark_success(state.index, latency_ms)
+            # Headers are not the whole exchange.  Mark the endpoint healthy
+            # now (the request did reach upstream), but keep monitoring the
+            # body so a later stall/drop is attributed to this proxy.
+            response.stream = _ProxyBodyStream(response.stream, self._pool, state.index)
             return response
 
         # Deliberately no direct fallback: an unhealthy pool fails closed.

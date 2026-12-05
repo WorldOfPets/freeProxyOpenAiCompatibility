@@ -183,10 +183,18 @@ path и `/` допустимы), query и fragment. Порт по умолчан
   `FP_PROXY_HEALTH_INTERVAL_SECONDS`.
 - Пассивные ошибки реальных запросов тоже учитываются: connect/proxy error,
   пассивный timeout/read/write, `RemoteProtocolError`, `407` от HTTP-прокси и
-  неудачный запуск браузера. `407` закрывается, помечает endpoint unhealthy и
-  при replayable теле пробует следующий прокси; для HTTPS-target `407` на
-  `CONNECT` приходит как `httpx.ProxyError`. Если запрос нельзя безопасно
-  повторить, он завершается ошибкой без direct-fallback.
+  неудачный запуск браузера. Ошибка чтения или закрытия тела уже полученного
+  ответа (обрыв/таймаут после заголовков, в том числе в SSE) тоже помечает
+  endpoint unhealthy; запрос при этом не повторяется.
+- **Любой `407` через пул — это ошибка прокси (proxy auth).** Для HTTP-target
+  пул закрывает ответ, помечает endpoint через `mark_failure("HTTP 407")` и,
+  если тело запроса replayable, пробует следующий прокси; для HTTPS-target
+  `407` на `CONNECT` приходит как `httpx.ProxyError`. Если origin сам вернул
+  `407` внутри уже установленного HTTPS-туннеля, пул всё равно считает это
+  proxy failure: отличить origin-`407` от proxy-auth нельзя надёжно, а fail
+  closed безопаснее, чем принять сомнительный ответ. Это осознанное решение.
+  Если запрос нельзя безопасно повторить, он завершается ошибкой без
+  direct-fallback.
 - `failures` растут до `FP_PROXY_FAILURE_THRESHOLD`, после чего endpoint
   помечается unhealthy и уходит в cooldown на
   `FP_PROXY_COOLDOWN_SECONDS`. Успех сбрасывает `failures`, `last_error` и

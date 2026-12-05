@@ -429,6 +429,9 @@ class QwenBrowserCompletion:
         """Cancel the reader, drop the in-page handle and release the lock."""
         self._aborted = True
         await self.transport.abort_request(self.request_id, self.task)
+        # The page may still be alive but its proxy path is not: reuse would
+        # pin every later request to a dead browser.
+        await self.transport._invalidate_browser_after_proxy_failure("stream stalled")
 
     async def _next(self) -> dict[str, Any]:
         getter = asyncio.create_task(self.queue.get())
@@ -1148,7 +1151,12 @@ class QwenBrowserTransport:
                 # this one queued for the request lock.
                 await self._ensure_started()
             auth = await self._auth_async()
-            token = await self._token()
+            try:
+                token = await self._token()
+            except NativeError as exc:
+                if exc.code == "upstream_unavailable":
+                    await self._invalidate_browser_after_proxy_failure("browser request failed")
+                raise
             headers = self._headers(token, auth)
             chat_id = await self._create_chat(model, headers, "OpenAI request")
             payload = build_chat_payload(prompt, model, chat_id)

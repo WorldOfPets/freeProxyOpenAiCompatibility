@@ -355,6 +355,9 @@ class ArenaBrowserCompletion:
                     await getter
                 self._aborted = True
                 await self.transport.abort_request(self.request_id, self.task)
+                # Reusing the still-open page would pin later requests to a
+                # browser whose proxy path just stalled.
+                await self.transport._invalidate_browser_after_proxy_failure("stream stalled")
                 raise NativeError(
                     503,
                     "Arena stream stalled (timeout waiting for the next chunk)",

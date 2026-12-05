@@ -614,6 +614,7 @@ class FakeBrowserTransport:
         self._cleanup_timeout_seconds = 0.5
         self.aborted: list[str] = []
         self.finished: list[str] = []
+        self.invalidated: list[str] = []
 
     async def abort_request(self, request_id: str, task: asyncio.Task[Any]) -> None:
         self.aborted.append(request_id)
@@ -621,6 +622,9 @@ class FakeBrowserTransport:
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await asyncio.wait_for(task, timeout=self._cleanup_timeout_seconds)
+
+    async def _invalidate_browser_after_proxy_failure(self, reason: str) -> None:
+        self.invalidated.append(reason)
 
     async def finish_request(self, request_id: str) -> None:
         self.finished.append(request_id)
@@ -688,6 +692,7 @@ async def test_arena_completion_idle_timeout_aborts_request():
     assert exc_info.value.code == "upstream_unavailable"
     assert "stalled" in exc_info.value.message
     assert transport.aborted == ["request-1"]
+    assert transport.invalidated == ["stream stalled"]
     await completion.aclose()
 
 
@@ -1096,4 +1101,70 @@ async def test_arena_auth_and_model_errors_keep_browser(
     assert failures == []
     assert transport._page is not None
     assert chromium.launch_count == 1
+    await transport.aclose()
+
+
+def _arena_stalling_stream_handler():
+    async def handler(script: str, arg: Any) -> Any:
+        if "grecaptcha" in script:
+            return ""
+        if "getReader" in script:
+            await asyncio.Event().wait()
+        if isinstance(arg, dict) and arg.get("url") == BASE_URL + CREATE_EVALUATION_PATH:
+            return {"status": 200, "ok": True}
+        return None
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_arena_stream_idle_timeout_invalidates_browser_and_reselects_proxy(
+    tmp_path, monkeypatch
+):
+    failures: list[tuple[int, str]] = []
+    selections = [4, 5]
+    browsers: list[FakeBrowser] = []
+    chromium = FakeChromium()
+
+    def browser_factory() -> FakeBrowser:
+        browser = FakeBrowser(evaluate_handler=_arena_stalling_stream_handler())
+        browsers.append(browser)
+        return browser
+
+    chromium.browser_factory = browser_factory
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(
+        _store(tmp_path),
+        timeout_ms=20,
+        proxy_provider=lambda: (selections.pop(0), dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    completion = await transport.open_completion("hello", "model-uuid")
+
+    async def collect() -> None:
+        async for _ in completion.deltas():
+            pass
+
+    with pytest.raises(NativeError) as info:
+        await asyncio.wait_for(collect(), timeout=2)
+
+    assert info.value.code == "upstream_unavailable"
+    assert "stalled" in info.value.message
+    assert failures == [(4, "stream stalled")]
+    assert transport._page is None
+    assert transport._playwright is None
+    assert transport._proxy_index is None
+    assert browsers[0].close_count == 1
+    assert browsers[0].contexts[0].close_count == 1
+
+    await completion.aclose()
+    await completion.aclose()
+    assert transport._request_lock.locked() is False
+
+    await transport._ensure_started()
+
+    assert transport._proxy_index == 5
+    assert chromium.launch_count == 2
+    assert selections == []
     await transport.aclose()

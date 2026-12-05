@@ -630,3 +630,112 @@ async def test_qwen_auth_and_model_errors_keep_browser(
     assert transport._page is not None
     assert chromium.launch_count == 1
     await transport.aclose()
+
+
+async def test_qwen_token_timeout_resets_browser_and_reselects_proxy(tmp_path, monkeypatch):
+    failures: list[tuple[int, str]] = []
+    selections = [6, 7]
+    chromium = FakeChromium()
+
+    async def token_timeout_handler(script: str, arg: Any) -> Any:
+        if "localStorage.getItem('token')" in script:
+            await asyncio.sleep(1.0)
+            return "qwen-token"
+        return None
+
+    chromium.browser_factory = lambda: FakeBrowser(evaluate_handler=token_timeout_handler)
+    install_playwright(monkeypatch, chromium)
+    transport = QwenBrowserTransport(
+        tmp_path / "tokens.json",
+        timeout_ms=20,
+        proxy_provider=lambda: (selections.pop(0), dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "qwen3.7-max", [])
+
+    assert info.value.code == "upstream_unavailable"
+    assert "token lookup timed out" in info.value.message
+    assert failures == [(6, "browser request failed")]
+    assert transport._page is None
+    assert transport._playwright is None
+    assert transport._proxy_index is None
+    assert chromium.launch_count == 1
+
+    await transport._ensure_started()
+
+    assert transport._page is not None
+    assert transport._proxy_index == 7
+    assert chromium.launch_count == 2
+    assert selections == []
+    await transport.aclose()
+
+
+def _qwen_stalling_stream_handler():
+    async def handler(script: str, arg: Any) -> Any:
+        if "localStorage.getItem('token')" in script:
+            return "qwen-token"
+        if "getReader" in script:
+            await asyncio.Event().wait()
+        if isinstance(arg, dict):
+            url = str(arg.get("url") or "")
+            if url.endswith(CREATE_CHAT_PATH):
+                return {"status": 200, "data": {"data": {"id": "chat-1"}}}
+            if CHAT_API_PATH in url:
+                return {"status": 200, "contentType": "text/event-stream", "ok": True}
+        return None
+
+    return handler
+
+
+async def test_qwen_stream_idle_timeout_invalidates_browser_and_reselects_proxy(
+    tmp_path, monkeypatch
+):
+    failures: list[tuple[int, str]] = []
+    selections = [2, 3]
+    browsers: list[FakeBrowser] = []
+    chromium = FakeChromium()
+
+    def browser_factory() -> FakeBrowser:
+        browser = FakeBrowser(evaluate_handler=_qwen_stalling_stream_handler())
+        browsers.append(browser)
+        return browser
+
+    chromium.browser_factory = browser_factory
+    install_playwright(monkeypatch, chromium)
+    transport = QwenBrowserTransport(
+        tmp_path / "tokens.json",
+        timeout_ms=20,
+        proxy_provider=lambda: (selections.pop(0), dict(PROXY)),
+        proxy_failure=lambda index, reason: failures.append((index, reason)),
+    )
+
+    completion = await transport.open_completion("hello", "qwen3.7-max", [])
+
+    async def collect() -> None:
+        async for _ in completion.deltas():
+            pass
+
+    with pytest.raises(NativeError) as info:
+        await asyncio.wait_for(collect(), timeout=2)
+
+    assert info.value.code == "upstream_unavailable"
+    assert "stream stalled" in info.value.message
+    assert failures == [(2, "stream stalled")]
+    assert transport._page is None
+    assert transport._playwright is None
+    assert transport._proxy_index is None
+    assert browsers[0].close_count == 1
+    assert browsers[0].contexts[0].close_count == 1
+
+    await completion.aclose()
+    await completion.aclose()
+    assert transport._request_lock.locked() is False
+
+    await transport._ensure_started()
+
+    assert transport._proxy_index == 3
+    assert chromium.launch_count == 2
+    assert selections == []
+    await transport.aclose()

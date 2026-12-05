@@ -106,6 +106,17 @@ closed без direct-fallback. Для HTTPS-target `407` на `CONNECT` прих
 read/write/timeout (кроме connect) и `RemoteProtocolError` также учитываются,
 но сам запрос не повторяется: upstream мог его получить.
 
+**Любой `407` через пул трактуется как ошибка самого прокси (proxy auth).**
+Если origin вернул `407` внутри уже установленного HTTPS-туннеля, пул тоже
+посчитает это proxy failure. Это осознанное решение: origin-`407` и
+proxy-`407` нельзя надёжно различить после `CONNECT`, а fail closed
+безопаснее, чем принять сомнительный ответ. Такой endpoint уйдёт в
+`failures`/cooldown, а в `last_error` будет `HTTP 407`.
+
+Ошибка чтения/закрытия тела уже полученного ответа (обрыв или таймаут после
+заголовков, включая SSE) также помечает endpoint unhealthy, но запрос не
+повторяется.
+
 ### `invalid FP_PROXY_URLS`
 
 Каждый entry должен быть абсолютным `http://` или `https://` URL без path

@@ -53,6 +53,7 @@ class RecordingTransport:
     def __init__(self) -> None:
         self.finished: list[tuple[str, str]] = []
         self.aborted: list[str] = []
+        self.invalidated: list[str] = []
 
     async def abort_request(self, request_id: str, task: asyncio.Task[Any]) -> None:
         self.aborted.append(request_id)
@@ -60,6 +61,9 @@ class RecordingTransport:
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
+
+    async def _invalidate_browser_after_proxy_failure(self, reason: str) -> None:
+        self.invalidated.append(reason)
 
     async def finish_request(self, request_id: str, chat_id: str) -> None:
         self.finished.append((request_id, chat_id))
@@ -415,6 +419,7 @@ async def test_completion_idle_timeout_fires_when_no_events_arrive():
     assert "no events for" in info.value.message
     assert elapsed >= IDLE_SECONDS * 0.8
     assert transport.aborted == ["req-1"]
+    assert transport.invalidated == ["stream stalled"]
     assert task.cancelled() is True
 
 

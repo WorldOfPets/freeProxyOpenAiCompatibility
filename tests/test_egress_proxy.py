@@ -56,6 +56,26 @@ class OneShotStream(httpx.AsyncByteStream):
         yield b"payload"
 
 
+class FailingBodyStream(httpx.AsyncByteStream):
+    def __init__(self, exc: Exception | None = None) -> None:
+        self.exc = exc or httpx.ReadError("read failed")
+
+    async def __aiter__(self):
+        raise self.exc
+        yield b""  # pragma: no cover
+
+
+class TrackingBodyStream(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed = 0
+
+    async def __aiter__(self):
+        yield b"body"
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
 async def _ok_handler(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, content=b"ok", request=request)
 
@@ -333,6 +353,25 @@ def test_mark_failure_redacts_url_userinfo() -> None:
     assert "[redacted]@" in last_error
 
 
+def test_mark_failure_redacts_raw_at_sign_inside_password() -> None:
+    pool = _pool("http://proxy.example:8080")
+
+    pool.mark_failure(0, "https://user:p@ss@proxy.example:8080 failed")
+
+    last_error = pool.snapshot()[0]["last_error"]
+    assert last_error == "https://[redacted]@proxy.example:8080 failed"
+    assert "p@ss" not in (last_error or "")
+    assert "ss@proxy" not in (last_error or "")
+
+
+def test_mark_failure_keeps_reason_without_url_unchanged() -> None:
+    pool = _pool("http://proxy.example:8080")
+
+    pool.mark_failure(0, "connect error")
+
+    assert pool.snapshot()[0]["last_error"] == "connect error"
+
+
 # --- sticky selection -------------------------------------------------------
 
 
@@ -462,6 +501,79 @@ async def _response_with_stream(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, stream=httpx.ByteStream(b"ok"), request=request)
 
 
+async def test_body_failure_after_headers_marks_proxy_unhealthy() -> None:
+    async def failing_body(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=FailingBodyStream(), request=request)
+
+    fake = FakeTransport(failing_body)
+    pool = _pool(
+        "http://a.example:8080",
+        transport_factory=lambda endpoint: fake,
+        failure_threshold=1,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://upstream.test/v1/chat")
+    )
+    with pytest.raises(httpx.ReadError):
+        await response.aread()
+
+    snapshot = pool.snapshot()[0]
+    assert snapshot["healthy"] is False
+    assert snapshot["failures"] == 1
+    assert snapshot["last_error"] == "read error"
+
+    # Closing after a failed body must not count the same failure twice.
+    await response.aclose()
+    assert pool.snapshot()[0]["failures"] == 1
+
+
+async def test_successful_body_does_not_mark_failure() -> None:
+    async def streaming_body(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=httpx.ByteStream(b"hello"), request=request)
+
+    fake = FakeTransport(streaming_body)
+    pool = _pool("http://a.example:8080", transport_factory=lambda endpoint: fake)
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://upstream.test/v1/chat")
+    )
+
+    assert await response.aread() == b"hello"
+    await response.aclose()
+    snapshot = pool.snapshot()[0]
+    assert snapshot["failures"] == 0
+    assert snapshot["last_error"] is None
+    assert snapshot["healthy"] is True
+
+
+async def test_body_stream_aclose_without_reading_is_safe() -> None:
+    stream = TrackingBodyStream()
+
+    async def streaming_body(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=stream, request=request)
+
+    fake = FakeTransport(streaming_body)
+    pool = _pool("http://a.example:8080", transport_factory=lambda endpoint: fake)
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://upstream.test/v1/chat")
+    )
+    await response.aclose()
+
+    assert stream.closed == 1
+    assert response.is_closed is True
+    snapshot = pool.snapshot()[0]
+    assert snapshot["failures"] == 0
+    assert snapshot["last_error"] is None
+
+
 async def test_streaming_request_body_is_not_replayed() -> None:
     first = FakeTransport(_failing_handler)
     second = FakeTransport(_ok_handler)
@@ -575,6 +687,48 @@ async def test_http_407_fails_over_to_the_next_proxy() -> None:
     snapshot = pool.snapshot()[0]
     assert snapshot["last_error"] == "HTTP 407"
     assert snapshot["failures"] == 1
+
+
+async def test_http_407_fails_over_and_replays_post_body() -> None:
+    calls: list[str] = []
+    bodies: list[bytes] = []
+    payload = b'{"model":"glm-4.7","messages":[{"role":"user","content":"hi"}]}'
+
+    async def unauthorized(request: httpx.Request) -> httpx.Response:
+        calls.append("a")
+        return httpx.Response(407, content=b"proxy auth required", request=request)
+
+    async def other(request: httpx.Request) -> httpx.Response:
+        calls.append("b")
+        bodies.append(request.content)
+        return httpx.Response(200, content=b"ok", request=request)
+
+    fake = {
+        "a.example": FakeTransport(unauthorized),
+        "b.example": FakeTransport(other),
+    }
+
+    def factory(endpoint: ProxyEndpoint) -> httpx.AsyncBaseTransport:
+        return fake[endpoint.host]
+
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080",
+        transport_factory=factory,
+        failure_threshold=1,
+        max_attempts=2,
+    )
+    transport = pool.transport("provider")
+    assert transport is not None
+
+    response = await transport.handle_async_request(
+        httpx.Request("POST", "https://upstream.test/v1/chat", content=payload)
+    )
+
+    assert response.status_code == 200
+    assert calls == ["a", "b"]
+    assert bodies == [payload]
+    assert fake["a.example"].calls == 1
+    assert fake["b.example"].calls == 1
 
 
 async def test_https_connect_proxy_error_fails_over() -> None:
@@ -839,6 +993,24 @@ def test_main_validation_error_hides_health_url_credentials(
     assert "secret" not in message
     assert "user@" not in message
     assert "input_value" not in message
+
+
+def test_validation_error_summary_hides_health_url_credentials() -> None:
+    from freeproxy.main import _validation_error_summary
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            api_keys=API_KEY,
+            proxy_health_url="http://user:secret@health.example/check",
+        )
+
+    summary = _validation_error_summary(exc_info.value)
+    assert "proxy_health_url" in summary
+    assert "must not contain credentials" in summary
+    assert "secret" not in summary
+    assert "user@" not in summary
+    assert "input_value" not in summary
 
 
 def test_main_validation_error_remains_readable(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
