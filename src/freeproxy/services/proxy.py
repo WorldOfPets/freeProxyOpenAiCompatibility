@@ -292,6 +292,20 @@ class ProxyService:
     def pending_global_concurrency(self) -> bool:
         return self._desired_global_max_concurrency != self._global_max_concurrency
 
+    async def _acquire_global(self) -> None:
+        """Acquire one global permit and keep the bookkeeping in one place."""
+        self._global_queued += 1
+        try:
+            await asyncio.wait_for(
+                self._global_semaphore.acquire(),
+                timeout=self.settings.global_queue_timeout_seconds,
+            )
+        except TimeoutError:
+            raise GatewayBusy() from None
+        finally:
+            self._global_queued = max(0, self._global_queued - 1)
+        self._global_active += 1
+
     def _release_global(self) -> None:
         self._global_active = max(0, self._global_active - 1)
         self._global_semaphore.release()
@@ -416,19 +430,7 @@ class ProxyService:
         session_id = derive_session_id(identity_id, payload, request.headers, requested_model)
         request.state.rate_limit_profile = self.settings.rate_limit_profile.value
 
-        try:
-            self._global_queued += 1
-            try:
-                await asyncio.wait_for(
-                    self._global_semaphore.acquire(),
-                    timeout=self.settings.global_queue_timeout_seconds,
-                )
-            finally:
-                self._global_queued = max(0, self._global_queued - 1)
-        except TimeoutError:
-            raise GatewayBusy() from None
-
-        self._global_active += 1
+        await self._acquire_global()
         global_owned = True
         failures: list[dict[str, Any]] = []
         retry_afters: list[int] = []
@@ -569,13 +571,7 @@ class ProxyService:
                                 if response is not None:
                                     return response
                                 if not global_owned:
-                                    try:
-                                        await asyncio.wait_for(
-                                            self._global_semaphore.acquire(),
-                                            timeout=self.settings.global_queue_timeout_seconds,
-                                        )
-                                    except TimeoutError:
-                                        raise GatewayBusy() from None
+                                    await self._acquire_global()
                                     global_owned = True
                                 if verification_retry_state.get("rate_limited"):
                                     had_rate_limit = True
@@ -822,13 +818,10 @@ class ProxyService:
                 raise self._verification_error(session)
 
             try:
-                await asyncio.wait_for(
-                    self._global_semaphore.acquire(),
-                    timeout=self.settings.global_queue_timeout_seconds,
-                )
-            except TimeoutError:
+                await self._acquire_global()
+            except GatewayBusy:
                 runtime.clear_verification()
-                raise GatewayBusy() from None
+                raise
             global_owned = True
             try:
                 slot = await runtime.acquire()
