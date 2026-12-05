@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import html
 import json
 import re
 import time
@@ -242,16 +243,97 @@ def _find_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+# DeepSeek sometimes emits its native DSML tool markup with fullwidth vertical
+# bars (U+FF5C) instead of ASCII ``|``. Normalise before detection and parsing.
+FULLWIDTH_VERTICAL_BAR = "\uff5c"
+_DSML_OPEN = r"<\s*\|+\s*DSML\s*\|+"
+_DSML_CLOSE = r"</\s*\|+\s*DSML\s*\|+"
+_DSML_INVOKE_RE = re.compile(
+    _DSML_OPEN + r"\s*invoke\b(?P<attrs>[^>]*)>(?P<body>.*?)" + _DSML_CLOSE + r"\s*invoke\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_PARAMETER_RE = re.compile(
+    _DSML_OPEN
+    + r"\s*parameter\b(?P<attrs>[^>]*)>(?P<body>.*?)"
+    + _DSML_CLOSE
+    + r"\s*parameter\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_ATTR_RE = re.compile(r"""([A-Za-z_][\w.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def _normalize_tool_markup(text: str) -> str:
+    return (text or "").replace(FULLWIDTH_VERTICAL_BAR, "|")
+
+
+def _dsml_attrs(raw: str) -> dict[str, str]:
+    attributes: dict[str, str] = {}
+    for match in _DSML_ATTR_RE.finditer(raw):
+        value = match.group(2) if match.group(2) is not None else (match.group(3) or "")
+        attributes[match.group(1).casefold()] = html.unescape(value)
+    return attributes
+
+
+def _dsml_value(raw: str, string_attr: str | None) -> Any:
+    """Convert a DSML parameter body to a JSON-friendly argument value."""
+    if string_attr is not None and string_attr.strip().casefold() in {"true", "1", "yes", "on"}:
+        return raw
+    text = raw.strip()
+    if not text:
+        return ""
+    if (
+        text in {"true", "false", "null"}
+        or text[0] in '{["'
+        or re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", text)
+    ):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return raw
+    return raw
+
+
+def _parse_dsml_tool_calls(text: str) -> list[dict[str, Any]]:
+    """Parse DeepSeek ``<||DSML|| invoke>`` blocks into OpenAI tool calls."""
+    calls: list[dict[str, Any]] = []
+    for invoke in _DSML_INVOKE_RE.finditer(_normalize_tool_markup(text)):
+        name = _dsml_attrs(invoke.group("attrs")).get("name", "").strip()
+        if not name:
+            continue
+        arguments: dict[str, Any] = {}
+        for parameter in _DSML_PARAMETER_RE.finditer(invoke.group("body")):
+            attributes = _dsml_attrs(parameter.group("attrs"))
+            parameter_name = attributes.get("name", "").strip()
+            if not parameter_name:
+                continue
+            arguments[parameter_name] = _dsml_value(
+                parameter.group("body"), attributes.get("string")
+            )
+        calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(arguments, ensure_ascii=False, separators=(",", ":")),
+                },
+            }
+        )
+    return calls
+
+
 def looks_like_tool_markup(text: str) -> bool:
-    stripped = (text or "").strip()
+    stripped = _normalize_tool_markup(text).strip()
     if not stripped:
         return False
     if stripped.startswith("```"):
         match = re.match(r"^```[\w.+-]*\s*(.*?)\s*```$", stripped, re.DOTALL)
         if match:
-            stripped = match.group(1).strip()
+            stripped = _normalize_tool_markup(match.group(1)).strip()
     if not stripped:
         return False
+    if re.search(r"[|]+\s*DSML\s*[|]+", stripped, re.IGNORECASE):
+        return True
     if stripped[0] not in '{"<[' and not stripped.upper().startswith("TOOL_CALL"):
         return False
     return bool(
@@ -310,6 +392,9 @@ def parse_tool_call(content: str) -> tuple[str, list[dict[str, Any]]] | None:
                 "function": {"name": name, "arguments": argument_text},
             }
         ]
+    dsml_calls = _parse_dsml_tool_calls(content)
+    if dsml_calls:
+        return content, dsml_calls
     return None
 
 
