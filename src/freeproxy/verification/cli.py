@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import os
 import sys
 from contextlib import suppress
@@ -23,6 +22,7 @@ from dotenv import dotenv_values
 
 from ..auth.capture import AuthCaptureError
 from ..auth.paths import AuthPaths
+from ..cli_io import json_dumps, make_output_robust
 from .browser import (
     VERIFICATION_PROVIDERS,
     capture_provider,
@@ -200,7 +200,7 @@ def _session_view(session: dict[str, Any]) -> str:
 
 def _print_list(sessions: list[dict[str, Any]], *, as_json: bool) -> None:
     if as_json:
-        print(json.dumps({"verifications": sessions}, ensure_ascii=True, indent=2))
+        print(json_dumps({"verifications": sessions}, indent=2))
         return
     if not sessions:
         print("No verification sessions.")
@@ -390,14 +390,14 @@ async def _handle_session(
 
     if status == VerificationStatus.COMPLETED.value:
         if as_json:
-            print(json.dumps({"ok": True, "session": session}, ensure_ascii=True, indent=2))
+            print(json_dumps({"ok": True, "session": session}, indent=2))
         else:
             print("Verification session is already completed.")
         return 0
     if status not in _ACTIVE:
         message = f"Verification session {session_id} is {status}; trigger a new request."
         if as_json:
-            print(json.dumps({"ok": False, "session": session, "error": message}))
+            print(json_dumps({"ok": False, "session": session, "error": message}))
         else:
             print(message, file=sys.stderr)
         return 1
@@ -407,14 +407,14 @@ async def _handle_session(
             "Update its environment credentials/restart the gateway."
         )
         if as_json:
-            print(json.dumps({"ok": False, "session": session, "error": message}))
+            print(json_dumps({"ok": False, "session": session, "error": message}))
         else:
             print(message, file=sys.stderr)
         return 1
     if action in {VerificationAction.WAIT.value, VerificationAction.NONE.value}:
         instruction = session.get("instruction") or "No browser action is available."
         if as_json:
-            print(json.dumps({"ok": False, "session": session, "error": instruction}))
+            print(json_dumps({"ok": False, "session": session, "error": instruction}))
         else:
             print(instruction, file=sys.stderr)
         return 1
@@ -428,7 +428,7 @@ async def _handle_session(
             "command": f"uv run freeproxy-verify --session {session_id}",
         }
         if as_json:
-            print(json.dumps(plan, ensure_ascii=True, indent=2))
+            print(json_dumps(plan, indent=2))
         else:
             print(f"Would prepare session {session_id} for {provider} ({action}).")
             print(f"Profile: {plan['profile']['profile_dir']}")
@@ -472,7 +472,7 @@ async def _handle_session(
             await _cancel_quietly(client, session_id)
             message = "Cancelled: no browser opened."
             if as_json:
-                print(json.dumps({"ok": False, "cancelled": True, "message": message}))
+                print(json_dumps({"ok": False, "cancelled": True, "message": message}))
             else:
                 print(message)
             return 0
@@ -496,7 +496,7 @@ async def _handle_session(
                 await _cancel_quietly(client, session_id)
                 message = f"Browser verification failed: {exc}"
                 if as_json:
-                    print(json.dumps({"ok": False, "cancelled": True, "error": message}))
+                    print(json_dumps({"ok": False, "cancelled": True, "error": message}))
                 else:
                     print(message, file=sys.stderr)
                 return 1
@@ -504,7 +504,7 @@ async def _handle_session(
                 await _cancel_quietly(client, session_id)
                 message = f"Browser verification failed: {type(exc).__name__}"
                 if as_json:
-                    print(json.dumps({"ok": False, "cancelled": True, "error": message}))
+                    print(json_dumps({"ok": False, "cancelled": True, "error": message}))
                 else:
                     print(message, file=sys.stderr)
                 return 1
@@ -514,12 +514,12 @@ async def _handle_session(
             completed = True
             if as_json:
                 result["prepared"] = prepared
-                print(json.dumps(result, ensure_ascii=True, indent=2))
+                print(json_dumps(result, indent=2))
         except VerifyCliError as exc:
             await _cancel_quietly(client, session_id)
             message = f"Complete failed: {exc}"
             if as_json:
-                print(json.dumps({"ok": False, "session": prepared, "error": message}))
+                print(json_dumps({"ok": False, "session": prepared, "error": message}))
             else:
                 print(message, file=sys.stderr)
                 print(
@@ -565,7 +565,7 @@ async def _run(args: argparse.Namespace) -> int:
             if session is None:
                 message = f"No pending verification session for provider '{args.provider}'."
                 if args.json:
-                    print(json.dumps({"ok": False, "error": message}))
+                    print(json_dumps({"ok": False, "error": message}))
                 else:
                     print(message, file=sys.stderr)
                 return 1
@@ -587,6 +587,7 @@ async def _run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
+    make_output_robust()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not (args.list or args.session or args.provider):
