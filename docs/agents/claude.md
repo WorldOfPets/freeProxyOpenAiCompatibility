@@ -2,7 +2,7 @@
 
 Статус: проверено через мост 2026-12-05. Claude Code 2.1.337, LiteLLM 1.112.2,
 Windows 11 Pro, FreeProxyAPI 0.1.0 на loopback. Чат и streaming работают;
-tool use на DeepSeek пока не работает, причина и ссылка на баг ниже.
+tool use в Claude Code пока не работает, причина и ссылка на баг ниже.
 
 Claude Code говорит на Anthropic Messages API (`POST /v1/messages`), а
 FreeProxyAPI отдаёт OpenAI-совместимые `/v1/chat/completions` и
@@ -55,7 +55,9 @@ general_settings:
 ```
 
 `master_key` это пароль самого моста. Claude Code ходит с ним, а не с ключом
-шлюза. Смените значение перед использованием.
+шлюза. Смените значение перед использованием и не коммитьте `bridge.yaml`:
+в нём лежит этот пароль. То же значение указывается в `ANTHROPIC_AUTH_TOKEN`,
+меняйте оба места.
 
 Запуск:
 
@@ -76,7 +78,7 @@ npm install -g @anthropic-ai/claude-code
 ANTHROPIC_BASE_URL=http://127.0.0.1:4000
 ANTHROPIC_AUTH_TOKEN=sk-bridge-local-change-me
 ANTHROPIC_MODEL=claude-sonnet-4-5
-ANTHROPIC_SMALL_FAST_MODEL=claude-haiku-4-5
+ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-4-5
 CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 DISABLE_TELEMETRY=1
@@ -88,8 +90,13 @@ DISABLE_AUTOUPDATER=1
 `'max_tokens' exceeds the gateway limit`. Значение должно быть не больше
 `FP_MAX_OUTPUT_TOKENS`.
 
-`ANTHROPIC_MODEL` и `ANTHROPIC_SMALL_FAST_MODEL` должны совпадать с
-`model_name` из `bridge.yaml`, иначе мост ответит `model not found`.
+`ANTHROPIC_MODEL` и `ANTHROPIC_DEFAULT_HAIKU_MODEL` должны совпадать с
+`model_name` из `bridge.yaml`. Иначе мост вернёт `400` с текстом
+`Invalid model name passed in model=...`.
+
+Старое имя `ANTHROPIC_SMALL_FAST_MODEL` в 2.1.337 ещё работает, но в
+документации Claude Code помечено как устаревшее. Примеры выше даны для bash;
+в PowerShell те же значения задаются через `$env:NAME = "..."`.
 
 ## 3. Проверка
 
@@ -108,13 +115,17 @@ claude -p "Count from 1 to 5" --output-format stream-json --include-partial-mess
 В выводе присутствуют `message_start`, `content_block_delta` с `text_delta`,
 `message_delta` и `message_stop`.
 
-Коды ошибок шлюза доходят до клиента как есть:
+Ошибки видны в ответе явно:
 
 | Сценарий | Ответ |
 | --- | --- |
 | Неверный `ANTHROPIC_AUTH_TOKEN` | `401` от моста |
-| Больше 30 запросов в минуту | `429`, `Retry-After: 60`, `rate_limit_exceeded` |
-| Провайдер недоступен | `503`, `Retry-After: 5`, заголовки `X-RateLimit-*` |
+| Больше запросов в минуту, чем `FP_CLIENT_RPM` (по умолчанию 30) | `429`, `rate_limit_exceeded`, `Retry-After` до 60 секунд |
+| Провайдер недоступен | `503`, `Retry-After` (в проверке было 5), заголовки `X-RateLimit-*` |
+
+Точные значения `Retry-After` зависят от окна лимита и причины отказа; в
+таблице то, что наблюдалось 2026-12-05. `X-RateLimit-*` приходят от клиентских
+лимитов, отдельно от лимитов провайдера.
 
 ## Модели
 
@@ -133,10 +144,11 @@ claude-haiku-4-5   ->  deepseek/deepseek-chat
 
 ## Ограничения
 
-- **Tool use не работает на DeepSeek.** Модель отвечает своим форматом
+- **Tool use в Claude Code не работает.** Модель отвечает своим форматом
   `<｜｜DSML｜｜ calls>`, шлюз его не распознаёт и отдаёт клиенту как текст,
-  поэтому Claude Code не вызывает инструмент. Подробности и воспроизведение:
-  issue #89. Проверяйте после исправления.
+  поэтому Claude Code не вызывает инструмент. Короткие прямые запросы с
+  `tools` работают, сбой проявляется на длинном системном промпте Claude Code.
+  Подробности и воспроизведение: issue #89. Проверяйте после исправления.
 - Qwen и GLM на момент проверки не были авторизованы, поэтому их поведение с
   мостом не проверено. Если они войдут, tool use стоит перепроверить.
 - Vision: нативные провайдеры заменяют изображения на `[image]`.
@@ -151,15 +163,17 @@ claude-haiku-4-5   ->  deepseek/deepseek-chat
 
 - **`400 'max_tokens' exceeds the gateway limit`** — задайте
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` не больше `FP_MAX_OUTPUT_TOKENS`.
-- **`404 model not found`** — `ANTHROPIC_MODEL` не совпадает ни с одним
-  `model_name` из `bridge.yaml`.
+- **`400 Invalid model name passed in model=...`** — `ANTHROPIC_MODEL` или
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL` не совпадает ни с одним `model_name` из
+  `bridge.yaml`. Не путать с ошибкой модели внутри `litellm_params.model`:
+  её уже возвращает шлюз своим кодом.
 - **Вызов инструмента приходит текстом с `｜｜DSML｜｜`** — баг шлюза, issue
   #89. Проверьте шлюз напрямую через `curl` с `tools`, чтобы убедиться, что
   проблема не в мосте.
 - **`401 invalid_api_key`** — перепутаны ключи: Claude Code должен получать
   `master_key` моста, а мост в `FREEPROXY_API_KEY` ключ шлюза.
-- **`429` с `Retry-After`** — лимит клиента (`FP_CLIENT_RPM`). Подождите
-  указанное время.
+- **`429` с `Retry-After`** — лимит клиента (`FP_CLIENT_RPM`) или провайдера.
+  Подождите указанное время; область видна в `X-RateLimit-Scope`.
 - **`503` с `Retry-After`** — все кандидаты alias'а недоступны или в cooldown.
   Проверьте `/readyz` и лог шлюза.
 - **Streaming обрывается** — сначала проверьте шлюз напрямую (`curl`), затем
