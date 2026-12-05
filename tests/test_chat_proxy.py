@@ -433,6 +433,34 @@ async def test_sse_inline_error_frame_emits_terminal_error(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_sse_upstream_rate_limit_maps_to_429(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"error":{"message":"slow down",'
+                b'"code":"upstream_rate_limited"}}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+        )
+
+    payload = {
+        "model": "glm/glm-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert "stream_error" in response.text
+    breaker = app.state.runtimes["glm"].breaker.status()
+    assert breaker["last_status"] == 429
+    assert breaker["open"] is True
+
+
+@pytest.mark.asyncio
 async def test_sse_malformed_tool_call_does_not_open_breaker(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

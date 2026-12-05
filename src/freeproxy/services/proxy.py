@@ -64,6 +64,7 @@ _INLINE_ERROR_STATUS = {
     "rate_limit_error": 429,
     "rate_limit_exceeded": 429,
     "rate_limited": 429,
+    "upstream_rate_limited": 429,
     "too_many_requests": 429,
     "malformed_tool_call": 400,
 }
@@ -151,9 +152,9 @@ def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None]:
     if not isinstance(obj, dict):
         return False, False, None
     error = obj.get("error")
-    if isinstance(error, dict):
+    if isinstance(error, dict) and error:
         return True, False, _inline_error_status(error)
-    if error:
+    if error and not isinstance(error, dict):
         return True, False, 502
     return True, _stream_terminal_frame(obj), None
 
@@ -1239,7 +1240,7 @@ class ProxyService:
         latency_ms = (time.perf_counter() - started) * 1000
         try:
             response_payload = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             runtime.record_failure(status_code=502, detail="invalid_json")
             self.metrics.record_error(target.provider_id)
             raise UpstreamError(
@@ -1514,7 +1515,7 @@ class ProxyService:
         payload: Any = None
         try:
             payload = json.loads(raw[:65536])
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             payload = None
         if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
             content = payload
