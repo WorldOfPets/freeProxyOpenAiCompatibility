@@ -29,6 +29,7 @@ def test_backup_file_returns_none_for_missing_path(tmp_path: Path) -> None:
     assert backup_file(tmp_path / "absent.jsonc") is None
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_backup_file_regular_file_preserves_content_and_mode(tmp_path: Path) -> None:
     path = tmp_path / "opencode.jsonc"
     path.write_text("user config\n", encoding="utf-8")
@@ -132,6 +133,7 @@ def test_atomic_write_replaces_dangling_symlink_without_creating_target(tmp_path
     assert not missing_target.exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_atomic_write_preserves_regular_file_mode(tmp_path: Path) -> None:
     path = tmp_path / "opencode.jsonc"
     path.write_text("old\n", encoding="utf-8")

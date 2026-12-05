@@ -42,15 +42,20 @@ def _copy_regular_file(source: Path, backup: Path) -> None:
         with os.fdopen(fd, "wb") as out:
             src_fd = os.open(source, os.O_RDONLY | no_follow)
             with os.fdopen(src_fd, "rb") as src:
+                # Read the mode through the open fd and apply it to the open
+                # destination fd: a path-based chmod/copystat could follow a
+                # symlink swapped in after the exclusive create.
+                mode = stat.S_IMODE(os.fstat(src.fileno()).st_mode)
                 shutil.copyfileobj(src, out)
             out.flush()
             os.fsync(out.fileno())
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                fchmod(out.fileno(), mode)
     except BaseException:
         with suppress(OSError):
             os.unlink(backup)
         raise
-    with suppress(OSError):
-        shutil.copystat(source, backup, follow_symlinks=False)
 
 
 def backup_file(path: Path) -> Path | None:
