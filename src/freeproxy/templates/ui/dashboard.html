@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Обзор — FreeProxyAPI{% endblock %}
+{% block content %}
+<h1>Обзор</h1>
+<p class="muted">{{ overview.service }} {{ overview.version }} · окружение: {{ overview.environment }}</p>
+
+<section class="grid">
+  <article class="card">
+    <h2>Состояние</h2>
+    <dl class="facts">
+      <dt>Uptime</dt><dd>{{ overview.uptime_seconds }} с</dd>
+      <dt>Alias по умолчанию</dt><dd><code>{{ overview.default_alias }}</code></dd>
+      <dt>Провайдеры</dt>
+      <dd>{{ overview.providers.enabled }} из {{ overview.providers.total }} включены;
+        {{ overview.providers.healthy }} здоровы</dd>
+      <dt>Breaker открыт</dt><dd>{{ overview.providers.breaker_open }}</dd>
+      <dt>Авторизация</dt>
+      <dd>{{ overview.auth.configured }} настроено, {{ overview.auth.expired }} истекло
+        {% if overview.auth.giga %}, GigaChat: {{ overview.auth.giga }}{% endif %}</dd>
+    </dl>
+  </article>
+
+  <article class="card">
+    <h2>Профиль лимитов</h2>
+    <p>Сейчас: <strong>{{ overview.rate_limit.profile }}</strong>
+      {% if overview.rate_limit.pending %}<span class="badge warn">ожидает применения</span>{% endif %}</p>
+    <label for="rate-limit-profile">Применить профиль</label>
+    <select id="rate-limit-profile" data-rate-limit>
+      {% for profile in ["safe", "balanced", "max"] %}
+      <option value="{{ profile }}"{% if profile == overview.rate_limit.profile %} selected{% endif %}>{{ profile }}</option>
+      {% endfor %}
+    </select>
+    <p class="muted" data-rate-limit-status>Профиль применяется на лету; concurrency может ждать завершения запросов.</p>
+    {% if overview.rate_limit.warning %}
+    <p class="alert" role="note">{{ overview.rate_limit.warning }}</p>
+    {% endif %}
+    <dl class="facts">
+      <dt>RPM клиента</dt><dd>{{ overview.rate_limit.limits.rpm }}</dd>
+      <dt>Суточная квота</dt><dd>{{ overview.rate_limit.limits.daily_requests }}</dd>
+      <dt>Общий RPM</dt><dd>{{ overview.rate_limit.limits.global_rpm }}</dd>
+      <dt>Concurrency</dt><dd>{{ overview.rate_limit.limits.client_max_concurrency }} /
+        {{ overview.rate_limit.limits.global_max_concurrency }}</dd>
+    </dl>
+  </article>
+
+  <article class="card">
+    <h2>Запросы</h2>
+    <dl class="facts">
+      <dt>Всего запросов</dt><dd>{{ overview.metrics.gateway_requests }}</dd>
+      <dt>Ошибок шлюза</dt><dd>{{ overview.metrics.gateway_errors }}</dd>
+      <dt>Клиентские 429</dt><dd>{{ overview.metrics.client_rate_limited }}</dd>
+      <dt>Токены</dt><dd>{{ overview.metrics.prompt_tokens }} + {{ overview.metrics.completion_tokens }}</dd>
+      <dt>Верификации</dt><dd>{{ overview.verifications.get("pending", 0) if overview.verifications else 0 }} ждут</dd>
+    </dl>
+  </article>
+</section>
+
+<section class="card">
+  <h2>Быстрые действия</h2>
+  <p>
+    <a class="button" href="/ui/playground">Тестовый чат</a>
+    <a class="button" href="/ui/providers">Провайдеры</a>
+    <a class="button" href="/ui/auth">Авторизация</a>
+    <a class="button" href="/ui/opencode">Конфиг OpenCode</a>
+  </p>
+</section>
+{% endblock %}

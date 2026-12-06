@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Провайдеры — FreeProxyAPI{% endblock %}
+{% block content %}
+<h1>Провайдеры</h1>
+<p class="muted">Egress-прокси:
+  {% if egress.enabled %}включён ({{ egress.mode }}, {{ egress.endpoints_count }} endpoint){% else %}выключен{% endif %}.
+</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr>
+      <th>Провайдер</th>
+      <th>Health</th>
+      <th>Breaker</th>
+      <th>RPM</th>
+      <th>Суточная квота</th>
+      <th>Concurrency</th>
+      <th>Профиль</th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for provider in providers %}
+    <tr data-provider="{{ provider.id }}">
+      <td>
+        <strong>{{ provider.name }}</strong>
+        <div class="muted"><code>{{ provider.id }}</code> · префикс <code>{{ provider.prefix }}</code></div>
+        <div class="muted">Моделей: {{ provider.models_count }}; по умолчанию
+          <code>{{ provider.default_model }}</code></div>
+        {% if not provider.enabled %}<span class="badge">выключен</span>{% endif %}
+        {% if provider.native %}<span class="badge">native</span>{% endif %}
+      </td>
+      <td>
+        {% if provider.health.ok %}<span class="badge ok">ok</span>{% else %}<span class="badge bad">нет</span>{% endif %}
+        <div class="muted">{{ provider.health.status_code or "—" }}
+          {% if provider.health.latency_ms %} · {{ provider.health.latency_ms }} мс{% endif %}</div>
+      </td>
+      <td>
+        {% if provider.breaker.open %}<span class="badge bad">открыт</span>{% else %}<span class="badge ok">закрыт</span>{% endif %}
+        <div class="muted">ошибок: {{ provider.breaker.consecutive_failures or 0 }}</div>
+      </td>
+      <td>{{ provider.rpm.used }} / {{ provider.rpm.limit or "∞" }}</td>
+      <td>{{ provider.daily.used }} / {{ provider.daily.limit or "∞" }}</td>
+      <td>{{ provider.concurrency.active }} / {{ provider.concurrency.limit }}
+        {% if provider.concurrency.pending %}<span class="badge warn">pending</span>{% endif %}</td>
+      <td>{{ provider.rate_limit_profile }}
+        {% if provider.rate_limit_pending %}<span class="badge warn">pending</span>{% endif %}
+        <div class="muted">источник: {{ provider.rate_limit_source }}</div>
+      </td>
+      <td>
+        <button type="button" class="secondary" data-provider-reset="{{ provider.id }}">Сбросить</button>
+        <div class="muted" data-provider-reset-status="{{ provider.id }}"></div>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="muted">Сброс очищает breaker, RPM и суточный счётчик провайдера. Модели и авторизацию он не меняет.</p>
+{% endblock %}

@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Ошибка {{ status_code }} — FreeProxyAPI{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>{{ status_code }}</h1>
+  <p class="alert" role="alert">{{ message }}</p>
+  <p class="muted">Код: <code>{{ code }}</code></p>
+  <p><a class="button" href="/ui">На главную</a></p>
+</section>
+{% endblock %}

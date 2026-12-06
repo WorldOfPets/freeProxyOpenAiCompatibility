@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Модели — FreeProxyAPI{% endblock %}
+{% block content %}
+<h1>Модели и alias'ы</h1>
+<p class="muted">Alias по умолчанию: <code>{{ default_alias }}</code>.
+  Strict-модели: {{ "включены" if strict_models else "выключены" }}.</p>
+
+<section class="card">
+  <h2>Alias'ы</h2>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Alias</th><th>Порядок fallback</th></tr></thead>
+    <tbody>
+      {% for alias in aliases %}
+      <tr>
+        <td><code>{{ alias.name }}</code></td>
+        <td>{% for target in alias.targets %}<code>{{ target }}</code>{% if not loop.last %} → {% endif %}{% endfor %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Доступные модели</h2>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>ID</th><th>Провайдер</th><th>Маршрутизация</th></tr></thead>
+    <tbody>
+      {% for model in models %}
+      <tr>
+        <td><code>{{ model.id }}</code></td>
+        <td>{{ model.owned_by or model.provider }}</td>
+        <td>{% if model.routing %}{{ model.routing | join(" → ") }}{% else %}{{ model.root or "—" }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endblock %}

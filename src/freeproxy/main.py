@@ -18,6 +18,7 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.staticfiles import StaticFiles
 
 from .api import admin, chat, health, models, responses
 from .auth.paths import AuthPaths
@@ -40,6 +41,10 @@ from .providers.http import ProviderHTTP
 from .rate_limit import ClientLimiter
 from .services.proxy import ProxyService
 from .services.routing import ModelRouter
+from .ui import UIError, UISessionStore, render_error_page
+from .ui import router as ui_router
+from .ui.rendering import STATIC_DIR
+from .ui.security import UISecurityHeadersMiddleware
 from .verification.broker import VerificationBroker
 from .verification.browser import validate_refreshed_credentials
 
@@ -155,7 +160,7 @@ def create_app(
             f"FP_DEFAULT_ALIAS='{settings.default_alias}' is not defined in "
             f"providers config aliases (available: {available})"
         )
-    configure_logging(settings.log_level, settings.log_format)
+    log_buffer = configure_logging(settings.log_level, settings.log_format)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -443,6 +448,8 @@ def create_app(
     app.state.settings = settings
     app.state.proxy_config = proxy_config
     app.state.started_at = time.time()
+    app.state.log_buffer = log_buffer
+    app.state.ui_sessions = UISessionStore()
 
     app.add_middleware(
         RequestContextMiddleware,
@@ -499,6 +506,8 @@ def create_app(
             ],
         )
 
+    app.add_middleware(UISecurityHeadersMiddleware)
+
     @app.exception_handler(ProxyError)
     async def proxy_error_handler(request: Request, exc: ProxyError) -> JSONResponse:
         headers = dict(exc.headers)
@@ -527,10 +536,34 @@ def create_app(
             headers=headers,
         )
 
+    @app.exception_handler(UIError)
+    async def ui_error_handler(request: Request, exc: UIError) -> Any:
+        if request.url.path.startswith("/ui/api/"):
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error": {"message": exc.message, "code": exc.code}},
+            )
+        return render_error_page(
+            request,
+            exc.status_code,
+            exc.code,
+            exc.message,
+        )
+
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        if request.url.path.startswith("/ui"):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": {
+                        "message": "Некорректный запрос.",
+                        "code": "validation_error",
+                    }
+                },
+            )
         return JSONResponse(
             status_code=422,
             content={
@@ -545,11 +578,19 @@ def create_app(
         )
 
     @app.exception_handler(StarletteHTTPException)
-    async def http_error_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    async def http_error_handler(request: Request, exc: StarletteHTTPException) -> Any:
         code = {
             404: "not_found",
             405: "method_not_allowed",
         }.get(exc.status_code, "http_error")
+        if request.url.path.startswith("/ui"):
+            if request.url.path.startswith("/ui/api/"):
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={"error": {"message": str(exc.detail), "code": code}},
+                    headers=exc.headers,
+                )
+            return render_error_page(request, exc.status_code, code, str(exc.detail))
         error_type = "invalid_request_error" if 400 <= exc.status_code < 500 else "api_error"
         return JSONResponse(
             status_code=exc.status_code,
@@ -570,6 +611,16 @@ def create_app(
             "unhandled error",
             extra={"request_id": getattr(request.state, "request_id", None)},
         )
+        if request.url.path.startswith("/ui"):
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": {
+                        "message": "Внутренняя ошибка UI.",
+                        "code": "internal_error",
+                    }
+                },
+            )
         return JSONResponse(
             status_code=500,
             content={
@@ -587,6 +638,8 @@ def create_app(
     app.include_router(responses.router)
     app.include_router(models.router)
     app.include_router(admin.router)
+    app.mount("/ui/static", StaticFiles(directory=str(STATIC_DIR)), name="ui-static")
+    app.include_router(ui_router)
 
     def custom_openapi() -> dict[str, Any]:
         if app.openapi_schema:

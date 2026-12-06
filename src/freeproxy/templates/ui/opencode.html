@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}OpenCode — FreeProxyAPI{% endblock %}
+{% block content %}
+<h1>Конфиг OpenCode</h1>
+<p class="muted">Base URL: <code>{{ config.base_url }}</code>.
+  Ключ клиента в конфиг не включается: задайте <code>FREEPROXY_API_KEY</code> перед запуском.</p>
+
+<section class="card">
+  <div class="toolbar">
+    <button type="button" data-opencode-copy>Копировать</button>
+    <button type="button" class="secondary" data-opencode-download>Скачать {{ config.filename }}</button>
+    <span class="muted" data-opencode-status></span>
+  </div>
+  <pre class="output" id="opencode-config" data-opencode-endpoint="/ui/api/opencode-config">{{ config.content }}</pre>
+</section>
+
+<section class="card">
+  <h2>Модели в конфиге</h2>
+  <p>{% for model in config.models %}<code>{{ model }}</code>{% if not loop.last %} · {% endif %}{% endfor %}</p>
+  <p class="muted">Файл называется <code>{{ config.filename }}</code> и должен лежать в корне проекта OpenCode.</p>
+</section>
+{% endblock %}

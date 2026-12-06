@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Логи — FreeProxyAPI{% endblock %}
+{% block content %}
+<h1>Логи</h1>
+<p class="muted">Последние {{ buffer_size }} записей в памяти процесса. Секреты и промпты в буфер не попадают.</p>
+
+<div class="toolbar">
+  <label for="log-level">Уровень</label>
+  <select id="log-level" data-log-level>
+    <option value="">все</option>
+    <option value="debug">debug</option>
+    <option value="info">info</option>
+    <option value="warning">warning</option>
+    <option value="error">error</option>
+  </select>
+  <label for="log-provider">Провайдер</label>
+  <input id="log-provider" data-log-provider type="text" placeholder="glm, qwen, …">
+  <label class="inline"><input id="log-follow" data-log-follow type="checkbox" checked> следить</label>
+</div>
+
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Seq</th><th>Время</th><th>Уровень</th><th>Логгер</th><th>Сообщение</th></tr></thead>
+  <tbody data-log-endpoint="/ui/api/logs" data-log-after="{{ next_after }}">
+    {% for entry in entries %}
+    <tr>
+      <td>{{ entry.seq }}</td>
+      <td>{{ entry.ts }}</td>
+      <td>{{ entry.level }}</td>
+      <td><code>{{ entry.logger }}</code></td>
+      <td>
+        {{ entry.message }}
+        {% if entry.provider %}<span class="badge">{{ entry.provider }}</span>{% endif %}
+        {% if entry.status_code %}<span class="badge">{{ entry.status_code }}</span>{% endif %}
+        {% if entry.exception_type %}<span class="badge bad">{{ entry.exception_type }}</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

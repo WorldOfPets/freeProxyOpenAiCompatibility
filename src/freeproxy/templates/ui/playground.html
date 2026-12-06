@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Playground — FreeProxyAPI{% endblock %}
+{% block content %}
+<h1>Тестовый чат</h1>
+<p class="muted">Запрос идёт через <code>POST /v1/chat/completions</code> с SSE-стримингом.
+  Клиентский ключ остаётся на сервере.</p>
+
+<form id="playground-form" class="card stack" data-test-chat-endpoint="/ui/api/test-chat">
+  <label for="playground-model">Модель</label>
+  <select id="playground-model" name="model">
+    {% for model in models %}
+    <option value="{{ model.id }}"{% if model.id == default_alias %} selected{% endif %}>{{ model.id }}</option>
+    {% endfor %}
+  </select>
+
+  <label for="playground-prompt">Промпт</label>
+  <textarea id="playground-prompt" name="prompt" rows="6" maxlength="32000"
+            placeholder="Напишите короткий тестовый запрос" required></textarea>
+
+  <label for="playground-max-tokens">max_tokens (1–{{ max_tokens }})</label>
+  <input id="playground-max-tokens" name="max_tokens" type="number" min="1"
+         max="{{ max_tokens }}" value="{{ default_max_tokens }}">
+
+  <div class="toolbar">
+    <button type="submit">Отправить</button>
+    <button type="button" class="secondary" data-test-chat-stop hidden>Остановить</button>
+    <span class="muted" data-test-chat-status></span>
+  </div>
+</form>
+
+<section class="card">
+  <h2>Ответ</h2>
+  <pre class="output" data-test-chat-output></pre>
+  <details>
+    <summary>Reasoning</summary>
+    <pre class="output muted-block" data-test-chat-reasoning></pre>
+  </details>
+  <p class="muted" data-test-chat-meta></p>
+</section>
+{% endblock %}

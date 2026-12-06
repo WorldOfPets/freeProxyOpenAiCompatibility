@@ -1,0 +1,346 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+from ..auth.paths import AuthPaths
+from ..auth.store import AuthStoreError
+from ..sanitize import safe_path, safe_url
+from ..services import admin_ops
+
+_STORE_PROVIDERS = ("deepseek", "qwen", "glm", "arena")
+_GIGA_FIELDS = ("giga_auth_key", "giga_client_id", "giga_client_secret")
+_WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
+
+
+def _provider_status(runtime: Any) -> dict[str, Any]:
+    return runtime.status()
+
+
+def _egress_summary(state: Any) -> dict[str, Any]:
+    pool = getattr(state, "egress_pool", None)
+    return {
+        "enabled": bool(pool is not None and pool.enabled),
+        "mode": pool.mode.value if pool is not None else state.settings.proxy_mode.value,
+        "endpoints_count": len(pool.snapshot()) if pool is not None else 0,
+    }
+
+
+def _provider_view(runtime: Any, *, verification_enabled: bool) -> dict[str, Any]:
+    status = _provider_status(runtime)
+    config = runtime.config
+    health = status.get("health", {})
+    breaker = status.get("breaker", {})
+    return {
+        "id": status["id"],
+        "name": status["name"],
+        "prefix": status["prefix"],
+        "enabled": status["enabled"],
+        "native": config.native,
+        "default_model": status["default_model"],
+        "models_count": len(status.get("models", [])),
+        "base_url": "native" if config.native is not None else safe_url(status.get("base_url", "")),
+        "health": {
+            "ok": bool(health.get("ok")),
+            "status_code": health.get("status_code"),
+            "latency_ms": health.get("latency_ms"),
+        },
+        "breaker": {
+            "open": bool(breaker.get("open")),
+            "open_for": breaker.get("open_for_seconds"),
+            "consecutive_failures": breaker.get("consecutive_failures"),
+            "last_status": breaker.get("last_status"),
+        },
+        "rpm": status.get("rpm", {}),
+        "daily": status.get("daily", {}),
+        "concurrency": status.get("concurrency", {}),
+        "rate_limit_profile": status.get("rate_limit_profile"),
+        "rate_limit_desired": status.get("rate_limit_profile_desired"),
+        "rate_limit_source": status.get("rate_limit_source"),
+        "rate_limit_warning": status.get("rate_limit_warning"),
+        "rate_limit_pending": bool(status.get("rate_limit_pending")),
+        "egress_proxy": bool(config.egress_proxy),
+        "verification": {
+            "enabled": verification_enabled or bool(config.verification),
+            "pending": bool(status.get("verification", {}).get("pending")),
+        },
+    }
+
+
+def providers_payload(state: Any) -> dict[str, Any]:
+    verification_enabled = state.settings.verification_mode != "off"
+    return {
+        "providers": [
+            _provider_view(runtime, verification_enabled=verification_enabled)
+            for runtime in state.runtimes.values()
+        ],
+        "egress": _egress_summary(state),
+    }
+
+
+def models_payload(state: Any) -> dict[str, Any]:
+    aliases = state.proxy_config.aliases
+    return {
+        "aliases": [{"name": alias, "targets": list(aliases[alias])} for alias in sorted(aliases)],
+        "models": state.router.available_models(),
+        "default_alias": state.settings.default_alias,
+        "strict_models": state.settings.strict_models,
+    }
+
+
+def _giga_summary(settings: Any) -> dict[str, Any]:
+    values = {
+        field: bool(getattr(settings, field).get_secret_value().strip()) for field in _GIGA_FIELDS
+    }
+    if values["giga_auth_key"] or (values["giga_client_id"] and values["giga_client_secret"]):
+        status = "SET"
+    elif any(values.values()):
+        status = "INCOMPLETE"
+    else:
+        status = "MISSING"
+    ca_bundle = bool(settings.giga_ca_bundle)
+    ca_present = False
+    if ca_bundle:
+        try:
+            ca_present = Path(settings.giga_ca_bundle).is_file()
+        except (OSError, TypeError, ValueError):
+            ca_present = False
+    return {
+        "credentials": status,
+        "ca_bundle": ca_bundle,
+        "ca_bundle_present": ca_present,
+        "verify_ssl": bool(settings.giga_verify_ssl),
+    }
+
+
+def _auth_payload_sync(paths: AuthPaths, settings: Any) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "store": safe_path(paths.store),
+        "providers": [],
+        "giga": _giga_summary(settings),
+        "error": None,
+    }
+    try:
+        status = admin_ops.store_status(paths)
+    except AuthStoreError:
+        result["error"] = "Не удалось прочитать файл авторизации."
+        status = {}
+    for provider in _STORE_PROVIDERS:
+        item = status.get(provider, {}) if isinstance(status, dict) else {}
+        try:
+            profile_present = paths.browser_profile(provider).exists()
+        except (OSError, ValueError):
+            profile_present = False
+        result["providers"].append(
+            {
+                "provider": provider,
+                "configured": bool(item.get("configured")),
+                "expired": bool(item.get("expired")),
+                "has_cookies": bool(item.get("has_cookies")),
+                "token_length": int(item.get("token_length") or 0),
+                "profile_present": profile_present,
+            }
+        )
+    return result
+
+
+async def auth_payload(state: Any) -> dict[str, Any]:
+    loader = getattr(state, "auth_paths_loader", None) or AuthPaths.from_env
+    paths = await asyncio.to_thread(loader)
+    return await asyncio.to_thread(_auth_payload_sync, paths, state.settings)
+
+
+def _configured_counts(
+    status: dict[str, Any] | None,
+    settings: Any,
+) -> dict[str, Any]:
+    configured = 0
+    expired = 0
+    if isinstance(status, dict):
+        for provider in _STORE_PROVIDERS:
+            item = status.get(provider, {})
+            if item.get("configured"):
+                configured += 1
+            if item.get("expired"):
+                expired += 1
+    giga = _giga_summary(settings)
+    return {
+        "configured": configured,
+        "expired": expired,
+        "giga": giga["credentials"],
+        "store_error": status is None,
+    }
+
+
+def _auth_summary_sync(paths: AuthPaths, settings: Any) -> dict[str, Any]:
+    try:
+        status = admin_ops.store_status(paths)
+    except AuthStoreError:
+        return _configured_counts(None, settings)
+    return _configured_counts(status, settings)
+
+
+async def auth_summary(state: Any) -> dict[str, Any]:
+    loader = getattr(state, "auth_paths_loader", None) or AuthPaths.from_env
+    paths = await asyncio.to_thread(loader)
+    return await asyncio.to_thread(_auth_summary_sync, paths, state.settings)
+
+
+def _limit_summary(state: Any) -> dict[str, Any]:
+    policy = state.client_policy
+    return {
+        "rpm": policy.client_rpm,
+        "daily_requests": policy.daily_requests,
+        "anonymous_daily_requests": policy.anonymous_daily_requests,
+        "global_rpm": policy.global_rpm,
+        "client_max_concurrency": policy.max_concurrency,
+        "global_max_concurrency": state.proxy.global_max_concurrency,
+    }
+
+
+async def overview_payload(state: Any) -> dict[str, Any]:
+    settings = state.settings
+    broker = getattr(state, "verification_broker", None)
+    runtime_statuses = [runtime.status() for runtime in state.runtimes.values()]
+    pending = (
+        state.client_limiter.pending_concurrency
+        or state.proxy.pending_global_concurrency
+        or any(runtime.rate_limit_pending for runtime in state.runtimes.values())
+    )
+    return {
+        "service": settings.app_name,
+        "version": settings.version,
+        "environment": settings.environment,
+        "uptime_seconds": round(time.time() - state.started_at, 2),
+        "default_alias": settings.default_alias,
+        "rate_limit": {
+            "profile": state.client_policy.profile.value,
+            "desired": settings.rate_limit_profile.value,
+            "pending": bool(pending),
+            "source": state.client_policy.source,
+            "warning": state.client_policy.warning,
+            "limits": _limit_summary(state),
+        },
+        "providers": {
+            "total": len(runtime_statuses),
+            "enabled": sum(1 for item in runtime_statuses if item.get("enabled")),
+            "healthy": sum(1 for item in runtime_statuses if item.get("health", {}).get("ok")),
+            "breaker_open": sum(
+                1 for item in runtime_statuses if item.get("breaker", {}).get("open")
+            ),
+        },
+        "auth": await auth_summary(state),
+        "verifications": await broker.stats() if broker is not None else {},
+        "metrics": state.metrics.snapshot(),
+    }
+
+
+def logs_payload(
+    buffer: Any,
+    *,
+    after: int = 0,
+    limit: int = 100,
+    level: str | None = None,
+    provider: str | None = None,
+) -> dict[str, Any]:
+    if buffer is None:
+        return {
+            "entries": [],
+            "next_after": after,
+            "buffer_size": 0,
+        }
+    entries = buffer.entries(after=after, limit=limit, level=level, provider=provider)
+    next_after = entries[-1]["seq"] if entries else buffer.next_after(after)
+    return {
+        "entries": entries,
+        "next_after": next_after,
+        "buffer_size": buffer.size,
+    }
+
+
+def _gateway_base_url(settings: Any) -> str:
+    host = settings.host.strip() or "127.0.0.1"
+    if host in _WILDCARD_HOSTS:
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{settings.port}"
+
+
+def _opencode_models(aliases: dict[str, list[str]], default_alias: str) -> dict[str, Any]:
+    names = sorted(aliases) or [default_alias]
+    models: dict[str, Any] = {}
+    for alias in names:
+        targets = aliases.get(alias, [])
+        label = f"{alias} ({', '.join(targets)})" if targets else alias
+        models[alias] = {
+            "name": label,
+            "modelID": alias,
+            "capabilities": {
+                "tools": True,
+                "input": ["text"],
+                "output": ["text"],
+                "freeform": [],
+            },
+            "limit": {"context": 128000, "output": 8192},
+        }
+    return models
+
+
+def opencode_config_payload(state: Any) -> dict[str, Any]:
+    settings = state.settings
+    aliases = dict(state.proxy_config.aliases)
+    default_alias = settings.default_alias
+    base_url = _gateway_base_url(settings)
+    models = _opencode_models(aliases, default_alias)
+    config = {
+        "$schema": "https://opencode.ai/config.json",
+        "model": f"freeproxy/{default_alias}",
+        "providers": {
+            "freeproxy": {
+                "name": "FreeProxyAPI",
+                "env": ["FREEPROXY_API_KEY"],
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {
+                    "baseURL": f"{base_url}/v1",
+                    "headerTimeout": 660000,
+                    "chunkTimeout": 660000,
+                },
+                "compatibility": {
+                    "maxTokensField": "max_tokens",
+                    "streamUsage": False,
+                },
+                "models": models,
+            }
+        },
+    }
+    header = [
+        "// Конфиг OpenCode для FreeProxyAPI, сгенерирован локальным UI.",
+        "// Ключ клиента здесь НЕ хранится: задайте FREEPROXY_API_KEY перед запуском OpenCode.",
+    ]
+    if not settings.api_key_list and settings.allow_anonymous:
+        header.append(
+            "// Анонимный режим: подойдёт любое непустое значение, "
+            "например FREEPROXY_API_KEY=local."
+        )
+    content = "\n".join(header) + "\n" + json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    return {
+        "filename": "opencode.jsonc",
+        "content": content,
+        "base_url": f"{base_url}/v1",
+        "models": sorted(models),
+    }
+
+
+__all__ = [
+    "auth_payload",
+    "auth_summary",
+    "logs_payload",
+    "models_payload",
+    "opencode_config_payload",
+    "overview_payload",
+    "providers_payload",
+]

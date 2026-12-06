@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}Авторизация — FreeProxyAPI{% endblock %}
+{% block content %}
+<h1>Авторизация провайдеров</h1>
+<p class="muted">Store: <code>{{ auth.store }}</code>. Значения токенов и cookies здесь не показываются.</p>
+{% if auth.error %}
+<p class="alert" role="alert">{{ auth.error }}</p>
+{% endif %}
+
+<section class="card">
+  <div class="toolbar">
+    <button type="button" data-auth-export>Экспортировать auth-файлы</button>
+    <span class="muted" data-auth-export-status></span>
+  </div>
+  <div class="table-wrap">
+  <table>
+    <thead>
+      <tr><th>Провайдер</th><th>Статус</th><th>Cookies</th><th>Длина токена</th><th>Профиль браузера</th></tr>
+    </thead>
+    <tbody>
+      {% for provider in auth.providers %}
+      <tr>
+        <td><code>{{ provider.provider }}</code></td>
+        <td>
+          {% if provider.configured and not provider.expired %}<span class="badge ok">настроен</span>
+          {% elif provider.expired %}<span class="badge bad">истёк</span>
+          {% else %}<span class="badge">нет</span>{% endif %}
+        </td>
+        <td>{{ "есть" if provider.has_cookies else "—" }}</td>
+        <td>{{ provider.token_length }}</td>
+        <td>{{ "есть" if provider.profile_present else "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="card">
+  <h2>GigaChat</h2>
+  <dl class="facts">
+    <dt>Credentials</dt><dd>{{ auth.giga.credentials }}</dd>
+    <dt>CA bundle</dt>
+    <dd>{% if auth.giga.ca_bundle_present %}найден{% elif auth.giga.ca_bundle %}настроен, файл не найден{% else %}не настроен{% endif %}</dd>
+    <dt>Проверка TLS</dt><dd>{{ "включена" if auth.giga.verify_ssl else "выключена" }}</dd>
+  </dl>
+</section>
+
+<section class="card">
+  <h2>Как обновить авторизацию</h2>
+  <p>Вход в браузере остаётся ручным шагом CLI: капча и WAF не обходятся автоматически.</p>
+  <pre class="snippet">uv run freeproxy-auth login all
+uv run freeproxy-auth status</pre>
+  <p class="muted">Экспорт auth-файлов нужен для внешних репозиториев провайдеров; он не печатает значения токенов.</p>
+</section>
+{% endblock %}
