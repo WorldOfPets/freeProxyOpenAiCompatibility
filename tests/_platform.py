@@ -8,6 +8,7 @@ UNIX-only results, so the same suite can run on the Windows CI runner.
 
 from __future__ import annotations
 
+import ntpath
 import os
 import stat
 from pathlib import Path
@@ -18,6 +19,27 @@ WINDOWS = os.name == "nt"
 POSIX = not WINDOWS
 
 requires_posix = pytest.mark.skipif(WINDOWS, reason="POSIX-only behaviour")
+
+
+def _link_target_key(target: str, *, windows: bool) -> str:
+    """Compare link targets lexically, accounting for Windows path prefixes."""
+    if not windows:
+        return target
+
+    if target.lower().startswith("\\\\?\\unc\\"):
+        target = "\\\\" + target[8:]
+    elif target.startswith("\\\\?\\"):
+        target = target[4:]
+    return ntpath.normcase(target)
+
+
+def assert_symlink_target(link: Path, expected: Path) -> None:
+    """Assert a link's stored target without following or resolving it."""
+    actual_target = os.readlink(link)
+    expected_target = os.fspath(expected)
+    assert _link_target_key(actual_target, windows=WINDOWS) == _link_target_key(
+        expected_target, windows=WINDOWS
+    )
 
 
 def assert_private_mode(path: Path) -> None:

@@ -68,6 +68,19 @@ function Set-PrivateRootAcl {
     )
 }
 
+function Get-FileSystemAcl {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath
+    )
+
+    $item = Get-Item -LiteralPath $LiteralPath -Force
+    if ($item.PSIsContainer) {
+        return [System.IO.Directory]::GetAccessControl($LiteralPath)
+    }
+    return [System.IO.File]::GetAccessControl($LiteralPath)
+}
+
 # A marker is trusted only if it was created by this account and has no
 # permissive ACEs. This prevents another writer in a shared FP_HOME from
 # planting a marker to bypass the first-run recursive ACL repair.
@@ -76,16 +89,19 @@ if (Test-Path -LiteralPath $marker) {
     if ($markerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
         throw "Refusing reparse-point ACL marker: $marker"
     }
-    $markerAcl = Get-Acl -LiteralPath $marker
-    $markerOwner = ([System.Security.Principal.NTAccount]::new($markerAcl.Owner)).Translate(
+    $markerAcl = Get-FileSystemAcl -LiteralPath $marker
+    $markerOwner = $markerAcl.GetOwner(
         [System.Security.Principal.SecurityIdentifier]
     ).Value
     $markerContent = Get-Content -LiteralPath $marker -Raw -ErrorAction Stop
     $markerRulesArePrivate = $true
-    foreach ($rule in @($markerAcl.Access)) {
-        $ruleSid = $rule.IdentityReference.Translate(
-            [System.Security.Principal.SecurityIdentifier]
-        ).Value
+    $markerRules = $markerAcl.GetAccessRules(
+        $true,
+        $true,
+        [System.Security.Principal.SecurityIdentifier]
+    )
+    foreach ($rule in $markerRules) {
+        $ruleSid = $rule.IdentityReference.Value
         if ($ruleSid -notin $allowedSidValues) {
             $markerRulesArePrivate = $false
             break

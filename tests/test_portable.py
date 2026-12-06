@@ -18,6 +18,34 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize(
+    ("actual", "expected"),
+    [
+        (r"\\?\C:\Users\runner\file", r"c:/users/runner/file"),
+        (r"\\?\UNC\server\share\file", r"\\server\share\file"),
+    ],
+)
+def test_windows_symlink_target_key_normalizes_extended_paths(actual: str, expected: str) -> None:
+    from tests._platform import _link_target_key
+
+    assert _link_target_key(actual, windows=True) == _link_target_key(expected, windows=True)
+
+
+def test_windows_symlink_target_key_does_not_resolve_parent_components() -> None:
+    from tests._platform import _link_target_key
+
+    assert _link_target_key(r"\\?\C:\root\..\outside", windows=True) != (
+        _link_target_key(r"C:\outside", windows=True)
+    )
+
+
+def test_posix_symlink_target_key_preserves_literal_target() -> None:
+    from tests._platform import _link_target_key
+
+    target = "/tmp/root/../outside"
+    assert _link_target_key(target, windows=False) == target
+
+
 def _load_packaging_module(name: str, filename: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, ROOT / "packaging" / filename)
     if spec is None or spec.loader is None:
@@ -222,22 +250,26 @@ def test_windows_acl_normalizes_preexisting_protected_children(
         text=True,
     )
 
-    subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(acl_script),
-            "-Path",
-            str(home),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    acl_command = [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(acl_script),
+        "-Path",
+        str(home),
+    ]
+    # First invocation recursively repairs ACLs; the second validates the
+    # trusted-marker fast path without relying on the PowerShell Get-Acl module.
+    for _ in range(2):
+        subprocess.run(
+            acl_command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
     check_acl = r"""
 $ErrorActionPreference = 'Stop'
@@ -247,10 +279,19 @@ $paths = @($root, (Join-Path $root '.env'), (Join-Path $root 'secrets'),
            (Join-Path $root 'secrets/legacy'),
            (Join-Path $root 'secrets/legacy/tokens.json'))
 foreach ($path in $paths) {
-    foreach ($rule in (Get-Acl -LiteralPath $path).Access) {
-        $sid = $rule.IdentityReference.Translate(
-            [Security.Principal.SecurityIdentifier]
-        ).Value
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.PSIsContainer) {
+        $acl = [System.IO.Directory]::GetAccessControl($path)
+    } else {
+        $acl = [System.IO.File]::GetAccessControl($path)
+    }
+    $rules = $acl.GetAccessRules(
+        $true,
+        $true,
+        [Security.Principal.SecurityIdentifier]
+    )
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
         if ($sid -in $blocked) { throw "public ACL remains on $path ($sid)" }
     }
 }

@@ -17,7 +17,12 @@ from freeproxy.config import Settings
 from freeproxy.doctor import ERROR, WARN, Finding
 from tests.test_doctor import TEST_CA_PEM
 
-from ._platform import assert_mode, assert_private_mode, requires_posix
+from ._platform import (
+    assert_mode,
+    assert_private_mode,
+    assert_symlink_target,
+    requires_posix,
+)
 
 KEY = "client-key-0123456789abcdef"
 ADMIN_KEY = "admin-key-0123456789abcdef"
@@ -1808,7 +1813,7 @@ def test_symlinked_env_is_refused_without_force_env(tmp_path: Path) -> None:
 
     assert "symlink" in info.value.message.lower()
     assert env_file.is_symlink()
-    assert os.readlink(env_file) == str(outside)
+    assert_symlink_target(env_file, outside)
     assert outside.read_text(encoding="utf-8") == sentinel
     assert_mode(outside, 0o640)
     assert not list(tmp_path.glob(".env.bak-*"))
@@ -1823,7 +1828,7 @@ def test_dangling_env_symlink_is_refused_without_force_env(tmp_path: Path) -> No
         up.ensure_env(tmp_path)
 
     assert env_file.is_symlink()
-    assert os.readlink(env_file) == str(outside)
+    assert_symlink_target(env_file, outside)
     assert not outside.exists()
     assert not list(tmp_path.glob(".env.bak-*"))
 
@@ -1849,7 +1854,7 @@ def test_force_env_symlink_backs_up_link_and_writes_regular_env(tmp_path: Path) 
     backups = list(tmp_path.glob(".env.bak-*"))
     assert len(backups) == 1
     assert backups[0].is_symlink()
-    assert os.readlink(backups[0]) == str(outside)
+    assert_symlink_target(backups[0], outside)
     assert outside.read_text(encoding="utf-8") == sentinel
     assert_mode(outside, 0o640)
 
@@ -1869,7 +1874,7 @@ def test_force_env_dangling_symlink_backs_up_link_without_creating_target(
     backups = list(tmp_path.glob(".env.bak-*"))
     assert len(backups) == 1
     assert backups[0].is_symlink()
-    assert os.readlink(backups[0]) == str(outside)
+    assert_symlink_target(backups[0], outside)
     assert not outside.exists()
 
 
@@ -1887,7 +1892,7 @@ def test_force_env_skips_dangling_bak_symlink(
 
     assert plan.action == "overwrite"
     assert occupied.is_symlink()
-    assert os.readlink(occupied) == str(outside)
+    assert_symlink_target(occupied, outside)
     assert not outside.exists()
     fresh = tmp_path / ".env.bak-20240102-030405-1"
     assert fresh.is_file() and not fresh.is_symlink()
