@@ -3,7 +3,8 @@
 Base URL: `http://127.0.0.1:8080`
 
 Все `/v1/*` и `/admin/*` требуют авторизации. `/health` и `/readyz` — публичные.
-Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`.
+Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`. Локальный HTML-интерфейс:
+`/ui` (admin key или loopback, вне OpenAPI; см. [ui.md](ui.md)).
 
 ## Авторизация
 

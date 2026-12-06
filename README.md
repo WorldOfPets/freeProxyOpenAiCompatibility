@@ -51,6 +51,11 @@ GigaChat. Все провайдеры работают **внутри одног
   на каждого провайдера, очередь и circuit breaker.
 - `429` с `Retry-After` и стандартными `X-RateLimit-*` заголовками.
 - Health/readiness и админ-статистика без утечки ключей.
+- Локальный веб-интерфейс `/ui` (Jinja2 + vanilla JS, без CDN и сборки):
+  dashboard, провайдеры/модели, auth-статус и экспорт, ring-buffer логов,
+  SSE-playground, переключатель rate-limit и генератор `opencode.jsonc`.
+  Защищён admin key или loopback, серверной сессией, CSRF и строгим CSP;
+  `/v1/*` и `/admin/*` не меняются. Подробно: [docs/ui.md](docs/ui.md).
 - Opt-in egress-прокси пул (`FP_PROXY_*`): chat-трафик выбранных провайдеров
   идёт через доверенные HTTP(S)-прокси; по умолчанию выключен. `freeproxy-auth`,
   `freeproxy-verify`, OAuth/captcha и CA всегда напрямую; gateway-браузер
@@ -327,6 +332,10 @@ uv run python scripts/smoke.py --api-key <ваш-ключ>
 ```
 
 Swagger: `http://127.0.0.1:8080/docs`.
+
+Локальный UI: `http://127.0.0.1:8080/ui`. Если задан `FP_ADMIN_API_KEY`,
+потребуется вход; без ключа UI доступен только с loopback. Подробности:
+[docs/ui.md](docs/ui.md).
 
 ### 6. Подключите OpenCode
 
@@ -789,6 +798,8 @@ Retry-After: 60          # только при 429/503
 |---|---|---|---|
 | `GET` | `/health` | нет | liveness |
 | `GET` | `/readyz` | нет | проверка upstream'ов |
+| `GET` | `/ui` | admin key / loopback | локальный веб-интерфейс (вне OpenAPI) |
+| `*` | `/ui/api/*` | сессия UI + CSRF | JSON API интерфейса (вне OpenAPI) |
 | `GET` | `/v1/models` | да | список моделей |
 | `POST` | `/v1/chat/completions` | да | чат, JSON или SSE |
 | `POST` | `/v1/responses` | да | Responses API (Codex), JSON или SSE |
@@ -1031,8 +1042,11 @@ src/freeproxy/
 ├── providers/           # HTTP-адаптер и runtime провайдера
 ├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
 ├── verification/        # HITL captcha/WAF/auth broker, CLI and profile handoff
-├── services/            # routing + proxy/streaming
+├── services/            # routing + proxy/streaming + shared admin operations
 ├── auth/                # Playwright capture, token store, encrypted profile export/import
+├── ui/                  # /ui router, session/CSRF/CSP, payloads, SSE test chat
+├── templates/ui/        # Jinja2 pages (русский интерфейс)
+├── static/ui/           # локальные app.css/app.js без CDN
 └── api/                 # chat, models, health, admin
 tests/                   # pytest + mock upstream transport
 scripts/                 # smoke, check_upstreams, run_upstreams
@@ -1153,6 +1167,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
+- [docs/ui.md](docs/ui.md) — локальный `/ui`: доступ, сессии/CSRF/CSP, API, SSE, логи.
 - [docs/architecture.md](docs/architecture.md) — устройство и поток запроса.
 - [docs/egress-proxy.md](docs/egress-proxy.md) — opt-in egress-прокси пул: режимы, матрица провайдеров, безопасность и диагностика.
 - [docs/troubleshooting.md](docs/troubleshooting.md) — диагностика.

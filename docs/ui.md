@@ -1,0 +1,220 @@
+# Локальный веб-интерфейс (`/ui`)
+
+FreeProxyAPI содержит встроенный локальный UI для управления шлюзом без
+запоминания `curl`-команд. Он не заменяет `/v1` и `/admin`: это HTML-оболочка
+над теми же сервисами, с отдельной серверной сессией, CSRF-защитой и строгим
+CSP. Никакие CDN, npm-сборка и внешние шрифты не используются — все ассеты
+лежат в пакете `freeproxy`.
+
+## Запуск
+
+```bash
+uv run freeproxy
+# UI:      http://127.0.0.1:8080/ui
+# Swagger: http://127.0.0.1:8080/docs
+```
+
+UI не нужно включать отдельным флагом и он не попадает в OpenAPI, чтобы не
+менять OpenAI-контракт.
+
+## Доступ
+
+Возможны два режима — они повторяют правила `/admin/*`:
+
+1. **`FP_ADMIN_API_KEY` задан.** `GET /ui` показывает форму входа. Ключ
+   проверяется через `secrets.compare_digest`; при успехе серверный session ID
+   **ротируется** (старая pre-auth сессия удаляется), а cookie `fp_ui_session`
+   выдаётся заново. Неверный ключ возвращает `401` с общим сообщением без эха
+   введённого значения. Неудачные попытки ограничены: 5 ошибок за 60 секунд на
+   peer IP (заголовки `Forwarded`/`X-Forwarded-For` для throttle **не
+   используются** — их может подделать клиент).
+2. **`FP_ADMIN_API_KEY` пуст.** UI доступен только с loopback
+   (`127.0.0.1`, `::1`, `localhost`). Запросы с `Forwarded`,
+   `X-Forwarded-For` или не-loopback `Host` отклоняются с `403`. Для удалённого
+   доступа задайте admin key и поставьте TLS reverse proxy.
+
+Все страницы `/ui/*` и все `/ui/api/*`, кроме `/ui/static/*`, используют
+серверную сессию. `/ui/static/*` отдаётся без сессии (только CSS/JS пакета).
+
+## Сессии, CSRF и cookie
+
+- Сессии in-memory: TTL 8 часов, не более 256 штук, просроченные удаляются при
+  обращении. Это осознанно: несколько воркеров uvicorn не разделяют сессии и
+  ring buffer логов, запускайте один процесс.
+- Cookie: `fp_ui_session`, `HttpOnly`, `SameSite=Lax`, `Path=/ui`,
+  `Max-Age=28800`, `Secure` при HTTPS (в admin-key режиме также при
+  `X-Forwarded-Proto: https` от TLS reverse proxy).
+- CSRF-токен хранится на сервере и рендерится в `<meta name="csrf-token">` и
+  hidden input формы. Для изменяющих запросов нужен `X-CSRF-Token` (JSON/fetch)
+  или поле `csrf_token` (HTML-форма). Сравнение — constant-time.
+- Дополнительно проверяются `Origin` (если передан) и `Sec-Fetch-Site`:
+  разрешены только same-origin и `none`. `cross-site`/`same-site` и чужой
+  `Origin` дают `403`. В режиме admin key `X-Forwarded-Proto` учитывается для
+  сверки схемы за TLS reverse proxy; в loopback-режиме такие заголовки
+  запрещены.
+- `POST /ui/logout` требует CSRF, удаляет серверную сессию и cookie.
+- CSRF-токен не является секретом, но и он, и session ID не пишутся в логи.
+
+## Заголовки безопасности
+
+Для каждого ответа под `/ui` (включая `/ui/static/*`) выставляются:
+
+```text
+Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+X-Frame-Options: DENY
+Permissions-Policy: camera=(), microphone=(), geolocation=()
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Resource-Policy: same-origin
+Cache-Control: no-store
+```
+
+Middleware — чистый ASGI, поэтому SSE не буферизуется. На `/docs`, `/redoc`,
+`/openapi.json`, `/v1/*` и `/admin/*` CSP не навешивается.
+
+HTML-шаблоны используют Jinja autoescape; динамические значения не помечаются
+`|safe`. JS вставляет данные через `textContent`/`createElement`, без
+`innerHTML`, `eval` и inline-обработчиков.
+
+## Страницы
+
+| Путь | Назначение |
+|---|---|
+| `/ui` | dashboard: состояние, профиль лимитов, метрики, сводка auth |
+| `/ui/login` | форма admin key (в loopback-режиме редиректит на `/ui`) |
+| `/ui/logout` | `POST` + CSRF, завершение сессии |
+| `/ui/providers` | health, breaker, RPM/квоты/concurrency, сброс провайдера |
+| `/ui/models` | alias'ы, fallback-цепочки, доступные модели |
+| `/ui/auth` | auth-статус, GigaChat credentials, экспорт auth-файлов |
+| `/ui/logs` | ring buffer логов с фильтрами и polling |
+| `/ui/playground` | тестовый чат через SSE |
+| `/ui/opencode` | генератор `opencode.jsonc` (без ключа) |
+
+Страницы dashboard/providers/models/auth/opencode рендерят начальные данные
+сервером и полезны без JS. JS нужен для переключения профиля лимитов, сброса
+провайдера, экспорта, polling логов, SSE-теста, копирования/скачивания конфига.
+
+Мобильная вёрстка адаптивная, шрифты системные, тёмная тема поддерживается
+через `prefers-color-scheme`.
+
+## JSON API
+
+Все ответы — JSON. Ошибки имеют вид:
+
+```json
+{"error": {"message": "Текст для оператора", "code": "machine_code"}}
+```
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| `GET` | `/ui/api/session` | `authenticated`, `admin_key_required`, `csrf_token`, `expires_at`; требуется сессия, pre-auth создаёт страница входа |
+| `GET` | `/ui/api/overview` | service/version/environment/uptime, alias, лимиты, сводка провайдеров/auth/verification, metrics |
+| `GET` | `/ui/api/providers` | санитизированный список провайдеров |
+| `POST` | `/ui/api/providers/{id}/reset` | сброс breaker/RPM/суточной квоты |
+| `GET` | `/ui/api/models` | alias'ы, `available_models()`, `default_alias`, `strict_models` |
+| `GET` | `/ui/api/auth` | статус auth store, профили, GigaChat, безопасный путь store |
+| `POST` | `/ui/api/auth/export` | экспорт auth-файлов; возвращает только basename |
+| `GET` | `/ui/api/logs` | `after`, `limit` (1..200), `level`, `provider` |
+| `POST` | `/ui/api/rate-limit` | `{"profile": "safe|balanced|max"}`; `202` при pending concurrency |
+| `POST` | `/ui/api/test-chat` | SSE-тест чата |
+| `GET` | `/ui/api/opencode-config` | готовый `opencode.jsonc` |
+
+`providers` не отдают `health.detail`, `breaker.last_error`, upstream-ключи и
+cookies; `base_url` проходит через `safe_url` (userinfo удаляется). Auth API
+не отдаёт абсолютный путь store: под CWD путь относительный, иначе basename.
+GigaChat показывает только `SET|INCOMPLETE|MISSING` и наличие CA bundle, без
+значений.
+
+## SSE-тест чата
+
+`POST /ui/api/test-chat` принимает:
+
+```json
+{"model": "auto", "prompt": "Привет", "max_tokens": 256}
+```
+
+Правила:
+
+- `model` — alias или ID из `GET /v1/models`; иначе `400 invalid_model`;
+- `prompt` — непустой, не длиннее 32 000 символов;
+- `max_tokens` — от 1 до `min(FP_MAX_OUTPUT_TOKENS, 1024)`, по умолчанию 256;
+  превышение — `422 invalid_max_tokens` (без молчаливого clamp).
+
+Сервер сам вызывает `POST /v1/chat/completions` с `stream: true` через
+`StreamingASGITransport`, с первым клиентским ключом из `FP_API_KEYS`. Если
+ключей нет, но включён `FP_ALLOW_ANONYMOUS=true`, заголовок не отправляется.
+Admin key как клиентский ключ не используется и в браузер не попадает.
+
+Нормализованный SSE:
+
+```text
+event: meta
+data: {"provider":"glm","model":"glm-4.7","request_id":"...","max_tokens":256}
+
+event: delta
+data: {"content":"..."}
+
+event: reasoning
+data: {"content":"..."}
+
+event: usage
+data: {"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}
+
+event: done
+data: {"finish_reason":"stop"}
+
+event: error
+data: {"message":"Безопасный текст","code":"rate_limit_exceeded"}
+```
+
+Ровно одно терминальное событие: `done` или `error`. Ошибка upstream
+превращается в `error` с безопасным текстом; пустой поток — `error` с
+`upstream_stream_empty`. Таймауты: connect 5 с, read 120 с, общий cap 180 с.
+Заголовки ответа: `text/event-stream`, `Cache-Control: no-store`,
+`X-Accel-Buffering: no`.
+
+Cleanup: upstream response и HTTP-клиент закрываются в `finally`; при
+disconnect/`CancelledError` отмена пробрасывается после очистки. Запрос не
+логируется — ни prompt, ни ответ.
+
+## Логи
+
+`configure_logging` создаёт `LogBuffer`: `deque(maxlen=500)`, монотонный `seq`,
+`threading.Lock`, handler в root logger. Запись содержит `ts`, `level`,
+`logger`, redacted `message`, `seq`, allowlisted extras (`request_id`,
+`provider`, `status_code`, `route`, `duration_ms`, `event`, `verification_id`,
+`reason`, `action`, `status`, `actor`, `attempt`, `rate_limit_profile` и др.) и
+`exception_type` **без traceback**. Тела запросов, промпты и `exc_info` не
+сохраняются.
+
+`redact_text` удаляет `Authorization`/`Cookie` заголовки, `Bearer ...`,
+`token=`, `api_key=`, `secret=`, `sk-...` и длинные токены. Фильтрация API:
+`after` (строго больше `seq`), `limit`, `level`, `provider`.
+
+## OpenCode-конфиг
+
+`GET /ui/api/opencode-config` возвращает `opencode.jsonc` с комментарием, что
+ключ не включён:
+
+- `model: "freeproxy/<default_alias>"` (обычно `freeproxy/auto`);
+- `env: ["FREEPROXY_API_KEY"]`;
+- `settings.baseURL` из `FP_HOST/FP_PORT`; `0.0.0.0`/`::` заменяются на
+  `127.0.0.1`;
+- `compatibility.maxTokensField = "max_tokens"`, `streamUsage: false`;
+- `models` по текущим alias'ам.
+
+При анонимном режиме добавляется комментарий, что можно задать
+`FREEPROXY_API_KEY=local`, но сам ключ не вставляется. `.env` не читается.
+
+## Ограничения
+
+- Сессии и ring buffer живут в памяти одного процесса; при рестарте они
+  пропадают. Multi-worker не поддерживается.
+- Логин в провайдеры остаётся CLI-шагом: `freeproxy-auth login ...`.
+  Капча/WAF не автоматизируются, UI не открывает браузерные профили.
+- In-memory throttle логина и сессии рассчитаны на локальный однопользовательский
+  сценарий; для публичного доступа нужен TLS reverse proxy и admin key.
+- UI не делает destructive clear-all авторизации: только статус и экспорт.
+- Скриншоты будут добавлены отдельно frontend-агентом; здесь только
+  функциональные шаблоны и минимальный CSS.
