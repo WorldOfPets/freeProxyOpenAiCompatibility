@@ -293,13 +293,17 @@ def _dsml_value(raw: str, string_attr: str | None) -> Any:
     return raw
 
 
-def _parse_dsml_tool_calls(text: str) -> list[dict[str, Any]]:
-    """Parse DeepSeek ``<||DSML|| invoke>`` blocks into OpenAI tool calls."""
+def _parse_dsml_tool_calls(text: str) -> list[dict[str, Any]] | None:
+    """Parse DeepSeek ``<||DSML|| invoke>`` blocks into OpenAI tool calls.
+
+    Returns ``None`` when any ``invoke`` lacks a name, so callers report the
+    whole response as malformed instead of forwarding a partial call list.
+    """
     calls: list[dict[str, Any]] = []
     for invoke in _DSML_INVOKE_RE.finditer(_normalize_tool_markup(text)):
         name = _dsml_attrs(invoke.group("attrs")).get("name", "").strip()
         if not name:
-            continue
+            return None
         arguments: dict[str, Any] = {}
         for parameter in _DSML_PARAMETER_RE.finditer(invoke.group("body")):
             attributes = _dsml_attrs(parameter.group("attrs"))
@@ -322,17 +326,24 @@ def _parse_dsml_tool_calls(text: str) -> list[dict[str, Any]]:
     return calls
 
 
-def looks_like_tool_markup(text: str) -> bool:
-    stripped = _normalize_tool_markup(text).strip()
+def looks_like_tool_markup(text: str, *, allow_dsml: bool = False) -> bool:
+    """Detect tool-call markup; ``allow_dsml`` also recognizes fullwidth DSML."""
+    stripped = text or ""
+    if allow_dsml:
+        stripped = _normalize_tool_markup(stripped)
+    stripped = stripped.strip()
     if not stripped:
         return False
     if stripped.startswith("```"):
         match = re.match(r"^```[\w.+-]*\s*(.*?)\s*```$", stripped, re.DOTALL)
         if match:
-            stripped = _normalize_tool_markup(match.group(1)).strip()
+            stripped = match.group(1)
+            if allow_dsml:
+                stripped = _normalize_tool_markup(stripped)
+            stripped = stripped.strip()
     if not stripped:
         return False
-    if re.search(r"[|]+\s*DSML\s*[|]+", stripped, re.IGNORECASE):
+    if allow_dsml and re.search(r"[|]+\s*DSML\s*[|]+", stripped, re.IGNORECASE):
         return True
     if stripped[0] not in '{"<[' and not stripped.upper().startswith("TOOL_CALL"):
         return False
@@ -348,7 +359,17 @@ def looks_like_tool_markup(text: str) -> bool:
     )
 
 
-def parse_tool_call(content: str) -> tuple[str, list[dict[str, Any]]] | None:
+def parse_tool_call(
+    content: str, *, allow_dsml: bool = False
+) -> tuple[str, list[dict[str, Any]]] | None:
+    """Parse OpenAI-style tool-call JSON.
+
+    ``allow_dsml`` opts a provider into DeepSeek's native ``<||DSML|| invoke>``
+    markup; the default keeps GLM and Qwen on the JSON-only behaviour.
+    Malformed DSML also returns ``None``; callers use
+    ``looks_like_tool_markup`` to distinguish "no markup" from "malformed
+    markup".
+    """
     if not content:
         return None
     cleaned = re.sub(r"```(?:json)?", "", content).replace("```", "").strip()
@@ -392,9 +413,10 @@ def parse_tool_call(content: str) -> tuple[str, list[dict[str, Any]]] | None:
                 "function": {"name": name, "arguments": argument_text},
             }
         ]
-    dsml_calls = _parse_dsml_tool_calls(content)
-    if dsml_calls:
-        return content, dsml_calls
+    if allow_dsml:
+        dsml_calls = _parse_dsml_tool_calls(content)
+        if dsml_calls:
+            return content, dsml_calls
     return None
 
 

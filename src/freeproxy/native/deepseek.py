@@ -905,14 +905,14 @@ class DeepSeekService:
         tool_calls: list[dict[str, Any]] | None = None
         content = parser.content
         if tools:
-            parsed = parse_tool_call(content)
+            parsed = parse_tool_call(content, allow_dsml=True)
             tool_calls = parsed[1] if parsed else None
             if tool_calls:
                 content = ""
                 finish_reason = "tool_calls"
             else:
                 content = "".join(buffered)
-                if looks_like_tool_markup(content):
+                if looks_like_tool_markup(content, allow_dsml=True):
                     yield self._tool_error("DeepSeek returned malformed tool-call markup")
                     yield b"data: [DONE]\n\n"
                     return
@@ -951,12 +951,12 @@ class DeepSeekService:
         content = parser.content
         finish_reason = parser.finalize()
         if tools:
-            parsed = parse_tool_call(content)
+            parsed = parse_tool_call(content, allow_dsml=True)
             tool_calls = parsed[1] if parsed else None
             if tool_calls:
                 content = ""
                 finish_reason = "tool_calls"
-            elif looks_like_tool_markup(content):
+            elif looks_like_tool_markup(content, allow_dsml=True):
                 raise NativeError(
                     502,
                     "DeepSeek returned malformed tool-call markup",
