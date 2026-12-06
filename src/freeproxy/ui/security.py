@@ -282,7 +282,13 @@ def _expected_origin(request: Request) -> str:
 
 def _check_origin(request: Request) -> None:
     origin = (request.headers.get("origin") or "").strip()
-    if origin and origin.rstrip("/") != _expected_origin(request):
+    # ``Origin: null`` is not a verifiable origin: Chromium sends it for
+    # native form POSTs under ``Referrer-Policy: no-referrer`` and for
+    # opaque/sandboxed contexts. It is not a bypass because ``validate_csrf``
+    # still requires the per-session token; a cross-site form instead sends
+    # ``Origin: https://attacker`` (or a distinct scheme/host) and is rejected
+    # below. Arbitrary Origin values remain forbidden.
+    if origin and origin.lower() != "null" and origin.rstrip("/") != _expected_origin(request):
         raise UIError(
             "Запрос отклонён: несовпадение Origin.",
             status_code=403,

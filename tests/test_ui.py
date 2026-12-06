@@ -845,3 +845,97 @@ def test_sanitizers_remove_credentials_and_absolute_paths() -> None:
     ):
         assert secret not in redacted
     assert "max_tokens=10" in redact_text("max_tokens=10")
+
+
+@pytest.mark.asyncio
+async def test_native_form_login_accepts_null_origin() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+        response = await client.post(
+            "/ui/login",
+            data={"admin_key": ADMIN_KEY, "csrf_token": _input_csrf(page.text)},
+            headers={"Origin": "null"},
+        )
+
+        assert response.status_code == 303
+        assert response.headers["location"] == "/ui"
+        cookie = response.headers.get("set-cookie", "")
+        assert cookie.startswith(f"{SESSION_COOKIE}=")
+        assert "HttpOnly" in cookie
+
+        dashboard = await client.get("/ui")
+        assert dashboard.status_code == 200
+        assert "Обзор" in dashboard.text
+
+
+@pytest.mark.asyncio
+async def test_null_origin_still_requires_a_valid_csrf_token() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+        csrf = _input_csrf(page.text)
+
+        missing = await client.post(
+            "/ui/login",
+            data={"admin_key": ADMIN_KEY},
+            headers={"Origin": "null"},
+        )
+        assert missing.status_code == 403
+        assert "CSRF" in missing.text
+
+        wrong = await client.post(
+            "/ui/login",
+            data={"admin_key": ADMIN_KEY, "csrf_token": "wrong-token"},
+            headers={"Origin": "NULL"},
+        )
+        assert wrong.status_code == 403
+        assert "CSRF" in wrong.text
+
+        # The failed attempts did not authenticate the pre-auth session.
+        assert "Вход в консоль" in (await client.get("/ui")).text
+        # A later native submit with the real token still works.
+        success = await client.post(
+            "/ui/login",
+            data={"admin_key": ADMIN_KEY, "csrf_token": csrf},
+            headers={"Origin": "null"},
+        )
+        assert success.status_code == 303
+
+
+@pytest.mark.asyncio
+async def test_foreign_origin_is_rejected_even_with_valid_csrf() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+        response = await client.post(
+            "/ui/login",
+            data={"admin_key": ADMIN_KEY, "csrf_token": _input_csrf(page.text)},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert response.status_code == 403
+        assert "Origin" in response.text
+        assert "Вход в консоль" in (await client.get("/ui")).text
+
+
+@pytest.mark.asyncio
+async def test_native_form_logout_accepts_null_origin() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        csrf = await _login(client)
+        response = await client.post(
+            "/ui/logout",
+            data={"csrf_token": csrf},
+            headers={"Origin": "null"},
+        )
+        assert response.status_code == 303
+        assert response.headers["location"] == "/ui/login"
+        assert "Вход в консоль" in (await client.get("/ui")).text
