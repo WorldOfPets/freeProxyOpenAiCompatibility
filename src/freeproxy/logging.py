@@ -3,10 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import threading
+from collections import deque
 from datetime import UTC, datetime
 from typing import Any
 
 from .cli_io import make_output_robust
+from .sanitize import redact_text
 
 _EXTRA_FIELDS = (
     "request_id",
@@ -30,6 +33,10 @@ _EXTRA_FIELDS = (
     "actor",
     "attempt",
 )
+
+_LOG_BUFFER_SIZE = 500
+_LOG_BUFFER_MESSAGE_LIMIT = 2000
+_LEVELS = {"critical", "error", "warning", "info", "debug", "notset"}
 
 
 class JsonFormatter(logging.Formatter):
@@ -63,14 +70,131 @@ class TextFormatter(logging.Formatter):
         return f"{base} {' '.join(extras)}".rstrip()
 
 
-def configure_logging(level: str = "INFO", log_format: str = "json") -> None:
+def _record_ts(record: logging.LogRecord) -> str:
+    try:
+        moment = datetime.fromtimestamp(record.created, UTC)
+    except (OverflowError, OSError, ValueError):
+        moment = datetime.now(UTC)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _safe_extra(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    return redact_text(value, limit=500)
+
+
+def _record_payload(record: logging.LogRecord, seq: int) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "seq": seq,
+        "ts": _record_ts(record),
+        "level": record.levelname.lower(),
+        "logger": record.name,
+        "message": redact_text(record.getMessage(), limit=_LOG_BUFFER_MESSAGE_LIMIT),
+    }
+    for field in _EXTRA_FIELDS:
+        value = getattr(record, field, None)
+        if value is not None:
+            payload[field] = _safe_extra(value)
+    if record.exc_info and record.exc_info[0] is not None:
+        payload["exception_type"] = record.exc_info[0].__name__
+    return payload
+
+
+class LogBuffer:
+    """Bounded, thread-safe ring buffer of sanitized log records.
+
+    Entries are numbered with a monotonically increasing ``seq`` so the UI can
+    poll ``after=<seq>`` without gaps.  Tracebacks, pending prompts and request
+    bodies are never stored: only the redacted message, allowlisted extras and
+    the exception *type*.
+    """
+
+    def __init__(self, maxlen: int = _LOG_BUFFER_SIZE) -> None:
+        if maxlen < 1:
+            raise ValueError("maxlen must be >= 1")
+        self._entries: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    @property
+    def size(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def add(self, record: logging.LogRecord) -> dict[str, Any]:
+        with self._lock:
+            self._seq += 1
+            payload = _record_payload(record, self._seq)
+            self._entries.append(payload)
+            return dict(payload)
+
+    def entries(
+        self,
+        *,
+        after: int = 0,
+        limit: int = 100,
+        level: str | None = None,
+        provider: str | None = None,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 200))
+        wanted_level = (level or "").strip().lower()
+        if wanted_level and wanted_level not in _LEVELS:
+            wanted_level = ""
+        wanted_provider = (provider or "").strip()
+        with self._lock:
+            snapshot = list(self._entries)
+        result: list[dict[str, Any]] = []
+        for entry in snapshot:
+            if entry["seq"] <= after:
+                continue
+            if wanted_level and entry["level"] != wanted_level:
+                continue
+            if wanted_provider and str(entry.get("provider") or "") != wanted_provider:
+                continue
+            result.append(dict(entry))
+            if len(result) >= limit:
+                break
+        return result
+
+    def next_after(self, after: int = 0) -> int:
+        with self._lock:
+            if not self._entries:
+                return after
+            return max(after, self._entries[-1]["seq"])
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(entry) for entry in self._entries]
+
+
+class LogBufferHandler(logging.Handler):
+    """Feed :class:`LogBuffer` from the root logger."""
+
+    def __init__(self, buffer: LogBuffer) -> None:
+        super().__init__()
+        self.buffer = buffer
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.buffer.add(record)
+        except Exception:  # noqa: BLE001 - logging must never break the caller
+            self.handleError(record)
+
+
+def configure_logging(level: str = "INFO", log_format: str = "json") -> LogBuffer:
     # Log messages may contain non-ASCII text (provider names, paths, prompts).
     make_output_robust()
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter() if log_format == "json" else TextFormatter())
+    buffer = LogBuffer()
+    buffer_handler = LogBufferHandler(buffer)
     root = logging.getLogger()
     root.handlers.clear()
     root.addHandler(handler)
+    root.addHandler(buffer_handler)
     root.setLevel(level.upper())
 
     for noisy in ("httpx", "httpcore", "uvicorn.access"):
@@ -79,3 +203,14 @@ def configure_logging(level: str = "INFO", log_format: str = "json") -> None:
     # Audit events (verification sessions, manual logins) must survive an
     # operator who sets FP_LOG_LEVEL=WARNING for the noisy request logs.
     logging.getLogger("freeproxy.audit").setLevel(logging.INFO)
+    return buffer
+
+
+__all__ = [
+    "JsonFormatter",
+    "LogBuffer",
+    "LogBufferHandler",
+    "TextFormatter",
+    "configure_logging",
+    "_EXTRA_FIELDS",
+]
