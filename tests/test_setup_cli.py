@@ -779,6 +779,8 @@ def test_detect_codex_version_parses_cli_output(
     monkeypatch.setattr(f"{_CODEX_MODULE}.shutil.which", _fake_which("/usr/bin/codex"))
     monkeypatch.setenv("FP_API_KEYS", "must-not-leak")
     monkeypatch.setenv("SECRET_TOKEN", "must-not-leak")
+    monkeypatch.setenv("TEMP", "C:\\Temp")
+    monkeypatch.setenv("APPDATA", "C:\\AppData")
     calls: list[tuple[list[str], dict]] = []
 
     def fake_run(argv, **kwargs):
@@ -794,6 +796,8 @@ def test_detect_codex_version_parses_cli_output(
     assert "FP_API_KEYS" not in probe_env
     assert "SECRET_TOKEN" not in probe_env
     assert "PATH" in probe_env
+    assert probe_env["TEMP"] == "C:\\Temp"
+    assert probe_env["APPDATA"] == "C:\\AppData"
 
 
 def test_codex_cli_uses_responses_for_modern_version(
