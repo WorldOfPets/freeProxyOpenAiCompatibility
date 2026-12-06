@@ -22,6 +22,20 @@ captured auth files. Redact logs before attaching them.
 4. If the leak came from this repository, report it through the private
    advisory link above.
 
+## Captured session data
+
+If captured account, device or session data was committed to this repository:
+
+1. Revoke/rotate the upstream session or token with the provider first.
+2. Replace the data in the current tree with deterministic synthetic
+   placeholders; never commit a real capture, even in tests or fixtures.
+3. Do not silently rewrite shared Git history. A history rewrite requires
+   maintainer coordination, a rotation check and a coordinated force-push.
+   Until that happens, assume historical commits still contain the data.
+
+Removing the current file does not erase prior commits. Treat the captured
+session as compromised regardless of the current tree state.
+
 ## Supported versions
 
 Security fixes are applied to the latest `master` and the current `0.1.x`

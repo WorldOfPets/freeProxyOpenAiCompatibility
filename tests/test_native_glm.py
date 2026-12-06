@@ -20,7 +20,7 @@ from freeproxy.native.glm import (
     generate_signature,
 )
 from freeproxy.native.glm_captcha import device_token_gen
-from freeproxy.native.glm_captcha.replay_template import REPLAY_SESSION
+from freeproxy.native.glm_captcha.replay_template import REPLAY_FIELDS, REPLAY_SESSION
 from freeproxy.native.glm_captcha.solver import (
     CaptchaError,
     GlmCaptchaSolver,
@@ -299,6 +299,15 @@ async def test_gateway_routes_glm_native_in_process(tmp_path):
     assert response.status_code == 200
     assert response.json()["choices"][0]["message"]["content"] == "glm native"
     assert response.headers["x-freeproxy-provider"] == "glm"
+
+
+def test_replay_template_uses_only_synthetic_session_data():
+    assert REPLAY_SESSION["sessionKey"] == "synthetic-key-01"
+    assert REPLAY_SESSION["ip"] == "192.0.2.10"
+    assert REPLAY_SESSION["sessionId"].startswith("0" * 32)
+    assert len(REPLAY_SESSION["sessionId"]) == 81
+    assert REPLAY_FIELDS[42] == REPLAY_SESSION["ip"]
+    assert REPLAY_FIELDS[87] == REPLAY_SESSION["serverTs"]
 
 
 def test_glm_fresh_payload_round_trips():
