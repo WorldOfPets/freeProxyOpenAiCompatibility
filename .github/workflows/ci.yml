@@ -42,3 +42,17 @@ jobs:
       - name: Tests with coverage
         if: runner.os == 'Linux'
         run: uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=65
+
+      - name: Build portable archives
+        run: uv run python packaging/build_portable.py
+
+      - name: Smoke-test Linux core archive
+        if: runner.os == 'Linux'
+        run: uv run python packaging/smoke_portable.py dist/portable/*-linux-x64-core.tar.gz
+
+      - name: Smoke-test Windows core archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem dist/portable/*-windows-x64-core.zip | Select-Object -First 1
+          uv run python packaging/smoke_portable.py $archive.FullName

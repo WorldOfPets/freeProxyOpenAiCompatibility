@@ -48,7 +48,7 @@ state/gateway.log        лог шлюза
 venv/                    приватное Python-окружение
 python/                  управляемая версия Python
 uv-cache/                кэш uv и загруженных wheel-файлов
-ms-playwright/           Chromium для Qwen (core-архив)
+ms-playwright/           Chromium для Qwen (browser-архив или после установки)
 ```
 
 `FP_STATE_DIR` переопределяет только каталог `state/`. `XDG_STATE_HOME`
@@ -108,9 +108,16 @@ first-run путь: запуск bundled `uv`, создание venv, прове
         http://127.0.0.1:8080/v1/chat/completions
    ```
 8. Проверить, что `freeproxy-down` останавливает шлюз, а `freeproxy-logs`
-   показывает лог.
+    показывает лог.
 9. Для Linux дополнительно: `./install-systemd.sh` и
    `systemctl --user status freeproxy.service`.
+
+На Windows PowerShell нужен для запуска и защиты данных. Каталог с данными
+(`FP_HOME`, по умолчанию `%LOCALAPPDATA%\FreeProxyAPI`) должен находиться на
+NTFS, поскольку exFAT/FAT32 не поддерживают нужные ACL. Сам ZIP можно распаковать
+в любой доступный для записи каталог; при нестандартном `FP_HOME` выберите
+NTFS-путь. Если PowerShell или изменение ACL заблокировано политикой системы,
+лаунчер остановится, а не запустит приложение с незащищёнными секретами.
 
 ## Systemd --user (Linux)
 
@@ -146,5 +153,6 @@ journalctl --user -u freeproxy.service -f
 3. smoke-тест core-архива;
 4. публикация архивов, `SHA256SUMS` и CycloneDX SBOM в GitHub Release.
 
-`.github/workflows/ci.yml` прогоняет тесты на обеих ОС; POSIX-специфичные
-тесты помечены `requires_posix` и пропускаются на Windows.
+`.github/workflows/ci.yml` прогоняет тесты и собирает/проверяет core-архивы
+на обеих ОС; POSIX-специфичные тесты помечены `requires_posix` и пропускаются
+на Windows.

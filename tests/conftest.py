@@ -21,12 +21,15 @@ Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
 def _clear_giga_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host-level GIGA_* exports out of every test.
 
-    Only GigaChat variables are cleared (case-insensitively); unrelated FP_*
-    variables stay available because other tests rely on them.
+    Portable home/state overrides are also cleared so tests never redirect
+    fixture data into a developer's real portable installation. Other FP_*
+    variables stay available because some tests rely on them.
     """
     for name in list(os.environ):
         if name.upper().startswith(("GIGA_", "FP_GIGA_")):
             monkeypatch.delenv(name, raising=False)
+    for name in ("FP_HOME", "FP_STATE_DIR"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def make_provider(

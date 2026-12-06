@@ -234,6 +234,9 @@ Windows:
 Первый запуск создаёт приватное окружение в
 `%LOCALAPPDATA%\FreeProxyAPI` (данные, `secrets/`, `.env`). Ничего не
 записывается в `Program Files` и не требует UAC.
+PowerShell требуется для настройки ACL; каталог данных должен быть на NTFS
+(стандартный `%LOCALAPPDATA%` подходит). ZIP можно распаковать в другой
+доступный каталог, но `FP_HOME` на FAT/exFAT не поддерживается.
 
 Linux:
 
@@ -604,7 +607,8 @@ uv run freeproxy-logs --follow
 `%LOCALAPPDATA%\FreeProxyAPI\state` на Windows, `$FP_HOME/state` в portable
 сборке), проверяет командную строку процесса через `/proc/<pid>/cmdline` или
 `Win32_Process`, что это действительно freeproxy, и только затем завершает его
-(SIGTERM, при необходимости SIGKILL; на Windows — terminate/force terminate).
+(SIGTERM, при необходимости SIGKILL; на Windows — мягкий `taskkill`, затем
+`taskkill /F` только если процесс не завершился).
 Чужие процессы не трогаются. `--force` без PID-файла ищет слушателя порта:
 сначала проверяет, что `/health` отвечает payload'ом FreeProxyAPI, затем
 находит PID через `/proc/net/tcp` и fd-ссылки (Linux) или `netstat -ano`

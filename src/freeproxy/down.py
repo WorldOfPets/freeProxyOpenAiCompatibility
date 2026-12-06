@@ -4,9 +4,9 @@ Safety rules:
 
 - only a PID recorded in the state ``gateway.pid`` (or, with ``--force``, the
   PID that listens on the configured port) is considered;
-- the process must be a Python interpreter launched as ``-m freeproxy`` (or
-  ``-m uvicorn freeproxy.main:app``); unrelated mentions of these strings do
-  not qualify;
+- the process must be a Python interpreter launched as ``-m freeproxy``, its
+  ``freeproxy`` console script, or ``-m uvicorn freeproxy.main:app``; unrelated
+  mentions of these strings do not qualify;
 - the PID file is removed only when it still records the PID that was stopped.
 
 ``--dry-run`` prints the action without sending a signal. ``--json`` prints
@@ -41,11 +41,14 @@ _NETWORK_TIMEOUT_SECONDS = 3.0
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
 PROC_ROOT = Path("/proc")
 _TERM_SIGNAL = getattr(signal, "SIGTERM", 15)
-_KILL_SIGNAL = getattr(signal, "SIGKILL", _TERM_SIGNAL)
 if sys.platform == "win32":
+    # Internal selector: Windows has no SIGKILL and os.kill maps both common
+    # signal values to TerminateProcess. The sentinel selects taskkill /F.
+    _KILL_SIGNAL = -1
     _TERM_LABEL = "terminate"
     _KILL_LABEL = "force terminate"
 else:
+    _KILL_SIGNAL = getattr(signal, "SIGKILL", _TERM_SIGNAL)
     _TERM_LABEL = "SIGTERM"
     _KILL_LABEL = "SIGKILL"
 
@@ -97,6 +100,7 @@ def _cmdline_windows(pid: int) -> list[str] | None:
     it is never executed.
     """
     script = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "$p = Get-CimInstance Win32_Process -Filter "
         f"'ProcessId = {int(pid)}' -ErrorAction SilentlyContinue; "
         "if ($p) { [Console]::Out.Write($p.CommandLine) }"
@@ -112,6 +116,8 @@ def _cmdline_windows(pid: int) -> list[str] | None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -160,17 +166,30 @@ def _cmdline(pid: int, proc_root: Path | None = None) -> list[str] | None:
 
 
 def _looks_like_gateway(argv: Sequence[str]) -> bool:
-    if len(argv) < 3 or argv[1] != "-m":
+    if not argv:
         return False
     executable = Path(argv[0].replace("\\", "/")).name.lower()
     if executable.endswith(".exe"):
         executable = executable[:-4]
+    if executable == "freeproxy":
+        return True
     if not (
         executable == "python"
         or (executable.startswith("python") and executable[6:].replace(".", "").isdigit())
     ):
         return False
 
+    if len(argv) < 2:
+        return False
+    if argv[1] != "-m":
+        # POSIX console entry points are Python scripts named `freeproxy`;
+        # Windows launchers may also expose that exact executable name.
+        script = Path(argv[1].replace("\\", "/")).name.lower()
+        if script.endswith(".exe"):
+            script = script[:-4]
+        return script == "freeproxy"
+    if len(argv) < 3:
+        return False
     module = argv[2].lower()
     if module in {"freeproxy", "freeproxy.__main__"}:
         return True
@@ -199,6 +218,43 @@ def _exited(pid: int) -> bool:
 
 
 def _send_signal(pid: int, sig: int) -> None:
+    if sys.platform == "win32":
+        if sig == _TERM_SIGNAL:
+            command = ["taskkill", "/PID", str(pid)]
+        elif sig == _KILL_SIGNAL:
+            command = ["taskkill", "/PID", str(pid), "/F"]
+        else:
+            raise DownError(f"unsupported Windows process action for PID {pid}.")
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="ascii",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            if _exited(pid):
+                return
+            if sig == _TERM_SIGNAL:
+                return
+            raise DownError(
+                f"cannot stop PID {pid} ({getattr(exc, 'strerror', None) or type(exc).__name__}).",
+                "Check that taskkill is available and the process is owned by this user.",
+            ) from None
+        if completed.returncode == 0 or _exited(pid):
+            return
+        if sig == _TERM_SIGNAL:
+            # A graceful taskkill request may not close a console process. Let
+            # _stop wait for its timeout and make a distinct /F attempt.
+            return
+        raise DownError(
+            f"cannot force-stop PID {pid}.",
+            "Check that the process is owned by this user.",
+        )
+
     try:
         os.kill(pid, sig)
     except ProcessLookupError:
@@ -329,13 +385,23 @@ def _listener_inodes(port: int, proc_root: Path | None = None) -> set[str]:
     return inodes
 
 
+def _wildcard_endpoint(endpoint: str) -> bool:
+    """Recognise netstat's invariant wildcard foreign endpoint for a listener."""
+    if not endpoint.endswith(":0"):
+        return False
+    address = endpoint.rsplit(":", 1)[0].strip("[]").lower()
+    return address in {"0.0.0.0", "::", "*"}
+
+
 def _listener_pid_windows(port: int) -> int | None:
-    """Return the PID listening on *port* using ``netstat -ano``."""
+    """Return the listener PID without parsing localized netstat state text."""
     try:
         completed = subprocess.run(
             ["netstat", "-ano", "-p", "tcp"],
             capture_output=True,
             text=True,
+            encoding="ascii",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -345,10 +411,11 @@ def _listener_pid_windows(port: int) -> int | None:
         fields = line.split()
         if len(fields) < 5 or fields[0].upper() != "TCP":
             continue
-        local = fields[1]
-        if not local.endswith(f":{port}"):
+        try:
+            local_port = int(fields[1].rsplit(":", 1)[1])
+        except (IndexError, ValueError):
             continue
-        if fields[3].upper() not in {"LISTENING", "LISTEN"}:
+        if local_port != port or not _wildcard_endpoint(fields[2]):
             continue
         try:
             pid = int(fields[4])
@@ -453,7 +520,8 @@ def _stop_verified(pid: int, *, pid_file: Path | None) -> DownResult:
             "refused",
             False,
             f"PID {pid} is running but its command line does not look like a "
-            "FreeProxyAPI gateway (no freeproxy/uvicorn marker); refusing to signal it.",
+            "FreeProxyAPI gateway (no recognized module or console-script marker); "
+            "refusing to signal it.",
         )
     try:
         stopped, detail = _stop(pid)

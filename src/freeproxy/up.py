@@ -194,16 +194,16 @@ def _repo_root(start: Path) -> Path | None:
 
 
 def _template_text(cwd: Path) -> str:
-    # Portable archives ship .env.example next to the launcher, without a
-    # pyproject.toml, so look for the template before the repo-root marker.
-    for candidate in (cwd, *cwd.parents):
-        example = candidate / ".env.example"
-        try:
-            return example.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            continue
+    # Never walk arbitrary parents: an unrelated /tmp/.env.example could
+    # otherwise seed secrets into a new project .env.
+    example = cwd / ".env.example"
+    try:
+        return example.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        pass
+
     root = _repo_root(cwd)
-    if root is not None:
+    if root is not None and root != cwd:
         example = root / ".env.example"
         try:
             return example.read_text(encoding="utf-8")
@@ -866,12 +866,32 @@ def _stop_spawned(process: subprocess.Popen[bytes], pid_file: Path | None) -> No
             pid_file.unlink(missing_ok=True)
 
 
+def _windows_listener_active(host: str, port: int, family: int) -> bool | None:
+    """Check for a live Windows listener after an exclusive-bind collision.
+
+    Windows may keep a recently closed socket unavailable during TIME_WAIT.
+    A connect probe distinguishes that state from an actively listening socket.
+    """
+    probe_host = host or ("::1" if family == socket.AF_INET6 else "127.0.0.1")
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.25)
+            result = probe.connect_ex((probe_host, port))
+            if result == 0:
+                return True
+            if result == 10061:  # WSAECONNREFUSED: no active listener
+                return False
+            return None
+    except (OSError, OverflowError, ValueError, UnicodeError):
+        return None
+
+
 def _port_is_free(host: str, port: int) -> bool:
     """Return True when *host*:*port* can be bound locally."""
     raw_host = host.strip().strip("[]")
+    family = socket.AF_INET6 if ":" in raw_host else socket.AF_INET
     if raw_host in _WILDCARD_HOSTS:
         raw_host = ""
-    family = socket.AF_INET6 if ":" in raw_host else socket.AF_INET
     try:
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -881,7 +901,13 @@ def _port_is_free(host: str, port: int) -> bool:
             else:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((raw_host, port))
-    except (OSError, OverflowError, ValueError, UnicodeError):
+    except OSError as exc:
+        if os.name == "nt" and (getattr(exc, "winerror", None) == 10048 or exc.errno == 10048):
+            # Only a definitive connection-refused result proves a TIME_WAIT
+            # collision without a listening service. Unknown results fail closed.
+            return _windows_listener_active(raw_host, port, family) is False
+        return False
+    except (OverflowError, ValueError, UnicodeError):
         return False
     return True
 

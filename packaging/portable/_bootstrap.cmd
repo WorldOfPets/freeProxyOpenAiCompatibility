@@ -84,7 +84,7 @@ exit /b 1
 echo FreeProxyAPI: bundled uv is missing or unusable. Re-extract the archive, or set FP_UV to a trusted uv executable.
 exit /b 1
 :acl_error
-echo FreeProxyAPI: could not restrict permissions on "%FP_HOME%". Choose a writable NTFS directory and retry.
+echo FreeProxyAPI: could not restrict permissions on "%FP_HOME%". Choose a writable NTFS directory and allow the PowerShell ACL script.
 exit /b 1
 :wheel_error
 echo FreeProxyAPI: the wheel is missing next to the launcher. Re-extract the archive.

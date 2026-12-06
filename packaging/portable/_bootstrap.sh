@@ -6,6 +6,7 @@
 # directory as this script.  Nothing is written outside the user's home and no
 # sudo/root access is required.
 set -eu
+umask 077
 
 MODULE="${FREEPROXY_MODULE:-freeproxy.up}"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -36,6 +37,8 @@ export UV_PYTHON_INSTALL_DIR="$FP_HOME/python"
 # first `freeproxy-auth login`; creating it now matches the documented layout.
 mkdir -p "$FP_HOME/secrets"
 chmod 700 "$FP_HOME/secrets" 2>/dev/null || true
+mkdir -p "$FP_HOME/state"
+chmod 700 "$FP_HOME/state" 2>/dev/null || true
 
 # Seed the user configuration once, without overwriting later edits.
 if [ "$ROOT" != "$FP_HOME" ]; then

@@ -592,6 +592,24 @@ def test_missing_env_example_uses_fallback_template(tmp_path: Path) -> None:
     assert plan.client_key in content
 
 
+def test_template_lookup_does_not_read_an_unrelated_parent(tmp_path: Path) -> None:
+    (tmp_path / ".env.example").write_text(
+        "FP_API_KEYS=untrusted-parent-secret\n", encoding="utf-8"
+    )
+    repo = tmp_path / "project"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (repo / ".env.example").write_text("FP_API_KEYS=project-template\n", encoding="utf-8")
+    cwd = repo / "work"
+    cwd.mkdir()
+
+    assert up._template_text(cwd) == "FP_API_KEYS=project-template\n"
+
+    loose = tmp_path / "loose" / "work"
+    loose.mkdir(parents=True)
+    assert up._template_text(loose) == up.FALLBACK_ENV
+
+
 def test_env_example_ships_no_public_client_key() -> None:
     root = Path(__file__).resolve().parents[1]
     lines = [
@@ -1381,6 +1399,40 @@ def test_port_is_free_detects_real_loopback_conflict(monkeypatch: pytest.MonkeyP
         port = listener.getsockname()[1]
         assert up._port_is_free("127.0.0.1", port) is False
     assert up._port_is_free("127.0.0.1", port) is True
+
+
+@pytest.mark.parametrize("listener_active", [False, True])
+def test_windows_port_collision_checks_for_live_listener(
+    monkeypatch: pytest.MonkeyPatch, listener_active: bool
+) -> None:
+    monkeypatch.setattr(up, "_port_is_free", _REAL_PORT_IS_FREE)
+
+    class ProbeSocket:
+        def __init__(self, _family: int, _kind: int) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def setsockopt(self, *_args: object) -> None:
+            return None
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def bind(self, _address: tuple[str, int]) -> None:
+            raise OSError(10048, "address already in use")
+
+        def connect_ex(self, _address: tuple[str, int]) -> int:
+            return 0 if listener_active else 10061
+
+    monkeypatch.setattr(up.os, "name", "nt")
+    monkeypatch.setattr(up.socket, "socket", ProbeSocket)
+
+    assert up._port_is_free("127.0.0.1", 8080) is not listener_active
 
 
 # ---------------------------------------------------------------------------
