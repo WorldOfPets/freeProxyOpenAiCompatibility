@@ -59,8 +59,53 @@
   --maxw: 1240px;
 }
 
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0a0e13;
+  --bg-soft: #0e141b;
+  --bg-glow: #151b33;
+  --surface: #121920;
+  --surface-muted: #0e151c;
+  --surface-raised: #16202a;
+
+  --text: #e8eef5;
+  --text-soft: #bec9d5;
+  --muted: #8a98aa;
+
+  --border: #232e3a;
+  --border-strong: #334252;
+  --code-bg: #0d141b;
+  --code-border: #24303d;
+
+  --accent: #9aa5ff;
+  --accent-strong: #b7bdff;
+  --accent-soft: #1a2040;
+  --accent-contrast: #0a0d18;
+  --accent-2: #c4a7ff;
+
+  --ok: #6fe3a6;
+  --ok-soft: #10291d;
+  --ok-solid: #34d399;
+  --ok-glow: rgba(52, 211, 153, 0.4);
+  --warn: #f0c46b;
+  --warn-soft: #2f250f;
+  --warn-solid: #f5b02e;
+  --bad: #ff9f97;
+  --bad-soft: #341816;
+  --bad-solid: #f87171;
+  --bad-glow: rgba(248, 113, 113, 0.42);
+  --info: #82cbea;
+  --info-soft: #0f2a35;
+  --info-solid: #22d3ee;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 1px 2px rgba(0, 0, 0, 0.4), 0 16px 40px -24px rgba(0, 0, 0, 0.8);
+  --shadow-lg: 0 2px 4px rgba(0, 0, 0, 0.45), 0 32px 72px -36px rgba(0, 0, 0, 0.9);
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root[data-theme="system"] {
     color-scheme: dark;
 
     --bg: #0a0e13;
@@ -361,7 +406,7 @@ strong {
 .nav {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
@@ -375,7 +420,7 @@ strong {
   display: inline-flex;
   align-items: center;
   min-height: 38px;
-  padding: 7px 11px;
+  padding: 7px 8px;
   border-radius: 9px;
   color: var(--muted);
   font-size: 0.875rem;
@@ -439,6 +484,64 @@ strong {
 
 .nav-toggle[aria-expanded="true"] .nav-toggle__close {
   display: inline-flex;
+}
+
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 620;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.theme-toggle:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.theme-toggle__icon {
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+
+html[data-theme="system"] .theme-toggle__icon--system,
+html[data-theme="dark"] .theme-toggle__icon--dark,
+html[data-theme="light"] .theme-toggle__icon--light {
+  display: inline-flex;
+}
+
+html[data-theme="dark"] .theme-toggle__icon--dark,
+html[data-theme="light"] .theme-toggle__icon--light {
+  color: var(--accent);
+}
+
+.theme-toggle__label {
+  display: none;
+}
+
+@media (min-width: 561px) {
+  .theme-toggle {
+    min-width: 100px;
+  }
+
+  html[data-theme="system"] .theme-toggle__label--system,
+  html[data-theme="dark"] .theme-toggle__label--dark,
+  html[data-theme="light"] .theme-toggle__label--light {
+    display: inline;
+  }
 }
 
 /* ---------- Buttons, badges, form controls ---------- */
@@ -3242,6 +3345,25 @@ progress.meter--bad::-moz-progress-bar {
     display: none;
   }
 
+  .theme-toggle {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+  }
+
+  .logout-form__label {
+    display: none;
+  }
+
+  .logout-form .button {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    padding: 0;
+  }
+
   .topbar__inner {
     padding: 7px 14px;
   }
@@ -3318,6 +3440,7 @@ progress.meter--bad::-moz-progress-bar {
   .copy-button,
   .nav__link,
   .nav-toggle,
+  .theme-toggle,
   .switch,
   .search input,
   select,

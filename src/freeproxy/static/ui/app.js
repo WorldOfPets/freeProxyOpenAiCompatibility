@@ -149,6 +149,56 @@
     }
   }
 
+  // --- theme -------------------------------------------------------------
+
+  const THEME_KEY = "fp-ui-theme";
+  const THEME_LABELS = {
+    system: "авто",
+    dark: "тёмная",
+    light: "светлая",
+  };
+
+  function normalizeTheme(value) {
+    return value === "dark" || value === "light" || value === "system" ? value : "system";
+  }
+
+  function setupTheme() {
+    const root = document.documentElement;
+    const toggle = qs("[data-theme-toggle]");
+    if (!toggle) {
+      return;
+    }
+
+    function applyTheme(value, persist) {
+      const theme = normalizeTheme(value);
+      root.dataset.theme = theme;
+      if (persist) {
+        try {
+          window.localStorage.setItem(THEME_KEY, theme);
+        } catch (error) {
+          // Private mode or a blocked storage does not prevent the in-memory theme.
+        }
+      }
+      toggle.setAttribute("aria-label", `Тема: ${THEME_LABELS[theme]}. Переключить`);
+    }
+
+    applyTheme(root.dataset.theme || "system", false);
+
+    toggle.addEventListener("click", () => {
+      const current = normalizeTheme(root.dataset.theme);
+      const next = current === "system" ? "dark" : current === "dark" ? "light" : "system";
+      applyTheme(next, true);
+    });
+
+    window.addEventListener("storage", (event) => {
+      if (event.key === null) {
+        applyTheme("system", false);
+      } else if (event.key === THEME_KEY) {
+        applyTheme(event.newValue, false);
+      }
+    });
+  }
+
   // --- navigation --------------------------------------------------------
 
   function setupNavigation() {
@@ -1269,6 +1319,7 @@
   // --- init --------------------------------------------------------------
 
   function main() {
+    setupTheme();
     setupNavigation();
     setupCopyButtons();
     setupAuthForms();

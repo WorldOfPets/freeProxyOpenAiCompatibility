@@ -509,6 +509,19 @@ def _run_browser(base_url: str, output: Path) -> int:
             page.wait_for_timeout(150)
             _capture(page, output, "opencode", "mobile")
             mobile.close()
+
+            dark = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                color_scheme="dark",
+                reduced_motion="reduce",
+            )
+            page = dark.new_page()
+            _login(page, base_url)
+            page.wait_for_selector("[data-theme-toggle]", state="visible")
+            page.click("[data-theme-toggle]")
+            page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
+            _capture(page, output, "dashboard", "dark")
+            dark.close()
         finally:
             browser.close()
     return 0

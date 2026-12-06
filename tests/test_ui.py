@@ -239,7 +239,7 @@ async def test_security_headers_on_ui_and_static_but_not_health() -> None:
         return httpx.Response(200, json={"ok": True})
 
     async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
-        for path in ("/ui", "/ui/static/app.css"):
+        for path in ("/ui", "/ui/static/app.css", "/ui/static/theme-init.js"):
             response = await client.get(path)
             assert response.status_code == 200
             headers = response.headers
@@ -270,6 +270,11 @@ async def test_static_asset_and_traversal() -> None:
         asset = await client.get("/ui/static/app.js")
         assert asset.status_code == 200
         assert "text/javascript" in asset.headers["content-type"]
+
+        theme = await client.get("/ui/static/theme-init.js")
+        assert theme.status_code == 200
+        assert "text/javascript" in theme.headers["content-type"]
+        assert "fp-ui-theme" in theme.text
 
         assert (await client.get("/ui/static/missing.js")).status_code == 404
         assert (await client.get("/ui/static/../app.css")).status_code == 404
@@ -585,11 +590,55 @@ def test_packaged_templates_and_static_assets() -> None:
     package = importlib.resources.files("freeproxy")
     template = package / "templates" / "ui" / "base.html"
     static = package / "static" / "ui" / "app.css"
+    theme_init = package / "static" / "ui" / "theme-init.js"
     assert template.is_file()
     assert static.is_file()
+    assert theme_init.is_file()
     text = template.read_text(encoding="utf-8")
     assert "csrf-token" in text
     assert "/ui/static/app.js" in text
+    assert "/ui/static/theme-init.js" in text
+    assert "fp-ui-theme" in theme_init.read_text(encoding="utf-8")
+
+
+def test_theme_bootstrap_precedes_stylesheet_and_css_supports_explicit_themes() -> None:
+    package = importlib.resources.files("freeproxy")
+    base = (package / "templates" / "ui" / "base.html").read_text(encoding="utf-8")
+    css = (package / "static" / "ui" / "app.css").read_text(encoding="utf-8")
+
+    assert '<html lang="ru" data-theme="system">' in base
+    bootstrap = '<script src="/ui/static/theme-init.js"></script>'
+    stylesheet = '<link rel="stylesheet" href="/ui/static/app.css">'
+    assert bootstrap in base
+    assert stylesheet in base
+    assert base.index(bootstrap) < base.index(stylesheet)
+    assert "data-theme-toggle" in base
+
+    assert ':root[data-theme="dark"]' in css
+    assert "@media (prefers-color-scheme: dark)" in css
+    assert ':root[data-theme="system"]' in css
+
+
+@pytest.mark.asyncio
+async def test_theme_toggle_present_on_login_and_dashboard_in_both_access_modes() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui/login")
+        assert 'data-theme="system"' in page.text
+        assert "data-theme-toggle" in page.text
+        assert 'aria-label="Тема: авто. Переключить"' in page.text
+
+        await _login(client)
+        dashboard = await client.get("/ui")
+        assert 'data-theme="system"' in dashboard.text
+        assert "data-theme-toggle" in dashboard.text
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        dashboard = await client.get("/ui")
+        assert 'data-theme="system"' in dashboard.text
+        assert "data-theme-toggle" in dashboard.text
 
 
 def test_pages_have_no_inline_script_or_style() -> None:
@@ -608,6 +657,8 @@ def test_pages_have_no_inline_script_or_style() -> None:
     ):
         text = (template_dir / name).read_text(encoding="utf-8")
         assert "<style" not in text
+        assert "style=" not in text
+        assert "onclick=" not in text
         for match in re.finditer(r"<script\b[^>]*>", text):
             assert "src=" in match.group(0)
         assert "http://cdn" not in text
