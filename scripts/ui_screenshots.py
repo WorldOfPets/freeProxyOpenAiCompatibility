@@ -162,11 +162,18 @@ def _settings(port: int = 8080) -> Settings:
         max_body_bytes=1_000_000,
         model_discovery_ttl_seconds=3_600,
         model_discovery_timeout_seconds=1,
+        verification_mode="hybrid",
+        verification_hold_seconds=90,
+        verification_ttl_seconds=600,
+        verification_max_attempts=3,
+        verification_retry_after_seconds=5,
         log_level="WARNING",
         log_format="text",
         giga_auth_key="screenshot-giga-auth-key",
         giga_client_id="screenshot-giga-client-id",
         giga_client_secret="screenshot-giga-client-secret",
+        giga_verify_ssl=True,
+        giga_ca_bundle=None,
     )
 
 
