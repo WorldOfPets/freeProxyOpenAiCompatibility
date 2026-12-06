@@ -25,8 +25,12 @@ _KEY_VALUE_RE = re.compile(
     r"cookie|set-cookie|access[_-]?token|refresh[_-]?token|id[_-]?token|"
     r"client[_-]?key|authorization|token|api[\s_-]?key|access[\s_-]?key|secret|"
     r"client[\s_-]?secret|password|passwd|admin[\s_-]?key|key"
-    r")\b(?P=key_quote)\s*(?P<sep>[=:])\s*(?P<value_quote>[\"']?)"
-    r"(?!\[redacted\])(?P<value>[^\s,;&\"'}\]]+)(?P=value_quote)"
+    r")\b(?P=key_quote)\s*(?P<sep>[=:])\s*"
+    r"(?:"
+    r"(?P<value_quote>[\"'])(?P<quoted_value>.*?)(?P=value_quote)"
+    r"|"
+    r"(?!\[redacted\])(?:bearer\s+)?(?P<value>[^\s,;&\"'}\]]+)"
+    r")"
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}")
 _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")

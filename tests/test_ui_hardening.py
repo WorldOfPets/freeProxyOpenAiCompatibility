@@ -203,6 +203,11 @@ def test_redaction_covers_labels_json_keys_and_absolute_paths() -> None:
         ("client_key=short-client", "short-client"),
         ("authorization=short-auth", "short-auth"),
         ("api_key=short-api", "short-api"),
+        ("authorization=Bearer supersecret", "supersecret"),
+        ("Authorization=Bearer abc123", "abc123"),
+        ("token: Bearer short-secret", "short-secret"),
+        ('{"token": "short secret"}', "short secret"),
+        ('{"access_token": "two words"}', "two words"),
     ]
     for text, secret in cases:
         redacted = redact_text(text)
