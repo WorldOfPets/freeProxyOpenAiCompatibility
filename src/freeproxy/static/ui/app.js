@@ -1,368 +1,1289 @@
 "use strict";
 
-const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
+(() => {
+  document.documentElement.classList.add("js");
 
-async function api(path, options = {}) {
-  const init = { credentials: "same-origin", ...options };
-  const headers = new Headers(init.headers || {});
-  if (init.method && init.method.toUpperCase() !== "GET") {
-    headers.set("X-CSRF-Token", csrfToken);
-  }
-  if (init.json !== undefined) {
-    headers.set("Content-Type", "application/json");
-    init.body = JSON.stringify(init.json);
-    delete init.json;
-  }
-  init.headers = headers;
-  const response = await fetch(path, init);
-  let payload = null;
-  try {
-    payload = await response.json();
-  } catch (error) {
-    payload = null;
-  }
-  if (!response.ok) {
-    const message = payload?.error?.message || `HTTP ${response.status}`;
-    const code = payload?.error?.code || "request_failed";
-    throw new Error(`${message} (${code})`);
-  }
-  return payload;
-}
+  const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
 
-function setText(node, text) {
-  if (node) {
-    node.textContent = text;
-  }
-}
+  // --- utilities ---------------------------------------------------------
 
-function setupRateLimit() {
-  const select = document.querySelector("[data-rate-limit]");
-  if (!select) {
-    return;
+  function qs(selector, root = document) {
+    return root.querySelector(selector);
   }
-  const status = document.querySelector("[data-rate-limit-status]");
-  select.addEventListener("change", async () => {
-    setText(status, "Применяем…");
-    try {
-      const data = await api("/ui/api/rate-limit", {
-        method: "POST",
-        json: { profile: select.value },
-      });
-      const suffix = data.status === "partial" ? " (concurrency применится после завершения запросов)" : "";
-      setText(status, `Профиль: ${data.profile}${suffix}`);
-    } catch (error) {
-      setText(status, String(error.message || error));
+
+  function qsa(selector, root = document) {
+    return Array.from(root.querySelectorAll(selector));
+  }
+
+  function findByData(name, value) {
+    return qsa(`[${name}]`).find((node) => node.getAttribute(name) === value) || null;
+  }
+
+  function create(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) {
+      node.className = className;
     }
-  });
-}
-
-function setupProviderReset() {
-  document.querySelectorAll("[data-provider-reset]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const providerId = button.getAttribute("data-provider-reset");
-      const status = document.querySelector(`[data-provider-reset-status="${providerId}"]`);
-      button.disabled = true;
-      try {
-        await api(`/ui/api/providers/${encodeURIComponent(providerId)}/reset`, { method: "POST" });
-        setText(status, "Сброшено");
-      } catch (error) {
-        setText(status, String(error.message || error));
-      } finally {
-        button.disabled = false;
-      }
-    });
-  });
-}
-
-function setupAuthExport() {
-  const button = document.querySelector("[data-auth-export]");
-  if (!button) {
-    return;
-  }
-  const status = document.querySelector("[data-auth-export-status]");
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    setText(status, "Экспортируем…");
-    try {
-      const data = await api("/ui/api/auth/export", { method: "POST" });
-      const names = (data.exported || []).map((item) => `${item.provider}/${item.name}`);
-      setText(status, names.length ? names.join(", ") : "Нет файлов для экспорта");
-    } catch (error) {
-      setText(status, String(error.message || error));
-    } finally {
-      button.disabled = false;
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
     }
-  });
-}
-
-function logRow(entry) {
-  const row = document.createElement("tr");
-  const cells = [
-    String(entry.seq),
-    entry.ts || "",
-    entry.level || "",
-    entry.logger || "",
-  ];
-  for (const value of cells) {
-    const cell = document.createElement("td");
-    cell.textContent = value;
-    row.appendChild(cell);
+    return node;
   }
-  const message = document.createElement("td");
-  message.textContent = entry.message || "";
-  for (const field of ["provider", "status_code", "exception_type"]) {
-    if (entry[field] !== undefined && entry[field] !== null) {
-      const badge = document.createElement("span");
-      badge.className = field === "exception_type" ? "badge bad" : "badge";
-      badge.textContent = String(entry[field]);
-      message.appendChild(document.createTextNode(" "));
-      message.appendChild(badge);
+
+  function setText(node, text) {
+    if (node) {
+      node.textContent = text === undefined || text === null ? "" : String(text);
     }
   }
-  row.appendChild(message);
-  return row;
-}
 
-function setupLogs() {
-  const body = document.querySelector("[data-log-endpoint]");
-  if (!body) {
-    return;
+  function setHidden(node, hidden) {
+    if (node) {
+      node.hidden = hidden;
+    }
   }
-  const endpoint = body.getAttribute("data-log-endpoint");
-  const level = document.querySelector("[data-log-level]");
-  const provider = document.querySelector("[data-log-provider]");
-  const follow = document.querySelector("[data-log-follow]");
-  let after = Number(body.getAttribute("data-log-after") || "0");
-  let busy = false;
 
-  async function poll() {
-    if (busy || (follow && !follow.checked)) {
+  function errorMessage(error) {
+    const message = String(error?.message || error || "").trim();
+    return message || "Неизвестная ошибка";
+  }
+
+  function formatNumber(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) {
+      return String(value ?? "—");
+    }
+    return new Intl.NumberFormat("ru-RU").format(number);
+  }
+
+  function showToast(message, kind = "ok") {
+    const region = qs("[data-toast-region]");
+    if (!region) {
       return;
     }
-    busy = true;
+    while (region.children.length >= 3) {
+      region.firstElementChild?.remove();
+    }
+    const toast = create("div", `toast toast--${kind}`);
+    if (kind === "bad") {
+      toast.setAttribute("role", "alert");
+    }
+    const dot = create("span", "toast__dot");
+    dot.setAttribute("aria-hidden", "true");
+    toast.append(dot, create("span", "toast__text", message));
+    region.append(toast);
+    window.setTimeout(() => {
+      toast.classList.add("is-leaving");
+      window.setTimeout(() => toast.remove(), 220);
+    }, 4200);
+  }
+
+  function setBusy(button, busy) {
+    if (!button) {
+      return;
+    }
+    button.disabled = busy;
+    if (busy) {
+      button.setAttribute("aria-busy", "true");
+    } else {
+      button.removeAttribute("aria-busy");
+    }
+  }
+
+  async function api(path, options = {}) {
+    const init = { credentials: "same-origin", ...options };
+    const headers = new Headers(init.headers || {});
+    if (init.method && init.method.toUpperCase() !== "GET") {
+      headers.set("X-CSRF-Token", csrfToken);
+    }
+    if (init.json !== undefined) {
+      headers.set("Content-Type", "application/json");
+      init.body = JSON.stringify(init.json);
+      delete init.json;
+    }
+    init.headers = headers;
+
+    let response;
     try {
-      const params = new URLSearchParams({ after: String(after), limit: "100" });
-      if (level?.value) {
-        params.set("level", level.value);
-      }
-      if (provider?.value.trim()) {
-        params.set("provider", provider.value.trim());
-      }
-      const data = await api(`${endpoint}?${params.toString()}`);
-      for (const entry of data.entries || []) {
-        body.appendChild(logRow(entry));
-      }
-      while (body.children.length > 500) {
-        body.firstElementChild.remove();
-      }
-      after = Number(data.next_after || after);
-      body.setAttribute("data-log-after", String(after));
+      response = await fetch(path, init);
     } catch (error) {
-      if (String(error.message || "").includes("session_required")) {
+      throw new Error("Не удалось связаться с сервером. Проверьте, что freeproxy запущен.");
+    }
+
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      payload = null;
+    }
+
+    if (!response.ok) {
+      const code = payload?.error?.code || "request_failed";
+      if (response.status === 401 && code === "session_required") {
         window.location.assign("/ui/login");
       }
-    } finally {
-      busy = false;
+      throw new Error(payload?.error?.message || `HTTP ${response.status}`);
+    }
+    return payload;
+  }
+
+  async function copyText(value) {
+    const text = String(value ?? "");
+    if (!text.trim()) {
+      throw new Error("Нечего копировать");
+    }
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.className = "visually-hidden";
+    document.body.appendChild(area);
+    area.select();
+    area.setSelectionRange(0, text.length);
+    const copied = document.execCommand("copy");
+    area.remove();
+    if (!copied) {
+      throw new Error("Буфер обмена недоступен");
     }
   }
 
-  function reset() {
-    after = 0;
-    body.replaceChildren();
-    poll();
-  }
+  // --- navigation --------------------------------------------------------
 
-  level?.addEventListener("change", reset);
-  provider?.addEventListener("change", reset);
-  poll();
-  window.setInterval(poll, 2000);
-}
-
-function parseSseBlock(block) {
-  let event = "message";
-  const dataLines = [];
-  for (const line of block.split("\n")) {
-    if (line.startsWith("event:")) {
-      event = line.slice(6).trim();
-    } else if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5).trimStart());
+  function setupNavigation() {
+    const toggle = qs("[data-nav-toggle]");
+    const nav = qs("#main-nav");
+    if (!toggle || !nav) {
+      return;
     }
-  }
-  if (!dataLines.length) {
-    return null;
-  }
-  try {
-    return { event, data: JSON.parse(dataLines.join("\n")) };
-  } catch (error) {
-    return null;
-  }
-}
 
-function setupPlayground() {
-  const form = document.querySelector("#playground-form");
-  if (!form) {
-    return;
-  }
-  const endpoint = form.getAttribute("data-test-chat-endpoint");
-  const output = document.querySelector("[data-test-chat-output]");
-  const reasoning = document.querySelector("[data-test-chat-reasoning]");
-  const meta = document.querySelector("[data-test-chat-meta]");
-  const status = document.querySelector("[data-test-chat-status]");
-  const stop = document.querySelector("[data-test-chat-stop]");
-  let controller = null;
-
-  function finish() {
-    if (stop) {
-      stop.hidden = true;
+    function close() {
+      nav.classList.remove("is-open");
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.setAttribute("aria-label", "Открыть навигацию");
     }
-    controller = null;
+
+    toggle.addEventListener("click", () => {
+      const open = toggle.getAttribute("aria-expanded") === "true";
+      nav.classList.toggle("is-open", !open);
+      toggle.setAttribute("aria-expanded", String(!open));
+      toggle.setAttribute("aria-label", open ? "Открыть навигацию" : "Закрыть навигацию");
+    });
+
+    nav.addEventListener("click", (event) => {
+      if (event.target.closest("a")) {
+        close();
+      }
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        close();
+      }
+    });
+
+    const media = window.matchMedia("(max-width: 1000px)");
+    media.addEventListener?.("change", (event) => {
+      if (!event.matches) {
+        close();
+      }
+    });
   }
 
-  stop?.addEventListener("click", () => {
-    controller?.abort();
-    setText(status, "Остановлено");
-    finish();
-  });
+  // --- copy buttons ------------------------------------------------------
 
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const model = form.querySelector("#playground-model").value;
-    const prompt = form.querySelector("#playground-prompt").value;
-    const maxTokens = Number(form.querySelector("#playground-max-tokens").value || 256);
-    setText(output, "");
-    setText(reasoning, "");
-    setText(meta, "");
-    setText(status, "Отправляем…");
-    controller = new AbortController();
-    if (stop) {
-      stop.hidden = false;
+  function setupCopyButtons() {
+    document.addEventListener("click", async (event) => {
+      const button = event.target.closest("[data-copy], [data-copy-target]");
+      if (!button) {
+        return;
+      }
+      event.preventDefault();
+      let value = button.getAttribute("data-copy");
+      if (value === null) {
+        const target = qs(button.getAttribute("data-copy-target"));
+        value = target ? target.textContent : "";
+      }
+      if (!String(value || "").trim()) {
+        showToast(button.getAttribute("data-copy-empty") || "Нечего копировать", "warn");
+        return;
+      }
+      try {
+        await copyText(value);
+        showToast("Скопировано в буфер обмена");
+      } catch (error) {
+        showToast(errorMessage(error), "bad");
+      }
+    });
+  }
+
+  // --- HTML forms --------------------------------------------------------
+
+  function formBody(form) {
+    const data = new FormData(form);
+    const body = new URLSearchParams();
+    for (const [key, value] of data.entries()) {
+      body.append(key, String(value));
     }
-    try {
-      const response = await fetch(endpoint, {
-        method: "POST",
-        credentials: "same-origin",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken,
-          "Accept": "text/event-stream",
-        },
-        body: JSON.stringify({ model, prompt, max_tokens: maxTokens }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        let payload = null;
+    return body;
+  }
+
+  async function submitForm(form) {
+    const action = form.getAttribute("action") || window.location.href;
+    return fetch(action, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "text/html",
+        "X-CSRF-Token": csrfToken,
+      },
+      body: formBody(form).toString(),
+      redirect: "follow",
+    });
+  }
+
+  function setupAuthForms() {
+    const login = qs("[data-login-form]");
+    if (login) {
+      const errorBox = qs("[data-login-error]");
+      const errorText = qs("[data-login-error-text]");
+      const keyInput = qs("#admin-key", login);
+      const submit = login.querySelector('button[type="submit"]');
+
+      login.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!login.reportValidity()) {
+          return;
+        }
+        setHidden(errorBox, true);
+        setBusy(submit, true);
         try {
-          payload = await response.json();
+          const response = await submitForm(login);
+          const target = new URL(response.url, window.location.href);
+          if (response.ok && target.pathname === "/ui") {
+            window.location.assign("/ui");
+            return;
+          }
+          let message = "Не удалось войти. Попробуйте ещё раз.";
+          if (response.status === 401) {
+            message = "Неверный ключ администратора.";
+          } else if (response.status === 429) {
+            message = "Слишком много попыток входа. Повторите через минуту.";
+          } else if (response.status === 403) {
+            message = "Сессия истекла. Обновите страницу входа.";
+          }
+          if (keyInput) {
+            keyInput.value = "";
+            keyInput.focus();
+          }
+          setText(errorText, message);
+          setHidden(errorBox, false);
         } catch (error) {
-          payload = null;
+          setText(errorText, errorMessage(error));
+          setHidden(errorBox, false);
+        } finally {
+          setBusy(submit, false);
         }
-        throw new Error(payload?.error?.message || `HTTP ${response.status}`);
-      }
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let terminal = false;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) {
-          break;
-        }
-        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-        let index = buffer.indexOf("\n\n");
-        while (index >= 0) {
-          const block = buffer.slice(0, index);
-          buffer = buffer.slice(index + 2);
-          const parsed = parseSseBlock(block);
-          if (!parsed) {
-            index = buffer.indexOf("\n\n");
-            continue;
-          }
-          const data = parsed.data || {};
-          if (parsed.event === "meta") {
-            const route = [data.provider, data.model].filter(Boolean).join(" / ") || "—";
-            setText(meta, `Провайдер: ${route}; request_id: ${data.request_id || "—"}`);
-          } else if (parsed.event === "delta") {
-            output.textContent += data.content || "";
-          } else if (parsed.event === "reasoning") {
-            reasoning.textContent += data.content || "";
-          } else if (parsed.event === "usage") {
-            const promptTokens = data.prompt_tokens ?? "?";
-            const completionTokens = data.completion_tokens ?? "?";
-            setText(status, `Готово: ${promptTokens} + ${completionTokens} токенов`);
-          } else if (parsed.event === "done") {
-            terminal = true;
-            setText(status, `Готово (${data.finish_reason || "stop"})`);
-          } else if (parsed.event === "error") {
-            terminal = true;
-            setText(status, `Ошибка: ${data.message || "неизвестно"} (${data.code || "error"})`);
-          }
-          index = buffer.indexOf("\n\n");
-        }
-      }
-      if (!terminal) {
-        setText(status, "Поток завершился без терминального события");
-      }
-    } catch (error) {
-      if (error.name === "AbortError") {
-        setText(status, "Остановлено");
-      } else {
-        setText(status, `Ошибка: ${error.message || error}`);
-      }
-    } finally {
-      finish();
+      });
     }
-  });
-}
 
-function setupOpencode() {
-  const pre = document.querySelector("#opencode-config");
-  if (!pre) {
-    return;
+    const logout = qs("[data-logout-form]");
+    if (logout) {
+      const submit = logout.querySelector('button[type="submit"]');
+      logout.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        setBusy(submit, true);
+        try {
+          const response = await submitForm(logout);
+          if (response.status === 403) {
+            showToast("Сессия уже завершена или истекла. Обновите страницу.", "warn");
+            setBusy(submit, false);
+            return;
+          }
+          window.location.assign("/ui/login");
+        } catch (error) {
+          showToast(errorMessage(error), "bad");
+          setBusy(submit, false);
+        }
+      });
+    }
   }
-  const endpoint = pre.getAttribute("data-opencode-endpoint");
-  const status = document.querySelector("[data-opencode-status]");
-  const copy = document.querySelector("[data-opencode-copy]");
-  const download = document.querySelector("[data-opencode-download]");
 
-  copy?.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(pre.textContent || "");
-      setText(status, "Скопировано");
-    } catch (error) {
-      setText(status, "Не удалось скопировать автоматически");
+  // --- rate limit --------------------------------------------------------
+
+  function updateLimitNodes(limits) {
+    if (!limits) {
+      return;
     }
-  });
-
-  download?.addEventListener("click", async () => {
-    try {
-      const data = await api(endpoint);
-      const blob = new Blob([data.content || ""], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = data.filename || "opencode.jsonc";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-      setText(status, "Файл скачан");
-    } catch (error) {
-      setText(status, String(error.message || error));
+    const mapping = {
+      rpm: "rpm",
+      daily: "daily_requests",
+      global_rpm: "global_rpm",
+      concurrency: "client_max_concurrency",
+      global_concurrency: "global_max_concurrency",
+    };
+    for (const [name, key] of Object.entries(mapping)) {
+      const node = qs(`[data-limit="${name}"]`);
+      if (!node) {
+        continue;
+      }
+      const raw = limits[key];
+      node.textContent = Number(raw) === 0 ? "∞" : formatNumber(raw);
     }
-  });
-}
+  }
 
-function main() {
-  setupRateLimit();
-  setupProviderReset();
-  setupAuthExport();
-  setupLogs();
-  setupPlayground();
-  setupOpencode();
-}
+  function setupRateLimit() {
+    const inputs = qsa("[data-rate-limit]");
+    if (!inputs.length) {
+      return;
+    }
+    const status = qs("[data-rate-limit-status]");
+    const warning = qs("[data-rate-limit-warning]");
+    const pendingBadge = qs("[data-rate-limit-pending-badge]");
+    let active = (inputs.find((input) => input.checked) || inputs[0]).value;
+    let busy = false;
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", main);
-} else {
-  main();
-}
+    function syncWarning() {
+      setHidden(warning, active !== "max");
+    }
+
+    syncWarning();
+
+    async function change(input) {
+      const next = input.value;
+      if (busy || next === active) {
+        return;
+      }
+      const previous = active;
+      active = next;
+      busy = true;
+      inputs.forEach((item) => {
+        item.disabled = true;
+      });
+      setText(status, "Применяем профиль…");
+      syncWarning();
+      try {
+        const data = await api("/ui/api/rate-limit", {
+          method: "POST",
+          json: { profile: next },
+        });
+        updateLimitNodes(data.client_limits);
+        const partial = data.status === "partial" || (data.restart_required || []).length > 0;
+        setHidden(pendingBadge, !partial);
+        setHidden(qs("[data-rate-limit-hero-pending]"), !partial);
+        setText(qs("[data-rate-limit-profile-badge]"), data.profile);
+        setText(qs("[data-rate-limit-hero-profile]"), data.profile);
+        if (partial) {
+          setText(status, "Лимиты применены, но concurrency ждёт завершения активных запросов.");
+          showToast("Профиль применён частично: concurrency ждёт завершения запросов", "warn");
+        } else {
+          setText(status, `Профиль ${data.profile} применён.`);
+          showToast(`Профиль ${data.profile} применён`);
+        }
+      } catch (error) {
+        const restore = inputs.find((item) => item.value === previous);
+        if (restore) {
+          restore.checked = true;
+        }
+        active = previous;
+        syncWarning();
+        setText(status, "Не удалось применить профиль.");
+        showToast(errorMessage(error), "bad");
+      } finally {
+        busy = false;
+        inputs.forEach((item) => {
+          item.disabled = false;
+        });
+      }
+    }
+
+    inputs.forEach((input) => {
+      input.addEventListener("change", () => {
+        void change(input);
+      });
+    });
+  }
+
+  // --- providers ---------------------------------------------------------
+
+  function setupProviders() {
+    const cards = qsa("[data-provider-card]");
+    const filters = qsa("[data-provider-filter]");
+    const hint = qs("[data-provider-filter-hint]");
+    const empty = qs("[data-provider-empty]");
+    let activeFilter = "all";
+
+    function applyFilter() {
+      let visible = 0;
+      cards.forEach((card) => {
+        const matches = activeFilter === "all" || card.dataset.state === activeFilter;
+        card.hidden = !matches;
+        if (matches) {
+          visible += 1;
+        }
+      });
+      setHidden(empty, visible !== 0);
+      if (hint) {
+        hint.textContent =
+          activeFilter === "all"
+            ? `Показаны все ${cards.length} провайдеров`
+            : `Показано ${visible} из ${cards.length}`;
+      }
+    }
+
+    function updateFilterCounts() {
+      const counts = { all: cards.length, healthy: 0, degraded: 0, disabled: 0 };
+      cards.forEach((card) => {
+        if (Object.hasOwn(counts, card.dataset.state)) {
+          counts[card.dataset.state] += 1;
+        }
+      });
+      filters.forEach((button) => {
+        const key = button.getAttribute("data-provider-filter") || "all";
+        setText(qs(".chip__count", button), counts[key] ?? 0);
+      });
+    }
+
+    filters.forEach((button) => {
+      button.addEventListener("click", () => {
+        activeFilter = button.getAttribute("data-provider-filter") || "all";
+        filters.forEach((item) => {
+          item.setAttribute("aria-pressed", String(item === button));
+        });
+        applyFilter();
+      });
+    });
+
+    applyFilter();
+
+    qsa("[data-provider-reset]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const providerId = button.getAttribute("data-provider-reset");
+        const status = findByData("data-provider-reset-status", providerId);
+        const card = button.closest("[data-provider-card]");
+        setBusy(button, true);
+        setText(status, "Сбрасываем…");
+        try {
+          await api(`/ui/api/providers/${encodeURIComponent(providerId)}/reset`, {
+            method: "POST",
+          });
+          const breaker = qs("[data-provider-breaker]", card || document);
+          if (breaker) {
+            breaker.className = "badge badge--ok";
+            breaker.textContent = "закрыт";
+          }
+          setText(qs("[data-provider-failures]", card || document), "ошибок подряд: 0");
+
+          const rpmMeter = qs("[data-provider-rpm-meter]", card || document);
+          if (rpmMeter) {
+            const limit = Number(rpmMeter.getAttribute("max")) || 0;
+            rpmMeter.value = 0;
+            setText(
+              qs("[data-provider-rpm-text]", card || document),
+              `0 / ${limit ? formatNumber(limit) : "∞"}`,
+            );
+          }
+          const dailyMeter = qs("[data-provider-daily-meter]", card || document);
+          if (dailyMeter) {
+            const limit = Number(dailyMeter.getAttribute("max")) || 0;
+            dailyMeter.value = 0;
+            setText(
+              qs("[data-provider-daily-text]", card || document),
+              `0 / ${limit ? formatNumber(limit) : "∞"}`,
+            );
+          }
+
+          if (card) {
+            const healthNote = qs(".mini__sub", card);
+            if (card.dataset.state === "degraded" && healthNote?.textContent.includes("отвечает")) {
+              card.dataset.state = "healthy";
+              const stateBadge = qs("[data-provider-state-badge]", card);
+              if (stateBadge) {
+                stateBadge.className = "badge badge--ok";
+                stateBadge.textContent = "здоров";
+              }
+              const icon = qs(".provider-card__icon", card);
+              if (icon) {
+                icon.className = "provider-card__icon provider-card__icon--healthy";
+              }
+              updateFilterCounts();
+            }
+          }
+
+          setText(status, "Сброшено: breaker, RPM и суточный счётчик.");
+          showToast(`Провайдер ${providerId}: breaker и счётчики сброшены`);
+          applyFilter();
+        } catch (error) {
+          setText(status, "Не удалось сбросить.");
+          showToast(errorMessage(error), "bad");
+        } finally {
+          setBusy(button, false);
+        }
+      });
+    });
+  }
+
+  // --- models ------------------------------------------------------------
+
+  function isEditableTarget(target) {
+    if (!target || !(target instanceof Element)) {
+      return false;
+    }
+    return Boolean(target.closest("input, textarea, select, [contenteditable='true']"));
+  }
+
+  function setupModels() {
+    const input = qs("[data-model-search]");
+    if (!input) {
+      return;
+    }
+    const items = qsa("[data-model-item]");
+    const count = qs("[data-model-count]");
+    const empty = qs("[data-model-empty]");
+    const total = items.length;
+
+    function applyFilter() {
+      const query = input.value.trim().toLocaleLowerCase("ru");
+      let visible = 0;
+      items.forEach((item) => {
+        const matches =
+          !query || item.textContent.toLocaleLowerCase("ru").includes(query);
+        item.hidden = !matches;
+        if (matches) {
+          visible += 1;
+        }
+      });
+      if (count) {
+        count.textContent = query
+          ? `Найдено ${visible} из ${total}`
+          : `Показаны все ${total} записей`;
+      }
+      setHidden(empty, visible !== 0);
+    }
+
+    input.addEventListener("input", applyFilter);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        input.value = "";
+        applyFilter();
+      }
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "/" && !isEditableTarget(event.target)) {
+        event.preventDefault();
+        input.focus();
+      }
+    });
+    applyFilter();
+  }
+
+  // --- auth export -------------------------------------------------------
+
+  function setupAuthExport() {
+    const button = qs("[data-auth-export]");
+    if (!button) {
+      return;
+    }
+    const status = qs("[data-auth-export-status]");
+    button.addEventListener("click", async () => {
+      setBusy(button, true);
+      setText(status, "Экспортируем auth-файлы…");
+      try {
+        const data = await api("/ui/api/auth/export", { method: "POST" });
+        const names = (data.exported || []).map((item) => `${item.provider}/${item.name}`);
+        if (names.length) {
+          setText(status, `Экспортировано: ${names.join(", ")}`);
+          showToast(`Экспортировано файлов: ${names.length}`);
+        } else {
+          setText(status, "Нет файлов для экспорта.");
+          showToast("Нет файлов для экспорта", "warn");
+        }
+      } catch (error) {
+        setText(status, `Ошибка экспорта: ${errorMessage(error)}`);
+        showToast(errorMessage(error), "bad");
+      } finally {
+        setBusy(button, false);
+      }
+    });
+  }
+
+  // --- logs --------------------------------------------------------------
+
+  function levelBadge(level) {
+    const value = String(level || "info");
+    const badge = create("span", "badge");
+    if (value === "warning") {
+      badge.classList.add("badge--warn");
+    } else if (value === "error" || value === "critical") {
+      badge.classList.add("badge--bad");
+    } else if (value === "info") {
+      badge.classList.add("badge--info");
+    } else {
+      badge.classList.add("badge--plain");
+    }
+    badge.textContent = value;
+    return badge;
+  }
+
+  function logRow(entry) {
+    const row = create("tr", "log-row");
+
+    const seqCell = create("td", "col-seq");
+    seqCell.dataset.label = "Seq";
+    seqCell.append(create("span", "seq", entry.seq));
+
+    const timeCell = create("td", "col-time");
+    timeCell.dataset.label = "Время";
+    const timestamp = String(entry.ts || "");
+    const time = create("time", "", timestamp.slice(11, 19));
+    time.dateTime = timestamp;
+    time.title = timestamp;
+    timeCell.append(time);
+
+    const levelCell = create("td", "col-level");
+    levelCell.dataset.label = "Уровень";
+    levelCell.append(levelBadge(entry.level));
+
+    const loggerCell = create("td", "col-logger");
+    loggerCell.dataset.label = "Логгер";
+    const logger = create("code", "", entry.logger || "");
+    loggerCell.append(logger);
+
+    const messageCell = create("td", "col-message");
+    messageCell.dataset.label = "Сообщение";
+    const messageBox = create("div", "log-cell");
+    messageBox.append(create("span", "log-message", entry.message || ""));
+
+    const badges = create("span", "log-badges");
+    if (entry.provider) {
+      badges.append(create("span", "badge badge--tag", entry.provider));
+    }
+    if (entry.status_code) {
+      badges.append(create("span", "badge badge--tag", entry.status_code));
+    }
+    if (entry.exception_type) {
+      badges.append(create("span", "badge badge--bad", entry.exception_type));
+    }
+    if (badges.children.length) {
+      messageBox.append(badges);
+    }
+    messageCell.append(messageBox);
+
+    row.append(seqCell, timeCell, levelCell, loggerCell, messageCell);
+    return row;
+  }
+
+  function setupLogs() {
+    const body = qs("[data-log-endpoint]");
+    if (!body) {
+      return;
+    }
+    const endpoint = body.getAttribute("data-log-endpoint");
+    const level = qs("[data-log-level]");
+    const provider = qs("[data-log-provider]");
+    const follow = qs("[data-log-follow]");
+    const live = qs("[data-log-live]");
+    const liveText = qs("[data-log-live-text]");
+    const errorBox = qs("[data-log-error]");
+    const errorText = qs("[data-log-error-text]");
+    let after = Number(body.getAttribute("data-log-after") || "0");
+    let busy = false;
+    let timer = null;
+    let generation = 0;
+    let queued = false;
+
+    function setLive(kind, text) {
+      if (!live) {
+        return;
+      }
+      live.classList.remove("live--paused", "live--error");
+      if (kind === "paused") {
+        live.classList.add("live--paused");
+      } else if (kind === "error") {
+        live.classList.add("live--error");
+      }
+      setText(liveText, text);
+    }
+
+    function emptyRow(text) {
+      body.querySelector("[data-log-empty]")?.remove();
+      const row = create("tr");
+      row.dataset.logEmpty = "";
+      const cell = create("td");
+      cell.colSpan = 5;
+      const box = create("div", "empty-state empty-state--compact");
+      box.append(
+        create("strong", "", text),
+        create("span", "", "Серверный буфер при этом не изменяется."),
+      );
+      cell.append(box);
+      row.append(cell);
+      body.append(row);
+    }
+
+    function updateLiveFromFollow() {
+      if (follow && !follow.checked) {
+        setLive("paused", "пауза · polling остановлен");
+      } else {
+        setLive("ok", "в реальном времени");
+      }
+    }
+
+    async function poll(force = false) {
+      if (busy) {
+        if (force) {
+          queued = true;
+        }
+        return;
+      }
+      if (!force && follow && !follow.checked) {
+        return;
+      }
+      const run = generation;
+      busy = true;
+      try {
+        const params = new URLSearchParams({ after: String(after), limit: "100" });
+        if (level?.value) {
+          params.set("level", level.value);
+        }
+        const providerValue = provider?.value.trim();
+        if (providerValue) {
+          params.set("provider", providerValue);
+        }
+        const data = await api(`${endpoint}?${params.toString()}`);
+        if (run !== generation) {
+          return;
+        }
+        setHidden(errorBox, true);
+        const entries = data.entries || [];
+        if (entries.length) {
+          body.querySelector("[data-log-empty]")?.remove();
+          entries.forEach((entry) => body.append(logRow(entry)));
+          while (body.children.length > 500) {
+            body.firstElementChild?.remove();
+          }
+        } else if (!body.querySelector("tr.log-row")) {
+          emptyRow("Новых записей нет");
+        }
+        after = Number(data.next_after ?? after);
+        body.setAttribute("data-log-after", String(after));
+        updateLiveFromFollow();
+      } catch (error) {
+        if (run === generation) {
+          setLive("error", "ошибка обновления");
+          setText(errorText, errorMessage(error));
+          setHidden(errorBox, false);
+        }
+      } finally {
+        busy = false;
+        if (queued) {
+          queued = false;
+          void poll(true);
+        }
+      }
+    }
+
+    function reset() {
+      generation += 1;
+      after = 0;
+      body.replaceChildren();
+      emptyRow("Загружаем логи…");
+      void poll(true);
+    }
+
+    level?.addEventListener("change", reset);
+    provider?.addEventListener("input", () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(reset, 350);
+    });
+    follow?.addEventListener("change", () => {
+      updateLiveFromFollow();
+      if (follow.checked) {
+        void poll(true);
+      }
+    });
+    qs("[data-log-refresh]")?.addEventListener("click", () => {
+      void poll(true);
+    });
+    qs("[data-log-clear]")?.addEventListener("click", () => {
+      generation += 1;
+      after = Number(body.getAttribute("data-log-after") || after);
+      body.replaceChildren();
+      emptyRow("Вид очищен — ждём новые записи");
+      showToast("Вид очищен. Серверный буфер не изменён.", "warn");
+      updateLiveFromFollow();
+      void poll(true);
+    });
+
+    updateLiveFromFollow();
+    void poll();
+    window.setInterval(() => {
+      void poll();
+    }, 2000);
+  }
+
+  // --- playground --------------------------------------------------------
+
+  function parseSseBlock(block) {
+    let event = "message";
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) {
+        event = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (!dataLines.length) {
+      return null;
+    }
+    try {
+      return { event, data: JSON.parse(dataLines.join("\n")) };
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function setupPlayground() {
+    const form = qs("#playground-form");
+    if (!form) {
+      return;
+    }
+    const endpoint = form.getAttribute("data-test-chat-endpoint");
+    const model = qs("#playground-model", form);
+    const prompt = qs("#playground-prompt", form);
+    const maxTokens = qs("#playground-max-tokens", form);
+    const submit = form.querySelector('button[type="submit"]');
+    const stop = qs("[data-test-chat-stop]");
+    const statusLine = qs("[data-test-chat-status]", form);
+    const statusBadge = qs("[data-test-chat-status-badge]");
+    const output = qs("[data-test-chat-output]");
+    const placeholder = qs("[data-chat-placeholder]");
+    const errorBox = qs("[data-test-chat-error]");
+    const errorText = qs("[data-test-chat-error-text]");
+    const reasoningBox = qs("[data-chat-reasoning-box]");
+    const reasoningOutput = qs("[data-test-chat-reasoning]");
+    const reasoningCount = qs("[data-chat-reasoning-count]");
+    const metaProvider = qs("[data-chat-provider]");
+    const metaModel = qs("[data-chat-model]");
+    const metaRequest = qs("[data-chat-request]");
+    const finishBadge = qs("[data-chat-finish]");
+    const usageBox = qs("[data-test-chat-usage]");
+    const usagePrompt = qs("[data-chat-prompt]");
+    const usageCompletion = qs("[data-chat-completion]");
+    const usageTotal = qs("[data-chat-total]");
+    const promptCount = qs("[data-prompt-count]");
+    let controller = null;
+    let running = false;
+
+    function setChatState(kind, text) {
+      if (statusBadge) {
+        statusBadge.className = `badge badge--${kind}`;
+        statusBadge.textContent = text;
+      }
+      setText(statusLine, text);
+    }
+
+    function showError(message) {
+      setText(errorText, message);
+      setHidden(errorBox, false);
+      setChatState("bad", "ошибка");
+    }
+
+    function appendText(node, text) {
+      if (!node || !text) {
+        return;
+      }
+      const nearBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 90;
+      node.append(document.createTextNode(text));
+      if (nearBottom) {
+        node.scrollTop = node.scrollHeight;
+      }
+    }
+
+    function resetOutput() {
+      output.replaceChildren();
+      setHidden(placeholder, false);
+      setHidden(reasoningBox, true);
+      if (reasoningBox) {
+        reasoningBox.open = false;
+      }
+      setText(reasoningOutput, "");
+      setText(reasoningCount, "0 символов");
+      setHidden(errorBox, true);
+      setText(errorText, "");
+      setHidden(usageBox, true);
+      setHidden(metaProvider, true);
+      setHidden(metaModel, true);
+      setHidden(metaRequest, true);
+      setHidden(finishBadge, true);
+      setText(metaProvider, "");
+      setText(metaModel, "");
+      setText(metaRequest, "");
+      setText(finishBadge, "");
+    }
+
+    function updateUsage(data) {
+      setHidden(usageBox, false);
+      setText(usagePrompt, data.prompt_tokens ?? "—");
+      setText(usageCompletion, data.completion_tokens ?? "—");
+      setText(usageTotal, data.total_tokens ?? "—");
+    }
+
+    function handleEvent(event) {
+      if (!event) {
+        return false;
+      }
+      const data = event.data || {};
+      if (event.event === "meta") {
+        setText(metaProvider, data.provider || "");
+        setText(metaModel, data.model || "");
+        setText(
+          metaRequest,
+          data.request_id ? `request_id: ${data.request_id}` : "",
+        );
+        setHidden(metaProvider, !data.provider);
+        setHidden(metaModel, !data.model);
+        setHidden(metaRequest, !data.request_id);
+        setChatState("info", "поток открыт");
+      } else if (event.event === "delta") {
+        const content = data.content || "";
+        if (content) {
+          setHidden(placeholder, true);
+          appendText(output, content);
+        }
+      } else if (event.event === "reasoning") {
+        const content = data.content || "";
+        if (content) {
+          setHidden(reasoningBox, false);
+          setHidden(placeholder, true);
+          appendText(reasoningOutput, content);
+          const length = (reasoningOutput.textContent || "").length;
+          setText(reasoningCount, `${formatNumber(length)} символов`);
+        }
+      } else if (event.event === "usage") {
+        updateUsage(data);
+      } else if (event.event === "done") {
+        const reason = data.finish_reason || "stop";
+        setText(finishBadge, reason);
+        setHidden(finishBadge, false);
+        setChatState("ok", `готово · ${reason}`);
+        return true;
+      } else if (event.event === "error") {
+        const code = data.code ? ` (${data.code})` : "";
+        showError(`${data.message || "Ошибка upstream"}${code}`);
+        return true;
+      }
+      return false;
+    }
+
+    function parseAndHandle(block) {
+      return handleEvent(parseSseBlock(block));
+    }
+
+    async function stopStream() {
+      if (!controller) {
+        return;
+      }
+      if (stop) {
+        stop.disabled = true;
+      }
+      controller.abort();
+    }
+
+    stop?.addEventListener("click", () => {
+      void stopStream();
+    });
+
+    prompt?.addEventListener("input", () => {
+      setText(promptCount, formatNumber((prompt.value || "").length));
+    });
+
+    prompt?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && running) {
+        void stopStream();
+      }
+    });
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (running) {
+        return;
+      }
+      if (!form.reportValidity()) {
+        return;
+      }
+      const promptValue = prompt.value.trim();
+      if (!promptValue) {
+        showError("Промпт не должен быть пустым.");
+        prompt.focus();
+        return;
+      }
+
+      resetOutput();
+      running = true;
+      controller = new AbortController();
+      setBusy(submit, true);
+      if (stop) {
+        stop.hidden = false;
+        stop.disabled = false;
+      }
+      setChatState("info", "отправляем…");
+
+      try {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrfToken,
+            Accept: "text/event-stream",
+          },
+          body: JSON.stringify({
+            model: model.value,
+            prompt: promptValue,
+            max_tokens: Number(maxTokens.value || 256),
+          }),
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          let payload = null;
+          try {
+            payload = await response.json();
+          } catch (error) {
+            payload = null;
+          }
+          throw new Error(payload?.error?.message || `HTTP ${response.status}`);
+        }
+        if (!response.body) {
+          throw new Error("Сервер не вернул поток ответа.");
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let terminal = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) {
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+          let index = buffer.indexOf("\n\n");
+          while (index >= 0) {
+            const block = buffer.slice(0, index);
+            buffer = buffer.slice(index + 2);
+            if (parseAndHandle(block)) {
+              terminal = true;
+            }
+            index = buffer.indexOf("\n\n");
+          }
+        }
+
+        buffer += decoder.decode();
+        if (buffer.trim() && parseAndHandle(buffer)) {
+          terminal = true;
+        }
+        if (!terminal) {
+          setChatState("warn", "поток завершён без финального события");
+          setHidden(placeholder, Boolean(output.textContent || reasoningOutput.textContent));
+        }
+      } catch (error) {
+        if (error.name === "AbortError") {
+          setChatState("warn", "остановлено пользователем");
+        } else {
+          showError(errorMessage(error));
+        }
+      } finally {
+        running = false;
+        controller = null;
+        setBusy(submit, false);
+        if (stop) {
+          stop.hidden = true;
+          stop.disabled = false;
+        }
+        if (output.textContent || reasoningOutput.textContent) {
+          setHidden(placeholder, true);
+        }
+      }
+    });
+  }
+
+  // --- OpenCode ----------------------------------------------------------
+
+  function highlightLine(fragment, line) {
+    const append = (value, className) => {
+      if (!value) {
+        return;
+      }
+      if (className) {
+        const span = create("span", className, value);
+        fragment.append(span);
+      } else {
+        fragment.append(document.createTextNode(value));
+      }
+    };
+
+    let index = 0;
+    while (index < line.length) {
+      const char = line[index];
+      if (char === "/" && line[index + 1] === "/") {
+        append(line.slice(index), "tok-comment");
+        break;
+      }
+      if (char === '"') {
+        let end = index + 1;
+        let escaped = false;
+        while (end < line.length) {
+          const current = line[end];
+          if (escaped) {
+            escaped = false;
+          } else if (current === "\\") {
+            escaped = true;
+          } else if (current === '"') {
+            end += 1;
+            break;
+          }
+          end += 1;
+        }
+        const token = line.slice(index, end);
+        let lookahead = end;
+        while (lookahead < line.length && /\s/.test(line[lookahead])) {
+          lookahead += 1;
+        }
+        append(token, line[lookahead] === ":" ? "tok-key" : "tok-string");
+        index = end;
+        continue;
+      }
+      if (char === "-" || (char >= "0" && char <= "9")) {
+        let end = index + 1;
+        while (end < line.length && /[0-9.eE+-]/.test(line[end])) {
+          end += 1;
+        }
+        append(line.slice(index, end), "tok-number");
+        index = end;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(char)) {
+        let end = index + 1;
+        while (end < line.length && /[A-Za-z0-9_$]/.test(line[end])) {
+          end += 1;
+        }
+        const word = line.slice(index, end);
+        append(word, /^(true|false|null)$/.test(word) ? "tok-literal" : "");
+        index = end;
+        continue;
+      }
+      if ("{}[],:".includes(char)) {
+        append(char, "tok-punct");
+        index += 1;
+        continue;
+      }
+      append(char);
+      index += 1;
+    }
+  }
+
+  function highlightJsonc(code) {
+    const text = code.textContent || "";
+    if (!text) {
+      return;
+    }
+    try {
+      const lines = text.split("\n");
+      const fragment = document.createDocumentFragment();
+      lines.forEach((line, index) => {
+        highlightLine(fragment, line);
+        if (index < lines.length - 1) {
+          fragment.append(document.createTextNode("\n"));
+        }
+      });
+      code.replaceChildren(fragment);
+    } catch (error) {
+      // Keep the plain text fallback if highlighting fails.
+    }
+  }
+
+  function setupOpencode() {
+    const root = qs("#opencode-config");
+    if (!root) {
+      return;
+    }
+    const code = qs("[data-opencode-code]", root) || root;
+    const endpoint = root.getAttribute("data-opencode-endpoint");
+    const status = qs("[data-opencode-status]");
+    const copy = qs("[data-opencode-copy]");
+    const download = qs("[data-opencode-download]");
+    const raw = code.textContent || "";
+
+    highlightJsonc(code);
+
+    copy?.addEventListener("click", async () => {
+      try {
+        await copyText(raw);
+        setText(status, "Конфиг скопирован.");
+        showToast("Конфиг скопирован в буфер обмена");
+      } catch (error) {
+        setText(status, "Не удалось скопировать конфиг.");
+        showToast(errorMessage(error), "bad");
+      }
+    });
+
+    download?.addEventListener("click", async () => {
+      setBusy(download, true);
+      try {
+        const data = await api(endpoint);
+        const blob = new Blob([data.content || ""], {
+          type: "application/json;charset=utf-8",
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = data.filename || "opencode.jsonc";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        setText(status, `Файл ${data.filename || "opencode.jsonc"} скачан.`);
+        showToast("Конфиг скачан");
+      } catch (error) {
+        setText(status, "Не удалось скачать конфиг.");
+        showToast(errorMessage(error), "bad");
+      } finally {
+        setBusy(download, false);
+      }
+    });
+  }
+
+  // --- init --------------------------------------------------------------
+
+  function main() {
+    setupNavigation();
+    setupCopyButtons();
+    setupAuthForms();
+    setupRateLimit();
+    setupProviders();
+    setupModels();
+    setupAuthExport();
+    setupLogs();
+    setupPlayground();
+    setupOpencode();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", main);
+  } else {
+    main();
+  }
+})();

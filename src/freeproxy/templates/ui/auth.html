@@ -1,56 +1,198 @@
 {% extends "base.html" %}
+{% from "icons.html" import icon %}
 {% block title %}Авторизация — FreeProxyAPI{% endblock %}
 {% block content %}
-<h1>Авторизация провайдеров</h1>
-<p class="muted">Store: <code>{{ auth.store }}</code>. Значения токенов и cookies здесь не показываются.</p>
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Доступ к upstream</p>
+    <h1>Авторизация провайдеров</h1>
+    <p class="lead">
+      Статус токенов, cookies и браузерных профилей. Значения токенов и cookies
+      здесь не отображаются — только факт наличия и длина.
+    </p>
+  </div>
+  <div class="page-head__actions" data-requires-js>
+    <button type="button" class="button" data-auth-export>
+      {{ icon("download", 17) }}<span>Экспортировать auth-файлы</span>
+    </button>
+  </div>
+</div>
+
+<p class="muted auth-store">
+  Auth store: <code>{{ auth.store }}</code>
+  <span aria-hidden="true">·</span>
+  <span>путь показан относительно рабочей папки или как имя файла</span>
+</p>
+<p class="muted auth-export-status" data-auth-export-status role="status"></p>
+
 {% if auth.error %}
-<p class="alert" role="alert">{{ auth.error }}</p>
+<div class="callout callout--bad" role="alert">
+  <span class="callout__icon">{{ icon("alert", 18) }}</span>
+  <p><strong>Ошибка чтения auth store.</strong> {{ auth.error }}</p>
+</div>
 {% endif %}
 
-<section class="card">
-  <div class="toolbar">
-    <button type="button" data-auth-export>Экспортировать auth-файлы</button>
-    <span class="muted" data-auth-export-status></span>
+<div class="callout callout--warn" role="note">
+  <span class="callout__icon">{{ icon("shield", 18) }}</span>
+  <p><strong>Токены и cookies не отображаются.</strong> Логин и капча — только ручной шаг
+    в CLI. UI не открывает браузерные профили и не обходит WAF.</p>
+</div>
+
+<section class="section" aria-labelledby="providers-auth-title">
+  <div class="section-head">
+    <h2 id="providers-auth-title">Провайдеры</h2>
+    <span class="muted">4 сервиса в auth store</span>
   </div>
-  <div class="table-wrap">
-  <table>
-    <thead>
-      <tr><th>Провайдер</th><th>Статус</th><th>Cookies</th><th>Длина токена</th><th>Профиль браузера</th></tr>
-    </thead>
-    <tbody>
-      {% for provider in auth.providers %}
-      <tr>
-        <td><code>{{ provider.provider }}</code></td>
-        <td>
-          {% if provider.configured and not provider.expired %}<span class="badge ok">настроен</span>
-          {% elif provider.expired %}<span class="badge bad">истёк</span>
-          {% else %}<span class="badge">нет</span>{% endif %}
-        </td>
-        <td>{{ "есть" if provider.has_cookies else "—" }}</td>
-        <td>{{ provider.token_length }}</td>
-        <td>{{ "есть" if provider.profile_present else "—" }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="auth-grid">
+    {% for provider in auth.providers %}
+    <article class="card auth-card">
+      <div class="auth-card__head">
+        <div class="auth-card__title">
+          <span class="provider-card__icon provider-card__icon--{{ 'healthy' if provider.configured and not provider.expired else ('degraded' if provider.expired else 'disabled') }}">
+            {{ icon("key", 18) }}
+          </span>
+          <code>{{ provider.provider }}</code>
+        </div>
+        {% if provider.configured and not provider.expired %}
+        <span class="badge badge--ok">настроен</span>
+        {% elif provider.expired %}
+        <span class="badge badge--bad">истёк</span>
+        {% else %}
+        <span class="badge badge--plain">не настроен</span>
+        {% endif %}
+      </div>
+
+      <dl class="auth-facts">
+        <div>
+          <dt>Cookies</dt>
+          <dd>
+            {% if provider.has_cookies %}<span class="badge badge--ok">есть</span>
+            {% else %}<span class="muted">нет</span>{% endif %}
+          </dd>
+        </div>
+        <div>
+          <dt>Длина токена</dt>
+          <dd>{% if provider.token_length %}{{ provider.token_length }} символов{% else %}<span class="muted">—</span>{% endif %}</dd>
+        </div>
+        <div>
+          <dt>Браузерный профиль</dt>
+          <dd>
+            {% if provider.profile_present %}<span class="badge badge--ok">есть</span>
+            {% else %}<span class="muted">нет</span>{% endif %}
+          </dd>
+        </div>
+      </dl>
+
+      <div class="command">
+        <code>uv run freeproxy-auth login {{ provider.provider }}</code>
+        <button type="button" class="copy-button" data-requires-js
+                data-copy="uv run freeproxy-auth login {{ provider.provider }}"
+                aria-label="Скопировать команду входа для {{ provider.provider }}" title="Скопировать команду">
+          {{ icon("copy", 15) }}
+        </button>
+      </div>
+      {% if provider.expired %}
+      <p class="field__hint">Токен истёк. Запустите команду, войдите в браузере вручную и проверьте статус.</p>
+      {% endif %}
+    </article>
+    {% endfor %}
   </div>
 </section>
 
-<section class="card">
-  <h2>GigaChat</h2>
-  <dl class="facts">
-    <dt>Credentials</dt><dd>{{ auth.giga.credentials }}</dd>
-    <dt>CA bundle</dt>
-    <dd>{% if auth.giga.ca_bundle_present %}найден{% elif auth.giga.ca_bundle %}настроен, файл не найден{% else %}не настроен{% endif %}</dd>
-    <dt>Проверка TLS</dt><dd>{{ "включена" if auth.giga.verify_ssl else "выключена" }}</dd>
-  </dl>
+<section class="section" aria-labelledby="giga-title">
+  <div class="card giga-card">
+    <div class="card__head">
+      <div>
+        <h2 class="card__title" id="giga-title">GigaChat</h2>
+        <p class="card__hint">Credentials задаются переменными окружения, а не auth store.</p>
+      </div>
+      {% if auth.giga.credentials == "SET" %}
+      <span class="badge badge--ok">настроен</span>
+      {% elif auth.giga.credentials == "INCOMPLETE" %}
+      <span class="badge badge--warn">неполные credentials</span>
+      {% else %}
+      <span class="badge badge--plain">не настроен</span>
+      {% endif %}
+    </div>
+    <div class="giga-grid">
+      <dl class="facts">
+        <dt>Credentials</dt>
+        <dd>
+          {% if auth.giga.credentials == "SET" %}заданы
+          {% elif auth.giga.credentials == "INCOMPLETE" %}заданы частично
+          {% else %}не заданы{% endif %}
+        </dd>
+        <dt>CA bundle</dt>
+        <dd>
+          {% if auth.giga.ca_bundle_present %}найден
+          {% elif auth.giga.ca_bundle %}настроен, файл не найден
+          {% else %}не настроен{% endif %}
+        </dd>
+        <dt>Проверка TLS</dt>
+        <dd>
+          {% if auth.giga.verify_ssl %}<span class="badge badge--ok">включена</span>
+          {% else %}<span class="badge badge--warn">выключена</span>{% endif %}
+        </dd>
+      </dl>
+      <div class="giga-note">
+        <p>
+          Для GigaChat используйте <code>GIGA_AUTH_KEY</code> либо пару
+          <code>GIGA_CLIENT_ID</code> и <code>GIGA_CLIENT_SECRET</code>.
+          Значения не показываются и не логируются.
+        </p>
+        <p class="field__hint">
+          После изменения переменных окружения перезапустите <code>freeproxy</code>.
+        </p>
+      </div>
+    </div>
+  </div>
 </section>
 
-<section class="card">
-  <h2>Как обновить авторизацию</h2>
-  <p>Вход в браузере остаётся ручным шагом CLI: капча и WAF не обходятся автоматически.</p>
-  <pre class="snippet">uv run freeproxy-auth login all
-uv run freeproxy-auth status</pre>
-  <p class="muted">Экспорт auth-файлов нужен для внешних репозиториев провайдеров; он не печатает значения токенов.</p>
+<section class="section" aria-labelledby="refresh-auth-title">
+  <div class="card">
+    <h2 class="card__title" id="refresh-auth-title">Как обновить авторизацию</h2>
+    <ol class="steps">
+      <li>
+        <span class="steps__num">1</span>
+        <div>
+          <strong>Запустите вход в CLI</strong>
+          <p>Для всех провайдеров сразу или для одного:</p>
+          <div class="command">
+            <code>uv run freeproxy-auth login all</code>
+            <button type="button" class="copy-button" data-requires-js
+                    data-copy="uv run freeproxy-auth login all"
+                    aria-label="Скопировать команду входа для всех провайдеров" title="Скопировать">
+              {{ icon("copy", 15) }}
+            </button>
+          </div>
+        </div>
+      </li>
+      <li>
+        <span class="steps__num">2</span>
+        <div>
+          <strong>Войдите и пройдите капчу вручную</strong>
+          <p>Откроется локальный браузер. UI не автоматизирует капчу, WAF и логин.</p>
+        </div>
+      </li>
+      <li>
+        <span class="steps__num">3</span>
+        <div>
+          <strong>Проверьте статус</strong>
+          <div class="command">
+            <code>uv run freeproxy-auth status</code>
+            <button type="button" class="copy-button" data-requires-js
+                    data-copy="uv run freeproxy-auth status"
+                    aria-label="Скопировать команду статуса" title="Скопировать">
+              {{ icon("copy", 15) }}
+            </button>
+          </div>
+        </div>
+      </li>
+    </ol>
+    <p class="field__hint">
+      Экспорт auth-файлов нужен для внешних репозиториев провайдеров. Он не печатает
+      значения токенов. Destructive clear-all в UI намеренно отсутствует.
+    </p>
+  </div>
 </section>
 {% endblock %}

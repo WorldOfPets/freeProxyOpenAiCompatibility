@@ -1,40 +1,146 @@
 {% extends "base.html" %}
+{% from "icons.html" import icon %}
 {% block title %}Playground — FreeProxyAPI{% endblock %}
 {% block content %}
-<h1>Тестовый чат</h1>
-<p class="muted">Запрос идёт через <code>POST /v1/chat/completions</code> с SSE-стримингом.
-  Клиентский ключ остаётся на сервере.</p>
-
-<form id="playground-form" class="card stack" data-test-chat-endpoint="/ui/api/test-chat">
-  <label for="playground-model">Модель</label>
-  <select id="playground-model" name="model">
-    {% for model in models %}
-    <option value="{{ model.id }}"{% if model.id == default_alias %} selected{% endif %}>{{ model.id }}</option>
-    {% endfor %}
-  </select>
-
-  <label for="playground-prompt">Промпт</label>
-  <textarea id="playground-prompt" name="prompt" rows="6" maxlength="32000"
-            placeholder="Напишите короткий тестовый запрос" required></textarea>
-
-  <label for="playground-max-tokens">max_tokens (1–{{ max_tokens }})</label>
-  <input id="playground-max-tokens" name="max_tokens" type="number" min="1"
-         max="{{ max_tokens }}" value="{{ default_max_tokens }}">
-
-  <div class="toolbar">
-    <button type="submit">Отправить</button>
-    <button type="button" class="secondary" data-test-chat-stop hidden>Остановить</button>
-    <span class="muted" data-test-chat-status></span>
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Проверка</p>
+    <h1>Тестовый чат</h1>
+    <p class="lead">
+      Запрос идёт через <code>POST /v1/chat/completions</code> с SSE-стримингом и
+      обычным роутингом алиасов. Клиентский ключ остаётся на сервере.
+    </p>
   </div>
-</form>
+  <div class="page-head__actions">
+    <a class="button button--secondary" href="/ui/models">{{ icon("layers", 17) }}<span>Модели</span></a>
+  </div>
+</div>
 
-<section class="card">
-  <h2>Ответ</h2>
-  <pre class="output" data-test-chat-output></pre>
-  <details>
-    <summary>Reasoning</summary>
-    <pre class="output muted-block" data-test-chat-reasoning></pre>
-  </details>
-  <p class="muted" data-test-chat-meta></p>
-</section>
+<noscript>
+  <div class="callout callout--info" role="note">
+    <span class="callout__icon">{{ icon("info", 18) }}</span>
+    <p>Тестовый чат требует JavaScript: форма скрыта, потому что запрос выполняется
+      через <code>fetch</code> и SSE.</p>
+  </div>
+</noscript>
+
+<div class="playground">
+  <form id="playground-form" class="card composer" data-test-chat-endpoint="/ui/api/test-chat"
+        data-requires-js>
+    <div class="card__head">
+      <div>
+        <h2 class="card__title">Запрос</h2>
+        <p class="card__hint">Prompt и параметры не логируются.</p>
+      </div>
+      <span class="badge badge--tag">SSE</span>
+    </div>
+
+    <div class="field">
+      <label for="playground-model">Модель</label>
+      <select id="playground-model" name="model">
+        <optgroup label="Алиасы">
+          {% for model in models if model.routing %}
+          <option value="{{ model.id }}"{% if model.id == default_alias %} selected{% endif %}>{{ model.id }}</option>
+          {% endfor %}
+        </optgroup>
+        <optgroup label="Провайдеры">
+          {% for model in models if not model.routing %}
+          <option value="{{ model.id }}">{{ model.id }}</option>
+          {% endfor %}
+        </optgroup>
+      </select>
+      <p class="field__hint">Алиас выбирает провайдера по цепочке fallback.</p>
+    </div>
+
+    <div class="field">
+      <label for="playground-prompt">Промпт</label>
+      <textarea id="playground-prompt" name="prompt" rows="8" maxlength="32000"
+                placeholder="Например: объясни в двух предложениях, что такое circuit breaker"
+                required></textarea>
+      <p class="field__hint"><span data-prompt-count>0</span> / 32 000 символов ·
+        <kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>Enter</kbd></p>
+    </div>
+
+    <div class="field field--narrow">
+      <label for="playground-max-tokens">max_tokens</label>
+      <input id="playground-max-tokens" name="max_tokens" type="number" min="1"
+             max="{{ max_tokens }}" value="{{ default_max_tokens }}" inputmode="numeric">
+      <p class="field__hint">От 1 до {{ max_tokens }}.</p>
+    </div>
+
+    <div class="composer__actions">
+      <button type="submit" class="button button--lg">
+        {{ icon("play", 17) }}<span>Отправить</span>
+      </button>
+      <button type="button" class="button button--danger button--lg" data-test-chat-stop hidden>
+        {{ icon("stop", 17) }}<span>Стоп</span>
+      </button>
+    </div>
+    <p class="field__hint" data-test-chat-status role="status">Готов к запросу</p>
+  </form>
+
+  <section class="card output-card" aria-labelledby="output-title">
+    <div class="card__head output-card__head">
+      <div>
+        <h2 class="card__title" id="output-title">Ответ</h2>
+        <p class="card__hint">Поток обновляется по мере поступления delta-событий.</p>
+      </div>
+      <span class="badge badge--plain" data-test-chat-status-badge>ожидание</span>
+    </div>
+
+    <div class="stream-meta" data-test-chat-meta>
+      <span class="badge badge--tag" data-chat-provider hidden></span>
+      <span class="badge badge--tag" data-chat-model hidden></span>
+      <span class="badge badge--plain" data-chat-finish hidden></span>
+      <span class="stream-meta__request" data-chat-request hidden></span>
+    </div>
+
+    <div class="token-stats" data-test-chat-usage hidden>
+      <div class="token">
+        <span>prompt</span>
+        <strong data-chat-prompt>—</strong>
+      </div>
+      <div class="token">
+        <span>completion</span>
+        <strong data-chat-completion>—</strong>
+      </div>
+      <div class="token">
+        <span>total</span>
+        <strong data-chat-total>—</strong>
+      </div>
+    </div>
+
+    <div class="stream-wrap">
+      <div class="stream-placeholder" data-chat-placeholder>
+        <span class="stream-placeholder__icon">{{ icon("terminal", 24) }}</span>
+        <strong>Ответ появится здесь</strong>
+        <span>Выберите модель, введите промпт и отправьте запрос.</span>
+      </div>
+      <div class="stream" data-test-chat-output role="log" aria-live="polite"
+           aria-relevant="additions text" aria-label="Потоковый ответ модели"></div>
+    </div>
+
+    <div class="callout callout--bad" data-test-chat-error role="alert" hidden>
+      <span class="callout__icon">{{ icon("alert", 18) }}</span>
+      <p data-test-chat-error-text></p>
+    </div>
+
+    <details class="reasoning" data-chat-reasoning-box hidden>
+      <summary>
+        <span class="reasoning__chevron" aria-hidden="true"></span>
+        <span>Reasoning</span>
+        <span class="badge badge--plain" data-chat-reasoning-count>0 символов</span>
+      </summary>
+      <pre class="reasoning__text" data-test-chat-reasoning></pre>
+    </details>
+
+    <div class="output-card__foot">
+      <button type="button" class="button button--secondary button--sm" data-requires-js
+              data-copy-target="[data-test-chat-output]" data-copy-empty="Ответа пока нет">
+        {{ icon("copy", 15) }}<span>Скопировать ответ</span>
+      </button>
+      <span class="field__hint">Провайдер и request_id приходят в событии <code>meta</code>.</span>
+    </div>
+  </section>
+</div>
 {% endblock %}

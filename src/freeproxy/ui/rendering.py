@@ -16,6 +16,39 @@ STATIC_DIR = PACKAGE_ROOT / "static" / "ui"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 
+def _format_number(value: Any) -> str:
+    """Group large counters with non-breaking spaces for the UI."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return f"{number:,}".replace(",", "\u00a0")
+
+
+def _format_duration(value: Any) -> str:
+    """Render a compact Russian uptime such as ``2 ч 14 мин``."""
+    try:
+        total = max(0, int(float(value)))
+    except (TypeError, ValueError):
+        return "—"
+    if total < 60:
+        return f"{total} с"
+    if total < 3600:
+        minutes, seconds = divmod(total, 60)
+        return f"{minutes} мин" + (f" {seconds} с" if seconds else "")
+    if total < 86400:
+        hours, remainder = divmod(total, 3600)
+        minutes = remainder // 60
+        return f"{hours} ч" + (f" {minutes} мин" if minutes else "")
+    days, remainder = divmod(total, 86400)
+    hours = remainder // 3600
+    return f"{days} д" + (f" {hours} ч" if hours else "")
+
+
+templates.env.filters["num"] = _format_number
+templates.env.filters["duration"] = _format_duration
+
+
 def _current_csrf(request: Request) -> tuple[str, bool]:
     store = getattr(request.app.state, "ui_sessions", None)
     if store is None:

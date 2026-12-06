@@ -1,22 +1,79 @@
 {% extends "base.html" %}
+{% from "icons.html" import icon %}
 {% block title %}Вход — FreeProxyAPI{% endblock %}
 {% block content %}
-<section class="card narrow">
-  <h1>Вход в UI</h1>
+<section class="login-card" aria-labelledby="login-title">
+  <div class="login-card__head">
+    <span class="login-card__mark" aria-hidden="true">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+        <path d="M12 3 4.5 7.2v9.6L12 21l7.5-4.2V7.2L12 3Z" stroke="currentColor" stroke-width="1.6"
+              stroke-linejoin="round"/>
+        <path d="M8.5 12h7M12 8.5v7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+    </span>
+    <span class="badge badge--ok badge--plain">{{ icon("shield", 13) }} Локальный доступ</span>
+  </div>
+
+  <h1 id="login-title">Вход в консоль</h1>
+  <p class="login-card__lead">
+    FreeProxyAPI — локальный шлюз к веб-чатам GLM, Qwen, DeepSeek, GigaChat и Arena.
+    Введите административный ключ, чтобы открыть состояние, лимиты и логи.
+  </p>
+
   {% if admin_key_required %}
-  <p class="muted">Введите <code>FP_ADMIN_API_KEY</code>. Значение не сохраняется в браузере.</p>
-  {% else %}
-  <p class="muted">UI работает в loopback-режиме без ключа.</p>
-  {% endif %}
+  <p class="login-card__hint">
+    Ключ задан переменной <code>FP_ADMIN_API_KEY</code> и проверяется только на сервере.
+    В браузере он не сохраняется.
+  </p>
+
+  <noscript>
+    <div class="callout callout--warn" role="note">
+      <span class="callout__icon">{{ icon("info", 18) }}</span>
+      <p>Для безопасной отправки формы нужен JavaScript: вход использует same-origin
+        <code>fetch</code> с CSRF-токеном.</p>
+    </div>
+  </noscript>
+
   {% if error %}
-  <p class="alert" role="alert">{{ error }}</p>
+  <div class="callout callout--bad" role="alert">
+    <span class="callout__icon">{{ icon("alert", 18) }}</span>
+    <p>{{ error }}</p>
+  </div>
   {% endif %}
-  <form method="post" action="/ui/login" class="stack" autocomplete="off">
+
+  <div class="callout callout--bad" role="alert" data-login-error hidden>
+    <span class="callout__icon">{{ icon("alert", 18) }}</span>
+    <p data-login-error-text></p>
+  </div>
+
+  <form method="post" action="/ui/login" class="login-form" autocomplete="off" data-login-form>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label for="admin-key">Ключ администратора</label>
-    <input id="admin-key" name="admin_key" type="password" autocomplete="off"
-           spellcheck="false" required>
-    <button type="submit">Войти</button>
+    <div class="field">
+      <label for="admin-key">Ключ администратора</label>
+      <input id="admin-key" name="admin_key" type="password" autocomplete="off"
+             spellcheck="false" required aria-describedby="admin-key-note">
+      <p class="field__hint" id="admin-key-note">
+        Не более 5 неудачных попыток в минуту. При успехе серверная сессия создаётся заново.
+      </p>
+    </div>
+    <button type="submit" class="button button--lg button--block">
+      {{ icon("lock", 18) }}<span>Войти</span>
+    </button>
   </form>
+
+  <div class="login-card__security">
+    {{ icon("shield", 17) }}
+    <p>
+      Ключ хранится только в памяти сервера. Cookie сессии — <code>HttpOnly</code> и
+      <code>SameSite=Lax</code>; вводимое значение не отображается и не логируется.
+    </p>
+  </div>
+  {% else %}
+  <div class="callout callout--info" role="note">
+    <span class="callout__icon">{{ icon("info", 18) }}</span>
+    <p>Ключ не требуется: доступ ограничен loopback-интерфейсом.</p>
+  </div>
+  <a class="button button--lg button--block" href="/ui">{{ icon("arrow-right", 18) }}<span>Открыть консоль</span></a>
+  {% endif %}
 </section>
 {% endblock %}

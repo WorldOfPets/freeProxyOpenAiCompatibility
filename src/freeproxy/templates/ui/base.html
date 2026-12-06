@@ -1,34 +1,98 @@
+{% from "icons.html" import icon %}
 <!doctype html>
 <html lang="ru">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf_token }}">
+  <meta name="color-scheme" content="light dark">
   <title>{% block title %}FreeProxyAPI{% endblock %}</title>
   <link rel="stylesheet" href="/ui/static/app.css">
   <script src="/ui/static/app.js" defer></script>
 </head>
-<body>
+<body data-page="{{ page|default('error') }}">
+  <a class="skip-link" href="#main">Перейти к содержимому</a>
+
   <header class="topbar">
-    <a class="brand" href="/ui">FreeProxyAPI</a>
-    {% if authenticated %}
-    <nav class="nav" aria-label="Основная навигация">
-      <a href="/ui"{% if page == "dashboard" %} class="active"{% endif %}>Обзор</a>
-      <a href="/ui/providers"{% if page == "providers" %} class="active"{% endif %}>Провайдеры</a>
-      <a href="/ui/models"{% if page == "models" %} class="active"{% endif %}>Модели</a>
-      <a href="/ui/auth"{% if page == "auth" %} class="active"{% endif %}>Авторизация</a>
-      <a href="/ui/logs"{% if page == "logs" %} class="active"{% endif %}>Логи</a>
-      <a href="/ui/playground"{% if page == "playground" %} class="active"{% endif %}>Playground</a>
-      <a href="/ui/opencode"{% if page == "opencode" %} class="active"{% endif %}>OpenCode</a>
-    </nav>
-    <form method="post" action="/ui/logout" class="logout">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="secondary">Выйти</button>
-    </form>
-    {% endif %}
+    <div class="topbar__inner">
+      <a class="brand" href="/ui" aria-label="FreeProxyAPI — локальная консоль">
+        <span class="brand__mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+            <path d="M12 3 4.5 7.2v9.6L12 21l7.5-4.2V7.2L12 3Z" stroke="currentColor" stroke-width="1.7"
+                  stroke-linejoin="round"/>
+            <path d="M8.5 12h7M12 8.5v7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <span class="brand__name">FreeProxy<span class="brand__accent">API</span></span>
+        <span class="brand__tag">UI</span>
+      </a>
+
+      {% if authenticated %}
+      <button type="button" class="nav-toggle icon-button" data-nav-toggle
+              aria-expanded="false" aria-controls="main-nav" aria-label="Открыть навигацию">
+        <span class="nav-toggle__open">{{ icon("menu", 20) }}</span>
+        <span class="nav-toggle__close">{{ icon("x", 20) }}</span>
+      </button>
+
+      {% set nav_items = [
+        {"key": "dashboard", "href": "/ui", "label": "Обзор"},
+        {"key": "providers", "href": "/ui/providers", "label": "Провайдеры"},
+        {"key": "models", "href": "/ui/models", "label": "Модели"},
+        {"key": "auth", "href": "/ui/auth", "label": "Авторизация"},
+        {"key": "logs", "href": "/ui/logs", "label": "Логи"},
+        {"key": "playground", "href": "/ui/playground", "label": "Playground"},
+        {"key": "opencode", "href": "/ui/opencode", "label": "OpenCode"}
+      ] %}
+      <nav class="nav" id="main-nav" aria-label="Основная навигация">
+        {% for item in nav_items %}
+        <a class="nav__link" href="{{ item.href }}"{% if page == item.key %} aria-current="page"{% endif %}>{{ item.label }}</a>
+        {% endfor %}
+      </nav>
+
+      <div class="topbar__side">
+        <span class="badge badge--ok badge--plain topbar__mode">
+          {{ icon("shield", 13) }} Локальный доступ
+        </span>
+        <form method="post" action="/ui/logout" class="logout-form" data-logout-form>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="button button--ghost button--sm">
+            {{ icon("logout", 16) }}<span>Выйти</span>
+          </button>
+        </form>
+      </div>
+      {% else %}
+      <div class="topbar__side">
+        <span class="badge badge--ok badge--plain">
+          {{ icon("shield", 13) }} Локальный доступ
+        </span>
+      </div>
+      {% endif %}
+    </div>
   </header>
-  <main class="page">
+
+  <noscript>
+    <div class="noscript-banner" role="note">
+      Интерактивные действия — переключение профиля, сброс breaker, фильтры,
+      логи в реальном времени и тест чата — требуют JavaScript. Данные на страницах
+      доступны и без него.
+    </div>
+  </noscript>
+
+  <main class="page page--{{ page|default('error') }}" id="main">
     {% block content %}{% endblock %}
   </main>
+
+  {% if authenticated %}
+  <footer class="footer">
+    <span>FreeProxyAPI · локальная консоль управления</span>
+    <span class="footer__links">
+      <a href="/docs">Swagger</a>
+      <span class="footer__sep" aria-hidden="true">·</span>
+      <span>API: <code>/v1</code></span>
+    </span>
+  </footer>
+  {% endif %}
+
+  <div class="toast-region" data-toast-region aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>
