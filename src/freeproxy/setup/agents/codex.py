@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -66,6 +67,23 @@ def codex_version_warning(version: tuple[int, int, int] | None) -> str | None:
     )
 
 
+def _codex_probe_env() -> dict[str, str]:
+    """Minimal environment for the version probe; never inherit secrets."""
+    keep = (
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "LANG",
+        "LC_ALL",
+        "XDG_CONFIG_HOME",
+    )
+    return {name: os.environ[name] for name in keep if name in os.environ}
+
+
 def _run_codex_version(executable: str) -> str | None:
     try:
         completed = subprocess.run(
@@ -74,6 +92,7 @@ def _run_codex_version(executable: str) -> str | None:
             text=True,
             timeout=2,
             check=False,
+            env=_codex_probe_env(),
         )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None

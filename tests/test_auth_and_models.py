@@ -134,6 +134,24 @@ async def test_models_advertise_only_discovered_ids(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_empty_successful_discovery_is_published(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "qwen.test":
+            return httpx.Response(200, json={"object": "list", "data": []})
+        raise AssertionError(f"unexpected upstream call: {request.url}")
+
+    config = make_config()
+    async with gateway(make_settings(), config, handler) as (app, client):
+        runtime = app.state.runtimes["qwen"]
+        assert await runtime.refresh_models(1) == []
+        assert runtime.advertised_models == []
+
+        response = await client.get("/v1/models", headers=auth_headers)
+        ids = {model["id"] for model in response.json()["data"]}
+        assert not any(model_id.startswith("qwen/") for model_id in ids)
+
+
+@pytest.mark.asyncio
 async def test_models_fall_back_to_config_when_discovery_fails(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("upstream unavailable", request=request)

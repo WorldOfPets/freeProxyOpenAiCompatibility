@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from freeproxy.auth import cli as auth_cli
-from freeproxy.auth.exporters import export_all
+from freeproxy.auth.exporters import export_all, export_provider
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import AuthStoreError, TokenStore, decode_jwt_expiry
 
@@ -167,6 +167,39 @@ def test_export_falls_back_to_secrets_when_repo_missing(tmp_path):
     files = export_all(store, paths)["deepseek"]
     assert files == [str(paths.export_dir / "deepseek" / "deepseek-auth.json")]
     assert Path(files[0]).is_file()
+
+
+def test_legacy_glm_zai_token_is_counted_and_exported(tmp_path):
+    paths = _paths(tmp_path)
+    paths.glm_repo.mkdir(parents=True)
+    legacy = _jwt({"exp": 2_000_000_000})
+    store = TokenStore(paths.store)
+    store.upsert("glm", {"zai_token": legacy})
+
+    status = store.status()["glm"]
+    assert status["configured"] is True
+    assert status["token_length"] == len(legacy)
+
+    files = export_provider(store, paths, "glm")
+    assert files == [paths.upstream_env_path]
+    assert f"ZAI_TOKEN={legacy}" in paths.upstream_env_path.read_text(encoding="utf-8")
+
+
+def test_export_qwen_backs_up_malformed_tokens_file(tmp_path):
+    paths = _paths(tmp_path)
+    (paths.qwen_repo / "session").mkdir(parents=True)
+    tokens_path = paths.qwen_repo / "session" / "tokens.json"
+    tokens_path.write_text("{not-valid-json", encoding="utf-8")
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": "qwen-token"})
+
+    files = export_provider(store, paths, "qwen")
+
+    assert files
+    backups = list(tokens_path.parent.glob("tokens.json.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "{not-valid-json"
+    assert isinstance(json.loads(tokens_path.read_text(encoding="utf-8")), list)
 
 
 def test_export_blank_repo_env_does_not_write_cwd(tmp_path, monkeypatch):

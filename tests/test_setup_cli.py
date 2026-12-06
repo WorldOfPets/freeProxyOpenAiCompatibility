@@ -777,6 +777,8 @@ def test_detect_codex_version_parses_cli_output(
     monkeypatch: pytest.MonkeyPatch, stdout: str, expected: tuple[int, int, int]
 ):
     monkeypatch.setattr(f"{_CODEX_MODULE}.shutil.which", _fake_which("/usr/bin/codex"))
+    monkeypatch.setenv("FP_API_KEYS", "must-not-leak")
+    monkeypatch.setenv("SECRET_TOKEN", "must-not-leak")
     calls: list[tuple[list[str], dict]] = []
 
     def fake_run(argv, **kwargs):
@@ -788,6 +790,10 @@ def test_detect_codex_version_parses_cli_output(
     assert calls[0][0] == ["/usr/bin/codex", "--version"]
     assert calls[0][1]["timeout"] == 2
     assert calls[0][1]["text"] is True
+    probe_env = calls[0][1]["env"]
+    assert "FP_API_KEYS" not in probe_env
+    assert "SECRET_TOKEN" not in probe_env
+    assert "PATH" in probe_env
 
 
 def test_codex_cli_uses_responses_for_modern_version(
