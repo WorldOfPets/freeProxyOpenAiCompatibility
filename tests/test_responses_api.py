@@ -57,6 +57,29 @@ def test_output_text_parts_and_developer_role():
     assert chat["messages"][1] == {"role": "assistant", "content": "ok"}
 
 
+def test_bare_chat_history_preserves_tool_calls_and_call_id():
+    payload = {
+        "input": [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ]
+    }
+    chat = adapter.responses_to_chat_payload(payload, _settings())
+    assert chat["messages"][0]["tool_calls"][0]["id"] == "call_1"
+    assert chat["messages"][0]["content"] is None
+    assert chat["messages"][1]["tool_call_id"] == "call_1"
+
+
 def test_function_call_and_output_pair_up_as_assistant_then_tool():
     payload = {
         "input": [
@@ -437,6 +460,243 @@ def test_stream_converter_tool_calls():
     assert item["name"] == "get_weather"
     assert json.loads(item["arguments"]) == {"city": "Paris"}
     assert events[-1]["type"] == "response.completed"
+
+
+def test_stream_converter_function_call_emits_added_and_arguments_events():
+    converter = adapter.ResponsesStreamConverter(requested_model="auto")
+    chunks = [
+        _sse_chunk(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "get_weather",
+                                        "arguments": '{"city":',
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        ),
+        _sse_chunk(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{"index": 0, "function": {"arguments": '"Paris"}'}}]
+                        },
+                    }
+                ]
+            }
+        ),
+        b"data: [DONE]\n\n",
+    ]
+
+    events = _feed_all(converter, chunks)
+
+    added = [e for e in events if e["type"] == "response.output_item.added"]
+    assert len(added) == 1
+    added_item = added[0]["item"]
+    assert added_item["type"] == "function_call"
+    assert added_item["status"] == "in_progress"
+    assert added_item["name"] == "get_weather"
+    assert added_item["arguments"] == ""
+    assert added_item["call_id"] == "call_1"
+
+    deltas = [e for e in events if e["type"] == "response.function_call_arguments.delta"]
+    assert [e["delta"] for e in deltas] == ['{"city":', '"Paris"}']
+    assert "".join(e["delta"] for e in deltas) == '{"city":"Paris"}'
+
+    arguments_done = [e for e in events if e["type"] == "response.function_call_arguments.done"]
+    assert len(arguments_done) == 1
+    assert arguments_done[0]["arguments"] == '{"city":"Paris"}'
+
+    item_done = [e for e in events if e["type"] == "response.output_item.done"]
+    assert len(item_done) == 1
+    assert item_done[0]["item"]["id"] == added_item["id"]
+    assert item_done[0]["item"] == events[-1]["response"]["output"][0]
+
+    related = [*added, *deltas, *arguments_done, *item_done]
+    assert {e["output_index"] for e in related} == {0}
+    seqs = [e["sequence_number"] for e in events]
+    assert seqs == sorted(seqs)
+    assert len(set(seqs)) == len(seqs)
+
+
+def test_stream_converter_defers_tool_added_until_name_is_known():
+    converter = adapter.ResponsesStreamConverter(requested_model="auto")
+    first = _sse_chunk(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "function": {"arguments": '{"city":'},
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+    )
+    second = _sse_chunk(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"name": "get_weather", "arguments": '"Paris"}'},
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+    )
+
+    events = list(converter.created_events())
+    events.extend(converter.feed(first))
+    assert not [e for e in events if e["type"] == "response.output_item.added"]
+    events.extend(converter.feed(second))
+    events.extend(converter.finish())
+
+    added_positions = [
+        position
+        for position, event in enumerate(events)
+        if event["type"] == "response.output_item.added"
+    ]
+    assert len(added_positions) == 1
+    added_position = added_positions[0]
+    assert events[added_position]["item"]["name"] == "get_weather"
+
+    delta_positions = [
+        (position, event)
+        for position, event in enumerate(events)
+        if event["type"] == "response.function_call_arguments.delta"
+    ]
+    assert [event["delta"] for _, event in delta_positions] == ['{"city":', '"Paris"}']
+    assert all(position > added_position for position, _ in delta_positions)
+
+    arguments_done = [e for e in events if e["type"] == "response.function_call_arguments.done"]
+    assert arguments_done[0]["arguments"] == '{"city":"Paris"}'
+
+
+def test_stream_converter_text_and_tool_keep_distinct_stable_indexes():
+    converter = adapter.ResponsesStreamConverter(requested_model="auto")
+    chunks = [
+        _sse_chunk({"choices": [{"index": 0, "delta": {"content": "Hi"}}]}),
+        _sse_chunk(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "function": {"name": "do_it", "arguments": "{}"},
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        ),
+        _sse_chunk({"choices": [{"index": 0, "delta": {"content": "!"}}]}),
+        b"data: [DONE]\n\n",
+    ]
+
+    events = _feed_all(converter, chunks)
+
+    added = [e for e in events if e["type"] == "response.output_item.added"]
+    assert [(e["item"]["type"], e["output_index"]) for e in added] == [
+        ("message", 0),
+        ("function_call", 1),
+    ]
+
+    text_deltas = [e for e in events if e["type"] == "response.output_text.delta"]
+    assert {e["output_index"] for e in text_deltas} == {0}
+    tool_deltas = [e for e in events if e["type"] == "response.function_call_arguments.delta"]
+    assert {e["output_index"] for e in tool_deltas} == {1}
+
+    item_done = [e for e in events if e["type"] == "response.output_item.done"]
+    assert [(e["item"]["type"], e["output_index"]) for e in item_done] == [
+        ("message", 0),
+        ("function_call", 1),
+    ]
+    assert [item["type"] for item in events[-1]["response"]["output"]] == [
+        "message",
+        "function_call",
+    ]
+
+
+def test_stream_converter_custom_tool_emits_added_and_input_done():
+    converter = adapter.ResponsesStreamConverter(
+        requested_model="auto", custom_tools={"apply_patch"}
+    )
+    arguments = json.dumps({"input": "*** Begin Patch\n*** End Patch"})
+    chunks = [
+        _sse_chunk(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_patch",
+                                    "function": {
+                                        "name": "apply_patch",
+                                        "arguments": arguments,
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        ),
+        b"data: [DONE]\n\n",
+    ]
+
+    events = _feed_all(converter, chunks)
+
+    added = [e for e in events if e["type"] == "response.output_item.added"]
+    assert len(added) == 1
+    added_item = added[0]["item"]
+    assert added_item["type"] == "custom_tool_call"
+    assert added_item["status"] == "in_progress"
+    assert added_item["input"] == ""
+    assert not [e for e in events if e["type"] == "response.function_call_arguments.delta"]
+
+    input_done = [e for e in events if e["type"] == "response.custom_tool_call_input.done"]
+    assert len(input_done) == 1
+    assert input_done[0]["input"] == "*** Begin Patch\n*** End Patch"
+    assert input_done[0]["item_id"] == added_item["id"]
+
+    item_done = [e for e in events if e["type"] == "response.output_item.done"]
+    assert len(item_done) == 1
+    assert item_done[0]["item"]["id"] == added_item["id"]
+    assert item_done[0]["item"]["input"] == "*** Begin Patch\n*** End Patch"
 
 
 def test_stream_converter_custom_tool_call():

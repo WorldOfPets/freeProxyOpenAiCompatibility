@@ -214,8 +214,20 @@ def _convert_message_item(item: dict[str, Any], index: int) -> dict[str, Any]:
         raise InvalidRequest(f"input[{index}].role must be a non-empty string")
     if role == "developer":
         role = "system"
-    content = _convert_content(item.get("content"), index)
-    message: dict[str, Any] = {"role": role, "content": content}
+    tool_calls = item.get("tool_calls")
+    raw_content = item.get("content")
+    content = _convert_content(raw_content, index)
+    message: dict[str, Any] = {
+        "role": role,
+        "content": None if raw_content is None and isinstance(tool_calls, list) else content,
+    }
+    # Bare chat-style history items may carry assistant tool calls or a tool
+    # result linkage; do not drop them while normalising the Responses shape.
+    if isinstance(tool_calls, list):
+        message["tool_calls"] = tool_calls
+    tool_call_id = item.get("tool_call_id")
+    if isinstance(tool_call_id, str) and tool_call_id:
+        message["tool_call_id"] = tool_call_id
     return message
 
 
@@ -500,7 +512,7 @@ def _tool_output_item(
     if name in custom_tools:
         return {
             "type": "custom_tool_call",
-            "id": _new_id("ctc"),
+            "id": item_id or _new_id("ctc"),
             "status": "completed",
             "name": name,
             "input": _custom_tool_input(arguments),
@@ -598,8 +610,10 @@ class ResponsesStreamConverter:
         self._seq = 0
         self._buffer = b""
         self._event_name: str | None = None
+        self._next_output_index = 0
         self._text_parts: list[str] = []
         self._text_item_id: str | None = None
+        self._text_output_index: int | None = None
         self._tools: dict[int, dict[str, Any]] = {}
         self._tool_order: list[int] = []
         self._usage: dict[str, Any] | None = None
@@ -616,6 +630,12 @@ class ResponsesStreamConverter:
         event.update({key: value for key, value in fields.items() if value is not None})
         self._seq += 1
         return event
+
+    def _alloc_output_index(self) -> int:
+        """Reserve the next stable position in the terminal ``response.output``."""
+        index = self._next_output_index
+        self._next_output_index += 1
+        return index
 
     def created_events(self) -> list[dict[str, Any]]:
         if self._created_emitted:
@@ -718,7 +738,7 @@ class ResponsesStreamConverter:
                 events.extend(self._on_text(content))
             for tool_call in delta.get("tool_calls") or []:
                 if isinstance(tool_call, dict):
-                    self._on_tool_delta(tool_call)
+                    events.extend(self._on_tool_delta(tool_call))
         return events
 
     def _handle_error(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
@@ -739,6 +759,7 @@ class ResponsesStreamConverter:
         events: list[dict[str, Any]] = []
         if self._text_item_id is None:
             self._text_item_id = _new_id("msg")
+            self._text_output_index = self._alloc_output_index()
             item = {
                 "type": "message",
                 "id": self._text_item_id,
@@ -746,67 +767,129 @@ class ResponsesStreamConverter:
                 "role": "assistant",
                 "content": [],
             }
-            events.append(self._next("response.output_item.added", output_index=0, item=item))
+            events.append(
+                self._next(
+                    "response.output_item.added",
+                    output_index=self._text_output_index,
+                    item=item,
+                )
+            )
+        assert self._text_output_index is not None
         self._text_parts.append(text)
         events.append(
             self._next(
                 "response.output_text.delta",
                 item_id=self._text_item_id,
-                output_index=0,
+                output_index=self._text_output_index,
                 content_index=0,
                 delta=text,
             )
         )
         return events
 
-    def _on_tool_delta(self, tool_call: dict[str, Any]) -> None:
+    def _on_tool_delta(self, tool_call: dict[str, Any]) -> list[dict[str, Any]]:
         index = tool_call.get("index")
         if not isinstance(index, int):
             index = len(self._tools)
         slot = self._tools.get(index)
         if slot is None:
             slot = {
-                "id": _new_id("fc"),
+                "id": None,
                 "call_id": tool_call.get("id") or _new_id("call"),
                 "name": "",
                 "arguments": "",
+                "pending_chunks": [],
+                "output_index": None,
+                "added": False,
             }
             self._tools[index] = slot
             self._tool_order.append(index)
         if isinstance(tool_call.get("id"), str) and tool_call["id"]:
             slot["call_id"] = tool_call["id"]
         function = tool_call.get("function")
+        events: list[dict[str, Any]] = []
         if isinstance(function, dict):
             if isinstance(function.get("name"), str) and function["name"]:
                 slot["name"] = function["name"]
-            if isinstance(function.get("arguments"), str):
-                slot["arguments"] += function["arguments"]
+            chunk = function.get("arguments")
+            if isinstance(chunk, str) and chunk:
+                slot["arguments"] += chunk
+                if not slot["added"]:
+                    # Arguments can precede the name.  Buffer the raw chunks so
+                    # they can be replayed once the item type is known.
+                    slot["pending_chunks"].append(chunk)
+                elif slot["name"] not in self.custom_tools:
+                    events.append(self._argument_delta_event(slot, chunk))
+            if slot["name"] and not slot["added"]:
+                events.extend(self._add_tool_item(slot))
+        return events
+
+    def _argument_delta_event(self, slot: dict[str, Any], chunk: str) -> dict[str, Any]:
+        return self._next(
+            "response.function_call_arguments.delta",
+            item_id=slot["id"],
+            output_index=slot["output_index"],
+            delta=chunk,
+        )
+
+    def _add_tool_item(self, slot: dict[str, Any]) -> list[dict[str, Any]]:
+        """Emit ``response.output_item.added`` once the tool name is known."""
+        if slot["added"]:
+            return []
+        name = slot["name"]
+        custom = name in self.custom_tools
+        slot["id"] = slot["id"] or _new_id("ctc" if custom else "fc")
+        slot["output_index"] = self._alloc_output_index()
+        slot["added"] = True
+        if custom:
+            item: dict[str, Any] = {
+                "type": "custom_tool_call",
+                "id": slot["id"],
+                "status": "in_progress",
+                "name": name,
+                "input": "",
+                "call_id": slot["call_id"],
+            }
+        else:
+            item = {
+                "type": "function_call",
+                "id": slot["id"],
+                "status": "in_progress",
+                "name": name,
+                "arguments": "",
+                "call_id": slot["call_id"],
+            }
+        events = [
+            self._next(
+                "response.output_item.added",
+                output_index=slot["output_index"],
+                item=item,
+            )
+        ]
+        if not custom:
+            for chunk in slot["pending_chunks"]:
+                events.append(self._argument_delta_event(slot, chunk))
+        slot["pending_chunks"].clear()
+        return events
 
     def finish(self) -> list[dict[str, Any]]:
         if self._failed:
             return []
         events: list[dict[str, Any]] = []
-        output: list[dict[str, Any]] = []
-        output_index = 0
 
+        # A tool whose name never arrived still needs a terminal item; emit its
+        # deferred ``output_item.added`` before any finish events.
+        for index in self._tool_order:
+            slot = self._tools[index]
+            if not slot["added"]:
+                events.extend(self._add_tool_item(slot))
+
+        entries: list[tuple[int, dict[str, Any]]] = []
         if self._text_item_id is not None:
             text = "".join(self._text_parts)
             item = _message_output_item(text, item_id=self._text_item_id)
-            events.append(
-                self._next(
-                    "response.output_text.done",
-                    item_id=self._text_item_id,
-                    output_index=output_index,
-                    content_index=0,
-                    text=text,
-                )
-            )
-            events.append(
-                self._next("response.output_item.done", output_index=output_index, item=item)
-            )
-            output.append(item)
-            output_index += 1
-
+            assert self._text_output_index is not None
+            entries.append((self._text_output_index, item))
         for index in self._tool_order:
             slot = self._tools[index]
             item = _tool_output_item(
@@ -816,11 +899,44 @@ class ResponsesStreamConverter:
                 item_id=slot["id"],
                 custom_tools=self.custom_tools,
             )
+            assert slot["output_index"] is not None
+            entries.append((slot["output_index"], item))
+        entries.sort(key=lambda entry: entry[0])
+
+        output: list[dict[str, Any]] = []
+        for output_index, item in entries:
+            if item["type"] == "message":
+                events.append(
+                    self._next(
+                        "response.output_text.done",
+                        item_id=item["id"],
+                        output_index=output_index,
+                        content_index=0,
+                        text=item["content"][0]["text"],
+                    )
+                )
+            elif item["type"] == "custom_tool_call":
+                events.append(
+                    self._next(
+                        "response.custom_tool_call_input.done",
+                        item_id=item["id"],
+                        output_index=output_index,
+                        input=item["input"],
+                    )
+                )
+            else:
+                events.append(
+                    self._next(
+                        "response.function_call_arguments.done",
+                        item_id=item["id"],
+                        output_index=output_index,
+                        arguments=item["arguments"],
+                    )
+                )
             events.append(
                 self._next("response.output_item.done", output_index=output_index, item=item)
             )
             output.append(item)
-            output_index += 1
 
         response = _response_object(
             response_id=self.response_id,
