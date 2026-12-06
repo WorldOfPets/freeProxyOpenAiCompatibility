@@ -61,9 +61,8 @@ class UISession:
     last_seen_at: float = 0.0
     authenticated: bool = False
 
-    @property
-    def expired(self) -> bool:
-        return self.expires_at <= time.time()
+    def is_expired(self, now: float, idle_ttl_seconds: float) -> bool:
+        return self.expires_at <= now or now - self.last_seen_at > idle_ttl_seconds
 
 
 class UISessionStore:
@@ -94,7 +93,7 @@ class UISessionStore:
         expired = [
             session_id
             for session_id, item in self._sessions.items()
-            if item.expires_at <= now or now - item.last_seen_at > self.idle_ttl_seconds
+            if item.is_expired(now, self.idle_ttl_seconds)
         ]
         for session_id in expired:
             self._sessions.pop(session_id, None)

@@ -69,9 +69,10 @@ async def _read_body(receive: Receive, limit: int, timeout_seconds: float) -> by
                 if message["type"] != "http.request":
                     continue
                 chunks += 1
-                body.extend(message.get("body", b""))
-                if len(body) > limit or chunks > _MAX_CHUNKS:
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) > limit or chunks > _MAX_CHUNKS:
                     raise _BodyTooLarge
+                body.extend(chunk)
                 if not message.get("more_body", False):
                     return bytes(body)
     except TimeoutError:

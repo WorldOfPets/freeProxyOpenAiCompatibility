@@ -136,6 +136,72 @@ def test_body_limit_content_length_and_stream_limits() -> None:
     assert _sent_status(sent) == 413
     assert called == []
 
+    # One oversized ASGI chunk must not be extended into the buffer.
+    sent, called = asyncio.run(
+        _run_body_limit(
+            middleware,
+            headers=[],
+            messages=[
+                {"type": "http.request", "body": b"x" * 2048, "more_body": False},
+            ],
+        )
+    )
+    assert _sent_status(sent) == 413
+    assert called == []
+
+
+def test_body_limit_timeout_chunk_count_and_invalid_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = make_settings(max_body_bytes=1024, body_read_timeout_seconds=0.01)
+    middleware = BodyLimitMiddleware(
+        lambda scope, receive, send: None, settings_getter=lambda: settings
+    )
+
+    sent = asyncio.run(_body_limit_timeout(middleware))
+    assert _sent_status(sent) == 408
+    assert _sent_json(sent)["error"]["code"] == "request_timeout"
+
+    monkeypatch.setattr("freeproxy.api.body_limit._MAX_CHUNKS", 2)
+    sent, called = asyncio.run(
+        _run_body_limit(
+            middleware,
+            headers=[],
+            messages=[
+                {"type": "http.request", "body": b"a", "more_body": True},
+                {"type": "http.request", "body": b"b", "more_body": True},
+                {"type": "http.request", "body": b"c", "more_body": False},
+            ],
+        )
+    )
+    assert _sent_status(sent) == 413
+    assert called == []
+
+    sent, called = asyncio.run(
+        _run_body_limit(
+            middleware,
+            headers=[(b"content-length", b"not-a-number")],
+            messages=[{"type": "http.request", "body": b'{"x":1}', "more_body": False}],
+        )
+    )
+    assert _sent_status(sent) == 200
+    assert called == [b'{"x":1}']
+
+
+async def _body_limit_timeout(middleware: BodyLimitMiddleware) -> list[dict[str, Any]]:
+    sent: list[dict[str, Any]] = []
+    blocker = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await blocker.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    await middleware(_http_scope("/ui/api/rate-limit"), receive, send)
+    return sent
+
 
 def test_body_limit_replays_normal_body_and_leaves_v1_alone() -> None:
     settings = make_settings(max_body_bytes=1024)
@@ -216,13 +282,21 @@ def test_redaction_covers_labels_json_keys_and_absolute_paths() -> None:
 
     paths = [
         "/Users/alice/secret",
+        "/Users/Alice Smith/secret",
         "/home/alice/secret",
         "/private/tmp/secret",
         "/tmp/secret",
         "/var/secret",
         "/opt/secret",
         "/Volumes/disk/secret",
+        "/usr/local/secret",
+        "/Library/secret",
+        "/Applications/App.app",
+        "/workspace/repo",
+        "/app/main.py",
+        "/data/db",
         r"C:\Users\alice\secret",
+        r"\\server\share\secret",
     ]
     for path in paths:
         redacted = redact_text(f"failed at {path}")
@@ -234,10 +308,15 @@ def test_redaction_covers_labels_json_keys_and_absolute_paths() -> None:
         "GET /v1/chat/completions",
         "GET /ui/api/logs",
         "GET /admin/status",
-        "/health /readyz /docs /openapi.json",
+        "/health /readyz /docs /openapi.json /models",
         "https://example.test/Users/alice",
+        "https://example.test/home/alice",
     ):
         assert redact_text(text) == text
+    quoted_path = '"/Users/Alice Smith/secret"'
+    assert quoted_path not in redact_text(quoted_path)
+    assert redact_text("/tmpfoo") == "/tmpfoo"
+    assert redact_text("/homepage") == "/homepage"
     assert "max_tokens=10" in redact_text("max_tokens=10")
 
 

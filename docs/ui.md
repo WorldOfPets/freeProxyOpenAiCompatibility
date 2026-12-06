@@ -244,8 +244,10 @@ Cleanup: `UITestChatResponse` в `finally` вызывает идемпотент
 `httpx.AsyncClient` закрываются и при нормальном завершении, и при обрыве
 клиента на `await send`; in-flight inner-запрос отменяется. Запрос не
 логируется — ни prompt, ни ответ. Обычный access log
-`POST /v1/chat/completions` содержит только метод/путь/статус/длительность,
-без тела; self-poll `/ui/api/logs` в ring buffer не попадает (см. ниже).
+`POST /v1/chat/completions` содержит метод, путь, статус, длительность и
+корреляционные поля (`request_id`, `client`, `provider`, `model`, `route`,
+`rate_limit_profile`, `provider_rate_limit_profile`), но не prompt, ответ или
+тело запроса; self-poll `/ui/api/logs` в ring buffer не попадает (см. ниже).
 
 ## Логи
 
@@ -258,17 +260,22 @@ Cleanup: `UITestChatResponse` в `finally` вызывает идемпотент
 сохраняются.
 
 `redact_text` удаляет `Authorization`/`Cookie` заголовки, `Bearer ...`,
-`token=`, `cookie=`, `api_key=`, `client_key=`, `authorization=`,
-`access_token`/`refresh_token`/`id_token`, JSON-формы `{"token":"..."}`,
-`secret=`, `password=`, `sk-...` и длинные токены. Абсолютные файловые пути
-(`/Users/...`, `/home/...`, `/tmp/...`, `C:\...` и т.п.) заменяются на
-`[path]`; API-пути (`/v1/...`, `/ui/...`, `/admin/...`, `/health`, `/readyz`,
-`/docs`, `/openapi.json`) и URL не затрагиваются. Поля `request_id` и
-`verification_id` не считаются «голыми» токенами и сохраняются для корреляции;
-сообщения и остальные extras редактируются полностью. `LogBuffer.page`
-возвращает entries, `next_after` и `size` из одного locked snapshot, поэтому
-между ними не теряется свежая запись. Фильтрация API: `after` (строго больше
-`seq`), `limit`, `level`, `provider`.
+`authorization=Bearer <token>`, `token: Bearer <token>`, `token=`,
+`cookie=`, `api_key=`, `client_key=`, `authorization=`,
+`access_token`/`refresh_token`/`id_token`, JSON-формы `{"token":"..."}` и
+quoted-значения с пробелами (`{"token": "short secret"}`), `secret=`,
+`password=`, `sk-...` и длинные токены. Абсолютные файловые пути
+(`/Users/...`, `/home/...`, `/usr/...`, `/Library/...`, `/Applications/...`,
+`/workspace/...`, `/app/...`, `/data/...`, `/tmp/...`, `C:\...`,
+`\\server\share\...` и другие известные корни) заменяются на `[path]`;
+`/tmpfoo` и `/homepage` не считаются путями. API-пути (`/v1/...`, `/ui/...`,
+`/admin/...`, `/health`, `/readyz`, `/docs`, `/openapi.json`, `/models`) и URL
+не затрагиваются. Поля `request_id` и `verification_id` не считаются «голыми»
+токенами и сохраняются для корреляции; сообщения и остальные extras
+редактируются полностью. `LogBuffer.page` возвращает entries, `next_after` и
+`size` из одного locked snapshot, поэтому между ними не теряется свежая
+запись. Фильтрация API: `after` (строго больше `seq`), `limit`, `level`,
+`provider`.
 
 Access log самого polling-запроса `GET /ui/api/logs` не записывается в ring
 buffer, чтобы 2-секундный polling не вытеснял полезные записи. В stdout
@@ -313,3 +320,17 @@ access log при этом остаётся.
 - UI не делает destructive clear-all авторизации: только статус и экспорт.
 - Скриншоты лежат в `docs/images/ui/`; генератор — `scripts/ui_screenshots.py`
   (Playwright + stub-провайдер, без реальных аккаунтов).
+
+## Известные ограничения / follow-up
+
+- Static `Cache-Control: no-store`: имена `app.css`/`app.js` не хэшированы,
+  поэтому кэширование может оставить stale JS после обновления. Хэширование
+  ассетов и долгий cache — отдельная задача.
+- Redaction выполняется на записи (write-time), чтобы raw-секреты не попадали
+  в ring buffer. Read-time redaction — возможная оптимизация, но не текущее
+  поведение.
+- `FP_UI_ENABLED`/`FP_UI_ALLOW_INSECURE` не добавлены; есть только startup
+  warning для non-loopback HTTP. Kill switch для UI — follow-up.
+- Pre-existing: stdout-форматтеры не редактируют секреты, а
+  `auth/exporters.py` строит путь из `account_id` — отдельный security
+  follow-up.

@@ -41,8 +41,13 @@ _SECRET_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_-]{32,}\b")
 _ABS_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_/])"
     r"(?:"
-    r"/(?:Users|home|private|tmp|var|opt|Volumes|root|etc|srv|mnt)(?:/[^\s\"'<>]*)?"
-    r"|[A-Za-z]:\\[^\s\"'<>]*"
+    r"/(?:Applications|workspace|Library|Network|System|Volumes|private|media|"
+    r"Users|home|root|etc|srv|mnt|usr|opt|tmp|var|bin|lib|run|proc|dev|boot|"
+    r"snap|app|data)"
+    r"(?=/|$|\s|[\"'])"
+    r"[^\"'<>]*"
+    r"|[A-Za-z]:\\[^\"'<>]*"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\"'<>]*"
     r")"
 )
 
