@@ -30,28 +30,32 @@ UI не нужно включать отдельным флагом и он не
    используются** — их может подделать клиент).
 2. **`FP_ADMIN_API_KEY` пуст.** UI доступен только с loopback
    (`127.0.0.1`, `::1`, `localhost`). Запросы с `Forwarded`,
-   `X-Forwarded-For` или не-loopback `Host` отклоняются с `403`;
+   `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`,
+   `X-Client-IP` или не-loopback `Host` отклоняются с `403`;
    `X-Forwarded-Proto` не запрещён, но игнорируется (схема берётся из самого
    запроса). Для удалённого доступа задайте admin key и поставьте TLS reverse
    proxy.
 
 Все страницы `/ui/*` и все `/ui/api/*`, кроме `/ui/static/*`, используют
 серверную сессию. `/ui/static/*` отдаётся без сессии (только CSS/JS пакета),
-но в loopback-режиме подчиняется той же проверке `Host`, `Forwarded` и
-`X-Forwarded-For`; при заданном admin key ассеты доступны до входа, чтобы
+но в loopback-режиме подчиняется той же проверке `Host`, `Forwarded`,
+`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP` и
+`X-Client-IP`; при заданном admin key ассеты доступны до входа, чтобы
 загрузилась страница логина.
 
 ## Сессии, CSRF и cookie
 
-- Сессии in-memory: TTL 8 часов, не более 256 штук, просроченные удаляются при
+- Сессии in-memory: абсолютный TTL 8 часов и idle TTL 30 минут, не более 256
+  штук. `get` обновляет `last_seen_at`; просроченные по любому TTL удаляются при
   обращении. При переполнении сначала вытесняются только pre-auth сессии
   (`authenticated=false`); если все слоты заняты authenticated-сессиями, новая
   сессия не создаётся, а UI отвечает безопасным `503 ui_capacity`. Это
   осознанно: несколько воркеров uvicorn не разделяют сессии и ring buffer
   логов, запускайте один процесс.
 - Cookie: `fp_ui_session`, `HttpOnly`, `SameSite=Lax`, `Path=/ui`,
-  `Max-Age=28800`, `Secure` при HTTPS (в admin-key режиме также при
-  `X-Forwarded-Proto: https` от TLS reverse proxy).
+  `Max-Age=28800`, `Secure` при HTTPS. В admin-key режиме
+  `X-Forwarded-Proto: https` учитывается только если direct peer — loopback
+  (доверенный TLS reverse proxy); заголовок от удалённого клиента игнорируется.
 - CSRF-токен хранится на сервере и рендерится в `<meta name="csrf-token">` и
   hidden input формы. Для изменяющих запросов нужен `X-CSRF-Token` (JSON/fetch)
   или поле `csrf_token` (HTML-форма). Сравнение — constant-time.
@@ -61,9 +65,15 @@ UI не нужно включать отдельным флагом и он не
   проверяемого origin (нативный form POST при `no-referrer`, opaque/sandboxed
   контексты), но CSRF-токен всё равно обязателен; произвольные значения
   `Origin` запрещены. В режиме admin key `X-Forwarded-Proto` учитывается для
-  сверки схемы за TLS reverse proxy; в loopback-режиме он игнорируется, а
-  `Forwarded`/`X-Forwarded-For` запрещены.
+  сверки схемы за TLS reverse proxy только при loopback peer; от удалённого
+  клиента он игнорируется. В loopback-режиме `X-Forwarded-Proto`
+  игнорируется, а `Forwarded`/`X-Forwarded-For`/proxy-marker заголовки
+  запрещены.
 - `POST /ui/logout` требует CSRF, удаляет серверную сессию и cookie.
+- UI пишет audit-события `ui.login` (success/failure/blocked), `ui.logout`,
+  `ui.rate_limit`, `ui.provider_reset`, `ui.auth_export` в
+  `freeproxy.audit`: только `event`, `status`, `actor="ui"`, profile/provider и
+  `request_id`, без ключей, токенов, prompt и IP.
 - CSRF-токен не является секретом, но и он, и session ID не пишутся в логи.
 
 ## Заголовки безопасности
@@ -82,7 +92,9 @@ Cache-Control: no-store
 ```
 
 Middleware — чистый ASGI, поэтому SSE не буферизуется. На `/docs`, `/redoc`,
-`/openapi.json`, `/v1/*` и `/admin/*` CSP не навешивается.
+`/openapi.json`, `/v1/*` и `/admin/*` CSP не навешивается. Даже 500-е ответы
+`/ui` (HTML и JSON) получают эти заголовки явно, потому что exception handler
+находится вне UI-middleware.
 
 HTML-шаблоны используют Jinja autoescape; динамические значения не помечаются
 `|safe`. JS вставляет данные через `textContent`/`createElement`, без
@@ -149,6 +161,13 @@ JSON API отвечает JSON; единственное исключение �
 {"error": {"message": "Текст для оператора", "code": "machine_code"}}
 ```
 
+До FastAPI/Pydantic и до CSRF-зависимостей `POST`/`PUT`/`PATCH` на
+`/ui/api/*` и `/admin/*` проходят ASGI body-limit: `Content-Length` больше
+`FP_MAX_BODY_BYTES` или поток с превышением лимита/числа чанков даёт `413
+payload_too_large`, таймаут чтения — `408 request_timeout`. `/v1/*` использует
+собственный `read_limited_body` и не затронут. 413 для `/ui/api` получает CSP
+и `no-store`, для `/admin` — обычные заголовки без UI CSP.
+
 | Метод | Путь | Назначение |
 |---|---|---|
 | `GET` | `/ui/api/session` | `authenticated`, `admin_key_required`, `csrf_token`, `expires_at`; требуется сессия, pre-auth создаёт страница входа |
@@ -214,12 +233,16 @@ data: {"message":"Безопасный текст","code":"rate_limit_exceeded"}
 
 Ровно одно терминальное событие: `done` или `error`. Ошибка upstream
 превращается в `error` с безопасным текстом; пустой поток — `error` с
-`upstream_stream_empty`. Таймауты: connect 5 с, read 120 с, общий cap 180 с.
+`upstream_stream_empty`; `httpx.ReadTimeout`/общий таймаут — `upstream_timeout`,
+сетевая ошибка — `upstream_unavailable`. Таймауты: connect 5 с, read 120 с,
+общий cap 180 с.
 Заголовки ответа: `text/event-stream`, `Cache-Control: no-store`,
 `X-Accel-Buffering: no`.
 
-Cleanup: upstream response и HTTP-клиент закрываются в `finally`; при
-disconnect/`CancelledError` отмена пробрасывается после очистки. Запрос не
+Cleanup: `UITestChatResponse` в `finally` вызывает идемпотентный
+`UITestChatStream.aclose()`, поэтому upstream response и inner
+`httpx.AsyncClient` закрываются и при нормальном завершении, и при обрыве
+клиента на `await send`; in-flight inner-запрос отменяется. Запрос не
 логируется — ни prompt, ни ответ. Обычный access log
 `POST /v1/chat/completions` содержит только метод/путь/статус/длительность,
 без тела; self-poll `/ui/api/logs` в ring buffer не попадает (см. ниже).
@@ -235,10 +258,17 @@ disconnect/`CancelledError` отмена пробрасывается после
 сохраняются.
 
 `redact_text` удаляет `Authorization`/`Cookie` заголовки, `Bearer ...`,
-`token=`, `api_key=`, `secret=`, `sk-...` и длинные токены. Поля
-`request_id` и `verification_id` не считаются «голыми» токенами и сохраняются
-для корреляции; сообщения и остальные extras редактируются полностью.
-Фильтрация API: `after` (строго больше `seq`), `limit`, `level`, `provider`.
+`token=`, `cookie=`, `api_key=`, `client_key=`, `authorization=`,
+`access_token`/`refresh_token`/`id_token`, JSON-формы `{"token":"..."}`,
+`secret=`, `password=`, `sk-...` и длинные токены. Абсолютные файловые пути
+(`/Users/...`, `/home/...`, `/tmp/...`, `C:\...` и т.п.) заменяются на
+`[path]`; API-пути (`/v1/...`, `/ui/...`, `/admin/...`, `/health`, `/readyz`,
+`/docs`, `/openapi.json`) и URL не затрагиваются. Поля `request_id` и
+`verification_id` не считаются «голыми» токенами и сохраняются для корреляции;
+сообщения и остальные extras редактируются полностью. `LogBuffer.page`
+возвращает entries, `next_after` и `size` из одного locked snapshot, поэтому
+между ними не теряется свежая запись. Фильтрация API: `after` (строго больше
+`seq`), `limit`, `level`, `provider`.
 
 Access log самого polling-запроса `GET /ui/api/logs` не записывается в ring
 buffer, чтобы 2-секундный polling не вытеснял полезные записи. В stdout
@@ -276,8 +306,10 @@ access log при этом остаётся.
   действует описанный выше `503 ui_capacity`. Для публичного/reverse-proxy
   развёртывания рекомендуется rate limit на прокси и/или ограничение доступа к
   `/ui` на сетевом уровне, потому что in-memory throttle считает peer IP и не
-  доверяет `Forwarded`/`X-Forwarded-For` (за прокси все клиенты могут выглядеть
-  одним IP).
+  доверяет `Forwarded`/`X-Forwarded-For`/proxy-marker заголовкам (за прокси все
+  клиенты могут выглядеть одним IP).
+- Если admin key задан, а `FP_HOST` не loopback, gateway при старте пишет
+  warning: UI/admin доступны по HTTP, нужен TLS reverse proxy.
 - UI не делает destructive clear-all авторизации: только статус и экспорт.
 - Скриншоты лежат в `docs/images/ui/`; генератор — `scripts/ui_screenshots.py`
   (Playwright + stub-провайдер, без реальных аккаунтов).
