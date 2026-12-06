@@ -252,6 +252,34 @@ async def test_fallback_on_timeout_continues_alias_and_keeps_session(auth_header
 
 
 @pytest.mark.asyncio
+async def test_fallback_timeout_on_last_target_keeps_verification_id(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return _verification_error()
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=0.05,
+        verification_ttl_seconds=30,
+        verification_fallback_on_timeout=True,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 503
+        error = response.json()["error"]
+        assert error["type"] == "verification_required"
+        assert error["verification"]["id"].startswith("ver_")
+        assert error["verification"]["status"] == "pending"
+        assert "no attempts" not in error["message"]
+        sessions = await app.state.verification_broker.list_sessions()
+        assert len(sessions) == 1
+        assert sessions[0].status.value == "pending"
+        assert app.state.proxy._global_semaphore._value == 1
+        assert app.state.proxy._parked_by_client == {}
+        assert app.state.client_limiter._active == {}
+
+
+@pytest.mark.asyncio
 async def test_max_attempts_returns_failed_session(auth_headers):
     calls = 0
 

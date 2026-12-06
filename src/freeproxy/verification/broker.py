@@ -228,7 +228,8 @@ class VerificationBroker:
                 return VerificationWaitResult(WaitOutcome.EXPIRED, session)
             if session.waiters >= _MAX_WAITERS:
                 return VerificationWaitResult(WaitOutcome.OVERLOADED, session)
-            event = self._events.setdefault(session.id, asyncio.Event())
+            self._events.setdefault(session.id, asyncio.Event())
+            observed_attempts = session.attempts
             session.waiters += 1
 
         started = time.monotonic()
@@ -236,40 +237,72 @@ class VerificationBroker:
         try:
             deadline = started + max(0.0, wait_seconds)
             while True:
-                # A new attempt replaces the session's Event. Re-read it every
-                # iteration so a waiter that captured the previous event does
-                # not time out on a stale object.
-                async with self._lock:
-                    event = self._events.setdefault(session.id, asyncio.Event())
-                if event.is_set():
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    outcome = WaitOutcome.TIMEOUT
-                    break
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(event.wait(), timeout=min(_POLL_SECONDS, remaining))
-                if await _is_disconnected(request):
-                    outcome = WaitOutcome.DISCONNECTED
-                    break
+                while True:
+                    # A new attempt replaces the session's Event. Read the
+                    # current event and attempt count under the lock every
+                    # iteration; never keep waiting on (or reconcile against)
+                    # the previous object.
+                    async with self._lock:
+                        self._refresh_expired_locked(session)
+                        attempts = session.attempts
+                        event = self._events.get(session.id)
+                        event_set = event is not None and event.is_set()
+                    if attempts != observed_attempts:
+                        # ``request`` started a new attempt: the previous hold
+                        # no longer applies, so grant the fresh attempt a full
+                        # window.
+                        observed_attempts = attempts
+                        deadline = time.monotonic() + max(0.0, wait_seconds)
+                        continue
+                    if event_set:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if event is not None:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                event.wait(), timeout=min(_POLL_SECONDS, remaining)
+                            )
+                    else:
+                        await asyncio.sleep(min(_POLL_SECONDS, remaining))
+                    if await _is_disconnected(request):
+                        outcome = WaitOutcome.DISCONNECTED
+                        break
 
-            async with self._lock:
-                self._refresh_expired_locked(session)
-                if event.is_set() or session.status is VerificationStatus.COMPLETED:
-                    outcome = (
-                        WaitOutcome.COMPLETED
-                        if session.status is VerificationStatus.COMPLETED
-                        else _outcome_for(session)
-                    )
-                elif session.status is VerificationStatus.CANCELLED:
-                    outcome = WaitOutcome.CANCELLED
-                elif session.status in {
-                    VerificationStatus.EXPIRED,
-                    VerificationStatus.FAILED,
-                }:
-                    outcome = _outcome_for(session)
-                elif outcome is not WaitOutcome.DISCONNECTED:
-                    outcome = WaitOutcome.TIMEOUT
+                # Final reconciliation against the *current* event and attempt
+                # count. A new attempt may have replaced the hold while this
+                # waiter was waking up; in that case keep waiting instead of
+                # reporting a spurious timeout for the previous round.
+                renewed = False
+                async with self._lock:
+                    self._refresh_expired_locked(session)
+                    attempts = session.attempts
+                    event = self._events.get(session.id)
+                    event_set = event is not None and event.is_set()
+                    status = session.status
+                    if attempts != observed_attempts and outcome is not WaitOutcome.DISCONNECTED:
+                        observed_attempts = attempts
+                        deadline = time.monotonic() + max(0.0, wait_seconds)
+                        renewed = True
+                    elif event_set or status is VerificationStatus.COMPLETED:
+                        outcome = (
+                            WaitOutcome.COMPLETED
+                            if status is VerificationStatus.COMPLETED
+                            else _outcome_for(session)
+                        )
+                    elif status is VerificationStatus.CANCELLED:
+                        outcome = WaitOutcome.CANCELLED
+                    elif status in {
+                        VerificationStatus.EXPIRED,
+                        VerificationStatus.FAILED,
+                    }:
+                        outcome = _outcome_for(session)
+                    elif outcome is not WaitOutcome.DISCONNECTED:
+                        outcome = WaitOutcome.TIMEOUT
+                if renewed:
+                    continue
+                break
         finally:
             async with self._lock:
                 session.waiters = max(0, session.waiters - 1)

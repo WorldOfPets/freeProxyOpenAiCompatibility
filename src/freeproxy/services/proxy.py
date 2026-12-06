@@ -721,6 +721,7 @@ class ProxyService:
                                 request_id=request_id,
                                 limits=limits,
                                 target_index=target_index,
+                                has_next_target=target_index + 1 < len(targets),
                                 transform_response=transform_response,
                                 transform_stream=transform_stream,
                                 upstream_request=upstream_request,
@@ -891,6 +892,7 @@ class ProxyService:
         request_id: str,
         limits: ClientLimitResult,
         target_index: int,
+        has_next_target: bool,
         transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
         upstream_request: httpx.Request,
@@ -932,6 +934,7 @@ class ProxyService:
                 request_id=request_id,
                 limits=limits,
                 target_index=target_index,
+                has_next_target=has_next_target,
                 transform_response=transform_response,
                 transform_stream=transform_stream,
                 upstream_request=upstream_request,
@@ -954,6 +957,7 @@ class ProxyService:
         request_id: str,
         limits: ClientLimitResult,
         target_index: int,
+        has_next_target: bool,
         transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
         upstream_request: httpx.Request,
@@ -1014,7 +1018,12 @@ class ProxyService:
                 if self.settings.verification_fallback_on_timeout:
                     self._reacquire_client_concurrency(request)
                     self.verification.note_fallback(session, request_id=request_id)
-                    return None, None, False
+                    if has_next_target:
+                        return None, None, False
+                    # The alias has no target left: surface the existing
+                    # verification_required 503 with the session id instead of
+                    # losing it in a generic "no attempts" provider_unavailable.
+                    raise self._verification_error(session)
                 raise self._verification_error(session)
             elif result.outcome is WaitOutcome.OVERLOADED:
                 raise ProviderBusy(runtime.id, retry_after=2)
