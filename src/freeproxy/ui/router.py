@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 from pathlib import Path
 from typing import Annotated, Any
@@ -34,9 +35,10 @@ from .security import (
     validate_csrf,
 )
 from .stream import (
+    UITestChatResponse,
+    UITestChatStream,
     sse_response_headers,
     test_chat_max_tokens,
-    test_chat_stream,
 )
 
 router = APIRouter(
@@ -44,6 +46,32 @@ router = APIRouter(
     include_in_schema=False,
     dependencies=[Depends(require_ui_access)],
 )
+
+audit_logger = logging.getLogger("freeproxy.audit")
+
+
+def _audit(
+    request: Request,
+    event: str,
+    *,
+    status: str,
+    provider: str | None = None,
+    rate_limit_profile: str | None = None,
+) -> None:
+    """Emit a UI audit event without keys, tokens, prompts or peer IPs."""
+    extra: dict[str, Any] = {
+        "event": event,
+        "status": status,
+        "actor": "ui",
+    }
+    request_id = getattr(request.state, "request_id", None)
+    if request_id:
+        extra["request_id"] = request_id
+    if provider:
+        extra["provider"] = provider
+    if rate_limit_profile:
+        extra["rate_limit_profile"] = rate_limit_profile
+    audit_logger.info(event, extra=extra)
 
 
 def _store(request: Request) -> UISessionStore:
@@ -122,7 +150,8 @@ def _require_page_auth(request: Request) -> UISession | RedirectResponse:
     session = session_from_request(request)
     if session is None:
         # The dashboard bootstraps the pre-auth session and the CSRF cookie.
-        return RedirectResponse("/ui", status_code=303)
+        target = "/ui/login" if settings.admin_key else "/ui"
+        return RedirectResponse(target, status_code=303)
     if settings.admin_key and not session.authenticated:
         return RedirectResponse("/ui/login", status_code=303)
     return session
@@ -198,7 +227,8 @@ async def login_submit(request: Request) -> Any:
 
     throttle = _throttle(request)
     peer = peer_address(request)
-    if throttle.blocked(peer):
+    if not throttle.consume(peer):
+        _audit(request, "ui.login", status="blocked")
         raise UIError(
             "Слишком много попыток входа. Повторите через минуту.",
             status_code=429,
@@ -210,7 +240,7 @@ async def login_submit(request: Request) -> Any:
         provided.encode("utf-8", "ignore"), expected.encode("utf-8")
     )
     if not valid:
-        throttle.record_failure(peer)
+        _audit(request, "ui.login", status="failure")
         return _render_login(
             request,
             error="Неверный ключ администратора.",
@@ -218,6 +248,7 @@ async def login_submit(request: Request) -> Any:
         )
     throttle.clear(peer)
     rotated = _rotate_session(store, session.id, authenticated=True)
+    _audit(request, "ui.login", status="success")
     response = RedirectResponse("/ui", status_code=303)
     set_session_cookie(response, request, rotated)
     return response
@@ -231,6 +262,7 @@ async def logout(request: Request) -> Any:
         return RedirectResponse("/ui/login", status_code=303)
     validate_csrf(request, session, form.get("csrf_token"))
     _store(request).delete(session.id)
+    _audit(request, "ui.logout", status="success")
     response = RedirectResponse("/ui/login", status_code=303)
     clear_session_cookie(response, secure=request_is_https(request))
     return response
@@ -355,13 +387,16 @@ async def api_reset_provider(
     _session: Annotated[UISession, Depends(require_csrf)],
 ) -> dict[str, Any]:
     try:
-        return admin_ops.reset_provider(request.app.state, provider_id)
+        result = admin_ops.reset_provider(request.app.state, provider_id)
     except ProviderNotFound:
+        _audit(request, "ui.provider_reset", status="failure", provider=provider_id)
         raise UIError(
             "Провайдер не найден.",
             status_code=404,
             code="provider_not_found",
         ) from None
+    _audit(request, "ui.provider_reset", status="success", provider=provider_id)
+    return result
 
 
 @router.get("/api/models")
@@ -387,7 +422,12 @@ async def api_auth_export(
 ) -> dict[str, Any]:
     loader = getattr(request.app.state, "auth_paths_loader", None)
     paths = await asyncio.to_thread(loader or AuthPaths.from_env)
-    exported = await asyncio.to_thread(admin_ops.export_auth_payload, paths)
+    try:
+        exported = await asyncio.to_thread(admin_ops.export_auth_payload, paths)
+    except Exception:
+        _audit(request, "ui.auth_export", status="failure")
+        raise
+    _audit(request, "ui.auth_export", status="success")
     files: list[dict[str, str]] = []
     raw = exported.get("exported", {})
     if isinstance(raw, dict):
@@ -429,6 +469,12 @@ async def api_rate_limit(
     _session: Annotated[UISession, Depends(require_csrf)],
 ) -> JSONResponse:
     body, partial = admin_ops.apply_rate_limit_profile(request.app.state, payload.profile)
+    _audit(
+        request,
+        "ui.rate_limit",
+        status=str(body["status"]),
+        rate_limit_profile=str(body["profile"]),
+    )
     return JSONResponse(status_code=202 if partial else 200, content=body)
 
 
@@ -494,8 +540,8 @@ async def api_test_chat(
             status_code=400,
             code="client_key_missing",
         )
-    return StreamingResponse(
-        test_chat_stream(
+    return UITestChatResponse(
+        UITestChatStream(
             request.app,
             model=model,
             prompt=prompt,

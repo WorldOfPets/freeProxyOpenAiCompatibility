@@ -20,9 +20,10 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import admin, chat, health, models, responses
+from .api.body_limit import BodyLimitMiddleware
 from .auth.paths import AuthPaths
 from .cli_io import make_output_robust
-from .config import ProviderConfig, ProxyConfig, Settings, load_proxy_config
+from .config import ProviderConfig, ProxyConfig, Settings, is_loopback_host, load_proxy_config
 from .egress import EgressProxyMode, ProxyPool
 from .errors import ConfigurationError, ProxyError, VerificationRequired
 from .logging import configure_logging
@@ -43,7 +44,7 @@ from .services.routing import ModelRouter
 from .ui import UIError, UISessionStore, render_error_page
 from .ui import router as ui_router
 from .ui.rendering import STATIC_DIR
-from .ui.security import UISecurityHeadersMiddleware
+from .ui.security import UI_SECURITY_HEADERS, UISecurityHeadersMiddleware
 from .ui.static import LoopbackOnlyStaticFiles
 from .verification.broker import VerificationBroker
 from .verification.browser import validate_refreshed_credentials
@@ -161,6 +162,12 @@ def create_app(
             f"providers config aliases (available: {available})"
         )
     log_buffer = configure_logging(settings.log_level, settings.log_format)
+    if settings.admin_key and not is_loopback_host(settings.host):
+        logger.warning(
+            "UI and admin API are reachable over HTTP on non-loopback host %s; "
+            "use a TLS reverse proxy",
+            settings.host,
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -506,6 +513,7 @@ def create_app(
             ],
         )
 
+    app.add_middleware(BodyLimitMiddleware, settings_getter=lambda: app.state.settings)
     app.add_middleware(UISecurityHeadersMiddleware)
 
     @app.exception_handler(ProxyError)
@@ -635,6 +643,7 @@ def create_app(
                         "code": "internal_error",
                     }
                 },
+                headers=dict(UI_SECURITY_HEADERS),
             )
         if is_ui:
             return render_error_page(
@@ -642,6 +651,7 @@ def create_app(
                 500,
                 "internal_error",
                 "Внутренняя ошибка UI.",
+                headers=dict(UI_SECURITY_HEADERS),
             )
         return JSONResponse(
             status_code=500,

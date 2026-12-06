@@ -15,6 +15,8 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from ..native.transport import StreamingASGITransport
 from ..sanitize import redact_text
@@ -113,57 +115,150 @@ def _delta_parts(payload: dict[str, Any]) -> tuple[str, str, str | None, dict[st
     return content, reasoning, finish_reason, usage if isinstance(usage, dict) else None
 
 
-async def test_chat_stream(
-    app: Any,
-    *,
-    model: str,
-    prompt: str,
-    max_tokens: int,
-    api_key: str | None,
-) -> AsyncIterator[bytes]:
-    """Yield ``meta``/``delta``/``reasoning``/``usage``/``done``/``error`` events."""
-    transport = StreamingASGITransport(app, client=("127.0.0.1", 0))
-    client = httpx.AsyncClient(
-        transport=transport,
-        base_url="http://ui.internal",
-        timeout=httpx.Timeout(
-            TEST_CHAT_READ_TIMEOUT_SECONDS,
-            connect=TEST_CHAT_CONNECT_TIMEOUT_SECONDS,
-            write=30.0,
-            pool=10.0,
-        ),
-        trust_env=False,
-    )
-    headers = {"Accept": "text/event-stream"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    request = client.build_request(
-        "POST",
-        "/v1/chat/completions",
-        json={
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "stream": True,
-            "max_tokens": max_tokens,
-        },
-        headers=headers,
-    )
-    upstream: httpx.Response | None = None
-    terminal = False
-    finish_reason: str | None = None
-    saw_payload = False
-    try:
+class UITestChatStream:
+    """Owns the inner gateway request and all resources it acquires.
+
+    The async iterator yields normalized SSE frames. ``aclose`` is idempotent
+    and is called both by the iterator's ``finally`` and by
+    :class:`UITestChatResponse`, so a client disconnect at ``await send`` still
+    closes the upstream response and the inner ``httpx.AsyncClient`` promptly.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        model: str,
+        prompt: str,
+        max_tokens: int,
+        api_key: str | None,
+    ) -> None:
+        self._transport = StreamingASGITransport(app, client=("127.0.0.1", 0))
+        self._client = httpx.AsyncClient(
+            transport=self._transport,
+            base_url="http://ui.internal",
+            timeout=httpx.Timeout(
+                TEST_CHAT_READ_TIMEOUT_SECONDS,
+                connect=TEST_CHAT_CONNECT_TIMEOUT_SECONDS,
+                write=30.0,
+                pool=10.0,
+            ),
+            trust_env=False,
+        )
+        headers = {"Accept": "text/event-stream"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        self._request = self._client.build_request(
+            "POST",
+            "/v1/chat/completions",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": True,
+                "max_tokens": max_tokens,
+            },
+            headers=headers,
+        )
+        self._max_tokens = max_tokens
+        self._upstream: httpx.Response | None = None
+        self._closed = False
+        self._task: asyncio.Task[Any] | None = None
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._iterate()
+
+    async def _iterate(self) -> AsyncIterator[bytes]:
+        self._task = asyncio.current_task()
+        terminal = False
+        finish_reason: str | None = None
+        saw_payload = False
         try:
-            async with asyncio.timeout(TEST_CHAT_TOTAL_TIMEOUT_SECONDS):
-                upstream = await client.send(request, stream=True)
-                if upstream.status_code != 200:
-                    raw = await _read_limited(upstream)
-                    message, code = _error_from_body(raw)
-                    terminal = True
-                    yield sse_event("error", {"message": message, "code": code})
+            try:
+                async with asyncio.timeout(TEST_CHAT_TOTAL_TIMEOUT_SECONDS):
+                    self._upstream = await self._client.send(self._request, stream=True)
+                    upstream = self._upstream
+                    if upstream.status_code != 200:
+                        raw = await _read_limited(upstream)
+                        message, code = _error_from_body(raw)
+                        terminal = True
+                        yield sse_event("error", {"message": message, "code": code})
+                        return
+                    if not _is_sse(upstream.headers.get("content-type", "")):
+                        await _read_limited(upstream)
+                        terminal = True
+                        yield sse_event(
+                            "error",
+                            {
+                                "message": "Провайдер вернул пустой поток.",
+                                "code": "upstream_stream_empty",
+                            },
+                        )
+                        return
+                    yield sse_event(
+                        "meta",
+                        {
+                            "provider": safe_header(upstream, "x-freeproxy-provider"),
+                            "model": safe_header(upstream, "x-freeproxy-model"),
+                            "request_id": safe_header(upstream, "x-request-id"),
+                            "max_tokens": self._max_tokens,
+                        },
+                    )
+                    async for line in upstream.aiter_lines():
+                        stripped = line.strip()
+                        if not stripped or stripped.startswith(":"):
+                            continue
+                        if not stripped.startswith("data:"):
+                            continue
+                        data = stripped[len("data:") :].strip()
+                        if not data:
+                            continue
+                        if data == "[DONE]":
+                            break
+                        try:
+                            payload = json.loads(data)
+                        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                            continue
+                        if not isinstance(payload, dict):
+                            continue
+                        error = payload.get("error")
+                        if isinstance(error, dict) or error:
+                            message = (
+                                error.get("message")
+                                if isinstance(error, dict)
+                                else "Провайдер вернул ошибку."
+                            )
+                            code_source = error.get("code") if isinstance(error, dict) else None
+                            terminal = True
+                            yield sse_event(
+                                "error",
+                                {
+                                    "message": redact_text(
+                                        message if isinstance(message, str) else "",
+                                        limit=500,
+                                    )
+                                    or "Провайдер вернул ошибку.",
+                                    "code": _error_code(code_source),
+                                },
+                            )
+                            return
+                        content, reasoning, finish, usage = _delta_parts(payload)
+                        if content or reasoning or finish or usage:
+                            saw_payload = True
+                        if content:
+                            yield sse_event("delta", {"content": content})
+                        if reasoning:
+                            yield sse_event("reasoning", {"content": reasoning})
+                        if usage:
+                            yield sse_event("usage", usage)
+                        if finish:
+                            finish_reason = finish
+                if terminal:
                     return
-                if not _is_sse(upstream.headers.get("content-type", "")):
-                    await _read_limited(upstream)
+                if not saw_payload:
                     terminal = True
                     yield sse_event(
                         "error",
@@ -173,113 +268,111 @@ async def test_chat_stream(
                         },
                     )
                     return
-                meta = {
-                    "provider": safe_header(upstream, "x-freeproxy-provider"),
-                    "model": safe_header(upstream, "x-freeproxy-model"),
-                    "request_id": safe_header(upstream, "x-request-id"),
-                    "max_tokens": max_tokens,
-                }
-                yield sse_event("meta", meta)
-                async for line in upstream.aiter_lines():
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith(":"):
-                        continue
-                    if not stripped.startswith("data:"):
-                        continue
-                    data = stripped[len("data:") :].strip()
-                    if not data:
-                        continue
-                    if data == "[DONE]":
-                        break
-                    try:
-                        payload = json.loads(data)
-                    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-                        continue
-                    if not isinstance(payload, dict):
-                        continue
-                    error = payload.get("error")
-                    if isinstance(error, dict) or error:
-                        message = (
-                            error.get("message")
-                            if isinstance(error, dict)
-                            else "Провайдер вернул ошибку."
-                        )
-                        code_source = error.get("code") if isinstance(error, dict) else None
-                        terminal = True
-                        yield sse_event(
-                            "error",
-                            {
-                                "message": redact_text(
-                                    message if isinstance(message, str) else "", limit=500
-                                )
-                                or "Провайдер вернул ошибку.",
-                                "code": _error_code(code_source),
-                            },
-                        )
-                        return
-                    content, reasoning, finish, usage = _delta_parts(payload)
-                    if content or reasoning or finish or usage:
-                        saw_payload = True
-                    if content:
-                        yield sse_event("delta", {"content": content})
-                    if reasoning:
-                        yield sse_event("reasoning", {"content": reasoning})
-                    if usage:
-                        yield sse_event("usage", usage)
-                    if finish:
-                        finish_reason = finish
-            if terminal:
-                return
-            if not saw_payload:
                 terminal = True
-                yield sse_event(
-                    "error",
-                    {"message": "Провайдер вернул пустой поток.", "code": "upstream_stream_empty"},
+                yield sse_event("done", {"finish_reason": finish_reason or "stop"})
+            except TimeoutError:
+                if not terminal:
+                    terminal = True
+                    yield sse_event(
+                        "error",
+                        {
+                            "message": "Превышено время ожидания ответа провайдера.",
+                            "code": "upstream_timeout",
+                        },
+                    )
+            except httpx.TimeoutException:
+                if not terminal:
+                    terminal = True
+                    yield sse_event(
+                        "error",
+                        {
+                            "message": "Превышено время ожидания ответа провайдера.",
+                            "code": "upstream_timeout",
+                        },
+                    )
+            except httpx.HTTPError:
+                if not terminal:
+                    terminal = True
+                    yield sse_event(
+                        "error",
+                        {
+                            "message": "Не удалось получить ответ от шлюза.",
+                            "code": "upstream_unavailable",
+                        },
+                    )
+            except Exception:  # noqa: BLE001 - a streaming endpoint must terminate cleanly
+                logger.warning(
+                    "ui test-chat stream failed",
+                    extra={"event": "ui.test_chat.error", "status": "failed"},
                 )
-                return
-            terminal = True
-            yield sse_event("done", {"finish_reason": finish_reason or "stop"})
-        except TimeoutError:
-            if not terminal:
-                terminal = True
-                yield sse_event(
-                    "error",
-                    {
-                        "message": "Превышено время ожидания ответа провайдера.",
-                        "code": "upstream_timeout",
-                    },
-                )
-        except httpx.HTTPError:
-            if not terminal:
-                terminal = True
-                yield sse_event(
-                    "error",
-                    {
-                        "message": "Не удалось получить ответ от шлюза.",
-                        "code": "upstream_unavailable",
-                    },
-                )
-        except Exception:  # noqa: BLE001 - a streaming endpoint must terminate cleanly
-            logger.warning(
-                "ui test-chat stream failed",
-                extra={"event": "ui.test_chat.error", "status": "failed"},
-            )
-            if not terminal:
-                terminal = True
-                yield sse_event(
-                    "error",
-                    {
-                        "message": "Внутренняя ошибка тестового запроса.",
-                        "code": "ui_stream_error",
-                    },
-                )
-    finally:
+                if not terminal:
+                    terminal = True
+                    yield sse_event(
+                        "error",
+                        {
+                            "message": "Внутренняя ошибка тестового запроса.",
+                            "code": "ui_stream_error",
+                        },
+                    )
+        finally:
+            self._task = None
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        task = self._task
+        current = asyncio.current_task()
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+        upstream = self._upstream
         if upstream is not None:
             try:
                 await upstream.aclose()
             except Exception:  # noqa: BLE001 - cleanup must not mask the event stream
                 logger.debug("error closing ui test-chat upstream", exc_info=True)
-        await client.aclose()
+        try:
+            await self._client.aclose()
+        except Exception:  # noqa: BLE001 - cleanup must not mask the event stream
+            logger.debug("error closing ui test-chat client", exc_info=True)
+
+
+class UITestChatResponse(StreamingResponse):
+    """Streaming response that always closes :class:`UITestChatStream`."""
+
+    def __init__(self, stream: UITestChatStream, **kwargs: Any) -> None:
+        self._ui_stream = stream
+        super().__init__(stream, **kwargs)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._ui_stream.aclose()
+
+
+async def test_chat_stream(
+    app: Any,
+    *,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    api_key: str | None,
+) -> AsyncIterator[bytes]:
+    """Compatibility wrapper returning the normalized SSE iterator."""
+    stream = UITestChatStream(
+        app,
+        model=model,
+        prompt=prompt,
+        max_tokens=max_tokens,
+        api_key=api_key,
+    )
+    try:
+        async for chunk in stream:
+            yield chunk
+    finally:
+        await stream.aclose()
 
 
 def safe_header(response: httpx.Response, name: str) -> str | None:
@@ -293,6 +386,8 @@ def safe_header(response: httpx.Response, name: str) -> str | None:
 __all__ = [
     "TEST_CHAT_MAX_TOKENS_CAP",
     "TEST_CHAT_TOTAL_TIMEOUT_SECONDS",
+    "UITestChatResponse",
+    "UITestChatStream",
     "safe_header",
     "sse_event",
     "sse_response_headers",

@@ -18,13 +18,29 @@ from urllib.parse import urlsplit, urlunsplit
 _HEADER_RE = re.compile(
     r"(?i)\b(authorization|cookie|set-cookie|x-api-key|x-admin-key)\b\s*:\s*[^\r\n]+"
 )
+# Key names may be quoted (JSON) and values may be quoted or short. The key is
+# kept for readability, the value is always replaced.
 _KEY_VALUE_RE = re.compile(
-    r"(?i)\b(token|api[\s_-]?key|access[\s_-]?key|secret|client[\s_-]?secret|password|passwd|"
-    r"admin[\s_-]?key|key)\b\s*[=:]\s*[\"']?[^\s,;&\"'}]+"
+    r"(?i)(?P<key_quote>[\"']?)(?P<key>"
+    r"cookie|set-cookie|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"client[_-]?key|authorization|token|api[\s_-]?key|access[\s_-]?key|secret|"
+    r"client[\s_-]?secret|password|passwd|admin[\s_-]?key|key"
+    r")\b(?P=key_quote)\s*(?P<sep>[=:])\s*(?P<value_quote>[\"']?)"
+    r"(?!\[redacted\])(?P<value>[^\s,;&\"'}\]]+)(?P=value_quote)"
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}")
 _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
 _SECRET_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_-]{32,}\b")
+# Absolute filesystem paths in logs/UI text. API routes and URLs are left
+# alone: a preceding slash/word blocks a match, so ``/v1/...``, ``/ui/...``
+# and ``https://host/Users/...`` stay readable.
+_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_/])"
+    r"(?:"
+    r"/(?:Users|home|private|tmp|var|opt|Volumes|root|etc|srv|mnt)(?:/[^\s\"'<>]*)?"
+    r"|[A-Za-z]:\\[^\s\"'<>]*"
+    r")"
+)
 
 
 def redact_text(
@@ -46,6 +62,7 @@ def redact_text(
     text = _KEY_VALUE_RE.sub(_key_value_replacement, text)
     text = _BEARER_RE.sub("Bearer [redacted]", text)
     text = _SK_RE.sub("sk-[redacted]", text)
+    text = _ABS_PATH_RE.sub("[path]", text)
     # A bare high-entropy token (an upstream cookie value, for example) is not
     # labelled, but it is still a credential. Keep short IDs (request IDs,
     # session IDs) readable.
@@ -59,7 +76,8 @@ def _header_replacement(match: re.Match[str]) -> str:
 
 
 def _key_value_replacement(match: re.Match[str]) -> str:
-    return f"{match.group(1)}=[redacted]"
+    quote = match.group("key_quote")
+    return f"{quote}{match.group('key')}{quote}{match.group('sep')}[redacted]"
 
 
 def safe_url(value: object) -> str:
@@ -70,7 +88,7 @@ def safe_url(value: object) -> str:
         parts = urlsplit(str(value).strip())
     except ValueError:
         return ""
-    if not parts.scheme or not parts.netloc:
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
         return ""
     host = parts.hostname or ""
     if not host:

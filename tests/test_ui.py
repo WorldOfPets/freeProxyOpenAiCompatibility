@@ -21,7 +21,7 @@ from freeproxy.logging import LogBuffer, LogBufferHandler
 from freeproxy.main import create_app
 from freeproxy.services import admin_ops
 from freeproxy.ui import rendering
-from freeproxy.ui.security import UISessionCapacityError, UISessionStore
+from freeproxy.ui.security import CSP_POLICY, UISessionCapacityError, UISessionStore
 
 from .conftest import gateway, make_config, make_settings
 
@@ -1182,6 +1182,12 @@ async def test_unhandled_ui_page_errors_are_html_and_api_errors_json() -> None:
         assert api.headers["content-type"].startswith("application/json")
         assert api.json()["error"]["code"] == "internal_error"
         assert "sentinel-exception-body" not in api.text
+
+        for response in (page, api):
+            assert response.headers["content-security-policy"] == CSP_POLICY
+            assert response.headers["x-frame-options"] == "DENY"
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert response.headers["cache-control"] == "no-store"
 
         buffer = app.state.log_buffer
         assert buffer is not None

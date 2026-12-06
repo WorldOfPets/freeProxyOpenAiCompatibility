@@ -136,6 +136,40 @@ class LogBuffer:
             self._entries.append(payload)
             return dict(payload)
 
+    def page(
+        self,
+        *,
+        after: int = 0,
+        limit: int = 100,
+        level: str | None = None,
+        provider: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Return entries, next cursor and buffer size from one locked view."""
+        limit = max(1, min(int(limit), 200))
+        wanted_level = (level or "").strip().lower()
+        if wanted_level and wanted_level not in _LEVELS:
+            wanted_level = ""
+        wanted_provider = (provider or "").strip()
+        with self._lock:
+            result: list[dict[str, Any]] = []
+            for entry in self._entries:
+                if entry["seq"] <= after:
+                    continue
+                if wanted_level and entry["level"] != wanted_level:
+                    continue
+                if wanted_provider and str(entry.get("provider") or "") != wanted_provider:
+                    continue
+                result.append(dict(entry))
+                if len(result) >= limit:
+                    break
+            if result:
+                next_after = result[-1]["seq"]
+            elif self._entries:
+                next_after = self._entries[-1]["seq"]
+            else:
+                next_after = after
+            return result, max(after, next_after), len(self._entries)
+
     def entries(
         self,
         *,
@@ -144,25 +178,7 @@ class LogBuffer:
         level: str | None = None,
         provider: str | None = None,
     ) -> list[dict[str, Any]]:
-        limit = max(1, min(int(limit), 200))
-        wanted_level = (level or "").strip().lower()
-        if wanted_level and wanted_level not in _LEVELS:
-            wanted_level = ""
-        wanted_provider = (provider or "").strip()
-        with self._lock:
-            snapshot = list(self._entries)
-        result: list[dict[str, Any]] = []
-        for entry in snapshot:
-            if entry["seq"] <= after:
-                continue
-            if wanted_level and entry["level"] != wanted_level:
-                continue
-            if wanted_provider and str(entry.get("provider") or "") != wanted_provider:
-                continue
-            result.append(dict(entry))
-            if len(result) >= limit:
-                break
-        return result
+        return self.page(after=after, limit=limit, level=level, provider=provider)[0]
 
     def next_after(self, after: int = 0) -> int:
         with self._lock:

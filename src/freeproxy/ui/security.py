@@ -19,6 +19,7 @@ from .errors import UIError
 
 SESSION_COOKIE = "fp_ui_session"
 SESSION_TTL_SECONDS = 8 * 60 * 60
+SESSION_IDLE_TTL_SECONDS = 30 * 60
 MAX_SESSIONS = 256
 LOGIN_MAX_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 60.0
@@ -39,6 +40,7 @@ UI_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("cache-control", "no-store"),
 )
 _SAFE_FETCH_SITES = frozenset({"same-origin", "none"})
+_TRUSTED_PROXY_PEERS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
 
 class UISessionCapacityError(RuntimeError):
@@ -56,6 +58,7 @@ class UISession:
     csrf_token: str
     created_at: float
     expires_at: float
+    last_seen_at: float = 0.0
     authenticated: bool = False
 
     @property
@@ -76,10 +79,12 @@ class UISessionStore:
         self,
         *,
         ttl_seconds: int = SESSION_TTL_SECONDS,
+        idle_ttl_seconds: int = SESSION_IDLE_TTL_SECONDS,
         max_sessions: int = MAX_SESSIONS,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.ttl_seconds = ttl_seconds
+        self.idle_ttl_seconds = max(1, idle_ttl_seconds)
         self.max_sessions = max(1, max_sessions)
         self._clock = clock
         self._sessions: dict[str, UISession] = {}
@@ -87,7 +92,9 @@ class UISessionStore:
 
     def _prune_locked(self, now: float) -> None:
         expired = [
-            session_id for session_id, item in self._sessions.items() if item.expires_at <= now
+            session_id
+            for session_id, item in self._sessions.items()
+            if item.expires_at <= now or now - item.last_seen_at > self.idle_ttl_seconds
         ]
         for session_id in expired:
             self._sessions.pop(session_id, None)
@@ -117,6 +124,7 @@ class UISessionStore:
                 csrf_token=secrets.token_urlsafe(32),
                 created_at=now,
                 expires_at=now + self.ttl_seconds,
+                last_seen_at=now,
                 authenticated=authenticated,
             )
             self._sessions[session.id] = session
@@ -128,7 +136,10 @@ class UISessionStore:
         now = self._clock()
         with self._lock:
             self._prune_locked(now)
-            return self._sessions.get(session_id)
+            session = self._sessions.get(session_id)
+            if session is not None:
+                session.last_seen_at = now
+            return session
 
     def rotate(self, session_id: str | None, *, authenticated: bool) -> UISession:
         if session_id:
@@ -152,7 +163,9 @@ class LoginThrottle:
 
     ``X-Forwarded-For`` and ``Forwarded`` are intentionally ignored: they are
     client-controlled unless a reverse proxy is trusted, and trusting them
-    would let an attacker rotate the throttle key.
+    would let an attacker rotate the throttle key. ``consume`` performs the
+    prune/check/record step under one lock so concurrent logins cannot exceed
+    the configured budget.
     """
 
     def __init__(
@@ -160,10 +173,12 @@ class LoginThrottle:
         *,
         max_failures: int = LOGIN_MAX_FAILURES,
         window_seconds: float = LOGIN_WINDOW_SECONDS,
+        max_peers: int = 1024,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.max_failures = max(1, max_failures)
         self.window_seconds = window_seconds
+        self.max_peers = max(1, max_peers)
         self._clock = clock
         self._failures: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
@@ -179,17 +194,30 @@ class LoginThrottle:
             self._failures.pop(key, None)
         return failures
 
-    def blocked(self, peer: str) -> bool:
-        now = self._clock()
-        with self._lock:
-            return len(self._prune_locked(peer, now)) >= self.max_failures
+    def _prune_all_locked(self, now: float) -> None:
+        for key in list(self._failures):
+            self._prune_locked(key, now)
 
-    def record_failure(self, peer: str) -> None:
+    def _evict_oldest_locked(self) -> None:
+        if not self._failures:
+            return
+        oldest = min(self._failures, key=lambda key: self._failures[key][-1])
+        self._failures.pop(oldest, None)
+
+    def consume(self, peer: str) -> bool:
+        """Atomically check and record one login attempt for *peer*."""
         now = self._clock()
         with self._lock:
             failures = self._prune_locked(peer, now)
+            if len(failures) >= self.max_failures:
+                return False
+            if peer not in self._failures:
+                self._prune_all_locked(now)
+                if len(self._failures) >= self.max_peers:
+                    self._evict_oldest_locked()
             failures.append(now)
             self._failures[peer] = failures
+            return True
 
     def clear(self, peer: str) -> None:
         with self._lock:
@@ -208,15 +236,25 @@ def session_from_request(request: Request) -> UISession | None:
 
 
 def request_is_https(request: Request) -> bool:
-    """True for direct TLS or a trusted TLS proxy in admin-key mode."""
+    """True for direct TLS or a trusted loopback TLS proxy in admin-key mode."""
     if request.url.scheme == "https":
         return True
-    if request.app.state.settings.admin_key:
-        forwarded = (
-            (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-        )
-        return forwarded == "https"
-    return False
+    return _forwarded_proto(request) == "https"
+
+
+def _forwarded_proto(request: Request) -> str | None:
+    """Return a trusted ``X-Forwarded-Proto`` value, or ``None``.
+
+    The header is only trusted when an admin key is configured and the direct
+    peer is loopback (a local reverse proxy). A remote client cannot influence
+    Origin validation or cookie security by sending the header itself.
+    """
+    if not request.app.state.settings.admin_key:
+        return None
+    if peer_address(request) not in _TRUSTED_PROXY_PEERS:
+        return None
+    forwarded = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    return forwarded if forwarded in {"http", "https"} else None
 
 
 def set_session_cookie(response: Response, request: Request, session: UISession) -> None:
@@ -282,18 +320,12 @@ def _expected_origin(request: Request) -> str:
 
     ``uvicorn`` is started with ``proxy_headers=False``, so a TLS reverse proxy
     that terminates HTTPS before the gateway is seen as ``http``. The
-    ``X-Forwarded-Proto`` header is only consulted in admin-key mode: in
-    loopback mode such forwarding headers are rejected outright and a
-    cross-site form cannot set a custom header anyway.
+    ``X-Forwarded-Proto`` header is only consulted for a loopback proxy peer in
+    admin-key mode: in loopback mode such forwarding headers are rejected
+    outright and a cross-site form cannot set a custom header anyway.
     """
     base = urlsplit(str(request.base_url))
-    scheme = base.scheme
-    if request.app.state.settings.admin_key:
-        forwarded = (
-            (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-        )
-        if forwarded in {"http", "https"}:
-            scheme = forwarded
+    scheme = _forwarded_proto(request) or base.scheme
     return urlunsplit((scheme, base.netloc, "", "", "")).rstrip("/")
 
 
@@ -376,6 +408,7 @@ __all__ = [
     "LOGIN_WINDOW_SECONDS",
     "MAX_SESSIONS",
     "SESSION_COOKIE",
+    "SESSION_IDLE_TTL_SECONDS",
     "SESSION_TTL_SECONDS",
     "UISecurityHeadersMiddleware",
     "UISession",

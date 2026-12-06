@@ -227,7 +227,11 @@ async def overview_payload(state: Any) -> dict[str, Any]:
         "providers": {
             "total": len(runtime_statuses),
             "enabled": sum(1 for item in runtime_statuses if item.get("enabled")),
-            "healthy": sum(1 for item in runtime_statuses if item.get("health", {}).get("ok")),
+            "healthy": sum(
+                1
+                for item in runtime_statuses
+                if item.get("enabled") and item.get("health", {}).get("ok")
+            ),
             "breaker_open": sum(
                 1 for item in runtime_statuses if item.get("breaker", {}).get("open")
             ),
@@ -252,12 +256,16 @@ def logs_payload(
             "next_after": after,
             "buffer_size": 0,
         }
-    entries = buffer.entries(after=after, limit=limit, level=level, provider=provider)
-    next_after = entries[-1]["seq"] if entries else buffer.next_after(after)
+    entries, next_after, size = buffer.page(
+        after=after,
+        limit=limit,
+        level=level,
+        provider=provider,
+    )
     return {
         "entries": entries,
         "next_after": next_after,
-        "buffer_size": buffer.size,
+        "buffer_size": size,
     }
 
 

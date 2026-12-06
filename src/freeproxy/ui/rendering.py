@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -65,13 +66,20 @@ def render(
     context: dict[str, Any] | None = None,
     *,
     status_code: int = 200,
+    headers: Mapping[str, str] | None = None,
 ) -> HTMLResponse:
     body = dict(context or {})
     csrf_token, authenticated = _current_csrf(request)
     body.setdefault("csrf_token", csrf_token)
     body.setdefault("authenticated", authenticated)
     body.setdefault("admin_key_required", bool(request.app.state.settings.admin_key))
-    return templates.TemplateResponse(request, name, body, status_code=status_code)
+    return templates.TemplateResponse(
+        request,
+        name,
+        body,
+        status_code=status_code,
+        headers=headers,
+    )
 
 
 def render_error_page(
@@ -81,6 +89,7 @@ def render_error_page(
     message: str,
     *,
     csrf_token: str = "",
+    headers: Mapping[str, str] | None = None,
 ) -> HTMLResponse:
     return render(
         request,
@@ -92,6 +101,7 @@ def render_error_page(
             "csrf_token": csrf_token,
         },
         status_code=status_code,
+        headers=headers,
     )
 
 

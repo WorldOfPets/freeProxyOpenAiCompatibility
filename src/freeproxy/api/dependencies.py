@@ -121,16 +121,24 @@ async def enforce_client_concurrency(
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_PROXY_MARKER_HEADERS = (
+    "forwarded",
+    "x-forwarded-for",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+)
 
 
 def loopback_admin_violation(request: Request) -> str | None:
     """Return why this request is not a trusted loopback admin request.
 
-    The check is shared by ``/admin`` and the local UI.  ``Forwarded`` and
-    ``X-Forwarded-For`` are rejected because a reverse proxy without an admin
-    key must not turn the loopback-only mode into a network-exposed one.
+    The check is shared by ``/admin`` and the local UI.  Any forwarding/proxy
+    marker header is rejected because a reverse proxy without an admin key
+    must not turn the loopback-only mode into a network-exposed one.
     """
-    forwarded = request.headers.get("forwarded") or request.headers.get("x-forwarded-for")
+    forwarded = any(request.headers.get(name) for name in _PROXY_MARKER_HEADERS)
     peer = request.client.host if request.client else ""
     host_header = request.headers.get("host", "")
     host_name = urlsplit(f"//{host_header}").hostname or ""
