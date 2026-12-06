@@ -27,6 +27,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .common import (
+    MAX_JSON_BODY_BYTES,
+    MAX_SSE_LINE_BYTES,
     NativeError,
     clean_inline_message,
     native_error_body,
@@ -111,16 +113,17 @@ def resolve_giga_verify(
         )
         return False, None
     if ca_bundle is not None:
-        problem = _ca_bundle_problem(Path(ca_bundle))
+        expanded = Path(ca_bundle).expanduser()
+        problem = _ca_bundle_problem(expanded)
         if problem:
             logger.warning(
                 "GigaChat CA bundle is missing or unreadable (%s); the "
                 "provider stays up but chat and token requests fail closed "
                 "until GIGA_CA_BUNDLE is fixed",
-                ca_bundle,
+                expanded,
             )
             return True, problem
-        return str(ca_bundle), None
+        return str(expanded), None
     return True, None
 
 
@@ -743,7 +746,7 @@ class GigaTokenManager:
             ) from exc
 
         if response.status_code >= 400:
-            body = await response.aread()
+            body = await read_bounded_body(response)
             message = _upstream_message(
                 response.status_code,
                 response,
@@ -927,7 +930,7 @@ class GigaService:
     async def _raise_for_error(self, response: httpx.Response) -> None:
         status = response.status_code
         retry_after = retry_after_seconds(response)
-        body = await response.aread()
+        body = await read_bounded_body(response)
         message = _upstream_message(status, response, body, self._secrets())
         await response.aclose()
         if status in {401, 403}:
@@ -951,7 +954,7 @@ class GigaService:
         if response.status_code >= 400:
             await self._raise_for_error(response)
         try:
-            body = await response.aread()
+            body = await read_bounded_body(response, limit=MAX_JSON_BODY_BYTES)
         finally:
             await response.aclose()
         if not body.strip():
@@ -995,10 +998,14 @@ class GigaService:
             async for chunk in completion.chunks():
                 buffer += chunk
                 while (index := buffer.find(b"\n")) >= 0:
+                    if index > MAX_SSE_LINE_BYTES:
+                        raise NativeError(502, "Upstream SSE line is too large", "upstream_error")
                     line = buffer[: index + 1]
                     buffer = buffer[index + 1 :]
                     saw_data = saw_data or line.lstrip().startswith(b"data:")
                     yield _translate_sse_line(line)
+                if len(buffer) > MAX_SSE_LINE_BYTES:
+                    raise NativeError(502, "Upstream SSE line is too large", "upstream_error")
             if buffer:
                 saw_data = saw_data or buffer.lstrip().startswith(b"data:")
                 yield _translate_sse_line(buffer)

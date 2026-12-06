@@ -77,9 +77,9 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
 - [x] Захват авторизации в браузере для всех четырёх store-провайдеров
       (GLM, Qwen, DeepSeek, Arena).
 - [x] Зависимость `wasmtime` для PoW в DeepSeek.
-- [x] Нативный адаптер DeepSeek (хранилище auth, PoW, создание сессии,
-      SSE-парсер, шим для tool calls, OpenAI JSON/SSE, in-process ASGI
-      провайдер).
+- [x] Нативный адаптер DeepSeek (хранилище auth, PoW, создание сессии и
+      удаление её после completion, bounded SSE/error bodies, SSE-парсер, шим
+      для tool calls, OpenAI JSON/SSE, in-process ASGI провайдер).
 - [x] Нативный адаптер Qwen (in-process контекст страницы Playwright,
       WAF-safe fetch, создание чата, SSE-парсер, шим для tool calls).
 - [x] Нативный адаптер GLM (прямая HTTP-подпись, captcha Aliyun, fallback на

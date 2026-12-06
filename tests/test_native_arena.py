@@ -1289,6 +1289,92 @@ async def test_arena_auth_and_model_errors_keep_browser(
     await transport.aclose()
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "turnstile",
+        "verify you are human",
+        "attention required!",
+        "cf-mitigated",
+        "_____tmd_____",
+        "punish",
+    ],
+)
+def test_arena_waf_detector_flags_challenge_markers(body):
+    assert arena_module._looks_cloudflare(body) is True
+
+
+def test_arena_waf_detector_ignores_benign_bodies():
+    assert arena_module._looks_cloudflare("hello world") is False
+    assert arena_module._looks_cloudflare("") is False
+    assert arena_module._looks_cloudflare(None) is False
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("text/html", "<html>Just a moment...</html>"),
+        ("application/json", '{"type":"challenge"}'),
+        ("text/html", "<html><title>Attention Required! | Cloudflare</title></html>"),
+        ("text/html", "<html>Verify you are human</html>"),
+        ("text/html", '<script src="/_____tmd_____/punish?x5secdata=1"></script>'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_arena_non_stream_waf_body_requests_verification(
+    tmp_path, monkeypatch, content_type, body
+):
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(
+        evaluate_handler=_arena_page_handler(
+            {"status": 200, "contentType": content_type, "nonStream": body}
+        )
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "model-uuid")
+
+    assert info.value.status_code == 503
+    assert info.value.code == "upstream_waf_blocked"
+    assert info.value.verification_reason == "waf"
+    assert info.value.verification_action == "browser_captcha"
+    # A challenge is not a dead proxy: keep the page for manual verification.
+    assert transport._page is not None
+    await transport.aclose()
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/json", '{"type":"error","message":"model not available"}'),
+        ("text/html", "<html><body>Service temporarily unavailable</body></html>"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_arena_non_stream_benign_body_stays_generic_error(
+    tmp_path, monkeypatch, content_type, body
+):
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(
+        evaluate_handler=_arena_page_handler(
+            {"status": 200, "contentType": content_type, "nonStream": body}
+        )
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "model-uuid")
+
+    assert info.value.status_code == 502
+    assert info.value.code == "upstream_error"
+    assert "non-streaming" in info.value.message
+    assert transport._page is not None
+    await transport.aclose()
+
+
 def _arena_stalling_stream_handler():
     async def handler(script: str, arg: Any) -> Any:
         if "grecaptcha" in script:

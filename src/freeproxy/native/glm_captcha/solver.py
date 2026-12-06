@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -350,17 +351,31 @@ class GlmCaptchaSolver:
         self._lock = threading.Lock()
         self._async_lock = asyncio.Lock()
         self._prefetch: asyncio.Task[None] | None = None
+        self._closed = False
 
     async def _prefetch_one(self) -> None:
         try:
             value = await asyncio.to_thread(self.generate)
-            self._store(value)
+            if not self._closed:
+                self._store(value)
         except Exception:
             return
 
     def _schedule_prefetch(self) -> None:
+        if self._closed:
+            return
         if self._prefetch is None or self._prefetch.done():
             self._prefetch = asyncio.create_task(self._prefetch_one())
+
+    async def aclose(self) -> None:
+        """Cancel the owned prefetch task; never leave it running at shutdown."""
+        self._closed = True
+        task = self._prefetch
+        self._prefetch = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     def _take_cached(self) -> str | None:
         cutoff = time.monotonic() - self.ttl_seconds

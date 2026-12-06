@@ -838,10 +838,10 @@ class QwenBrowserTransport:
         self._invalidate_models_cache()
         if context is not None:
             with contextlib.suppress(Exception):
-                await context.close()
+                await asyncio.wait_for(context.close(), timeout=self._cleanup_timeout_seconds)
         if browser is not None and browser is not context:
             with contextlib.suppress(Exception):
-                await browser.close()
+                await asyncio.wait_for(browser.close(), timeout=self._cleanup_timeout_seconds)
 
     async def _close_browser(self) -> None:
         """Release page/context/browser/Playwright, tolerating partial startup.
@@ -1070,7 +1070,7 @@ class QwenBrowserTransport:
                 await page.goto(
                     BASE_URL + "/",
                     wait_until="domcontentloaded",
-                    timeout=self.timeout_ms,
+                    timeout=self._first_response_timeout_seconds * 1000,
                 )
                 await page.expose_function("__fp_qwen_emit", self._emit)
                 self._page = page
@@ -1408,7 +1408,7 @@ class QwenBrowserTransport:
                                 const text = await res.text();
                                 return {status: res.status, contentType, errorText: text.slice(0, 4000)};
                             }
-                            if (!contentType.includes('text/event-stream')) {
+                            if (!contentType.toLowerCase().includes('text/event-stream')) {
                                 const text = await res.text();
                                 return {status: res.status, contentType, nonSse: text.slice(0, 4000)};
                             }
@@ -1462,7 +1462,7 @@ class QwenBrowserTransport:
                     f"Qwen returned a non-SSE response{hint}: {str(started.get('nonSse'))[:300]}",
                     "upstream_error",
                 )
-            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
             self._queue = queue
             self._active_id = request_id
             task = asyncio.create_task(self._read_stream(page, request_id))
@@ -1543,7 +1543,9 @@ class QwenBrowserTransport:
                                 emit({line: line.slice(5).trimStart()});
                             }
                         }
+                        if (buffer.length > 1000000) throw new Error('SSE line buffer too large');
                     }
+                    if (buffer.length > 1000000) throw new Error('SSE line buffer too large');
                     if (buffer.startsWith('data:')) {
                         emit({line: buffer.slice(5).trimStart()});
                     }

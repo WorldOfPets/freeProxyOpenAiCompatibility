@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -107,6 +108,19 @@ def test_glm_parser_edit_and_details():
     assert parser.content == "helloHELLOanswer"
     assert parser.reasoning == "think"
     assert parser.finished
+
+
+def test_glm_edit_stream_waits_for_final_payload():
+    parser = GlmStreamParser()
+    assert parser.handle_line(_sse({"data": {"delta_content": "hello"}})) == ("", "")
+    assert parser.handle_line(_sse({"data": {"edit_content": "HELLO", "edit_index": 5}})) == (
+        "",
+        "",
+    )
+    content, reasoning = parser.handle_line("data: [DONE]")
+    assert content == "helloHELLO"
+    assert reasoning == ""
+    assert parser.content == "helloHELLO"
 
 
 def test_glm_parser_phase_done():
@@ -482,6 +496,19 @@ async def test_captcha_solver_cache(monkeypatch):
     second = await solver.get()
     assert first == second == "captcha-param"
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_captcha_solver_aclose_cancels_owned_prefetch():
+    solver = GlmCaptchaSolver()
+    task = asyncio.create_task(asyncio.sleep(30))
+    solver._prefetch = task
+
+    await solver.aclose()
+
+    assert task.cancelled()
+    solver._schedule_prefetch()
+    assert solver._prefetch is None
 
 
 def test_device_token_db_pop(tmp_path):

@@ -9,18 +9,21 @@ import httpx
 import pytest
 
 from freeproxy.native.common import (
+    MAX_SSE_LINE_BYTES,
     MAX_TOOL_SCHEMA_CHARS,
     NativeError,
     _find_json_object,
     content_text,
     estimate_usage,
     format_prompt,
+    iter_sse_lines,
     looks_like_tool_markup,
     native_error_body,
     openai_chunk,
     openai_error_event,
     openai_response,
     parse_tool_call,
+    read_bounded_body,
     retry_after_seconds,
     tool_call_text,
     tool_definitions,
@@ -580,3 +583,43 @@ def test_openai_response_omits_reasoning_when_absent():
 def test_openai_response_empty_content_becomes_none(content):
     payload = openai_response("m", content, "", None, "stop", "prompt")
     assert payload["choices"][0]["message"]["content"] is None
+
+
+@pytest.mark.asyncio
+async def test_read_bounded_body_stops_at_limit():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"x" * 100)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        request = client.build_request("GET", "http://test")
+        response = await client.send(request, stream=True)
+        try:
+            body = await read_bounded_body(response, limit=8)
+        finally:
+            await response.aclose()
+
+    assert body == b"x" * 8
+
+
+@pytest.mark.asyncio
+async def test_iter_sse_lines_rejects_oversized_line():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"data: ok\n" + b"x" * (MAX_SSE_LINE_BYTES + 1),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        request = client.build_request("GET", "http://test")
+        response = await client.send(request, stream=True)
+        try:
+            seen: list[str] = []
+            with pytest.raises(NativeError) as info:
+                async for line in iter_sse_lines(response):
+                    seen.append(line)
+        finally:
+            await response.aclose()
+
+    assert seen == ["data: ok"]
+    assert info.value.status_code == 502
+    assert info.value.code == "upstream_error"

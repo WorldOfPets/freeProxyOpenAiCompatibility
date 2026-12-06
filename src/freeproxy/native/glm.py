@@ -25,6 +25,7 @@ from .common import (
     NativeError,
     clean_inline_message,
     format_prompt,
+    iter_sse_lines,
     looks_like_tool_markup,
     native_error_body,
     openai_chunk,
@@ -213,12 +214,14 @@ class GlmStreamParser:
         self.raw = before + text
 
     def _flush(self, *, final: bool) -> tuple[str, str]:
-        reasoning, content, open_block = _split_details(self.raw)
-        reasoning = _strip_details_tags(reasoning)
         if not final:
-            content = _hold_back(content, 64)
-            if open_block:
-                reasoning = _hold_back(reasoning, 64)
+            # Z.AI's edit frames can rewrite text that was already emitted.
+            # SSE cannot retract a delta, so buffer content/reasoning until the
+            # final frame instead of sending text that may diverge from the
+            # authoritative final payload.
+            return "", ""
+        reasoning, content, _open_block = _split_details(self.raw)
+        reasoning = _strip_details_tags(reasoning)
         reasoning_delta = self._reasoning_emitter.delta(reasoning)
         content_delta = self._content_emitter.delta(content)
         self.content = self._content_emitter.view
@@ -501,7 +504,7 @@ class GlmCompletion:
         self._closed = False
 
     async def deltas(self) -> AsyncIterator[tuple[str, str]]:
-        async for line in self.response.aiter_lines():
+        async for line in iter_sse_lines(self.response):
             content_delta, reasoning_delta = self.parser.handle_line(line)
             if self.parser.error is not None:
                 raise self.parser.error
@@ -643,7 +646,7 @@ class GlmHttpTransport:
             )
             response = await client.send(request, stream=True)
             if response.status_code >= 400:
-                raw = (await response.aread()).decode("utf-8", "replace")
+                raw = (await read_bounded_body(response)).decode("utf-8", "replace")
                 await response.aclose()
                 snippet = re.sub(r"\s+", " ", raw)[:500]
                 status = response.status_code
@@ -692,7 +695,7 @@ class GlmHttpTransport:
             raise
 
     async def aclose(self) -> None:
-        return None
+        await self.captcha_solver.aclose()
 
 
 class GlmService:

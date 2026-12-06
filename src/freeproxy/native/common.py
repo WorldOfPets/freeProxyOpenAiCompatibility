@@ -8,6 +8,7 @@ import json
 import re
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -19,6 +20,8 @@ MAX_PROMPT_CHARS = 80_000
 TOOL_CALL_FORMAT = '{"tool_call":{"name":"<function_name>","arguments":{...}}}'
 INLINE_ERROR_BODY_LIMIT = 64 * 1024
 INLINE_ERROR_MESSAGE_LIMIT = 500
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
+MAX_SSE_LINE_BYTES = 1_000_000
 
 # Playwright surfaces proxy/tunnel failures as the Chromium network error name
 # embedded in the exception text.  A local Chrome/profile/WAF failure does not
@@ -111,6 +114,28 @@ async def read_bounded_body(
     except httpx.HTTPError:
         pass
     return b"".join(chunks)
+
+
+async def iter_sse_lines(
+    response: httpx.Response,
+    *,
+    limit: int = MAX_SSE_LINE_BYTES,
+) -> AsyncIterator[str]:
+    """Yield SSE lines while bounding the internal line buffer."""
+    buffer = b""
+    async for chunk in response.aiter_bytes():
+        buffer += chunk
+        while b"\n" in buffer:
+            raw_line, _, buffer = buffer.partition(b"\n")
+            if len(raw_line) > limit:
+                raise NativeError(502, "Upstream SSE line is too large", "upstream_error")
+            yield raw_line.rstrip(b"\r").decode("utf-8", "replace")
+        if len(buffer) > limit:
+            raise NativeError(502, "Upstream SSE line is too large", "upstream_error")
+    if buffer:
+        if len(buffer) > limit:
+            raise NativeError(502, "Upstream SSE line is too large", "upstream_error")
+        yield buffer.rstrip(b"\r").decode("utf-8", "replace")
 
 
 def clean_inline_message(text: Any, limit: int = INLINE_ERROR_MESSAGE_LIMIT) -> str:
