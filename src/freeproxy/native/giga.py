@@ -996,6 +996,8 @@ class GigaService:
         saw_data = False
         try:
             async for chunk in completion.chunks():
+                if b"\n" not in chunk and len(buffer) + len(chunk) > MAX_SSE_LINE_BYTES:
+                    raise NativeError(502, "Upstream SSE line is too large", "upstream_error")
                 buffer += chunk
                 while (index := buffer.find(b"\n")) >= 0:
                     if index + 1 > MAX_SSE_LINE_BYTES:
@@ -1015,6 +1017,10 @@ class GigaService:
                     "upstream_error",
                 )
                 yield b"data: [DONE]\n\n"
+        except NativeError as exc:
+            logger.warning("native GigaChat stream rejected: %s", exc.code)
+            yield openai_error_event(exc.message, exc.code)
+            yield b"data: [DONE]\n\n"
         except httpx.HTTPError as exc:
             logger.warning("native GigaChat stream error: %s", type(exc).__name__)
             yield openai_error_event(

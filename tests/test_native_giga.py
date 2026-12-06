@@ -433,7 +433,7 @@ async def test_giga_sse_passthrough_and_stream_closed():
 
 
 @pytest.mark.asyncio
-async def test_giga_stream_rejects_oversized_sse_line():
+async def test_giga_stream_oversize_emits_error_event():
     stream = RecordingStream(
         [
             b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n',
@@ -468,14 +468,13 @@ async def test_giga_stream_rejects_oversized_sse_line():
         generator = service.stream_chat(completion)
         first = await anext(generator)
         assert b'"content":"a"' in first
-        with pytest.raises(NativeError) as info:
-            async for _chunk in generator:
-                pass
+        rest = [chunk async for chunk in generator]
     finally:
         await service.aclose()
 
-    assert info.value.status_code == 502
-    assert info.value.code == "upstream_error"
+    body = b"".join([first, *rest])
+    assert b"upstream_error" in body
+    assert body.endswith(b"data: [DONE]\n\n")
 
 
 @pytest.mark.asyncio
