@@ -898,13 +898,49 @@ def test_first_time_dry_run_creates_nothing(
     assert "[dry-run]" in stream.getvalue()
 
 
+def test_first_time_dry_run_preflight_skips_write_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    seen: dict[str, object] = {}
+
+    def fake_preflight(cwd: Path | None = None, **kw: object) -> PreflightReport:
+        seen.update(kw)
+        return PreflightReport([Finding(OK, "python", "Python 3.12")])
+
+    monkeypatch.setattr(wizard, "run_preflight", fake_preflight)
+    console, _ = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False, dry_run=True)
+    assert wiz.run() == 0
+    assert seen["probe_writes"] is False
+    # `--dry-run` must not create temporary write-probe files.
+    assert not list(tmp_path.glob(".fp-write-*"))
+
+
+def test_first_time_normal_run_probes_writes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    seen: dict[str, object] = {}
+
+    def fake_preflight(cwd: Path | None = None, **kw: object) -> PreflightReport:
+        seen.update(kw)
+        return PreflightReport([Finding(OK, "python", "Python 3.12")])
+
+    monkeypatch.setattr(wizard, "run_preflight", fake_preflight)
+    console, _ = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+    assert wiz.run() == 0
+    assert seen["probe_writes"] is True
+
+
 def test_first_time_blocks_on_preflight_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(
         wizard,
         "run_preflight",
-        lambda cwd=None, include_network=True: PreflightReport(
+        lambda cwd=None, include_network=True, **kwargs: PreflightReport(
             [Finding(ERROR, "python", "слишком старый")]
         ),
     )
