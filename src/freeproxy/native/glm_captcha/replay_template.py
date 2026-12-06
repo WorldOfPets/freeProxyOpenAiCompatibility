@@ -1,9 +1,14 @@
 """Synthetic GLM/FeiLin device-token replay fixture.
 
-This file is a local regression/self-test fixture only. Every value below is
-deterministic synthetic data; no captured account, device, session, IP or
-decrypted payload is included. Real sessions must be supplied at runtime
-from an operator-owned source and must never be committed.
+This file is a local regression/self-test fixture only. ``REPLAY_SESSION`` and
+``REPLAY_FIELDS`` are deterministic synthetic data; no captured account,
+device, session, IP or decrypted payload is included.
+
+The bundle-wide constants below (``AES_IV``, ``MD5_SECRET``, ``RES_KEY`` and
+``N_FIELDS``) are protocol constants extracted from the client bundle, not
+account or session data. Real sessions and payload templates must be supplied
+at runtime from an operator-owned source outside the repository and must never
+be committed.
 """
 
 

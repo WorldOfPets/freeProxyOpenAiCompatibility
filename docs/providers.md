@@ -89,7 +89,11 @@ FP_ALIYUN_CAPTCHA_SECRET_KEY=...
 
 Встроенный генератор воспроизводит reverse-engineered pipeline, но Aliyun может
 ответить `F001` (risk policy) на синтетическую/чужую device-сессию. Это не
-ошибка подписи. При `F001`/risk шлюз может предложить ручной проход через
+ошибка подписи. Синтетический fixture из `replay_template.py` — только
+best-effort fallback: его device-bound поля синтетические, поэтому Aliyun
+вправе отклонить их. Production-развёртывание должно иметь непустой пул
+`tokens.sqlite`; отсутствие пула не считается гарантированно рабочим путём.
+При `F001`/risk шлюз может предложить ручной проход через
 `freeproxy-verify` (action `browser_captcha`) или ожидание. Надёжный путь —
 один раз собрать пул device-токенов на том же аккаунте/IP:
 
@@ -107,6 +111,12 @@ FP_GLM_TOKENS_DB=D:/proxies/GLM-Free-API/tokens.sqlite
 
 Go-код в runtime не используется: Python читает таблицу `tokens` и удаляет
 израсходованную строку.
+
+`tokens.sqlite`, а также JSON для
+`freeproxy.native.glm_captcha.device_token_gen --mint` содержат секреты.
+Храните их вне репозитория, не коммитьте и не прикладывайте к issue/PR.
+Синтетический fixture в репозитории не заменяет локальный operator-owned
+capture при проверке реального Aliyun-прохождения.
 
 ### Модели
 
