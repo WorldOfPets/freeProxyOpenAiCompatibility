@@ -29,10 +29,9 @@ encrypts `w`; live-site DeviceData params: sceneId 'didk33e0', prefix 'no8xfe',
 region 'sgp', appKey '3795d28242a11619bc25f786f84e53d4' (NOT the module's static
 fallback appKey — always passed explicitly).
 
-Self-test (python3.11 device_token_gen.py): NO network. (a) re-verifies BOTH live tokens
-end-to-end (md5 + AES decrypt, sessionKey 682efd18149e39a6); (b) generates a fresh synthetic
-token from the REPLAYED fetch-example DeviceConfig, verifies it round-trips and differs from
-TOKEN1 ONLY in the t1-mandated fields. Prints PASS/FAIL per assertion.
+Self-test (python3.11 device_token_gen.py): NO network, NO captured data. It uses the
+synthetic fixture from replay_template.py, verifies a token round-trips byte-exactly,
+and checks the offline DeviceData/signature builders. Prints PASS/FAIL per assertion.
 
 Consumers: live_validate.py (t4, token-engineer), validator (t5 audit).
 """
@@ -42,12 +41,10 @@ import hashlib
 import hmac
 import json
 import os
-import re
 import time
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 import httpx
@@ -55,8 +52,8 @@ import httpx
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 
-# Local, import-ready foundation (t1 pre-work): REPLAY_FIELDS (TOKEN1's 140-field payload),
-# REPLAY_SESSION, AES_IV, MD5_SECRET, RES_KEY, and byte-exact self-verified helpers.
+# Local foundation: a synthetic REPLAY_FIELDS/REPLAY_SESSION fixture plus the
+# protocol cryptography helpers. The fixture contains no captured account data.
 from .replay_template import (
     AES_IV,
     MD5_SECRET,
@@ -327,11 +324,10 @@ def build_payload(
         session: dict with keys sessionKey/sessionId/serverTs/ip (from
             decrypt_device_config — HC1) plus optional initTime/tC/region.
             REPLAY_SESSION (replay_template) is a valid input for a verbatim replay.
-        base: optional 140-field template (defaults to REPLAY_FIELDS = TOKEN1 decrypt).
+        base: optional 140-field template (defaults to the synthetic REPLAY_FIELDS fixture).
         now_ms: token-generation wall-clock ms (defaults to time.time()*1000).
-        entry94_jitter_ms: log entry-94's offset over entry-93 (live evidence: 9–15 ms,
-            rolled fresh per mint — T1 +15, T2 +9). Defaults to the template's observed
-            delta, which makes same-session replay at TOKEN1's mint time byte-exact.
+        entry94_jitter_ms: log entry-94's offset over entry-93 (synthetic fixture default:
+            9-15 ms, rolled fresh per mint). Defaults to the fixture's observed delta.
 
     Refresh rules (analysis_fields.md §5):
       per-session — 72 = initTime (4–7 s before serverTs, HC2); 42 = ip; 87 = serverTs;
@@ -619,28 +615,17 @@ def mint_tokens_from_session(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 6. Self-test (NO network) — live-token re-verification + synthetic replay proof
+# 6. Self-test (NO network, NO captured data) — synthetic replay proof
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _live_captures_path() -> Path:
-    """Locate live_captures.md.
-
-    The capture file lives in .assets/resources/; older revisions of these
-    scripts kept it next to them, so both locations are probed.
-    """
-    here = Path(__file__).resolve().parent
-    for cand in (here / "live_captures.md", here.parent / "resources" / "live_captures.md"):
-        if cand.exists():
-            return cand
-    return here / "live_captures.md"
-
-_LIVE_CAPTURES = _live_captures_path()
-
 
 def _selftest() -> int:
-    print("device_token_gen.py self-test (python "
-          f"{__import__('sys').version.split()[0]}) — no network")
+    """Offline check of the synthetic fixture; no captured data or network."""
+    print(
+        "device_token_gen.py self-test (python "
+        f"{__import__('sys').version.split()[0]}) - synthetic, no network"
+    )
     print("=" * 72)
     failures = 0
 
@@ -650,86 +635,63 @@ def _selftest() -> int:
         if not cond:
             failures += 1
 
-    src = _LIVE_CAPTURES.read_text(encoding="utf-8")
-    tok1 = re.search(r"### TOKEN1\s*\n+```\n(.*?)\n```", src, re.S).group(1).strip()
-    tok2 = re.search(r"### TOKEN2\s*\n+```\n(.*?)\n```", src, re.S).group(1).strip()
-    dc_blob = re.search(r'"DeviceConfig":\s*"([^"]+)"', src).group(1)
-
-    # ── (a) both live tokens: end-to-end md5 + AES re-verification ──
-    sess = decrypt_device_config(dc_blob)
-    check("decrypt_device_config(fetch-example blob) → sessionKey 682efd18149e39a6",
-          sess["sessionKey"] == "682efd18149e39a6")
-    check("decrypt_device_config → sessionId/serverTs/ip match live_captures.md §3",
-          sess["sessionId"] == "3795d28242a11619bc25f786f84e53d4-h-1788007723938-9472a56a25dc49bc8d669b22c6db0142"
-          and sess["serverTs"] == "1788007723939" and sess["ip"] == "106.219.217.208")
-
-    for name, tok in (("TOKEN1", tok1), ("TOKEN2", tok2)):
-        v = verify_token(tok, sess["sessionKey"])
-        check(f"{name}: md5 verifies with 'daye,raolewoba!'", v["md5_ok"])
-        check(f"{name}: w decrypts (AES-128-CBC, sessionKey) → 140 fields",
-              len(v["fields"]) == N_FIELDS)
-        check(f"{name}: Q == sessionId (HC1)", v["Q"] == sess["sessionId"])
-
-    # field-diff regression: TOKEN1 ↔ TOKEN2 differ only in 43 + 74 (t1 §1)
-    v1 = verify_token(tok1, sess["sessionKey"])
-    v2 = verify_token(tok2, sess["sessionKey"])
-    diffs = [i for i in range(N_FIELDS) if v1["fields"][i] != v2["fields"][i]]
-    check("live TOKEN1↔TOKEN2 payload diff == {43, 74} (t1 refresh signature)", diffs == [43, 74])
-
-    # ── (b) fresh synthetic token from the REPLAYED session ──
-    # Same DeviceConfig (session A) but a NEW token-mint time → only t1's per-token
-    # fields (74 + field-43 entries 93/94) may differ from TOKEN1.
     now_ms = int(time.time() * 1000)
     payload = build_payload(REPLAY_SESSION, now_ms=now_ms)
-    token = generate_device_token(REPLAY_SESSION, gather_cost_ms=int(REPLAY_SESSION["tC"]),
-                                  payload=payload)
+    token = generate_device_token(
+        REPLAY_SESSION,
+        gather_cost_ms=int(REPLAY_SESSION["tC"]),
+        payload=payload,
+    )
+    result = verify_token(token, REPLAY_SESSION["sessionKey"])
+    check("synthetic token: md5 verifies (self-consistent)", result["md5_ok"])
+    check("synthetic token: decrypted fields reproduce the payload", result["fields"] == payload)
+    check("synthetic token: Q == sessionId (HC1)", result["Q"] == REPLAY_SESSION["sessionId"])
+    check("synthetic token: tC == session tC (HC3)", result["tC"] == REPLAY_SESSION["tC"])
+    check(
+        "synthetic token: re-encrypt(payload) == w (AES round-trip)",
+        encrypt_payload(payload, REPLAY_SESSION["sessionKey"]) == result["w"],
+    )
 
-    rt = verify_token(token, REPLAY_SESSION["sessionKey"])
-    check("synthetic token: md5 verifies (self-consistent)", rt["md5_ok"])
-    check("synthetic token: decrypting own output reproduces the payload",
-          rt["fields"] == payload)
-
-    # round-trip byte-exactness: re-encrypt(verify-token payload) == token's w
-    check("synthetic token: re-encrypt(payload) == w (AES round-trip)",
-          encrypt_payload(payload, REPLAY_SESSION["sessionKey"]) == rt["w"])
-
-    # field-diff vs TOKEN1: session-static fields must be untouched; ONLY the per-token
-    # refresh points (74 + field-43 entries 93/94) may differ.
-    diff_idx = [i for i in range(N_FIELDS) if payload[i] != v1["fields"][i]]
-    check("synthetic payload differs from TOKEN1 only in field 43 and 74",
-          set(diff_idx) <= {43, 74})
-    e93_new = payload[43].split("|")[-2]
-    e93_old = v1["fields"][43].split("|")[-2]
-    check(f"field-43 entry-93 refreshed ({e93_old} → {e93_new}) per t1 rule 93 == f74−f72",
-          e93_new != e93_old
-          and int(e93_new.split('-')[1]) == int(payload[74]) - int(payload[72]))
-    check("synthetic token tC == session tC (HC3, per-session constant)",
-          rt["tC"] == REPLAY_SESSION["tC"])
-    check("synthetic token Q == sessionId (HC1)", rt["Q"] == REPLAY_SESSION["sessionId"])
-
-    # generate_device_token default path (payload=None → build_payload internally)
     token_default = generate_device_token(REPLAY_SESSION, REPLAY_SESSION["tC"])
-    rt_default = verify_token(token_default, REPLAY_SESSION["sessionKey"])
-    check("generate_device_token(default payload) round-trips + md5", rt_default["md5_ok"])
+    result_default = verify_token(token_default, REPLAY_SESSION["sessionKey"])
+    check("generate_device_token(default payload) round-trips", result_default["md5_ok"])
 
-    # ── signing sanity (offline): the InitCaptchaV3 param builder is wired correctly ──
     params = generate_init_params(
         os.environ.get("FP_ALIYUN_CAPTCHA_ACCESS_KEY", ""),
         "test-secret",
         LIVE_SCENE_ID,
     )
-    check("generate_init_params produces the full signed param set",
-          all(k in params for k in ("AccessKeyId", "Action", "SceneId", "DeviceData",
-                                    "Signature", "SignatureNonce", "Timestamp"))
-          and params["Action"] == "InitCaptchaV3")
-    # DeviceData is deterministic for fixed scene/prefix/region/appKey (AES-CBC fixed IV)
+    check(
+        "generate_init_params produces the full signed param set",
+        all(
+            key in params
+            for key in (
+                "AccessKeyId",
+                "Action",
+                "SceneId",
+                "DeviceData",
+                "Signature",
+                "SignatureNonce",
+                "Timestamp",
+            )
+        )
+        and params["Action"] == "InitCaptchaV3",
+    )
     from . import generate_device_data as gdd
-    check("DeviceData param == byte-exact live-capture DeviceData (t2 §2a)",
-          params["DeviceData"] == gdd.generate_device_data(LIVE_SCENE_ID, LIVE_PREFIX,
-                                                           LIVE_REGION, app_key=LIVE_APP_KEY))
-    check("Signature is deterministic and verifiable",
-          generate_signature({k: v for k, v in params.items() if k != "Signature"},
-                             "test-secret") == params["Signature"])
+
+    check(
+        "DeviceData param is reproducible from the local generator",
+        params["DeviceData"]
+        == gdd.generate_device_data(LIVE_SCENE_ID, LIVE_PREFIX, LIVE_REGION, app_key=LIVE_APP_KEY),
+    )
+    check(
+        "Signature is deterministic and verifiable",
+        generate_signature(
+            {key: value for key, value in params.items() if key != "Signature"},
+            "test-secret",
+        )
+        == params["Signature"],
+    )
 
     print("=" * 72)
     if failures:
