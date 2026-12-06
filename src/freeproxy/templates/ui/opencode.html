@@ -53,8 +53,13 @@
       </div>
       <div class="callout callout--warn" role="note">
         <span class="callout__icon">{{ icon("key", 18) }}</span>
+        {% if config.anonymous_mode %}
+        <p><strong>Ключа в конфиге нет.</strong> Анонимный режим включён: задайте
+          <code>FREEPROXY_API_KEY</code> любым непустым значением перед запуском OpenCode.</p>
+        {% else %}
         <p><strong>Ключа в конфиге нет.</strong> Задайте <code>FREEPROXY_API_KEY</code>
           перед запуском OpenCode — значением client key, а не admin key.</p>
+        {% endif %}
       </div>
       <div class="keyline">
         <span class="keyline__label">Запуск</span>
@@ -93,7 +98,9 @@
           <span class="steps__num">2</span>
           <div><strong>Экспортируйте ключ</strong>
             <div class="command"><code>FREEPROXY_API_KEY=…</code></div>
+            {% if config.anonymous_mode %}
             <p class="field__hint">Для анонимного режима подойдёт любое непустое значение.</p>
+            {% endif %}
           </div>
         </li>
         <li>

@@ -11,7 +11,9 @@
         <path d="M8.5 12h7M12 8.5v7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
       </svg>
     </span>
-    <span class="badge badge--ok badge--plain">{{ icon("shield", 13) }} Локальный доступ</span>
+    <span class="badge badge--ok badge--plain">
+      {{ icon("shield", 13) }}{% if admin_key_required %} Защищённый доступ{% else %} Локальный доступ{% endif %}
+    </span>
   </div>
 
   <h1 id="login-title">Вход в консоль</h1>
@@ -22,8 +24,8 @@
 
   {% if admin_key_required %}
   <p class="login-card__hint">
-    Ключ задан переменной <code>FP_ADMIN_API_KEY</code> и проверяется только на сервере.
-    В браузере он не сохраняется.
+    Ключ задаётся переменной <code>FP_ADMIN_API_KEY</code> и проверяется только на сервере.
+    Браузер его не сохраняет.
   </p>
 
   <noscript>
@@ -64,8 +66,9 @@
   <div class="login-card__security">
     {{ icon("shield", 17) }}
     <p>
-      Ключ хранится только в памяти сервера. Cookie сессии — <code>HttpOnly</code> и
-      <code>SameSite=Lax</code>; вводимое значение не отображается и не логируется.
+      Введённый ключ проверяется на сервере и не сохраняется в браузере или логах.
+      Сам <code>FP_ADMIN_API_KEY</code> задаётся в переменных окружения, а не в памяти UI.
+      Cookie сессии — <code>HttpOnly</code> и <code>SameSite=Lax</code>.
     </p>
   </div>
   {% else %}

@@ -50,21 +50,35 @@
       </nav>
 
       <div class="topbar__side">
+        {% if admin_key_required %}
+        <span class="badge badge--ok badge--plain topbar__mode">
+          {{ icon("shield", 13) }} Защищённый доступ
+        </span>
+        {% else %}
         <span class="badge badge--ok badge--plain topbar__mode">
           {{ icon("shield", 13) }} Локальный доступ
         </span>
+        {% endif %}
+        {% if admin_key_required %}
         <form method="post" action="/ui/logout" class="logout-form" data-logout-form>
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button type="submit" class="button button--ghost button--sm">
             {{ icon("logout", 16) }}<span>Выйти</span>
           </button>
         </form>
+        {% endif %}
       </div>
       {% else %}
       <div class="topbar__side">
+        {% if admin_key_required %}
+        <span class="badge badge--ok badge--plain">
+          {{ icon("shield", 13) }} Защищённый доступ
+        </span>
+        {% else %}
         <span class="badge badge--ok badge--plain">
           {{ icon("shield", 13) }} Локальный доступ
         </span>
+        {% endif %}
       </div>
       {% endif %}
     </div>
