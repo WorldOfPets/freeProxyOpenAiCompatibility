@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,7 @@ from freeproxy.native.arena import (
     BASE_URL,
     CREATE_EVALUATION_PATH,
     DEFAULT_MODEL,
+    MAX_SSE_LINE_CHARS,
     MODELS,
     ArenaBrowserCompletion,
     ArenaBrowserTransport,
@@ -39,6 +41,7 @@ from .test_native_qwen_cleanup import (
     FakeBrowser,
     FakeChromium,
     FakeContext,
+    FakePage,
     HangingClose,
     install_playwright,
 )
@@ -1549,3 +1552,58 @@ async def test_arena_emit_bounds_full_queue():
     assert "overflow" in overflow["error"]
     with pytest.raises(asyncio.QueueEmpty):
         queue.get_nowait()
+
+
+@pytest.mark.asyncio
+async def test_arena_persistent_goto_uses_first_response_timeout(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    entered = asyncio.Event()
+
+    async def hanging_goto(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    page = FakePage(goto_handler=hanging_goto)
+    chromium = FakeChromium()
+    chromium.persistent_context = FakeContext(FakeBrowser(), pages=[page])
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(
+        _store(tmp_path),
+        timeout_ms=600_000,
+        first_response_timeout_ms=20,
+        profile_dir=profile,
+    )
+
+    task = asyncio.create_task(transport._ensure_started())
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    assert page.goto_kwargs[0]["timeout"] == 20.0
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await transport.aclose()
+
+    assert chromium.launch_count == 0
+
+
+def test_arena_js_rejects_oversized_line_before_emit():
+    source = inspect.getsource(ArenaBrowserTransport._read_stream)
+    guard = source.index("if (index > 1000000)")
+    emit = source.index("emit({line});")
+    assert guard < emit
+
+
+@pytest.mark.asyncio
+async def test_arena_emit_rejects_oversized_line():
+    transport = object.__new__(ArenaBrowserTransport)
+    transport._queue = asyncio.Queue(maxsize=2)
+    transport._active_id = "req"
+    queue = transport._queue
+
+    await transport._emit({"id": "req", "line": "x" * (MAX_SSE_LINE_CHARS + 1)})
+
+    assert transport._queue is None
+    overflow = queue.get_nowait()
+    assert overflow["done"] is True
+    assert "too large" in overflow["error"]

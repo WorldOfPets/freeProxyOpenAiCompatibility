@@ -124,6 +124,8 @@ async def iter_sse_lines(
     """Yield SSE lines while bounding the internal line buffer."""
     buffer = b""
     async for chunk in response.aiter_bytes():
+        if b"\n" not in chunk and len(buffer) + len(chunk) > limit:
+            raise NativeError(502, "Upstream SSE line is too large", "upstream_error")
         buffer += chunk
         while b"\n" in buffer:
             raw_line, _, buffer = buffer.partition(b"\n")

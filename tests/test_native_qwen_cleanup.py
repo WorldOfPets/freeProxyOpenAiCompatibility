@@ -26,14 +26,17 @@ class FakePage:
         self,
         *,
         goto_error: BaseException | None = None,
+        goto_handler: Any = None,
         expose_error: BaseException | None = None,
         evaluate_handler: Any = None,
     ) -> None:
         self.closed = False
         self.goto_count = 0
+        self.goto_kwargs: list[dict[str, Any]] = []
         self.exposed: list[str] = []
         self.evaluate_calls: list[tuple[str, Any]] = []
         self._goto_error = goto_error
+        self._goto_handler = goto_handler
         self._expose_error = expose_error
         self._evaluate_handler = evaluate_handler
 
@@ -42,6 +45,9 @@ class FakePage:
 
     async def goto(self, *args: Any, **kwargs: Any) -> None:
         self.goto_count += 1
+        self.goto_kwargs.append(kwargs)
+        if self._goto_handler is not None:
+            await self._goto_handler(*args, **kwargs)
         if self._goto_error is not None:
             raise self._goto_error
 
@@ -1063,3 +1069,36 @@ async def test_qwen_queued_request_never_reuses_stalled_page(tmp_path, monkeypat
     await second.aclose()
     await first.aclose()
     await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_persistent_goto_uses_first_response_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr("freeproxy.native.qwen.FIRST_RESPONSE_TIMEOUT_SECONDS", 0.02)
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    entered = asyncio.Event()
+
+    async def hanging_goto(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    page = FakePage(goto_handler=hanging_goto)
+    chromium = FakeChromium()
+    chromium.persistent_context = FakeContext(FakeBrowser(), pages=[page])
+    install_playwright(monkeypatch, chromium)
+    transport = QwenBrowserTransport(
+        tmp_path / "tokens.json",
+        timeout_ms=600_000,
+        profile_dir=profile,
+    )
+
+    task = asyncio.create_task(transport._ensure_started())
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    assert page.goto_kwargs[0]["timeout"] == 20.0
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await transport.aclose()
+
+    assert chromium.launch_count == 0

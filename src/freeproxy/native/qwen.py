@@ -69,6 +69,7 @@ FIRST_RESPONSE_TIMEOUT_SECONDS = 90.0
 # Default idle window for QwenBrowserCompletion (overridden by open_completion
 # with the provider timeout: the idle timeout is per-event, never per-stream).
 DEFAULT_STREAM_IDLE_SECONDS = 60.0
+MAX_SSE_LINE_CHARS = 1_000_000
 # A manual verification must take over the persistent profile; a request stuck
 # in page.evaluate must not block that hand-off forever.
 PROFILE_RELEASE_TIMEOUT_SECONDS = 10.0
@@ -824,6 +825,20 @@ class QwenBrowserTransport:
             return
         if payload.get("id") != self._active_id:
             return
+        line = payload.get("line")
+        if isinstance(line, str) and len(line) > MAX_SSE_LINE_CHARS:
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(
+                    {
+                        "id": self._active_id,
+                        "done": True,
+                        "error": "Qwen SSE line too large",
+                    }
+                )
+            self._queue = None
+            return
         try:
             queue.put_nowait(payload)
         except asyncio.QueueFull:
@@ -1036,7 +1051,7 @@ class QwenBrowserTransport:
                         await page.goto(
                             BASE_URL + "/",
                             wait_until="domcontentloaded",
-                            timeout=self.timeout_ms,
+                            timeout=self._first_response_timeout_seconds * 1000,
                         )
                         await page.expose_function("__fp_qwen_emit", self._emit)
                         self._page = page
@@ -1553,6 +1568,7 @@ class QwenBrowserTransport:
                         buffer += decoder.decode(value, {stream: true});
                         let index;
                         while ((index = buffer.indexOf('\\n')) >= 0) {
+                            if (index > 1000000) throw new Error('SSE line too large');
                             let line = buffer.slice(0, index);
                             buffer = buffer.slice(index + 1);
                             if (line.endsWith('\\r')) line = line.slice(0, -1);

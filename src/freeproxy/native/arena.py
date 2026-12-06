@@ -68,6 +68,7 @@ PROFILE_RELEASE_TIMEOUT_SECONDS = 10.0
 # Per-event idle timeout, independent of FP_AUTH_TIMEOUT_SECONDS: a silent
 # stream should fail before the browser session itself times out.
 ARENA_IDLE_TIMEOUT_SECONDS = 90.0
+MAX_SSE_LINE_CHARS = 1_000_000
 MAX_PROMPT_CHARS = 80_000
 DEFAULT_MODEL = "gemini-3.8-flash-high"
 USER_AGENT = (
@@ -563,6 +564,20 @@ class ArenaBrowserTransport:
             return
         if payload.get("id") != self._active_id:
             return
+        line = payload.get("line")
+        if isinstance(line, str) and len(line) > MAX_SSE_LINE_CHARS:
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(
+                    {
+                        "id": self._active_id,
+                        "done": True,
+                        "error": "Arena SSE line too large",
+                    }
+                )
+            self._queue = None
+            return
         try:
             queue.put_nowait(payload)
         except asyncio.QueueFull:
@@ -741,7 +756,7 @@ class ArenaBrowserTransport:
                         await page.goto(
                             DIRECT_URL,
                             wait_until="domcontentloaded",
-                            timeout=self.timeout_ms,
+                            timeout=self._first_response_timeout_seconds * 1000,
                         )
                         await page.expose_function("__fp_arena_emit", self._emit)
                         self._page = page
@@ -1048,6 +1063,7 @@ class ArenaBrowserTransport:
                         buffer += decoder.decode(value, {stream: true});
                         let index;
                         while ((index = buffer.indexOf('\\n')) >= 0) {
+                            if (index > 1000000) throw new Error('SSE line too large');
                             let line = buffer.slice(0, index);
                             buffer = buffer.slice(index + 1);
                             if (line.endsWith('\\r')) line = line.slice(0, -1);
