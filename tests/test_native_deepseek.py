@@ -8,6 +8,7 @@ import pytest
 
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig
+from freeproxy.native.common import NativeError
 from freeproxy.native.deepseek import (
     DeepSeekService,
     DeepSeekStreamParser,
@@ -40,7 +41,12 @@ def _sse(events: list[dict]) -> bytes:
     return body + b"data: [DONE]\n\n"
 
 
-def _upstream_handler(events: list[dict], seen: list[httpx.Request]):
+def _upstream_handler(
+    events: list[dict],
+    seen: list[httpx.Request],
+    *,
+    delete_status: int = 200,
+):
     async def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         path = request.url.path
@@ -49,6 +55,8 @@ def _upstream_handler(events: list[dict], seen: list[httpx.Request]):
                 200,
                 json={"data": {"biz_data": {"chat_session": {"id": "session-1"}}}},
             )
+        if path.endswith("/chat_session/delete"):
+            return httpx.Response(delete_status, json={"code": 0})
         if path.endswith("/create_pow_challenge"):
             return httpx.Response(
                 200,
@@ -78,14 +86,22 @@ def _upstream_handler(events: list[dict], seen: list[httpx.Request]):
     return handler
 
 
-def _non_sse_handler(body: bytes, content_type: str):
+def _non_sse_handler(
+    body: bytes,
+    content_type: str,
+    seen: list[httpx.Request] | None = None,
+):
     async def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
         path = request.url.path
         if path.endswith("/chat_session/create"):
             return httpx.Response(
                 200,
                 json={"data": {"biz_data": {"chat_session": {"id": "session-1"}}}},
             )
+        if path.endswith("/chat_session/delete"):
+            return httpx.Response(200, json={"code": 0})
         if path.endswith("/create_pow_challenge"):
             return httpx.Response(
                 200,
@@ -245,8 +261,145 @@ async def test_native_deepseek_nonstream(tmp_path, monkeypatch):
     assert payload["choices"][0]["message"]["content"] == "hello from native"
     assert payload["choices"][0]["message"]["reasoning_content"] == "thinking..."
     assert payload["choices"][0]["finish_reason"] == "stop"
-    assert len(seen) == 3
+    assert len(seen) == 4
+    assert seen[-1].url.path == "/api/v0/chat_session/delete"
     assert seen[0].headers["authorization"] == "Bearer deepseek-web-token"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_native_deepseek_deletes_chat_session_once(tmp_path, monkeypatch, stream):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    seen: list[httpx.Request] = []
+    events = [
+        {
+            "v": {
+                "response": {
+                    "message_id": "m1",
+                    "fragments": [{"type": "RESPONSE", "content": "hello from native"}],
+                    "finish_reason": "stop",
+                }
+            }
+        }
+    ]
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(_upstream_handler(events, seen)),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 200
+    assert "hello from native" in response.text
+    deletes = [request for request in seen if request.url.path.endswith("/chat_session/delete")]
+    assert len(deletes) == 1
+    assert deletes[0].method == "POST"
+    assert deletes[0].url.path == "/api/v0/chat_session/delete"
+    assert json.loads(deletes[0].content) == {"chat_session_id": "session-1"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_native_deepseek_delete_failure_keeps_completion(tmp_path, monkeypatch, stream):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    seen: list[httpx.Request] = []
+    events = [
+        {
+            "v": {
+                "response": {
+                    "message_id": "m1",
+                    "fragments": [{"type": "RESPONSE", "content": "hello from native"}],
+                    "finish_reason": "stop",
+                }
+            }
+        }
+    ]
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(_upstream_handler(events, seen, delete_status=500)),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    assert response.status_code == 200
+    assert "hello from native" in response.text
+    deletes = [request for request in seen if request.url.path.endswith("/chat_session/delete")]
+    assert len(deletes) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_aclose_deletes_chat_session_once(tmp_path, monkeypatch):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    seen: list[httpx.Request] = []
+    events = [
+        {
+            "v": {
+                "response": {
+                    "message_id": "m1",
+                    "fragments": [{"type": "RESPONSE", "content": "hello from native"}],
+                    "finish_reason": "stop",
+                }
+            }
+        }
+    ]
+    service = DeepSeekService(
+        _store(tmp_path),
+        transport=httpx.MockTransport(_upstream_handler(events, seen)),
+    )
+    completion = await service.open_completion("hi", "deepseek-chat")
+    assert not [r for r in seen if r.url.path.endswith("/chat_session/delete")]
+    await completion.aclose()
+    await completion.aclose()
+    deletes = [request for request in seen if request.url.path.endswith("/chat_session/delete")]
+    assert len(deletes) == 1
+    assert json.loads(deletes[0].content) == {"chat_session_id": "session-1"}
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_open_failure_deletes_chat_session(tmp_path, monkeypatch):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    seen: list[httpx.Request] = []
+    service = DeepSeekService(
+        _store(tmp_path),
+        transport=httpx.MockTransport(
+            _non_sse_handler(b"<html><body>denied</body></html>", "text/html", seen)
+        ),
+    )
+    with pytest.raises(NativeError):
+        await service.open_completion("hi", "deepseek-chat")
+    deletes = [request for request in seen if request.url.path.endswith("/chat_session/delete")]
+    assert len(deletes) == 1
+    assert json.loads(deletes[0].content) == {"chat_session_id": "session-1"}
 
 
 @pytest.mark.asyncio
@@ -743,4 +896,5 @@ async def test_gateway_routes_deepseek_native_in_process(tmp_path, monkeypatch):
     assert response.status_code == 200
     assert response.json()["choices"][0]["message"]["content"] == "native gateway"
     assert response.headers["x-freeproxy-provider"] == "deepseek"
-    assert len(seen) == 3
+    assert len(seen) == 4
+    assert seen[-1].url.path == "/api/v0/chat_session/delete"
