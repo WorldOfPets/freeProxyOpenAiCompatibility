@@ -839,6 +839,18 @@ class ProxyService:
             body=text,
         )
 
+    def _is_non_parkable(self, signal: VerificationSignal) -> bool:
+        """Signals a human browser step cannot solve, so no session is opened.
+
+        An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
+        must never create a PENDING session or a second hold.
+        """
+        return signal.reason is VerificationReason.WAF_IP or signal.action in {
+            VerificationAction.ENV_CONFIG,
+            VerificationAction.WAIT,
+            VerificationAction.NONE,
+        }
+
     def _verification_error(self, session: Any) -> VerificationRequired:
         payload = session.to_dict()
         return VerificationRequired(
@@ -893,11 +905,7 @@ class ProxyService:
         """
         # An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
         # cannot be solved by opening a browser profile: no session is created.
-        if signal.reason is VerificationReason.WAF_IP or signal.action in {
-            VerificationAction.ENV_CONFIG,
-            VerificationAction.WAIT,
-            VerificationAction.NONE,
-        }:
+        if self._is_non_parkable(signal):
             raise self._verification_error_without_session(runtime.id, signal)
 
         parked = self._parked_by_client.get(identity_id, 0)
@@ -1103,6 +1111,12 @@ class ProxyService:
                 retry_after = ProviderHTTP.retry_after_seconds(upstream)
                 repeated = self._verification_signal(runtime, status_code, raw)
                 if repeated is not None:
+                    if self._is_non_parkable(repeated):
+                        # A solved captcha that exposes an IP-level block or an
+                        # env-only/wait signal must not open a second session or
+                        # hold; the surrounding handler releases the slots.
+                        runtime.clear_verification()
+                        raise self._verification_error_without_session(runtime.id, repeated)
                     session = await self.verification.request(
                         provider=runtime.id,
                         signal=repeated,
