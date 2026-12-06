@@ -1,0 +1,813 @@
+"""Security, routing and rendering tests for the local ``/ui`` console."""
+
+from __future__ import annotations
+
+import importlib.resources
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from asgi_lifespan import LifespanManager
+
+from freeproxy.auth.paths import AuthPaths
+from freeproxy.auth.store import TokenStore
+from freeproxy.logging import LogBuffer, LogBufferHandler
+from freeproxy.main import create_app
+from freeproxy.services import admin_ops
+from freeproxy.ui.security import UISessionStore
+
+from .conftest import gateway, make_config, make_settings
+
+ADMIN_KEY = "admin-key-0123456789abcdef"
+CLIENT_KEY = "test-key-0123456789abcdef"
+CSRF_META = re.compile(r'name="csrf-token" content="([^"]+)"')
+CSRF_INPUT = re.compile(r'name="csrf_token" value="([^"]+)"')
+SESSION_COOKIE = "fp_ui_session"
+
+
+def _meta_csrf(html: str) -> str:
+    match = CSRF_META.search(html)
+    assert match is not None
+    return match.group(1)
+
+
+def _input_csrf(html: str) -> str:
+    match = CSRF_INPUT.search(html)
+    assert match is not None
+    return match.group(1)
+
+
+def _session_from_set_cookie(value: str) -> str:
+    match = re.search(rf"{SESSION_COOKIE}=([^;]+)", value)
+    assert match is not None
+    return match.group(1)
+
+
+async def _login(client: httpx.AsyncClient, admin_key: str = ADMIN_KEY) -> str:
+    page = await client.get("/ui")
+    assert page.status_code == 200
+    response = await client.post(
+        "/ui/login",
+        data={"admin_key": admin_key, "csrf_token": _input_csrf(page.text)},
+    )
+    assert response.status_code == 303
+    dashboard = await client.get("/ui")
+    assert dashboard.status_code == 200
+    return _meta_csrf(dashboard.text)
+
+
+async def _loopback_csrf(client: httpx.AsyncClient) -> str:
+    page = await client.get("/ui")
+    assert page.status_code == 200
+    return _meta_csrf(page.text)
+
+
+@pytest.mark.asyncio
+async def test_admin_key_mode_requires_login_and_does_not_echo_key() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        assert "Ключ администратора" in page.text
+        assert "Обзор" not in page.text
+        assert ADMIN_KEY not in page.text
+        assert CLIENT_KEY not in page.text
+
+        wrong = await client.post(
+            "/ui/login",
+            data={"admin_key": "wrong-key-000000000000", "csrf_token": _input_csrf(page.text)},
+        )
+        assert wrong.status_code == 401
+        assert "Неверный ключ" in wrong.text
+        assert "wrong-key-000000000000" not in wrong.text
+        assert ADMIN_KEY not in wrong.text
+
+        # The failed login did not authenticate the pre-auth session.
+        still_login = await client.get("/ui")
+        assert "Ключ администратора" in still_login.text
+
+        csrf = await _login(client)
+        dashboard = await client.get("/ui")
+        assert dashboard.status_code == 200
+        assert "Обзор" in dashboard.text
+        assert csrf in dashboard.text
+
+
+@pytest.mark.asyncio
+async def test_login_rotates_session_and_old_cookie_is_dead() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        page = await client.get("/ui")
+        old_session = _session_from_set_cookie(page.headers["set-cookie"])
+        login = await client.post(
+            "/ui/login",
+            data={"admin_key": ADMIN_KEY, "csrf_token": _input_csrf(page.text)},
+        )
+        new_session = _session_from_set_cookie(login.headers["set-cookie"])
+        assert new_session and new_session != old_session
+
+        old_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+            cookies={SESSION_COOKIE: old_session},
+        )
+        async with old_client:
+            old_page = await old_client.get("/ui")
+        assert old_page.status_code == 200
+        assert "Ключ администратора" in old_page.text
+
+
+@pytest.mark.asyncio
+async def test_logout_requires_csrf_and_deletes_the_session() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        csrf = await _login(client)
+        blocked = await client.post("/ui/logout")
+        assert blocked.status_code == 403
+        assert "CSRF" in blocked.text
+
+        gone = await client.post("/ui/logout", data={"csrf_token": csrf})
+        assert gone.status_code == 303
+        after = await client.get("/ui")
+        assert "Ключ администратора" in after.text
+
+
+@pytest.mark.asyncio
+async def test_cookie_flags_and_secure_on_https() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    app = create_app(
+        make_settings(),
+        make_config(),
+        http_transport=httpx.MockTransport(handler),
+        start_discovery=False,
+    )
+    async with (
+        LifespanManager(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://127.0.0.1",
+        ) as client,
+    ):
+        page = await client.get("/ui")
+
+    cookie = page.headers["set-cookie"].lower()
+    assert "httponly" in cookie
+    assert "samesite=lax" in cookie
+    assert "path=/ui" in cookie
+    assert "secure" in cookie
+    assert "max-age=28800" in cookie
+
+
+@pytest.mark.asyncio
+async def test_loopback_mode_bootstraps_without_key_and_rejects_forwarding() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        assert "Обзор" in page.text
+        assert page.headers.get("set-cookie")
+
+        forwarded = await client.get("/ui", headers={"X-Forwarded-For": "203.0.113.10"})
+        assert forwarded.status_code == 403
+        forwarded_header = await client.get("/ui", headers={"Forwarded": "for=203.0.113.10"})
+        assert forwarded_header.status_code == 403
+        foreign_host = await client.get("/ui", headers={"Host": "evil.example"})
+        assert foreign_host.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_csrf_origin_and_fetch_site_protection() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        csrf = await _loopback_csrf(client)
+        missing = await client.post("/ui/api/rate-limit", json={"profile": "safe"})
+        assert missing.status_code == 403
+        assert missing.json()["error"]["code"] == "csrf_failed"
+
+        wrong = await client.post(
+            "/ui/api/rate-limit",
+            json={"profile": "safe"},
+            headers={"X-CSRF-Token": "nope"},
+        )
+        assert wrong.status_code == 403
+
+        foreign = await client.post(
+            "/ui/api/rate-limit",
+            json={"profile": "safe"},
+            headers={"X-CSRF-Token": csrf, "Origin": "http://attacker.example"},
+        )
+        assert foreign.status_code == 403
+        assert foreign.json()["error"]["code"] == "origin_rejected"
+
+        cross_site = await client.post(
+            "/ui/api/rate-limit",
+            json={"profile": "safe"},
+            headers={"X-CSRF-Token": csrf, "Sec-Fetch-Site": "cross-site"},
+        )
+        assert cross_site.status_code == 403
+
+        same_origin = await client.post(
+            "/ui/api/rate-limit",
+            json={"profile": "safe"},
+            headers={"X-CSRF-Token": csrf, "Origin": "http://127.0.0.1"},
+        )
+        assert same_origin.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_security_headers_on_ui_and_static_but_not_health() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        for path in ("/ui", "/ui/static/app.css"):
+            response = await client.get(path)
+            assert response.status_code == 200
+            headers = response.headers
+            assert headers["content-security-policy"] == (
+                "default-src 'none'; script-src 'self'; style-src 'self'; "
+                "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+                "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+            )
+            assert headers["x-content-type-options"] == "nosniff"
+            assert headers["referrer-policy"] == "no-referrer"
+            assert headers["x-frame-options"] == "DENY"
+            assert headers["permissions-policy"] == ("camera=(), microphone=(), geolocation=()")
+            assert headers["cross-origin-opener-policy"] == "same-origin"
+            assert headers["cross-origin-resource-policy"] == "same-origin"
+            assert headers["cache-control"] == "no-store"
+
+        for path in ("/health", "/docs"):
+            response = await client.get(path)
+            assert "content-security-policy" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_static_asset_and_traversal() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        asset = await client.get("/ui/static/app.js")
+        assert asset.status_code == 200
+        assert "text/javascript" in asset.headers["content-type"]
+
+        assert (await client.get("/ui/static/missing.js")).status_code == 404
+        assert (await client.get("/ui/static/../app.css")).status_code == 404
+        assert (await client.get("/ui/static/%2e%2e/app.css")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_login_throttle_blocks_after_five_failures() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+        csrf = _input_csrf(page.text)
+        for index in range(5):
+            failed = await client.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={"X-Forwarded-For": f"203.0.113.{index}"},
+            )
+            assert failed.status_code == 401
+        blocked = await client.post(
+            "/ui/login",
+            data={"admin_key": ADMIN_KEY, "csrf_token": csrf},
+        )
+        assert blocked.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_switch_validation_and_state() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(
+        make_settings(admin_api_key="", rate_limit_profile="balanced"),
+        make_config(),
+        handler,
+    ) as (app, client):
+        csrf = await _loopback_csrf(client)
+        switched = await client.post(
+            "/ui/api/rate-limit",
+            json={"profile": "max"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert switched.status_code == 200
+        body = switched.json()
+        assert body["profile"] == "max"
+        assert body["client_limits"]["rpm"] == 0
+        assert body["restart_required"] == []
+
+        overview = await client.get("/ui/api/overview")
+        assert overview.json()["rate_limit"]["profile"] == "max"
+
+        invalid = await client.post(
+            "/ui/api/rate-limit",
+            json={"profile": "turbo"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert invalid.status_code == 422
+        assert invalid.json()["error"]["code"] == "validation_error"
+
+        app.state.proxy.apply_global_max_concurrency = lambda value: False
+        partial = await client.post(
+            "/ui/api/rate-limit",
+            json={"profile": "safe"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert partial.status_code == 202
+        assert "global_concurrency" in partial.json()["restart_required"]
+
+
+@pytest.mark.asyncio
+async def test_provider_reset_and_unknown_provider() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        csrf = await _loopback_csrf(client)
+        app.state.runtimes["glm"].record_failure(status_code=500)
+        app.state.runtimes["glm"].record_failure(status_code=500)
+        assert app.state.runtimes["glm"].breaker.status()["consecutive_failures"] == 2
+
+        reset = await client.post(
+            "/ui/api/providers/glm/reset",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert reset.status_code == 200
+        assert reset.json()["reset"] == ["breaker", "rpm", "daily"]
+        assert app.state.runtimes["glm"].breaker.status()["consecutive_failures"] == 0
+
+        missing = await client.post(
+            "/ui/api/providers/nope/reset",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert missing.status_code == 404
+        assert missing.json()["error"]["code"] == "provider_not_found"
+
+
+@pytest.mark.asyncio
+async def test_auth_status_and_export_are_sanitized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    token = "store-token-sentinel-000000000000000000"
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+    TokenStore(paths.store).upsert("glm", {"token": token})
+    (paths.browser_dir / "glm").mkdir(parents=True)
+
+    export_path = tmp_path / "exports" / "glm" / "upstream.env"
+    monkeypatch.setattr(
+        admin_ops,
+        "export_all",
+        lambda store, seen_paths: {"glm": [str(export_path)]},
+    )
+
+    settings = make_settings(
+        admin_api_key="",
+        giga_auth_key="giga-auth-sentinel-000000000000",
+        giga_client_id="giga-client-id-sentinel",
+    )
+    async with gateway(settings, make_config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        csrf = await _loopback_csrf(client)
+
+        auth = await client.get("/ui/api/auth")
+        assert auth.status_code == 200
+        body = auth.json()
+        assert body["store"] == "tokens.json"
+        assert str(tmp_path) not in auth.text
+        assert token not in auth.text
+        provider = next(item for item in body["providers"] if item["provider"] == "glm")
+        assert provider["configured"] is True
+        assert provider["profile_present"] is True
+        assert body["giga"]["credentials"] == "SET"
+        assert "giga-auth-sentinel-000000000000" not in auth.text
+        assert "giga-client-id-sentinel" not in auth.text
+
+        exported = await client.post(
+            "/ui/api/auth/export",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert exported.status_code == 200
+        assert exported.json() == {
+            "ok": True,
+            "exported": [{"provider": "glm", "name": "upstream.env"}],
+        }
+        assert str(tmp_path) not in exported.text
+        assert token not in exported.text
+
+
+@pytest.mark.asyncio
+async def test_auth_store_error_is_safe(tmp_path: Path) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    paths = AuthPaths(store=tmp_path / "tokens.json", browser_dir=tmp_path / "browser")
+    paths.store.write_text("{not json", encoding="utf-8")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/auth")
+        assert response.status_code == 200
+        assert response.json()["error"]
+        assert str(tmp_path) not in response.text
+
+
+@pytest.mark.asyncio
+async def test_models_and_opencode_config() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(admin_api_key="", api_keys="client-key-sentinel-000000000000")
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        await _loopback_csrf(client)
+        models = (await client.get("/ui/api/models")).json()
+        assert models["default_alias"] == "auto"
+        assert [item["name"] for item in models["aliases"]] == ["auto", "coding"]
+        assert {item["id"] for item in models["models"]} >= {
+            "auto",
+            "coding",
+            "glm/glm-4.7",
+            "qwen/qwen3.7-max",
+        }
+
+        response = await client.get("/ui/api/opencode-config")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["filename"] == "opencode.jsonc"
+        assert body["base_url"] == "http://127.0.0.1:8080/v1"
+        assert body["models"] == ["auto", "coding"]
+        assert "client-key-sentinel-000000000000" not in response.text
+        assert CLIENT_KEY not in response.text
+
+        without_comments = "\n".join(
+            line for line in body["content"].splitlines() if not line.strip().startswith("//")
+        )
+        parsed = json.loads(without_comments)
+        provider = parsed["providers"]["freeproxy"]
+        assert parsed["model"] == "freeproxy/auto"
+        assert provider["env"] == ["FREEPROXY_API_KEY"]
+        assert provider["settings"]["baseURL"] == "http://127.0.0.1:8080/v1"
+        assert provider["compatibility"]["maxTokensField"] == "max_tokens"
+        assert set(provider["models"]) == {"auto", "coding"}
+        assert "FREEPROXY_API_KEY=local" not in body["content"]
+
+
+@pytest.mark.asyncio
+async def test_opencode_config_mentions_anonymous_placeholder() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(admin_api_key="", api_keys="", allow_anonymous=True)
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        await _loopback_csrf(client)
+        body = (await client.get("/ui/api/opencode-config")).json()
+        assert "FREEPROXY_API_KEY=local" in body["content"]
+        without_comments = "\n".join(
+            line for line in body["content"].splitlines() if not line.strip().startswith("//")
+        )
+        json.loads(without_comments)
+
+
+@pytest.mark.asyncio
+async def test_secrets_never_reach_html_json_or_logs(tmp_path: Path) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client_key = "client-sentinel-0123456789abcdef"
+    admin_key = "admin-sentinel-0123456789abcdef"
+    store_token = "store-sentinel-0123456789abcdef"
+    paths = AuthPaths(store=tmp_path / "tokens.json", browser_dir=tmp_path / "browser")
+    TokenStore(paths.store).upsert("glm", {"token": store_token})
+
+    settings = make_settings(admin_api_key=admin_key, api_keys=client_key)
+    async with gateway(settings, make_config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        csrf = await _login(client, admin_key)
+
+        logger = logging.getLogger("freeproxy.ui-test")
+        logger.warning(
+            "upstream failed: Authorization: Bearer %s token=%s cookie: %s",
+            client_key,
+            store_token,
+            "session-cookie-sentinel",
+        )
+        logger.warning("admin key=%s", admin_key)
+
+        responses: list[str] = []
+        for path in (
+            "/ui",
+            "/ui/providers",
+            "/ui/models",
+            "/ui/auth",
+            "/ui/logs",
+            "/ui/playground",
+            "/ui/opencode",
+            "/ui/api/overview",
+            "/ui/api/providers",
+            "/ui/api/models",
+            "/ui/api/auth",
+            "/ui/api/logs",
+            "/ui/api/opencode-config",
+        ):
+            response = await client.get(path)
+            assert response.status_code == 200, (path, response.text)
+            responses.append(response.text)
+
+        exported = await client.post(
+            "/ui/api/auth/export",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert exported.status_code == 200
+        responses.append(exported.text)
+
+        stream = await client.post(
+            "/ui/api/test-chat",
+            json={"model": "auto", "prompt": "проверка", "max_tokens": 5},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert stream.status_code == 200
+        responses.append(stream.text)
+
+    for sentinel in (client_key, admin_key, store_token, "session-cookie-sentinel"):
+        for body in responses:
+            assert sentinel not in body
+
+
+def test_packaged_templates_and_static_assets() -> None:
+    package = importlib.resources.files("freeproxy")
+    template = package / "templates" / "ui" / "base.html"
+    static = package / "static" / "ui" / "app.css"
+    assert template.is_file()
+    assert static.is_file()
+    text = template.read_text(encoding="utf-8")
+    assert "csrf-token" in text
+    assert "/ui/static/app.js" in text
+
+
+def test_pages_have_no_inline_script_or_style() -> None:
+    template_dir = importlib.resources.files("freeproxy") / "templates" / "ui"
+    for name in (
+        "base.html",
+        "login.html",
+        "dashboard.html",
+        "providers.html",
+        "models.html",
+        "auth.html",
+        "logs.html",
+        "playground.html",
+        "opencode.html",
+        "error.html",
+    ):
+        text = (template_dir / name).read_text(encoding="utf-8")
+        assert "<style" not in text
+        for match in re.finditer(r"<script\b[^>]*>", text):
+            assert "src=" in match.group(0)
+        assert "http://cdn" not in text
+        assert "https://cdn" not in text
+
+
+def test_log_buffer_ring_and_redaction() -> None:
+    buffer = LogBuffer(maxlen=3)
+
+    def record(message: str, level: int = logging.WARNING, **extra: Any) -> logging.LogRecord:
+        item = logging.LogRecord("freeproxy.test", level, __file__, 1, message, (), None)
+        for key, value in extra.items():
+            setattr(item, key, value)
+        return item
+
+    buffer.add(record("one", logging.INFO))
+    buffer.add(
+        record(
+            "Authorization: Bearer abcdefghijklmnop token=supersecret sk-abcdefghijkl",
+            logging.INFO,
+        )
+    )
+    buffer.add(record("three", provider="glm", status_code=429))
+    buffer.add(record("four", level=logging.ERROR, provider="qwen"))
+
+    assert buffer.size == 3
+    entries = buffer.entries(after=0, limit=10)
+    assert [entry["seq"] for entry in entries] == [2, 3, 4]
+    assert "abcdefghijklmnop" not in entries[0]["message"]
+    assert "supersecret" not in entries[0]["message"]
+    assert "sk-abcdefghijkl" not in entries[0]["message"]
+    assert "[redacted]" in entries[0]["message"]
+
+    after = buffer.entries(after=2)
+    assert [entry["seq"] for entry in after] == [3, 4]
+    assert [entry["seq"] for entry in buffer.entries(level="warning")] == [3]
+    assert [entry["seq"] for entry in buffer.entries(provider="qwen")] == [4]
+    assert [entry["seq"] for entry in buffer.entries(after=3, level="error")] == [4]
+
+    exc = record("failed")
+    exc.exc_info = (ValueError, ValueError("boom-secret"), None)
+    entry = buffer.add(exc)
+    assert entry["exception_type"] == "ValueError"
+    rendered = json.dumps(entry)
+    assert "Traceback" not in rendered
+    assert "boom-secret" not in rendered
+    assert buffer.next_after(0) == 5
+
+
+@pytest.mark.asyncio
+async def test_logs_api_filters_and_after() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        buffer = app.state.log_buffer
+        assert buffer is not None
+
+        def record(message: str, level: int, **extra: Any) -> logging.LogRecord:
+            item = logging.LogRecord("freeproxy.test", level, __file__, 1, message, (), None)
+            for key, value in extra.items():
+                setattr(item, key, value)
+            return item
+
+        buffer.add(record("first", logging.INFO, provider="glm"))
+        buffer.add(record("second", logging.WARNING, provider="qwen"))
+        buffer.add(record("third", logging.ERROR, provider="glm"))
+
+        response = await client.get("/ui/api/logs", params={"after": 0, "limit": 2})
+        assert response.status_code == 200
+        body = response.json()
+        assert len(body["entries"]) == 2
+        assert body["next_after"] == body["entries"][-1]["seq"]
+        assert body["buffer_size"] == 3
+
+        warnings = await client.get("/ui/api/logs", params={"level": "warning"})
+        assert [entry["message"] for entry in warnings.json()["entries"]] == ["second"]
+
+        glm = await client.get("/ui/api/logs", params={"provider": "glm", "after": 0})
+        assert [entry["message"] for entry in glm.json()["entries"]] == ["first", "third"]
+
+        tail = await client.get("/ui/api/logs", params={"after": glm.json()["next_after"]})
+        assert tail.json()["entries"] == []
+
+
+@pytest.mark.asyncio
+async def test_api_session_pre_auth_and_after_login() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        no_session = await client.get("/ui/api/session")
+        assert no_session.status_code == 401
+        assert no_session.json()["error"]["code"] == "session_required"
+
+        page = await client.get("/ui")
+        pre = await client.get("/ui/api/session")
+        assert pre.status_code == 200
+        pre_body = pre.json()
+        assert pre_body["authenticated"] is False
+        assert pre_body["admin_key_required"] is True
+        assert pre_body["csrf_token"]
+        assert page.headers.get("set-cookie")
+
+        login = await client.post(
+            "/ui/login",
+            data={
+                "admin_key": ADMIN_KEY,
+                "csrf_token": pre_body["csrf_token"],
+            },
+        )
+        assert login.status_code == 303
+
+        after = await client.get("/ui/api/session")
+        after_body = after.json()
+        assert after_body["authenticated"] is True
+        assert after_body["csrf_token"] != pre_body["csrf_token"]
+
+
+@pytest.mark.asyncio
+async def test_api_session_is_authenticated_in_loopback_mode() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        await client.get("/ui")
+        body = (await client.get("/ui/api/session")).json()
+        assert body["authenticated"] is True
+        assert body["admin_key_required"] is False
+        assert body["csrf_token"]
+
+
+def test_session_store_ttl_cap_and_rotation() -> None:
+    now = [0.0]
+    store = UISessionStore(ttl_seconds=10, max_sessions=2, clock=lambda: now[0])
+
+    first = store.create()
+    second = store.create()
+    assert len(store) == 2
+    third = store.create()
+    assert len(store) == 2
+    assert first.id not in {session.id for session in (second, third)}
+
+    rotated = store.rotate(second.id, authenticated=True)
+    assert rotated.id != second.id
+    assert store.get(second.id) is None
+    assert store.get(rotated.id) is rotated
+    assert rotated.authenticated is True
+
+    now[0] = 11.0
+    assert store.get(rotated.id) is None
+    assert len(store) == 0
+
+
+def test_repeated_create_app_does_not_duplicate_log_handlers() -> None:
+    root = logging.getLogger()
+    config = make_config()
+    create_app(make_settings(), config, start_discovery=False)
+    create_app(make_settings(), config, start_discovery=False)
+
+    buffers = [handler for handler in root.handlers if isinstance(handler, LogBufferHandler)]
+    assert len(buffers) == 1
+
+
+@pytest.mark.asyncio
+async def test_root_advertises_ui() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        response = await client.get("/")
+        assert response.json()["ui"] == "/ui"
+
+
+@pytest.mark.asyncio
+async def test_origin_accepts_tls_proxy_scheme_but_not_foreign_host() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        csrf = await _login(client)
+        proxied = await client.post(
+            "/ui/api/rate-limit",
+            json={"profile": "safe"},
+            headers={
+                "X-CSRF-Token": csrf,
+                "Origin": "https://127.0.0.1",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert proxied.status_code == 200
+
+        foreign = await client.post(
+            "/ui/api/rate-limit",
+            json={"profile": "safe"},
+            headers={
+                "X-CSRF-Token": csrf,
+                "Origin": "https://attacker.example",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert foreign.status_code == 403
+        assert foreign.json()["error"]["code"] == "origin_rejected"
+
+
+@pytest.mark.asyncio
+async def test_secure_cookie_behind_trusted_tls_proxy() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui", headers={"X-Forwarded-Proto": "https"})
+        assert page.status_code == 200
+        assert "secure" in page.headers["set-cookie"].lower()
