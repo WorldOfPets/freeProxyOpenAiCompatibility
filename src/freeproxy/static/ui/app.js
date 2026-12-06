@@ -496,6 +496,145 @@
       });
     }
 
+    function applyMeter(card, kind, used, limit, label) {
+      if (!card) {
+        return;
+      }
+      const value = Number(used) || 0;
+      const max = Number(limit) || 0;
+      const meter = qs(`[data-provider-${kind}-meter]`, card);
+      const text = qs(`[data-provider-${kind}-text]`, card);
+      if (text) {
+        text.textContent = `${value} / ${max || "∞"}`;
+      }
+      if (!meter) {
+        return;
+      }
+      meter.hidden = !max;
+      meter.max = max || 1;
+      meter.value = max ? value : 0;
+      if (max && label) {
+        meter.setAttribute("aria-label", `${label}: ${value} из ${max}`);
+      } else {
+        meter.removeAttribute("aria-label");
+      }
+      meter.classList.remove("meter--warn", "meter--bad");
+      if (max) {
+        const percent = (value / max) * 100;
+        if (percent >= 90) {
+          meter.classList.add("meter--bad");
+        } else if (percent >= 70) {
+          meter.classList.add("meter--warn");
+        }
+      }
+    }
+
+    function applyBreaker(card, breaker) {
+      if (!card) {
+        return;
+      }
+      const state = breaker || {};
+      const badge = qs("[data-provider-breaker]", card);
+      if (badge) {
+        badge.className = state.open ? "badge badge--bad" : "badge badge--ok";
+        badge.textContent = state.open ? "открыт" : "закрыт";
+      }
+      const failures = qs("[data-provider-failures]", card);
+      if (!failures) {
+        return;
+      }
+      failures.replaceChildren(
+        document.createTextNode(`ошибок подряд: ${state.consecutive_failures || 0}`),
+      );
+      if (state.open && state.open_for) {
+        failures.append(document.createTextNode(" "));
+        failures.append(create("span", "muted nowrap", `· ещё ${state.open_for} с`));
+      }
+    }
+
+    function applyProviderStatus(card, provider) {
+      if (!card || !provider) {
+        return;
+      }
+      let state = "healthy";
+      if (!provider.enabled) {
+        state = "disabled";
+      } else if (provider.breaker?.open || !provider.health?.ok) {
+        state = "degraded";
+      }
+      card.dataset.state = state;
+
+      const stateBadge = qs("[data-provider-state-badge]", card);
+      if (stateBadge) {
+        if (state === "healthy") {
+          stateBadge.className = "badge badge--ok";
+          stateBadge.textContent = "здоров";
+        } else if (state === "disabled") {
+          stateBadge.className = "badge badge--plain";
+          stateBadge.textContent = "выключен";
+        } else if (!provider.health?.status_code && !provider.breaker?.open) {
+          stateBadge.className = "badge badge--warn";
+          stateBadge.textContent = "не проверен";
+        } else {
+          stateBadge.className = "badge badge--warn";
+          stateBadge.textContent = "проблема";
+        }
+      }
+
+      const icon = qs(".provider-card__icon", card);
+      if (icon) {
+        icon.className = `provider-card__icon provider-card__icon--${state}`;
+      }
+
+      const health = provider.health || {};
+      const healthMini = qs(".provider-card__metrics .mini", card);
+      if (healthMini) {
+        const healthValue = qs(".mini__value", healthMini);
+        if (healthValue) {
+          healthValue.replaceChildren(
+            document.createTextNode(health.status_code ? String(health.status_code) : "—"),
+          );
+          const latency = Number(health.latency_ms);
+          if (Number.isFinite(latency) && latency > 0) {
+            healthValue.append(document.createTextNode(" "));
+            healthValue.append(create("span", "muted", `· ${Math.round(latency)} мс`));
+          }
+        }
+        const healthNote = qs(".mini__sub", healthMini);
+        if (healthNote) {
+          healthNote.textContent = health.ok
+            ? "отвечает"
+            : health.status_code
+              ? "ошибка health"
+              : "нет данных";
+        }
+      }
+
+      applyBreaker(card, provider.breaker);
+      applyMeter(card, "rpm", provider.rpm?.used, provider.rpm?.limit, `RPM ${provider.name}`);
+      applyMeter(
+        card,
+        "daily",
+        provider.daily?.used,
+        provider.daily?.limit,
+        `Суточная квота ${provider.name}`,
+      );
+    }
+
+    async function refreshProviderCard(providerId, card) {
+      if (!card) {
+        return;
+      }
+      const data = await api("/ui/api/providers");
+      const provider = (data?.providers || []).find((item) => item.id === providerId);
+      if (!provider) {
+        throw new Error("Провайдер не найден в ответе.");
+      }
+      applyProviderStatus(card, provider);
+      updateFilterCounts();
+      applyFilter();
+    }
+
     filters.forEach((button) => {
       button.addEventListener("click", () => {
         activeFilter = button.getAttribute("data-provider-filter") || "all";
@@ -519,52 +658,22 @@
           await api(`/ui/api/providers/${encodeURIComponent(providerId)}/reset`, {
             method: "POST",
           });
-          const breaker = qs("[data-provider-breaker]", card || document);
-          if (breaker) {
-            breaker.className = "badge badge--ok";
-            breaker.textContent = "закрыт";
-          }
-          setText(qs("[data-provider-failures]", card || document), "ошибок подряд: 0");
-
-          const rpmMeter = qs("[data-provider-rpm-meter]", card || document);
-          if (rpmMeter) {
-            const limit = Number(rpmMeter.getAttribute("max")) || 0;
-            rpmMeter.value = 0;
+          // Keep the reset visible even if the follow-up refresh fails.
+          applyBreaker(card, { open: false, consecutive_failures: 0 });
+          try {
+            await refreshProviderCard(providerId, card);
+            setText(status, "Сброшено: breaker, RPM и суточный счётчик.");
+            showToast(`Провайдер ${providerId}: breaker и счётчики сброшены`);
+          } catch (refreshError) {
             setText(
-              qs("[data-provider-rpm-text]", card || document),
-              `0 / ${limit ? formatNumber(limit) : "∞"}`,
+              status,
+              "Сброшено, но карточку не удалось обновить. Обновите страницу.",
+            );
+            showToast(
+              `Breaker сброшен, но свежие данные не загрузились: ${errorMessage(refreshError)}`,
+              "warn",
             );
           }
-          const dailyMeter = qs("[data-provider-daily-meter]", card || document);
-          if (dailyMeter) {
-            const limit = Number(dailyMeter.getAttribute("max")) || 0;
-            dailyMeter.value = 0;
-            setText(
-              qs("[data-provider-daily-text]", card || document),
-              `0 / ${limit ? formatNumber(limit) : "∞"}`,
-            );
-          }
-
-          if (card) {
-            const healthNote = qs(".mini__sub", card);
-            if (card.dataset.state === "degraded" && healthNote?.textContent.includes("отвечает")) {
-              card.dataset.state = "healthy";
-              const stateBadge = qs("[data-provider-state-badge]", card);
-              if (stateBadge) {
-                stateBadge.className = "badge badge--ok";
-                stateBadge.textContent = "здоров";
-              }
-              const icon = qs(".provider-card__icon", card);
-              if (icon) {
-                icon.className = "provider-card__icon provider-card__icon--healthy";
-              }
-              updateFilterCounts();
-            }
-          }
-
-          setText(status, "Сброшено: breaker, RPM и суточный счётчик.");
-          showToast(`Провайдер ${providerId}: breaker и счётчики сброшены`);
-          applyFilter();
         } catch (error) {
           setText(status, "Не удалось сбросить.");
           showToast(errorMessage(error), "bad");
