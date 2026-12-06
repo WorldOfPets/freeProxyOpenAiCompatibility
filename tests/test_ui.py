@@ -564,7 +564,14 @@ async def test_secrets_never_reach_html_json_or_logs(tmp_path: Path) -> None:
         assert stream.status_code == 200
         responses.append(stream.text)
 
-    for sentinel in (client_key, admin_key, store_token, "session-cookie-sentinel"):
+    for sentinel in (
+        client_key,
+        admin_key,
+        store_token,
+        "session-cookie-sentinel",
+        "glm-upstream-key",
+        "deepseek-upstream-key",
+    ):
         for body in responses:
             assert sentinel not in body
 
@@ -811,3 +818,30 @@ async def test_secure_cookie_behind_trusted_tls_proxy() -> None:
         page = await client.get("/ui", headers={"X-Forwarded-Proto": "https"})
         assert page.status_code == 200
         assert "secure" in page.headers["set-cookie"].lower()
+
+
+def test_sanitizers_remove_credentials_and_absolute_paths() -> None:
+    from freeproxy.sanitize import redact_text, safe_path, safe_url
+
+    assert safe_url("http://user:pass@example.test:8080/v1?x=1") == (
+        "http://example.test:8080/v1?x=1"
+    )
+    assert safe_url("not a url") == ""
+    assert safe_path("secrets/tokens.json") == "secrets/tokens.json"
+    assert "/" not in safe_path("/etc/passwd")
+    assert safe_path("/etc/passwd") == "passwd"
+
+    redacted = redact_text(
+        "Authorization: Bearer abcdefghijklmnop cookie: sid token=supersecret "
+        "api_key=another sk-abcdefghijkl admin key=final"
+    )
+    for secret in (
+        "abcdefghijklmnop",
+        "sid",
+        "supersecret",
+        "another",
+        "sk-abcdefghijkl",
+        "final",
+    ):
+        assert secret not in redacted
+    assert "max_tokens=10" in redact_text("max_tokens=10")
