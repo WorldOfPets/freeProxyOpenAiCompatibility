@@ -188,6 +188,23 @@ async def test_strict_models_rejects_unknown_bare_model(auth_headers):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["not-a-real-model", "qwen/not-a-real-model"])
+async def test_strict_models_rejects_unknown_forced_or_prefixed_model(auth_headers, model):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected upstream call: {request.url}")
+
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    headers = {**auth_headers, "X-FreeProxy-Provider": "qwen"}
+    async with gateway(make_settings(strict_models=True), make_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=headers)
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "model_not_found"
+
+
+@pytest.mark.asyncio
 async def test_non_json_upstream_success_is_an_error(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="not json")

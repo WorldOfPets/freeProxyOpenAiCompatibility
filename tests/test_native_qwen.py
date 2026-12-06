@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +11,7 @@ import pytest
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig
 from freeproxy.native.qwen import (
+    MAX_SSE_LINE_CHARS,
     MODEL_ALIASES,
     MODELS,
     QwenBrowserTransport,
@@ -465,3 +468,43 @@ def test_create_qwen_app_ignores_proxy_callbacks_with_injected_transport(tmp_pat
         proxy_failure=lambda index, reason: None,
     )
     assert app.state.profile_controller is injected
+
+
+@pytest.mark.asyncio
+async def test_qwen_emit_bounds_full_queue():
+    transport = object.__new__(QwenBrowserTransport)
+    transport._queue = asyncio.Queue(maxsize=1)
+    transport._active_id = "req"
+    queue = transport._queue
+
+    await transport._emit({"id": "req", "line": "one"})
+    await transport._emit({"id": "req", "line": "two"})
+
+    assert transport._queue is None
+    overflow = queue.get_nowait()
+    assert overflow["done"] is True
+    assert "overflow" in overflow["error"]
+    with pytest.raises(asyncio.QueueEmpty):
+        queue.get_nowait()
+
+
+def test_qwen_js_rejects_oversized_line_before_emit():
+    source = inspect.getsource(QwenBrowserTransport._read_stream)
+    guard = source.index("if (index > 1000000)")
+    emit = source.index("emit({line: line.slice(5)")
+    assert guard < emit
+
+
+@pytest.mark.asyncio
+async def test_qwen_emit_rejects_oversized_line():
+    transport = object.__new__(QwenBrowserTransport)
+    transport._queue = asyncio.Queue(maxsize=2)
+    transport._active_id = "req"
+    queue = transport._queue
+
+    await transport._emit({"id": "req", "line": "x" * (MAX_SSE_LINE_CHARS + 1)})
+
+    assert transport._queue is None
+    overflow = queue.get_nowait()
+    assert overflow["done"] is True
+    assert "too large" in overflow["error"]

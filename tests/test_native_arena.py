@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,7 @@ from freeproxy.native.arena import (
     BASE_URL,
     CREATE_EVALUATION_PATH,
     DEFAULT_MODEL,
+    MAX_SSE_LINE_CHARS,
     MODELS,
     ArenaBrowserCompletion,
     ArenaBrowserTransport,
@@ -39,6 +41,7 @@ from .test_native_qwen_cleanup import (
     FakeBrowser,
     FakeChromium,
     FakeContext,
+    FakePage,
     HangingClose,
     install_playwright,
 )
@@ -1289,6 +1292,97 @@ async def test_arena_auth_and_model_errors_keep_browser(
     await transport.aclose()
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "turnstile",
+        "verify you are human",
+        "attention required!",
+        "cf-mitigated",
+        "challenge-platform",
+        "_____tmd_____",
+        "punish",
+        '{"type":"challenge"}',
+        '{"error":{"code":"waf"}}',
+    ],
+)
+def test_arena_waf_detector_flags_challenge_markers(body):
+    assert arena_module._looks_cloudflare(body) is True
+
+
+def test_arena_waf_detector_ignores_benign_bodies():
+    assert arena_module._looks_cloudflare("hello world") is False
+    assert arena_module._looks_cloudflare("") is False
+    assert arena_module._looks_cloudflare(None) is False
+    assert arena_module._looks_cloudflare("challenge accepted") is False
+    assert arena_module._looks_cloudflare('{"message":"challenge accepted"}') is False
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("text/html", "<html>Just a moment...</html>"),
+        ("application/json", '{"type":"challenge"}'),
+        ("text/html", "<html><title>Attention Required! | Cloudflare</title></html>"),
+        ("text/html", "<html>Verify you are human</html>"),
+        ("text/html", '<script src="/_____tmd_____/punish?x5secdata=1"></script>'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_arena_non_stream_waf_body_requests_verification(
+    tmp_path, monkeypatch, content_type, body
+):
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(
+        evaluate_handler=_arena_page_handler(
+            {"status": 200, "contentType": content_type, "nonStream": body}
+        )
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "model-uuid")
+
+    assert info.value.status_code == 503
+    assert info.value.code == "upstream_waf_blocked"
+    assert info.value.verification_reason == "waf"
+    assert info.value.verification_action == "browser_captcha"
+    # A challenge is not a dead proxy: keep the page for manual verification.
+    assert transport._page is not None
+    await transport.aclose()
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/json", '{"type":"error","message":"model not available"}'),
+        ("text/html", "<html><body>Service temporarily unavailable</body></html>"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_arena_non_stream_benign_body_stays_generic_error(
+    tmp_path, monkeypatch, content_type, body
+):
+    chromium = FakeChromium()
+    chromium.browser_factory = lambda: FakeBrowser(
+        evaluate_handler=_arena_page_handler(
+            {"status": 200, "contentType": content_type, "nonStream": body}
+        )
+    )
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(_store(tmp_path))
+
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "model-uuid")
+
+    assert info.value.status_code == 502
+    assert info.value.code == "upstream_error"
+    assert "non-streaming" in info.value.message
+    assert transport._page is not None
+    await transport.aclose()
+
+
 def _arena_stalling_stream_handler():
     async def handler(script: str, arg: Any) -> Any:
         if "grecaptcha" in script:
@@ -1440,3 +1534,76 @@ async def test_arena_queued_request_never_reuses_stalled_page(tmp_path, monkeypa
     await second.aclose()
     await first.aclose()
     await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_emit_bounds_full_queue():
+    transport = object.__new__(ArenaBrowserTransport)
+    transport._queue = asyncio.Queue(maxsize=1)
+    transport._active_id = "req"
+    queue = transport._queue
+
+    await transport._emit({"id": "req", "line": "one"})
+    await transport._emit({"id": "req", "line": "two"})
+
+    assert transport._queue is None
+    overflow = queue.get_nowait()
+    assert overflow["done"] is True
+    assert "overflow" in overflow["error"]
+    with pytest.raises(asyncio.QueueEmpty):
+        queue.get_nowait()
+
+
+@pytest.mark.asyncio
+async def test_arena_persistent_goto_uses_first_response_timeout(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    entered = asyncio.Event()
+
+    async def hanging_goto(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    page = FakePage(goto_handler=hanging_goto)
+    chromium = FakeChromium()
+    chromium.persistent_context = FakeContext(FakeBrowser(), pages=[page])
+    install_playwright(monkeypatch, chromium)
+    transport = ArenaBrowserTransport(
+        _store(tmp_path),
+        timeout_ms=600_000,
+        first_response_timeout_ms=20,
+        profile_dir=profile,
+    )
+
+    task = asyncio.create_task(transport._ensure_started())
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    assert page.goto_kwargs[0]["timeout"] == 20.0
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await transport.aclose()
+
+    assert chromium.launch_count == 0
+
+
+def test_arena_js_rejects_oversized_line_before_emit():
+    source = inspect.getsource(ArenaBrowserTransport._read_stream)
+    guard = source.index("if (index > 1000000)")
+    emit = source.index("emit({line});")
+    assert guard < emit
+
+
+@pytest.mark.asyncio
+async def test_arena_emit_rejects_oversized_line():
+    transport = object.__new__(ArenaBrowserTransport)
+    transport._queue = asyncio.Queue(maxsize=2)
+    transport._active_id = "req"
+    queue = transport._queue
+
+    await transport._emit({"id": "req", "line": "x" * (MAX_SSE_LINE_CHARS + 1)})
+
+    assert transport._queue is None
+    overflow = queue.get_nowait()
+    assert overflow["done"] is True
+    assert "too large" in overflow["error"]

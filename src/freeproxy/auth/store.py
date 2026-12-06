@@ -221,6 +221,9 @@ class TokenStore:
                 result[provider] = {"configured": False}
                 continue
             token = str(value.get("token") or "")
+            if provider == "glm" and not token:
+                # Legacy GLM captures kept the session as ``zai_token``.
+                token = str(value.get("zai_token") or "")
             if provider == "arena":
                 # Arena validity is defined by cookies; the JWT (when present)
                 # is legacy state and must not gate the session.

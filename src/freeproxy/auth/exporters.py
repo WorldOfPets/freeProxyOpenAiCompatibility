@@ -24,6 +24,22 @@ def _write_json(path: Path, payload: Any) -> None:
     )
 
 
+def _backup_unreadable(path: Path) -> Path:
+    """Preserve a malformed existing export before replacing it.
+
+    Delegates to the shared symlink-safe backup helper: an occupied
+    ``.bak-*`` path (including a dangling symlink) is skipped via ``lexists``,
+    the backup is created with ``O_EXCL|O_NOFOLLOW``, and a symlink source is
+    backed up as a link instead of following it.
+    """
+    from ..setup.backup import backup_file
+
+    backup = backup_file(path)
+    if backup is None:
+        raise FileNotFoundError(path)
+    return backup
+
+
 def export_deepseek(data: dict[str, Any], paths: AuthPaths) -> Path:
     target = _repo_or_export(paths, "deepseek", paths.deepseek_repo) / "deepseek-auth.json"
     cookies = data.get("cookies") or []
@@ -58,12 +74,17 @@ def export_qwen(data: dict[str, Any], paths: AuthPaths) -> list[Path]:
     tokens_path = session / "tokens.json"
     existing: list[dict[str, Any]] = []
     if tokens_path.is_file():
+        malformed = False
         try:
             loaded = json.loads(tokens_path.read_text(encoding="utf-8"))
             if isinstance(loaded, list):
                 existing = [item for item in loaded if isinstance(item, dict)]
-        except (OSError, json.JSONDecodeError):
-            existing = []
+            else:
+                malformed = True
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            malformed = True
+        if malformed:
+            _backup_unreadable(tokens_path)
 
     account = next((item for item in existing if item.get("token") == token), None)
     if account is None:
@@ -121,7 +142,13 @@ def write_upstream_env(data: dict[str, Any], paths: AuthPaths) -> Path | None:
 
 def export_provider(store: TokenStore, paths: AuthPaths, provider: str) -> list[Path]:
     data = store.provider(provider)
-    if not data or not data.get("token"):
+    if not data:
+        return []
+    token = str(data.get("token") or "")
+    if provider == "glm" and not token:
+        # Older GLM captures stored the session as ZAI_TOKEN.
+        token = str(data.get("zai_token") or "")
+    if not token:
         return []
     expires_at = data.get("expires_at")
     if isinstance(expires_at, (int, float)) and int(expires_at) <= int(time.time()):
@@ -131,7 +158,7 @@ def export_provider(store: TokenStore, paths: AuthPaths, provider: str) -> list[
     if provider == "qwen":
         return export_qwen(data, paths)
     if provider == "glm":
-        path = write_upstream_env(data, paths)
+        path = write_upstream_env({**data, "token": token}, paths)
         return [path] if path else []
     return []
 

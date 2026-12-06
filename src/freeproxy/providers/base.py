@@ -142,6 +142,7 @@ class ProviderRuntime:
         self._slots_held = 0
         self._queued_requests = 0
         self._discovered_models: set[str] = set()
+        self._models_discovered = False
         self._health_checked_at = 0.0
         self._health = HealthResult(ok=False, status_code=None, latency_ms=0, detail="not checked")
         self._health_lock = asyncio.Lock()
@@ -166,7 +167,7 @@ class ProviderRuntime:
         A successful discovery is authoritative; the configured list is only a
         fallback while discovery has never produced a result.
         """
-        if self._discovered_models:
+        if self._models_discovered:
             return sorted(self._discovered_models)
         return sorted(set(self.config.models))
 
@@ -355,9 +356,11 @@ class ProviderRuntime:
                 extra={"provider": self.id, "route": type(exc).__name__},
             )
             return []
-        if models:
-            self._discovered_models = set(models)
-            self._last_discovery_error = ""
+        # A successful empty result is authoritative: publish no advertised
+        # models instead of silently falling back to stale config entries.
+        self._models_discovered = True
+        self._discovered_models = set(models)
+        self._last_discovery_error = ""
         return models
 
     async def check_health(self, *, force: bool = False) -> HealthResult:

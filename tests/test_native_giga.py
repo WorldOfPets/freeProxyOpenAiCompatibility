@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from freeproxy.config import ProviderConfig, ProxyConfig
 from freeproxy.main import _giga_provider_config
-from freeproxy.native.common import NativeError
+from freeproxy.native.common import MAX_SSE_LINE_BYTES, NativeError
 from freeproxy.native.giga import (
     DEFAULT_TOKEN_URL,
     GIGA_MODELS,
@@ -433,6 +433,51 @@ async def test_giga_sse_passthrough_and_stream_closed():
 
 
 @pytest.mark.asyncio
+async def test_giga_stream_oversize_emits_error_event():
+    stream = RecordingStream(
+        [
+            b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n',
+            b"x" * (MAX_SSE_LINE_BYTES + 1),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/oauth"):
+            return _oauth()
+        return httpx.Response(
+            200,
+            stream=stream,
+            headers={"content-type": "text/event-stream"},
+        )
+
+    service = GigaService(
+        auth_key="auth-key",
+        transport=httpx.MockTransport(handler),
+        token_transport=httpx.MockTransport(handler),
+        clock=lambda: 1000.0,
+        timeout_seconds=5,
+    )
+    try:
+        completion = await service.open_stream(
+            {
+                "model": "GigaChat-3-Ultra",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            }
+        )
+        generator = service.stream_chat(completion)
+        first = await anext(generator)
+        assert b'"content":"a"' in first
+        rest = [chunk async for chunk in generator]
+    finally:
+        await service.aclose()
+
+    body = b"".join([first, *rest])
+    assert b"upstream_error" in body
+    assert body.endswith(b"data: [DONE]\n\n")
+
+
+@pytest.mark.asyncio
 async def test_giga_stream_disconnect_closes_upstream():
     stream = RecordingStream([b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'] * 4)
 
@@ -524,13 +569,17 @@ async def test_giga_unconfigured_health_and_chat():
     assert response.json()["error"]["code"] == "provider_not_configured"
 
 
-def test_resolve_giga_verify_variants(tmp_path: Path) -> None:
+def test_resolve_giga_verify_variants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert resolve_giga_verify(False, None) == (False, None)
     assert resolve_giga_verify(True, None) == (True, None)
 
     ca_bundle = tmp_path / "giga-ca.pem"
     ca_bundle.write_text("test bundle")
     assert resolve_giga_verify(True, ca_bundle) == (str(ca_bundle), None)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert resolve_giga_verify(True, Path("~/giga-ca.pem")) == (str(ca_bundle), None)
 
     missing = tmp_path / "missing-ca.pem"
     verify, error = resolve_giga_verify(True, missing)

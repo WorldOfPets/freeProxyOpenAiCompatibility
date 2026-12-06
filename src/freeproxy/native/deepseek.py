@@ -21,6 +21,7 @@ from ..retry import parse_retry_after
 from .common import (
     NativeError,
     clean_inline_message,
+    iter_sse_lines,
     looks_like_tool_markup,
     native_error_body,
     parse_tool_call,
@@ -32,6 +33,8 @@ logger = logging.getLogger("freeproxy.native.deepseek")
 
 BASE_URL = "https://chat.deepseek.com"
 COMPLETION_PATH = "/api/v0/chat/completion"
+SESSION_DELETE_PATH = "/api/v0/chat_session/delete"
+SESSION_DELETE_TIMEOUT_SECONDS = 3.0
 MAX_PROMPT_CHARS = 80_000
 TOOL_CALL_FORMAT = '{"tool_call":{"name":"<function_name>","arguments":{...}}}'
 
@@ -61,6 +64,21 @@ MODEL_CONFIGS: dict[str, dict[str, Any]] = {
 
 def _retry_after(response: httpx.Response) -> int | None:
     return parse_retry_after(response.headers.get("retry-after"))
+
+
+async def _delete_session(
+    client: httpx.AsyncClient,
+    session_id: str,
+    headers: dict[str, str],
+) -> None:
+    """Best-effort removal of a server-side chat; never raises or logs secrets."""
+    with contextlib.suppress(Exception):
+        await client.post(
+            BASE_URL + SESSION_DELETE_PATH,
+            headers=headers,
+            json={"chat_session_id": session_id},
+            timeout=SESSION_DELETE_TIMEOUT_SECONDS,
+        )
 
 
 _AUTH_HINTS = (
@@ -482,21 +500,39 @@ class DeepSeekStreamParser:
 
 
 class DeepSeekCompletion:
-    """An already-opened upstream SSE response and its parser."""
+    """An already-opened upstream SSE response and its parser.
+
+    Owns the server-side chat created for this completion and deletes it once
+    on :meth:`aclose`, after the SSE response is closed and before the HTTP
+    client is shut down.
+    """
 
     def __init__(
         self,
         client: httpx.AsyncClient,
         response: httpx.Response,
         parser: DeepSeekStreamParser,
+        session_id: str,
+        headers: dict[str, str],
     ) -> None:
         self.client = client
         self.response = response
         self.parser = parser
+        self.session_id = session_id
+        self.headers = headers
         self._closed = False
+        self._response_closed = False
+
+    async def close_response(self) -> None:
+        """Close the upstream SSE response without deleting the chat yet."""
+        if self._response_closed:
+            return
+        self._response_closed = True
+        with contextlib.suppress(Exception):
+            await self.response.aclose()
 
     async def deltas(self) -> AsyncIterator[tuple[str, str]]:
-        async for line in self.response.aiter_lines():
+        async for line in iter_sse_lines(self.response):
             self.parser.handle_line(line)
             if self.parser.error is not None:
                 raise self.parser.error
@@ -515,9 +551,12 @@ class DeepSeekCompletion:
             return
         self._closed = True
         try:
-            await self.response.aclose()
+            await self.close_response()
         finally:
-            await self.client.aclose()
+            try:
+                await _delete_session(self.client, self.session_id, self.headers)
+            finally:
+                await self.client.aclose()
 
 
 class DeepSeekService:
@@ -709,6 +748,7 @@ class DeepSeekService:
             timeout=httpx.Timeout(600.0, connect=30.0),
             trust_env=False,
         )
+        session_id: str | None = None
         try:
             session_id = await self._create_session(client, headers)
             pow_header = await self._pow_header(client, headers, auth)
@@ -726,7 +766,7 @@ class DeepSeekService:
             )
             response = await client.send(request, stream=True)
             if response.status_code >= 400:
-                body = (await response.aread()).decode("utf-8", "replace")[:500]
+                body = (await read_bounded_body(response)).decode("utf-8", "replace")[:500]
                 status = response.status_code
                 await response.aclose()
                 raise NativeError(
@@ -747,9 +787,15 @@ class DeepSeekService:
                 client,
                 response,
                 DeepSeekStreamParser(retry_after=_retry_after(response)),
+                session_id,
+                headers,
             )
         except BaseException:
-            await client.aclose()
+            try:
+                if session_id is not None:
+                    await _delete_session(client, session_id, headers)
+            finally:
+                await client.aclose()
             raise
 
     async def open_stream(self, payload: dict[str, Any]) -> DeepSeekCompletion:
@@ -850,10 +896,26 @@ class DeepSeekService:
     async def stream_chat(
         self, payload: dict[str, Any], completion: DeepSeekCompletion
     ) -> AsyncIterator[bytes]:
+        """Stream the completion and delete the upstream chat after the tail.
+
+        The upstream response is closed as soon as it is consumed, but the
+        best-effort chat deletion (and HTTP client shutdown) runs in this
+        wrapper's ``finally`` so final OpenAI chunks and ``[DONE]`` are not
+        delayed by a slow upstream delete endpoint.
+        """
+        try:
+            async for chunk in self._stream_chat_body(payload, completion):
+                yield chunk
+        finally:
+            await completion.aclose()
+
+    async def _stream_chat_body(
+        self, payload: dict[str, Any], completion: DeepSeekCompletion
+    ) -> AsyncIterator[bytes]:
         try:
             model = self._model(payload)
         except NativeError as exc:
-            await completion.aclose()
+            await completion.close_response()
             yield self._error_event(exc.message, exc.code)
             yield b"data: [DONE]\n\n"
             return
@@ -894,7 +956,7 @@ class DeepSeekService:
                 "upstream_unavailable",
             )
         finally:
-            await completion.aclose()
+            await completion.close_response()
 
         if failure is not None:
             yield self._error_event(failure.message, failure.code)

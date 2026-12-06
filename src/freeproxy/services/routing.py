@@ -49,9 +49,12 @@ class ModelRouter:
         runtime = self.runtimes.get(provider_id)
         if runtime is None or not runtime.config.enabled:
             raise ModelNotFound(requested)
+        effective_model = model or runtime.config.default_model
+        if self.strict_models and effective_model not in runtime.known_models:
+            raise ModelNotFound(requested)
         return ModelTarget(
             provider_id=provider_id,
-            model=model or runtime.config.default_model,
+            model=effective_model,
             requested_model=requested,
             alias=alias,
         )

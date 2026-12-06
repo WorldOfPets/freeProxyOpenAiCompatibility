@@ -68,6 +68,7 @@ PROFILE_RELEASE_TIMEOUT_SECONDS = 10.0
 # Per-event idle timeout, independent of FP_AUTH_TIMEOUT_SECONDS: a silent
 # stream should fail before the browser session itself times out.
 ARENA_IDLE_TIMEOUT_SECONDS = 90.0
+MAX_SSE_LINE_CHARS = 1_000_000
 MAX_PROMPT_CHARS = 80_000
 DEFAULT_MODEL = "gemini-3.8-flash-high"
 USER_AGENT = (
@@ -497,7 +498,8 @@ class ArenaBrowserTransport:
 
     @property
     def _first_response_timeout_seconds(self) -> float:
-        return min(self._timeout_seconds, FIRST_RESPONSE_TIMEOUT_SECONDS)
+        configured = max(self.first_response_timeout_ms / 1000.0, 0.001)
+        return min(self._timeout_seconds, configured)
 
     def _timeout_error(self, action: str, seconds: float | None = None) -> NativeError:
         effective = self._timeout_seconds if seconds is None else max(seconds, 0.001)
@@ -555,11 +557,44 @@ class ArenaBrowserTransport:
             self._request_lock.release()
 
     async def _emit(self, payload: dict[str, Any]) -> None:
-        if not isinstance(payload, dict) or self._queue is None:
+        if not isinstance(payload, dict):
+            return
+        queue = self._queue
+        if queue is None:
             return
         if payload.get("id") != self._active_id:
             return
-        await self._queue.put(payload)
+        line = payload.get("line")
+        if isinstance(line, str) and len(line) > MAX_SSE_LINE_CHARS:
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(
+                    {
+                        "id": self._active_id,
+                        "done": True,
+                        "error": "Arena SSE line too large",
+                    }
+                )
+            self._queue = None
+            return
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            # The exposed browser callback must never block: bound pending
+            # callbacks and fail the stream instead of buffering unbounded
+            # deltas. The consumer still drains queued items before the error.
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(
+                    {
+                        "id": self._active_id,
+                        "done": True,
+                        "error": "Arena event queue overflow",
+                    }
+                )
+            self._queue = None
 
     async def _close_context(self) -> None:
         context, browser = self._context, self._browser
@@ -568,10 +603,10 @@ class ArenaBrowserTransport:
         self._browser = None
         if context is not None:
             with contextlib.suppress(Exception):
-                await context.close()
+                await asyncio.wait_for(context.close(), timeout=self._cleanup_timeout_seconds)
         if browser is not None and browser is not context:
             with contextlib.suppress(Exception):
-                await browser.close()
+                await asyncio.wait_for(browser.close(), timeout=self._cleanup_timeout_seconds)
 
     async def _close_browser(self) -> None:
         """Release page/context/browser/Playwright, tolerating partial startup.
@@ -721,7 +756,7 @@ class ArenaBrowserTransport:
                         await page.goto(
                             DIRECT_URL,
                             wait_until="domcontentloaded",
-                            timeout=self.timeout_ms,
+                            timeout=self._first_response_timeout_seconds * 1000,
                         )
                         await page.expose_function("__fp_arena_emit", self._emit)
                         self._page = page
@@ -766,7 +801,7 @@ class ArenaBrowserTransport:
                 await page.goto(
                     DIRECT_URL,
                     wait_until="domcontentloaded",
-                    timeout=self.timeout_ms,
+                    timeout=self._first_response_timeout_seconds * 1000,
                 )
                 await page.expose_function("__fp_arena_emit", self._emit)
                 self._page = page
@@ -886,7 +921,7 @@ class ArenaBrowserTransport:
                                     errorText: text.slice(0, 4000),
                                 };
                             }
-                            if (!res.body) {
+                            if (!contentType.toLowerCase().includes('text/event-stream') || !res.body) {
                                 const text = await res.text();
                                 return {status: res.status, contentType, nonStream: text.slice(0, 8000)};
                             }
@@ -984,7 +1019,7 @@ class ArenaBrowserTransport:
                     "Arena returned a non-streaming response",
                     "upstream_error",
                 )
-            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
             self._queue = queue
             self._active_id = request_id
             task = asyncio.create_task(self._read_stream(page, request_id))
@@ -1028,12 +1063,15 @@ class ArenaBrowserTransport:
                         buffer += decoder.decode(value, {stream: true});
                         let index;
                         while ((index = buffer.indexOf('\\n')) >= 0) {
+                            if (index > 1000000) throw new Error('SSE line too large');
                             let line = buffer.slice(0, index);
                             buffer = buffer.slice(index + 1);
                             if (line.endsWith('\\r')) line = line.slice(0, -1);
                             emit({line});
                         }
+                        if (buffer.length > 1000000) throw new Error('SSE line buffer too large');
                     }
+                    if (buffer.length > 1000000) throw new Error('SSE line buffer too large');
                     if (buffer) emit({line: buffer});
                     emit({done: true, status: res.status});
                 } catch (error) {
@@ -1129,18 +1167,45 @@ def _retry_after(raw: Any) -> int | None:
     return value if value > 0 else None
 
 
+_WAF_MARKERS = (
+    "just a moment",
+    "cf-chl",
+    "cf_chl",
+    "cf_chl_opt",
+    "cf-mitigated",
+    "challenge-platform",
+    "cloudflare",
+    "recaptcha",
+    "turnstile",
+    "verify you are human",
+    "attention required",
+    "_____tmd_____",
+    "punish",
+)
+
+
 def _looks_cloudflare(text: Any) -> bool:
     lowered = str(text or "").lower()
+    if any(marker in lowered for marker in _WAF_MARKERS):
+        return True
+    # A bare word "challenge" is too broad for prose/HTML. Parse JSON
+    # challenge envelopes explicitly instead of substring-matching them.
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    candidates = [parsed.get("type"), parsed.get("code")]
+    error = parsed.get("error")
+    if isinstance(error, str):
+        candidates.append(error)
+    elif isinstance(error, dict):
+        candidates.extend([error.get("type"), error.get("code")])
     return any(
-        marker in lowered
-        for marker in (
-            "just a moment",
-            "cf-chl",
-            "cf_chl",
-            "cloudflare",
-            "recaptcha",
-            "challenge",
-        )
+        isinstance(value, str)
+        and any(marker in value.lower() for marker in ("challenge", "waf", "captcha"))
+        for value in candidates
     )
 
 

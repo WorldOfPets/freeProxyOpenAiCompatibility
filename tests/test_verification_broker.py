@@ -339,6 +339,33 @@ async def test_waiter_rereads_replaced_event_after_new_attempt():
     assert result.outcome is WaitOutcome.COMPLETED
 
 
+async def test_waiter_renews_hold_after_new_attempt():
+    broker = make_broker()
+    session = await broker.request(provider="glm", signal=CAPTCHA)
+    waiter = asyncio.create_task(broker.wait(session.id, 0.5))
+    deadline = asyncio.get_running_loop().time() + 2
+    while asyncio.get_running_loop().time() < deadline:
+        if (await broker.get(session.id)).waiters == 1:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("waiter was not registered")
+
+    # Let most of the original hold elapse, then start a new attempt. The
+    # waiter must renew its deadline instead of timing out at the old one.
+    await asyncio.sleep(0.4)
+    async with broker._lock:
+        broker._events[session.id] = asyncio.Event()
+        session.status = VerificationStatus.PENDING
+        session.attempts += 1
+
+    # Past the original 0.5s deadline but well inside the renewed window.
+    await asyncio.sleep(0.2)
+    await broker.complete(session.id)
+    result = await asyncio.wait_for(waiter, timeout=2)
+    assert result.outcome is WaitOutcome.COMPLETED
+
+
 async def test_waiters_are_bounded(monkeypatch):
     import freeproxy.verification.broker as broker_module
 

@@ -69,6 +69,7 @@ FIRST_RESPONSE_TIMEOUT_SECONDS = 90.0
 # Default idle window for QwenBrowserCompletion (overridden by open_completion
 # with the provider timeout: the idle timeout is per-event, never per-stream).
 DEFAULT_STREAM_IDLE_SECONDS = 60.0
+MAX_SSE_LINE_CHARS = 1_000_000
 # A manual verification must take over the persistent profile; a request stuck
 # in page.evaluate must not block that hand-off forever.
 PROFILE_RELEASE_TIMEOUT_SECONDS = 10.0
@@ -819,11 +820,42 @@ class QwenBrowserTransport:
     async def _emit(self, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):
             return
-        if self._queue is None:
+        queue = self._queue
+        if queue is None:
             return
         if payload.get("id") != self._active_id:
             return
-        await self._queue.put(payload)
+        line = payload.get("line")
+        if isinstance(line, str) and len(line) > MAX_SSE_LINE_CHARS:
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(
+                    {
+                        "id": self._active_id,
+                        "done": True,
+                        "error": "Qwen SSE line too large",
+                    }
+                )
+            self._queue = None
+            return
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            # The exposed browser callback must never block: bound pending
+            # callbacks and fail the stream instead of buffering unbounded
+            # deltas. The consumer still drains queued items before the error.
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(
+                    {
+                        "id": self._active_id,
+                        "done": True,
+                        "error": "Qwen event queue overflow",
+                    }
+                )
+            self._queue = None
 
     async def _close_context(self) -> None:
         """Close the current context/browser without stopping Playwright.
@@ -838,10 +870,10 @@ class QwenBrowserTransport:
         self._invalidate_models_cache()
         if context is not None:
             with contextlib.suppress(Exception):
-                await context.close()
+                await asyncio.wait_for(context.close(), timeout=self._cleanup_timeout_seconds)
         if browser is not None and browser is not context:
             with contextlib.suppress(Exception):
-                await browser.close()
+                await asyncio.wait_for(browser.close(), timeout=self._cleanup_timeout_seconds)
 
     async def _close_browser(self) -> None:
         """Release page/context/browser/Playwright, tolerating partial startup.
@@ -1019,7 +1051,7 @@ class QwenBrowserTransport:
                         await page.goto(
                             BASE_URL + "/",
                             wait_until="domcontentloaded",
-                            timeout=self.timeout_ms,
+                            timeout=self._first_response_timeout_seconds * 1000,
                         )
                         await page.expose_function("__fp_qwen_emit", self._emit)
                         self._page = page
@@ -1070,7 +1102,7 @@ class QwenBrowserTransport:
                 await page.goto(
                     BASE_URL + "/",
                     wait_until="domcontentloaded",
-                    timeout=self.timeout_ms,
+                    timeout=self._first_response_timeout_seconds * 1000,
                 )
                 await page.expose_function("__fp_qwen_emit", self._emit)
                 self._page = page
@@ -1408,7 +1440,7 @@ class QwenBrowserTransport:
                                 const text = await res.text();
                                 return {status: res.status, contentType, errorText: text.slice(0, 4000)};
                             }
-                            if (!contentType.includes('text/event-stream')) {
+                            if (!contentType.toLowerCase().includes('text/event-stream')) {
                                 const text = await res.text();
                                 return {status: res.status, contentType, nonSse: text.slice(0, 4000)};
                             }
@@ -1462,7 +1494,7 @@ class QwenBrowserTransport:
                     f"Qwen returned a non-SSE response{hint}: {str(started.get('nonSse'))[:300]}",
                     "upstream_error",
                 )
-            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
             self._queue = queue
             self._active_id = request_id
             task = asyncio.create_task(self._read_stream(page, request_id))
@@ -1536,6 +1568,7 @@ class QwenBrowserTransport:
                         buffer += decoder.decode(value, {stream: true});
                         let index;
                         while ((index = buffer.indexOf('\\n')) >= 0) {
+                            if (index > 1000000) throw new Error('SSE line too large');
                             let line = buffer.slice(0, index);
                             buffer = buffer.slice(index + 1);
                             if (line.endsWith('\\r')) line = line.slice(0, -1);
@@ -1543,7 +1576,9 @@ class QwenBrowserTransport:
                                 emit({line: line.slice(5).trimStart()});
                             }
                         }
+                        if (buffer.length > 1000000) throw new Error('SSE line buffer too large');
                     }
+                    if (buffer.length > 1000000) throw new Error('SSE line buffer too large');
                     if (buffer.startsWith('data:')) {
                         emit({line: buffer.slice(5).trimStart()});
                     }
