@@ -819,11 +819,28 @@ class QwenBrowserTransport:
     async def _emit(self, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):
             return
-        if self._queue is None:
+        queue = self._queue
+        if queue is None:
             return
         if payload.get("id") != self._active_id:
             return
-        await self._queue.put(payload)
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            # The exposed browser callback must never block: bound pending
+            # callbacks and fail the stream instead of buffering unbounded
+            # deltas. The consumer still drains queued items before the error.
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(
+                    {
+                        "id": self._active_id,
+                        "done": True,
+                        "error": "Qwen event queue overflow",
+                    }
+                )
+            self._queue = None
 
     async def _close_context(self) -> None:
         """Close the current context/browser without stopping Playwright.

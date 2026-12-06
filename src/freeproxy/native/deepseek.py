@@ -521,6 +521,15 @@ class DeepSeekCompletion:
         self.session_id = session_id
         self.headers = headers
         self._closed = False
+        self._response_closed = False
+
+    async def close_response(self) -> None:
+        """Close the upstream SSE response without deleting the chat yet."""
+        if self._response_closed:
+            return
+        self._response_closed = True
+        with contextlib.suppress(Exception):
+            await self.response.aclose()
 
     async def deltas(self) -> AsyncIterator[tuple[str, str]]:
         async for line in iter_sse_lines(self.response):
@@ -542,7 +551,7 @@ class DeepSeekCompletion:
             return
         self._closed = True
         try:
-            await self.response.aclose()
+            await self.close_response()
         finally:
             try:
                 await _delete_session(self.client, self.session_id, self.headers)
@@ -887,10 +896,26 @@ class DeepSeekService:
     async def stream_chat(
         self, payload: dict[str, Any], completion: DeepSeekCompletion
     ) -> AsyncIterator[bytes]:
+        """Stream the completion and delete the upstream chat after the tail.
+
+        The upstream response is closed as soon as it is consumed, but the
+        best-effort chat deletion (and HTTP client shutdown) runs in this
+        wrapper's ``finally`` so final OpenAI chunks and ``[DONE]`` are not
+        delayed by a slow upstream delete endpoint.
+        """
+        try:
+            async for chunk in self._stream_chat_body(payload, completion):
+                yield chunk
+        finally:
+            await completion.aclose()
+
+    async def _stream_chat_body(
+        self, payload: dict[str, Any], completion: DeepSeekCompletion
+    ) -> AsyncIterator[bytes]:
         try:
             model = self._model(payload)
         except NativeError as exc:
-            await completion.aclose()
+            await completion.close_response()
             yield self._error_event(exc.message, exc.code)
             yield b"data: [DONE]\n\n"
             return
@@ -931,7 +956,7 @@ class DeepSeekService:
                 "upstream_unavailable",
             )
         finally:
-            await completion.aclose()
+            await completion.close_response()
 
         if failure is not None:
             yield self._error_event(failure.message, failure.code)

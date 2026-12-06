@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -465,3 +466,21 @@ def test_create_qwen_app_ignores_proxy_callbacks_with_injected_transport(tmp_pat
         proxy_failure=lambda index, reason: None,
     )
     assert app.state.profile_controller is injected
+
+
+@pytest.mark.asyncio
+async def test_qwen_emit_bounds_full_queue():
+    transport = object.__new__(QwenBrowserTransport)
+    transport._queue = asyncio.Queue(maxsize=1)
+    transport._active_id = "req"
+    queue = transport._queue
+
+    await transport._emit({"id": "req", "line": "one"})
+    await transport._emit({"id": "req", "line": "two"})
+
+    assert transport._queue is None
+    overflow = queue.get_nowait()
+    assert overflow["done"] is True
+    assert "overflow" in overflow["error"]
+    with pytest.raises(asyncio.QueueEmpty):
+        queue.get_nowait()

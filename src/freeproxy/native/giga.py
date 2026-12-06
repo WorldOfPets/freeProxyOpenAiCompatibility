@@ -998,7 +998,7 @@ class GigaService:
             async for chunk in completion.chunks():
                 buffer += chunk
                 while (index := buffer.find(b"\n")) >= 0:
-                    if index > MAX_SSE_LINE_BYTES:
+                    if index + 1 > MAX_SSE_LINE_BYTES:
                         raise NativeError(502, "Upstream SSE line is too large", "upstream_error")
                     line = buffer[: index + 1]
                     buffer = buffer[index + 1 :]

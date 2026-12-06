@@ -556,11 +556,30 @@ class ArenaBrowserTransport:
             self._request_lock.release()
 
     async def _emit(self, payload: dict[str, Any]) -> None:
-        if not isinstance(payload, dict) or self._queue is None:
+        if not isinstance(payload, dict):
+            return
+        queue = self._queue
+        if queue is None:
             return
         if payload.get("id") != self._active_id:
             return
-        await self._queue.put(payload)
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            # The exposed browser callback must never block: bound pending
+            # callbacks and fail the stream instead of buffering unbounded
+            # deltas. The consumer still drains queued items before the error.
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(
+                    {
+                        "id": self._active_id,
+                        "done": True,
+                        "error": "Arena event queue overflow",
+                    }
+                )
+            self._queue = None
 
     async def _close_context(self) -> None:
         context, browser = self._context, self._browser
@@ -1132,24 +1151,45 @@ def _retry_after(raw: Any) -> int | None:
     return value if value > 0 else None
 
 
+_WAF_MARKERS = (
+    "just a moment",
+    "cf-chl",
+    "cf_chl",
+    "cf_chl_opt",
+    "cf-mitigated",
+    "challenge-platform",
+    "cloudflare",
+    "recaptcha",
+    "turnstile",
+    "verify you are human",
+    "attention required",
+    "_____tmd_____",
+    "punish",
+)
+
+
 def _looks_cloudflare(text: Any) -> bool:
     lowered = str(text or "").lower()
+    if any(marker in lowered for marker in _WAF_MARKERS):
+        return True
+    # A bare word "challenge" is too broad for prose/HTML. Parse JSON
+    # challenge envelopes explicitly instead of substring-matching them.
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    candidates = [parsed.get("type"), parsed.get("code")]
+    error = parsed.get("error")
+    if isinstance(error, str):
+        candidates.append(error)
+    elif isinstance(error, dict):
+        candidates.extend([error.get("type"), error.get("code")])
     return any(
-        marker in lowered
-        for marker in (
-            "just a moment",
-            "cf-chl",
-            "cf_chl",
-            "cf-mitigated",
-            "cloudflare",
-            "recaptcha",
-            "turnstile",
-            "verify you are human",
-            "attention required",
-            "_____tmd_____",
-            "punish",
-            "challenge",
-        )
+        isinstance(value, str)
+        and any(marker in value.lower() for marker in ("challenge", "waf", "captcha"))
+        for value in candidates
     )
 
 

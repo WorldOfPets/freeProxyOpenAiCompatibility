@@ -155,6 +155,9 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
 
 - `src/freeproxy/native/glm.py` реализует HMAC-SHA256-подпись запроса, прямые
   вызовы `/api/v2/chat/completions` и SSE-парсер Z.AI на основе edit-событий.
+  Контент и reasoning буферизуются до финального кадра: edit-события могут
+  переписать уже отправленный текст, а SSE не умеет откатывать дельты. Плата —
+  длинная генерация не отдаёт клиенту байты до финала.
 - `src/freeproxy/native/glm_captcha/` — Python-порт референсных скриптов
   device-token/captcha с указанием лицензии MIT. Он может выпустить device-токен
   из свежей сессии `InitCaptchaV3` или использовать `tokens.sqlite`, собранный

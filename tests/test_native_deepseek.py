@@ -382,6 +382,62 @@ async def test_native_deepseek_aclose_deletes_chat_session_once(tmp_path, monkey
     assert json.loads(deletes[0].content) == {"chat_session_id": "session-1"}
 
 
+class _OrderedCompletion:
+    """Completion double that records when cleanup happens relative to DONE."""
+
+    def __init__(self, lines: list[str]) -> None:
+        self.parser = DeepSeekStreamParser()
+        self.lines = lines
+        self.response_closed = False
+        self.closed = False
+        self.done_seen = False
+
+    async def deltas(self):
+        for line in self.lines:
+            self.parser.handle_line(line)
+            delta = self.parser.delta()
+            if delta != ("", ""):
+                yield delta
+
+    async def close_response(self) -> None:
+        self.response_closed = True
+
+    async def aclose(self) -> None:
+        assert self.done_seen
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_deletes_after_final_chunks(tmp_path):
+    events = [
+        {
+            "v": {
+                "response": {
+                    "message_id": "m1",
+                    "fragments": [{"type": "RESPONSE", "content": "hello"}],
+                    "finish_reason": "stop",
+                }
+            }
+        }
+    ]
+    lines = [line for line in _sse(events).decode("utf-8").splitlines() if line.startswith("data:")]
+    completion = _OrderedCompletion(lines)
+    service = DeepSeekService(_store(tmp_path))
+
+    chunks = []
+    async for chunk in service.stream_chat(
+        {"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]},
+        completion,  # type: ignore[arg-type]
+    ):
+        chunks.append(chunk)
+        if b"data: [DONE]" in chunk:
+            completion.done_seen = True
+
+    assert completion.response_closed is True
+    assert completion.closed is True
+    assert chunks[-1] == b"data: [DONE]\n\n"
+
+
 @pytest.mark.asyncio
 async def test_native_deepseek_open_failure_deletes_chat_session(tmp_path, monkeypatch):
     async def fake_solve(self, challenge):

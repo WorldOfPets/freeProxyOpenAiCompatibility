@@ -1296,8 +1296,11 @@ async def test_arena_auth_and_model_errors_keep_browser(
         "verify you are human",
         "attention required!",
         "cf-mitigated",
+        "challenge-platform",
         "_____tmd_____",
         "punish",
+        '{"type":"challenge"}',
+        '{"error":{"code":"waf"}}',
     ],
 )
 def test_arena_waf_detector_flags_challenge_markers(body):
@@ -1308,6 +1311,8 @@ def test_arena_waf_detector_ignores_benign_bodies():
     assert arena_module._looks_cloudflare("hello world") is False
     assert arena_module._looks_cloudflare("") is False
     assert arena_module._looks_cloudflare(None) is False
+    assert arena_module._looks_cloudflare("challenge accepted") is False
+    assert arena_module._looks_cloudflare('{"message":"challenge accepted"}') is False
 
 
 @pytest.mark.parametrize(
@@ -1526,3 +1531,21 @@ async def test_arena_queued_request_never_reuses_stalled_page(tmp_path, monkeypa
     await second.aclose()
     await first.aclose()
     await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_emit_bounds_full_queue():
+    transport = object.__new__(ArenaBrowserTransport)
+    transport._queue = asyncio.Queue(maxsize=1)
+    transport._active_id = "req"
+    queue = transport._queue
+
+    await transport._emit({"id": "req", "line": "one"})
+    await transport._emit({"id": "req", "line": "two"})
+
+    assert transport._queue is None
+    overflow = queue.get_nowait()
+    assert overflow["done"] is True
+    assert "overflow" in overflow["error"]
+    with pytest.raises(asyncio.QueueEmpty):
+        queue.get_nowait()
