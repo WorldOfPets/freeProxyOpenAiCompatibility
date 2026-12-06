@@ -67,7 +67,7 @@ from .replay_template import (
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Site / endpoint constants (from the live fetch example, live_captures.md §1)
+# Site / endpoint constants (protocol example from the Aliyun web SDK)
 # ─────────────────────────────────────────────────────────────────────────────
 
 INIT_ENDPOINT = "https://no8xfe.captcha-open-southeast.aliyuncs.com/"
@@ -155,7 +155,7 @@ def generate_init_params(
 ) -> Dict[str, str]:
     """Build the fully-signed InitCaptchaV3 parameter set (signature_gen.py logic).
 
-    Mirrors the live fetch example (live_captures.md §1): AccessKeyId, SignatureMethod,
+    Mirrors the Aliyun web SDK request shape: AccessKeyId, SignatureMethod,
     SignatureVersion, Format, Timestamp, Version, Action=InitCaptchaV3, SceneId,
     Language, Mode, UpLang, DeviceData (via generate_device_data), SignatureNonce,
     Signature — plus optional DeviceToken when re-initialising with an existing token.
@@ -342,10 +342,10 @@ def build_payload(
     if not template:
         raise ValueError("template must not be empty")
     # HC4 is "the payload keeps its template's field count" -- NOT a fixed
-    # number.  The collector's schema grew over time: 140 fields in the
-    # archived capture (analysis_fields.md), 111 in a cold browser, 155 in a
-    # warm one (live_captures.md §S4.4).  The per-field indices the refresh
-    # rules use (42/43/72/74/87/93/94) are stable across all of them.
+    # number.  Collector schemas observed in operations have varied: 140
+    # fields in the historical analysis fixture, 111 in a cold browser, 155
+    # in a warm one.  The per-field indices the refresh rules use
+    # (42/43/72/74/87/93/94) are stable across all of them.
 
     now = int(now_ms if now_ms is not None else time.time() * 1000)
 
@@ -362,12 +362,12 @@ def build_payload(
 
     # HC1: Q's embedded ts trails the DeviceConfig's serverTs.
     #
-    # The archived session (live_captures.md §3) has embedded == serverTs - 1, and
-    # the original analysis turned that into an equality.  Live traffic of
-    # 2026-10-21 shows the gap is NOT fixed: the device service emitted
-    # embedded = serverTs - 2 for the session captured that day, while the
-    # DeviceConfig's own serverTs field is what the SDK copies into payload
-    # field 87.  The invariant is therefore a small window, not an equality.
+    # The historical fixture has embedded == serverTs - 1, and the original
+    # analysis turned that into an equality.  Later live traffic showed the
+    # gap is NOT fixed: the device service emitted embedded = serverTs - 2
+    # for one session, while the DeviceConfig's own serverTs field is what the
+    # SDK copies into payload field 87.  The invariant is therefore a small
+    # window, not an equality.
     embedded = int(session_id.split("-h-")[1].split("-")[0])
     if not (server_ts - 3 <= embedded <= server_ts):
         raise ValueError(
@@ -428,10 +428,10 @@ def build_payload(
     if entry94_jitter_ms is not None:
         delta_94 = int(entry94_jitter_ms)
     if not (1 <= delta_94 <= 15):
-        # The archived capture showed 9-15 ms, and the analysis turned that into
-        # a range.  A live collector run of 2026-10-21 produced 46 ms, so the
-        # delta is a per-collector artefact, not a fixed window - only its
-        # sign and plausibility are invariants.
+        # Historical samples showed 9-15 ms, and the analysis turned that into
+        # a range.  A live collector run produced 46 ms, so the delta is a
+        # per-collector artefact, not a fixed window - only its sign and
+        # plausibility are invariants.
         if not (1 <= delta_94 <= 1000):
             raise ValueError(f"entry-94 delta {delta_94} ms outside the sane 1-1000 ms range")
     fields[74] = str(now)
@@ -445,7 +445,7 @@ def build_payload(
     # 21 — per-session opaque probe. For a NEW session (sessionId != the template session's),
     # regenerate per the t1-confirmed B-rule: AES-128-CBC(sessionKey, IV, PKCS7(uuid2[-8:])).
     # For a verbatim replay of the TEMPLATE's own session, keep the template bytes — t1
-    # proved session A's captured 8-byte value does NOT follow the B-rule (§4.1), so
+    # proved the previously observed 8-byte value does NOT follow the B-rule (§4.1), so
     # regenerating it would corrupt a byte-identical replay.
     # The B-rule was established on the 140-field build, where field 21 holds a
     # per-session opaque probe.  Newer builds put a different value there (a
@@ -476,8 +476,8 @@ def _assert_payload_invariants(fields: List[str], session: Dict[str, str],
     if e93 != int(fields[74]) - int(fields[72]):
         raise AssertionError("entry-93 cost != field74 - field72")
     e94 = int(entries[-1].split("-")[1])
-    # The offset is a per-collector artefact (9-15 ms in the archived capture,
-    # 46 ms in a live 2026-10-21 run) - only "after entry 93" is an invariant.
+    # The offset is a per-collector artefact (9-15 ms in historical samples,
+    # 46 ms in a later live run) - only "after entry 93" is an invariant.
     if not (e93 < e94 <= e93 + 1000):
         raise AssertionError("entry-94 outside (entry-93, entry-93+1000]")
     if e93 < 0:
@@ -702,30 +702,34 @@ def _selftest() -> int:
 
 
 def _main() -> int:
-    """CLI: self-test (default) or --mint N from a harvested session file."""
+    """CLI: self-test (default) or --mint N from an operator-owned session file."""
     import argparse
 
     ap = argparse.ArgumentParser(
         description="FeiLin device-token generator. Default: offline self-test. "
-                    "--mint: mint N tokens from ONE harvested (trusted) device session."
+                    "--mint: mint N tokens from one operator-owned device session "
+                    "whose JSON stays outside this repository."
     )
     ap.add_argument("--mint", type=int, default=0,
                     help="mint N unique device tokens from the session in --session")
     ap.add_argument("--session", type=str, default="",
-                    help="JSON file with the harvested session: "
-                         "{sessionKey, sessionId, serverTs, initTime, ip, template:[...]}")
+                    help="JSON file with the operator-owned session: "
+                         "{sessionKey, sessionId, serverTs, initTime, ip, template:[...]}. "
+                         "Store it outside the repository and never commit it.")
     ap.add_argument("--gather-cost", type=int, default=4058,
                     help="tC GatherCost ms (per-session constant, 500-5000; default 4058)")
     ap.add_argument("--out", type=str, default="",
-                    help="write the minted tokens (one per line) to this file")
+                    help="write the minted tokens (one per line) to this secret file; "
+                         "keep it outside the repository")
     args = ap.parse_args()
 
     if args.mint <= 0:
         return _selftest()
 
     if not args.session:
-        print("--mint needs --session <harvested session json>")
+        print("--mint needs --session <operator-owned session json>")
         return 1
+    print("NOTE: session and token files are secret; keep them outside the repository.")
     with open(args.session, "r", encoding="utf-8") as fh:
         blob = json.load(fh)
     session = {k: str(v) for k, v in blob["session"].items()}

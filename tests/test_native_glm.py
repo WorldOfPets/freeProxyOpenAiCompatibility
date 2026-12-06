@@ -302,12 +302,29 @@ async def test_gateway_routes_glm_native_in_process(tmp_path):
 
 
 def test_replay_template_uses_only_synthetic_session_data():
-    assert REPLAY_SESSION["sessionKey"] == "synthetic-key-01"
-    assert REPLAY_SESSION["ip"] == "192.0.2.10"
-    assert REPLAY_SESSION["sessionId"].startswith("0" * 32)
-    assert len(REPLAY_SESSION["sessionId"]) == 81
+    assert REPLAY_SESSION == {
+        "sessionKey": "synthetic-key-01",
+        "sessionId": "0" * 32 + "-h-1699999999999-" + "0" * 32,
+        "serverTs": "1700000000000",
+        "ip": "192.0.2.10",
+        "initTime": "1699999993394",
+        "tC": "4058",
+        "region": "SG_WEB",
+    }
     assert REPLAY_FIELDS[42] == REPLAY_SESSION["ip"]
     assert REPLAY_FIELDS[87] == REPLAY_SESSION["serverTs"]
+
+
+def test_glm_captcha_sources_contain_no_live_capture_artifacts():
+    package_root = Path(device_token_gen.__file__).parent
+    forbidden = ("LIVE_CAPTURES", "live_captures.md", "verify_against_live_captures")
+    offenders = [
+        f"{path.name}:{marker}"
+        for path in package_root.glob("*.py")
+        for marker in forbidden
+        if marker in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == []
 
 
 def test_glm_fresh_payload_round_trips():

@@ -36,6 +36,20 @@ If captured account, device or session data was committed to this repository:
 Removing the current file does not erase prior commits. Treat the captured
 session as compromised regardless of the current tree state.
 
+## Merging a capture-cleanup pull request
+
+A pull request that removes captured session data must stay in draft until the
+PR records both of these decisions:
+
+1. The account owner confirms that the exposed session/token was revoked or
+   rotated. Do not paste the old or new secret values into the PR.
+2. A maintainer explicitly accepts the history decision: either coordinate a
+   force-push after rotation, or accept that old public commits still contain
+   the data. A cleanup commit alone is not a history rewrite.
+
+Reviewers should treat a missing confirmation as a blocking security gate, not
+as a documentation nit.
+
 ## Supported versions
 
 Security fixes are applied to the latest `master` and the current `0.1.x`
