@@ -793,9 +793,11 @@ class ResponsesStreamConverter:
             index = len(self._tools)
         slot = self._tools.get(index)
         if slot is None:
+            call_id = tool_call.get("id")
             slot = {
                 "id": None,
-                "call_id": tool_call.get("id") or _new_id("call"),
+                "call_id": call_id if isinstance(call_id, str) and call_id else _new_id("call"),
+                "call_id_known": isinstance(call_id, str) and bool(call_id),
                 "name": "",
                 "arguments": "",
                 "pending_chunks": [],
@@ -804,8 +806,12 @@ class ResponsesStreamConverter:
             }
             self._tools[index] = slot
             self._tool_order.append(index)
-        if isinstance(tool_call.get("id"), str) and tool_call["id"]:
+        if isinstance(tool_call.get("id"), str) and tool_call["id"] and not slot["added"]:
+            # Once output_item.added is emitted the call_id is immutable in
+            # the stream; ignore late conflicting ids instead of making the
+            # terminal item disagree with the added item.
             slot["call_id"] = tool_call["id"]
+            slot["call_id_known"] = True
         function = tool_call.get("function")
         events: list[dict[str, Any]] = []
         if isinstance(function, dict):
@@ -815,12 +821,13 @@ class ResponsesStreamConverter:
             if isinstance(chunk, str) and chunk:
                 slot["arguments"] += chunk
                 if not slot["added"]:
-                    # Arguments can precede the name.  Buffer the raw chunks so
-                    # they can be replayed once the item type is known.
+                    # Arguments can precede the name or call id.  Buffer the
+                    # raw chunks so they can be replayed once the item type is
+                    # known and output_item.added is emitted exactly once.
                     slot["pending_chunks"].append(chunk)
                 elif slot["name"] not in self.custom_tools:
                     events.append(self._argument_delta_event(slot, chunk))
-            if slot["name"] and not slot["added"]:
+            if slot["name"] and slot["call_id_known"] and not slot["added"]:
                 events.extend(self._add_tool_item(slot))
         return events
 
@@ -878,7 +885,9 @@ class ResponsesStreamConverter:
         events: list[dict[str, Any]] = []
 
         # A tool whose name never arrived still needs a terminal item; emit its
-        # deferred ``output_item.added`` before any finish events.
+        # deferred ``output_item.added`` before any finish events. We keep the
+        # upstream arguments and use an empty name rather than dropping a
+        # malformed tool call or inventing a function name.
         for index in self._tool_order:
             slot = self._tools[index]
             if not slot["added"]:
