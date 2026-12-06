@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -199,6 +200,59 @@ def test_export_qwen_backs_up_malformed_tokens_file(tmp_path):
     backups = list(tokens_path.parent.glob("tokens.json.bak-*"))
     assert len(backups) == 1
     assert backups[0].read_text(encoding="utf-8") == "{not-valid-json"
+    assert isinstance(json.loads(tokens_path.read_text(encoding="utf-8")), list)
+
+
+def test_export_qwen_backup_skips_dangling_bak_symlink(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    session = paths.qwen_repo / "session"
+    session.mkdir(parents=True)
+    tokens_path = session / "tokens.json"
+    tokens_path.write_text("{not-valid-json", encoding="utf-8")
+    victim = tmp_path / "victim.txt"
+    occupied = tokens_path.with_name("tokens.json.bak-20260101-000000")
+    try:
+        occupied.symlink_to(victim)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"symlinks are unavailable: {exc}")
+    monkeypatch.setattr("freeproxy.setup.backup.timestamp", lambda: "20260101-000000")
+
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": "qwen-token"})
+    files = export_provider(store, paths, "qwen")
+
+    assert files
+    assert not victim.exists()
+    assert occupied.is_symlink()
+    backup = tokens_path.with_name("tokens.json.bak-20260101-000000-1")
+    assert backup.is_file()
+    assert not backup.is_symlink()
+    assert backup.read_text(encoding="utf-8") == "{not-valid-json"
+
+
+def test_export_qwen_backup_preserves_source_symlink(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    session = paths.qwen_repo / "session"
+    session.mkdir(parents=True)
+    real = tmp_path / "real-tokens.json"
+    real.write_text("{not-valid-json", encoding="utf-8")
+    tokens_path = session / "tokens.json"
+    try:
+        tokens_path.symlink_to(real)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"symlinks are unavailable: {exc}")
+    link_target = os.readlink(tokens_path)
+    monkeypatch.setattr("freeproxy.setup.backup.timestamp", lambda: "20260101-000000")
+
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": "qwen-token"})
+    export_provider(store, paths, "qwen")
+
+    backup = tokens_path.with_name("tokens.json.bak-20260101-000000")
+    assert backup.is_symlink()
+    assert os.readlink(backup) == link_target
+    assert real.read_text(encoding="utf-8") == "{not-valid-json"
+    assert not tokens_path.is_symlink()
     assert isinstance(json.loads(tokens_path.read_text(encoding="utf-8")), list)
 
 

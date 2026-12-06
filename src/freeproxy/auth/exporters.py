@@ -1,11 +1,7 @@
 from __future__ import annotations
 
-import contextlib
 import json
-import os
-import shutil
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,17 +25,19 @@ def _write_json(path: Path, payload: Any) -> None:
 
 
 def _backup_unreadable(path: Path) -> Path:
-    """Preserve a malformed existing export before replacing it."""
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    candidate = path.with_name(f"{path.name}.bak-{stamp}")
-    counter = 1
-    while candidate.exists():
-        candidate = path.with_name(f"{path.name}.bak-{stamp}-{counter}")
-        counter += 1
-    shutil.copyfile(path, candidate)
-    with contextlib.suppress(OSError):
-        os.chmod(candidate, 0o600)
-    return candidate
+    """Preserve a malformed existing export before replacing it.
+
+    Delegates to the shared symlink-safe backup helper: an occupied
+    ``.bak-*`` path (including a dangling symlink) is skipped via ``lexists``,
+    the backup is created with ``O_EXCL|O_NOFOLLOW``, and a symlink source is
+    backed up as a link instead of following it.
+    """
+    from ..setup.backup import backup_file
+
+    backup = backup_file(path)
+    if backup is None:
+        raise FileNotFoundError(path)
+    return backup
 
 
 def export_deepseek(data: dict[str, Any], paths: AuthPaths) -> Path:
