@@ -553,6 +553,9 @@ $env:FREEPROXY_API_KEY
   возвращается как `malformed_tool_call`, а не как текст ответа. Arena — исключение:
   при непустом `tools` она не выбирается; демо-провайдер вычищает tools из payload.
   Попробуйте `coding`/`qwen-coder`/`deepseek-chat`.
+- DeepSeek DSML теперь разбирается в `tool_calls`. Если всё же приходит
+  `malformed_tool_call`, значит модель вернула сломанную разметку, и запрос
+  стоит повторить.
 - В OpenCode у модели должно быть `"tools": true`.
 
 ### `OpenAI Chat stream ended without finish_reason`

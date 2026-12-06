@@ -310,6 +310,9 @@ def test_looks_like_tool_markup_rejects_plain_text_and_empty():
     assert looks_like_tool_markup("```\n\n```") is False
     assert looks_like_tool_markup("hello") is False
     assert looks_like_tool_markup("hello {not a tool}") is False
+    assert looks_like_tool_markup("plain text", allow_dsml=True) is False
+    assert looks_like_tool_markup("hello |DSML| calls") is False
+    assert looks_like_tool_markup("hello |DSML| calls", allow_dsml=True) is True
 
 
 def test_looks_like_tool_markup_detects_markers():
@@ -384,6 +387,109 @@ def test_parse_tool_call_returns_none_for_unusable_content():
         parse_tool_call('{"tool_calls":[{"function":{"name":"f"}},{"function":{"name":"g"}}]}')
         is None
     )
+
+
+BARS = "\uff5c\uff5c"
+
+
+def _dsml(bar: str, tag: str, attrs: str = "", body: str | None = None) -> str:
+    open_tag = f"<{bar}DSML{bar} {tag}{attrs}>"
+    if body is None:
+        return open_tag
+    return f"{open_tag}{body}</{bar}DSML{bar} {tag}>"
+
+
+def _dsml_sample(bar: str = BARS) -> str:
+    return "\n\n".join(
+        [
+            _dsml(bar, "calls"),
+            _dsml(
+                bar,
+                "invoke",
+                ' name="Read"',
+                "\n".join(
+                    [
+                        _dsml(bar, "parameter", ' name="file_path"', "/tmp/x"),
+                        _dsml(bar, "parameter", ' name="count"', "3"),
+                        _dsml(bar, "parameter", ' name="path" string="true"', "123"),
+                    ]
+                ),
+            ),
+            _dsml(bar, "invoke", ' name="Bash"', _dsml(bar, "parameter", ' name="cmd"', "ls -la")),
+            f"</{bar}DSML{bar} calls>",
+        ]
+    )
+
+
+def test_looks_like_tool_markup_detects_fullwidth_dsml():
+    assert looks_like_tool_markup(_dsml_sample()) is False
+    assert looks_like_tool_markup(_dsml_sample(), allow_dsml=True) is True
+
+
+def test_looks_like_tool_markup_detects_dsml_after_prose():
+    text = f'Sure.\n<{BARS}DSML{BARS} invoke name="Read">'
+    assert looks_like_tool_markup(text) is False
+    assert looks_like_tool_markup(text, allow_dsml=True) is True
+    ascii_text = 'Sure.\n<||DSML|| invoke name="Read">'
+    assert looks_like_tool_markup(ascii_text) is False
+    assert looks_like_tool_markup(ascii_text, allow_dsml=True) is True
+    assert parse_tool_call(text) is None
+    assert parse_tool_call(text, allow_dsml=True) is None
+
+
+def test_parse_tool_call_parses_fullwidth_dsml_invoke():
+    text = _dsml_sample()
+    parsed = parse_tool_call(text, allow_dsml=True)
+    assert parsed is not None
+    assert parsed[0] == text
+    assert len(parsed[1]) == 2
+    first, second = parsed[1]
+    assert first["type"] == "function"
+    assert first["function"]["name"] == "Read"
+    assert json.loads(first["function"]["arguments"]) == {
+        "file_path": "/tmp/x",
+        "count": 3,
+        "path": "123",
+    }
+    assert second["function"]["name"] == "Bash"
+    assert json.loads(second["function"]["arguments"]) == {"cmd": "ls -la"}
+    assert re.fullmatch(r"call_[0-9a-f]{24}", first["id"])
+    assert first["id"] != second["id"]
+
+
+def test_parse_tool_call_parses_ascii_bars_dsml():
+    parsed = parse_tool_call(_dsml_sample("||"), allow_dsml=True)
+    assert parsed is not None
+    assert [call["function"]["name"] for call in parsed[1]] == ["Read", "Bash"]
+
+
+def test_parse_tool_call_ignores_dsml_without_opt_in():
+    text = _dsml_sample()
+    assert parse_tool_call(text) is None
+    assert looks_like_tool_markup(text) is False
+    assert looks_like_tool_markup(text, allow_dsml=True) is True
+
+
+def test_parse_tool_call_returns_none_for_incomplete_dsml():
+    assert looks_like_tool_markup("<||DSML|| calls>") is True
+    assert parse_tool_call("<||DSML|| calls>", allow_dsml=True) is None
+    assert parse_tool_call('<||DSML|| invoke name="">x</||DSML|| invoke>', allow_dsml=True) is None
+
+
+def test_parse_tool_call_rejects_dsml_invoke_without_name():
+    empty_name = _dsml("||", "invoke", ' name=""', _dsml("||", "parameter", ' name="cmd"', "ls"))
+    whitespace_name = _dsml(
+        "||", "invoke", ' name="   "', _dsml("||", "parameter", ' name="cmd"', "ls")
+    )
+    valid = _dsml("||", "invoke", ' name="Read"', _dsml("||", "parameter", ' name="p"', "x"))
+    cases = [
+        empty_name,
+        whitespace_name,
+        valid + empty_name,
+        empty_name + valid,
+    ]
+    for case in cases:
+        assert parse_tool_call(case, allow_dsml=True) is None
 
 
 def test_estimate_usage_counts_prompt_and_completion():

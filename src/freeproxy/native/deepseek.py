@@ -21,7 +21,9 @@ from ..retry import parse_retry_after
 from .common import (
     NativeError,
     clean_inline_message,
+    looks_like_tool_markup,
     native_error_body,
+    parse_tool_call,
     read_bounded_body,
 )
 from .pow import POW_DEFAULT_WASM, PowError, PowSolver
@@ -324,110 +326,6 @@ def format_prompt(payload: dict[str, Any]) -> str:
         tail = full[-(MAX_PROMPT_CHARS - 4_100) :]
         full = head + "\n...[context compacted]...\n" + tail
     return full
-
-
-def _find_json_object(text: str) -> dict[str, Any] | None:
-    starts = [index for index, char in enumerate(text) if char == "{"]
-    for start in starts[:32]:
-        depth = 0
-        in_string = False
-        escaped = False
-        for index in range(start, min(len(text), start + 256 * 1024)):
-            char = text[index]
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    in_string = False
-                continue
-            if char == '"':
-                in_string = True
-            elif char == "{":
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        value = json.loads(text[start : index + 1])
-                    except json.JSONDecodeError:
-                        break
-                    if isinstance(value, dict):
-                        return value
-                    break
-    return None
-
-
-def looks_like_tool_markup(text: str) -> bool:
-    stripped = (text or "").strip()
-    if not stripped:
-        return False
-    if stripped.startswith("```"):
-        match = re.match(r"^```[\w.+-]*\s*(.*?)\s*```$", stripped, re.DOTALL)
-        if match:
-            stripped = match.group(1).strip()
-    if not stripped:
-        return False
-    if stripped[0] not in '{"<[' and not stripped.upper().startswith("TOOL_CALL"):
-        return False
-    return bool(
-        re.search(
-            r"TOOL_CALL:\s*[\w-]+|<\s*tool_call\b|[|]+\s*DSML\s*[|]+|"
-            r"[<<]\s*/?\s*(?:DSML)?(?:[\w.-]+:)?"
-            r"(?:tool[\s_-]*calls|function[\s_-]*calls|invoke)\b|"
-            r"[\"'](?:tool_call|tool_calls|function_call)[\"']\s*:",
-            stripped,
-            re.IGNORECASE,
-        )
-    )
-
-
-def parse_tool_call(content: str) -> tuple[str, list[dict[str, Any]]] | None:
-    if not content:
-        return None
-    cleaned = re.sub(r"```(?:json)?", "", content).replace("```", "").strip()
-    candidates = [cleaned]
-    extracted = _find_json_object(cleaned)
-    if extracted is not None:
-        candidates.append(json.dumps(extracted))
-    for candidate in candidates:
-        try:
-            value = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(value, dict):
-            continue
-        raw = value.get("tool_call") or value.get("function_call")
-        if (
-            raw is None
-            and isinstance(value.get("tool_calls"), list)
-            and len(value["tool_calls"]) == 1
-        ):
-            raw = value["tool_calls"][0]
-        if not isinstance(raw, dict):
-            continue
-        function = raw.get("function") if isinstance(raw.get("function"), dict) else raw
-        name = str(function.get("name") or "")
-        if not name:
-            continue
-        arguments = function.get("arguments") or {}
-        if isinstance(arguments, str):
-            try:
-                json.loads(arguments)
-                argument_text = arguments
-            except json.JSONDecodeError:
-                argument_text = "{}"
-        else:
-            argument_text = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
-        return content, [
-            {
-                "id": f"call_{uuid.uuid4().hex[:24]}",
-                "type": "function",
-                "function": {"name": name, "arguments": argument_text},
-            }
-        ]
-    return None
 
 
 class DeepSeekStreamParser:
@@ -1007,14 +905,14 @@ class DeepSeekService:
         tool_calls: list[dict[str, Any]] | None = None
         content = parser.content
         if tools:
-            parsed = parse_tool_call(content)
+            parsed = parse_tool_call(content, allow_dsml=True)
             tool_calls = parsed[1] if parsed else None
             if tool_calls:
                 content = ""
                 finish_reason = "tool_calls"
             else:
                 content = "".join(buffered)
-                if looks_like_tool_markup(content):
+                if looks_like_tool_markup(content, allow_dsml=True):
                     yield self._tool_error("DeepSeek returned malformed tool-call markup")
                     yield b"data: [DONE]\n\n"
                     return
@@ -1026,12 +924,13 @@ class DeepSeekService:
                     {"content": content[start : start + 120]},
                 )
         if tool_calls:
-            yield self._chunk(
-                response_id,
-                created,
-                model,
-                {"tool_calls": [{"index": 0, **tool_calls[0]}]},
-            )
+            for index, tool_call in enumerate(tool_calls):
+                yield self._chunk(
+                    response_id,
+                    created,
+                    model,
+                    {"tool_calls": [{"index": index, **tool_call}]},
+                )
         usage = self._usage(prompt, content, parser.reasoning)
         yield self._chunk(
             response_id,
@@ -1052,12 +951,12 @@ class DeepSeekService:
         content = parser.content
         finish_reason = parser.finalize()
         if tools:
-            parsed = parse_tool_call(content)
+            parsed = parse_tool_call(content, allow_dsml=True)
             tool_calls = parsed[1] if parsed else None
             if tool_calls:
                 content = ""
                 finish_reason = "tool_calls"
-            elif looks_like_tool_markup(content):
+            elif looks_like_tool_markup(content, allow_dsml=True):
                 raise NativeError(
                     502,
                     "DeepSeek returned malformed tool-call markup",

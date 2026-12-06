@@ -292,6 +292,262 @@ async def test_native_deepseek_stream_and_tool_call(tmp_path, monkeypatch):
     assert b"[DONE]" in body
 
 
+def _dsml_tool_content(bars: str = "\uff5c\uff5c") -> str:
+    return (
+        f"<{bars}DSML{bars} calls>\n"
+        f'<{bars}DSML{bars} invoke name="Read">\n'
+        f'<{bars}DSML{bars} parameter name="file_path">/tmp/x'
+        f"</{bars}DSML{bars} parameter>\n"
+        f"</{bars}DSML{bars} invoke>\n"
+        f'<{bars}DSML{bars} invoke name="Bash">\n'
+        f'<{bars}DSML{bars} parameter name="cmd">ls -la'
+        f"</{bars}DSML{bars} parameter>\n"
+        f"</{bars}DSML{bars} invoke>\n"
+        f"</{bars}DSML{bars} calls>"
+    )
+
+
+def _dsml_unnamed_invoke_content(bars: str = "\uff5c\uff5c") -> str:
+    return (
+        f"<{bars}DSML{bars} calls>\n"
+        f'<{bars}DSML{bars} invoke name="Read">\n'
+        f'<{bars}DSML{bars} parameter name="file_path">/tmp/x'
+        f"</{bars}DSML{bars} parameter>\n"
+        f"</{bars}DSML{bars} invoke>\n"
+        f'<{bars}DSML{bars} invoke name="">\n'
+        f'<{bars}DSML{bars} parameter name="cmd">ls -la'
+        f"</{bars}DSML{bars} parameter>\n"
+        f"</{bars}DSML{bars} invoke>\n"
+        f"</{bars}DSML{bars} calls>"
+    )
+
+
+@pytest.mark.parametrize("bars", ["\uff5c\uff5c", "||"])
+@pytest.mark.asyncio
+async def test_native_deepseek_stream_parses_dsml_tool_calls(tmp_path, monkeypatch, bars):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    seen: list[httpx.Request] = []
+    events = [
+        {
+            "v": {
+                "response": {
+                    "message_id": "m1",
+                    "fragments": [{"type": "RESPONSE", "content": _dsml_tool_content(bars)}],
+                    "finish_reason": "stop",
+                }
+            }
+        }
+    ]
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(_upstream_handler(events, seen)),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": "read a.txt"}],
+                "tools": [{"type": "function", "function": {"name": "Read"}}],
+                "stream": True,
+            },
+        )
+        body = b"".join([chunk async for chunk in response.aiter_bytes()])
+    assert response.status_code == 200
+    assert b'"tool_calls"' in body
+    assert b'"Read"' in body
+    assert b'"Bash"' in body
+    chunks = [
+        json.loads(line[len(b"data: ") :])
+        for line in body.splitlines()
+        if line.startswith(b"data: ") and b"[DONE]" not in line
+    ]
+    emitted = [
+        call for chunk in chunks for call in chunk["choices"][0]["delta"].get("tool_calls", [])
+    ]
+    assert [call["index"] for call in emitted] == [0, 1]
+    assert [call["function"]["name"] for call in emitted] == ["Read", "Bash"]
+    assert b"malformed_tool_call" not in body
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert b"[DONE]" in body
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_chat_parses_fullwidth_dsml_tool_calls(tmp_path, monkeypatch):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    seen: list[httpx.Request] = []
+    events = [
+        {
+            "v": {
+                "response": {
+                    "message_id": "m1",
+                    "fragments": [{"type": "RESPONSE", "content": _dsml_tool_content()}],
+                    "finish_reason": "stop",
+                }
+            }
+        }
+    ]
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(_upstream_handler(events, seen)),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": "read a.txt"}],
+                "tools": [{"type": "function", "function": {"name": "Read"}}],
+            },
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    choice = payload["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert not choice["message"]["content"]
+    calls = choice["message"]["tool_calls"]
+    assert [call["function"]["name"] for call in calls] == ["Read", "Bash"]
+    assert calls[0]["function"]["arguments"] == '{"file_path":"/tmp/x"}'
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_stream_reports_malformed_dsml_after_prose(tmp_path, monkeypatch):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    seen: list[httpx.Request] = []
+    bars = "\uff5c\uff5c"
+    content = f'Sure.\n<{bars}DSML{bars} invoke name="Read">'
+    events = [
+        {
+            "v": {
+                "response": {
+                    "message_id": "m1",
+                    "fragments": [{"type": "RESPONSE", "content": content}],
+                    "finish_reason": "stop",
+                }
+            }
+        }
+    ]
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(_upstream_handler(events, seen)),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": "read a.txt"}],
+                "tools": [{"type": "function", "function": {"name": "Read"}}],
+                "stream": True,
+            },
+        )
+        body = b"".join([chunk async for chunk in response.aiter_bytes()])
+    assert response.status_code == 200
+    assert b"malformed_tool_call" in body
+    text = body.decode()
+    assert "DSML" not in text
+    assert bars not in text
+    assert "Sure." not in text
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_stream_rejects_dsml_invoke_without_name(tmp_path, monkeypatch):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    seen: list[httpx.Request] = []
+    events = [
+        {
+            "v": {
+                "response": {
+                    "message_id": "m1",
+                    "fragments": [{"type": "RESPONSE", "content": _dsml_unnamed_invoke_content()}],
+                    "finish_reason": "stop",
+                }
+            }
+        }
+    ]
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(_upstream_handler(events, seen)),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": "read a.txt"}],
+                "tools": [{"type": "function", "function": {"name": "Read"}}],
+                "stream": True,
+            },
+        )
+        body = b"".join([chunk async for chunk in response.aiter_bytes()])
+    assert response.status_code == 200
+    assert b'"tool_calls"' not in body
+    assert b"malformed_tool_call" in body
+    assert "DSML" not in body.decode()
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_chat_rejects_dsml_invoke_without_name(tmp_path, monkeypatch):
+    async def fake_solve(self, challenge):
+        return 42
+
+    monkeypatch.setattr(PowSolver, "solve", fake_solve)
+    seen: list[httpx.Request] = []
+    events = [
+        {
+            "v": {
+                "response": {
+                    "message_id": "m1",
+                    "fragments": [{"type": "RESPONSE", "content": _dsml_unnamed_invoke_content()}],
+                    "finish_reason": "stop",
+                }
+            }
+        }
+    ]
+    app = create_deepseek_app(
+        _store(tmp_path),
+        transport=httpx.MockTransport(_upstream_handler(events, seen)),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": "read a.txt"}],
+                "tools": [{"type": "function", "function": {"name": "Read"}}],
+            },
+        )
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "malformed_tool_call"
+
+
 class _EarlyCloseCompletion:
     def __init__(self) -> None:
         self.parser = DeepSeekStreamParser()

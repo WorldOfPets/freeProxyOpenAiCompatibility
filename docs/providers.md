@@ -193,7 +193,10 @@ answer. Inline-ошибки в 200-кадре (`Unauthorized`, `Not_Found`, WAF,
 - PoW `DeepSeekHashV1` через официальный WASM и `wasmtime`;
 - `POST /api/v0/chat_session/create`, `POST /api/v0/chat_completion`;
 - разбор `THINK`/`REASONING`, `RESPONSE`/`SEARCH`, patch-операций;
-- tool-call prompt shim и защита от утечки сломанной разметки.
+- tool-call prompt shim, разбор нативного DSML DeepSeek с полноширинными
+  вертикальными чертами: блоки `invoke`/`parameter` превращаются в OpenAI
+  `tool_calls`, несколько `invoke` в одном ответе поддерживаются, а сломанная
+  разметка возвращает `malformed_tool_call`.
 
 Модели: `deepseek-chat`, `deepseek-default`, `deepseek-v4-flash`,
 `deepseek-v4.1-flash`, `deepseek-reasoner`, `deepseek-r1`,
