@@ -85,7 +85,7 @@ HTML-шаблоны используют Jinja autoescape; динамическ�
 | `/ui/login` | форма admin key (в loopback-режиме редиректит на `/ui`) |
 | `/ui/logout` | `POST` + CSRF, завершение сессии |
 | `/ui/providers` | health, breaker, RPM/квоты/concurrency, сброс провайдера |
-| `/ui/models` | alias'ы, fallback-цепочки, доступные модели |
+| `/ui/models` | алиасы, fallback-цепочки, доступные модели |
 | `/ui/auth` | auth-статус, GigaChat credentials, экспорт auth-файлов |
 | `/ui/logs` | ring buffer логов с фильтрами и polling |
 | `/ui/playground` | тестовый чат через SSE |
@@ -96,7 +96,29 @@ HTML-шаблоны используют Jinja autoescape; динамическ�
 провайдера, экспорта, polling логов, SSE-теста, копирования/скачивания конфига.
 
 Мобильная вёрстка адаптивная, шрифты системные, тёмная тема поддерживается
-через `prefers-color-scheme`.
+через `prefers-color-scheme`. Максимальная ширина контента — 1240 px, на
+мобильном навигация сворачивается в меню, таблицы превращаются в карточки или
+прокручиваются локально.
+
+## Скриншоты
+
+Снимки сделаны с локальным stub-провайдером: реальные аккаунты, `.env` и сеть
+не используются.
+
+![Обзор](images/ui/dashboard-desktop.png)
+
+![Провайдеры](images/ui/providers-desktop.png)
+
+Пересборка:
+
+```bash
+uv run playwright install chromium  # один раз
+uv run python scripts/ui_screenshots.py
+```
+
+Скрипт поднимает приложение на свободном loopback-порту, снимает desktop
+1440×900 и mobile 390×844 для всех страниц и сохраняет PNG в
+`docs/images/ui/`.
 
 ## JSON API
 
@@ -216,5 +238,5 @@ disconnect/`CancelledError` отмена пробрасывается после
 - In-memory throttle логина и сессии рассчитаны на локальный однопользовательский
   сценарий; для публичного доступа нужен TLS reverse proxy и admin key.
 - UI не делает destructive clear-all авторизации: только статус и экспорт.
-- Скриншоты будут добавлены отдельно frontend-агентом; здесь только
-  функциональные шаблоны и минимальный CSS.
+- Скриншоты лежат в `docs/images/ui/`; генератор — `scripts/ui_screenshots.py`
+  (Playwright + stub-провайдер, без реальных аккаунтов).
