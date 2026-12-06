@@ -223,3 +223,35 @@ async def test_test_chat_requires_csrf() -> None:
         )
         assert response.status_code == 403
         assert response.json()["error"]["code"] == "csrf_failed"
+
+
+@pytest.mark.asyncio
+async def test_omitted_max_tokens_uses_low_cap_default() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"ok": True})
+        return sse_response()
+
+    settings = make_settings(
+        admin_api_key="",
+        max_output_tokens=100,
+        default_max_tokens=100,
+    )
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        csrf = await _csrf(client)
+        response = await client.post(
+            "/ui/api/test-chat",
+            json={"model": "auto", "prompt": "hi"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert response.status_code == 200
+        meta = parse_events(response.text)[0][1]
+        assert meta["max_tokens"] == 100
+
+        too_many = await client.post(
+            "/ui/api/test-chat",
+            json={"model": "auto", "prompt": "hi", "max_tokens": 256},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert too_many.status_code == 422
+        assert too_many.json()["error"]["code"] == "invalid_max_tokens"

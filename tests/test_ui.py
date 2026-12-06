@@ -12,13 +12,16 @@ from typing import Any
 import httpx
 import pytest
 from asgi_lifespan import LifespanManager
+from starlette.requests import Request
+from starlette.responses import HTMLResponse
 
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore
 from freeproxy.logging import LogBuffer, LogBufferHandler
 from freeproxy.main import create_app
 from freeproxy.services import admin_ops
-from freeproxy.ui.security import UISessionStore
+from freeproxy.ui import rendering
+from freeproxy.ui.security import UISessionCapacityError, UISessionStore
 
 from .conftest import gateway, make_config, make_settings
 
@@ -466,6 +469,7 @@ async def test_models_and_opencode_config() -> None:
         assert body["filename"] == "opencode.jsonc"
         assert body["base_url"] == "http://127.0.0.1:8080/v1"
         assert body["models"] == ["auto", "coding"]
+        assert body["anonymous_mode"] is False
         assert "client-key-sentinel-000000000000" not in response.text
         assert CLIENT_KEY not in response.text
 
@@ -491,6 +495,7 @@ async def test_opencode_config_mentions_anonymous_placeholder() -> None:
     async with gateway(settings, make_config(), handler) as (_app, client):
         await _loopback_csrf(client)
         body = (await client.get("/ui/api/opencode-config")).json()
+        assert body["anonymous_mode"] is True
         assert "FREEPROXY_API_KEY=local" in body["content"]
         without_comments = "\n".join(
             line for line in body["content"].splitlines() if not line.strip().startswith("//")
@@ -939,3 +944,267 @@ async def test_native_form_logout_accepts_null_origin() -> None:
         assert response.status_code == 303
         assert response.headers["location"] == "/ui/login"
         assert "Вход в консоль" in (await client.get("/ui")).text
+
+
+def test_session_store_protects_authenticated_sessions_from_preauth_flood() -> None:
+    store = UISessionStore(max_sessions=2)
+    admin = store.create(authenticated=True)
+    first_preauth = store.create()
+    assert len(store) == 2
+
+    second_preauth = store.create()
+    assert len(store) == 2
+    assert store.get(admin.id) is admin
+    assert store.get(first_preauth.id) is None
+    assert store.get(second_preauth.id) is second_preauth
+
+    third_preauth = store.create()
+    assert store.get(admin.id) is admin
+    assert store.get(second_preauth.id) is None
+    assert store.get(third_preauth.id) is third_preauth
+
+
+def test_session_store_refuses_to_evict_authenticated_sessions() -> None:
+    store = UISessionStore(max_sessions=2)
+    first = store.create(authenticated=True)
+    second = store.create(authenticated=True)
+
+    with pytest.raises(UISessionCapacityError):
+        store.create()
+    with pytest.raises(UISessionCapacityError):
+        store.create(authenticated=True)
+    with pytest.raises(UISessionCapacityError):
+        store.rotate("missing-session", authenticated=False)
+
+    assert store.get(first.id) is first
+    assert store.get(second.id) is second
+    assert len(store) == 2
+
+
+@pytest.mark.asyncio
+async def test_admin_session_survives_preauth_flood() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        await _login(client)
+        admin_session = client.cookies.get(SESSION_COOKIE)
+        assert admin_session
+        app.state.ui_sessions.max_sessions = 2
+
+        for _ in range(6):
+            flood_client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1",
+            )
+            async with flood_client:
+                page = await flood_client.get("/ui")
+            assert page.status_code == 200
+
+        assert app.state.ui_sessions.get(admin_session) is not None
+        dashboard = await client.get("/ui")
+        assert dashboard.status_code == 200
+        assert "Обзор" in dashboard.text
+
+
+@pytest.mark.asyncio
+async def test_capacity_full_of_authenticated_sessions_returns_503() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        await _login(client)
+        admin_session = client.cookies.get(SESSION_COOKIE)
+        app.state.ui_sessions.max_sessions = 1
+
+        flood_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+        )
+        async with flood_client:
+            blocked = await flood_client.get("/ui")
+
+        assert blocked.status_code == 503
+        assert blocked.headers["content-type"].startswith("text/html")
+        assert "ui_capacity" in blocked.text
+        assert app.state.ui_sessions.get(admin_session) is not None
+        assert (await client.get("/ui")).status_code == 200
+
+
+def test_log_buffer_handler_skips_self_polling() -> None:
+    buffer = LogBuffer()
+    handler = LogBufferHandler(buffer)
+
+    poll = logging.LogRecord("freeproxy.request", logging.INFO, __file__, 1, "request", (), None)
+    poll.path = "/ui/api/logs"
+    handler.emit(poll)
+    assert buffer.size == 0
+
+    api = logging.LogRecord("freeproxy.request", logging.INFO, __file__, 1, "request", (), None)
+    api.path = "/v1/chat/completions"
+    handler.emit(api)
+    assert buffer.size == 1
+
+    ui_page = logging.LogRecord("freeproxy.request", logging.INFO, __file__, 1, "request", (), None)
+    ui_page.path = "/ui/logs"
+    handler.emit(ui_page)
+    assert buffer.size == 2
+
+
+def test_request_id_is_not_treated_as_a_bare_secret() -> None:
+    from freeproxy.sanitize import redact_text
+
+    request_id = "a" * 32
+    verification_id = "c" * 32
+    long_token = "b" * 32
+    record = logging.LogRecord(
+        "freeproxy.test",
+        logging.WARNING,
+        __file__,
+        1,
+        f"failed with {long_token}",
+        (),
+        None,
+    )
+    record.request_id = request_id
+    record.verification_id = verification_id
+
+    buffer = LogBuffer()
+    entry = buffer.add(record)
+    assert entry["request_id"] == request_id
+    assert entry["verification_id"] == verification_id
+    assert long_token not in entry["message"]
+    assert "[redacted]" in entry["message"]
+    assert redact_text(request_id, redact_bare_tokens=False) == request_id
+    assert redact_text(request_id) == "[redacted]"
+
+
+@pytest.mark.asyncio
+async def test_static_assets_follow_loopback_boundary() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        normal = await client.get("/ui/static/app.css")
+        assert normal.status_code == 200
+        blocked = await client.get(
+            "/ui/static/app.css",
+            headers={"Host": "evil.example"},
+        )
+        assert blocked.status_code == 403
+        assert "Forbidden" in blocked.text
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        allowed = await client.get(
+            "/ui/static/app.css",
+            headers={"Host": "evil.example"},
+        )
+        assert allowed.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_unhandled_ui_page_errors_are_html_and_api_errors_json() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async def boom() -> None:
+        raise RuntimeError("sentinel-exception-body")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, _client):
+        app.add_api_route("/ui/_boom", boom, methods=["GET"], include_in_schema=False)
+        app.add_api_route("/ui/api/_boom", boom, methods=["GET"], include_in_schema=False)
+
+        raw = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://127.0.0.1",
+        )
+        async with raw:
+            page = await raw.get("/ui/_boom")
+            api = await raw.get("/ui/api/_boom")
+
+        assert page.status_code == 500
+        assert page.headers["content-type"].startswith("text/html")
+        assert "Внутренняя ошибка UI." in page.text
+        assert "sentinel-exception-body" not in page.text
+
+        assert api.status_code == 500
+        assert api.headers["content-type"].startswith("application/json")
+        assert api.json()["error"]["code"] == "internal_error"
+        assert "sentinel-exception-body" not in api.text
+
+        buffer = app.state.log_buffer
+        assert buffer is not None
+        entries = buffer.snapshot()
+        assert "sentinel-exception-body" not in json.dumps(entries)
+        assert "ui.unhandled_error" in {entry.get("event") for entry in entries}
+
+
+def test_render_sets_admin_key_required_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = create_app(make_settings(), make_config(), start_discovery=False)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/ui",
+        "headers": [],
+        "app": app,
+        "state": {},
+        "client": ("127.0.0.1", 1),
+    }
+    captured: dict[str, Any] = {}
+
+    def fake_template_response(
+        request: Request,
+        name: str,
+        context: dict[str, Any] | None = None,
+        status_code: int = 200,
+        **_kwargs: Any,
+    ) -> HTMLResponse:
+        captured.update(context or {})
+        return HTMLResponse("ok", status_code=status_code)
+
+    monkeypatch.setattr(rendering.templates, "TemplateResponse", fake_template_response)
+    response = rendering.render(Request(scope), "error.html", {})
+    assert response.status_code == 200
+    assert captured["admin_key_required"] is True
+
+
+def test_default_store_survives_260_preauth_flood() -> None:
+    store = UISessionStore()
+    admin = store.create(authenticated=True)
+
+    for _ in range(260):
+        store.create(authenticated=False)
+
+    assert store.get(admin.id) is admin
+    assert len(store) == store.max_sessions == 256
+
+
+@pytest.mark.asyncio
+async def test_logs_self_poll_does_not_consume_ring_buffer() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(admin_api_key="", log_level="INFO")
+    async with gateway(settings, make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        buffer = app.state.log_buffer
+        before = buffer.size
+
+        await client.get("/ui/api/logs")
+        assert buffer.size == before
+
+        await client.get("/ui/api/overview")
+        assert buffer.size == before + 1
+
+
+def test_rotate_preauth_to_authenticated_works_at_capacity_one() -> None:
+    store = UISessionStore(max_sessions=1)
+    preauth = store.create(authenticated=False)
+    authenticated = store.rotate(preauth.id, authenticated=True)
+
+    assert store.get(preauth.id) is None
+    assert store.get(authenticated.id) is authenticated
+    assert authenticated.authenticated is True
+    assert len(store) == 1

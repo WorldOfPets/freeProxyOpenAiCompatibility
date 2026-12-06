@@ -20,6 +20,8 @@ from .rendering import render
 from .security import (
     LoginThrottle,
     UISession,
+    UISessionCapacityError,
+    UISessionStore,
     clear_session_cookie,
     peer_address,
     request_is_https,
@@ -44,11 +46,38 @@ router = APIRouter(
 )
 
 
-def _store(request: Request) -> Any:
+def _store(request: Request) -> UISessionStore:
     store = getattr(request.app.state, "ui_sessions", None)
     if store is None:
         raise UIError("UI-сессии недоступны.", status_code=503, code="ui_unavailable")
     return store
+
+
+def _capacity_error() -> UIError:
+    return UIError(
+        "Лимит активных UI-сессий исчерпан. Перезапустите шлюз или дождитесь истечения сессий.",
+        status_code=503,
+        code="ui_capacity",
+    )
+
+
+def _create_session(store: UISessionStore, *, authenticated: bool = False) -> UISession:
+    try:
+        return store.create(authenticated=authenticated)
+    except UISessionCapacityError:
+        raise _capacity_error() from None
+
+
+def _rotate_session(
+    store: UISessionStore,
+    session_id: str | None,
+    *,
+    authenticated: bool,
+) -> UISession:
+    try:
+        return store.rotate(session_id, authenticated=authenticated)
+    except UISessionCapacityError:
+        raise _capacity_error() from None
 
 
 def _throttle(request: Request) -> LoginThrottle:
@@ -69,7 +98,7 @@ def _render_login(
     session = session_from_request(request)
     created = False
     if session is None:
-        session = store.create(authenticated=False)
+        session = _create_session(store, authenticated=False)
         created = True
     response = render(
         request,
@@ -116,7 +145,7 @@ async def dashboard(request: Request) -> HTMLResponse:
         if settings.admin_key:
             return _render_login(request)
         # Loopback mode: no key exists, the network boundary is the auth.
-        session = _store(request).create(authenticated=False)
+        session = _create_session(_store(request), authenticated=False)
         return await _render_dashboard(request, session, created=True)
     if settings.admin_key and not session.authenticated:
         return _render_login(request)
@@ -188,7 +217,7 @@ async def login_submit(request: Request) -> Any:
             status_code=401,
         )
     throttle.clear(peer)
-    rotated = store.rotate(session.id, authenticated=True)
+    rotated = _rotate_session(store, session.id, authenticated=True)
     response = RedirectResponse("/ui", status_code=303)
     set_session_cookie(response, request, rotated)
     return response
@@ -408,7 +437,7 @@ class TestChatRequest(BaseModel):
 
     model: str = Field(min_length=1, max_length=200)
     prompt: str
-    max_tokens: int = 256
+    max_tokens: int | None = None
 
 
 @router.post("/api/test-chat")
@@ -447,7 +476,8 @@ async def api_test_chat(
             code="prompt_too_long",
         )
     cap = test_chat_max_tokens(settings)
-    if payload.max_tokens < 1 or payload.max_tokens > cap:
+    max_tokens = payload.max_tokens if payload.max_tokens is not None else min(256, cap)
+    if max_tokens < 1 or max_tokens > cap:
         raise UIError(
             f"max_tokens должен быть от 1 до {cap}.",
             status_code=422,
@@ -469,7 +499,7 @@ async def api_test_chat(
             request.app,
             model=model,
             prompt=prompt,
-            max_tokens=payload.max_tokens,
+            max_tokens=max_tokens,
             api_key=api_key,
         ),
         media_type="text/event-stream",

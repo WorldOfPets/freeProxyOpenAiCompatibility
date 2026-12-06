@@ -41,6 +41,15 @@ UI_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
 _SAFE_FETCH_SITES = frozenset({"same-origin", "none"})
 
 
+class UISessionCapacityError(RuntimeError):
+    """Raised when every session slot is occupied by an authenticated session.
+
+    Authenticated sessions are never evicted to make room for anonymous
+    pre-auth sessions: otherwise a flood of ``GET /ui`` would silently log the
+    operator out.
+    """
+
+
 @dataclass
 class UISession:
     id: str
@@ -85,8 +94,16 @@ class UISessionStore:
 
     def _evict_locked(self) -> None:
         while len(self._sessions) >= self.max_sessions:
+            unauthenticated = [
+                session_id for session_id, item in self._sessions.items() if not item.authenticated
+            ]
+            if not unauthenticated:
+                raise UISessionCapacityError(
+                    "session capacity is reserved for authenticated sessions"
+                )
             oldest = min(
-                self._sessions, key=lambda session_id: self._sessions[session_id].expires_at
+                unauthenticated,
+                key=lambda session_id: self._sessions[session_id].expires_at,
             )
             self._sessions.pop(oldest, None)
 
@@ -362,6 +379,7 @@ __all__ = [
     "SESSION_TTL_SECONDS",
     "UISecurityHeadersMiddleware",
     "UISession",
+    "UISessionCapacityError",
     "UISessionStore",
     "LoginThrottle",
     "clear_session_cookie",

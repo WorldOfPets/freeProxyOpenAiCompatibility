@@ -78,12 +78,12 @@ def _record_ts(record: logging.LogRecord) -> str:
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _safe_extra(value: Any) -> Any:
+def _safe_extra(value: Any, *, redact_bare_tokens: bool = True) -> Any:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
         return value
-    return redact_text(value, limit=500)
+    return redact_text(value, limit=500, redact_bare_tokens=redact_bare_tokens)
 
 
 def _record_payload(record: logging.LogRecord, seq: int) -> dict[str, Any]:
@@ -97,7 +97,12 @@ def _record_payload(record: logging.LogRecord, seq: int) -> dict[str, Any]:
     for field in _EXTRA_FIELDS:
         value = getattr(record, field, None)
         if value is not None:
-            payload[field] = _safe_extra(value)
+            # Structured correlation IDs are not credentials and are needed to
+            # match a UI log line with /admin/status and upstream requests.
+            payload[field] = _safe_extra(
+                value,
+                redact_bare_tokens=field not in {"request_id", "verification_id"},
+            )
     if record.exc_info and record.exc_info[0] is not None:
         payload["exception_type"] = record.exc_info[0].__name__
     return payload
@@ -178,6 +183,11 @@ class LogBufferHandler(logging.Handler):
         self.buffer = buffer
 
     def emit(self, record: logging.LogRecord) -> None:
+        # The UI polls its own log endpoint every couple of seconds; storing
+        # those access-log records would evict real entries from the ring
+        # buffer. stdout access logging remains unchanged.
+        if getattr(record, "path", "") == "/ui/api/logs":
+            return
         try:
             self.buffer.add(record)
         except Exception:  # noqa: BLE001 - logging must never break the caller

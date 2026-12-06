@@ -27,8 +27,18 @@ _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
 _SECRET_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_-]{32,}\b")
 
 
-def redact_text(value: object, *, limit: int = 4000) -> str:
-    """Return *value* as text with credentials and long tokens removed."""
+def redact_text(
+    value: object,
+    *,
+    limit: int = 4000,
+    redact_bare_tokens: bool = True,
+) -> str:
+    """Return *value* as text with credentials and long tokens removed.
+
+    ``redact_bare_tokens=False`` keeps labelled secrets protected (headers,
+    ``token=``, ``Bearer``, ``sk-``) but preserves structured identifiers such
+    as a 32-character ``request_id`` or ``verification_id``.
+    """
     if value is None:
         return ""
     text = str(value)
@@ -39,7 +49,8 @@ def redact_text(value: object, *, limit: int = 4000) -> str:
     # A bare high-entropy token (an upstream cookie value, for example) is not
     # labelled, but it is still a credential. Keep short IDs (request IDs,
     # session IDs) readable.
-    text = _SECRET_TOKEN_RE.sub("[redacted]", text)
+    if redact_bare_tokens:
+        text = _SECRET_TOKEN_RE.sub("[redacted]", text)
     return text[:limit]
 
 

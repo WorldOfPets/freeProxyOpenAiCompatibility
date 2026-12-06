@@ -70,6 +70,7 @@ def render(
     csrf_token, authenticated = _current_csrf(request)
     body.setdefault("csrf_token", csrf_token)
     body.setdefault("authenticated", authenticated)
+    body.setdefault("admin_key_required", bool(request.app.state.settings.admin_key))
     return templates.TemplateResponse(request, name, body, status_code=status_code)
 
 

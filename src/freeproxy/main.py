@@ -18,7 +18,6 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.staticfiles import StaticFiles
 
 from .api import admin, chat, health, models, responses
 from .auth.paths import AuthPaths
@@ -45,6 +44,7 @@ from .ui import UIError, UISessionStore, render_error_page
 from .ui import router as ui_router
 from .ui.rendering import STATIC_DIR
 from .ui.security import UISecurityHeadersMiddleware
+from .ui.static import LoopbackOnlyStaticFiles
 from .verification.broker import VerificationBroker
 from .verification.browser import validate_refreshed_credentials
 
@@ -606,12 +606,27 @@ def create_app(
         )
 
     @app.exception_handler(Exception)
-    async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception(
-            "unhandled error",
-            extra={"request_id": getattr(request.state, "request_id", None)},
-        )
-        if request.url.path.startswith("/ui"):
+    async def unhandled_error_handler(request: Request, exc: Exception) -> Any:
+        path = request.url.path
+        is_ui = path == "/ui" or path.startswith("/ui/")
+        if is_ui:
+            # UI errors must not put a request body, prompt or token from the
+            # exception text into logs; keep only the exception type.
+            logger.error(
+                "unhandled ui error (%s)",
+                type(exc).__name__,
+                extra={
+                    "request_id": getattr(request.state, "request_id", None),
+                    "event": "ui.unhandled_error",
+                    "status": "failed",
+                },
+            )
+        else:
+            logger.exception(
+                "unhandled error",
+                extra={"request_id": getattr(request.state, "request_id", None)},
+            )
+        if path.startswith("/ui/api/"):
             return JSONResponse(
                 status_code=500,
                 content={
@@ -620,6 +635,13 @@ def create_app(
                         "code": "internal_error",
                     }
                 },
+            )
+        if is_ui:
+            return render_error_page(
+                request,
+                500,
+                "internal_error",
+                "Внутренняя ошибка UI.",
             )
         return JSONResponse(
             status_code=500,
@@ -638,7 +660,14 @@ def create_app(
     app.include_router(responses.router)
     app.include_router(models.router)
     app.include_router(admin.router)
-    app.mount("/ui/static", StaticFiles(directory=str(STATIC_DIR)), name="ui-static")
+    app.mount(
+        "/ui/static",
+        LoopbackOnlyStaticFiles(
+            str(STATIC_DIR),
+            settings_getter=lambda: app.state.settings,
+        ),
+        name="ui-static",
+    )
     app.include_router(ui_router)
 
     def custom_openapi() -> dict[str, Any]:

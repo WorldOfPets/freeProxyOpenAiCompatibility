@@ -332,6 +332,7 @@ def opencode_config_payload(state: Any) -> dict[str, Any]:
         "content": content,
         "base_url": f"{base_url}/v1",
         "models": sorted(models),
+        "anonymous_mode": not settings.api_key_list and settings.allow_anonymous,
     }
 
 

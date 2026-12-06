@@ -799,7 +799,7 @@ Retry-After: 60          # только при 429/503
 | `GET` | `/health` | нет | liveness |
 | `GET` | `/readyz` | нет | проверка upstream'ов |
 | `GET` | `/ui` | admin key / loopback | локальный веб-интерфейс (вне OpenAPI) |
-| `*` | `/ui/api/*` | сессия UI + CSRF | JSON API интерфейса (вне OpenAPI) |
+| `*` | `/ui/api/*` | GET — сессия UI; POST — сессия UI + CSRF | JSON/SSE API интерфейса (вне OpenAPI) |
 | `GET` | `/v1/models` | да | список моделей |
 | `POST` | `/v1/chat/completions` | да | чат, JSON или SSE |
 | `POST` | `/v1/responses` | да | Responses API (Codex), JSON или SSE |

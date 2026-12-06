@@ -30,17 +30,25 @@ UI не нужно включать отдельным флагом и он не
    используются** — их может подделать клиент).
 2. **`FP_ADMIN_API_KEY` пуст.** UI доступен только с loopback
    (`127.0.0.1`, `::1`, `localhost`). Запросы с `Forwarded`,
-   `X-Forwarded-For` или не-loopback `Host` отклоняются с `403`. Для удалённого
-   доступа задайте admin key и поставьте TLS reverse proxy.
+   `X-Forwarded-For` или не-loopback `Host` отклоняются с `403`;
+   `X-Forwarded-Proto` не запрещён, но игнорируется (схема берётся из самого
+   запроса). Для удалённого доступа задайте admin key и поставьте TLS reverse
+   proxy.
 
 Все страницы `/ui/*` и все `/ui/api/*`, кроме `/ui/static/*`, используют
-серверную сессию. `/ui/static/*` отдаётся без сессии (только CSS/JS пакета).
+серверную сессию. `/ui/static/*` отдаётся без сессии (только CSS/JS пакета),
+но в loopback-режиме подчиняется той же проверке `Host`, `Forwarded` и
+`X-Forwarded-For`; при заданном admin key ассеты доступны до входа, чтобы
+загрузилась страница логина.
 
 ## Сессии, CSRF и cookie
 
 - Сессии in-memory: TTL 8 часов, не более 256 штук, просроченные удаляются при
-  обращении. Это осознанно: несколько воркеров uvicorn не разделяют сессии и
-  ring buffer логов, запускайте один процесс.
+  обращении. При переполнении сначала вытесняются только pre-auth сессии
+  (`authenticated=false`); если все слоты заняты authenticated-сессиями, новая
+  сессия не создаётся, а UI отвечает безопасным `503 ui_capacity`. Это
+  осознанно: несколько воркеров uvicorn не разделяют сессии и ring buffer
+  логов, запускайте один процесс.
 - Cookie: `fp_ui_session`, `HttpOnly`, `SameSite=Lax`, `Path=/ui`,
   `Max-Age=28800`, `Secure` при HTTPS (в admin-key режиме также при
   `X-Forwarded-Proto: https` от TLS reverse proxy).
@@ -53,8 +61,8 @@ UI не нужно включать отдельным флагом и он не
   проверяемого origin (нативный form POST при `no-referrer`, opaque/sandboxed
   контексты), но CSRF-токен всё равно обязателен; произвольные значения
   `Origin` запрещены. В режиме admin key `X-Forwarded-Proto` учитывается для
-  сверки схемы за TLS reverse proxy; в loopback-режиме такие заголовки
-  запрещены.
+  сверки схемы за TLS reverse proxy; в loopback-режиме он игнорируется, а
+  `Forwarded`/`X-Forwarded-For` запрещены.
 - `POST /ui/logout` требует CSRF, удаляет серверную сессию и cookie.
 - CSRF-токен не является секретом, но и он, и session ID не пишутся в логи.
 
@@ -98,7 +106,9 @@ HTML-шаблоны используют Jinja autoescape; динамическ�
 сервером и полезны без JS. Вход и выход работают нативными HTML-формами без
 JavaScript; JS добавляет inline-ошибки и удобство. Для переключения профиля
 лимитов, сброса провайдера, экспорта, polling логов, SSE-теста и
-копирования/скачивания конфига JS нужен.
+копирования/скачивания конфига JS нужен. Каждый шаблон получает
+`admin_key_required` (по умолчанию из `FP_ADMIN_API_KEY`), чтобы скрыть или
+переименовать бейдж локального доступа и кнопку выхода в loopback-режиме.
 
 Мобильная вёрстка адаптивная, шрифты системные, тёмная тема поддерживается
 через `prefers-color-scheme`. Максимальная ширина контента — 1240 px, на
@@ -127,7 +137,8 @@ uv run python scripts/ui_screenshots.py
 
 ## JSON API
 
-Все ответы — JSON. Ошибки имеют вид:
+JSON API отвечает JSON; единственное исключение — `POST /ui/api/test-chat`,
+который отдаёт SSE. Ошибки имеют вид:
 
 ```json
 {"error": {"message": "Текст для оператора", "code": "machine_code"}}
@@ -149,9 +160,9 @@ uv run python scripts/ui_screenshots.py
 
 `providers` не отдают `health.detail`, `breaker.last_error`, upstream-ключи и
 cookies; `base_url` проходит через `safe_url` (userinfo удаляется). Auth API
-не отдаёт абсолютный путь store: под CWD путь относительный, иначе basename.
-GigaChat показывает только `SET|INCOMPLETE|MISSING` и наличие CA bundle, без
-значений.
+не отдаёт абсолютный путь store: под CWD путь относительный, под домашним
+каталогом — `~/...`, иначе basename. GigaChat показывает только
+`SET|INCOMPLETE|MISSING` и наличие CA bundle, без значений.
 
 ## SSE-тест чата
 
@@ -165,8 +176,9 @@ GigaChat показывает только `SET|INCOMPLETE|MISSING` и нали�
 
 - `model` — alias или ID из `GET /v1/models`; иначе `400 invalid_model`;
 - `prompt` — непустой, не длиннее 32 000 символов;
-- `max_tokens` — от 1 до `min(FP_MAX_OUTPUT_TOKENS, 1024)`, по умолчанию 256;
-  превышение — `422 invalid_max_tokens` (без молчаливого clamp).
+- `max_tokens` — от 1 до `min(FP_MAX_OUTPUT_TOKENS, 1024)`; если поле не
+  передано, используется `min(256, этот лимит)`. Явное превышение —
+  `422 invalid_max_tokens` (без молчаливого clamp).
 
 Сервер сам вызывает `POST /v1/chat/completions` с `stream: true` через
 `StreamingASGITransport`, с первым клиентским ключом из `FP_API_KEYS`. Если
@@ -203,7 +215,9 @@ data: {"message":"Безопасный текст","code":"rate_limit_exceeded"}
 
 Cleanup: upstream response и HTTP-клиент закрываются в `finally`; при
 disconnect/`CancelledError` отмена пробрасывается после очистки. Запрос не
-логируется — ни prompt, ни ответ.
+логируется — ни prompt, ни ответ. Обычный access log
+`POST /v1/chat/completions` содержит только метод/путь/статус/длительность,
+без тела; self-poll `/ui/api/logs` в ring buffer не попадает (см. ниже).
 
 ## Логи
 
@@ -216,8 +230,14 @@ disconnect/`CancelledError` отмена пробрасывается после
 сохраняются.
 
 `redact_text` удаляет `Authorization`/`Cookie` заголовки, `Bearer ...`,
-`token=`, `api_key=`, `secret=`, `sk-...` и длинные токены. Фильтрация API:
-`after` (строго больше `seq`), `limit`, `level`, `provider`.
+`token=`, `api_key=`, `secret=`, `sk-...` и длинные токены. Поля
+`request_id` и `verification_id` не считаются «голыми» токенами и сохраняются
+для корреляции; сообщения и остальные extras редактируются полностью.
+Фильтрация API: `after` (строго больше `seq`), `limit`, `level`, `provider`.
+
+Access log самого polling-запроса `GET /ui/api/logs` не записывается в ring
+buffer, чтобы 2-секундный polling не вытеснял полезные записи. В stdout
+access log при этом остаётся.
 
 ## OpenCode-конфиг
 
@@ -232,7 +252,10 @@ disconnect/`CancelledError` отмена пробрасывается после
 - `models` по текущим alias'ам.
 
 При анонимном режиме добавляется комментарий, что можно задать
-`FREEPROXY_API_KEY=local`, но сам ключ не вставляется. `.env` не читается.
+`FREEPROXY_API_KEY=local`, но сам ключ не вставляется. Поле ответа
+`anonymous_mode` (`true` только когда `FP_API_KEYS` пуст и
+`FP_ALLOW_ANONYMOUS=true`) позволяет frontend показать эту подсказку. `.env`
+не читается.
 
 ## Ограничения
 
@@ -241,7 +264,10 @@ disconnect/`CancelledError` отмена пробрасывается после
 - Логин в провайдеры остаётся CLI-шагом: `freeproxy-auth login ...`.
   Капча/WAF не автоматизируются, UI не открывает браузерные профили.
 - In-memory throttle логина и сессии рассчитаны на локальный однопользовательский
-  сценарий; для публичного доступа нужен TLS reverse proxy и admin key.
+  сценарий; для публичного доступа нужен TLS reverse proxy и admin key. Throttle
+  считается по peer IP и не доверяет `Forwarded`/`X-Forwarded-For`; за reverse
+  proxy все клиенты могут выглядеть одним IP, поэтому настройте отдельный rate
+  limit на самом прокси.
 - UI не делает destructive clear-all авторизации: только статус и экспорт.
 - Скриншоты лежат в `docs/images/ui/`; генератор — `scripts/ui_screenshots.py`
   (Playwright + stub-провайдер, без реальных аккаунтов).

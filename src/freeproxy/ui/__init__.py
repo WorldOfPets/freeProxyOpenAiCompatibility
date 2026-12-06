@@ -10,6 +10,12 @@ from __future__ import annotations
 from .errors import UIError
 from .rendering import render_error_page
 from .router import router
-from .security import UISessionStore
+from .security import UISessionCapacityError, UISessionStore
 
-__all__ = ["UIError", "UISessionStore", "render_error_page", "router"]
+__all__ = [
+    "UIError",
+    "UISessionCapacityError",
+    "UISessionStore",
+    "render_error_page",
+    "router",
+]
