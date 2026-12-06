@@ -226,6 +226,66 @@ async def test_off_mode_preserves_legacy_alias_fallback(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_non_parkable_signal_falls_back_to_next_alias_target(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "glm.test":
+            return _verification_error(
+                code="captcha_failed",
+                reason="captcha",
+                action="env_config",
+            )
+        return completion(model="qwen3.7-max")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=60,
+        verification_ttl_seconds=120,
+    )
+    async with gateway(settings, _config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 200
+        assert response.headers["x-freeproxy-provider"] == "qwen"
+        assert calls == ["glm.test", "qwen.test"]
+        assert app.state.runtimes["glm"].breaker.status()["consecutive_failures"] == 1
+        assert app.state.metrics.providers["glm"].errors == 1
+        assert await app.state.verification_broker.list_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_non_parkable_signal_without_next_target_raises(auth_headers):
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return _verification_error(
+            code="captcha_failed",
+            reason="captcha",
+            action="env_config",
+        )
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=60,
+        verification_ttl_seconds=120,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 503
+        body = response.json()["error"]
+        assert body["code"] == "captcha_required"
+        assert body["verification"]["action"] == "env_config"
+        assert body["verification"]["id"] is None
+        assert "FP_GLM_CAPTCHA_SOLVER=1" in body["verification"]["instruction"]
+        assert "FP_GLM_CAPTCHA_SOLVER=1" in body["hint"]
+        assert calls == 1
+        assert await app.state.verification_broker.list_sessions() == []
+
+
+@pytest.mark.asyncio
 async def test_fallback_on_timeout_continues_alias_and_keeps_session(auth_headers):
     calls: list[str] = []
 

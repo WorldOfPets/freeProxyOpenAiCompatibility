@@ -513,6 +513,11 @@ class Settings(BaseSettings):
     # Optional harvested GLM device-token database. Empty/unset means "fall
     # back to the built-in candidate paths" in the captcha solver.
     glm_tokens_db: Path | None = None
+    # The legacy automatic GLM captcha solver is an unsupported operator
+    # exception and stays disabled unless explicitly opted in. Without it GLM
+    # fails closed with a captcha 503 instead of minting a captcha without a
+    # human.
+    glm_captcha_solver: bool = False
 
     # GigaChat (Sber) uses its own GIGA_* environment namespace rather than
     # the FP_ prefix; both spellings are accepted for compatibility.

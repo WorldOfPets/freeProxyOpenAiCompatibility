@@ -53,7 +53,8 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
 - переносим обработку токенов/device-сессий из Go-коллектора токенов и
   референсных Python-скриптов (`captcha_param_gen.py`, `device_token_gen.py`,
   `signature_gen.py`);
-- генерация параметров captcha Aliyun и подпись запроса;
+- генерация параметров captcha Aliyun и подпись запроса (legacy solver выключен
+  по умолчанию, `FP_GLM_CAPTCHA_SOLVER=1`);
 - `/api/v2/chat/completions` SSE;
 - prompt-шим для agent mode/tool calls;
 - пул сессий и cooldown на WAF.
@@ -82,8 +83,9 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
       для tool calls, OpenAI JSON/SSE, in-process ASGI провайдер).
 - [x] Нативный адаптер Qwen (in-process контекст страницы Playwright,
       WAF-safe fetch, создание чата, SSE-парсер, шим для tool calls).
-- [x] Нативный адаптер GLM (прямая HTTP-подпись, captcha Aliyun, fallback на
-      пул device-токенов, SSE-парсер, шим для tool calls).
+- [x] Нативный адаптер GLM (прямая HTTP-подпись, legacy captcha Aliyun только
+      при `FP_GLM_CAPTCHA_SOLVER=1`, fallback на пул device-токенов, SSE-парсер,
+      шим для tool calls).
 - [x] Удалена конфигурация upstream-шлюза и посвящённая ей документация.
 - [x] Native SSE проходит через gateway без полной буферизации:
       `StreamingASGITransport` отдаёт ответ после `http.response.start`, а

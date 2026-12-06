@@ -5,7 +5,8 @@ GigaChat. Все провайдеры работают **внутри одног
 
 - **DeepSeek Web** — PoW через `wasmtime`, сессии и SSE; порт
   [FreeDeepseekAPI](https://github.com/ForgetMeAI/FreeDeepseekAPI);
-- **GLM / Z.AI** — прямой HTTP, подпись, Aliyun captcha и device-token pool;
+- **GLM / Z.AI** — прямой HTTP, подпись, device-token pool и legacy Aliyun
+  captcha (выключена по умолчанию);
   порт [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API);
 - **Qwen Chat** — встроенный Playwright-сеанс, который выполняет запросы из
   реальной страницы (Qwen WAF не пропускает обычный HTTP); порт
@@ -21,8 +22,9 @@ GigaChat. Все провайдеры работают **внутри одног
 
 > **Статус порта.** Внешние bridge-процессы и порты `3001`, `3264`, `9655`
 > больше не нужны. `uv run freeproxy` — единственный сервис. Qwen требует
-> установленный Chrome/Chromium; GLM для captcha использует либо встроенный
-> Python-генератор, либо `tokens.sqlite`, собранный один раз.
+> установленный Chrome/Chromium; GLM по умолчанию не решает captcha
+> автоматически: legacy-генератор включается только `FP_GLM_CAPTCHA_SOLVER=1`,
+> а `tokens.sqlite` собирается один раз для этого же legacy-пути.
 > Подробно: [docs/native-port.md](docs/native-port.md).
 
 ## Возможности
@@ -86,7 +88,7 @@ OpenCode / OpenAI SDK / curl
   ├─ auth + client rate limits
   ├─ alias / namespace routing
   ├─ provider RPM + concurrency + breaker
-  ├─ native/glm.py       → chat.z.ai  (+ Aliyun captcha)
+  ├─ native/glm.py       → chat.z.ai  (legacy captcha solver: opt-in)
   ├─ native/qwen.py      → chat.qwen.ai (Playwright page context)
   ├─ native/deepseek.py  → chat.deepseek.com (PoW + SSE)
   ├─ native/giga.py      → api.giga.chat (OAuth + tools→functions shim)
@@ -294,13 +296,32 @@ FP_API_KEYS=<ваш-длинный-ключ>
 FP_ALLOW_ANONYMOUS=false
 ```
 
-Для GLM captcha нужны креденшелы Aliyun captcha SDK:
-`FP_ALIYUN_CAPTCHA_ACCESS_KEY` и `FP_ALIYUN_CAPTCHA_SECRET_KEY` в `.env`
-(в репозиторий они не попадают). Если есть `tokens.sqlite` от старого
-token-collector, дополнительно укажите `FP_GLM_TOKENS_DB=...`. Без credentials
-GLM вернёт `503` с `verification_action=env_config`; при risk-отказе Aliyun
-соберите пул токенов или пройдите проверку через `freeproxy-verify`.
-`FP_VERIFICATION_MODE=off` возвращает legacy-поведение без HITL-сессий.
+Автоматический GLM captcha solver по умолчанию **выключен**. Он собирает
+Aliyun captcha без человека, считается legacy и не поддерживается; рабочего
+HITL-пути, который выдаёт `captcha_verify_param`, нет. Без флага GLM отвечает
+`503` с `error.code=captcha_failed` и `verification_action=env_config`. Через
+gateway та же ошибка выглядит как `503 captcha_required` с
+`error.verification.action=env_config`.
+
+Legacy-поведение можно вернуть только явным операторским исключением:
+
+```dotenv
+FP_GLM_CAPTCHA_SOLVER=1
+FP_ALIYUN_CAPTCHA_ACCESS_KEY=...
+FP_ALIYUN_CAPTCHA_SECRET_KEY=...
+```
+
+При включённом solver нужны креденшелы Aliyun captcha SDK
+(`FP_ALIYUN_CAPTCHA_ACCESS_KEY`, `FP_ALIYUN_CAPTCHA_SECRET_KEY`; в репозиторий
+они не попадают), а при наличии `tokens.sqlite` от старого token-collector —
+`FP_GLM_TOKENS_DB=...`. `FP_VERIFICATION_MODE` управляет HITL отдельно и solver
+не включает.
+
+**Риск.** Включение solver может нарушать условия upstream и привести к
+ограничению аккаунта. Используйте только собственный Aliyun-аккаунт, не берите
+и не передавайте чужие credentials. `tokens.sqlite` содержит живые токены
+аккаунта: храните его вне репозитория, ограничьте доступ и ротируйте токены
+после любого подозрения на утечку.
 
 Достаточно авторизовать **один** провайдер: `/readyz` вернёт `200`, если хотя бы
 один провайдер здоров, а alias'ы с fallback обойдут недоступные. `FP_API_KEYS`
@@ -897,9 +918,10 @@ print(response.choices[0].message.content)
 | `FP_VERIFICATION_FALLBACK_ON_TIMEOUT` | `false` | продолжить alias fallback после hold-timeout |
 | `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
 | `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
-| `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; значение из `.env` применяется к gateway и важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
-| `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для встроенного GLM captcha |
-| `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для встроенного GLM captcha |
+| `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; используется только при включённом legacy solver, значение из `.env` важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
+| `FP_GLM_CAPTCHA_SOLVER` | `false` | legacy-исключение: включает автоматический GLM captcha solver (неподдерживаемо). Без него GLM возвращает `503`: native `captcha_failed`, через gateway `captcha_required` |
+| `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для legacy GLM captcha solver |
+| `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для legacy GLM captcha solver |
 | `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается |
 | `GIGA_CLIENT_ID` | пусто | client id для Basic-авторизации (альтернатива ключу) |
 | `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
@@ -1065,6 +1087,8 @@ FreeProxyAPI вырос из трёх прокси-серверов для ве�
 [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) с сохранением
 MIT-атрибуции в
 [`src/freeproxy/native/glm_captcha/LICENSE.glm-free-api`](src/freeproxy/native/glm_captcha/LICENSE.glm-free-api).
+Пакет оставлен для совместимости, но legacy solver по умолчанию выключен
+(`FP_GLM_CAPTCHA_SOLVER=false`).
 
 ## GitHub Wiki
 
@@ -1118,9 +1142,11 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - Это неофициальный инструмент. Использование веб-чатов через прокси может
   нарушать ToS провайдеров; аккаунты могут получить ограничения. Решение для
   локальных экспериментов, а не для production.
-- Upstream'ы должны быть авторизованы вручную; шлюз не открывает браузер и не
-  обходит captcha. Для просроченной сессии/captcha используйте
-  `freeproxy-verify`: он открывает профиль только после вашего подтверждения.
+- Upstream'ы должны быть авторизованы вручную; шлюз не открывает браузер и по
+  умолчанию не обходит captcha. Единственное исключение — legacy GLM solver,
+  включаемый явно через `FP_GLM_CAPTCHA_SOLVER=1` (неподдерживаемо). Для
+  просроченной сессии/captcha используйте `freeproxy-verify`: он открывает
+  профиль только после вашего подтверждения.
 - GLM, Qwen, DeepSeek и GigaChat могут менять внутренние API, лимиты и названия
   моделей. При поломке сначала проверяйте upstream, затем
   `scripts/check_upstreams.py`.

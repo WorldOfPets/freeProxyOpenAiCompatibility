@@ -76,7 +76,11 @@ Use `uv add` / `uv remove` for dependencies and commit the updated `uv.lock`.
     Qwen/Arena browser profiles on every complete/cancel/expire/error path.
     Audit through `freeproxy.audit` without tokens, cookies, prompts, request
     bodies or profile paths. `verification_reason`/`action` come from native
-    providers, not from parsing prompts.
+    providers, not from parsing prompts. The legacy GLM captcha solver
+    (`native/glm_captcha/`) is default-off: `FP_GLM_CAPTCHA_SOLVER=1` is an
+    explicit operator exception, not a supported default. Without it GLM fails
+    closed with `503 captcha_failed`, and HITL cannot mint
+    `captcha_verify_param`.
 
 ## Code style
 

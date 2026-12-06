@@ -907,7 +907,14 @@ class ProxyService:
         """
         # An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
         # cannot be solved by opening a browser profile: no session is created.
+        # If another alias target exists, record the failure and let the loop
+        # try it instead of failing the whole request on the first provider.
         if self._is_non_parkable(signal):
+            if has_next_target:
+                runtime.record_failure(status_code=503, detail=signal.code)
+                self.metrics.record_error(runtime.id)
+                failures.append({"provider": runtime.id, "status": 503, "kind": signal.code})
+                return None, None, False
             raise self._verification_error_without_session(runtime.id, signal)
 
         parked = self._parked_by_client.get(identity_id, 0)

@@ -397,6 +397,29 @@ async def test_glm_http_transport_builds_signed_request(tmp_path):
     assert body["features"]["enable_thinking"] is True
 
 
+@pytest.mark.asyncio
+async def test_glm_http_transport_fails_closed_without_solver(tmp_path):
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text="unexpected")
+
+    transport = GlmHttpTransport(
+        tmp_path / "missing-tokens.json",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "glm-5.3", [])
+    error = info.value
+    assert error.status_code == 503
+    assert error.code == "captcha_failed"
+    assert error.verification_reason == "captcha"
+    assert error.verification_action == "env_config"
+    assert "FP_GLM_CAPTCHA_SOLVER=1" in error.message
+    assert requests == []
+
+
 class _FakeSolver:
     async def get(self) -> str:
         return "captcha-param"
@@ -535,6 +558,13 @@ async def test_captcha_solver_aclose_cancels_owned_prefetch():
     assert task.cancelled()
     solver._schedule_prefetch()
     assert solver._prefetch is None
+
+
+@pytest.mark.asyncio
+async def test_disabled_solver_transport_aclose_is_safe(tmp_path):
+    transport = GlmHttpTransport(tmp_path / "missing-tokens.json")
+
+    await transport.aclose()
 
 
 def test_device_token_db_pop(tmp_path):

@@ -1,6 +1,7 @@
 """Human-in-the-loop verification of captcha/WAF/auth challenges.
 
-The gateway never solves a challenge automatically. It pauses the request,
+By default, the gateway does not solve a challenge automatically; the legacy
+GLM captcha solver is an explicit, default-off exception. It pauses the request,
 records an in-memory session and points the operator to the existing browser
 login flow (``freeproxy-auth`` / ``freeproxy-verify``). See
 ``docs/verification.md``.

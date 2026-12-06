@@ -54,6 +54,12 @@ def instruction_for(
                 "Обновите GIGA_AUTH_KEY или GIGA_CLIENT_ID/GIGA_CLIENT_SECRET (и "
                 "GIGA_CA_BUNDLE при необходимости), затем перезапустите шлюз."
             )
+        if provider == "glm" and reason_value is VerificationReason.CAPTCHA:
+            return (
+                "GLM: автоматический captcha solver выключен. Задайте "
+                "FP_GLM_CAPTCHA_SOLVER=1 (legacy, неподдерживаемо) либо уберите GLM "
+                "из маршрута; HITL-путь не выдаёт captcha_verify_param."
+            )
         return f"{name}: обновите переменные окружения провайдера в .env и перезапустите шлюз."
     if reason_value is VerificationReason.WAF_IP:
         return (
@@ -88,6 +94,12 @@ def hint_for(
             return (
                 "Update GIGA_AUTH_KEY or GIGA_CLIENT_ID/GIGA_CLIENT_SECRET in .env, "
                 "then restart the gateway."
+            )
+        if provider == "glm" and reason_value is VerificationReason.CAPTCHA:
+            return (
+                "GLM automatic captcha solver is disabled. Set "
+                "FP_GLM_CAPTCHA_SOLVER=1 (legacy, unsupported) or remove GLM from "
+                "the route. HITL cannot mint captcha_verify_param."
             )
         return (
             f"Update the {name} credentials in .env, then restart the gateway. "
