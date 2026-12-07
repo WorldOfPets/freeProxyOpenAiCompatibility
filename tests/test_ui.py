@@ -491,11 +491,53 @@ async def test_yandex_auth_page_and_models_are_visible(
         assert yandex_auth["has_api_key"] is True
         assert yandex_auth["has_folder_id"] is True
         assert yandex_auth["profile_present"] is False
+        assert yandex_auth["source"] == "store"
         assert "test-yandex-key" not in json.dumps(auth)
         assert "folder-1" not in json.dumps(auth)
 
         models = (await client.get("/ui/api/models")).json()
         assert "yandex/yandexgpt-5.1" in {item["id"] for item in models["models"]}
+
+
+@pytest.mark.asyncio
+async def test_yandex_auth_env_only_is_visible_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.setenv("YANDEX_API_KEY", "env-yandex-key")
+    monkeypatch.setenv("YANDEX_FOLDER_ID", "env-folder")
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth = (await client.get("/ui/api/auth")).json()
+        yandex_auth = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert yandex_auth["configured"] is True
+        assert yandex_auth["has_api_key"] is True
+        assert yandex_auth["has_folder_id"] is True
+        assert yandex_auth["source"] == "env"
+        serialized = json.dumps(auth)
+        assert "env-yandex-key" not in serialized
+        assert "env-folder" not in serialized
+
+        page = await client.get("/ui/auth")
+        assert page.status_code == 200
+        assert "API key" in page.text
+        assert "Folder ID" in page.text
+        assert "Источник" in page.text
+        assert "<code>env</code>" in page.text
+        assert "env-yandex-key" not in page.text
+        assert "env-folder" not in page.text
 
 
 @pytest.mark.asyncio

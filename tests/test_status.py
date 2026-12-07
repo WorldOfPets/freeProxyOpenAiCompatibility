@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from freeproxy import status, up
+from freeproxy.auth.yandex_state import yandex_auth_state
 from tests.test_doctor import TEST_CA_PEM
 
 from ._platform import requires_posix
@@ -20,7 +21,7 @@ GIGA_SECRET = "fake-giga-auth-secret-value"
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
-        if name.startswith(("FP_", "GIGA_")):
+        if name.startswith(("FP_", "GIGA_", "YANDEX_")):
             monkeypatch.delenv(name, raising=False)
 
 
@@ -335,6 +336,76 @@ def test_auth_store_and_gigachat_states_without_secrets(
         assert KEY not in output
         assert ADMIN not in output
         assert "cookie-secret-value" not in output
+
+
+def test_yandex_status_from_store_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path)
+    key = "test-yandex-key"
+    folder = "folder-1"
+    _write_store(
+        tmp_path,
+        entries={"yandex": {"api_key": key, "folder_id": folder}},
+    )
+
+    store_data = status.collect(cwd=tmp_path, include_network=False)
+    store_yandex = store_data["auth"]["providers"]["yandex"]
+    assert store_yandex["configured"] is True
+    assert store_yandex["has_api_key"] is True
+    assert store_yandex["has_folder_id"] is True
+    assert store_yandex["source"] == "store"
+
+    monkeypatch.setenv("YANDEX_API_KEY", "env-yandex-key")
+    monkeypatch.setenv("YANDEX_FOLDER_ID", "env-folder")
+    env_data = status.collect(cwd=tmp_path, include_network=False)
+    env_yandex = env_data["auth"]["providers"]["yandex"]
+    assert env_yandex["configured"] is True
+    assert env_yandex["source"] == "env"
+
+    for data in (store_data, env_data):
+        human = status.render(data)
+        machine = json.dumps(data)
+        for output in (human, machine):
+            assert "test-yandex-key" not in output
+            assert "env-yandex-key" not in output
+            assert "folder-1" not in output
+            assert "env-folder" not in output
+    rendered = status.render(env_data)
+    assert "yandex" in rendered
+    assert "api_key=yes" in rendered
+    assert "folder=yes" in rendered
+    assert "source=env" in rendered
+
+
+def test_yandex_auth_state_source_priority() -> None:
+    store = yandex_auth_state(
+        store_api_key="store-key",
+        store_folder_id="store-folder",
+    )
+    assert store["configured"] is True
+    assert store["source"] == "store"
+
+    env = yandex_auth_state(
+        env_api_key="env-key",
+        env_folder_id="env-folder",
+        config_api_key="config-key",
+        config_folder_id="config-folder",
+        store_api_key="store-key",
+        store_folder_id="store-folder",
+    )
+    assert env["configured"] is True
+    assert env["source"] == "env"
+
+    config = yandex_auth_state(
+        config_api_key="config-key",
+        config_folder_id="config-folder",
+    )
+    assert config["configured"] is True
+    assert config["source"] == "config"
+
+    partial = yandex_auth_state(store_api_key="store-key")
+    assert partial["configured"] is False
+    assert partial["has_api_key"] is True
+    assert partial["has_folder_id"] is False
 
 
 def test_gigachat_fp_aliases_are_recognized(

@@ -6,8 +6,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .. import up
 from ..auth.paths import AuthPaths
-from ..auth.store import AuthStoreError
+from ..auth.store import AuthStoreError, TokenStore
+from ..auth.yandex_state import yandex_auth_state
+from ..config import env_value
 from ..sanitize import safe_path, safe_url
 from ..services import admin_ops
 
@@ -116,7 +119,30 @@ def _giga_summary(settings: Any) -> dict[str, Any]:
     }
 
 
-def _auth_payload_sync(paths: AuthPaths, settings: Any) -> dict[str, Any]:
+def _yandex_auth_sync(paths: AuthPaths, config: Any) -> dict[str, Any]:
+    """Yandex presence flags from env/config/store, with env priority."""
+    try:
+        store_entry = TokenStore(paths.store).provider("yandex") or {}
+    except (AuthStoreError, OSError):
+        store_entry = {}
+    try:
+        env_values = up.merged_env(Path.cwd())
+    except (OSError, UnicodeError):
+        env_values = {}
+    provider = None
+    if config is not None:
+        provider = getattr(config, "provider_map", {}).get("yandex")
+    return yandex_auth_state(
+        env_api_key=env_value(env_values, "YANDEX_API_KEY"),
+        env_folder_id=env_value(env_values, "YANDEX_FOLDER_ID"),
+        config_api_key=(provider.api_key.get_secret_value() if provider is not None else ""),
+        config_folder_id=provider.folder_id if provider is not None else "",
+        store_api_key=store_entry.get("api_key"),
+        store_folder_id=store_entry.get("folder_id"),
+    )
+
+
+def _auth_payload_sync(paths: AuthPaths, settings: Any, config: Any) -> dict[str, Any]:
     result: dict[str, Any] = {
         "store": safe_path(paths.store),
         "providers": [],
@@ -129,14 +155,14 @@ def _auth_payload_sync(paths: AuthPaths, settings: Any) -> dict[str, Any]:
         result["error"] = "Не удалось прочитать файл авторизации."
         status = {}
     for provider in _STORE_PROVIDERS:
+        if provider == "yandex":
+            continue
         item = status.get(provider, {}) if isinstance(status, dict) else {}
-        is_manual = provider == "yandex"
         profile_present = False
-        if not is_manual:
-            try:
-                profile_present = paths.browser_profile(provider).exists()
-            except (OSError, ValueError):
-                profile_present = False
+        try:
+            profile_present = paths.browser_profile(provider).exists()
+        except (OSError, ValueError):
+            profile_present = False
         result["providers"].append(
             {
                 "provider": provider,
@@ -147,31 +173,56 @@ def _auth_payload_sync(paths: AuthPaths, settings: Any) -> dict[str, Any]:
                 "profile_present": profile_present,
                 "has_api_key": bool(item.get("has_api_key")),
                 "has_folder_id": bool(item.get("has_folder_id")),
-                "manual": is_manual,
+                "manual": False,
             }
         )
+    yandex = _yandex_auth_sync(paths, config)
+    result["providers"].append(
+        {
+            "provider": "yandex",
+            "configured": bool(yandex["configured"]),
+            "expired": False,
+            "has_cookies": False,
+            "token_length": 0,
+            "profile_present": False,
+            "has_api_key": bool(yandex["has_api_key"]),
+            "has_folder_id": bool(yandex["has_folder_id"]),
+            "manual": True,
+            "source": yandex["source"],
+        }
+    )
     return result
 
 
 async def auth_payload(state: Any) -> dict[str, Any]:
     loader = getattr(state, "auth_paths_loader", None) or AuthPaths.from_env
     paths = await asyncio.to_thread(loader)
-    return await asyncio.to_thread(_auth_payload_sync, paths, state.settings)
+    return await asyncio.to_thread(
+        _auth_payload_sync,
+        paths,
+        state.settings,
+        getattr(state, "proxy_config", None),
+    )
 
 
 def _configured_counts(
     status: dict[str, Any] | None,
     settings: Any,
+    yandex: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     configured = 0
     expired = 0
     if isinstance(status, dict):
         for provider in _STORE_PROVIDERS:
+            if provider == "yandex":
+                continue
             item = status.get(provider, {})
             if item.get("configured"):
                 configured += 1
             if item.get("expired"):
                 expired += 1
+    if yandex is not None and yandex.get("configured"):
+        configured += 1
     giga = _giga_summary(settings)
     return {
         "configured": configured,
@@ -181,18 +232,27 @@ def _configured_counts(
     }
 
 
-def _auth_summary_sync(paths: AuthPaths, settings: Any) -> dict[str, Any]:
+def _auth_summary_sync(paths: AuthPaths, settings: Any, config: Any) -> dict[str, Any]:
     try:
         status = admin_ops.store_status(paths)
     except AuthStoreError:
-        return _configured_counts(None, settings)
-    return _configured_counts(status, settings)
+        return _configured_counts(None, settings, _yandex_auth_sync(paths, config))
+    return _configured_counts(
+        status,
+        settings,
+        _yandex_auth_sync(paths, config),
+    )
 
 
 async def auth_summary(state: Any) -> dict[str, Any]:
     loader = getattr(state, "auth_paths_loader", None) or AuthPaths.from_env
     paths = await asyncio.to_thread(loader)
-    return await asyncio.to_thread(_auth_summary_sync, paths, state.settings)
+    return await asyncio.to_thread(
+        _auth_summary_sync,
+        paths,
+        state.settings,
+        getattr(state, "proxy_config", None),
+    )
 
 
 def _limit_summary(state: Any) -> dict[str, Any]:

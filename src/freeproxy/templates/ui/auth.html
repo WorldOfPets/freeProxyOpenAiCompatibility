@@ -78,6 +78,10 @@
             {% else %}<span class="muted">нет</span>{% endif %}
           </dd>
         </div>
+        <div>
+          <dt>Источник</dt>
+          <dd>{% if provider.source %}<code>{{ provider.source }}</code>{% else %}<span class="muted">—</span>{% endif %}</dd>
+        </div>
         {% else %}
         <div>
           <dt>Cookies</dt>
