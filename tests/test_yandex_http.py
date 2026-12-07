@@ -126,6 +126,37 @@ async def test_yandex_uses_api_key_auth_project_headers_and_model_uri(auth_heade
 
 
 @pytest.mark.asyncio
+async def test_yandex_admin_status_and_log_buffer_hide_folder(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert_yandex_upstream(request)
+        return completion(model=UPSTREAM_MODEL, content="logged")
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    settings = make_settings(log_level="INFO")
+    async with gateway(settings, yandex_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+        admin = await client.get(
+            "/admin/status",
+            headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
+        )
+        logs = app.state.log_buffer.snapshot()
+
+    assert response.status_code == 200
+    assert admin.status_code == 200
+    assert FOLDER_ID not in admin.text
+    assert "gpt://" not in admin.text
+    yandex_status = next(item for item in admin.json()["providers"] if item["id"] == "yandex")
+    assert "extra_headers" not in yandex_status
+    assert "folder_id" not in yandex_status
+    serialized_logs = json.dumps(logs)
+    assert FOLDER_ID not in serialized_logs
+    assert "gpt://" not in serialized_logs
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("extra", "expected"),
     [

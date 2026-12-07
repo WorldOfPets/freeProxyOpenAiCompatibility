@@ -419,6 +419,64 @@ def test_invalid_folder_ids_are_rejected(folder):
         )
 
 
+@pytest.mark.parametrize("model", ["gpt://folder-1/yandexgpt-5.1", "emb://folder-1/embed"])
+def test_folder_scoped_uris_are_rejected_in_static_models(model):
+    with pytest.raises(ValidationError, match="without '://'"):
+        ProviderConfig(
+            id="yandex",
+            name="Yandex",
+            base_url="https://yandex.test/v1",
+            auth_mode="none",
+            auth_required=False,
+            enabled=False,
+            models=["yandexgpt-5.1"],
+            default_model=model,
+        )
+    with pytest.raises(ValidationError, match="without '://'"):
+        ProviderConfig(
+            id="yandex",
+            name="Yandex",
+            base_url="https://yandex.test/v1",
+            auth_mode="none",
+            auth_required=False,
+            enabled=False,
+            models=[model],
+            default_model="yandexgpt-5.1",
+        )
+    provider = make_provider(
+        "custom",
+        base_url="https://custom.test/v1",
+        prefix="custom",
+        models=["public-model"],
+        default_model="public-model",
+        auth_mode="none",
+        auth_required=False,
+    )
+    with pytest.raises(ValidationError, match="no '://'"):
+        ProxyConfig(
+            providers=[provider],
+            aliases={"auto": [f"custom/{model}"]},
+        )
+
+
+def test_namespaced_and_bare_model_ids_are_still_valid():
+    provider = make_provider(
+        "custom",
+        base_url="https://custom.test/v1",
+        prefix="custom",
+        models=["glm-4.7", "qwen/qwen3.7-max"],
+        default_model="glm-4.7",
+        auth_mode="none",
+        auth_required=False,
+    )
+    config = ProxyConfig(
+        providers=[provider],
+        aliases={"auto": ["custom/glm-4.7", "custom/qwen/qwen3.7-max"]},
+    )
+    assert config.provider_map["custom"].default_model == "glm-4.7"
+    assert config.aliases["auto"] == ["custom/glm-4.7", "custom/qwen/qwen3.7-max"]
+
+
 @pytest.mark.parametrize(
     ("discover_models", "rewrite_response_model", "message"),
     [
@@ -520,8 +578,19 @@ def test_folder_id_is_excluded_from_model_dump_and_repr():
         auth_mode="none",
         auth_required=False,
         folder_id="folder-1",
+        extra_headers={
+            "OpenAI-Project": "folder-1",
+            "x-project": "folder-1",
+        },
     )
-    assert "folder_id" not in provider.model_dump()
+    # Runtime code still needs the headers for upstream requests.
+    assert provider.extra_headers["OpenAI-Project"] == "folder-1"
+    dumped = provider.model_dump(mode="json")
+    as_json = json.dumps(dumped)
+    assert "folder_id" not in dumped
+    assert "extra_headers" not in dumped
+    assert "OpenAI-Project" not in as_json
+    assert "folder-1" not in as_json
     assert "folder-1" not in repr(provider)
 
 

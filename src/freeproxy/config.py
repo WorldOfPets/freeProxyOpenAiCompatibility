@@ -148,7 +148,10 @@ def resolve_auth_store_path(
 
 
 def is_safe_model_id(value: str) -> bool:
-    return bool(MODEL_ID_PATTERN.fullmatch(value))
+    # Model IDs may contain '/' and ':' for namespaces and variants, but a
+    # folder-scoped URI such as ``gpt://<folder>/<model>`` is an upstream
+    # detail and must never appear in public models, aliases or requests.
+    return bool(MODEL_ID_PATTERN.fullmatch(value)) and "://" not in value
 
 
 def is_placeholder_key(value: str) -> bool:
@@ -222,7 +225,11 @@ class ProviderConfig(BaseModel):
     queue_timeout_seconds: float = Field(default=8.0, gt=0, le=120)
     timeout_seconds: float = Field(default=300.0, gt=0, le=1800)
     max_retries: int = Field(default=0, ge=0, le=3)
-    extra_headers: dict[str, str] = Field(default_factory=dict)
+    extra_headers: dict[str, str] = Field(
+        default_factory=dict,
+        repr=False,
+        exclude=True,
+    )
     session_header: bool = False
     supports_tools: bool = True
     inject_max_tokens: bool = True
@@ -283,7 +290,7 @@ class ProviderConfig(BaseModel):
     def _validate_default_model(cls, value: str) -> str:
         value = value.strip()
         if not is_safe_model_id(value):
-            raise ValueError("default_model must be a safe ASCII model ID")
+            raise ValueError("default_model must be a safe ASCII model ID without '://'")
         return value
 
     @field_validator("models")
@@ -294,7 +301,9 @@ class ProviderConfig(BaseModel):
         for model in value:
             model = model.strip()
             if not is_safe_model_id(model):
-                raise ValueError("model IDs must be safe ASCII identifiers, 1..200 characters")
+                raise ValueError(
+                    "model IDs must be safe ASCII identifiers without '://', 1..200 characters"
+                )
             if model not in seen:
                 cleaned.append(model)
                 seen.add(model)
@@ -459,7 +468,7 @@ class ProxyConfig(BaseModel):
                 if not separator:
                     model = provider_map[provider_id].default_model
                 if not is_safe_model_id(model):
-                    raise ValueError(f"alias '{alias}' has an invalid model")
+                    raise ValueError(f"alias '{alias}' has an invalid model (no '://')")
         return self
 
     @property

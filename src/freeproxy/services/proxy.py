@@ -536,7 +536,7 @@ def validate_chat_payload(payload: Any, settings: Settings) -> None:
         model = model.strip()
         payload["model"] = model
         if not is_safe_model_id(model):
-            raise InvalidRequest("'model' must be a safe ASCII model ID")
+            raise InvalidRequest("'model' must be a safe ASCII model ID without '://'")
 
     stream = payload.get("stream", False)
     if not isinstance(stream, bool):
