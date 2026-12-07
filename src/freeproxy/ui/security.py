@@ -139,10 +139,14 @@ class UISessionStore:
             return session
 
     def rotate(self, session_id: str | None, *, authenticated: bool) -> UISession:
+        # Create the replacement first: if every slot is authenticated and
+        # create() raises UISessionCapacityError, the previous session is not
+        # lost. The old id is deleted only after the new session exists.
+        session = self.create(authenticated=authenticated)
         if session_id:
             with self._lock:
                 self._sessions.pop(session_id, None)
-        return self.create(authenticated=authenticated)
+        return session
 
     def delete(self, session_id: str | None) -> None:
         if not session_id:

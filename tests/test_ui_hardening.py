@@ -18,7 +18,12 @@ from freeproxy.logging import LogBuffer
 from freeproxy.sanitize import redact_text, safe_url
 from freeproxy.ui.errors import UIError
 from freeproxy.ui.router import _read_form
-from freeproxy.ui.security import CSP_POLICY, LoginThrottle, UISessionStore
+from freeproxy.ui.security import (
+    CSP_POLICY,
+    LoginThrottle,
+    UISessionCapacityError,
+    UISessionStore,
+)
 from freeproxy.ui.stream import UITestChatResponse, UITestChatStream, _error_from_body
 
 from .conftest import gateway, make_config, make_settings
@@ -1270,3 +1275,14 @@ async def test_ui_test_chat_aclose_can_retry_after_cancellation() -> None:
     assert stream.closed is True
     assert client.closed is True
     assert upstream.calls == 2
+
+
+def test_rotate_keeps_old_session_when_capacity_is_exhausted() -> None:
+    store = UISessionStore(max_sessions=1)
+    authenticated = store.create(authenticated=True)
+
+    with pytest.raises(UISessionCapacityError):
+        store.rotate(authenticated.id, authenticated=True)
+
+    assert store.get(authenticated.id) is authenticated
+    assert len(store) == 1
