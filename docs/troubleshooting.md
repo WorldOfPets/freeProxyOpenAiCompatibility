@@ -266,8 +266,8 @@ uv run freeproxy
 
 В старом `.env` осталось публичное значение (`replace-with-...`, `changeme`,
 `your-...` и т.п.) или оно было вставлено из прежней документации/примера.
-`Settings`, `freeproxy` и `freeproxy-up` не принимают такие ключи. Замените их
-или пересоздайте `.env`:
+`Settings` и шлюз не принимают такие ключи; `freeproxy-up`/`freeproxy-init`
+исправляют `.env` с backup. Замените их или пересоздайте `.env`:
 
 ```bash
 uv run freeproxy-up --force-env
@@ -276,8 +276,10 @@ uv run freeproxy-up --force-env
 Команда сохранит backup старого `.env` и сгенерирует новые ключи. Если
 placeholder экспортирован в process environment (`export FP_API_KEYS=...`),
 сначала удалите или замените переменную: `--force-env` правит только `.env`.
-Для анонимного loopback-режима оставьте `FP_API_KEYS` пустым и задайте
-`FP_ALLOW_ANONYMOUS=true`; заглушка вместо пустого значения не подходит.
+`--force-env` также выставляет `FP_ALLOW_ANONYMOUS=false`; для анонимного
+loopback-режима исправьте `.env` вручную. Для анонимного loopback-режима
+оставьте `FP_API_KEYS` пустым и задайте `FP_ALLOW_ANONYMOUS=true`; заглушка
+вместо пустого значения не подходит.
 
 ### `403 admin_forbidden`
 

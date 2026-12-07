@@ -1224,13 +1224,19 @@ def test_first_time_skips_providers_when_noninteractive(
     assert "вход в браузере пропущен" in stream.getvalue()
 
 
-def test_repairable_placeholder_accepts_settings_finding() -> None:
+def test_repairable_placeholder_uses_structural_marker() -> None:
     assert wizard._is_repairable_placeholder(
         Finding(
             ERROR,
             "settings",
             "Settings validation failed: FP_API_KEYS contains a public placeholder",
+            repairable=True,
         )
+    )
+    # Message text alone is not a contract; unrelated settings errors must
+    # stay blocking even if their text happens to mention placeholder.
+    assert not wizard._is_repairable_placeholder(
+        Finding(ERROR, "settings", "Settings validation failed: public placeholder typo")
     )
     assert not wizard._is_repairable_placeholder(
         Finding(ERROR, "settings", "Settings validation failed: invalid port")
@@ -1252,6 +1258,7 @@ def test_first_time_repairs_placeholder_env(
                     "client-auth",
                     "Client API key #1 is a public placeholder; anyone who knows it "
                     "can authenticate.",
+                    repairable=True,
                 ),
             ]
         ),

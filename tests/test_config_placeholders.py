@@ -121,7 +121,7 @@ def test_force_env_dry_run_with_placeholder_shows_plan_without_writing(
                 "FP_HOST=127.0.0.1",
                 "FP_PORT=8080",
                 "FP_API_KEYS=replace-with-a-long-random-key-0123456789",
-                "FP_ADMIN_API_KEY=remove-me-a-long-random-key-0123456789",
+                "FP_ADMIN_API_KEY=changeme-a-long-random-admin-key-0123456789",
                 "FP_ALLOW_ANONYMOUS=false",
                 "",
             ]
@@ -139,7 +139,7 @@ def test_force_env_dry_run_with_placeholder_shows_plan_without_writing(
     assert "would-overwrite" in output
     assert "No changes were made." in output
     assert "replace-with" not in output
-    assert "remove-me" not in output
+    assert "changeme" not in output
 
 
 def test_status_reports_placeholder_and_force_env_hint(
@@ -160,6 +160,33 @@ def test_status_reports_placeholder_and_force_env_hint(
     assert "freeproxy-up --force-env" in output
     assert PLACEHOLDER not in output
     assert status.main(["--no-network", "--strict"]) == 1
+
+
+def test_hide_input_in_errors_hides_nonsecret_input() -> None:
+    with pytest.raises(ValidationError) as info:
+        Settings(_env_file=None, api_keys=REAL_KEY, port="not-a-port")
+
+    # SecretStr already masks API keys, so use a non-secret field to prove
+    # that hide_input_in_errors actually removes the parsed input mapping.
+    assert "input_value" not in str(info.value)
+
+
+def test_placeholder_from_real_dotenv_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_bytes(
+        b'export FP_API_KEYS="replace-with-a-long-random-key-0123456789"\r\n'
+        b"FP_ADMIN_API_KEY='changeme-a-long-random-admin-key'\r\n"
+    )
+
+    with pytest.raises(ValidationError) as info:
+        Settings()
+
+    message = str(info.value)
+    assert "public placeholder" in message
+    assert "replace-with" not in message
+    assert "changeme" not in message
 
 
 def test_validation_helpers_drop_parsed_input() -> None:

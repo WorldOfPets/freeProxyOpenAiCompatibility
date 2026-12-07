@@ -158,6 +158,8 @@ class Finding:
     check: str
     message: str
     hint: str | None = None
+    # Structural marker for findings the first-run wizard repairs in stage 2.
+    repairable: bool = False
 
 
 @dataclass
@@ -596,6 +598,7 @@ def _client_auth_findings(
                             f"Client API key #{index} is a public placeholder, but "
                             "anonymous access is enabled anyway.",
                             "Replace it with a generated random key and restart freeproxy.",
+                            repairable=True,
                         )
                     )
                 elif remote_bind:
@@ -607,6 +610,7 @@ def _client_auth_findings(
                             f"FP_HOST={host} exposes the gateway beyond loopback.",
                             "Replace it with a generated random key and restart freeproxy; "
                             "never publish a placeholder as the client key.",
+                            repairable=True,
                         )
                     )
                 else:
@@ -618,6 +622,7 @@ def _client_auth_findings(
                             "knows it can authenticate.",
                             "Replace it with a generated random key and restart freeproxy; "
                             "run `uv run freeproxy-up --force-env` to replace it automatically.",
+                            repairable=True,
                         )
                     )
             if len(key) < 16:
@@ -668,6 +673,7 @@ def _client_auth_findings(
                 "FP_ADMIN_API_KEY is a public placeholder; the gateway will refuse to start.",
                 "Replace it with a generated random key and restart freeproxy; "
                 "run `uv run freeproxy-up --force-env` to replace it automatically.",
+                repairable=True,
             )
         )
     else:
