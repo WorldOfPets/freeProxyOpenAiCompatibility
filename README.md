@@ -298,10 +298,15 @@ FP_ALLOW_ANONYMOUS=false
 
 Автоматический GLM captcha solver по умолчанию **выключен**. Он собирает
 Aliyun captcha без человека, считается legacy и не поддерживается; рабочего
-HITL-пути, который выдаёт `captcha_verify_param`, нет. Без флага GLM отвечает
-`503` с `error.code=captcha_failed` и `verification_action=env_config`. Через
-gateway та же ошибка выглядит как `503 captcha_required` с
-`error.verification.action=env_config`.
+HITL-пути, который выдаёт `captcha_verify_param`, нет. При настроенном
+GLM-токене и `FP_VERIFICATION_MODE != off` без флага GLM отвечает `503` с
+`error.code=captcha_failed` и `verification_action=env_config`. Через gateway та
+же ошибка выглядит как `503 captcha_required` с
+`error.verification.action=env_config`. Без GLM-токена native отвечает
+`provider_not_configured` (`auth`/`browser_login`), а в `mode=off` gateway
+возвращает обычный `provider_unavailable`/fallback. Если у alias есть следующий
+target, non-parkable GLM-сигнал может уйти в fallback, и ошибка будет не видна
+клиенту.
 
 Legacy-поведение можно вернуть только явным операторским исключением:
 
@@ -919,7 +924,7 @@ print(response.choices[0].message.content)
 | `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
 | `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
 | `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; используется только при включённом legacy solver, значение из `.env` важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
-| `FP_GLM_CAPTCHA_SOLVER` | `false` | legacy-исключение: включает автоматический GLM captcha solver (неподдерживаемо). Без него GLM возвращает `503`: native `captcha_failed`, через gateway `captcha_required` |
+| `FP_GLM_CAPTCHA_SOLVER` | `false` | legacy-исключение: включает автоматический GLM captcha solver (неподдерживаемо). При настроенном GLM-токене и `FP_VERIFICATION_MODE != off` без него GLM возвращает `503`: native `captcha_failed`, через gateway `captcha_required`; без токена native отдаёт `provider_not_configured`, а non-parkable сигнал с следующим target может уйти в fallback |
 | `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для legacy GLM captcha solver |
 | `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для legacy GLM captcha solver |
 | `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается |

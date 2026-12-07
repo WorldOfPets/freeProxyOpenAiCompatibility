@@ -610,6 +610,10 @@ class GlmHttpTransport:
     async def open_completion(
         self, prompt: str, model: str, tools: list[dict[str, Any]]
     ) -> GlmCompletion:
+        # Validate the auth store before the solver gate: a token that exists but
+        # lacks a user id is an auth problem even though proactive captcha solving
+        # is disabled and every request will still fail closed.
+        token, user_id = await self._auth_async()
         if self.captcha_solver is None:
             raise NativeError(
                 503,
@@ -620,7 +624,6 @@ class GlmHttpTransport:
                 verification_reason="captcha",
                 verification_action="env_config",
             )
-        token, user_id = await self._auth_async()
         try:
             captcha_param = await self.captcha_solver.get()
         except CaptchaError as exc:
@@ -862,6 +865,13 @@ def create_glm_app(
     http_transport: httpx.AsyncBaseTransport | None = None,
     timeout_seconds: float = 600.0,
 ) -> FastAPI:
+    """Build the native GLM ASGI app.
+
+    ``captcha_solver`` is an optional programmatic override and now requires
+    ``captcha_solver_enabled=True``: pass both to opt in explicitly. Embedders
+    that passed only ``captcha_solver`` must also set the flag (normally via
+    ``FP_GLM_CAPTCHA_SOLVER=1``) or the call raises ``ValueError``.
+    """
     paths = AuthPaths.from_env()
     resolved_store = Path(store_path or paths.store)
     if captcha_solver is not None and not captcha_solver_enabled:
@@ -888,15 +898,25 @@ def create_glm_app(
             timeout_seconds=timeout_seconds,
         )
     service = GlmService(resolved_store, transport)
+    solver_available = captcha_solver is not None or (
+        getattr(transport, "captcha_solver", None) is not None
+    )
     app = FastAPI()
     app.state.close = transport.aclose
 
     @app.get("/health")
     async def health() -> JSONResponse:
         configured = await asyncio.to_thread(service.configured)
+        # A token without a solver still guarantees a 503 on every GLM request,
+        # so readiness must reflect both requirements instead of the token only.
+        healthy = configured and solver_available
         return JSONResponse(
-            status_code=200 if configured else 503,
-            content={"healthy": configured, "mode": "native-glm"},
+            status_code=200 if healthy else 503,
+            content={
+                "healthy": healthy,
+                "mode": "native-glm",
+                "captcha_solver": "enabled" if solver_available else "disabled",
+            },
         )
 
     @app.get("/v1/models")

@@ -78,11 +78,16 @@ uv run freeproxy-models --aliases
 
 Автоматический solver **выключен по умолчанию**. `AGENTS.md` запрещает обходить
 captcha без человека, а рабочего HITL-пути, который выдаёт
-`captcha_verify_param`, нет. Без флага GLM отвечает `503` с
+`captcha_verify_param`, нет. При настроенном GLM-токене и
+`FP_VERIFICATION_MODE != off` без флага GLM отвечает `503` с
 `error.code=captcha_failed`, `verification_reason=captcha` и
 `verification_action=env_config`: включить legacy solver можно только явным
 операторским исключением `FP_GLM_CAPTCHA_SOLVER=1`. Через gateway та же ошибка
 выглядит как `503 captcha_required` с `error.verification.action=env_config`.
+Без GLM-токена native отвечает `provider_not_configured`
+(`auth`/`browser_login`), а в `mode=off` gateway отдаёт обычный
+`provider_unavailable`/fallback. Non-parkable сигнал с следующим target может
+уйти в alias fallback, и ошибка GLM будет не видна клиенту.
 Режим `FP_VERIFICATION_MODE` управляет HITL отдельно и solver не включает.
 
 Включение solver может нарушать условия upstream и привести к ограничению

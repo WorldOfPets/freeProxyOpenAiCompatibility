@@ -722,6 +722,8 @@ class ProxyService:
                                 limits=limits,
                                 target_index=target_index,
                                 has_next_target=target_index + 1 < len(targets),
+                                status_code=status_code,
+                                retry_after=retry_after,
                                 transform_response=transform_response,
                                 transform_stream=transform_stream,
                                 upstream_request=upstream_request,
@@ -893,6 +895,8 @@ class ProxyService:
         limits: ClientLimitResult,
         target_index: int,
         has_next_target: bool,
+        status_code: int,
+        retry_after: int | None,
         transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
         upstream_request: httpx.Request,
@@ -907,13 +911,24 @@ class ProxyService:
         """
         # An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
         # cannot be solved by opening a browser profile: no session is created.
-        # If another alias target exists, record the failure and let the loop
-        # try it instead of failing the whole request on the first provider.
+        # If another alias target exists, record the real upstream status and let
+        # the loop try it instead of failing the whole request on the first
+        # provider.
         if self._is_non_parkable(signal):
             if has_next_target:
-                runtime.record_failure(status_code=503, detail=signal.code)
-                self.metrics.record_error(runtime.id)
-                failures.append({"provider": runtime.id, "status": 503, "kind": signal.code})
+                runtime.record_failure(
+                    status_code=status_code,
+                    retry_after=retry_after,
+                    detail=signal.code,
+                )
+                self.metrics.record_error(runtime.id, rate_limited=status_code == 429)
+                failures.append(
+                    {"provider": runtime.id, "status": status_code, "kind": signal.code}
+                )
+                if status_code == 429:
+                    retry_state["rate_limited"] = True
+                if retry_after:
+                    retry_afters.append(retry_after)
                 return None, None, False
             raise self._verification_error_without_session(runtime.id, signal)
 
@@ -1130,8 +1145,35 @@ class ProxyService:
                     if self._is_non_parkable(repeated):
                         # A solved captcha that exposes an IP-level block or an
                         # env-only/wait signal must not open a second session or
-                        # hold; the surrounding handler releases the slots.
+                        # hold. If another alias target remains, record the real
+                        # status and let the caller continue the alias; only the
+                        # last target raises.
                         runtime.clear_verification()
+                        if slot is not None:
+                            slot.release()
+                            slot = None
+                        if global_owned:
+                            self._release_global()
+                            global_owned = False
+                        if has_next_target:
+                            runtime.record_failure(
+                                status_code=status_code,
+                                retry_after=retry_after,
+                                detail=repeated.code,
+                            )
+                            self.metrics.record_error(runtime.id, rate_limited=status_code == 429)
+                            failures.append(
+                                {
+                                    "provider": runtime.id,
+                                    "status": status_code,
+                                    "kind": repeated.code,
+                                }
+                            )
+                            if status_code == 429:
+                                retry_state["rate_limited"] = True
+                            if retry_after:
+                                retry_afters.append(retry_after)
+                            return None, None, False
                         raise self._verification_error_without_session(runtime.id, repeated)
                     session = await self.verification.request(
                         provider=runtime.id,

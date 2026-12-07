@@ -438,6 +438,14 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 `verification.id` и заголовками `X-FreeProxy-Verification*`; в режиме `off`
 остаётся legacy-`provider_unavailable`/fallback.
 
+Non-parkable сигналы (`waf_ip`, `env_config`, `wait`, `none`) не создают сессию.
+Если у alias есть следующий target, шлюз записывает реальный upstream-статус в
+breaker/metrics и продолжает fallback; для `429` cooldown считается по
+`Retry-After`. Поэтому 401/403/captcha/WAF с non-parkable action и следующим
+target могут не попасть в ответ и раствориться в успешном ответе другого
+провайдера. Только на последнем target возвращается `503 verification_required`
+без `verification.id`.
+
 Пример `verification_required`:
 
 ```json

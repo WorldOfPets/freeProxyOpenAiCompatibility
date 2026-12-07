@@ -129,9 +129,10 @@ RPM/суточные/pacer применяются сразу, а новая conc
 
 ## Verification и слоты
 
-Captcha/WAF/auth-ошибка — не обычный сбой: breaker **не открывается**, а
-`metrics.record_error` не вызывается. Слоты освобождаются, чтобы ожидание
-человека не съедало concurrency:
+Captcha/WAF/auth-ошибка, которая уходит в HITL, — не обычный сбой: пока
+запрос ждёт человека, breaker **не открывается**, а `metrics.record_error` не
+вызывается. Слоты освобождаются, чтобы ожидание человека не съедало
+concurrency:
 
 1. Запрос получает provider slot и global semaphore как обычно.
 2. При verification-сигнале он **освобождает оба слота** и ждёт
@@ -150,6 +151,14 @@ Captcha/WAF/auth-ошибка — не обычный сбой: breaker **не �
    продолжить alias fallback. Перед следующим target global semaphore берётся
    заново (и удерживается до конца его ответа), а provider slot предыдущего
    target уже освобождён; сессия остаётся открытой.
+
+Non-parkable сигналы (`waf_ip`, GigaChat `env_config`, `wait`, `none`) HITL-сессию
+не создают. Если у alias есть следующий target, это **обычный сбой для
+breaker/metrics**: шлюз записывает реальный upstream-статус в
+`record_failure`/`metrics.record_error`, для `429` открывает cooldown по
+`Retry-After` и продолжает alias. `failures` и итоговая классификация тоже
+видят настоящий статус, поэтому 429 не превращается в `503`. Только на
+последнем target возвращается `503 verification_required` без `verification.id`.
 
 В `mode=async` шлюз не ждёт: слоты освобождаются сразу, клиент получает `503`
 с `verification_id`. В `mode=off` действует прежняя логика breaker + fallback.
