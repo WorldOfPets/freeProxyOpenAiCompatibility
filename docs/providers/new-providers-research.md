@@ -64,7 +64,7 @@
 - Тесты: `httpx.MockTransport` — auth header, model URI, SSE, tools,
   401/403/429; реальные запросы только в ручном чек-листе.
 
-## Почему остальные not planned
+## Статус остальных кандидатов
 
 ### Cloudflare Workers AI
 
@@ -92,9 +92,9 @@ OpenAI-совместимый endpoint и free tier 10 000 Neurons/день бе
 
 - DuckDuckGo AI Chat доступен из РФ, но публичного API нет; внутренний
   web-протокол нестабилен и может нарушать ToS. Уже разобран в #15.
-- Pollinations уже используется как demo-провайдер (#15); доступ из РФ
-  нестабилен/по отдельным сообщениям ограничен, поэтому его нельзя считать
-  основным. Проверять вручную при каждом релизе.
+- Pollinations уже используется как demo-провайдер (#15); это не not planned:
+  доступ из РФ нестабилен/по отдельным сообщениям ограничен, поэтому его
+  нельзя считать основным. Проверять вручную при каждом релизе.
 - Arena.ai не имеет официального API, а ToS запрещает автоматизированный
   доступ; остаётся experimental opt-in (#14), не стабильный провайдер.
 
@@ -102,8 +102,9 @@ OpenAI-совместимый endpoint и free tier 10 000 Neurons/день бе
 
 - Новый provider-issue: YandexGPT (#129).
 - #3–#15 и #129 связаны с #2 как sub-issues; в #2 добавлен список ссылок.
-- Cloudflare/OpenRouter/HF/DuckDuckGo/Pollinations/Arena зафиксированы как
-  not planned/experimental; пересмотр — при изменении доступа или оплаты.
+- Cloudflare/OpenRouter/HF — not planned; DuckDuckGo — not planned (#15);
+  Arena — experimental (#14); Pollinations — уже demo (#15), доступ из РФ
+  требует ручной проверки. Пересмотр — при изменении доступа или оплаты.
 
 ## Источники
 
