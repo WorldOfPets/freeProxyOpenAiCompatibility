@@ -50,16 +50,15 @@
 - Лимиты зависят от модели и аккаунта: sync concurrency 10, квоты токенов в
   минуту; сверх квоты — 429. Нужны консервативные `max_rpm` и
   `max_concurrency`.
-- Схема `Api-Key` не совпадает с текущими `auth_mode: bearer`/`x-api-key`;
-  нужен новый auth mode или native adapter.
+- `auth_mode: api-key` добавлен в HTTP-слой; native adapter для `Api-Key`
+  больше не нужен.
 - Model URI требует folder ID; gateway подставляет его из env, клиент видит
   `yandex/<model>`.
 
 ### Интеграция
 
-- HTTP-провайдер `yandex` (namespace `yandex/...`) поверх
-  OpenAI-совместимого endpoint; native adapter — если HTTP-слой не сможет
-  поддержать `Api-Key` + model URI.
+- Реализован HTTP-провайдер `yandex` (namespace `yandex/...`) поверх
+  OpenAI-совместимого endpoint; native adapter не требуется.
 - Env: `YANDEX_API_KEY`, `YANDEX_FOLDER_ID`; в `config/providers.json` только
   `${ENV}`-подстановки.
 - Тесты: `httpx.MockTransport` — auth header, model URI, SSE, tools,

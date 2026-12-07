@@ -1076,7 +1076,8 @@ print(response.choices[0].message.content)
 
 Веб-провайдеры (GLM, Qwen, DeepSeek) работают в процессе и не требуют внешних
 upstream-ключей. GigaChat — официальный API, поэтому ему нужны креденшелы
-`GIGA_*` из окружения (см. выше).
+`GIGA_*` из окружения (см. выше). YandexGPT — официальный API Yandex AI Studio:
+включённому провайдеру нужны `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`.
 
 ### `config/providers.json`
 
@@ -1103,8 +1104,9 @@ upstream-ключей. GigaChat — официальный API, поэтому �
 }
 ```
 
-`auth_mode`: `bearer`, `x-api-key` или `none`. `auth_required` (по умолчанию
-`true`) не даёт запуститься с пустым ключом; для нативных провайдеров
+`auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Authorization: Api-Key`)
+или `none`. `auth_required` (по умолчанию `true`) не даёт запуститься с пустым
+ключом; для нативных провайдеров
 используется `false` и `auth_mode: none`. Поле `"native": "glm" | "qwen" |
 "deepseek" | "giga"` включает встроенный провайдер; его `base_url` — только
 синтетический хост для внутреннего `StreamingASGITransport`, который отдаёт SSE
