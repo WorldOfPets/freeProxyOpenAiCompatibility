@@ -12,7 +12,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 
-from freeproxy.api.body_limit import BodyLimitMiddleware
+from freeproxy.api.body_limit import BodyLimitMiddleware, connection_close_headers
 from freeproxy.config import Settings
 from freeproxy.logging import LogBuffer
 from freeproxy.sanitize import redact_text, safe_url
@@ -1286,3 +1286,9 @@ def test_rotate_keeps_old_session_when_capacity_is_exhausted() -> None:
 
     assert store.get(authenticated.id) is authenticated
     assert len(store) == 1
+
+
+def test_connection_close_header_respects_http_version() -> None:
+    assert connection_close_headers({"http_version": "2"}) == {}
+    assert connection_close_headers({"http_version": "1.1"}) == {"Connection": "close"}
+    assert connection_close_headers({}) == {"Connection": "close"}

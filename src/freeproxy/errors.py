@@ -104,6 +104,16 @@ class InvalidRequest(ProxyError):
         )
 
 
+class RequestTimeout(ProxyError):
+    def __init__(self, message: str = "Timed out while reading the request body") -> None:
+        super().__init__(
+            message,
+            status_code=408,
+            code="request_timeout",
+            error_type="invalid_request_error",
+        )
+
+
 class PayloadTooLarge(ProxyError):
     def __init__(self, limit: int) -> None:
         super().__init__(

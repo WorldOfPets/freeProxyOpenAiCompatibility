@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -185,6 +186,40 @@ async def test_early_body_errors_close_http11_connection() -> None:
         status, headers, _body = _parse_response(response)
         assert status == 408
         assert headers.get("connection", "").lower() == "close"
+        assert _get(port, "/health")[0] == 200
+
+        # 5. /v1 oversized body: the route's read_limited_body returns 413 and
+        # the ProxyError handler must close the connection.
+        response = _post_no_body(
+            port,
+            "/v1/chat/completions",
+            headers=[
+                "Authorization: Bearer test-key-0123456789abcdef",
+                "Content-Type: application/json",
+                "Content-Length: 9000",
+            ],
+        )
+        status, headers, body = _parse_response(response)
+        assert status == 413
+        assert headers.get("connection", "").lower() == "close"
+        assert json.loads(body)["error"]["code"] == "payload_too_large"
+        assert _get(port, "/health")[0] == 200
+
+        # 6. /v1 body-read timeout: chunked request with no body ends in 408
+        # request_timeout and must release the connection.
+        response = _post_no_body(
+            port,
+            "/v1/chat/completions",
+            headers=[
+                "Authorization: Bearer test-key-0123456789abcdef",
+                "Content-Type: application/json",
+                "Transfer-Encoding: chunked",
+            ],
+        )
+        status, headers, body = _parse_response(response)
+        assert status == 408
+        assert headers.get("connection", "").lower() == "close"
+        assert json.loads(body)["error"]["code"] == "request_timeout"
         assert _get(port, "/health")[0] == 200
     finally:
         server.should_exit = True

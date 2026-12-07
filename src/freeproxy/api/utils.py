@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import Request
 
-from ..errors import InvalidRequest, PayloadTooLarge
+from ..errors import InvalidRequest, PayloadTooLarge, RequestTimeout
 
 
 async def read_limited_body(
@@ -38,7 +38,7 @@ async def read_limited_body(
                     raise PayloadTooLarge(limit)
                 buffer.extend(chunk)
     except TimeoutError:
-        raise InvalidRequest("Timed out while reading the request body") from None
+        raise RequestTimeout from None
     return bytes(buffer)
 
 

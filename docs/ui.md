@@ -179,10 +179,10 @@ JSON API отвечает JSON; единственное исключение �
 затронут. 413/408 для `/ui/api` получает CSP и `no-store`; для `/admin` —
 CORS-заголовки, если `FP_CORS_ORIGINS` разрешает origin, без UI CSP.
 
-Early `413`/`408` (включая форму `/ui/login`) отдают
-`Connection: close` для HTTP/1.x, чтобы uvicorn/httptools закрыл транспорт и
-освободил соединение/слот. HTTP/2 запрещает этот заголовок: h2 терминируется
-на reverse proxy, который должен закрыть/reset-нуть stream сам.
+Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/v1`)
+отдают `Connection: close` для HTTP/1.x, чтобы uvicorn/httptools закрыл
+транспорт и освободил соединение/слот. HTTP/2 запрещает этот заголовок: h2
+терминируется на reverse proxy, который должен закрыть/reset-нуть stream сам.
 
 | Метод | Путь | Назначение |
 |---|---|---|
