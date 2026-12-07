@@ -49,9 +49,17 @@ def make_provider(
     max_retries: int = 0,
     session_header: bool = False,
     supports_tools: bool = True,
+    supports_vision: bool = True,
+    auth_required: bool = True,
     demo: bool = False,
     rate_limit_profile: str | None = None,
     verification: bool = False,
+    folder_id: str = "",
+    model_template: str = "{model}",
+    max_tokens_field: str = "max_tokens",
+    discover_models: bool = True,
+    rewrite_response_model: bool = False,
+    extra_headers: dict[str, str] | None = None,
 ) -> ProviderConfig:
     return ProviderConfig(
         id=provider_id,
@@ -70,9 +78,17 @@ def make_provider(
         max_retries=max_retries,
         session_header=session_header,
         supports_tools=supports_tools,
+        supports_vision=supports_vision,
+        auth_required=auth_required,
         demo=demo,
         rate_limit_profile=rate_limit_profile,
         verification=verification,
+        folder_id=folder_id,
+        model_template=model_template,
+        max_tokens_field=max_tokens_field,
+        discover_models=discover_models,
+        rewrite_response_model=rewrite_response_model,
+        extra_headers=extra_headers or {},
     )
 
 
