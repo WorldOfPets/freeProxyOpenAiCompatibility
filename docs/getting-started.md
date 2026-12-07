@@ -146,31 +146,32 @@ OpenCode), а не токен провайдера. Токены провайд�
 
 ### 7. Вход в провайдеры
 
-Для простого старта авторизуйте DeepSeek или Qwen:
-
-```powershell
-uv run freeproxy-auth login deepseek
-```
-
-Откроется обычный Chrome. Войдите в аккаунт, отправьте тестовое сообщение в
-чат и вернитесь в терминал. Нажмите Enter: только после этого CLI заберёт
-токен и cookies. Вместо DeepSeek можно выбрать Qwen:
-
-```powershell
-uv run freeproxy-auth login qwen
-```
-
-Если нужны все сервисы сразу:
+Для простого старта авторизуйте все сервисы одной командой:
 
 ```powershell
 uv run freeproxy-auth login all
 ```
 
-`login all` проведёт по очереди через DeepSeek, Qwen, GLM и Arena. GLM
-необязателен: по умолчанию он не отвечает, пока не включён
+Откроется обычный Chrome. Войдите в аккаунт, отправьте тестовое сообщение в
+чат и вернитесь в терминал. Нажмите Enter: только после этого CLI заберёт
+токен и cookies. `login all` проведёт по очереди через DeepSeek, Qwen, GLM и
+Arena. GLM необязателен: по умолчанию он не отвечает, пока не включён
 `FP_GLM_CAPTCHA_SOLVER=1`, а это может нарушать условия upstream. Arena
-экспериментальная; если она не нужна, авторизуйте только нужные сервисы
-отдельными командами.
+экспериментальная.
+
+Если нужны не все сервисы, авторизуйте только нужные:
+
+DeepSeek:
+
+```powershell
+uv run freeproxy-auth login deepseek
+```
+
+Qwen:
+
+```powershell
+uv run freeproxy-auth login qwen
+```
 
 ![Пример страницы входа (Qwen): пароль вводится в браузере, а не в терминале](images/getting-started/provider-auth-window.png)
 
@@ -356,30 +357,32 @@ FP_API_KEYS=<ваш-длинный-ключ>
 
 ### 7. Вход в провайдеры
 
-Для простого старта авторизуйте DeepSeek или Qwen:
-
-```bash
-uv run freeproxy-auth login deepseek
-```
-
-Откроется обычный Chrome. Войдите в аккаунт, отправьте тестовое сообщение и
-вернитесь в терминал. Нажмите Enter, чтобы CLI забрал токен. Вместо DeepSeek
-можно выбрать Qwen:
-
-```bash
-uv run freeproxy-auth login qwen
-```
-
-Если нужны все сервисы сразу:
+Для простого старта авторизуйте все сервисы одной командой:
 
 ```bash
 uv run freeproxy-auth login all
 ```
 
+Откроется обычный Chrome. Войдите в аккаунт, отправьте тестовое сообщение и
+вернитесь в терминал. Нажмите Enter, чтобы CLI забрал токен и cookies.
 `login all` проведёт по очереди через DeepSeek, Qwen, GLM и Arena. GLM
 необязателен: по умолчанию он не отвечает, пока не включён
 `FP_GLM_CAPTCHA_SOLVER=1`, а это может нарушать условия upstream. Arena
-экспериментальная; если она не нужна, авторизуйте только нужные сервисы.
+экспериментальная.
+
+Если нужны не все сервисы, авторизуйте только нужные:
+
+DeepSeek:
+
+```bash
+uv run freeproxy-auth login deepseek
+```
+
+Qwen:
+
+```bash
+uv run freeproxy-auth login qwen
+```
 
 ![Пример страницы входа (Qwen): пароль вводится в браузере, а не в терминале](images/getting-started/provider-auth-window.png)
 
