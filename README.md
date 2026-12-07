@@ -874,6 +874,7 @@ print(response.choices[0].message.content)
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
 | `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
 | `FP_ADMIN_API_KEY` | пусто | ключ для `/admin/*`; без него админка только с loopback |
+| `FP_TRUST_PROXY_HEADERS` | `false` | доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` от reverse proxy; включать только для доверенного прокси, очищающего клиентские заголовки |
 | `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`; см. [docs/rate-limiting.md](docs/rate-limiting.md) |
 | `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |
 | `FP_CLIENT_MAX_CONCURRENCY` | `2` | одновременных запросов на клиента |
@@ -884,7 +885,8 @@ print(response.choices[0].message.content)
 | `FP_GLOBAL_QUEUE_TIMEOUT_SECONDS` | `10` | сколько ждать общий слот |
 | `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` | `10` | connect-таймаут сетевых клиентов провайдеров (read — `timeout_seconds`; у in-process ASGI-транспорта фазы connect нет) |
 | `FP_MODEL_DISCOVERY_TTL_SECONDS` | `300` | период обновления `/models` |
-| `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса |
+| `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса `/v1` |
+| `FP_CONTROL_MAX_BODY_BYTES` | `524288` | максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`) |
 | `FP_BODY_READ_TIMEOUT_SECONDS` | `30` | таймаут чтения тела |
 | `FP_MAX_UPSTREAM_BYTES` | `16000000` | максимум ответа upstream |
 | `FP_MAX_OUTPUT_TOKENS` | `8192` | максимум `max_tokens` |
@@ -1147,13 +1149,19 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
   только для прямого loopback-запроса с loopback `Host`; запросы с
   `X-Forwarded-For` блокируются, а POST дополнительно требует
   `X-FreeProxy-Admin: true` (защита от CSRF).
+- Для TLS-прокси перед `/ui` задайте `FP_ADMIN_API_KEY` и, если прокси не на
+  loopback-peer, `FP_TRUST_PROXY_HEADERS=true`. Включайте флаг только если
+  прокси сам удаляет клиентские `X-Forwarded-Proto`/`X-Forwarded-For`/
+  `X-Real-IP`; иначе scheme/Origin и throttle можно подделать.
 - Не логируйте `.env`, `secrets/tokens.json`, `deepseek-auth.json`, `session/`,
   `tokens.sqlite` и browser-профили. `secrets/` исключён через `.gitignore`.
-- `X-Forwarded-For` не используется для идентификации клиента: `freeproxy` и
+- `X-Forwarded-For` не используется для идентификации API-клиента: `freeproxy` и
   Docker-образ запускают uvicorn с `--no-proxy-headers`. За reverse proxy
   анонимный режим будет считать всех одним клиентом. Используйте API-ключи.
   Если запускаете uvicorn вручную и доверяете прокси, включайте proxy headers
-  явно и ограничивайте `--forwarded-allow-ips`.
+  явно и ограничивайте `--forwarded-allow-ips`. Для UI/admin throttle и
+  `X-Forwarded-Proto` есть отдельный opt-in `FP_TRUST_PROXY_HEADERS` (только с
+  admin key и только для доверенного прокси).
 
 ## Документация
 

@@ -26,8 +26,11 @@ UI не нужно включать отдельным флагом и он не
    **ротируется** (старая pre-auth сессия удаляется), а cookie `fp_ui_session`
    выдаётся заново. Неверный ключ возвращает `401` с общим сообщением без эха
    введённого значения. Неудачные попытки ограничены: 5 ошибок за 60 секунд на
-   peer IP (заголовки `Forwarded`/`X-Forwarded-For` для throttle **не
-   используются** — их может подделать клиент).
+   peer IP. При `FP_TRUST_PROXY_HEADERS=true` и заданном admin key ключом
+   throttle становится первый `X-Forwarded-For` (fallback `X-Real-IP`);
+   без этого флага forwarding-заголовки для throttle не используются. Тот же
+   throttle применяется к `/admin/*` (5 неверных `X-Admin-Key` → `429`,
+   scope `admin`); успешный ключ очищает счётчик.
 2. **`FP_ADMIN_API_KEY` пуст.** UI доступен только с loopback
    (`127.0.0.1`, `::1`, `localhost`). Запросы с `Forwarded`,
    `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`,
@@ -54,8 +57,10 @@ UI не нужно включать отдельным флагом и он не
   логов, запускайте один процесс.
 - Cookie: `fp_ui_session`, `HttpOnly`, `SameSite=Lax`, `Path=/ui`,
   `Max-Age=28800`, `Secure` при HTTPS. В admin-key режиме
-  `X-Forwarded-Proto: https` учитывается только если direct peer — loopback
-  (доверенный TLS reverse proxy); заголовок от удалённого клиента игнорируется.
+  `X-Forwarded-Proto: https` учитывается при loopback peer **или** при явном
+  `FP_TRUST_PROXY_HEADERS=true`; иначе заголовок от удалённого клиента
+  игнорируется. Флаг включайте только для доверенного reverse proxy, который
+  сам вычищает клиентские `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP`.
 - CSRF-токен хранится на сервере и рендерится в `<meta name="csrf-token">` и
   hidden input формы. Для изменяющих запросов нужен `X-CSRF-Token` (JSON/fetch)
   или поле `csrf_token` (HTML-форма). Сравнение — constant-time.
@@ -65,11 +70,14 @@ UI не нужно включать отдельным флагом и он не
   проверяемого origin (нативный form POST при `no-referrer`, opaque/sandboxed
   контексты), но CSRF-токен всё равно обязателен; произвольные значения
   `Origin` запрещены. В режиме admin key `X-Forwarded-Proto` учитывается для
-  сверки схемы за TLS reverse proxy только при loopback peer; от удалённого
-  клиента он игнорируется. В loopback-режиме `X-Forwarded-Proto`
-  игнорируется, а `Forwarded`/`X-Forwarded-For`/proxy-marker заголовки
-  запрещены.
+  сверки схемы за TLS reverse proxy при loopback peer или при
+  `FP_TRUST_PROXY_HEADERS=true`; без admin key он игнорируется. В
+  loopback-режиме `X-Forwarded-Proto` игнорируется, а
+  `Forwarded`/`X-Forwarded-For`/proxy-marker заголовки запрещены.
 - `POST /ui/logout` требует CSRF, удаляет серверную сессию и cookie.
+- Форма login/logout читается с лимитом 64 КБ и `FP_BODY_READ_TIMEOUT_SECONDS`;
+  превышение — `413 payload_too_large`, таймаут — `408 request_timeout`.
+  Проверка размера выполняется до добавления чанка в буфер.
 - UI пишет audit-события `ui.login` (success/failure/blocked), `ui.logout`,
   `ui.rate_limit`, `ui.provider_reset`, `ui.auth_export` в
   `freeproxy.audit`: только `event`, `status`, `actor="ui"`, profile/provider и
@@ -94,7 +102,8 @@ Cache-Control: no-store
 Middleware — чистый ASGI, поэтому SSE не буферизуется. На `/docs`, `/redoc`,
 `/openapi.json`, `/v1/*` и `/admin/*` CSP не навешивается. Даже 500-е ответы
 `/ui` (HTML и JSON) получают эти заголовки явно, потому что exception handler
-находится вне UI-middleware.
+находится вне UI-middleware. Error-страницы с активной сессией получают
+реальный CSRF-токен, поэтому logout-форма на них работает.
 
 HTML-шаблоны используют Jinja autoescape; динамические значения не помечаются
 `|safe`. JS вставляет данные через `textContent`/`createElement`, без
@@ -162,11 +171,13 @@ JSON API отвечает JSON; единственное исключение �
 ```
 
 До FastAPI/Pydantic и до CSRF-зависимостей `POST`/`PUT`/`PATCH` на
-`/ui/api/*` и `/admin/*` проходят ASGI body-limit: `Content-Length` больше
-`FP_MAX_BODY_BYTES` или поток с превышением лимита/числа чанков даёт `413
-payload_too_large`, таймаут чтения — `408 request_timeout`. `/v1/*` использует
-собственный `read_limited_body` и не затронут. 413 для `/ui/api` получает CSP
-и `no-store`, для `/admin` — обычные заголовки без UI CSP.
+`/ui/api/*` и `/admin/*` проходят ASGI body-limit с лимитом
+`min(FP_CONTROL_MAX_BODY_BYTES, FP_MAX_BODY_BYTES)` (по умолчанию 512 КБ):
+`Content-Length` больше лимита или поток с превышением лимита/числа чанков
+даёт `413 payload_too_large`, таймаут чтения — `408 request_timeout`. `/v1/*`
+использует `FP_MAX_BODY_BYTES` и собственный `read_limited_body` и не
+затронут. 413/408 для `/ui/api` получает CSP и `no-store`; для `/admin` —
+CORS-заголовки, если `FP_CORS_ORIGINS` разрешает origin, без UI CSP.
 
 | Метод | Путь | Назначение |
 |---|---|---|
@@ -312,9 +323,11 @@ access log при этом остаётся.
   (`403`). Authenticated-сессии не вытесняются: при заполнении только ими
   действует описанный выше `503 ui_capacity`. Для публичного/reverse-proxy
   развёртывания рекомендуется rate limit на прокси и/или ограничение доступа к
-  `/ui` на сетевом уровне, потому что in-memory throttle считает peer IP и не
+  `/ui` на сетевом уровне: по умолчанию in-memory throttle считает peer IP и не
   доверяет `Forwarded`/`X-Forwarded-For`/proxy-marker заголовкам (за прокси все
-  клиенты могут выглядеть одним IP).
+  клиенты могут выглядеть одним IP). `FP_TRUST_PROXY_HEADERS=true` переключает
+  ключ на первый `X-Forwarded-For`/`X-Real-IP`, но только при заданном admin key
+  и только если прокси сам очищает клиентские заголовки.
 - Если admin key задан, а `FP_HOST` не loopback, gateway при старте пишет
   warning: UI/admin доступны по HTTP, нужен TLS reverse proxy.
 - UI не делает destructive clear-all авторизации: только статус и экспорт.
