@@ -1,17 +1,25 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
-from freeproxy import check, status, up
+from freeproxy import check, doctor, status, up
 from freeproxy.config import Settings, is_placeholder_key
 
 PLACEHOLDER = "replace-with-a-long-random-key-0123456789"
 REAL_KEY = "real-client-key-0123456789"
 REAL_ADMIN = "real-admin-key-0123456789"
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.startswith(("FP_", "GIGA_")):
+            monkeypatch.delenv(name, raising=False)
 
 
 @pytest.mark.parametrize(
@@ -33,6 +41,7 @@ def test_public_placeholder_client_keys_are_rejected(placeholder: str) -> None:
 
     message = str(info.value)
     assert "public placeholder" in message
+    assert "process environment" in message
     assert "freeproxy-up --force-env" in message
     assert placeholder not in message
     assert REAL_KEY not in message
@@ -150,6 +159,47 @@ def test_status_reports_placeholder_and_force_env_hint(
     assert "public placeholder" in output
     assert "freeproxy-up --force-env" in output
     assert PLACEHOLDER not in output
+    assert status.main(["--no-network", "--strict"]) == 1
+
+
+def test_validation_helpers_drop_parsed_input() -> None:
+    with pytest.raises(ValidationError) as info:
+        Settings(_env_file=None, api_keys=PLACEHOLDER, allow_anonymous=False)
+    exc = info.value
+
+    # Pydantic's default errors() still carries input; our CLI helpers must
+    # request errors(include_input=False) and never pass the key through.
+    assert any("input" in error for error in exc.errors())
+    assert PLACEHOLDER not in doctor._validation_summary(exc)
+
+
+def test_doctor_flags_placeholder_admin_key() -> None:
+    findings = doctor._client_auth_findings(
+        {"FP_API_KEYS": REAL_KEY, "FP_ADMIN_API_KEY": PLACEHOLDER},
+        None,
+    )
+    errors = [
+        finding
+        for finding in findings
+        if finding.level == "error" and finding.check == "client-auth"
+    ]
+    assert any("FP_ADMIN_API_KEY" in finding.message for finding in errors)
+    assert any("public placeholder" in finding.message for finding in errors)
+    assert all(PLACEHOLDER not in finding.message for finding in errors)
+
+
+def test_doctor_does_not_duplicate_placeholder_settings_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FP_API_KEYS", PLACEHOLDER)
+    monkeypatch.delenv("FP_ADMIN_API_KEY", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"FP_API_KEYS={PLACEHOLDER}\n", encoding="utf-8")
+
+    settings, findings = doctor._load_settings(env_file)
+
+    assert settings is None
+    assert findings == []
 
 
 def test_check_reports_placeholder_and_force_env_hint(

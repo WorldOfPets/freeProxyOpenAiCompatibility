@@ -77,7 +77,8 @@ def _load_settings(root: Path) -> tuple[Settings | None, str | None]:
     try:
         settings = Settings(_env_file=str(env_file) if env_file.is_file() else None)
     except ValidationError as exc:
-        first = exc.errors()[0] if exc.errors() else {}
+        errors = exc.errors(include_input=False)
+        first = errors[0] if errors else {}
         location = ".".join(str(part) for part in first.get("loc", ()))
         message = str(first.get("msg", "invalid value")).removeprefix("Value error, ")
         detail = f"{location}: {message}" if location else message

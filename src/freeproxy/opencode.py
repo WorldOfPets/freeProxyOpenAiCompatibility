@@ -108,7 +108,7 @@ def _load_settings() -> Settings:
     try:
         return Settings()
     except ValidationError as exc:
-        errors = exc.errors()
+        errors = exc.errors(include_input=False)
         joined = " ".join(str(error.get("msg", "")) for error in errors)
         if "Client authentication is not configured" in joined or "FP_API_KEYS is empty" in joined:
             raise OpenCodeError(

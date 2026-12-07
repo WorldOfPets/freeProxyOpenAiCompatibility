@@ -750,7 +750,7 @@ def _validation_error_summary(exc: ValidationError) -> str:
     print configuration values.
     """
     parts: list[str] = []
-    for error in exc.errors():
+    for error in exc.errors(include_input=False):
         location = ".".join(str(part) for part in error.get("loc", ())) or "settings"
         message = " ".join(str(error.get("msg", "invalid value")).split()) or "invalid value"
         parts.append(f"{location}: {message}")

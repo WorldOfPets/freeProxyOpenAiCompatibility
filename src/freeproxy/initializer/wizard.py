@@ -56,14 +56,15 @@ def _print_findings(
 
 
 def _is_repairable_placeholder(item: Finding) -> bool:
-    """A public client key that stage 2 will replace with a generated one.
+    """A public key that stage 2 will replace with a generated one.
 
     The doctor is strict about placeholders, but the first-run wizard repairs
-    them in the next stage, so this specific ERROR must not block stage 1.
+    them in the next stage, so both the ``client-auth`` finding and the
+    ``settings`` validation error must not block stage 1.
     """
     return (
         item.level == ERROR
-        and item.check == "client-auth"
+        and item.check in {"client-auth", "settings"}
         and "placeholder" in item.message.lower()
     )
 

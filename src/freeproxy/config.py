@@ -797,13 +797,15 @@ class Settings(BaseSettings):
             # Do not echo the value: a copied .env.example placeholder is
             # public, but real keys in a mixed list are not.
             raise ValueError(
-                "FP_API_KEYS contains a public placeholder; replace it with a "
-                "generated random key (run `uv run freeproxy-up --force-env`)"
+                "FP_API_KEYS contains a public placeholder; remove it from .env "
+                "and the process environment, or run "
+                "`uv run freeproxy-up --force-env`"
             )
         if self.admin_key and is_placeholder_key(self.admin_key):
             raise ValueError(
-                "FP_ADMIN_API_KEY is a public placeholder; replace it with a "
-                "generated random key (run `uv run freeproxy-up --force-env`)"
+                "FP_ADMIN_API_KEY is a public placeholder; remove it from .env "
+                "and the process environment, or run "
+                "`uv run freeproxy-up --force-env`"
             )
         short_keys = [key for key in self.api_key_list if len(key) < 16]
         if short_keys:
@@ -1018,7 +1020,7 @@ def load_proxy_config(
         config = ProxyConfig.model_validate(data)
     except ValidationError as exc:
         details = []
-        for error in exc.errors()[:5]:
+        for error in exc.errors(include_input=False)[:5]:
             location = ".".join(str(part) for part in error["loc"])
             details.append(f"{location}: {error['msg']}")
         raise ConfigurationError(

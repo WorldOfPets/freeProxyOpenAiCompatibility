@@ -488,7 +488,7 @@ def _bind_findings(raw: dict[str, str]) -> tuple[str, int, bool, list[Finding]]:
 
 def _validation_summary(exc: ValidationError) -> str:
     parts: list[str] = []
-    for error in exc.errors()[:5]:
+    for error in exc.errors(include_input=False)[:5]:
         location = ".".join(str(part) for part in error.get("loc", ())) or "settings"
         # Keep the full actionable hint (field name + fix); only cap runaway text.
         message = _clip(error.get("msg", "invalid value"), 600)
@@ -502,11 +502,17 @@ def _load_settings(
     try:
         settings = Settings(_env_file=str(env_file) if env_file is not None else None)
     except ValidationError as exc:
+        summary = _validation_summary(exc)
+        if "public placeholder" in summary.lower():
+            # The client-auth section reports placeholder keys with a more
+            # specific hint and already covers the admin key; do not duplicate
+            # the same ERROR twice.
+            return None, []
         return None, [
             Finding(
                 ERROR,
                 "settings",
-                f"Settings validation failed: {_validation_summary(exc)}",
+                f"Settings validation failed: {summary}",
                 "Fix the listed FP_* fields in .env, then rerun freeproxy-doctor.",
             )
         ]
@@ -611,7 +617,7 @@ def _client_auth_findings(
                             f"Client API key #{index} is a public placeholder; anyone who "
                             "knows it can authenticate.",
                             "Replace it with a generated random key and restart freeproxy; "
-                            "run `uv run freeproxy-up` to replace it automatically.",
+                            "run `uv run freeproxy-up --force-env` to replace it automatically.",
                         )
                     )
             if len(key) < 16:
@@ -652,6 +658,16 @@ def _client_auth_findings(
                 "client-auth",
                 "FP_ADMIN_API_KEY is not set; /admin/* is available from loopback only.",
                 "Set a separate FP_ADMIN_API_KEY (at least 16 chars) to protect admin routes.",
+            )
+        )
+    elif is_placeholder_key(admin_key):
+        findings.append(
+            Finding(
+                ERROR,
+                "client-auth",
+                "FP_ADMIN_API_KEY is a public placeholder; the gateway will refuse to start.",
+                "Replace it with a generated random key and restart freeproxy; "
+                "run `uv run freeproxy-up --force-env` to replace it automatically.",
             )
         )
     else:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from unittest import mock
@@ -257,6 +258,19 @@ def test_inspect_env_ignores_placeholder_key(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("FP_API_KEYS=replace-with-a-long-random-key\n", encoding="utf-8")
     raw = {"FP_API_KEYS": "replace-with-a-long-random-key"}
     assert envfile.inspect_env(tmp_path, raw).has_client_key is False
+
+
+def test_inspect_env_marks_placeholder_admin(tmp_path: Path) -> None:
+    state = envfile.inspect_env(
+        tmp_path,
+        {
+            "FP_API_KEYS": "a" * 40,
+            "FP_ADMIN_API_KEY": "replace-with-a-long-random-admin-key",
+        },
+    )
+    assert state.has_admin_key is False
+    assert state.admin_key_placeholder is True
+    assert "публичная заглушка" in state.summary()
 
 
 def test_inspect_env_detects_real_key_and_giga(tmp_path: Path) -> None:
@@ -1035,6 +1049,30 @@ def test_detect_installation_summarises(tmp_path: Path, monkeypatch: pytest.Monk
     assert "deepseek" in lines
 
 
+def test_detect_installation_reports_placeholder_admin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text(
+        "FP_API_KEYS=" + "a" * 40 + "\nFP_ADMIN_API_KEY=replace-with-a-long-random-admin-key\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        recovery, "configured_providers", lambda cwd, raw, env_file=None: ["deepseek"]
+    )
+    monkeypatch.setattr(recovery, "client_choices", lambda: [])
+    state = recovery.detect_installation(
+        tmp_path,
+        {
+            "FP_API_KEYS": "a" * 40,
+            "FP_ADMIN_API_KEY": "replace-with-a-long-random-admin-key",
+        },
+        include_network=False,
+    )
+    assert state.env.admin_key_placeholder is True
+    assert any("FP_ADMIN_API_KEY" in issue and "заглушк" in issue for issue in state.issues)
+    assert "публичная заглушка" in "\n".join(state.summary_lines())
+
+
 def test_detect_installation_empty_env_file_keeps_sources_separate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1221,6 +1259,42 @@ def test_first_time_repairs_placeholder_env(
     assert "ключи в существующем .env исправлены" in output
     if os.name == "posix":
         assert (env_file.stat().st_mode & 0o777) == 0o600
+
+
+def test_first_time_real_preflight_repairs_placeholder_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A real doctor/preflight settings ERROR must not block stage 2."""
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    (tmp_path / "config").mkdir()
+    shutil.copyfile(
+        Path(__file__).resolve().parents[1] / "config" / "providers.json",
+        tmp_path / "config" / "providers.json",
+    )
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: checks.run_preflight(cwd, include_network=False, probe_writes=False),
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\n"
+        "FP_API_KEYS=replace-with-a-long-random-key-0123456789\n"
+        "FP_ADMIN_API_KEY=replace-with-a-long-random-admin-key-0123456789\n",
+        encoding="utf-8",
+    )
+
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+
+    assert wiz.run() == 0
+    content = env_file.read_text(encoding="utf-8")
+    assert "replace-with" not in content
+    assert "replace-with-a-long-random-admin-key" not in content
+    assert list(tmp_path.glob(".env.bak-*"))
+    output = stream.getvalue()
+    assert "будет заменён на этапе 2" in output
+    assert "ключи в существующем .env исправлены" in output
 
 
 def test_first_time_eof_in_the_middle_cancels(
