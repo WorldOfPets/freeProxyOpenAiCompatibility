@@ -25,6 +25,9 @@ def build_auth_headers(config: ProviderConfig) -> dict[str, str]:
         return {}
     if config.auth_mode == "x-api-key":
         return {"x-api-key": key}
+    if config.auth_mode == "api-key":
+        # Yandex AI Studio expects the literal ``Api-Key`` scheme.
+        return {"Authorization": f"Api-Key {key}"}
     return {"Authorization": f"Bearer {key}"}
 
 

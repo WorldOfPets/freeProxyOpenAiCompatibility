@@ -100,7 +100,10 @@ def main() -> None:
             try:
                 response = client.get(
                     provider.health_check_url,
-                    headers=build_auth_headers(provider),
+                    headers={
+                        **provider.extra_headers,
+                        **build_auth_headers(provider),
+                    },
                 )
                 ok = 200 <= response.status_code < 300
                 if ok:

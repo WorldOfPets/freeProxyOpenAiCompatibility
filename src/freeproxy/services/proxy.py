@@ -13,7 +13,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from ..config import Settings, is_safe_model_id
+from ..config import ProviderConfig, Settings, is_safe_model_id
 from ..errors import (
     MODEL_NOT_FOUND_HINT,
     PROVIDER_NOT_FOUND_HINT,
@@ -247,6 +247,125 @@ def _extract_text(content: Any, limit: int = 4000) -> str:
     return ""
 
 
+_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+_IMAGE_SCAN_MAX_MESSAGES = 1000
+_IMAGE_SCAN_MAX_PARTS = 1000
+_REWRITE_MAX_DEPTH = 32
+_REWRITE_MAX_NODES = 20_000
+
+
+def payload_has_image(payload: dict[str, Any]) -> bool:
+    """Return True when any message carries an image part.
+
+    The scan is bounded: only the first messages/parts are inspected, which is
+    enough to decide routing without walking an adversarial payload forever.
+    """
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return False
+    for message in messages[:_IMAGE_SCAN_MAX_MESSAGES]:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content[:_IMAGE_SCAN_MAX_PARTS]:
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if isinstance(part_type, str) and part_type in _IMAGE_PART_TYPES:
+                return True
+            if "image_url" in part:
+                return True
+    return False
+
+
+def _rewrite_model_in_value(
+    value: Any,
+    upstream_model: str,
+    public_model: str,
+    *,
+    depth: int = 0,
+    budget: list[int] | None = None,
+) -> Any:
+    """Replace the upstream model string inside a bounded JSON value."""
+    if budget is None:
+        budget = [_REWRITE_MAX_NODES]
+    if budget[0] <= 0 or depth > _REWRITE_MAX_DEPTH:
+        return value
+    budget[0] -= 1
+    if isinstance(value, str):
+        return value.replace(upstream_model, public_model) if upstream_model in value else value
+    if isinstance(value, list):
+        return [
+            _rewrite_model_in_value(
+                item,
+                upstream_model,
+                public_model,
+                depth=depth + 1,
+                budget=budget,
+            )
+            for item in value
+        ]
+    if isinstance(value, dict):
+        return {
+            key: _rewrite_model_in_value(
+                item,
+                upstream_model,
+                public_model,
+                depth=depth + 1,
+                budget=budget,
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
+async def _rewrite_stream_model(
+    source: AsyncIterator[bytes],
+    upstream_model: str,
+    public_model: str,
+) -> AsyncIterator[bytes]:
+    """Replace the upstream model string in a byte stream.
+
+    Applied after ``_stream_body`` so SSE framing, ``[DONE]`` and terminal
+    detection are unchanged. Both model strings are ASCII model IDs, so a byte
+    replacement cannot break JSON quoting or SSE framing.
+    """
+    old = upstream_model.encode("utf-8")
+    new = public_model.encode("utf-8")
+    buffer = b""
+    if not old:
+        async for chunk in source:
+            yield chunk
+        return
+    async for chunk in source:
+        buffer += chunk
+        output = bytearray()
+        while True:
+            index = buffer.find(old)
+            if index < 0:
+                break
+            output += buffer[:index] + new
+            buffer = buffer[index + len(old) :]
+        # Hold back only a suffix that could be the start of a split match.
+        keep = 0
+        for length in range(min(len(old) - 1, len(buffer)), 0, -1):
+            if old.startswith(buffer[-length:]):
+                keep = length
+                break
+        if keep:
+            output += buffer[:-keep]
+            buffer = buffer[-keep:]
+        else:
+            output += buffer
+            buffer = b""
+        if output:
+            yield bytes(output)
+    if buffer:
+        yield buffer.replace(old, new)
+
+
 def derive_session_id(
     client_id: str,
     payload: dict[str, Any],
@@ -405,6 +524,28 @@ class ProxyService:
         # The holds keep request bodies in memory, so they are capped.
         self._parked_by_client: dict[str, int] = {}
 
+    def _inject_max_tokens(self, payload: dict[str, Any], config: ProviderConfig) -> None:
+        """Apply the gateway default or the provider's preferred token field.
+
+        Providers such as Yandex AI Studio only accept
+        ``max_completion_tokens``. An explicit client value in that field is
+        never overwritten; a lone ``max_tokens`` is moved over.
+        """
+        field = config.max_tokens_field
+        if field == "max_completion_tokens":
+            if "max_tokens" in payload:
+                if (
+                    payload.get("max_completion_tokens") is None
+                    and payload.get("max_tokens") is not None
+                ):
+                    payload["max_completion_tokens"] = payload["max_tokens"]
+                payload.pop("max_tokens", None)
+            if payload.get("max_completion_tokens") is None:
+                payload["max_completion_tokens"] = self.settings.default_max_tokens
+            return
+        if "max_tokens" not in payload and "max_completion_tokens" not in payload:
+            payload["max_tokens"] = self.settings.default_max_tokens
+
     @property
     def global_max_concurrency(self) -> int:
         return self._global_max_concurrency
@@ -555,6 +696,17 @@ class ProxyService:
                     "No tool-capable provider is available for this request",
                     provider="gateway",
                 )
+        if payload_has_image(payload):
+            targets = [
+                target
+                for target in targets
+                if self.runtimes[target.provider_id].config.supports_vision
+            ]
+            if not targets:
+                raise InvalidRequest(
+                    "No image-capable provider is available for this request",
+                    code="unsupported_image_input",
+                )
         session_id = derive_session_id(identity_id, payload, request.headers, requested_model)
         request.state.rate_limit_profile = self.settings.rate_limit_profile.value
 
@@ -569,13 +721,9 @@ class ProxyService:
                 runtime = self.runtimes[target.provider_id]
                 request.state.provider_rate_limit_profile = runtime.limit_policy.profile.value
                 upstream_payload = dict(payload)
-                upstream_payload["model"] = target.model
-                if (
-                    runtime.config.inject_max_tokens
-                    and "max_tokens" not in upstream_payload
-                    and "max_completion_tokens" not in upstream_payload
-                ):
-                    upstream_payload["max_tokens"] = self.settings.default_max_tokens
+                upstream_payload["model"] = runtime.config.upstream_model(target.model)
+                if runtime.config.inject_max_tokens:
+                    self._inject_max_tokens(upstream_payload, runtime.config)
                 if runtime.config.demo:
                     upstream_payload = trim_demo_payload(upstream_payload)
 
@@ -1256,6 +1404,11 @@ class ProxyService:
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
     ) -> tuple[Response, bool]:
         """Build a JSON/SSE response; the bool is True when slots transferred."""
+        rewrite_model = (
+            runtime.config.upstream_model(target.model)
+            if runtime.config.rewrite_response_model
+            else None
+        )
         if stream:
             if not _is_sse_content_type(upstream.headers.get("content-type", "")):
                 # A nominal 2xx that is not an SSE stream must not be committed:
@@ -1284,8 +1437,10 @@ class ProxyService:
                 self.settings.max_upstream_bytes,
             )
             content: AsyncIterator[bytes] = generator
+            if rewrite_model is not None:
+                content = _rewrite_stream_model(content, rewrite_model, target.model)
             if transform_stream is not None:
-                content = transform_stream(generator)
+                content = transform_stream(content)
             return (
                 ProxyStreamingResponse(
                     content,
@@ -1341,6 +1496,12 @@ class ProxyService:
         self._record_usage(target.provider_id, response_payload)
         if transform_response is not None:
             response_payload = transform_response(response_payload)
+        if rewrite_model is not None:
+            response_payload = _rewrite_model_in_value(
+                response_payload,
+                rewrite_model,
+                target.model,
+            )
         return (
             JSONResponse(
                 content=response_payload,
@@ -1629,6 +1790,13 @@ class ProxyService:
             if runtime is not None and runtime.config.demo:
                 hint += " Or disable the demo provider."
             error.setdefault("hint", hint)
+        runtime = self.runtimes.get(target.provider_id)
+        if runtime is not None and runtime.config.rewrite_response_model:
+            content = _rewrite_model_in_value(
+                content,
+                runtime.config.upstream_model(target.model),
+                target.model,
+            )
         headers = self._response_headers(target, request_id, limits, target_index, stream=False)
         headers["X-FreeProxy-Upstream-Status"] = str(status_code)
         if retry_after is not None:

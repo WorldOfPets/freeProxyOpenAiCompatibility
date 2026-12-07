@@ -66,9 +66,14 @@ async def _discover_loop(
     timeout_seconds: float,
 ) -> None:
     while True:
-        # Disabled providers (including the opt-in demo) must not be contacted
-        # for model discovery. Their config is still kept for status output.
-        enabled = [runtime for runtime in runtimes.values() if runtime.config.enabled]
+        # Disabled providers (including the opt-in demo) and static registries
+        # must not be contacted for model discovery. Their config is still kept
+        # for status output.
+        enabled = [
+            runtime
+            for runtime in runtimes.values()
+            if runtime.config.enabled and runtime.config.discover_models
+        ]
         await asyncio.gather(
             *(runtime.refresh_models(timeout_seconds) for runtime in enabled),
             return_exceptions=True,

@@ -347,6 +347,10 @@ class ProviderRuntime:
             await resume()
 
     async def refresh_models(self, timeout_seconds: float) -> list[str]:
+        if not self.config.discover_models:
+            # Static registries (e.g. Yandex AI Studio returns gpt:// URIs plus
+            # a folder ID) must never be queried for discovery.
+            return []
         try:
             models = await self.http.list_models(timeout_seconds)
         except Exception as exc:  # noqa: BLE001 - discovery must never break serving
@@ -393,6 +397,10 @@ class ProviderRuntime:
             "models": self.known_models,
             "default_model": self.config.default_model,
             "supports_tools": self.config.supports_tools,
+            "supports_vision": self.config.supports_vision,
+            "max_tokens_field": self.config.max_tokens_field,
+            "discover_models": self.config.discover_models,
+            "rewrite_response_model": self.config.rewrite_response_model,
             "demo": self.config.demo,
             "egress_proxy": self.config.egress_proxy,
             "rate_limit_profile": self.limit_policy.profile.value,
