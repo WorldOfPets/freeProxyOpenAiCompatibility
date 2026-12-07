@@ -608,6 +608,9 @@ OAuth-креденшелы из окружения (`GIGA_*`) и не испол
 
 ## Research
 
+- [Новые провайдеры: доступность в России](providers/new-providers-research.md) —
+  YandexGPT, Cloudflare Workers AI, OpenRouter, Hugging Face, DuckDuckGo,
+  Pollinations и Arena: решения и причины.
 - [arena.ai](providers/arena-research.md) — upstream `not planned`; в этом форке
   реализован экспериментальный opt-in (`native: "arena"`), но ToS по-прежнему
   запрещают автоматизацию и прокси-доступ третьих лиц.
