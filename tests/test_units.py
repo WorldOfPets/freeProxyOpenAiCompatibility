@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from freeproxy import doctor, up
 from freeproxy.auth import fslinks
+from freeproxy.auth.store import TokenStore
 from freeproxy.config import (
     GIGA_ENV_FIELDS,
     GIGA_ENV_NAMES,
@@ -120,6 +121,7 @@ def test_default_provider_config_is_native_and_valid():
         assert config.provider_map["arena"].enabled is False
         yandex = config.provider_map["yandex"]
         assert yandex.enabled is False
+        assert yandex.auto_enable is True
         assert yandex.native is None
         assert yandex.auth_mode == "api-key"
         assert yandex.auth_required is True
@@ -286,6 +288,77 @@ def test_yandex_registry_env_expansion_and_model_uri():
         "x-project": "folder-1",
     }
     assert yandex.upstream_model("yandexgpt-5.1") == "gpt://folder-1/yandexgpt-5.1"
+
+
+def _yandex_store(tmp_path: Path, values: dict[str, str]) -> Path:
+    path = tmp_path / "tokens.json"
+    TokenStore(path).upsert("yandex", values)
+    return path
+
+
+def test_auto_enable_uses_token_store_credentials(tmp_path):
+    store_path = _yandex_store(
+        tmp_path,
+        {"api_key": "test-yandex-key", "folder_id": "folder-1"},
+    )
+    config = load_proxy_config("config/providers.json", env={}, auth_store=store_path)
+    yandex = config.provider_map["yandex"]
+    assert yandex.auto_enable is True
+    assert yandex.enabled is True
+    assert yandex.api_key.get_secret_value() == "test-yandex-key"
+    assert yandex.folder_id == "folder-1"
+    assert yandex.extra_headers == {
+        "OpenAI-Project": "folder-1",
+        "x-project": "folder-1",
+    }
+
+
+def test_auto_enable_incomplete_store_keeps_yandex_disabled(tmp_path):
+    store_path = _yandex_store(tmp_path, {"api_key": "test-yandex-key"})
+    config = load_proxy_config("config/providers.json", env={}, auth_store=store_path)
+    yandex = config.provider_map["yandex"]
+    assert yandex.enabled is False
+    assert yandex.api_key.get_secret_value() == "test-yandex-key"
+    assert yandex.folder_id == ""
+
+
+def test_auto_enable_unreadable_store_keeps_yandex_disabled(tmp_path):
+    store_path = tmp_path / "tokens.json"
+    store_path.write_text("{not json", encoding="utf-8")
+    config = load_proxy_config("config/providers.json", env={}, auth_store=store_path)
+    assert config.provider_map["yandex"].enabled is False
+
+
+def test_auto_enable_env_values_win_over_store(tmp_path):
+    store_path = _yandex_store(
+        tmp_path,
+        {"api_key": "store-key", "folder_id": "store-folder"},
+    )
+    config = load_proxy_config(
+        "config/providers.json",
+        env={
+            "YANDEX_API_KEY": "env-key",
+            "YANDEX_FOLDER_ID": "env-folder",
+        },
+        auth_store=store_path,
+    )
+    yandex = config.provider_map["yandex"]
+    assert yandex.enabled is True
+    assert yandex.api_key.get_secret_value() == "env-key"
+    assert yandex.folder_id == "env-folder"
+    assert yandex.extra_headers["OpenAI-Project"] == "env-folder"
+
+
+def test_auto_enable_defaults_to_false():
+    provider = ProviderConfig(
+        id="custom",
+        name="Custom",
+        base_url="http://custom.test/v1",
+        default_model="m",
+        auth_mode="none",
+        auth_required=False,
+    )
+    assert provider.auto_enable is False
 
 
 def test_yandex_model_template_env_expansion(tmp_path):

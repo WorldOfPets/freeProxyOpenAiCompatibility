@@ -7,6 +7,7 @@ import sys
 import httpx
 import pytest
 
+from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig, load_proxy_config
 from freeproxy.providers.http import build_auth_headers
 from freeproxy.services.proxy import _IMAGE_SCAN_MAX_NODES, payload_has_image
@@ -804,6 +805,37 @@ def test_build_auth_headers_supports_api_key_scheme():
     provider = yandex_provider()
     assert build_auth_headers(provider) == {"Authorization": "Api-Key test-yandex-key"}
     assert build_auth_headers(yandex_provider(api_key="", auth_required=False)) == {}
+
+
+@pytest.mark.asyncio
+async def test_store_auto_enable_exposes_yandex_in_gateway(tmp_path, auth_headers):
+    store_path = tmp_path / "tokens.json"
+    TokenStore(store_path).upsert(
+        "yandex",
+        {"api_key": "test-yandex-key", "folder_id": FOLDER_ID},
+    )
+    config = load_proxy_config(
+        "config/providers.json",
+        env={"YANDEX_BASE_URL": "https://yandex.test/v1"},
+        auth_store=store_path,
+    )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert_yandex_upstream(request)
+        return completion(model=UPSTREAM_MODEL, content="from store")
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    async with gateway(make_settings(), config, handler) as (_app, client):
+        models = await client.get("/v1/models", headers=auth_headers)
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert config.provider_map["yandex"].enabled is True
+    assert "yandex/yandexgpt-5.1" in {item["id"] for item in models.json()["data"]}
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "from store"
 
 
 def test_yandex_is_not_part_of_shipped_aliases():

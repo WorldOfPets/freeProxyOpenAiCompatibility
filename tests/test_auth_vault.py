@@ -148,6 +148,32 @@ def _redirect_dir_or_skip(link: Path, target: Path, kind: str) -> None:
         _symlink_dir_or_skip(link, target)
 
 
+def test_yandex_token_only_round_trip(tmp_path):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert(
+        "yandex",
+        {"api_key": "test-yandex-key", "folder_id": "folder-1"},
+    )
+    out = tmp_path / "yandex.vault"
+    exported = vault.export_archive(paths, "yandex", out, PASSPHRASE)
+    assert exported.providers == ("yandex",)
+    raw = out.read_bytes()
+    assert b"test-yandex-key" not in raw
+    assert b"folder-1" not in raw
+
+    shutil.rmtree(paths.secrets_dir)
+    result = vault.import_archive(paths, out, PASSPHRASE, providers=("yandex",))
+    assert result.providers == ("yandex",)
+    assert result.token_providers == ("yandex",)
+    restored = TokenStore(paths.store).provider("yandex")
+    assert restored is not None
+    assert restored["api_key"] == "test-yandex-key"
+    assert restored["folder_id"] == "folder-1"
+    assert not paths.browser_profile("yandex").exists()
+    assert not paths.export_dir_for("yandex").exists()
+
+
 def test_export_import_round_trip(tmp_path):
     paths = _paths(tmp_path)
     _seed(paths)

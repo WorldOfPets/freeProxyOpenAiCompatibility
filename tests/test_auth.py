@@ -51,6 +51,49 @@ def test_token_store_status_redacts_tokens(tmp_path):
     assert status["token_length"] == len(token)
 
 
+def test_yandex_status_requires_api_key_and_folder_and_redacts_values(tmp_path):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": "folder-1"})
+    status = store.status()["yandex"]
+    assert status["configured"] is True
+    assert status["expires_at"] is None
+    assert status["expired"] is False
+    assert status["has_api_key"] is True
+    assert status["has_folder_id"] is True
+    serialized = json.dumps(status)
+    assert "test-yandex-key" not in serialized
+    assert "folder-1" not in serialized
+
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": ""})
+    partial = store.status()["yandex"]
+    assert partial["configured"] is False
+    assert partial["has_api_key"] is True
+    assert partial["has_folder_id"] is False
+
+
+def test_auth_status_prints_yandex_presence_without_values(tmp_path, capsys):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": "folder-1"})
+
+    auth_cli._print_status(store)
+
+    output = capsys.readouterr().out
+    assert "yandex" in output
+    assert "api_key=yes, folder=yes" in output
+    assert "test-yandex-key" not in output
+    assert "folder-1" not in output
+
+
+def test_auth_paths_include_manual_yandex_provider(tmp_path):
+    paths = _paths(tmp_path)
+    assert "yandex" in AuthPaths.providers()
+    assert paths.browser_profile("yandex") == paths.browser_dir / "yandex"
+    assert paths.export_dir_for("yandex") == paths.export_dir / "yandex"
+    assert paths.repo_for("yandex") == Path(".")
+
+
 def test_token_store_load_rejects_non_utf8(tmp_path):
     path = tmp_path / "tokens.json"
     path.write_bytes(b'{"providers": {"deepseek": {"token": "\xff"}}}')
