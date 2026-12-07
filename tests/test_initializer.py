@@ -1224,6 +1224,19 @@ def test_first_time_skips_providers_when_noninteractive(
     assert "вход в браузере пропущен" in stream.getvalue()
 
 
+def test_repairable_placeholder_accepts_settings_finding() -> None:
+    assert wizard._is_repairable_placeholder(
+        Finding(
+            ERROR,
+            "settings",
+            "Settings validation failed: FP_API_KEYS contains a public placeholder",
+        )
+    )
+    assert not wizard._is_repairable_placeholder(
+        Finding(ERROR, "settings", "Settings validation failed: invalid port")
+    )
+
+
 def test_first_time_repairs_placeholder_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
