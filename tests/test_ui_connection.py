@@ -32,7 +32,7 @@ def _recv_until_eof(port: int, payload: bytes, *, timeout: float = 3.0) -> bytes
             try:
                 chunk = sock.recv(65536)
             except TimeoutError:
-                break
+                pytest.fail("connection stayed open after early 413/408 (no EOF)")
             if not chunk:
                 break
             chunks.append(chunk)
@@ -113,9 +113,10 @@ async def test_early_body_errors_close_http11_connection() -> None:
             host="127.0.0.1",
             port=port,
             http="httptools",
-            # uvicorn adds the current connection before checking the limit;
-            # with 1 even the first request gets 503. Two allows one active
-            # connection, while EOF below proves it was released.
+            # uvicorn inserts the current connection into its set before
+            # checking len(connections) >= limit, so 1 rejects even the first
+            # request. Two leaves headroom for the tested request; every early
+            # response below must end in EOF and a fresh /health connection.
             limit_concurrency=2,
             lifespan="on",
             log_level="warning",
