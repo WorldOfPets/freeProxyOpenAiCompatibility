@@ -1292,3 +1292,16 @@ def test_connection_close_header_respects_http_version() -> None:
     assert connection_close_headers({"http_version": "2"}) == {}
     assert connection_close_headers({"http_version": "1.1"}) == {"Connection": "close"}
     assert connection_close_headers({}) == {"Connection": "close"}
+
+
+@pytest.mark.asyncio
+async def test_openapi_documents_body_read_timeout() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        spec = (await client.get("/openapi.json")).json()
+
+    for path in ("/v1/chat/completions", "/v1/responses"):
+        responses = spec["paths"][path]["post"]["responses"]
+        assert responses["408"]["description"] == "Request body read timeout"
