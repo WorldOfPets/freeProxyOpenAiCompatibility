@@ -79,8 +79,23 @@ async def _read_body(receive: Receive, limit: int, timeout_seconds: float) -> by
         raise _BodyTimeout from None
 
 
-async def _send_json(send: Send, status_code: int, payload: dict) -> None:
-    response = JSONResponse(status_code=status_code, content=payload)
+def connection_close_headers(scope: Scope) -> dict[str, str]:
+    """Close HTTP/1.x after an early body-limit error.
+
+    HTTP/2 forbids the ``Connection`` header; h2 is terminated by the reverse
+    proxy/edge, which must close or reset the stream itself.
+    """
+    if scope.get("http_version") == "2":
+        return {}
+    return {"Connection": "close"}
+
+
+async def _send_json(send: Send, scope: Scope, status_code: int, payload: dict) -> None:
+    response = JSONResponse(
+        status_code=status_code,
+        content=payload,
+        headers=connection_close_headers(scope),
+    )
     await response({"type": "http"}, _empty_receive, send)
 
 
@@ -114,7 +129,7 @@ class BodyLimitMiddleware:
         limit = min(settings.control_max_body_bytes, settings.max_body_bytes)
         declared = _content_length(scope)
         if declared is not None and declared > limit:
-            await _send_json(send, 413, _PAYLOAD_TOO_LARGE)
+            await _send_json(send, scope, 413, _PAYLOAD_TOO_LARGE)
             return
 
         try:
@@ -124,10 +139,10 @@ class BodyLimitMiddleware:
                 settings.body_read_timeout_seconds,
             )
         except _BodyTooLarge:
-            await _send_json(send, 413, _PAYLOAD_TOO_LARGE)
+            await _send_json(send, scope, 413, _PAYLOAD_TOO_LARGE)
             return
         except _BodyTimeout:
-            await _send_json(send, 408, _REQUEST_TIMEOUT)
+            await _send_json(send, scope, 408, _REQUEST_TIMEOUT)
             return
         except _BodyDisconnected:
             return
@@ -144,4 +159,4 @@ class BodyLimitMiddleware:
         await self.app(scope, replay_receive, send)
 
 
-__all__ = ["BodyLimitMiddleware"]
+__all__ = ["BodyLimitMiddleware", "connection_close_headers"]

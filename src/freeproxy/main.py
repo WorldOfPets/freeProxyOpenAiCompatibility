@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import admin, chat, health, models, responses
-from .api.body_limit import BodyLimitMiddleware
+from .api.body_limit import BodyLimitMiddleware, connection_close_headers
 from .auth.paths import AuthPaths
 from .auth_throttle import AuthThrottle
 from .cli_io import make_output_robust
@@ -523,6 +523,8 @@ def create_app(
     @app.exception_handler(ProxyError)
     async def proxy_error_handler(request: Request, exc: ProxyError) -> JSONResponse:
         headers = dict(exc.headers)
+        if exc.status_code in {408, 413}:
+            headers.update(connection_close_headers(request.scope))
         rate_headers = getattr(request.state, "rate_limit_headers", None)
         if isinstance(rate_headers, dict):
             for name, value in rate_headers.items():
@@ -550,16 +552,21 @@ def create_app(
 
     @app.exception_handler(UIError)
     async def ui_error_handler(request: Request, exc: UIError) -> Any:
+        close_headers = (
+            connection_close_headers(request.scope) if exc.status_code in {408, 413} else None
+        )
         if request.url.path.startswith("/ui/api/"):
             return JSONResponse(
                 status_code=exc.status_code,
                 content={"error": {"message": exc.message, "code": exc.code}},
+                headers=close_headers,
             )
         return render_error_page(
             request,
             exc.status_code,
             exc.code,
             exc.message,
+            headers=close_headers,
         )
 
     @app.exception_handler(RequestValidationError)
