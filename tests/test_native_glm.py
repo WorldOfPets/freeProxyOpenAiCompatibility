@@ -397,6 +397,118 @@ async def test_glm_http_transport_builds_signed_request(tmp_path):
     assert body["features"]["enable_thinking"] is True
 
 
+@pytest.mark.asyncio
+async def test_glm_http_transport_fails_closed_without_solver(tmp_path):
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text="unexpected")
+
+    transport = GlmHttpTransport(
+        _store(tmp_path),
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "glm-5.3", [])
+    error = info.value
+    assert error.status_code == 503
+    assert error.code == "captcha_failed"
+    assert error.verification_reason == "captcha"
+    assert error.verification_action == "env_config"
+    assert "FP_GLM_CAPTCHA_SOLVER=1" in error.message
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_glm_http_transport_reports_auth_before_missing_solver(tmp_path):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("glm", {"token": "not-a-jwt"})
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    transport = GlmHttpTransport(store.path, transport=httpx.MockTransport(handler))
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "glm-5.3", [])
+    error = info.value
+    assert error.status_code == 401
+    assert error.code == "upstream_auth_error"
+    assert error.verification_reason == "auth"
+    assert error.verification_action == "browser_login"
+
+
+@pytest.mark.asyncio
+async def test_glm_http_transport_missing_credentials_is_env_config(tmp_path):
+    class FailingSolver:
+        async def get(self) -> str:
+            raise CaptchaError(
+                "GLM captcha is not configured: set FP_ALIYUN_CAPTCHA_ACCESS_KEY "
+                "and FP_ALIYUN_CAPTCHA_SECRET_KEY in .env"
+            )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    transport = GlmHttpTransport(
+        _store(tmp_path),
+        captcha_solver=FailingSolver(),  # type: ignore[arg-type]
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion("hello", "glm-5.3", [])
+    error = info.value
+    assert error.status_code == 503
+    assert error.code == "captcha_failed"
+    assert error.verification_reason == "captcha"
+    assert error.verification_action == "env_config"
+    assert "FP_ALIYUN_CAPTCHA_ACCESS_KEY" in error.message
+
+
+@pytest.mark.asyncio
+async def test_glm_native_health_requires_token_and_solver(tmp_path):
+    app = create_glm_app(_store(tmp_path))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.get("/health")
+    assert response.status_code == 503
+    assert response.json() == {
+        "healthy": False,
+        "mode": "native-glm",
+        "captcha_solver": "disabled",
+    }
+
+
+@pytest.mark.asyncio
+async def test_glm_native_health_enabled_with_custom_solver_opt_in(tmp_path):
+    class FakeSolver:
+        async def get(self) -> str:
+            return "captcha-param"
+
+        async def warm(self) -> str:
+            return "captcha-param"
+
+        async def aclose(self) -> None:
+            return None
+
+    app = create_glm_app(
+        _store(tmp_path),
+        captcha_solver=FakeSolver(),  # type: ignore[arg-type]
+        captcha_solver_enabled=True,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://native"
+    ) as client:
+        response = await client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {
+        "healthy": True,
+        "mode": "native-glm",
+        "captcha_solver": "enabled",
+    }
+
+
 class _FakeSolver:
     async def get(self) -> str:
         return "captcha-param"
@@ -535,6 +647,13 @@ async def test_captcha_solver_aclose_cancels_owned_prefetch():
     assert task.cancelled()
     solver._schedule_prefetch()
     assert solver._prefetch is None
+
+
+@pytest.mark.asyncio
+async def test_disabled_solver_transport_aclose_is_safe(tmp_path):
+    transport = GlmHttpTransport(tmp_path / "missing-tokens.json")
+
+    await transport.aclose()
 
 
 def test_device_token_db_pop(tmp_path):

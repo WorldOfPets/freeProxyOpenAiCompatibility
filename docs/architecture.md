@@ -4,7 +4,7 @@
 
 Четыре основных upstream-протокола работают внутри одного FastAPI-сервиса:
 
-- GLM: подпись, Aliyun captcha/device-token pool, WAF-ошибки, SSE;
+- GLM: подпись, legacy Aliyun captcha/device-token pool (opt-in), WAF-ошибки, SSE;
 - Qwen: встроенный Playwright-page для WAF-защищённых запросов, SSE;
 - DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim;
 - GigaChat: OAuth-токен, валидация `2xx` и проброс валидных OpenAI JSON/SSE.
@@ -77,7 +77,7 @@ Qwen и Arena проксируют весь Playwright-контекст, пот�
 | `native/deepseek.py` | DeepSeek: сессия, completion, SSE, tools, OpenAI JSON/SSE |
 | `native/pow.py` | DeepSeek PoW: WASM через `wasmtime`, `X-DS-PoW-Response` |
 | `native/qwen.py` | Qwen: Playwright page context, chat/SSE, tools |
-| `native/glm.py` | GLM: подпись, captcha, completion, edit-SSE, tools |
+| `native/glm.py` | GLM: подпись, completion, edit-SSE, tools; legacy captcha только при `FP_GLM_CAPTCHA_SOLVER=1` |
 | `native/giga.py` | GigaChat: OAuth-токен, tools→legacy functions, JSON/SSE translation, маппинг ошибок |
 | `native/arena.py` | Arena.ai experimental: cookie-сессия, Playwright page fetch, Vercel-поток |
 | `native/glm_captcha/` | порт Aliyun device-token/captcha (MIT) |

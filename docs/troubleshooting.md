@@ -357,12 +357,17 @@ curl http://127.0.0.1:8080/readyz
 uv run freeproxy-auth status
 ```
 
-- GLM: при `FP_VERIFICATION_MODE=off` нет `FP_ALIYUN_CAPTCHA_ACCESS_KEY`/
-  `FP_ALIYUN_CAPTCHA_SECRET_KEY`, Aliyun risk/flow rejection или нет
-  device-токенов. Задайте credentials, затем при необходимости
-  `FP_GLM_TOKENS_DB` с `tokens.sqlite`. В HITL-режиме вместо этого приходит
-  `verification_required` (`captcha`/`env_config`, `wait` или
-  `browser_captcha`).
+- GLM: автоматический captcha solver выключен по умолчанию. При настроенном
+  GLM-токене и `FP_VERIFICATION_MODE != off` пока не задан
+  `FP_GLM_CAPTCHA_SOLVER=1` (legacy, неподдерживаемо), native-приложение
+  отвечает `503 captcha_failed`, а через gateway приходит
+  `503 captcha_required` (`captcha`/`env_config`): HITL-путь не создаёт
+  `captcha_verify_param`. Без GLM-токена native отвечает
+  `provider_not_configured` (`auth`/`browser_login`), а `mode=off` даёт обычный
+  `provider_unavailable`/fallback. Non-parkable сигнал с следующим target может
+  уйти в alias fallback, и ошибка будет не видна клиенту. Если solver включён, проверьте
+  `FP_ALIYUN_CAPTCHA_ACCESS_KEY`/`FP_ALIYUN_CAPTCHA_SECRET_KEY`, Aliyun
+  risk/flow rejection и `FP_GLM_TOKENS_DB` с `tokens.sqlite`.
   Если Aliyun отвечает `RGV587_ERROR` («too many requests»), это risk-блокировка
   по частоте: выдержите cooldown и не повторяйте запросы подряд — иначе
   блокировка продлевается.

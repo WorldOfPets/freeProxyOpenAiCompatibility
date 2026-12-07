@@ -1,15 +1,19 @@
 # Human-in-the-loop верификация
 
-FreeProxyAPI не обходит captcha, WAF и не подменяет вход в аккаунт. Когда
-upstream требует действия человека, шлюз может **поставить запрос на паузу**,
-создать in-memory сессию верификации и вернуть структурированную ошибку с
-командой для оператора. Браузер открывает только отдельный CLI, и только после
-явного подтверждения. Пароль, слайдер, Cloudflare/reCAPTCHA и вход в аккаунт
-проходит человек.
+FreeProxyAPI по умолчанию не обходит captcha, WAF и не подменяет вход в
+аккаунт. Когда upstream требует действия человека, шлюз может **поставить
+запрос на паузу**, создать in-memory сессию верификации и вернуть
+структурированную ошибку с командой для оператора. Браузер открывает только
+отдельный CLI, и только после явного подтверждения. Пароль, слайдер,
+Cloudflare/reCAPTCHA и вход в аккаунт проходит человек.
+
+Единственное исключение — legacy GLM captcha solver: он выключен по умолчанию и
+включается только явным операторским opt-in (`FP_GLM_CAPTCHA_SOLVER=1`), а не
+HITL-потоком.
 
 Это компромисс между «молча упасть в fallback и скрыть причину» и
-«автоматически решать captcha» (последнее запрещено правилами проекта и
-нарушает ToS провайдеров).
+«автоматически решать captcha» (по умолчанию выключено; legacy GLM solver —
+явное исключение, не поддерживаемый режим).
 
 ## Режимы
 
@@ -58,7 +62,8 @@ POST /v1/chat/completions
   │  upstream_auth_error / 401 / 403 / Cloudflare-маркер
   ├─ native JSON: error.verification_reason / verification_action
   ├─ detector: captcha | waf | auth | waf_ip
-  ├─ breaker НЕ открывается, metrics.record_error НЕ вызывается
+  ├─ parkable-сигнал: breaker НЕ открывается, metrics.record_error НЕ вызывается
+  ├─ non-parkable + next target: реальный статус → breaker/metrics → alias fallback
   ├─ broker: одна активная сессия на провайдера (single-flight)
   │    ├─ async  → 503 verification_required сразу
   │    └─ hybrid → provider slot и global semaphore освобождены
@@ -96,6 +101,16 @@ POST /v1/chat/completions
   fallback после hold-timeout. Сессия остаётся `pending`, но клиент уже получил
   ответ от другого провайдера. Перед следующим target global semaphore берётся
   заново; provider slot предыдущего target уже освобождён.
+- Non-parkable сигналы (`waf_ip`, `env_config`, `wait`, `none`) не создают
+  HITL-сессию. Если в alias есть следующий target, шлюз записывает реальный
+  upstream-статус в `runtime.record_failure` и `metrics.record_error` (для `429`
+  — с cooldown по `Retry-After`), добавляет его в `failures`/`retry_afters` и
+  продолжает alias. Это же действует для повторной попытки после `complete`:
+  если она вернула non-parkable сигнал, срабатывает следующий target, а не
+  `503`. Только на последнем target возвращается `503 verification_required` без
+  `verification.id`. Так 401/403/captcha/WAF с non-parkable action (`waf_ip`,
+  `env_config`, `wait`) и следующим target могут уйти в fallback, и конкретная
+  причина не будет видна клиенту.
 - После `complete` повтор может получить `429 RateLimitExceeded` (provider
   RPM/суточная квота) или `503 provider_busy`/`gateway_busy`. Верификация при
   этом остаётся завершённой; клиент может повторить запрос.
@@ -211,9 +226,10 @@ Content-Type: application/json
 
 | Провайдер | Сигнал | Reason / action | Что делает человек |
 |---|---|---|---|
-| GLM | Aliyun `CaptchaError` | `captcha` / `browser_captcha` | проходит Access Verification в Chrome; встроенный solver остаётся первым шагом |
-| GLM | нет `FP_ALIYUN_CAPTCHA_*` | `captcha` / `env_config` | заполняет `.env`, перезапускает шлюз |
-| GLM | `F001` / risk | `captcha` / `browser_captcha` или `wait` | проходит в браузере или ждёт; при risk — `tokens.sqlite` |
+| GLM | Aliyun `CaptchaError` | `captcha` / `browser_captcha` | браузер не выдаёт `captcha_verify_param`: проверьте Aliyun keys и `FP_GLM_TOKENS_DB`; нужен legacy solver или другой провайдер |
+| GLM | нет `FP_ALIYUN_CAPTCHA_*` | `captcha` / `env_config` | задаёт `FP_GLM_CAPTCHA_SOLVER=1` и credentials либо убирает GLM из маршрута, затем перезапускает шлюз |
+| GLM | `F001` | `captcha` / `browser_captcha` | браузер не выдаёт `captcha_verify_param`: нужен legacy solver или другой провайдер; HITL-сессия не поможет |
+| GLM | risk / `rgv587` / too many requests | `captcha` / `wait` | ждёт и проверяет `FP_GLM_TOKENS_DB`; при повторе может понадобиться solver |
 | GLM | 405 / «blocked as it may cause potential» | `waf_ip` / `wait` | ждёт/меняет IP; браузер не помогает |
 | Qwen | `_____tmd_____` / `punish` / WAF | `waf` / `browser_captcha` | проходит проверку в профиле Qwen |
 | Qwen | 401/403 / `Token has expired` | `auth` / `browser_login` | входит заново |
@@ -222,8 +238,20 @@ Content-Type: application/json
 | Arena | 401 / нет cookies | `auth` / `browser_login` | входит заново |
 | GigaChat | 401/403 / нет `GIGA_*` | `auth` / `env_config` | обновляет `GIGA_*` и перезапускает шлюз; **сессия не создаётся** |
 
-GLM solver не удалён и не отключён: HITL включается только когда solver вернул
-ошибку или upstream ответил WAF/401.
+GLM solver по умолчанию выключен (`FP_GLM_CAPTCHA_SOLVER=false`), и HITL не
+может выдать `captcha_verify_param`. При настроенном GLM-токене и
+`FP_VERIFICATION_MODE != off` native GLM сразу возвращает `503 captcha_failed`, а
+через gateway приходит `503 captcha_required`. Без GLM-токена native отвечает
+`provider_not_configured` (`auth` / `browser_login`); в `mode=off` gateway
+отдаёт обычный `provider_unavailable`/fallback. HITL-сессия создаётся для других
+parkable-сигналов (WAF/401) и не является заменой solver'у. Если у alias есть
+следующий target, non-parkable сигнал (`env_config`, `wait`, `waf_ip`) уходит в
+fallback, и ошибка GLM может быть не видна клиенту.
+
+`create_glm_app(..., captcha_solver=...)` — программный API для embedder'ов:
+начиная с этого изменения он требует `captcha_solver_enabled=True` (обычно
+`FP_GLM_CAPTCHA_SOLVER=1`). Без флага вызов падает с `ValueError`, чтобы
+кастомный solver нельзя было включить случайно в обход default-off политики.
 
 ## Admin API
 
@@ -286,10 +314,12 @@ Audit пишется в общий structured log через logger `freeproxy.a
 
 ## Безопасность и ToS
 
-- Шлюз **не решает** captcha, не обходит Cloudflare и не подменяет
-  авторизацию. `prepare` только освобождает профиль, `complete` подтверждает
-  ручное завершение (для `auth` дополнительно проверяется store); для
-  captcha/WAF объективной проверки нет, истина — следующий upstream-запрос.
+- Шлюз **по умолчанию не решает** captcha, не обходит Cloudflare и не
+  подменяет авторизацию. Единственное исключение — legacy GLM solver, который
+  оператор включает явно (`FP_GLM_CAPTCHA_SOLVER=1`); это не поддерживаемый
+  режим. `prepare` только освобождает профиль, `complete` подтверждает ручное
+  завершение (для `auth` дополнительно проверяется store); для captcha/WAF
+  объективной проверки нет, истина — следующий upstream-запрос.
 - **Egress-прокси и HITL.** `freeproxy-auth` и `freeproxy-verify` всегда
   открывают браузер напрямую (`--no-proxy-server`). Если у Qwen/Arena включён
   `egress_proxy`, их gateway-браузер работает через пул, а проверка — напрямую:
@@ -319,8 +349,11 @@ Audit пишется в общий structured log через logger `freeproxy.a
 
 ## Явно закрытые пункты
 
-1. **Автоматический обход captcha** — не реализуется. Это нарушает ToS
-   провайдеров, AGENTS.md и смысл human-in-the-loop.
+1. **Автоматический обход captcha** — по умолчанию не реализуется. Legacy GLM
+   solver (`FP_GLM_CAPTCHA_SOLVER=1`) — единственное явное исключение для
+   оператора, не поддерживаемый режим и не часть HITL. Автоматический обход
+   остальных captcha нарушает ToS провайдеров, AGENTS.md и смысл
+   human-in-the-loop.
 2. **Абстракция сторонних captcha-провайдеров** (2Captcha, CapSolver, ...) —
    не добавляется: это передача учётных данных/задач третьей стороне, платные
    обходы и нарушение ToS. Нет ни интерфейса, ни заглушки.

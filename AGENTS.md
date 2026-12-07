@@ -69,14 +69,22 @@ Use `uv add` / `uv remove` for dependencies and commit the updated `uv.lock`.
     call real upstreams.
 11. **Docs**: update `README.md` and the relevant `docs/*.md` when behavior,
     endpoints, env vars or limits change.
-12. **Human verification**: never solve or bypass captcha/WAF/login
-    automatically and never integrate third-party captcha solvers. HITL
-    sessions are in-memory; the gateway only coordinates them and returns
-    `verification_required` with an operator command. Release and resume
-    Qwen/Arena browser profiles on every complete/cancel/expire/error path.
-    Audit through `freeproxy.audit` without tokens, cookies, prompts, request
-    bodies or profile paths. `verification_reason`/`action` come from native
-    providers, not from parsing prompts.
+12. **Human verification**: by default never solve or bypass captcha/WAF/login
+    automatically and never integrate third-party captcha solvers. The only
+    exception is the legacy GLM captcha solver (`native/glm_captcha/`): it is
+    off by default and `FP_GLM_CAPTCHA_SOLVER=1` is an explicit operator
+    opt-in, not a supported default. HITL sessions are in-memory; the gateway
+    only coordinates them and returns `verification_required` with an operator
+    command. Release and resume Qwen/Arena browser profiles on every
+    complete/cancel/expire/error path. Audit through `freeproxy.audit` without
+    tokens, cookies, prompts, request bodies or profile paths.
+    `verification_reason`/`action` come from native providers, not from parsing
+    prompts. Non-parkable signals (`waf_ip`, `env_config`, `wait`, `none`) never
+    create a session: with a next alias target the gateway records the real
+    upstream status in the breaker/metrics and falls back, so non-parkable
+    401/403, captcha and WAF errors can disappear behind a successful alias.
+    Without the solver GLM fails closed with `503 captcha_failed`, and HITL
+    cannot mint `captcha_verify_param`.
 
 ## Code style
 

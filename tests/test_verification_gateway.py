@@ -226,6 +226,72 @@ async def test_off_mode_preserves_legacy_alias_fallback(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_non_parkable_signal_falls_back_to_next_alias_target(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "glm.test":
+            return _verification_error(
+                code="captcha_failed",
+                reason="captcha",
+                action="env_config",
+            )
+        return completion(model="qwen3.7-max")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=60,
+        verification_ttl_seconds=120,
+    )
+    async with gateway(settings, _config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 200
+        assert response.headers["x-freeproxy-provider"] == "qwen"
+        assert calls == ["glm.test", "qwen.test"]
+        assert app.state.runtimes["glm"].breaker.status()["consecutive_failures"] == 1
+        assert app.state.metrics.providers["glm"].errors == 1
+        assert await app.state.verification_broker.list_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_non_parkable_signal_without_next_target_raises(auth_headers):
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return _verification_error(
+            code="captcha_failed",
+            reason="captcha",
+            action="env_config",
+        )
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=60,
+        verification_ttl_seconds=120,
+    )
+    async with gateway(settings, _config(alias=["glm/glm-4.7"]), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 503
+        body = response.json()["error"]
+        assert body["code"] == "captcha_required"
+        assert body["verification"]["action"] == "env_config"
+        assert body["verification"]["id"] is None
+        assert "FP_GLM_CAPTCHA_SOLVER=1" in body["verification"]["instruction"]
+        assert "FP_ALIYUN_CAPTCHA_ACCESS_KEY" in body["verification"]["instruction"]
+        assert "FP_ALIYUN_CAPTCHA_SECRET_KEY" in body["verification"]["instruction"]
+        assert "FP_GLM_TOKENS_DB" in body["verification"]["instruction"]
+        assert "FP_GLM_CAPTCHA_SOLVER=1" in body["hint"]
+        assert "FP_ALIYUN_CAPTCHA_ACCESS_KEY" in body["hint"]
+        assert "FP_ALIYUN_CAPTCHA_SECRET_KEY" in body["hint"]
+        assert "FP_GLM_TOKENS_DB" in body["hint"]
+        assert calls == 1
+        assert await app.state.verification_broker.list_sessions() == []
+
+
+@pytest.mark.asyncio
 async def test_fallback_on_timeout_continues_alias_and_keeps_session(auth_headers):
     calls: list[str] = []
 
@@ -1853,3 +1919,322 @@ async def test_verify_retry_state_is_per_target(auth_headers):
         assert app.state.runtimes["qwen"].active_requests == 0
         assert app.state.proxy._global_semaphore._value == 1
         assert app.state.client_limiter._active == {}
+
+
+def _native_glm_config(*, with_qwen: bool = False) -> ProxyConfig:
+    providers: list[ProviderConfig] = [
+        ProviderConfig(
+            id="glm",
+            name="GLM",
+            base_url="http://glm.native",
+            auth_mode="none",
+            auth_required=False,
+            native="glm",
+            prefix="glm",
+            models=["glm-4.7"],
+            default_model="glm-4.7",
+            models_path="/v1/models",
+            chat_path="/v1/chat/completions",
+            max_rpm=100,
+            max_concurrency=1,
+            timeout_seconds=30,
+            verification=True,
+        )
+    ]
+    alias = ["glm/glm-4.7"]
+    if with_qwen:
+        providers.append(
+            make_provider(
+                "qwen",
+                base_url="http://qwen.test/api",
+                prefix="qwen",
+                models=["qwen3.7-max"],
+                default_model="qwen3.7-max",
+                auth_mode="none",
+            )
+        )
+        alias.append("qwen/qwen3.7-max")
+    return ProxyConfig(providers=providers, aliases={"auto": alias})
+
+
+@pytest.mark.asyncio
+async def test_real_glm_native_solver_off_returns_captcha_required(tmp_path, auth_headers):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("glm", {"token": "glm-token", "user_id": "user-1"})
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("native GLM must not use the outer transport")
+
+    settings = make_settings(
+        auth_store_path=store.path,
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+    )
+    async with gateway(settings, _native_glm_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 503
+        body = response.json()["error"]
+        assert body["code"] == "captcha_required"
+        assert body["verification"]["action"] == "env_config"
+        assert body["verification"]["id"] is None
+        assert "FP_GLM_CAPTCHA_SOLVER=1" in body["hint"]
+        assert "FP_ALIYUN_CAPTCHA_ACCESS_KEY" in body["hint"]
+        assert "FP_ALIYUN_CAPTCHA_SECRET_KEY" in body["hint"]
+        assert await app.state.verification_broker.list_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_real_glm_native_enabled_without_aliyun_credentials(
+    tmp_path, auth_headers, monkeypatch
+):
+    monkeypatch.delenv("FP_ALIYUN_CAPTCHA_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("FP_ALIYUN_CAPTCHA_SECRET_KEY", raising=False)
+    monkeypatch.delenv("FP_GLM_TOKENS_DB", raising=False)
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("glm", {"token": "glm-token", "user_id": "user-1"})
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("native GLM must not use the outer transport")
+
+    settings = make_settings(
+        auth_store_path=store.path,
+        glm_captcha_solver=True,
+        aliyun_captcha_access_key="",
+        aliyun_captcha_secret_key="",
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+    )
+    async with gateway(settings, _native_glm_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 503
+        body = response.json()["error"]
+        assert body["code"] == "captcha_required"
+        assert body["verification"]["action"] == "env_config"
+        assert "FP_GLM_CAPTCHA_SOLVER=1" in body["hint"]
+        assert "FP_ALIYUN_CAPTCHA_ACCESS_KEY" in body["hint"]
+        assert "FP_ALIYUN_CAPTCHA_SECRET_KEY" in body["hint"]
+        assert await app.state.verification_broker.list_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_real_glm_native_solver_off_falls_back_to_next_alias(tmp_path, auth_headers):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("glm", {"token": "glm-token", "user_id": "user-1"})
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "glm.native":
+            raise AssertionError("native GLM must not use the outer transport")
+        return completion(model="qwen3.7-max", content="qwen answer")
+
+    settings = make_settings(
+        auth_store_path=store.path,
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+    )
+    async with gateway(settings, _native_glm_config(with_qwen=True), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 200
+        assert response.headers["x-freeproxy-provider"] == "qwen"
+        assert calls == ["qwen.test"]
+        assert app.state.metrics.providers["glm"].errors == 1
+        assert await app.state.verification_broker.list_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_readyz_marks_solver_off_glm_not_ready(tmp_path):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("glm", {"token": "glm-token", "user_id": "user-1"})
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("native GLM must not use the outer transport")
+
+    async with gateway(
+        make_settings(auth_store_path=store.path), _native_glm_config(), handler
+    ) as (
+        _app,
+        client,
+    ):
+        response = await client.get("/readyz")
+        assert response.status_code == 503
+        assert response.json()["providers"]["glm"]["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_readyz_stays_ready_when_another_provider_is_healthy(tmp_path):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("glm", {"token": "glm-token", "user_id": "user-1"})
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "glm.native":
+            raise AssertionError("native GLM must not use the outer transport")
+        if request.url.path.endswith("/health"):
+            return httpx.Response(200, json={"status": "ok"})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    settings = make_settings(auth_store_path=store.path)
+    async with gateway(settings, _native_glm_config(with_qwen=True), handler) as (app, client):
+        response = await client.get("/readyz")
+        assert response.status_code == 200
+        providers = response.json()["providers"]
+        assert providers["glm"]["ok"] is False
+        assert providers["qwen"]["ok"] is True
+        assert app.state.runtimes["glm"].status()["health"]["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_retry_non_parkable_signal_falls_back_to_next_alias(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        calls.append(host)
+        if host == "glm.test":
+            if calls.count("glm.test") == 1:
+                return _verification_error()
+            return _verification_error(
+                status=405,
+                code="upstream_waf_blocked",
+                reason="waf_ip",
+                action="wait",
+                message="IP blocked",
+            )
+        return completion(model="qwen3.7-max", content="qwen answer")
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=5,
+        verification_ttl_seconds=30,
+    )
+    async with gateway(settings, _config(), handler) as (app, client):
+        pending, session = await _start_verification_request(app, client, auth_headers)
+        completed = await _admin_post(client, f"/admin/verifications/{session.id}/complete")
+        assert completed.status_code == 200
+
+        response = await asyncio.wait_for(pending, timeout=5)
+        assert response.status_code == 200
+        assert response.headers["x-freeproxy-provider"] == "qwen"
+        assert calls == ["glm.test", "glm.test", "qwen.test"]
+
+        sessions = await app.state.verification_broker.list_sessions()
+        assert [item.id for item in sessions] == [session.id]
+        assert sessions[0].status.value == "completed"
+
+
+@pytest.mark.asyncio
+async def test_non_parkable_rate_limit_records_status_and_retry_after(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "glm.test":
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "message": "IP blocked",
+                        "type": "upstream_error",
+                        "code": "upstream_waf_blocked",
+                        "param": None,
+                        "verification_reason": "waf_ip",
+                        "verification_action": "wait",
+                    }
+                },
+                headers={"Retry-After": "7"},
+            )
+        return httpx.Response(429, json={"error": {"message": "slow down", "code": "rate_limited"}})
+
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+    )
+    async with gateway(settings, _config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "7"
+        assert response.json()["error"]["code"] == "rate_limit_exceeded"
+
+        glm = app.state.runtimes["glm"]
+        assert glm.breaker.status()["last_status"] == 429
+        assert glm.breaker.status()["open"] is True
+        assert app.state.metrics.providers["glm"].errors == 1
+        assert app.state.metrics.providers["glm"].provider_rate_limited == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_id", "model", "body_factory", "last_status"),
+    [
+        (
+            "giga",
+            "GigaChat-3-Ultra",
+            lambda: _verification_error(
+                status=401,
+                code="upstream_auth_error",
+                reason="auth",
+                action="env_config",
+                message="GigaChat OAuth failed",
+            ),
+            401,
+        ),
+        (
+            "glm",
+            "glm-4.7",
+            lambda: _verification_error(
+                status=405,
+                code="upstream_waf_blocked",
+                reason="waf_ip",
+                action="wait",
+                message="IP blocked",
+            ),
+            405,
+        ),
+    ],
+)
+async def test_non_parkable_fallback_for_giga_env_config_and_waf_ip(
+    auth_headers, provider_id, model, body_factory, last_status
+):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        calls.append(host)
+        if host == f"{provider_id}.test":
+            return body_factory()
+        return completion(model="qwen3.7-max", content="fallback")
+
+    primary = make_provider(
+        provider_id,
+        base_url=f"http://{provider_id}.test/v1",
+        prefix=provider_id,
+        models=[model],
+        default_model=model,
+        auth_mode="none",
+        verification=True,
+    )
+    backup = make_provider(
+        "qwen",
+        base_url="http://qwen.test/api",
+        prefix="qwen",
+        models=["qwen3.7-max"],
+        default_model="qwen3.7-max",
+        auth_mode="none",
+    )
+    config = ProxyConfig(
+        providers=[primary, backup],
+        aliases={"auto": [f"{provider_id}/{model}", "qwen/qwen3.7-max"]},
+    )
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+    )
+    async with gateway(settings, config, handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+        assert response.status_code == 200
+        assert response.headers["x-freeproxy-provider"] == "qwen"
+        assert calls == [f"{provider_id}.test", "qwen.test"]
+        assert app.state.metrics.providers[provider_id].errors == 1
+        assert app.state.runtimes[provider_id].breaker.status()["last_status"] == last_status

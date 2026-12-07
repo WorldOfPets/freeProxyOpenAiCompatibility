@@ -424,6 +424,25 @@ async def test_hint_matches_action(tmp_path, auth_headers):
     assert "freeproxy-verify --provider glm" in browser_hint
 
 
+def test_glm_solver_hint_names_flag_and_credentials():
+    from freeproxy.verification.instructions import hint_for, instruction_for
+
+    hint = hint_for("glm", "captcha", "env_config")
+    instruction = instruction_for("glm", "captcha", "env_config")
+    # The same hint serves both causes: solver disabled and solver enabled but
+    # Aliyun credentials / device-token DB missing.
+    assert "FP_GLM_CAPTCHA_SOLVER=1" in hint
+    assert "FP_ALIYUN_CAPTCHA_ACCESS_KEY" in hint
+    assert "FP_ALIYUN_CAPTCHA_SECRET_KEY" in hint
+    assert "FP_GLM_TOKENS_DB" in hint
+    assert "remove GLM from the route" in hint
+    assert "FP_GLM_CAPTCHA_SOLVER=1" in instruction
+    assert "FP_ALIYUN_CAPTCHA_ACCESS_KEY" in instruction
+    assert "FP_ALIYUN_CAPTCHA_SECRET_KEY" in instruction
+    assert "FP_GLM_TOKENS_DB" in instruction
+    assert "captcha_verify_param" in instruction
+
+
 def test_glm_zai_token_passes_auth_validation(tmp_path):
     from freeproxy.auth.store import TokenStore
     from freeproxy.verification.browser import validate_refreshed_credentials

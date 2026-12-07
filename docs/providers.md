@@ -5,7 +5,7 @@ Node.js и Go в runtime не нужны.
 
 | Провайдер | Транспорт | Порт | Что требуется |
 |---|---|---:|---|
-| GLM / Z.AI | прямой HTTP + подпись + Aliyun captcha | — | `freeproxy-auth login glm`, при risk-отказе — `tokens.sqlite` |
+| GLM / Z.AI | прямой HTTP + подпись + legacy Aliyun captcha (opt-in) | — | `freeproxy-auth login glm`, при risk-отказе — `tokens.sqlite` |
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
@@ -60,10 +60,12 @@ uv run freeproxy-models --aliases
 
 - читает `ZAI_TOKEN` из `secrets/tokens.json` и `user_id` из JWT;
 - подписывает запрос HMAC-SHA256 с salt key;
-- получает `captcha_verify_param`:
-  - из `tokens.sqlite`, если задан `FP_GLM_TOKENS_DB` (значение из `.env`
-    применяется к работающему gateway и имеет приоритет) или файл найден в
-    `../GLM-Free-API/tokens.sqlite` / `secrets/glm-tokens.sqlite`;
+- по умолчанию **не** получает `captcha_verify_param`: автоматический solver
+  выключен, и запрос завершается `503 captcha_failed` (см. ниже). Только при
+  явном `FP_GLM_CAPTCHA_SOLVER=1` legacy solver:
+  - берёт токен из `tokens.sqlite`, если задан `FP_GLM_TOKENS_DB` (значение из
+    `.env` применяется к работающему gateway и имеет приоритет) или файл найден
+    в `../GLM-Free-API/tokens.sqlite` / `secrets/glm-tokens.sqlite`;
   - иначе генерирует device-token и проходит Aliyun `InitCaptchaV3` →
     `VerifyCaptchaV3` через портированные скрипты в
     `src/freeproxy/native/glm_captcha/`;
@@ -74,18 +76,39 @@ uv run freeproxy-models --aliases
 
 ### Captcha и risk-отказ
 
-Для обоих путей (пул токенов и встроенный генератор) нужны креденшелы Aliyun
-captcha SDK. Они читаются только из окружения и никогда не хранятся в
-репозитории:
+Автоматический solver **выключен по умолчанию**. `AGENTS.md` запрещает обходить
+captcha без человека, а рабочего HITL-пути, который выдаёт
+`captcha_verify_param`, нет. При настроенном GLM-токене и
+`FP_VERIFICATION_MODE != off` без флага GLM отвечает `503` с
+`error.code=captcha_failed`, `verification_reason=captcha` и
+`verification_action=env_config`: включить legacy solver можно только явным
+операторским исключением `FP_GLM_CAPTCHA_SOLVER=1`. Через gateway та же ошибка
+выглядит как `503 captcha_required` с `error.verification.action=env_config`.
+Без GLM-токена native отвечает `provider_not_configured`
+(`auth`/`browser_login`), а в `mode=off` gateway отдаёт обычный
+`provider_unavailable`/fallback. Non-parkable сигнал с следующим target может
+уйти в alias fallback, и ошибка GLM будет не видна клиенту.
+Режим `FP_VERIFICATION_MODE` управляет HITL отдельно и solver не включает.
+
+Включение solver может нарушать условия upstream и привести к ограничению
+аккаунта. Используйте только собственный Aliyun-аккаунт, не берите и не
+передавайте чужие credentials. `tokens.sqlite` содержит живые токены аккаунта:
+храните его вне репозитория, ограничьте доступ и ротируйте токены после любого
+подозрения на утечку.
+
+При включённом legacy solver для обоих путей (пул токенов и встроенный
+генератор) нужны креденшелы Aliyun captcha SDK. Они читаются только из
+окружения и никогда не хранятся в репозитории:
 
 ```dotenv
+FP_GLM_CAPTCHA_SOLVER=1
 FP_ALIYUN_CAPTCHA_ACCESS_KEY=...
 FP_ALIYUN_CAPTCHA_SECRET_KEY=...
 ```
 
 Без них GLM отвечает `503` с `error.verification_reason=captcha` и
 `verification_action=env_config`: исправьте `.env` и перезапустите шлюз.
-`FP_VERIFICATION_MODE=off` оставляет legacy-поведение без HITL-сессии.
+`FP_VERIFICATION_MODE=off` оставляет legacy-поведение без HITL-сессий.
 
 Встроенный генератор воспроизводит reverse-engineered pipeline, но Aliyun может
 ответить `F001` (risk policy) на синтетическую/чужую device-сессию. Это не
