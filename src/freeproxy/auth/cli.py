@@ -22,6 +22,7 @@ from .cleanup import (
     render_plan,
 )
 from .exporters import export_all
+from .manual import MANUAL_LOGIN_SPECS, manual_login
 from .paths import AuthPaths, auth_env
 from .store import AuthStoreError, TokenStore
 from .vault import (
@@ -52,8 +53,9 @@ def _paths(args: argparse.Namespace) -> AuthPaths:
 def _login_providers(provider: str, *, headless: bool = False) -> tuple[str, ...]:
     """Return providers for `login <provider>`.
 
-    ``all`` includes every store provider, but skips Arena in headless mode:
-    a visible Chrome is required for the Cloudflare/reCAPTCHA challenge.
+    ``all`` includes every store provider. Arena is skipped in headless mode
+    because it needs a visible Chrome for the Cloudflare/reCAPTCHA challenge;
+    Yandex is manual API-key input only, so headless still includes it.
     """
     if provider != "all":
         return (provider,)
@@ -191,8 +193,20 @@ def _read_line() -> str:
 def _print_status(store: TokenStore) -> None:
     print(f"Auth store: {store.path}")
     status = store.status()
-    for provider in ("deepseek", "qwen", "glm", "arena"):
-        item = status[provider]
+    for provider in AuthPaths.providers():
+        item = status.get(provider, {})
+        if provider == "yandex":
+            if item.get("configured"):
+                print(f"  {provider:9} : ok, api_key=yes, folder=yes")
+            elif item.get("has_api_key") or item.get("has_folder_id"):
+                print(
+                    f"  {provider:9} : incomplete, "
+                    f"api_key={'yes' if item.get('has_api_key') else 'no'}, "
+                    f"folder={'yes' if item.get('has_folder_id') else 'no'}"
+                )
+            else:
+                print(f"  {provider:9} : not configured")
+            continue
         if not item.get("configured"):
             print(f"  {provider:9} : not configured")
             continue
@@ -230,7 +244,20 @@ async def _login_one(
     export_files: bool,
     require_confirmation: bool,
     cdp_url: str | None = None,
+    allow_skip: bool = False,
 ) -> None:
+    if provider in MANUAL_LOGIN_SPECS:
+        if cdp_url:
+            print(f"[{provider}] --cdp-url не применяется: ключ вводится вручную.")
+        await manual_login(
+            provider,
+            paths=paths,
+            store=store,
+            headless=headless,
+            allow_skip=allow_skip,
+        )
+        return
+
     from ..verification.browser import capture_provider
 
     confirm = (lambda: _terminal_confirm(provider)) if require_confirmation else None
@@ -260,9 +287,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-auth",
         description=(
-            "Open a provider login page, capture the web token from the browser, "
-            "and save it to secrets/tokens.json. DeepSeek is consumed natively; "
-            "GLM/Qwen tokens are also exported for their bridge-прокси."
+            "Authorize providers: capture a browser token into secrets/tokens.json, "
+            "or enter a service-account API key manually (Yandex)."
         ),
     )
     parser.add_argument("--store", help="Path to secrets/tokens.json")
@@ -277,8 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    login = sub.add_parser("login", help="Capture a token for one provider")
-    login.add_argument("provider", choices=("deepseek", "qwen", "glm", "arena", "all"))
+    login = sub.add_parser("login", help="Authorize one provider")
+    login.add_argument("provider", choices=(*AuthPaths.providers(), "all"))
     login.add_argument(
         "--headless",
         action="store_true",
@@ -377,6 +403,7 @@ async def _run_login(args: argparse.Namespace, paths: AuthPaths, store: TokenSto
                 export_files=not args.no_export,
                 require_confirmation=not args.no_confirm,
                 cdp_url=args.cdp_url,
+                allow_skip=args.provider == "all",
             )
         except AuthCaptureError as exc:
             failures += 1

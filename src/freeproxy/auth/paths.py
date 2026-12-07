@@ -9,7 +9,7 @@ from dotenv import dotenv_values
 from .. import paths
 from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path_layers
 
-_PROVIDERS = ("deepseek", "qwen", "glm", "arena")
+_PROVIDERS = ("deepseek", "qwen", "glm", "arena", "yandex")
 
 
 def is_secrets_root(path: Path) -> bool:
@@ -199,6 +199,7 @@ class AuthPaths:
             "qwen": self.qwen_repo,
             "glm": self.glm_repo,
             "arena": Path("."),
+            "yandex": Path("."),
         }[provider]
 
     @staticmethod

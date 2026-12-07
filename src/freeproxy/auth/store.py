@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 from collections.abc import Iterator
@@ -13,8 +14,9 @@ from .fslinks import chmod_no_follow, is_link_like
 from .paths import is_secrets_root
 
 _STORE_VERSION = 1
-_PROVIDERS = ("deepseek", "qwen", "glm", "arena")
+_PROVIDERS = ("deepseek", "qwen", "glm", "arena", "yandex")
 _ARENA_COOKIE_PREFIX = "arena-auth-prod-v1"
+_YANDEX_FOLDER_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _first_link_like(path: Path) -> Path | None:
@@ -219,6 +221,23 @@ class TokenStore:
             value = data.get(provider)
             if not isinstance(value, dict):
                 result[provider] = {"configured": False}
+                continue
+            if provider == "yandex":
+                api_key = str(value.get("api_key") or "").strip()
+                folder_id = str(value.get("folder_id") or "").strip()
+                result[provider] = {
+                    "configured": bool(api_key)
+                    and bool(_YANDEX_FOLDER_PATTERN.fullmatch(folder_id)),
+                    "token_length": 0,
+                    "updated_at": value.get("updated_at"),
+                    "expires_at": None,
+                    "expired": False,
+                    "has_cookies": False,
+                    "has_baxia": False,
+                    "has_deepseek_headers": False,
+                    "has_api_key": bool(api_key),
+                    "has_folder_id": bool(_YANDEX_FOLDER_PATTERN.fullmatch(folder_id)),
+                }
                 continue
             token = str(value.get("token") or "")
             if provider == "glm" and not token:
