@@ -593,11 +593,13 @@ def _client_auth_findings(
                 if anonymous:
                     findings.append(
                         Finding(
-                            WARN,
+                            ERROR,
                             "client-auth",
-                            f"Client API key #{index} is a public placeholder, but "
-                            "anonymous access is enabled anyway.",
-                            "Replace it with a generated random key and restart freeproxy.",
+                            f"Client API key #{index} is a public placeholder; the "
+                            "gateway will refuse to start even with anonymous access.",
+                            "Remove the placeholder from FP_API_KEYS (leave it empty "
+                            "for anonymous loopback mode) or run "
+                            "`uv run freeproxy-up --force-env`.",
                             repairable=True,
                         )
                     )

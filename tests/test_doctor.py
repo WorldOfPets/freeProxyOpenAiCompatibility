@@ -290,15 +290,37 @@ def test_placeholder_key_with_remote_bind_mentions_exposure(tmp_path: Path) -> N
     assert "beyond loopback" in errors[0].message
 
 
-def test_placeholder_key_with_anonymous_is_warning(tmp_path: Path) -> None:
+def test_placeholder_key_with_anonymous_is_error(tmp_path: Path) -> None:
     _setup(
         tmp_path,
         api_keys="replace-with-a-long-random-key-0123456789",
         extra={"FP_ALLOW_ANONYMOUS": "true"},
     )
     findings = _run(tmp_path)
-    assert not [item for item in findings if item.level == ERROR and item.check == "client-auth"]
-    assert "public placeholder" in _messages(findings, WARN)
+    errors = [item for item in findings if item.level == ERROR and item.check == "client-auth"]
+    assert errors
+    assert "public placeholder" in _messages(findings, ERROR)
+    assert "--force-env" in (errors[0].hint or "")
+
+
+def test_placeholder_key_with_anonymous_fails_doctor_main(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(
+        tmp_path,
+        api_keys="replace-with-a-long-random-key-0123456789",
+        extra={"FP_ALLOW_ANONYMOUS": "true"},
+    )
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network"])
+
+    output = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert output["summary"]["error"] >= 1
+    assert any("public placeholder" in item["message"] for item in output["findings"])
 
 
 def test_short_key_warns_even_when_settings_fails(tmp_path: Path) -> None:
