@@ -471,6 +471,9 @@ class Settings(BaseSettings):
         extra="ignore",
         case_sensitive=False,
         populate_by_name=True,
+        # ValidationError otherwise includes the parsed input mapping, which
+        # can echo FP_API_KEYS / FP_ADMIN_API_KEY into logs and CLI errors.
+        hide_input_in_errors=True,
     )
 
     @classmethod
@@ -788,6 +791,19 @@ class Settings(BaseSettings):
                 "set FP_API_KEYS=<key> in .env, or set FP_ALLOW_ANONYMOUS=true for a "
                 "loopback-only test instance. Provider tokens are configured separately "
                 "with `uv run freeproxy-auth login ...`."
+            )
+        placeholder_keys = [key for key in self.api_key_list if is_placeholder_key(key)]
+        if placeholder_keys:
+            # Do not echo the value: a copied .env.example placeholder is
+            # public, but real keys in a mixed list are not.
+            raise ValueError(
+                "FP_API_KEYS contains a public placeholder; replace it with a "
+                "generated random key (run `uv run freeproxy-up --force-env`)"
+            )
+        if self.admin_key and is_placeholder_key(self.admin_key):
+            raise ValueError(
+                "FP_ADMIN_API_KEY is a public placeholder; replace it with a "
+                "generated random key (run `uv run freeproxy-up --force-env`)"
             )
         short_keys = [key for key in self.api_key_list if len(key) < 16]
         if short_keys:

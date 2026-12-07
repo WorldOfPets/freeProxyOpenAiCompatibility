@@ -262,6 +262,21 @@ uv run freeproxy
 подскажет про чужой/старый шлюз на порту. На Windows порт ищется через
 `Get-NetTCPConnection -LocalPort 8080`.
 
+### `FP_API_KEYS contains a public placeholder`
+
+`.env` скопирован из `.env.example`, и `FP_API_KEYS`/`FP_ADMIN_API_KEY` всё ещё
+содержат публичное значение (`replace-with-...`, `changeme`, `your-...` и т.п.).
+`Settings`, `freeproxy` и `freeproxy-up` не принимают такие ключи. Замените их
+или пересоздайте `.env`:
+
+```bash
+uv run freeproxy-up --force-env
+```
+
+Команда сохранит backup старого `.env` и сгенерирует новые ключи. Для
+анонимного loopback-режима оставьте `FP_API_KEYS` пустым и задайте
+`FP_ALLOW_ANONYMOUS=true`; заглушка вместо пустого значения не подходит.
+
 ### `403 admin_forbidden`
 
 `FP_ADMIN_API_KEY` задан, а `X-Admin-Key` неверный. Либо ключ не задан, но
