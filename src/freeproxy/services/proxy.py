@@ -248,8 +248,11 @@ def _extract_text(content: Any, limit: int = 4000) -> str:
 
 
 _IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
-_IMAGE_SCAN_MAX_MESSAGES = 1000
-_IMAGE_SCAN_MAX_PARTS = 1000
+# A real chat has far fewer messages/parts; the cap bounds the routing scan
+# without silently missing an image in a long conversation. If the budget is
+# exhausted, the detector fails closed (reports an image) so a provider that
+# cannot handle images is never selected.
+_IMAGE_SCAN_MAX_NODES = 20_000
 _REWRITE_MAX_DEPTH = 32
 _REWRITE_MAX_NODES = 20_000
 
@@ -257,19 +260,28 @@ _REWRITE_MAX_NODES = 20_000
 def payload_has_image(payload: dict[str, Any]) -> bool:
     """Return True when any message carries an image part.
 
-    The scan is bounded: only the first messages/parts are inspected, which is
-    enough to decide routing without walking an adversarial payload forever.
+    Every message and every content part is inspected under a shared node
+    budget. Exhausting the budget returns True (fail closed): skipping a
+    vision-capable provider is safer than sending image input to a text-only
+    upstream.
     """
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return False
-    for message in messages[:_IMAGE_SCAN_MAX_MESSAGES]:
+    nodes = _IMAGE_SCAN_MAX_NODES
+    for message in messages:
+        if nodes <= 0:
+            return True
+        nodes -= 1
         if not isinstance(message, dict):
             continue
         content = message.get("content")
         if not isinstance(content, list):
             continue
-        for part in content[:_IMAGE_SCAN_MAX_PARTS]:
+        for part in content:
+            if nodes <= 0:
+                return True
+            nodes -= 1
             if not isinstance(part, dict):
                 continue
             part_type = part.get("type")
@@ -288,7 +300,13 @@ def _rewrite_model_in_value(
     depth: int = 0,
     budget: list[int] | None = None,
 ) -> Any:
-    """Replace the upstream model string inside a bounded JSON value."""
+    """Replace the upstream model string inside a bounded JSON value.
+
+    Both keys and values are rewritten. Very deep or very large payloads are
+    returned partly unchanged once the budget is exhausted; the response is
+    never corrupted. The residual leak risk for such payloads is documented in
+    ``docs/providers/yandexgpt.md``.
+    """
     if budget is None:
         budget = [_REWRITE_MAX_NODES]
     if budget[0] <= 0 or depth > _REWRITE_MAX_DEPTH:
@@ -309,7 +327,13 @@ def _rewrite_model_in_value(
         ]
     if isinstance(value, dict):
         return {
-            key: _rewrite_model_in_value(
+            _rewrite_model_in_value(
+                key,
+                upstream_model,
+                public_model,
+                depth=depth + 1,
+                budget=budget,
+            ): _rewrite_model_in_value(
                 item,
                 upstream_model,
                 public_model,
@@ -321,6 +345,67 @@ def _rewrite_model_in_value(
     return value
 
 
+def _holdback_length(buffer: bytes, patterns: list[bytes]) -> int:
+    """Longest suffix of ``buffer`` that is a prefix of any pattern."""
+    keep = 0
+    for pattern in patterns:
+        for length in range(min(len(pattern) - 1, len(buffer)), keep, -1):
+            if pattern.startswith(buffer[-length:]):
+                keep = length
+                break
+    return keep
+
+
+async def _replace_stream_patterns(
+    source: AsyncIterator[bytes],
+    replacements: list[tuple[bytes, bytes]],
+) -> AsyncIterator[bytes]:
+    """Stream-replace several byte patterns, including split matches."""
+    patterns = [old for old, _ in replacements if old]
+    if not patterns:
+        async for chunk in source:
+            yield chunk
+        return
+    buffer = b""
+    async for chunk in source:
+        buffer += chunk
+        output = bytearray()
+        while True:
+            best_index = -1
+            best_old = b""
+            best_new = b""
+            for old, new in replacements:
+                if not old:
+                    continue
+                index = buffer.find(old)
+                if index < 0:
+                    continue
+                if (
+                    best_index < 0
+                    or index < best_index
+                    or (index == best_index and len(old) > len(best_old))
+                ):
+                    best_index, best_old, best_new = index, old, new
+            if best_index < 0:
+                break
+            output += buffer[:best_index] + best_new
+            buffer = buffer[best_index + len(best_old) :]
+        keep = _holdback_length(buffer, patterns)
+        if keep:
+            output += buffer[:-keep]
+            buffer = buffer[-keep:]
+        else:
+            output += buffer
+            buffer = b""
+        if output:
+            yield bytes(output)
+    for old, new in replacements:
+        if old:
+            buffer = buffer.replace(old, new)
+    if buffer:
+        yield buffer
+
+
 async def _rewrite_stream_model(
     source: AsyncIterator[bytes],
     upstream_model: str,
@@ -330,40 +415,17 @@ async def _rewrite_stream_model(
 
     Applied after ``_stream_body`` so SSE framing, ``[DONE]`` and terminal
     detection are unchanged. Both model strings are ASCII model IDs, so a byte
-    replacement cannot break JSON quoting or SSE framing.
+    replacement cannot break JSON quoting or SSE framing. JSON may escape
+    slashes (``gpt:\\/\\/folder\\/model``), so that form is replaced too.
     """
     old = upstream_model.encode("utf-8")
     new = public_model.encode("utf-8")
-    buffer = b""
-    if not old:
-        async for chunk in source:
-            yield chunk
-        return
-    async for chunk in source:
-        buffer += chunk
-        output = bytearray()
-        while True:
-            index = buffer.find(old)
-            if index < 0:
-                break
-            output += buffer[:index] + new
-            buffer = buffer[index + len(old) :]
-        # Hold back only a suffix that could be the start of a split match.
-        keep = 0
-        for length in range(min(len(old) - 1, len(buffer)), 0, -1):
-            if old.startswith(buffer[-length:]):
-                keep = length
-                break
-        if keep:
-            output += buffer[:-keep]
-            buffer = buffer[-keep:]
-        else:
-            output += buffer
-            buffer = b""
-        if output:
-            yield bytes(output)
-    if buffer:
-        yield buffer.replace(old, new)
+    replacements = [(old, new)]
+    escaped_old = upstream_model.replace("/", "\\/").encode("utf-8")
+    if escaped_old != old:
+        replacements.append((escaped_old, new))
+    async for chunk in _replace_stream_patterns(source, replacements):
+        yield chunk
 
 
 def derive_session_id(
@@ -524,10 +586,12 @@ class ProxyService:
         # The holds keep request bodies in memory, so they are capped.
         self._parked_by_client: dict[str, int] = {}
 
-    def _inject_max_tokens(self, payload: dict[str, Any], config: ProviderConfig) -> None:
-        """Apply the gateway default or the provider's preferred token field.
+    def _apply_max_tokens(self, payload: dict[str, Any], config: ProviderConfig) -> None:
+        """Convert the token field and apply the gateway default when allowed.
 
-        Providers such as Yandex AI Studio only accept
+        Field conversion follows ``max_tokens_field`` even when
+        ``inject_max_tokens`` is false; the flag only controls substituting
+        ``default_max_tokens``. Providers such as Yandex AI Studio only accept
         ``max_completion_tokens``. An explicit client value in that field is
         never overwritten; a lone ``max_tokens`` is moved over.
         """
@@ -540,10 +604,14 @@ class ProxyService:
                 ):
                     payload["max_completion_tokens"] = payload["max_tokens"]
                 payload.pop("max_tokens", None)
-            if payload.get("max_completion_tokens") is None:
+            if config.inject_max_tokens and payload.get("max_completion_tokens") is None:
                 payload["max_completion_tokens"] = self.settings.default_max_tokens
             return
-        if "max_tokens" not in payload and "max_completion_tokens" not in payload:
+        if (
+            config.inject_max_tokens
+            and "max_tokens" not in payload
+            and "max_completion_tokens" not in payload
+        ):
             payload["max_tokens"] = self.settings.default_max_tokens
 
     @property
@@ -722,8 +790,7 @@ class ProxyService:
                 request.state.provider_rate_limit_profile = runtime.limit_policy.profile.value
                 upstream_payload = dict(payload)
                 upstream_payload["model"] = runtime.config.upstream_model(target.model)
-                if runtime.config.inject_max_tokens:
-                    self._inject_max_tokens(upstream_payload, runtime.config)
+                self._apply_max_tokens(upstream_payload, runtime.config)
                 if runtime.config.demo:
                     upstream_payload = trim_demo_payload(upstream_payload)
 

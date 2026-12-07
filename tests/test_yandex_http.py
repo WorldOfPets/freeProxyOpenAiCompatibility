@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 
 import httpx
 import pytest
 
 from freeproxy.config import ProxyConfig, load_proxy_config
 from freeproxy.providers.http import build_auth_headers
+from freeproxy.services.proxy import _IMAGE_SCAN_MAX_NODES, payload_has_image
 
 from .conftest import (
     completion,
@@ -58,6 +60,23 @@ def yandex_config(*, providers=None, aliases=None) -> ProxyConfig:
     )
 
 
+def yandex_with_glm_config() -> ProxyConfig:
+    return yandex_config(
+        providers=[
+            yandex_provider(),
+            make_provider(
+                "glm",
+                base_url="http://glm.test/v1",
+                prefix="glm",
+                models=["glm-4.7"],
+                default_model="glm-4.7",
+                api_key="glm-upstream-key",
+            ),
+        ],
+        aliases={"auto": ["yandex/yandexgpt-5.1", "glm/glm-4.7"]},
+    )
+
+
 def assert_yandex_upstream(request: httpx.Request, model: str = "yandexgpt-5.1") -> None:
     assert request.url.host == "yandex.test"
     assert request.url.path == "/v1/chat/completions"
@@ -82,8 +101,9 @@ async def test_yandex_uses_api_key_auth_project_headers_and_model_uri(auth_heade
         "model": "yandex/yandexgpt-5.1",
         "messages": [{"role": "user", "content": "hi"}],
     }
+    client_headers = {**auth_headers, "X-API-Key": "client-x-api-key"}
     async with gateway(make_settings(), yandex_config(), handler) as (app, client):
-        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+        response = await client.post("/v1/chat/completions", json=payload, headers=client_headers)
         status = app.state.runtimes["yandex"].status()
 
     assert response.status_code == 200
@@ -92,6 +112,10 @@ async def test_yandex_uses_api_key_auth_project_headers_and_model_uri(auth_heade
     assert response.json()["model"] == "yandexgpt-5.1"
     assert FOLDER_ID not in response.text
     assert len(seen) == 1
+    upstream_request = seen[0]
+    assert upstream_request.headers["authorization"] != "Bearer client-x-api-key"
+    assert upstream_request.headers["authorization"] != "client-x-api-key"
+    assert "x-api-key" not in upstream_request.headers
     assert status["max_tokens_field"] == "max_completion_tokens"
     assert status["supports_vision"] is False
     assert status["discover_models"] is False
@@ -130,11 +154,32 @@ async def test_yandex_uses_max_completion_tokens(auth_headers, extra, expected):
 
 
 @pytest.mark.asyncio
+async def test_yandex_converts_max_tokens_even_when_default_injection_is_off(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json_body(request)
+        assert body["max_completion_tokens"] == 42
+        assert "max_tokens" not in body
+        return completion(model=UPSTREAM_MODEL)
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 42,
+    }
+    config = yandex_config(providers=[yandex_provider(inject_max_tokens=False)])
+    async with gateway(make_settings(), config, handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_yandex_json_response_model_is_rewritten(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         response = completion(model=UPSTREAM_MODEL, content=f"requested {UPSTREAM_MODEL}")
         payload = response.json()
         payload["root"] = UPSTREAM_MODEL
+        payload[UPSTREAM_MODEL] = "model-key"
         return httpx.Response(200, json=payload)
 
     payload = {
@@ -147,6 +192,8 @@ async def test_yandex_json_response_model_is_rewritten(auth_headers):
     body = response.json()
     assert body["model"] == "yandexgpt-5.1"
     assert body["root"] == "yandexgpt-5.1"
+    assert body["yandexgpt-5.1"] == "model-key"
+    assert UPSTREAM_MODEL not in body
     assert body["choices"][0]["message"]["content"] == "requested yandexgpt-5.1"
     assert "gpt://" not in response.text
     assert FOLDER_ID not in response.text
@@ -200,6 +247,41 @@ async def test_yandex_sse_model_is_rewritten_across_chunks(auth_headers):
     for line in data_lines:
         parsed = json.loads(line)
         assert parsed["model"] == "yandexgpt-5.1"
+
+
+@pytest.mark.asyncio
+async def test_yandex_sse_rewrites_json_escaped_slashes(auth_headers):
+    chunks = [
+        b'data: {"id":"chatcmpl-1","model":"gpt:\\/\\/folder-1\\/yandex',
+        b'gpt-5.1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=ChunkedSSE(chunks),
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+        )
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), yandex_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert "gpt:" not in response.text
+    assert "\\/" not in response.text
+    assert FOLDER_ID not in response.text
+    data_line = next(
+        line.removeprefix("data: ")
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and "[DONE]" not in line
+    )
+    assert json.loads(data_line)["model"] == "yandexgpt-5.1"
 
 
 @pytest.mark.asyncio
@@ -463,6 +545,51 @@ async def test_yandex_discovery_is_disabled_and_models_are_public(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_discovery_does_not_publish_folder_scoped_model_uris(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/v1/models"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "gpt://folder-1/yandexgpt-5.1"},
+                    {"id": "public-model"},
+                ]
+            },
+        )
+
+    provider = make_provider(
+        "generic",
+        base_url="http://generic.test/v1",
+        prefix="generic",
+        models=["static-model"],
+        default_model="static-model",
+        auth_mode="none",
+        auth_required=False,
+        discover_models=True,
+    )
+    config = ProxyConfig(
+        providers=[provider],
+        aliases={"auto": ["generic/static-model"]},
+    )
+    async with gateway(
+        make_settings(),
+        config,
+        handler,
+        start_discovery=True,
+    ) as (_app, client):
+        await asyncio.sleep(0.1)
+        response = await client.get("/v1/models", headers=auth_headers)
+
+    assert response.status_code == 200
+    ids = {item["id"] for item in response.json()["data"]}
+    assert "generic/public-model" in ids
+    assert all("gpt://" not in model_id for model_id in ids)
+    assert FOLDER_ID not in response.text
+
+
+@pytest.mark.asyncio
 async def test_yandex_is_skipped_for_vision_and_glm_serves(auth_headers):
     calls: list[str] = []
 
@@ -499,6 +626,76 @@ async def test_yandex_is_skipped_for_vision_and_glm_serves(auth_headers):
         ],
     }
     async with gateway(make_settings(), config, handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.headers["x-freeproxy-provider"] == "glm"
+    assert calls == ["glm.test"]
+
+
+def test_image_detector_scans_messages_beyond_1000():
+    messages = [{"role": "user", "content": "text"} for _ in range(1000)]
+    messages.append(
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}],
+        }
+    )
+    assert payload_has_image({"messages": messages}) is True
+
+
+def test_image_detector_scans_parts_beyond_1000():
+    content = [{"type": "text", "text": "text"} for _ in range(1000)]
+    content.append({"type": "image_url", "image_url": {"url": "https://example.test/a.png"}})
+    assert payload_has_image({"messages": [{"role": "user", "content": content}]}) is True
+
+
+def test_image_detector_fails_closed_when_budget_is_exhausted():
+    messages = [{"role": "user", "content": "text"} for _ in range(_IMAGE_SCAN_MAX_NODES + 1)]
+    assert payload_has_image({"messages": messages}) is True
+
+
+@pytest.mark.asyncio
+async def test_yandex_is_skipped_for_image_in_message_1001(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        assert request.url.host == "glm.test"
+        return completion(model="glm-4.7", content="vision fallback")
+
+    messages = [{"role": "user", "content": "text"} for _ in range(1000)]
+    messages.append(
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}],
+        }
+    )
+    payload = {"model": "auto", "messages": messages}
+    async with gateway(make_settings(), yandex_with_glm_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.headers["x-freeproxy-provider"] == "glm"
+    assert calls == ["glm.test"]
+
+
+@pytest.mark.asyncio
+async def test_yandex_is_skipped_for_image_in_part_1001(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        assert request.url.host == "glm.test"
+        return completion(model="glm-4.7", content="vision fallback")
+
+    content = [{"type": "text", "text": "text"} for _ in range(1000)]
+    content.append({"type": "image_url", "image_url": {"url": "https://example.test/a.png"}})
+    payload = {
+        "model": "auto",
+        "messages": [{"role": "user", "content": content}],
+    }
+    async with gateway(make_settings(), yandex_with_glm_config(), handler) as (_app, client):
         response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
 
     assert response.status_code == 200
@@ -580,3 +777,69 @@ def test_build_auth_headers_supports_api_key_scheme():
 def test_yandex_is_not_part_of_shipped_aliases():
     config = load_proxy_config("config/providers.json", env={})
     assert all("yandex" not in targets for targets in config.aliases.values())
+
+
+def test_check_upstreams_sends_project_headers(tmp_path, monkeypatch):
+    from scripts import check_upstreams
+
+    config_path = tmp_path / "providers.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "yandex",
+                        "name": "Yandex",
+                        "base_url": "https://yandex.test/v1",
+                        "api_key": "test-yandex-key",
+                        "auth_mode": "api-key",
+                        "auth_required": True,
+                        "folder_id": FOLDER_ID,
+                        "model_template": "gpt://{folder}/{model}",
+                        "discover_models": False,
+                        "rewrite_response_model": True,
+                        "enabled": True,
+                        "models": ["yandexgpt-5.1"],
+                        "default_model": "yandexgpt-5.1",
+                        "health_url": "https://yandex.test/v1/models",
+                        "extra_headers": {
+                            "OpenAI-Project": FOLDER_ID,
+                            "x-project": FOLDER_ID,
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    seen: dict[str, str] = {}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            pass
+
+        def get(self, url, headers=None):
+            seen.update(headers or {})
+            return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setattr(check_upstreams.httpx, "Client", FakeClient)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_API_KEYS", "test-key-0123456789abcdef")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["check_upstreams.py", "--config", str(config_path)],
+    )
+    check_upstreams.main()
+
+    assert seen == {
+        "OpenAI-Project": FOLDER_ID,
+        "x-project": FOLDER_ID,
+        "Authorization": "Api-Key test-yandex-key",
+    }
