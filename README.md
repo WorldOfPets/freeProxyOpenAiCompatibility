@@ -15,6 +15,11 @@ GigaChat. Все провайдеры работают **внутри одног
   российским CA bundle; `tools` транслируются в legacy `functions`, поэтому
   tool calling работает через адаптер. Креденшелы задаются в окружении.
   Гайд: [docs/gigachat.md](docs/gigachat.md).
+- **YandexGPT (Yandex AI Studio)** — официальный OpenAI-совместимый HTTP API:
+  `Authorization: Api-Key`, model URI `gpt://<folder>/<model>`,
+  `max_completion_tokens` и tools. Провайдер выключен по умолчанию, входит
+  только локальным opt-in. Гайд:
+  [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
 Прокси написан на **Python 3.12 / FastAPI / httpx** и управляется через **uv**.
 Он даёт один адрес `http://127.0.0.1:8080/v1`, один клиентский ключ, общий
@@ -41,7 +46,7 @@ GigaChat. Все провайдеры работают **внутри одног
   Vision-части пока не загружаются нативными провайдерами и заменяются на
   `[image]` (см. `docs/native-port.md`).
 - Единый `GET /v1/models` с пространствами имён `glm/...`, `qwen/...`,
-  `deepseek/...`, `giga/...`, `arena/...`.
+  `deepseek/...`, `giga/...`, `yandex/...`, `arena/...`.
 - Alias'ы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
   провайдерами до первого байта ответа; `arena-ai` — fallback-цепочка
   Arena → Qwen Max → DeepSeek Chat (ToS/аккаунт risk). Arena выключена по
@@ -725,7 +730,12 @@ captcha SDK и установка CA всегда идут напрямую. Е�
 | `qwen/qwen3.8-max`, `qwen/qwen3.7-plus`, ... | Qwen |
 | `deepseek/deepseek-chat`, `deepseek/deepseek-reasoner`, ... | DeepSeek |
 | `giga/GigaChat-3-Ultra`, `giga/GigaChat-3-Pro`, ... | GigaChat |
+| `yandex/yandexgpt-5.1`, `yandex/aliceai-llm`, ... | YandexGPT (только после локального opt-in) |
 | `pollinations/openai-fast` | Pollinations Classic (только при `FP_DEMO_PROVIDER=true`) |
+
+YandexGPT выключен по умолчанию и не входит в alias'ы: пока он не включён в
+`config/providers.local.json`, `yandex/...` отвечает `404 model_not_found`.
+Настройка: [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
 Alias'ы из `config/providers.json`:
 
@@ -970,7 +980,8 @@ print(response.choices[0].message.content)
 
 ### Переменные окружения
 
-Все настройки шлюза имеют префикс `FP_`, кроме `GIGA_*`, и читаются из `.env`:
+Все настройки шлюза имеют префикс `FP_`, кроме `GIGA_*` и провайдерских
+`YANDEX_*`, и читаются из `.env`:
 
 | Переменная | По умолчанию | Описание |
 |---|---|---|
@@ -1030,6 +1041,9 @@ print(response.choices[0].message.content)
 | `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими Root+Sub CA |
 | `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
 | `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента GigaChat |
+| `YANDEX_API_KEY` | пусто | API-ключ Yandex AI Studio (`Authorization: Api-Key`); провайдер выключен по умолчанию |
+| `YANDEX_FOLDER_ID` | пусто | folder ID для model URI `gpt://<folder>/<model>` и project-заголовков |
+| `YANDEX_BASE_URL` | `https://llm.api.cloud.yandex.net/v1` | base URL Yandex AI Studio; в консоли может быть `ai.api.cloud.yandex.net` |
 | `FP_DEEPSEEK_REPO` | `../FreeDeepseekAPI` | только для `freeproxy-auth export` |
 | `FP_QWEN_REPO` | `../FreeQwenApi` | только для `freeproxy-auth export` |
 | `FP_GLM_REPO` | `../GLM-Free-API` | только для `freeproxy-auth export` |
@@ -1284,6 +1298,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/providers/arena-research.md](docs/providers/arena-research.md) — исследование и оценка риска Arena.ai: upstream `not planned`, в этом форке — experimental opt-in.
 - [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena в этом форке.
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
+- [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md) — YandexGPT: ключ/folder ID, model URI, `max_completion_tokens`, tools, лимиты.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
 - [docs/ui.md](docs/ui.md) — локальный `/ui`: доступ, сессии/CSRF/CSP, API, SSE, логи.
