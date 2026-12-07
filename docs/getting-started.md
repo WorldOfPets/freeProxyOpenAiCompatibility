@@ -1,165 +1,153 @@
 # С нуля: установка и первый запрос
 
-Эта инструкция проведёт вас от пустой папки до первого ответа модели через
-FreeProxyAPI. Нужен компьютер с Windows или Linux, 10-20 минут и аккаунт хотя
-бы в одном сервисе: DeepSeek или Qwen. GLM можно подключить отдельно, но по
-умолчанию он не работает без captcha solver. GigaChat и Arena необязательны.
+FreeProxyAPI — локальный OpenAI-совместимый шлюз к веб-чатам DeepSeek, Qwen,
+GLM, GigaChat и Arena. Клиент думает, что говорит с OpenAI; шлюз переводит
+запрос в чат провайдера. Нужен Windows или Linux, 10-20 минут и аккаунт
+DeepSeek или Qwen.
 
-FreeProxyAPI — локальный шлюз. Он запускается на вашем компьютере по адресу
-`http://127.0.0.1:8080/v1` и выглядит для клиентов как OpenAI-совместимый API.
-OpenCode, curl и другие программы думают, что говорят с OpenAI, а шлюз сам
-ходит в веб-чаты провайдеров.
+> **Секреты.** `.env`, папку `secrets/`, ключи и токены не публикуйте.
+> Пароль вводится в браузере, не в терминале.
 
-> **Секреты.** Клиентский ключ и токены провайдеров — это пароли. Не
-> публикуйте `.env`, папку `secrets/`, скриншоты с ключами и полные логи.
-> Вход в провайдеры происходит в обычном браузере, пароль в терминал вводить
-> не нужно.
+## Перед началом
 
-Короткий словарь:
-
-- **провайдер** — сервис, куда шлюз отправляет запросы: DeepSeek, Qwen, GLM,
-  GigaChat или Arena.
-- **native** — провайдер работает внутри процесса шлюза, без отдельной
-  программы-моста.
-- **alias** — короткое имя модели вроде `auto`, за которым стоит цепочка
-  провайдеров.
-- **fallback** — если первый провайдер не ответил, шлюз пробует следующий.
-- **loopback** — адрес `127.0.0.1`, доступный только с этого компьютера.
-- **HITL** (human-in-the-loop) — ручная проверка captcha/WAF в браузере,
-  которую шлюз не обходит сам.
+- **Терминал** — окно для команд. Windows: «Пуск» → `Windows PowerShell` или
+  `Терминал`. Linux: `Ctrl+Alt+T`.
+- **Команда** — скопируйте серый блок целиком, вставьте и нажмите Enter.
+  Вставка: Windows PowerShell — правый клик или `Ctrl+Shift+V`; Linux —
+  `Ctrl+Shift+V`.
+- **Папка и путь** — команды работают в текущей папке. Проверить:
+  `Get-Location` (Windows) или `pwd` (Linux).
+- **Перейти в папку:** `cd freeProxyOpenAiCompatibility`. **Показать файлы:**
+  `dir` (Windows) или `ls` (Linux). Нет файлов проекта — вы не в той папке.
+- **Ожидаемый вывод** — версия, `ok`, `ready` или JSON с нужными полями;
+  точный текст может отличаться. Первый `uv sync` может занять несколько минут.
+- **Клиентский ключ** (`FP_API_KEYS`) — пароль для curl/OpenCode. **Токены
+  провайдеров** — отдельные пароли DeepSeek/Qwen/GLM, их забирает
+  `freeproxy-auth`; `status` показывает длину и срок, не сами токены.
+- **Термины:** alias — короткое имя модели (`auto`); fallback — переход к
+  следующему провайдеру; native — провайдер внутри шлюза; HITL — ручная
+  проверка captcha/WAF в браузере.
+- **Провайдер** — сервис (DeepSeek, Qwen, GLM, GigaChat, Arena).
+- **Шлюз** — переводчик между OpenAI API и чатами провайдеров.
 
 ## Что понадобится
 
 | Что | Зачем |
 |---|---|
-| Python 3.12+ | На нём работает шлюз. `uv` умеет поставить Python сам. |
-| [uv](https://docs.astral.sh/uv/) | Управляет Python-окружением и командами проекта. |
-| Google Chrome или Chromium | Для Qwen и для входа в провайдеры. Подойдёт и Chromium из Playwright. |
-| Git или архив ZIP | Чтобы получить код проекта. |
-| Аккаунт DeepSeek или Qwen | Хотя бы один. Это обычный бесплатный веб-аккаунт. GLM необязателен: ему нужен `FP_GLM_CAPTCHA_SOLVER=1`, а это может нарушать условия upstream. |
-
-Дальше выберите свою систему. Команды отличаются только оболочкой.
+| Python 3.12+ | На нём работает шлюз; `uv` может поставить его сам. |
+| uv | Окружение и команды проекта. |
+| Chrome или Chromium | Qwen и вход в провайдеры. |
+| Git или ZIP | Получить код. |
+| Аккаунт DeepSeek или Qwen | Хотя бы один. GLM необязателен: нужен `FP_GLM_CAPTCHA_SOLVER=1`, это может нарушать условия upstream. GigaChat и Arena необязательны. |
 
 ## Windows PowerShell
 
-Откройте «Пуск» → «Windows PowerShell» (или «Терминал»). Все команды ниже
-выполняются в PowerShell из папки проекта.
-
-### 1. Python 3.12
-
-Проверьте версию:
+### 1. Проверьте Python
 
 ```powershell
 py -3.12 --version
 ```
 
-Если команда не найдена, установите Python 3.12 с
-<https://www.python.org/downloads/windows/> или через winget:
+Должно получиться: `Python 3.12.x`. Если не найдено, установите:
 
 ```powershell
 winget install --id Python.Python.3.12 -e
 ```
 
-После установки закройте и снова откройте PowerShell.
+Закройте и откройте PowerShell, повторите проверку. Если `python` открывает
+Microsoft Store — это заглушка; используйте `py -3.12` или переустановите
+Python с python.org и галочкой «Add python.exe to PATH».
 
-### 2. uv
+### 2. Установите uv
 
 ```powershell
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-Закройте и откройте PowerShell заново, затем проверьте:
+Закройте и откройте PowerShell, затем проверьте:
 
 ```powershell
 uv --version
 ```
 
-### 3. Chrome или Chromium
+Должно получиться: `uv 0.13.x` или новее. Если `uv` не найден — см. строку
+`uv` в базовых ошибках.
 
-Если Google Chrome уже установлен, этот шаг можно пропустить. Иначе:
+### 3. Проверьте Chrome
+
+Если Chrome нет:
 
 ```powershell
 winget install --id Google.Chrome -e
 ```
 
-Если winget нет, скачайте Chrome с <https://www.google.com/chrome/>. Chromium
-из Playwright тоже подойдёт; его можно поставить на шаге 5.
+Должно получиться: Chrome открывается. Без Chrome подойдёт Chromium из
+Playwright (шаг 6).
 
-### 4. Скачайте проект
+### 4. Проверьте Git
+
+```powershell
+git --version
+```
+
+Должно получиться: `git version 2.x...`. Если не найдено:
+
+```powershell
+winget install --id Git.Git -e
+```
+
+Закройте и откройте PowerShell, повторите. Без Git скачайте ZIP с GitHub.
+
+### 5. Скачайте проект
 
 ```powershell
 git clone https://github.com/WorldOfPets/freeProxyOpenAiCompatibility.git
 cd freeProxyOpenAiCompatibility
+dir
 ```
 
-Если Git не установлен, скачайте ZIP на странице GitHub, распакуйте и
-перейдите в папку проекта командой `cd путь\к\папке`.
+Должно получиться: в `dir` есть `pyproject.toml` и `README.md`.
 
-### 5. Зависимости
+### 6. Установите зависимости
 
 ```powershell
 uv sync
 uv run playwright install chromium
 ```
 
-`uv sync` создаст `.venv` и поставит зависимости. Вторая команда ставит
-Chromium для Playwright; она нужна, только если Google Chrome не установлен.
-Первый запуск может занять несколько минут.
+Должно получиться: `Checked ... packages` или `Installed ... packages`, без
+`error`. Chromium нужен, только если Chrome не установлен.
 
-### 6. `.env` и клиентский ключ
-
-Скопируйте шаблон:
+### 7. Создайте `.env`
 
 ```powershell
 Copy-Item .env.example .env
-```
-
-Сгенерируйте длинный ключ:
-
-```powershell
 uv run python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
-
-Скопируйте напечатанную строку. Откройте `.env`:
-
-```powershell
 notepad .env
 ```
 
-Найдите строку `FP_API_KEYS=` и вставьте ключ после знака равенства:
+Скопируйте ключ в `FP_API_KEYS=`. Проверьте, что
+`FP_ALLOW_ANONYMOUS=false` уже есть. Без кавычек и пробелов; сохраните
+`Ctrl+S`. Это клиентский ключ, не токен провайдера.
 
-```dotenv
-FP_API_KEYS=<ваш-длинный-ключ>
-```
+Должно получиться: в `.env` есть ваш ключ, файл сохранён.
 
-Строка `FP_ALLOW_ANONYMOUS=false` уже есть в шаблоне — проверьте, что она не
-изменена. Сохраните файл. `FP_API_KEYS` — это ключ для ваших клиентов (curl,
-OpenCode), а не токен провайдера. Токены провайдеров появятся в следующем шаге.
-Не добавляйте кавычки и пробелы вокруг ключа.
+Быстрее: `uv run freeproxy-up` создаст `.env` и запустит шлюз, но не печатает
+ключи — откройте `.env` и скопируйте `FP_API_KEYS` (и `FP_ADMIN_API_KEY`). Вход
+в провайдеры всё равно нужен.
 
-> Если не хочется править `.env` вручную, выполните `uv run freeproxy-up`.
-> Он создаст `.env`, сгенерирует ключи и запустит шлюз, но **не печатает
-> ключи**. После него откройте `.env` и скопируйте `FP_API_KEYS` (и
-> `FP_ADMIN_API_KEY`, если будете открывать `/ui`) перед проверками. Либо
-> пропустите ручные проверки и запустите `uv run freeproxy-opencode`. Вход в
-> провайдеры (шаг 7) всё равно нужен.
-
-### 7. Вход в провайдеры
-
-Для простого старта авторизуйте все сервисы одной командой:
+### 8. Войдите в провайдеры
 
 ```powershell
 uv run freeproxy-auth login all
 ```
 
-Откроется обычный Chrome. Войдите в аккаунт, отправьте тестовое сообщение в
-чат и вернитесь в терминал. Нажмите Enter: только после этого CLI заберёт
-токен и cookies. `login all` проведёт по очереди через DeepSeek, Qwen, GLM и
-Arena. GLM необязателен: по умолчанию он не отвечает, пока не включён
-`FP_GLM_CAPTCHA_SOLVER=1`, а это может нарушать условия upstream. Arena
-экспериментальная.
+Chrome откроется: войдите, отправьте тестовое сообщение, вернитесь и нажмите
+Enter — CLI заберёт токен и cookies. `login all` идёт по очереди DeepSeek,
+Qwen, GLM, Arena; GLM без `FP_GLM_CAPTCHA_SOLVER=1` не отвечает (риск для
+upstream), Arena экспериментальная.
 
-Если нужны не все сервисы, авторизуйте только нужные:
+Если нужны не все сервисы:
 
 DeepSeek:
 
@@ -175,202 +163,157 @@ uv run freeproxy-auth login qwen
 
 ![Пример страницы входа (Qwen): пароль вводится в браузере, а не в терминале](images/getting-started/provider-auth-window.png)
 
-Проверьте, что токены сохранились:
+Проверьте:
 
 ```powershell
 uv run freeproxy-auth status
 ```
 
-Вы увидите что-то вроде:
-
-```text
-Auth store: secrets/tokens.json
-  deepseek  : ok, token=1234 chars, expires=..., cookies=True
-  qwen      : ok, token=987 chars, expires=..., cookies=True
-  glm       : ok, token=1100 chars, expires=..., cookies=True
-  arena     : ok, session cookies=True
-```
-
-На Windows путь может выглядеть как `secrets\tokens.json`; разделитель зависит
-от ОС. Значения токенов не показываются, только длина и срок действия. То же
-самое видно в локальном UI: `http://127.0.0.1:8080/ui/auth`.
+Должно получиться: `ok, token=... chars`. Если `not configured` — повторите
+вход. Путь может быть `secrets/tokens.json` или `secrets\tokens.json`.
 
 ![Статус провайдеров: «настроен» = токен сохранён; cookies могут быть пустыми](images/getting-started/provider-status.png)
 
-### 8. Запуск шлюза
+### 9. Запустите шлюз
 
 ```powershell
 uv run freeproxy
 ```
 
-Оставьте это окно открытым: шлюз работает, пока процесс не остановлен.
-По умолчанию он слушает только `127.0.0.1:8080`. `Ctrl+C` в этом окне
-останавливает шлюз. Если порт занят, см. раздел про порт в
-[troubleshooting.md](troubleshooting.md).
+Должно получиться: `Uvicorn running on http://127.0.0.1:8080`. Окно не
+закрывайте; `Ctrl+C` останавливает шлюз.
 
-### 9. Проверки
-
-Откройте второе окно PowerShell, не закрывая первое.
+### 10. Проверьте шлюз
 
 ```powershell
 curl.exe http://127.0.0.1:8080/health
 curl.exe http://127.0.0.1:8080/readyz
-```
-
-Пример ответа `/health`:
-
-```json
-{"status":"ok","service":"FreeProxyAPI","version":"0.1.0","environment":"local","uptime_seconds":1.19,"providers":6}
-```
-
-`/readyz` при хотя бы одном живом провайдере отвечает `200`. В объекте
-`providers` перечислены все включённые провайдеры, а `ok` показывает, какие из
-них здоровы:
-
-```json
-{"status":"ready","rate_limit_profile":"balanced","providers":{"glm":{"ok":false},"qwen":{"ok":true},"deepseek":{"ok":true},"giga":{"ok":false}}}
-```
-
-Теперь проверьте список моделей с клиентским ключом:
-
-```powershell
 $env:FP_KEY = "<ваш-ключ>"
 curl.exe -H "Authorization: Bearer $env:FP_KEY" http://127.0.0.1:8080/v1/models
 ```
 
-Список начинается с alias'ов. Одна из записей выглядит так:
+| Команда | Должно получиться |
+|---|---|
+| `/health` | `"status":"ok"` |
+| `/readyz` | `200` и `"status":"ready"`; `503` — см. ошибки |
+| `/v1/models` | `"object":"list"` и непустой `data` |
+
+`/readyz` перечисляет все включённые провайдеры; `ok` показывает, какие
+здоровы. Список моделей начинается с alias'ов, затем идут модели всех
+включённых провайдеров, даже если токен ещё не настроен. Пример `/health`:
+`{"status":"ok","service":"FreeProxyAPI","version":"0.1.0","environment":"local","uptime_seconds":1.19,"providers":6}`.
 
 ```json
-{
-  "object": "list",
-  "data": [
-    {
-      "id": "auto",
-      "object": "model",
-      "created": 0,
-      "owned_by": "freeproxy",
-      "provider": "auto",
-      "routing": [
-        "glm/glm-5.3-flash",
-        "qwen/qwen3.7-max",
-        "deepseek/deepseek-chat"
-      ]
-    }
-  ]
-}
+{"id":"auto","object":"model","created":0,"owned_by":"freeproxy","provider":"auto","routing":["glm/glm-5.3-flash","qwen/qwen3.7-max","deepseek/deepseek-chat"]}
 ```
-
-После alias'ов идут модели всех включённых провайдеров, даже если токен ещё не
-настроен.
 
 ## Linux (bash)
 
-Откройте терминал. Все команды ниже выполняются из папки проекта.
-
-### 1. Python 3.12
-
-Проверьте версию:
+### 1. Проверьте Python
 
 ```bash
 python3.12 --version
 ```
 
-Если Python 3.12 нет, поставьте его через пакетный менеджер вашего
-дистрибутива. Либо сначала установите `uv` (шаг 2), а затем выполните
-`uv python install 3.12`.
+Должно получиться: `Python 3.12.x`. Если не найдено, установите:
 
-### 2. uv
+```bash
+sudo apt install python3.12
+```
+
+Для других дистрибутивов — пакет `python3.12` или `uv python install 3.12`
+после шага 2.
+
+### 2. Установите uv
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-Перезапустите терминал или выполните подсказанную установщиком команду
-`source ...`, затем проверьте:
+Перезапустите терминал и проверьте:
 
 ```bash
 uv --version
 ```
 
-### 3. Chrome или Chromium
+Должно получиться: `uv 0.13.x` или новее. Если `uv` не найден — см. строку
+`uv` в базовых ошибках.
 
-Если Google Chrome уже установлен, шаг можно пропустить. В Debian/Ubuntu
-подойдёт Chromium из репозитория:
+### 3. Проверьте Chrome
+
+Если Chrome нет:
 
 ```bash
 sudo apt install chromium
 ```
 
-Либо поставьте Chromium для Playwright на шаге 5.
+Должно получиться: Chrome или Chromium открывается. Без него подойдёт
+Chromium из Playwright (шаг 6).
 
-### 4. Скачайте проект
+### 4. Проверьте Git
+
+```bash
+git --version
+```
+
+Должно получиться: `git version 2.x...`. Если не найдено:
+
+```bash
+sudo apt install git
+```
+
+Повторите `git --version`. Без Git скачайте ZIP с GitHub.
+
+### 5. Скачайте проект
 
 ```bash
 git clone https://github.com/WorldOfPets/freeProxyOpenAiCompatibility.git
 cd freeProxyOpenAiCompatibility
+ls
 ```
 
-Если Git не установлен, скачайте ZIP на странице GitHub, распакуйте и
-перейдите в папку проекта.
+Должно получиться: в `ls` есть `pyproject.toml` и `README.md`.
 
-### 5. Зависимости
+### 6. Установите зависимости
 
 ```bash
 uv sync
 uv run playwright install chromium
 ```
 
-`uv sync` создаст `.venv` и поставит зависимости. Вторая команда ставит
-Chromium для Playwright; она нужна, только если Chrome/Chromium не установлен
-системно.
+Должно получиться: `Checked ... packages` или `Installed ... packages`, без
+`error`. Chromium нужен, только если Chrome/Chromium не установлен.
 
-### 6. `.env` и клиентский ключ
+### 7. Создайте `.env`
 
 ```bash
 cp .env.example .env
 uv run python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
-
-Скопируйте напечатанную строку и откройте `.env` (подойдёт любой текстовый
-редактор):
-
-```bash
 nano .env
 ```
 
-Найдите строку `FP_API_KEYS=` и вставьте ключ:
+Скопируйте ключ в `FP_API_KEYS=`. Проверьте, что
+`FP_ALLOW_ANONYMOUS=false` уже есть. Без кавычек и пробелов; сохраните
+`Ctrl+O`, затем `Ctrl+X`. Это клиентский ключ, не токен провайдера.
 
-```dotenv
-FP_API_KEYS=<ваш-длинный-ключ>
-```
+Должно получиться: в `.env` есть ваш ключ, файл сохранён.
 
-Строка `FP_ALLOW_ANONYMOUS=false` уже есть в шаблоне — проверьте, что она не
-изменена. Сохраните файл (`Ctrl+O`, затем `Ctrl+X` в nano). `FP_API_KEYS` —
-ключ для клиентов, а не токен провайдера. Кавычки и пробелы вокруг значения не
-нужны.
+Быстрее: `uv run freeproxy-up` создаст `.env` и запустит шлюз, но не печатает
+ключи — откройте `.env` и скопируйте `FP_API_KEYS` (и `FP_ADMIN_API_KEY`). Вход
+в провайдеры всё равно нужен.
 
-> Альтернатива: `uv run freeproxy-up` сам создаст `.env`, сгенерирует ключи и
-> запустит шлюз, но **не печатает ключи**. После него откройте `.env` и
-> скопируйте `FP_API_KEYS` (и `FP_ADMIN_API_KEY`, если будете открывать `/ui`)
-> перед проверками. Либо пропустите ручные проверки и запустите
-> `uv run freeproxy-opencode`. Вход в провайдеры (шаг 7) всё равно нужен.
-
-### 7. Вход в провайдеры
-
-Для простого старта авторизуйте все сервисы одной командой:
+### 8. Войдите в провайдеры
 
 ```bash
 uv run freeproxy-auth login all
 ```
 
-Откроется обычный Chrome. Войдите в аккаунт, отправьте тестовое сообщение и
-вернитесь в терминал. Нажмите Enter, чтобы CLI забрал токен и cookies.
-`login all` проведёт по очереди через DeepSeek, Qwen, GLM и Arena. GLM
-необязателен: по умолчанию он не отвечает, пока не включён
-`FP_GLM_CAPTCHA_SOLVER=1`, а это может нарушать условия upstream. Arena
-экспериментальная.
+Chrome откроется: войдите, отправьте тестовое сообщение, вернитесь и нажмите
+Enter — CLI заберёт токен и cookies. `login all` идёт по очереди DeepSeek,
+Qwen, GLM, Arena; GLM без `FP_GLM_CAPTCHA_SOLVER=1` не отвечает (риск для
+upstream), Arena экспериментальная.
 
-Если нужны не все сервисы, авторизуйте только нужные:
+Если нужны не все сервисы:
 
 DeepSeek:
 
@@ -386,185 +329,159 @@ uv run freeproxy-auth login qwen
 
 ![Пример страницы входа (Qwen): пароль вводится в браузере, а не в терминале](images/getting-started/provider-auth-window.png)
 
-Проверка:
+Проверьте:
 
 ```bash
 uv run freeproxy-auth status
 ```
 
+Должно получиться: `ok, token=... chars`. Если `not configured` — повторите
+вход.
+
 ![Статус провайдеров: «настроен» = токен сохранён; cookies могут быть пустыми](images/getting-started/provider-status.png)
 
-### 8. Запуск шлюза
+### 9. Запустите шлюз
 
 ```bash
 uv run freeproxy
 ```
 
-Оставьте терминал открытым. Шлюз слушает `127.0.0.1:8080`. `Ctrl+C`
-останавливает шлюз. Если порт занят, см. раздел про порт в
-[troubleshooting.md](troubleshooting.md).
+Должно получиться: `Uvicorn running on http://127.0.0.1:8080`. Окно не
+закрывайте; `Ctrl+C` останавливает шлюз.
 
-### 9. Проверки
-
-Во втором терминале:
+### 10. Проверьте шлюз
 
 ```bash
 curl -sS http://127.0.0.1:8080/health
 curl -sS http://127.0.0.1:8080/readyz
-```
-
-Пример ответа `/health`:
-
-```json
-{"status":"ok","service":"FreeProxyAPI","version":"0.1.0","environment":"local","uptime_seconds":1.19,"providers":6}
-```
-
-`/readyz` при хотя бы одном живом провайдере отвечает `200`. В объекте
-`providers` перечислены все включённые провайдеры, а `ok` показывает, какие из
-них здоровы:
-
-```json
-{"status":"ready","rate_limit_profile":"balanced","providers":{"glm":{"ok":false},"qwen":{"ok":true},"deepseek":{"ok":true},"giga":{"ok":false}}}
-```
-
-Список моделей с ключом:
-
-```bash
 export FP_KEY="<ваш-ключ>"
 curl -sS -H "Authorization: Bearer $FP_KEY" http://127.0.0.1:8080/v1/models
 ```
 
-Форма ответа такая же, как в разделе для Windows: `object: "list"` и массив
-`data` с моделями.
+| Команда | Должно получиться |
+|---|---|
+| `/health` | `"status":"ok"` |
+| `/readyz` | `200` и `"status":"ready"`; `503` — см. ошибки |
+| `/v1/models` | `"object":"list"` и непустой `data` |
 
 ## Первое тестовое сообщение
 
-Команды ниже выполняются в том же втором терминале, где вы задали `FP_KEY`.
-Модель `auto` сама выбирает первого доступного провайдера и при ошибке
-пробует следующего. Для простого старта используйте DeepSeek или Qwen: GLM по
-умолчанию не отвечает без captcha solver.
+`auto` выбирает провайдера и при ошибке пробует следующего. Первый запрос
+может ждать до ~90 секунд, если шлюз приостановил его на captcha/WAF или
+истёкшую авторизацию (`FP_VERIFICATION_HOLD_SECONDS`); это не зависание.
 
-Первый запрос может ждать до ~90 секунд, если шлюз приостановил его на ручную
-проверку captcha/WAF или истёкшей авторизации (`FP_VERIFICATION_HOLD_SECONDS`).
-Это не зависание.
+### Windows PowerShell
 
-### PowerShell
-
-PowerShell ест кавычки в `-d '{"..."}'`, поэтому JSON сначала пишется в файл:
+PowerShell ест кавычки в `-d`, поэтому JSON сначала пишется в файл:
 
 ```powershell
 '{"model":"auto","messages":[{"role":"user","content":"Привет! Ответь одним предложением."}]}' | Set-Content -Path "$env:TEMP\fp-body.json" -Encoding UTF8
 curl.exe -sS -H "Authorization: Bearer $env:FP_KEY" -H "Content-Type: application/json" -d "@$env:TEMP\fp-body.json" http://127.0.0.1:8080/v1/chat/completions
 ```
 
-### curl в bash
+Должно получиться: JSON с `"object":"chat.completion"` и текстом в
+`choices[0].message.content`.
+
+### Linux bash
 
 ```bash
 curl -sS -H "Authorization: Bearer $FP_KEY" -H "Content-Type: application/json" -d '{"model":"auto","messages":[{"role":"user","content":"Привет! Ответь одним предложением."}]}' http://127.0.0.1:8080/v1/chat/completions
 ```
 
-Ответ — обычный OpenAI-совместимый JSON. Числа и текст будут другими. Поле
-`model` содержит модель, которую выбрал шлюз: при запросе `auto` это не
-`auto`, а конкретная модель провайдера.
+Должно получиться: тот же JSON. Поле `model` содержит выбранную модель, а не
+`auto`:
 
 ```json
-{
-  "id": "chatcmpl-...",
-  "object": "chat.completion",
-  "created": 1760000000,
-  "model": "qwen3.7-max",
-  "choices": [
-    {
-      "index": 0,
-      "message": {
-        "role": "assistant",
-        "content": "Привет! Чем помочь?"
-      },
-      "finish_reason": "stop"
-    }
-  ],
-  "usage": {
-    "prompt_tokens": 18,
-    "completion_tokens": 9,
-    "total_tokens": 27
-  }
-}
+{"id":"chatcmpl-...","object":"chat.completion","created":1760000000,"model":"qwen3.7-max","choices":[{"index":0,"message":{"role":"assistant","content":"Привет! Чем помочь?"},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":9,"total_tokens":27}}
 ```
 
-Для потокового ответа добавьте `"stream":true` в JSON и флаг `-N` у curl.
-Ответ придёт строками `data: {...}` и закончится строкой `data: [DONE]`.
+Для потока добавьте `"stream":true` и `-N` у curl; ответ идёт строками
+`data: {...}` и заканчивается `data: [DONE]`.
 
-Тот же запрос можно отправить из локального UI: откройте
-`http://127.0.0.1:8080/ui` и перейдите в **Playground**. Если задан
-`FP_ADMIN_API_KEY`, UI попросит его; без ключа UI доступен только с loopback.
+Тот же запрос можно повторить в UI: `http://127.0.0.1:8080/ui` → **Playground**.
+Если задан `FP_ADMIN_API_KEY`, UI попросит его.
 
 ![Тестовый чат в локальном Playground: запрос ушёл через шлюз, ответила Qwen, в ответе видно провайдера и usage](images/getting-started/test-chat.png)
 
-### OpenCode
+## OpenCode
 
-В корне репозитория уже лежит готовый `opencode.jsonc` с провайдером
-FreeProxyAPI. Копировать его никуда не нужно. Нужен только бинарник `opencode`
-в `PATH`; проверьте:
+В корне репозитория уже есть `opencode.jsonc`; копировать не нужно. Проверьте:
+
+Windows:
 
 ```powershell
 opencode --version
 ```
 
+Linux:
+
 ```bash
 opencode --version
 ```
 
-Если команда не найдена, установите OpenCode по инструкции
+Должно получиться: версия OpenCode. Если не найдено — установите по ссылке
 <https://opencode.ai/docs/> и откройте новый терминал.
 
-Задайте ключ в окружении процесса OpenCode и запустите его из корня
-репозитория:
+Запустите из корня репозитория.
+
+Windows:
 
 ```powershell
 $env:FREEPROXY_API_KEY = "<ваш-ключ>"
 opencode
 ```
 
+Linux:
+
 ```bash
 export FREEPROXY_API_KEY="<ваш-ключ>"
 opencode
 ```
 
-Либо одна команда `uv run freeproxy-opencode`: она проверит шлюз и запустит
-OpenCode. Если `opencode.jsonc` в текущем каталоге нет, лаунчер создаст его из
-`examples/opencode.jsonc`; существующий файл не перезаписывается без `--force`.
-Для другого проекта (не корня репозитория) используйте
-`uv run freeproxy-setup --agent opencode` или скопируйте
-`examples/opencode.jsonc` в тот проект.
-
-В TUI наберите `/models`; в веб-интерфейсе нажмите на название текущей модели
-над полем ввода. Выберите провайдера **FreeProxyAPI** и модель **auto**. Для
-кодинга подойдёт **coding**, для reasoning-задач — **reasoning**.
+В TUI наберите `/models`; в веб-интерфейсе нажмите на название модели над
+полем ввода. Выберите **FreeProxyAPI** → **auto**. Для кодинга — **coding**,
+для reasoning — **reasoning**.
 
 ![Выбор модели в OpenCode (веб-интерфейс): провайдер FreeProxyAPI и модель Auto (GLM → Qwen → DeepSeek → Arena)](images/getting-started/opencode-model-selection.png)
 
-Если OpenCode уже был запущен, перезапустите его после установки переменной
-`FREEPROXY_API_KEY`: он читает ключ из окружения своего процесса.
+`uv run freeproxy-opencode` — альтернатива: проверит шлюз и запустит OpenCode
+(нужен интерактивный терминал). Существующий `opencode.jsonc` не перезаписывает.
+Для другого проекта — `uv run freeproxy-setup --agent opencode`.
 
 ## Если что-то пошло не так
 
-Сначала запустите диагностику. Она read-only и не печатает секреты:
+Сначала:
 
 ```bash
 uv run freeproxy-doctor
 uv run freeproxy-auth status
 ```
 
-| Что видите | HTTP | Код или статус | Что делать |
+### Базовые ошибки
+
+| Что видите | Что делать |
+|---|---|
+| `'uv' is not recognized` / `uv: command not found` | Закройте и откройте терминал. Не помогло — перезагрузка и повторная установка: старый `PATH`. |
+| `python` открывает Microsoft Store | Это заглушка. Используйте `py -3.12` или переустановите Python с python.org и «Add python.exe to PATH». |
+| `No such file or directory` / `не удаётся найти путь` | Не та папка. `Get-Location`/`pwd`, затем `cd freeProxyOpenAiCompatibility`; `dir`/`ls` должны показать `pyproject.toml`. |
+| `Access is denied` / `Permission denied` | Работайте в своей папке, не в `Program Files` и не в `/usr/local`. Администратор не нужен. |
+| `uv sync` падает на сети | Проверьте интернет, повторите. VPN/прокси выключите или включите. |
+| `opencode` не найден | Установите OpenCode и откройте новый терминал; проверьте `opencode --version`. |
+| Порт 8080 занят | См. [troubleshooting.md](troubleshooting.md). |
+| `401` / `503` | См. таблицу ниже. |
+
+### Ошибки API
+
+| Что видите | HTTP | Код | Что делать |
 |---|---:|---|---|
-| `invalid_api_key` | 401 | `invalid_api_key` | Ключ в `Authorization` не совпадает с `FP_API_KEYS`. Проверьте `.env`, уберите кавычки и пробелы. В OpenCode проверьте `FREEPROXY_API_KEY`. |
-| `provider_not_configured` | 503 | `provider_not_configured` (native), через шлюз часто `auth_required` или `provider_unavailable` | У провайдера нет токена. Выполните `uv run freeproxy-auth login <провайдер>` и проверьте `uv run freeproxy-auth status`. |
-| `captcha_failed` | 503 | `captcha_failed` (native), через шлюз `captcha_required` | Автоматический GLM captcha solver выключен. Проще выбрать DeepSeek/Qwen. Включать legacy solver (`FP_GLM_CAPTCHA_SOLVER=1`) не рекомендуется: это может нарушать условия upstream. |
-| `/readyz` вернул `503` | 503 | `not_ready` | Ни один провайдер не здоров. Проверьте `uv run freeproxy-auth status`, `uv run freeproxy-doctor` и логи шлюза. Достаточно одного живого провайдера. |
+| `invalid_api_key` | 401 | `invalid_api_key` | Ключ не совпадает с `FP_API_KEYS`. Проверьте `.env`, уберите кавычки/пробелы. В OpenCode — `FREEPROXY_API_KEY`. |
+| `provider_not_configured` | 503 | native, через шлюз часто `auth_required`/`provider_unavailable` | Нет токена. `uv run freeproxy-auth login <провайдер>`, затем `status`. |
+| `captcha_failed` | 503 | native, через шлюз `captcha_required` | GLM captcha solver выключен. Проще DeepSeek/Qwen. `FP_GLM_CAPTCHA_SOLVER=1` не рекомендуется: риск для upstream. |
+| `/readyz` вернул `503` | 503 | `not_ready` | Ни один провайдер не здоров. `status`, `doctor`, логи. Достаточно одного живого. |
 
-Точные ответы выглядят так.
+Точные ответы.
 
-`401 invalid_api_key`:
+`401`:
 
 ```json
 {"error":{"message":"Invalid or missing API key","type":"authentication_error","code":"invalid_api_key","param":null,"hint":"Send a client key from FP_API_KEYS as `Authorization: Bearer <key>`. Run `freeproxy-doctor` if the gateway rejects it."}}
@@ -576,39 +493,46 @@ uv run freeproxy-auth status
 {"status":"not_ready","rate_limit_profile":"balanced","providers":{"glm":{"ok":false},"qwen":{"ok":false},"deepseek":{"ok":false},"giga":{"ok":false}}}
 ```
 
-Native-провайдер без токена (пример для DeepSeek):
+`/readyz` с живыми DeepSeek и Qwen:
+
+```json
+{"status":"ready","rate_limit_profile":"balanced","providers":{"glm":{"ok":false},"qwen":{"ok":true},"deepseek":{"ok":true},"giga":{"ok":false}}}
+```
+
+DeepSeek без токена:
 
 ```json
 {"error":{"message":"DeepSeek token is not configured. Run `uv run freeproxy-auth login deepseek`.","type":"upstream_error","code":"provider_not_configured","param":null,"verification_reason":"auth","verification_action":"browser_login"}}
 ```
 
-Через шлюз с включённой HITL-проверкой это же событие приходит как
-`503 auth_required` с объектом `error.verification` (`reason: "auth"`,
-`action: "browser_login"`).
-
-Native GLM без captcha solver:
+GLM без captcha solver:
 
 ```json
 {"error":{"message":"GLM automatic captcha solver is disabled. Set FP_GLM_CAPTCHA_SOLVER=1 to enable the legacy solver. GLM cannot complete requests without it.","type":"upstream_error","code":"captcha_failed","param":null,"verification_reason":"captcha","verification_action":"env_config"}}
 ```
 
-Через шлюз при `FP_VERIFICATION_MODE=hybrid` или `async` это выглядит как
-`503 captcha_required` с `error.verification.action = "env_config"`. Если
-`error.verification.id` не пустой, можно попробовать
-`uv run freeproxy-verify --list` и `uv run freeproxy-verify --session <id>`.
-Для GLM это обычно не помогает: HITL не выдаёт `captcha_verify_param`,
-поэтому надёжнее выбрать другого провайдера. Если у alias есть следующий
-живой провайдер, шлюз может уйти в fallback, и ошибка GLM не дойдёт до
-клиента.
+- Через шлюз при `FP_VERIFICATION_MODE=hybrid`/`async` это `503 auth_required`
+  или `503 captcha_required` с `error.verification` (`reason`/`action`).
+- Если `error.verification.id` не пустой: `uv run freeproxy-verify --list` и
+  `uv run freeproxy-verify --session <id>`.
+- Для GLM это обычно не помогает: HITL не выдаёт `captcha_verify_param`.
+- Если у alias есть следующий живой провайдер, шлюз может уйти в fallback.
 
 ## Куда дальше
 
-- [troubleshooting.md](troubleshooting.md) — разбор ошибок, порт, ключи,
-  лимиты, Windows и Linux.
-- [providers.md](providers.md) — как устроены GLM, Qwen, DeepSeek, GigaChat и
-  Arena, какие модели и ограничения у каждого.
-- [auth.md](auth.md) — вход в браузере, обновление токенов, очистка и
-  шифрованный перенос авторизации.
-- [opencode.md](opencode.md) — подробная настройка OpenCode, модели и
-  переменные окружения.
-- [../README.md](../README.md) — полный список возможностей и команд.
+- [troubleshooting.md](troubleshooting.md) — ошибки, порт, лимиты, Windows/Linux.
+- [providers.md](providers.md) — провайдеры, модели, ограничения.
+- [auth.md](auth.md) — вход, обновление токенов, очистка, перенос.
+- [opencode.md](opencode.md) — подробная настройка OpenCode.
+- [../README.md](../README.md) — все возможности и команды.
+
+## Проверь себя
+
+| Проверка | Признак успеха |
+|---|---|
+| Терминал в папке проекта | `Get-Location`/`pwd` показывает `freeProxyOpenAiCompatibility` |
+| uv установлен | `uv --version` печатает версию |
+| Шлюз запущен | окно с `Uvicorn running on http://127.0.0.1:8080` не закрыто |
+| `/health` | `"status":"ok"` |
+| Ключ работает | `/v1/models` вернул непустой `data` |
+| Первое сообщение | в ответе есть `choices[0].message.content` |
