@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build portable (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: uv run ruff check .
+
+      - name: Format check
+        if: runner.os == 'Linux'
+        run: uv run ruff format --check .
+
+      - name: Tests
+        run: uv run pytest -q
+
+      - name: Build core and browser archives
+        run: uv run python packaging/build_portable.py
+
+      - name: Smoke-test the core archive (no admin rights)
+        if: runner.os == 'Linux'
+        run: uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
+
+      - name: Smoke-test the core archive (no admin rights)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem dist/portable/*-core.zip | Select-Object -First 1
+          uv run python packaging/smoke_portable.py $archive.FullName
+
+      - name: Generate per-archive SBOMs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          for archive in dist/portable/*.tar.gz; do
+            uv run python packaging/make_sbom.py "$archive"
+          done
+
+      - name: Generate per-archive SBOMs (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/portable/*.zip | ForEach-Object {
+            uv run python packaging/make_sbom.py $_.FullName
+          }
+
+      - name: Upload portable archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-${{ matrix.platform }}
+          path: |
+            dist/portable/*.zip
+            dist/portable/*.tar.gz
+            dist/portable/*.cdx.json
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download portable archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: portable-*
+          merge-multiple: true
+          path: release
+
+      - name: Generate SHA256 checksums
+        run: python3 packaging/make_checksums.py release
+
+      - name: Attest the release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          files: release/*
+          generate_release_notes: true
+          body: |
+            Portable FreeProxyAPI builds for Windows and Linux.
+
+            **No administrator or sudo rights are required.** Download the
+            archive for your platform, extract it, verify `SHA256SUMS`, then run
+            the launcher:
+
+            | Platform | Core | Browser (Chromium bundled) |
+            | --- | --- | --- |
+            | Windows | `*-windows-*-core.zip` | `*-windows-*-browser.zip` |
+            | Linux | `*-linux-*-core.tar.gz` | `*-linux-*-browser.tar.gz` |
+
+            Windows: run `freeproxy-up.cmd` (data goes to
+            `%LOCALAPPDATA%\FreeProxyAPI`). Linux: run `./freeproxy-up` (data
+            goes to `$XDG_DATA_HOME/freeproxy`), optionally followed by
+            `./install-systemd.sh` for a `systemd --user` unit.
+
+            Each archive has a matching CycloneDX SBOM inventorying its
+            hash-locked Python dependencies and bundled files. Verify downloads
+            with `sha256sum -c SHA256SUMS` or the PowerShell
+            `Get-FileHash -Algorithm SHA256` command. The archive contains no API keys or provider
+            tokens; `secrets/` is created on first run.

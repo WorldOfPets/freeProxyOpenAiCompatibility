@@ -1119,11 +1119,18 @@ def test_demo_launchers_are_thin_wrappers() -> None:
 
 
 def _bash_for_tests() -> str | None:
+    # Prefer Git Bash on Windows.  C:\Windows\System32\bash.exe is WSL, which
+    # cannot run a script from a Windows temporary directory by its C:\ path.
+    for candidate in (
+        Path(r"C:\Program Files\Git\bin\bash.exe"),
+        Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
     found = shutil.which("bash")
-    if found:
-        return found
-    fallback = Path(r"C:\Program Files\Git\bin\bash.exe")
-    return str(fallback) if fallback.is_file() else None
+    if found and "system32" in found.lower():
+        return None
+    return found
 
 
 def _run_shell_wrapper(tmp_path: Path, *, with_backup: bool) -> subprocess.CompletedProcess[str]:
@@ -1140,7 +1147,7 @@ def _run_shell_wrapper(tmp_path: Path, *, with_backup: bool) -> subprocess.Compl
     env = dict(os.environ)
     env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
     return subprocess.run(
-        [bash, str(tmp_path / "start-demo.sh")],
+        [bash, (tmp_path / "start-demo.sh").as_posix()],
         cwd=tmp_path,
         env=env,
         capture_output=True,

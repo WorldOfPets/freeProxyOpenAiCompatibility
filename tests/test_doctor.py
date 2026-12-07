@@ -10,6 +10,8 @@ import pytest
 from freeproxy import doctor
 from freeproxy.doctor import ERROR, OK, WARN, main, run_checks, summarize
 
+from ._platform import requires_posix
+
 KEY = "client-key-0123456789abcdef"
 ADMIN = "admin-key-0123456789abcdefgh"
 
@@ -208,6 +210,38 @@ def test_clean_setup_exits_zero_without_errors(tmp_path: Path) -> None:
     assert not [item for item in findings if item.check == "gateway"]
 
 
+def test_windows_env_acl_finding_warns_for_unexpected_principals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        doctor,
+        "_windows_acl_issues",
+        lambda _path: (["S-1-1-0"], None),
+    )
+
+    finding = doctor._windows_env_acl_finding(tmp_path / ".env")
+
+    assert finding.level == WARN
+    assert "S-1-1-0" in finding.message
+    assert "Restrict the file" in (finding.hint or "")
+
+
+def test_windows_env_acl_finding_warns_when_acl_cannot_be_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        doctor,
+        "_windows_acl_issues",
+        lambda _path: (None, "PowerShell unavailable"),
+    )
+
+    finding = doctor._windows_env_acl_finding(tmp_path / ".env")
+
+    assert finding.level == WARN
+    assert "Cannot verify the Windows ACL" in finding.message
+
+
+@requires_posix
 def test_env_permissions_warn(tmp_path: Path) -> None:
     env_path = _setup(tmp_path)
     env_path.chmod(0o644)
@@ -908,6 +942,7 @@ def test_non_utf8_env_file_is_graceful(
     getattr(os, "geteuid", lambda: 1)() == 0,
     reason="root can read files with mode 000",
 )
+@requires_posix
 def test_unreadable_env_file_is_graceful(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

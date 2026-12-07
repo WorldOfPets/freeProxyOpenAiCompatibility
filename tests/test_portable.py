@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import zipfile
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected"),
+    [
+        (r"\\?\C:\Users\runner\file", r"c:/users/runner/file"),
+        (r"\\?\UNC\server\share\file", r"\\server\share\file"),
+    ],
+)
+def test_windows_symlink_target_key_normalizes_extended_paths(actual: str, expected: str) -> None:
+    from tests._platform import _link_target_key
+
+    assert _link_target_key(actual, windows=True) == _link_target_key(expected, windows=True)
+
+
+def test_windows_symlink_target_key_does_not_resolve_parent_components() -> None:
+    from tests._platform import _link_target_key
+
+    assert _link_target_key(r"\\?\C:\root\..\outside", windows=True) != (
+        _link_target_key(r"C:\outside", windows=True)
+    )
+
+
+def test_posix_symlink_target_key_preserves_literal_target() -> None:
+    from tests._platform import _link_target_key
+
+    target = "/tmp/root/../outside"
+    assert _link_target_key(target, windows=False) == target
+
+
+def _load_packaging_module(name: str, filename: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, ROOT / "packaging" / filename)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load packaging/{filename}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _minimal_bom() -> dict[str, Any]:
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "component": {
+                "type": "library",
+                "bom-ref": "freeproxyapi-1@0.1.0",
+                "name": "freeproxyapi",
+                "version": "0.1.0",
+            }
+        },
+        "components": [],
+        "dependencies": [{"ref": "freeproxyapi-1@0.1.0", "dependsOn": []}],
+    }
+
+
+def _archive_payload() -> dict[str, bytes]:
+    wheel_name = "freeproxyapi-0.1.0-py3-none-any.whl"
+    wheel = b"unit-test wheel bytes"
+    wheel_hash = hashlib.sha256(wheel).hexdigest()
+    return {
+        "uv.exe": b"pinned uv executable",
+        "uv-version.txt": b"0.13.6\n",
+        "requirements.txt": (f"./{wheel_name} \\\n    --hash=sha256:{wheel_hash}\n").encode(),
+        wheel_name: wheel,
+        "config/providers.json": b'{"providers":[]}\n',
+        "ms-playwright/chromium-1255/chrome.exe": b"chromium executable bytes",
+    }
+
+
+@pytest.mark.parametrize("archive_kind", ["zip", "tar.gz"])
+def test_sbom_inventories_exact_archive_files(tmp_path: Path, archive_kind: str) -> None:
+    make_sbom = _load_packaging_module("portable_make_sbom", "make_sbom.py").make_sbom
+    extension = "zip" if archive_kind == "zip" else "tar.gz"
+    archive = tmp_path / f"freeproxyapi-0.1.0-windows-x64-browser.{extension}"
+    payload = _archive_payload()
+    if archive_kind == "zip":
+        with zipfile.ZipFile(archive, "w") as bundle:
+            for name, content in payload.items():
+                bundle.writestr(name, content)
+    else:
+        with tarfile.open(archive, "w:gz") as bundle:
+            for name, content in payload.items():
+                item = tarfile.TarInfo(name)
+                item.size = len(content)
+                bundle.addfile(item, io.BytesIO(content))
+
+    sbom_path = make_sbom(archive, base_bom=_minimal_bom())
+    bom = json.loads(sbom_path.read_text(encoding="utf-8"))
+    assert bom["bomFormat"] == "CycloneDX"
+    assert bom["specVersion"] == "1.5"
+    root_component = bom["metadata"]["component"]
+    wheel_name = "freeproxyapi-0.1.0-py3-none-any.whl"
+    assert {
+        "alg": "SHA-256",
+        "content": hashlib.sha256(payload[wheel_name]).hexdigest(),
+    } in root_component["hashes"]
+
+    components = {component["name"]: component for component in bom["components"]}
+    assert components["uv"]["version"] == "0.13.6"
+    assert components["uv"]["hashes"][0]["content"] == hashlib.sha256(payload["uv.exe"]).hexdigest()
+    assert "ms-playwright/chromium-1255/chrome.exe" in components
+    assert "config/providers.json" in components
+    assert "requirements.txt" in components
+    assert all(component.get("hashes") for component in components.values())
+    assert bom["metadata"]["properties"][0]["value"] == archive.name
+
+
+def test_sbom_rejects_archive_without_hash_pinned_wheel(tmp_path: Path) -> None:
+    make_sbom = _load_packaging_module("portable_make_sbom", "make_sbom.py").make_sbom
+    archive = tmp_path / "freeproxyapi-0.1.0-windows-x64-core.zip"
+    payload = _archive_payload()
+    payload["requirements.txt"] = b"./freeproxyapi-0.1.0-py3-none-any.whl\n"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        for name, content in payload.items():
+            bundle.writestr(name, content)
+
+    with pytest.raises(SystemExit, match="does not pin"):
+        make_sbom(archive, base_bom=_minimal_bom())
+
+
+def test_smoke_tar_extraction_rejects_path_traversal(tmp_path: Path) -> None:
+    smoke = _load_packaging_module("portable_smoke", "smoke_portable.py")
+    archive = tmp_path / "malicious.tar.gz"
+    destination = tmp_path / "extract"
+    outside = tmp_path / "escape.txt"
+    content = b"must not be written"
+    with tarfile.open(archive, "w:gz") as bundle:
+        member = tarfile.TarInfo("../escape.txt")
+        member.size = len(content)
+        bundle.addfile(member, io.BytesIO(content))
+
+    with pytest.raises(tarfile.FilterError):
+        smoke._extract(archive, destination)
+    assert not outside.exists()
+
+
+def test_smoke_zip_extraction_rejects_path_traversal(tmp_path: Path) -> None:
+    smoke = _load_packaging_module("portable_smoke", "smoke_portable.py")
+    archive = tmp_path / "malicious.zip"
+    destination = tmp_path / "extract"
+    outside = tmp_path / "escape.txt"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("../escape.txt", "must not be written")
+
+    with pytest.raises(ValueError, match="escapes"):
+        smoke._extract(archive, destination)
+    assert not outside.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="systemd installer is POSIX-only")
+def test_systemd_installer_escapes_values_by_directive(tmp_path: Path) -> None:
+    archive = tmp_path / 'bundle $ percent% amp& pipe| slash\\ quote"'
+    config = tmp_path / "xdg config"
+    fake_bin = tmp_path / "bin"
+    archive.mkdir()
+    fake_bin.mkdir()
+    config.mkdir()
+    launcher = archive / "freeproxy"
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    shutil.copy2(ROOT / "packaging/portable/install-systemd.sh", archive)
+    systemd_dir = archive / "systemd"
+    systemd_dir.mkdir()
+    shutil.copy2(ROOT / "packaging/portable/freeproxy.service", systemd_dir)
+    installer = archive / "install-systemd.sh"
+    installer.chmod(0o755)
+    fake_systemctl = fake_bin / "systemctl"
+    fake_systemctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_systemctl.chmod(0o755)
+
+    fp_home = str(tmp_path / 'data $ percent% amp& pipe| slash\\ quote"')
+    environment = dict(os.environ)
+    environment["FP_HOME"] = fp_home
+    environment["XDG_CONFIG_HOME"] = str(config)
+    environment["PATH"] = str(fake_bin) + os.pathsep + environment.get("PATH", "")
+    subprocess.run([str(installer)], cwd=archive, env=environment, check=True)
+
+    unit = (config / "systemd/user/freeproxy.service").read_text(encoding="utf-8")
+
+    def unit_escape(value: str) -> str:
+        return value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+    assert f'Environment="FP_HOME={unit_escape(fp_home)}"' in unit
+    assert f'ReadWritePaths="{unit_escape(fp_home)}"' in unit
+    assert f'Environment="FP_LAUNCHER={unit_escape(str(launcher))}"' in unit
+    assert """ExecStart=/bin/sh -c 'exec "$$FP_LAUNCHER"'""" in unit
+    assert "$$" not in unit.split("Environment=", 1)[1].splitlines()[0]
+    assert "$$" not in unit.split("ReadWritePaths=", 1)[1].splitlines()[0]
+    analyzer = shutil.which("systemd-analyze")
+    if analyzer:
+        subprocess.run(
+            [analyzer, "verify", str(config / "systemd/user/freeproxy.service")],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL integration test")
+def test_windows_acl_normalizes_preexisting_protected_children(
+    tmp_path: Path,
+) -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    home = tmp_path / "private-home"
+    secrets = home / "secrets"
+    nested = secrets / "legacy"
+    nested.mkdir(parents=True)
+    env_file = home / ".env"
+    token_file = nested / "tokens.json"
+    env_file.write_text("FP_API_KEYS=keep-this\n", encoding="utf-8")
+    token_file.write_text('{"token":"keep-this"}\n', encoding="utf-8")
+
+    everyone = "*S-1-1-0"
+    subprocess.run(
+        ["icacls.exe", str(home), "/grant", f"{everyone}:(OI)(CI)F", "/T", "/C"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["icacls.exe", str(env_file), "/inheritance:r", "/grant", f"{everyone}:F"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["icacls.exe", str(token_file), "/inheritance:r", "/grant", f"{everyone}:F"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    acl_command = [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(acl_script),
+        "-Path",
+        str(home),
+    ]
+    # First invocation recursively repairs ACLs; the second validates the
+    # trusted-marker fast path without relying on the PowerShell Get-Acl module.
+    for _ in range(2):
+        subprocess.run(
+            acl_command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    check_acl = r"""
+$ErrorActionPreference = 'Stop'
+$blocked = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')
+$root = $env:FP_ACL_TEST_ROOT
+$paths = @($root, (Join-Path $root '.env'), (Join-Path $root 'secrets'),
+           (Join-Path $root 'secrets/legacy'),
+           (Join-Path $root 'secrets/legacy/tokens.json'))
+foreach ($path in $paths) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.PSIsContainer) {
+        $acl = [System.IO.Directory]::GetAccessControl($path)
+    } else {
+        $acl = [System.IO.File]::GetAccessControl($path)
+    }
+    $rules = $acl.GetAccessRules(
+        $true,
+        $true,
+        [Security.Principal.SecurityIdentifier]
+    )
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Value
+        if ($sid -in $blocked) { throw "public ACL remains on $path ($sid)" }
+    }
+}
+"""
+    environment = dict(os.environ)
+    environment["FP_ACL_TEST_ROOT"] = str(home)
+    subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", check_acl],
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert env_file.read_text(encoding="utf-8") == "FP_API_KEYS=keep-this\n"
+    assert token_file.read_text(encoding="utf-8") == '{"token":"keep-this"}\n'
+    assert (home / ".freeproxy-acl-v1").is_file()

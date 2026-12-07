@@ -7,6 +7,8 @@ import pytest
 
 from freeproxy import logs
 
+from ._platform import requires_posix
+
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -170,6 +172,7 @@ def test_follow_reads_rewritten_shorter_file_from_start(
     assert capsys.readouterr().out == "line 1\nline 2\nline 3\nshort\n"
 
 
+@requires_posix
 def test_follow_reopens_rotated_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

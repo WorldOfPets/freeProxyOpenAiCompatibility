@@ -9,11 +9,14 @@ import pytest
 
 from freeproxy import down, state
 
+from ._platform import requires_posix
+
 PID = 900001
 OTHER_PID = 900002
 GATEWAY_CMDLINE = b"/usr/bin/python3\0-m\0freeproxy\0"
 UVICORN_CMDLINE = b"/usr/bin/python3\0-m\0uvicorn\0freeproxy.main:app\0"
 FOREIGN_CMDLINE = b"/usr/bin/python3\0-m\0http.server\0"
+MISLEADING_CMDLINE = b"/usr/bin/python3\0-m\0http.server\0--directory\0/tmp/freeproxy\0"
 
 
 @pytest.fixture(autouse=True)
@@ -177,7 +180,7 @@ def test_live_gateway_is_terminated_and_pid_file_removed(
     assert code == 0
     assert recorded == [(PID, signal.SIGTERM)]
     assert not pid_file.exists()
-    assert f"Stopped gateway PID {PID} (SIGTERM)" in capsys.readouterr().out
+    assert f"Stopped gateway PID {PID} ({down._TERM_LABEL})" in capsys.readouterr().out
 
 
 def test_foreign_process_is_refused_without_signal(
@@ -199,7 +202,112 @@ def test_foreign_process_is_refused_without_signal(
     assert pid_file.read_text(encoding="utf-8") == f"{PID}\n"
     error = capsys.readouterr().err
     assert "refusing" in error
-    assert "freeproxy/uvicorn" in error
+    assert "console-script" in error
+
+
+def test_process_with_freeproxy_in_an_unrelated_argument_is_not_a_gateway(
+    tmp_path: Path,
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_pid(isolated_state, f"{PID}\n")
+    proc_root = _fake_proc(tmp_path, PID, MISLEADING_CMDLINE)
+    monkeypatch.setattr(state, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(down, "PROC_ROOT", proc_root)
+    _no_signal(monkeypatch)
+
+    assert down.main([]) == 1
+
+
+def test_module_name_after_python_code_is_not_a_gateway() -> None:
+    assert not down._looks_like_gateway(
+        ["/usr/bin/python3", "-c", "print('not a gateway')", "-m", "freeproxy"]
+    )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["/venv/bin/python", "/venv/bin/freeproxy"],
+        [r"C:\venv\Scripts\freeproxy.exe"],
+        [r"C:\venv\Scripts\python.exe", r"C:\venv\Scripts\freeproxy.exe"],
+    ],
+)
+def test_console_script_command_lines_are_gateways(argv: list[str]) -> None:
+    assert down._looks_like_gateway(argv)
+
+
+def test_unrelated_console_script_is_not_a_gateway() -> None:
+    assert not down._looks_like_gateway(["/venv/bin/python", "/tmp/freeproxy-helper"])
+
+
+def test_windows_listener_parser_ignores_localized_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    completed = type(
+        "Completed",
+        (),
+        {
+            "stdout": (
+                "  TCP 127.0.0.1:8080 192.0.2.1:443 ESTABLISHED 111\n"
+                "  TCP 0.0.0.0:8080 0.0.0.0:0 ABHÖREN 222\n"
+                "  TCP [::]:8080 [::]:0 ÉCOUTE 333\n"
+            )
+        },
+    )()
+    monkeypatch.setattr(down.subprocess, "run", lambda *_args, **_kwargs: completed)
+
+    assert down._listener_pid_windows(8080) == 222
+
+
+def test_windows_stop_uses_distinct_graceful_and_force_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    returncodes = iter((1, 0))
+
+    def run(command: list[str], **_kwargs: object):
+        calls.append(command)
+        return type("Completed", (), {"returncode": next(returncodes)})()
+
+    waits = iter((False, True))
+    monkeypatch.setattr(down.sys, "platform", "win32")
+    monkeypatch.setattr(down, "_exited", lambda _pid: False)
+    monkeypatch.setattr(down, "_wait_for_exit", lambda _pid, _timeout: next(waits))
+    monkeypatch.setattr(down.subprocess, "run", run)
+
+    assert down._stop(PID) == (True, down._KILL_LABEL)
+    assert calls == [
+        ["taskkill", "/PID", str(PID)],
+        ["taskkill", "/PID", str(PID), "/F"],
+    ]
+
+
+def test_windows_force_stop_failure_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(down.sys, "platform", "win32")
+    monkeypatch.setattr(down, "_exited", lambda _pid: False)
+    monkeypatch.setattr(
+        down.subprocess,
+        "run",
+        lambda *_args, **_kwargs: type("Completed", (), {"returncode": 1})(),
+    )
+
+    with pytest.raises(down.DownError, match="cannot force-stop"):
+        down._send_signal(PID, down._KILL_SIGNAL)
+
+
+def test_windows_stop_ignores_a_process_that_already_exited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(down.sys, "platform", "win32")
+    monkeypatch.setattr(down, "_exited", lambda _pid: True)
+    monkeypatch.setattr(
+        down.subprocess,
+        "run",
+        lambda *_args, **_kwargs: type("Completed", (), {"returncode": 1})(),
+    )
+
+    down._send_signal(PID, down._TERM_SIGNAL)
 
 
 def test_unverifiable_process_is_refused(
@@ -220,6 +328,7 @@ def test_unverifiable_process_is_refused(
     assert "refusing" in capsys.readouterr().err
 
 
+@requires_posix
 def test_sigkill_is_used_when_sigterm_is_ignored(
     tmp_path: Path,
     isolated_state: Path,
@@ -336,7 +445,11 @@ def test_force_without_listener_pid_prints_manual_hint(
     assert code == 1
     error = capsys.readouterr().err
     assert "could not be determined" in error
-    assert "lsof" in error
+    if os.name == "nt":
+        assert "netstat" in error
+        assert "taskkill" in error
+    else:
+        assert "lsof" in error
 
 
 def test_force_without_health_reports_not_running(
@@ -436,6 +549,7 @@ def test_listener_inodes_keeps_only_listening_entries_for_port(tmp_path: Path) -
     assert down._listener_inodes(8080, root) == {"111", "444"}
 
 
+@requires_posix
 def test_listener_pid_finds_socket_owner(tmp_path: Path) -> None:
     root = tmp_path / "proc"
     _fake_proc_net(
@@ -448,6 +562,7 @@ def test_listener_pid_finds_socket_owner(tmp_path: Path) -> None:
     assert down._listener_pid(8080, root) == PID
 
 
+@requires_posix
 def test_listener_pid_returns_none_without_match(tmp_path: Path) -> None:
     root = tmp_path / "proc"
 
@@ -459,6 +574,7 @@ def test_listener_pid_returns_none_without_match(tmp_path: Path) -> None:
     assert down._listener_pid(8080, root) is None
 
 
+@requires_posix
 def test_send_signal_reports_permission_error(monkeypatch: pytest.MonkeyPatch) -> None:
     def deny(_pid: int, _sig: int) -> None:
         raise PermissionError
@@ -472,6 +588,7 @@ def test_send_signal_reports_permission_error(monkeypatch: pytest.MonkeyPatch) -
     assert "owns" in (info.value.hint or "")
 
 
+@requires_posix
 def test_send_signal_ignores_vanished_process(monkeypatch: pytest.MonkeyPatch) -> None:
     def gone(_pid: int, _sig: int) -> None:
         raise ProcessLookupError

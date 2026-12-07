@@ -244,6 +244,10 @@ def _write_backup(target: Path) -> Path:
     The source is opened with ``O_NOFOLLOW`` and must be a regular file; bytes
     are streamed in chunks so a large config is never fully buffered.
     """
+    # ``O_NOFOLLOW`` does not exist on Windows, so check the entry explicitly
+    # to keep the no-follow guarantee on every platform.
+    if target.is_symlink():
+        raise OSError(errno.ELOOP, "source is a symlink", str(target))
     source = os.open(target, os.O_RDONLY | _NOFOLLOW)
     try:
         info = os.fstat(source)

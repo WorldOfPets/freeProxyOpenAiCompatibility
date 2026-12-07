@@ -6,6 +6,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
+from .. import paths
 from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path_layers
 
 _PROVIDERS = ("deepseek", "qwen", "glm", "arena")
@@ -25,7 +26,7 @@ def is_secrets_root(path: Path) -> bool:
 
 def _dotenv_values() -> dict[str, str]:
     values: dict[str, str] = {}
-    env_path = Path(".env")
+    env_path = paths.env_file()
     if env_path.is_file():
         for key, value in dotenv_values(env_path).items():
             if value is not None:
@@ -135,14 +136,19 @@ class AuthPaths:
         dotenv = _dotenv_values()
         env = {**dotenv, **os.environ}
         store_path = (
-            resolve_auth_store_path_layers(dotenv, os.environ)
+            resolve_auth_store_path_layers(
+                dotenv,
+                os.environ,
+                default=paths.auth_store_path(env),
+            )
             if store is None
             else _explicit_store_path(store)
         )
         return cls(
             store=store_path,
             browser_dir=_explicit_path(
-                browser_dir, _path_from_env(env, "FP_AUTH_BROWSER_DIR", Path("secrets/browser"))
+                browser_dir,
+                _path_from_env(env, "FP_AUTH_BROWSER_DIR", paths.auth_browser_dir(env)),
             ),
             deepseek_repo=_explicit_path(
                 deepseek_repo,

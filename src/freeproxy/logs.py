@@ -1,8 +1,9 @@
 """Show the gateway log written by ``freeproxy-up``.
 
 The default file is ``gateway.log`` in the shared state directory
-(``$XDG_STATE_HOME/freeproxy``, ``~/.local/state/freeproxy`` by default).
-``--path`` overrides it; ``--follow`` behaves like ``tail -f`` until Ctrl+C.
+(``$XDG_STATE_HOME/freeproxy`` on Linux, ``%LOCALAPPDATA%\\FreeProxyAPI\\state``
+on Windows, ``$FP_HOME/state`` in a portable install).  ``--path`` overrides
+it; ``--follow`` behaves like ``tail -f`` until Ctrl+C.
 
 The log is operational output (startup banners, request IDs, tracebacks); the
 gateway does not log API keys, so the lines are printed unchanged.

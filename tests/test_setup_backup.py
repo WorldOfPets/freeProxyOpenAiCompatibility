@@ -9,6 +9,7 @@ import pytest
 from freeproxy.setup import backup as backup_module
 from freeproxy.setup.agents.base import SetupContext, apply_overwrite, commit_write
 from freeproxy.setup.backup import atomic_write, backup_file
+from tests._platform import assert_symlink_target
 
 _NOW = "20240102-030405"
 
@@ -53,7 +54,7 @@ def test_backup_file_symlink_stores_link_not_target_contents(tmp_path: Path) -> 
 
     assert backup is not None
     assert backup.is_symlink()
-    assert os.readlink(backup) == str(target)
+    assert_symlink_target(backup, target)
     # The target is untouched and the backup is a link, not a copy of its data.
     assert target.read_text(encoding="utf-8") == "target contents\n"
     assert backup.read_text(encoding="utf-8") == "target contents\n"
@@ -70,7 +71,7 @@ def test_backup_file_dangling_symlink_preserves_link_without_creating_target(
 
     assert backup is not None
     assert backup.is_symlink()
-    assert os.readlink(backup) == str(missing_target)
+    assert_symlink_target(backup, missing_target)
     assert not missing_target.exists()
 
 
@@ -90,7 +91,7 @@ def test_backup_file_skips_dangling_bak_symlink_and_never_writes_its_target(
     assert backup.read_text(encoding="utf-8") == "user config\n"
     # The pre-existing dangling .bak-* link was neither followed nor written.
     assert occupied.is_symlink()
-    assert os.readlink(occupied) == str(outside)
+    assert_symlink_target(occupied, outside)
     assert not outside.exists()
 
 
@@ -159,7 +160,7 @@ def test_apply_overwrite_refuses_dangling_symlink_without_force(tmp_path: Path) 
     assert result.action == "refused"
     assert result.error == "exists"
     assert link.is_symlink()
-    assert os.readlink(link) == str(missing_target)
+    assert_symlink_target(link, missing_target)
     assert not missing_target.exists()
 
 
@@ -175,7 +176,7 @@ def test_apply_overwrite_force_backs_up_link_and_replaces_without_target_write(
     assert result.action == "updated"
     assert result.backup is not None
     assert result.backup.is_symlink()
-    assert os.readlink(result.backup) == str(missing_target)
+    assert_symlink_target(result.backup, missing_target)
     assert not link.is_symlink()
     assert link.read_text(encoding="utf-8") == "new config\n"
     assert not missing_target.exists()
@@ -190,6 +191,6 @@ def test_commit_write_backs_up_dangling_symlink_as_link(tmp_path: Path) -> None:
 
     assert result.backup is not None
     assert result.backup.is_symlink()
-    assert os.readlink(result.backup) == str(missing_target)
+    assert_symlink_target(result.backup, missing_target)
     assert not missing_target.exists()
     assert link.read_text(encoding="utf-8") == "new config\n"

@@ -23,6 +23,8 @@ from freeproxy.ca import (
 from freeproxy.setup import backup as backup_module
 from tests.test_doctor import TEST_CA_PEM
 
+from ._platform import assert_mode, assert_symlink_target, requires_posix
+
 ROOT_PEM = TEST_CA_PEM.encode()
 # A distinct trailing marker keeps root/sub order observable without a second
 # certificate; OpenSSL ignores text outside the PEM block.
@@ -78,7 +80,7 @@ def test_install_writes_three_files_and_prints_bundle_line(
     for name in (ROOT_NAME, SUB_NAME, BUNDLE_NAME):
         path = target / name
         assert path.is_file()
-        assert _mode(path) == 0o600
+        assert_mode(path, 0o600)
     bundle = target / BUNDLE_NAME
     ssl.create_default_context(cafile=str(bundle))
     assert bundle.read_bytes() == ROOT_PEM.strip() + b"\n" + SUB_PEM.strip() + b"\n"
@@ -803,6 +805,7 @@ def test_remove_path_wins_over_dotenv(
     assert local.is_file()
 
 
+@requires_posix
 def test_remove_symlink_removes_link_not_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -818,6 +821,7 @@ def test_remove_symlink_removes_link_not_target(
     assert target.is_file()
 
 
+@requires_posix
 def test_remove_refuses_symlink_to_credential_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -898,7 +902,7 @@ def test_install_refuses_dangling_symlink_without_force(tmp_path: Path) -> None:
         install(target, client_factory=_factory_for(_pem_handler()))
 
     assert link.is_symlink()
-    assert os.readlink(link) == str(outside)
+    assert_symlink_target(link, outside)
     assert not outside.exists()
     assert not (target / ROOT_NAME).exists()
     assert not (target / SUB_NAME).exists()
@@ -918,7 +922,7 @@ def test_install_force_backs_up_dangling_symlink_as_link(tmp_path: Path) -> None
     backups = list(target.glob(f"{BUNDLE_NAME}.bak-*"))
     assert len(backups) == 1
     assert backups[0].is_symlink()
-    assert os.readlink(backups[0]) == str(outside)
+    assert_symlink_target(backups[0], outside)
     assert not outside.exists()
     assert result.backups == [(link, backups[0])]
     assert (target / ROOT_NAME).is_file()
@@ -938,7 +942,7 @@ def test_install_force_backs_up_valid_symlink_as_link_not_contents(tmp_path: Pat
     backups = list(target.glob(f"{BUNDLE_NAME}.bak-*"))
     assert len(backups) == 1
     assert backups[0].is_symlink()
-    assert os.readlink(backups[0]) == str(outside)
+    assert_symlink_target(backups[0], outside)
     assert outside.read_text(encoding="utf-8") == "outside sentinel\n"
     assert link.is_file() and not link.is_symlink()
 
@@ -958,7 +962,7 @@ def test_install_force_skips_dangling_bak_symlink(
     install(target, force=True, client_factory=_factory_for(_pem_handler()))
 
     assert occupied.is_symlink()
-    assert os.readlink(occupied) == str(outside)
+    assert_symlink_target(occupied, outside)
     assert not outside.exists()
     fresh = target / f"{BUNDLE_NAME}.bak-{stamp}-1"
     assert fresh.is_file() and not fresh.is_symlink()

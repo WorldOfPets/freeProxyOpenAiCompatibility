@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import socket
-import stat
 import subprocess
 from collections.abc import Callable
 from datetime import datetime
@@ -17,6 +16,13 @@ from freeproxy import up
 from freeproxy.config import Settings
 from freeproxy.doctor import ERROR, WARN, Finding
 from tests.test_doctor import TEST_CA_PEM
+
+from ._platform import (
+    assert_mode,
+    assert_private_mode,
+    assert_symlink_target,
+    requires_posix,
+)
 
 KEY = "client-key-0123456789abcdef"
 ADMIN_KEY = "admin-key-0123456789abcdef"
@@ -183,7 +189,7 @@ def test_creates_env_with_private_mode_and_keys(
     assert code == 0
     env_file = tmp_path / ".env"
     assert env_file.is_file()
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
     values = dict(
         line.split("=", 1)
         for line in env_file.read_text(encoding="utf-8").splitlines()
@@ -358,8 +364,7 @@ def test_existing_env_with_placeholder_key_is_repaired(tmp_path: Path) -> None:
     backups = list(tmp_path.glob(".env.bak-*"))
     assert len(backups) == 1
     assert backups[0].read_text(encoding="utf-8") == before
-    if os.name == "posix":
-        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
 
 
 def test_existing_env_empty_key_is_repaired(tmp_path: Path) -> None:
@@ -488,6 +493,7 @@ def test_up_repairs_placeholder_key_before_start(
     assert "missing or public keys replaced" in capsys.readouterr().out
 
 
+@requires_posix
 def test_existing_env_permissions_are_tightened(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -502,7 +508,7 @@ def test_existing_env_permissions_are_tightened(
     code = up.main(["--no-opencode"])
 
     assert code == 0
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
     assert "Tightened permissions" in capsys.readouterr().out
 
 
@@ -516,7 +522,7 @@ def test_existing_env_permissions_untouched_in_dry_run(
     code = up.main(["--dry-run"])
 
     assert code == 0
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o644
+    assert_mode(env_file, 0o644)
     assert "Tightened permissions" not in capsys.readouterr().out
 
 
@@ -536,8 +542,8 @@ def test_force_env_backs_up_and_regenerates(
     assert len(backups) == 1
     assert backups[0].read_text(encoding="utf-8") == before
     assert f"FP_API_KEYS={KEY}" in backups[0].read_text(encoding="utf-8")
-    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(backups[0])
+    assert_private_mode(env_file)
     assert f"FP_API_KEYS={KEY}" not in env_file.read_text(encoding="utf-8")
 
 
@@ -581,9 +587,27 @@ def test_missing_env_example_uses_fallback_template(tmp_path: Path) -> None:
     assert "FreeProxyAPI gateway settings" in content
     assert "FP_HOST=127.0.0.1" in content
     assert "FP_ALLOW_ANONYMOUS=false" in content
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
     assert plan.client_key
     assert plan.client_key in content
+
+
+def test_template_lookup_does_not_read_an_unrelated_parent(tmp_path: Path) -> None:
+    (tmp_path / ".env.example").write_text(
+        "FP_API_KEYS=untrusted-parent-secret\n", encoding="utf-8"
+    )
+    repo = tmp_path / "project"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (repo / ".env.example").write_text("FP_API_KEYS=project-template\n", encoding="utf-8")
+    cwd = repo / "work"
+    cwd.mkdir()
+
+    assert up._template_text(cwd) == "FP_API_KEYS=project-template\n"
+
+    loose = tmp_path / "loose" / "work"
+    loose.mkdir(parents=True)
+    assert up._template_text(loose) == up.FALLBACK_ENV
 
 
 def test_env_example_ships_no_public_client_key() -> None:
@@ -760,7 +784,7 @@ def test_ca_install_records_bundle_path(
 
     assert code == 0
     assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == str(bundle)
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
     output = capsys.readouterr().out
     assert f"GIGA_CA_BUNDLE recorded in {env_file}" in output
     assert KEY not in output
@@ -1377,6 +1401,40 @@ def test_port_is_free_detects_real_loopback_conflict(monkeypatch: pytest.MonkeyP
     assert up._port_is_free("127.0.0.1", port) is True
 
 
+@pytest.mark.parametrize("listener_active", [False, True])
+def test_windows_port_collision_checks_for_live_listener(
+    monkeypatch: pytest.MonkeyPatch, listener_active: bool
+) -> None:
+    monkeypatch.setattr(up, "_port_is_free", _REAL_PORT_IS_FREE)
+
+    class ProbeSocket:
+        def __init__(self, _family: int, _kind: int) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def setsockopt(self, *_args: object) -> None:
+            return None
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def bind(self, _address: tuple[str, int]) -> None:
+            raise OSError(10048, "address already in use")
+
+        def connect_ex(self, _address: tuple[str, int]) -> int:
+            return 0 if listener_active else 10061
+
+    monkeypatch.setattr(up.os, "name", "nt")
+    monkeypatch.setattr(up.socket, "socket", ProbeSocket)
+
+    assert up._port_is_free("127.0.0.1", 8080) is not listener_active
+
+
 # ---------------------------------------------------------------------------
 # Gateway
 
@@ -1430,7 +1488,11 @@ def test_gateway_down_starts_and_verifies(
     args, kwargs = calls[0]
     assert args == [up.sys.executable, "-m", "freeproxy"]
     assert kwargs["cwd"] == str(tmp_path)
-    assert kwargs["start_new_session"] is True
+    if os.name == "nt":
+        assert isinstance(kwargs.get("creationflags"), int)
+        assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        assert kwargs["start_new_session"] is True
     state = tmp_path / "state"
     assert (state / "gateway.log").is_file()
     assert (state / "gateway.pid").read_text(encoding="utf-8") == "4242\n"
@@ -1803,9 +1865,9 @@ def test_symlinked_env_is_refused_without_force_env(tmp_path: Path) -> None:
 
     assert "symlink" in info.value.message.lower()
     assert env_file.is_symlink()
-    assert os.readlink(env_file) == str(outside)
+    assert_symlink_target(env_file, outside)
     assert outside.read_text(encoding="utf-8") == sentinel
-    assert stat.S_IMODE(outside.stat().st_mode) == 0o640
+    assert_mode(outside, 0o640)
     assert not list(tmp_path.glob(".env.bak-*"))
 
 
@@ -1818,7 +1880,7 @@ def test_dangling_env_symlink_is_refused_without_force_env(tmp_path: Path) -> No
         up.ensure_env(tmp_path)
 
     assert env_file.is_symlink()
-    assert os.readlink(env_file) == str(outside)
+    assert_symlink_target(env_file, outside)
     assert not outside.exists()
     assert not list(tmp_path.glob(".env.bak-*"))
 
@@ -1840,13 +1902,13 @@ def test_force_env_symlink_backs_up_link_and_writes_regular_env(tmp_path: Path) 
     content = env_file.read_text(encoding="utf-8")
     assert "outside-secret" not in content
     assert "10.9.9.9" not in content
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(env_file)
     backups = list(tmp_path.glob(".env.bak-*"))
     assert len(backups) == 1
     assert backups[0].is_symlink()
-    assert os.readlink(backups[0]) == str(outside)
+    assert_symlink_target(backups[0], outside)
     assert outside.read_text(encoding="utf-8") == sentinel
-    assert stat.S_IMODE(outside.stat().st_mode) == 0o640
+    assert_mode(outside, 0o640)
 
 
 def test_force_env_dangling_symlink_backs_up_link_without_creating_target(
@@ -1864,7 +1926,7 @@ def test_force_env_dangling_symlink_backs_up_link_without_creating_target(
     backups = list(tmp_path.glob(".env.bak-*"))
     assert len(backups) == 1
     assert backups[0].is_symlink()
-    assert os.readlink(backups[0]) == str(outside)
+    assert_symlink_target(backups[0], outside)
     assert not outside.exists()
 
 
@@ -1882,12 +1944,12 @@ def test_force_env_skips_dangling_bak_symlink(
 
     assert plan.action == "overwrite"
     assert occupied.is_symlink()
-    assert os.readlink(occupied) == str(outside)
+    assert_symlink_target(occupied, outside)
     assert not outside.exists()
     fresh = tmp_path / ".env.bak-20240102-030405-1"
     assert fresh.is_file() and not fresh.is_symlink()
-    assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert_private_mode(fresh)
+    assert_private_mode(env_file)
 
 
 def test_tighten_env_permissions_never_chmods_symlink_target(tmp_path: Path) -> None:
@@ -1898,7 +1960,7 @@ def test_tighten_env_permissions_never_chmods_symlink_target(tmp_path: Path) -> 
     _symlink_or_skip(outside, env_file)
 
     assert up._tighten_env_permissions(env_file) is False
-    assert stat.S_IMODE(outside.stat().st_mode) == 0o644
+    assert_mode(outside, 0o644)
 
 
 def test_write_private_replaces_symlink_without_touching_target(tmp_path: Path) -> None:

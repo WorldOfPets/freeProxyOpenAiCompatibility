@@ -14,6 +14,7 @@ import os
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -26,6 +27,7 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
+from . import paths
 from .auth.store import AuthStoreError, TokenStore
 from .cli_io import json_dumps, make_output_robust
 from .config import (
@@ -192,6 +194,99 @@ def _read_error(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def _windows_acl_issues(path: Path) -> tuple[list[str] | None, str | None]:
+    """Return unexpected ACL SIDs using .NET, without PowerShell Get-Acl."""
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$path = $env:FP_DOCTOR_ACL_PATH
+$item = Get-Item -LiteralPath $path -Force
+if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    [Console]::Out.WriteLine('ERROR:reparse point')
+    exit 3
+}
+if ($item.PSIsContainer) {
+    $acl = [System.IO.Directory]::GetAccessControl($path)
+} else {
+    $acl = [System.IO.File]::GetAccessControl($path)
+}
+$owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+$current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$allowed = @($current, 'S-1-5-18', 'S-1-5-32-544')
+$rules = $acl.GetAccessRules(
+    $true,
+    $true,
+    [System.Security.Principal.SecurityIdentifier]
+)
+$unexpected = @()
+if ($owner -notin $allowed) { $unexpected += $owner }
+$unexpected += @(
+    $rules |
+        ForEach-Object { $_.IdentityReference.Value } |
+        Where-Object { $_ -notin $allowed } |
+        Sort-Object -Unique
+)
+$unexpected = @($unexpected | Sort-Object -Unique)
+if ($unexpected.Count -gt 0) {
+    [Console]::Out.WriteLine('UNSAFE:' + ($unexpected -join ','))
+    exit 2
+}
+[Console]::Out.WriteLine('SAFE')
+"""
+    environment = dict(os.environ)
+    environment["FP_DOCTOR_ACL_PATH"] = str(path)
+    try:
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, _read_error(exc)
+
+    output = completed.stdout.strip()
+    if completed.returncode == 0 and output == "SAFE":
+        return [], None
+    if completed.returncode == 2 and output.startswith("UNSAFE:"):
+        return [sid for sid in output.removeprefix("UNSAFE:").split(",") if sid], None
+    if output == "ERROR:reparse point":
+        return None, "the .env path is a reparse point"
+    return None, f"ACL query exited with status {completed.returncode}"
+
+
+def _windows_env_acl_finding(path: Path) -> Finding:
+    issues, error = _windows_acl_issues(path)
+    if error is not None:
+        return Finding(
+            WARN,
+            "env",
+            f"Cannot verify the Windows ACL for {path} ({error}).",
+            "Use a local NTFS directory and allow the Windows PowerShell ACL check to run.",
+        )
+    if issues:
+        return Finding(
+            WARN,
+            "env",
+            f"Windows ACL for {path} grants access to additional principals: {', '.join(issues)}.",
+            "Restrict the file to its owner, SYSTEM, and Administrators; rerun the portable launcher to repair FP_HOME ACLs.",
+        )
+    return Finding(
+        OK,
+        "env",
+        f"Windows ACL for {path} is limited to its owner, SYSTEM, and Administrators.",
+    )
+
+
 def _dotenv(path: Path) -> tuple[dict[str, str], str | None]:
     if not path.is_file():
         return {}, None
@@ -235,6 +330,9 @@ def _env_findings(cwd: Path, raw: dict[str, str]) -> tuple[list[Finding], Path |
     if local_env.is_file():
         loaded_env = local_env
         findings.append(Finding(OK, "env", f".env loaded from {local_env}."))
+        if os.name == "nt":
+            findings.append(_windows_env_acl_finding(local_env))
+            return findings, loaded_env
         try:
             mode = local_env.stat().st_mode & 0o777
         except OSError:
@@ -1458,7 +1556,7 @@ def _gateway_findings(ctx: _Context) -> list[Finding]:
 
 def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list[Finding]:
     """Run every diagnostic and return findings in presentation order."""
-    base = (cwd if cwd is not None else Path.cwd()).resolve()
+    base = (cwd if cwd is not None else paths.working_dir()).resolve()
     process_env, env_file_values, env_error = _read_sources(base)
     raw = {**env_file_values, **process_env}
 

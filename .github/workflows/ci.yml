@@ -9,22 +9,50 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
 
       - name: Install dependencies
         run: uv sync --locked
 
       - name: Lint
+        if: runner.os == 'Linux'
         run: uv run ruff check .
 
       - name: Format check
+        if: runner.os == 'Linux'
         run: uv run ruff format --check .
 
       - name: Tests
+        if: runner.os == 'Windows'
+        run: uv run pytest -q
+
+      - name: Tests with coverage
+        if: runner.os == 'Linux'
         run: uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=65
+
+      - name: Build portable archives
+        run: uv run python packaging/build_portable.py
+
+      - name: Smoke-test Linux core archive
+        if: runner.os == 'Linux'
+        run: uv run python packaging/smoke_portable.py dist/portable/*-linux-x64-core.tar.gz
+
+      - name: Smoke-test Windows core archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem dist/portable/*-windows-x64-core.zip | Select-Object -First 1
+          uv run python packaging/smoke_portable.py $archive.FullName
