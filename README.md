@@ -1,7 +1,7 @@
 # FreeProxyAPI
 
-Единый OpenAI-совместимый прокси к веб-чатам GLM, Qwen и DeepSeek и к
-GigaChat. Все провайдеры работают **внутри одного Python-процесса**:
+Единый OpenAI-совместимый прокси к веб-чатам GLM, Qwen и DeepSeek, к
+GigaChat и YandexGPT. Все провайдеры работают **внутри одного Python-процесса**:
 
 - **DeepSeek Web** — PoW через `wasmtime`, сессии и SSE; порт
   [FreeDeepseekAPI](https://github.com/ForgetMeAI/FreeDeepseekAPI);
@@ -1262,11 +1262,14 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
   включаемый явно через `FP_GLM_CAPTCHA_SOLVER=1` (неподдерживаемо). Для
   просроченной сессии/captcha используйте `freeproxy-verify`: он открывает
   профиль только после вашего подтверждения.
-- GLM, Qwen, DeepSeek и GigaChat могут менять внутренние API, лимиты и названия
-  моделей. При поломке сначала проверяйте upstream, затем
+- GLM, Qwen, DeepSeek, GigaChat и YandexGPT могут менять внутренние API,
+  лимиты и названия моделей. При поломке сначала проверяйте upstream, затем
   `scripts/check_upstreams.py`.
 - GigaChat — официальный платный API: нужны `GIGA_*` креденшелы и российский
   CA bundle; квоты и биллинг определяет аккаунт GigaChat.
+- YandexGPT — официальный платный API: включённый провайдер требует
+  `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`; квоты и биллинг определяет аккаунт
+  Yandex Cloud.
 - Не публикуйте upstream-порты в интернет. Держите их на loopback.
 - Всегда задавайте `FP_API_KEYS`, если шлюз доступен не только с localhost.
   `FP_ALLOW_ANONYMOUS` действует только при пустом списке ключей.
@@ -1294,7 +1297,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/verification.md](docs/verification.md) — human-in-the-loop captcha/WAF/auth.
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
-- [docs/providers.md](docs/providers.md) — запуск и настройка четырёх upstream'ов.
+- [docs/providers.md](docs/providers.md) — запуск и настройка провайдеров.
 - [docs/providers/arena-research.md](docs/providers/arena-research.md) — исследование и оценка риска Arena.ai: upstream `not planned`, в этом форке — experimental opt-in.
 - [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena в этом форке.
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.

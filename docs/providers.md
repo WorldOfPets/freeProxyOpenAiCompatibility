@@ -444,6 +444,8 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
 native-адаптера, браузера и OAuth:
 
 - `auth_mode: "api-key"` → `Authorization: Api-Key <YANDEX_API_KEY>`;
+  включённый провайдер требует непустые `YANDEX_API_KEY` и
+  `YANDEX_FOLDER_ID` (`auth_required: true`), выключенный — нет;
 - folder ID задаётся через `folder_id` и заголовки `OpenAI-Project` /
   `x-project` в `extra_headers`;
 - клиент видит `yandex/<model>`, наверх уходит
@@ -589,7 +591,9 @@ ToS запрещают автоматизированный доступ. В э�
 - `model_template`: шаблон upstream-модели, по умолчанию `"{model}"`.
   Поддерживаются только `{model}` (ровно один раз) и `{folder}`;
   подстановка идёт без `str.format`, поэтому имя модели не интерпретируется
-  как форматная строка.
+  как форматная строка. Пробелы и control-символы запрещены. Если есть
+  `{folder}`, `discover_models` должен быть `false`, а
+  `rewrite_response_model` — `true`, иначе загрузка конфига падает.
 - `max_tokens_field`: `max_tokens` (по умолчанию) или
   `max_completion_tokens`; второй вариант переносит клиентский `max_tokens`.
 - `discover_models`: `true` по умолчанию; `false` отключает фоновый

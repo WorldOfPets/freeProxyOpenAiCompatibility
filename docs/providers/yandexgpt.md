@@ -45,6 +45,7 @@ FP_PROVIDERS_FILE=config/providers.local.json
   "base_url": "${YANDEX_BASE_URL:-https://llm.api.cloud.yandex.net/v1}",
   "api_key": "${YANDEX_API_KEY:-}",
   "auth_mode": "api-key",
+  "auth_required": true,
   "folder_id": "${YANDEX_FOLDER_ID:-}",
   "model_template": "gpt://{folder}/{model}",
   "max_tokens_field": "max_completion_tokens",
@@ -56,7 +57,8 @@ FP_PROVIDERS_FILE=config/providers.local.json
 
 `${ENV}` и `${ENV:-default}` раскрываются по всему дереву реестра, поэтому
 `folder_id`, `extra_headers`, `base_url` и `health_url` можно задавать через
-окружение, не храня секреты в JSON.
+окружение, не храня секреты в JSON. Хвостовой `/` в `YANDEX_BASE_URL`
+нормализуется: health-запрос не уходит на `/v1//models`.
 
 ## Endpoint и модели
 
@@ -72,9 +74,11 @@ FP_PROVIDERS_FILE=config/providers.local.json
 
 Список моделей статический: `discover_models: false`. Yandex `GET /v1/models`
 отдаёт `gpt://...` и `emb://...` URI вместе с folder ID, поэтому discovery
-выключен, а `/v1/models` показывает только публичные ID из реестра. Каталог
-моделей и доступность зависят от аккаунта; если модели нет в вашем каталоге,
-upstream вернёт ошибку.
+выключен, а `/v1/models` показывает только публичные ID из реестра. Конфиг
+запрещает `discover_models: true` вместе с `{folder}` в `model_template`, а
+discovery дополнительно отбрасывает ID, содержащие `://`. Каталог моделей и
+доступность зависят от аккаунта; если модели нет в вашем каталоге, upstream
+вернёт ошибку.
 
 ## Авторизация и заголовки
 
@@ -83,9 +87,11 @@ upstream вернёт ошибку.
   `extra_headers`, а также в model URI.
 - Клиентские `Authorization`/`X-API-Key` upstream не пересылаются; шлюз
   использует только ключ провайдера.
-- `auth_required: false` оставлен, чтобы провайдер можно было держать в
-  реестре выключенным без ключа. Без ключа upstream ответит `401`, шлюз
-  попробует следующий target и затем вернёт `503 provider_unavailable`.
+- В реестре `auth_required: true`: включённый Yandex требует непустой
+  `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`, иначе загрузка конфига завершается
+  ошибкой. Выключенный провайдер может оставаться с пустыми значениями.
+  Это не даёт отправить prompt наверх без авторизации и получить только
+  поздний `503`.
 
 ## max_completion_tokens
 
@@ -103,6 +109,9 @@ Yandex ожидает `max_completion_tokens`. Провайдер объявля
 - если указаны оба, явный `max_completion_tokens` сохраняется, `max_tokens`
   удаляется.
 
+Конверсия поля работает и при `inject_max_tokens: false`: флаг управляет
+только подстановкой `FP_DEFAULT_MAX_TOKENS`, а не переносом явного значения.
+
 Для остальных провайдеров поведение не изменилось: используется
 `max_tokens`.
 
@@ -114,15 +123,20 @@ Yandex ожидает `max_completion_tokens`. Провайдер объявля
 
 `rewrite_response_model: true` заменяет upstream-строку
 `gpt://<folder_id>/<model>` на публичный ID в JSON-ответе, SSE-чанках и теле
-ошибки. Поэтому folder ID не появляется в ответах, `X-FreeProxy-Model`,
+ошибки. Заменяются и ключи JSON, и escaped-форма `gpt:\\/\\/<folder>\\/<model>`
+в SSE. Поэтому folder ID не появляется в ответах, `X-FreeProxy-Model`,
 `/v1/models` и логах шлюза. Замена ограничена по глубине и количеству узлов,
-чтобы не разбирать бесконечно вложенный JSON.
+чтобы не разбирать бесконечно вложенный JSON; для экстремально большого или
+глубокого тела остаётся теоретический остаточный риск, что часть строк не
+будет переписана. На практике ответы Yandex далеко ниже этого бюджета.
 
 ## Изображения
 
 YandexGPT — текстовая модель, `supports_vision: false`. Запрос с image-частью
 (`image_url`, `input_image`, `image`) не маршрутизируется в Yandex:
 
+- детектор просматривает все сообщения и части в пределах общего бюджета; при
+  исчерпании бюджета он fail closed — считает, что изображение есть;
 - если в alias есть провайдер с поддержкой изображений, запрос уходит ему;
 - если image-кандидатов не осталось, шлюз возвращает
   `400 unsupported_image_input`;

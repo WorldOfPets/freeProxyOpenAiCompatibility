@@ -14,7 +14,7 @@
 | Кандидат | Доступ из РФ | API | Решение |
 |---|---|---|---|
 | GigaChat | Да | Официальный, OpenAI-совместимый | Реализован (#4) |
-| YandexGPT | Да | Официальный, Chat Completions + Responses | Новый issue #129 |
+| YandexGPT | Да | Официальный, Chat Completions + Responses | Реализован HTTP (#129) |
 | Cloudflare Workers AI | Ограниченно | Официальный, OpenAI-совместимый | Not planned до стабильного доступа |
 | OpenRouter free | Нет | Официальный, OpenAI-совместимый | Not planned |
 | Hugging Face Inference | Нестабильно | Router, chat-only | Not planned |
@@ -29,8 +29,9 @@
 - OpenAI-совместимые Chat Completions и Responses API; base URL из консоли
   AI Studio (`https://llm.api.cloud.yandex.net/v1`, в примерах —
   `YANDEX_AI_ENDPOINT + "/v1"`).
-- Auth: API-ключ (`Authorization: Api-Key <key>`), folder ID через
-  `project`/`OpenAI-Project` или `x-folder-id`; IAM-токен тоже поддерживается.
+- Auth: API-ключ (`Authorization: Api-Key <key>`), folder ID через заголовки
+  `OpenAI-Project`/`x-project` (в примерах также встречается `x-folder-id`
+  или `project`); IAM-токен тоже поддерживается.
 - Модели: `gpt://<folder_id>/<model>`; примеры — `yandexgpt-5.1`,
   `yandexgpt-5`, `aliceai-llm`, `aliceai-llm-flash`. Актуальный список — в
   консоли; YandexGPT Lite 5 отключён 15.11.2026.
