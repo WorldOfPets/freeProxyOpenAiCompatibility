@@ -269,11 +269,14 @@ async def test_static_asset_and_traversal() -> None:
     async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
         asset = await client.get("/ui/static/app.js")
         assert asset.status_code == 200
-        assert "text/javascript" in asset.headers["content-type"]
+        # Windows mimetypes returns application/javascript for .js; both are valid.
+        media_type = asset.headers["content-type"].split(";", 1)[0].strip().lower()
+        assert media_type in {"text/javascript", "application/javascript"}
 
         theme = await client.get("/ui/static/theme-init.js")
         assert theme.status_code == 200
-        assert "text/javascript" in theme.headers["content-type"]
+        media_type = theme.headers["content-type"].split(";", 1)[0].strip().lower()
+        assert media_type in {"text/javascript", "application/javascript"}
         assert "fp-ui-theme" in theme.text
 
         assert (await client.get("/ui/static/missing.js")).status_code == 404
@@ -410,7 +413,9 @@ async def test_auth_status_and_export_are_sanitized(
         auth = await client.get("/ui/api/auth")
         assert auth.status_code == 200
         body = auth.json()
-        assert body["store"] == "tokens.json"
+        # On Windows tmp_path lives under home, so safe_path returns
+        # ~/AppData/.../tokens.json; only the basename is stable across platforms.
+        assert Path(body["store"]).name == "tokens.json"
         assert str(tmp_path) not in auth.text
         assert token not in auth.text
         provider = next(item for item in body["providers"] if item["provider"] == "glm")
