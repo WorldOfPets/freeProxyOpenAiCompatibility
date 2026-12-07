@@ -17,8 +17,9 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
   Гайд: [docs/gigachat.md](docs/gigachat.md).
 - **YandexGPT (Yandex AI Studio)** — официальный OpenAI-совместимый HTTP API:
   `Authorization: Api-Key`, model URI `gpt://<folder>/<model>`,
-  `max_completion_tokens` и tools. Провайдер выключен по умолчанию, входит
-  только локальным opt-in. Гайд:
+  `max_completion_tokens` и tools. Провайдер выключен по умолчанию; после
+  `freeproxy-auth login yandex` (или `login all`) `auto_enable` включает его при
+  старте. Гайд:
   [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
 Прокси написан на **Python 3.12 / FastAPI / httpx** и управляется через **uv**.
@@ -72,6 +73,10 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
   [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
   забирает токены/cookies (localStorage и cookie jar) в `secrets/tokens.json`.
+- YandexGPT авторизуется вручную: `freeproxy-auth login yandex` (или
+  `login all`) спрашивает API-ключ и folder ID и кладёт их в тот же token
+  store; `auto_enable` включает провайдера при старте, UI playground сразу
+  показывает `yandex/...`.
 - Шифрованный перенос авторизации: `freeproxy-auth profile export/import`
   (AES-256-GCM + scrypt) и журнал операций `secrets/audit.log` (по умолчанию
   рядом с token store).
@@ -330,7 +335,7 @@ CLI откроет обычный Chrome с сохранённым профил�
 [docs/verification.md](docs/verification.md).
 
 Удалить сохранённые креденшелы можно командой
-`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|arena|giga|all>` (см.
+`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|arena|yandex|giga|all>` (см.
 [docs/auth.md](docs/auth.md#7-отзыв-доступа-и-очистка)). Для `all` команда также
 убирает `*.bak-*` профилей/экспортов и `secrets/*.vault` внутри `secrets/`,
 `tokens.json.bak-*`, `.env.bak-*`, staging-каталоги и `FP_AUTH_PASSPHRASE`
@@ -922,7 +927,7 @@ Retry-After: 60          # только при 429/503
 | `GET` | `/admin/status` | admin | состояние провайдеров |
 | `GET` | `/admin/stats` | admin | счётчики |
 | `GET` | `/admin/limits` | admin | использование лимитов |
-| `GET` | `/admin/auth` | admin | статус захваченных токенов/cookies (`glm`, `qwen`, `deepseek`, `arena`) |
+| `GET` | `/admin/auth` | admin | статус захваченных токенов/cookies (`glm`, `qwen`, `deepseek`, `arena`, `yandex`) |
 | `GET` | `/admin/verifications` | admin | сессии ручной верификации без секретов |
 | `GET` | `/admin/verifications/{id}` | admin | детали сессии и инструкция |
 | `POST` | `/admin/verifications/{id}/prepare` | admin | подготовить профиль и показать инструкцию |
@@ -1041,8 +1046,8 @@ print(response.choices[0].message.content)
 | `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими Root+Sub CA |
 | `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
 | `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента GigaChat |
-| `YANDEX_API_KEY` | пусто | API-ключ Yandex AI Studio (`Authorization: Api-Key`); провайдер выключен по умолчанию |
-| `YANDEX_FOLDER_ID` | пусто | folder ID для model URI `gpt://<folder>/<model>` и project-заголовков |
+| `YANDEX_API_KEY` | пусто | API-ключ Yandex AI Studio (`Authorization: Api-Key`); альтернатива `freeproxy-auth login yandex`, env важнее token store |
+| `YANDEX_FOLDER_ID` | пусто | folder ID для model URI `gpt://<folder>/<model>` и project-заголовков; альтернатива token store |
 | `YANDEX_BASE_URL` | `https://llm.api.cloud.yandex.net/v1` | base URL Yandex AI Studio; в консоли может быть `ai.api.cloud.yandex.net` |
 | `FP_DEEPSEEK_REPO` | `../FreeDeepseekAPI` | только для `freeproxy-auth export` |
 | `FP_QWEN_REPO` | `../FreeQwenApi` | только для `freeproxy-auth export` |
@@ -1125,7 +1130,7 @@ in-process ASGI-транспорта фазы connect нет. `health_url` дл�
 ```bash
 cp .env.example .env
 # отредактируйте .env
-uv run freeproxy-auth login all   # токены/cookies попадут в secrets/tokens.json
+uv run freeproxy-auth login all   # токены/cookies; Yandex — API key + folder ID
 docker compose up --build -d
 docker compose logs -f gateway
 ```

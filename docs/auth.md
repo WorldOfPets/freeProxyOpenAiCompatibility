@@ -13,6 +13,7 @@ FreeProxyAPI не хранит пароли и по умолчанию не об
 | Qwen | JWT из `localStorage.token`, cookies, Baxia-заголовки | `secrets/tokens.json` |
 | GLM / Z.AI | `ZAI_TOKEN` (JWT из `localStorage.token`), `user_id` из JWT | `secrets/tokens.json` |
 | Arena.ai (эксперим.) | только cookies `arena-auth-prod-v1.*`; токена в `localStorage` нет | `secrets/tokens.json` |
+| YandexGPT | API-ключ сервисного аккаунта + folder ID вводятся вручную (`getpass`/`input`) | `secrets/tokens.json` |
 
 ## 1. Подготовка
 
@@ -49,16 +50,19 @@ uv run freeproxy-auth login deepseek
 uv run freeproxy-auth login qwen
 uv run freeproxy-auth login glm
 uv run freeproxy-auth login arena   # экспериментальный Arena.ai
+uv run freeproxy-auth login yandex  # API-ключ + folder ID, без браузерной сессии
 # или все провайдеры сразу:
 uv run freeproxy-auth login all
 ```
 
-`login all` включает DeepSeek, Qwen, GLM и Arena. Для Arena нужны только
+`login all` включает DeepSeek, Qwen, GLM, Arena и Yandex. Для Arena нужны только
 cookies `arena-auth-prod-v1.0`/`.1`; токена в `localStorage` нет. Cloudflare/
 reCAPTCHA проходится вручную в открытом окне; после входа отправьте тестовое
 сообщение и нажмите Enter в терминале. При `login all --headless` Arena
 пропускается: для Cloudflare/reCAPTCHA нужен видимый Chrome (одиночный
-`login arena --headless` не блокируется). Подробности:
+`login arena --headless` не блокируется). Yandex в headless-режиме не
+пропускается: браузер не открывается, но ключ и folder ID по-прежнему вводятся
+в терминале. Подробности:
 [providers/arena-experimental.md](providers/arena-experimental.md).
 
 Что происходит:
@@ -73,6 +77,13 @@ reCAPTCHA проходится вручную в открытом окне; по
 5. Токен, cookies и заголовки сохраняются в `secrets/tokens.json` (0600).
 
 Токены **не печатаются** в консоль.
+
+YandexGPT не использует browser-сессию: `login yandex` открывает
+`https://console.yandex.cloud/` для ручного входа, затем скрыто спрашивает
+API-ключ (`getpass`) и folder ID (`input`). Ключ и folder ID сохраняются в
+token store только как `api_key`/`folder_id`; значения не печатаются. Пустой
+ввод в `login all` пропускает Yandex без ошибки, явный `login yandex` с пустым
+ключом завершается ошибкой.
 
 Автоматический режим без Enter (для уже авторизованного профиля):
 
@@ -112,7 +123,8 @@ uv run freeproxy-auth login qwen --cdp-url http://127.0.0.1:9222
     "deepseek": {"token": "...", "cookie": "...", "hif_dliq": "...", "wasm_url": "..."},
     "qwen": {"token": "...", "cookies": [], "baxia_headers": {}},
     "glm": {"token": "...", "zai_token": "..."},
-    "arena": {"token": "", "cookies": [{"name": "arena-auth-prod-v1.0", "value": "..."}, {"name": "arena-auth-prod-v1.1", "value": "..."}]}
+    "arena": {"token": "", "cookies": [{"name": "arena-auth-prod-v1.0", "value": "..."}, {"name": "arena-auth-prod-v1.1", "value": "..."}]},
+    "yandex": {"api_key": "...", "folder_id": "..."}
   }
 }
 ```
@@ -122,6 +134,9 @@ uv run freeproxy-auth login qwen --cdp-url http://127.0.0.1:9222
 - **GLM:** нативный HTTP читает токен и декодирует `user_id` из JWT.
 - **Arena:** нативный Playwright читает только cookies `arena-auth-prod-v1.*`;
   токена в store нет, поэтому `expires_at` не выставляется.
+- **Yandex:** HTTP-провайдер читает `api_key` и `folder_id` из store (или из
+  `YANDEX_*` в окружении, которое имеет приоритет). `auto_enable` включает
+  провайдера при старте, если оба значения есть.
 
 Старые файлы `deepseek-auth.json`, `session/`, `upstream.env` нужны только для
 `freeproxy-auth export`; нативные провайдеры их не используют.
@@ -141,6 +156,7 @@ Auth store: secrets/tokens.json
   qwen      : ok, token=987 chars, expires=2026-11-22 12:30 UTC, cookies=True
   glm       : ok, token=1100 chars, expires=2026-12-01 10:00 UTC, cookies=True
   arena     : ok, session cookies=True
+  yandex    : ok, api_key=yes, folder=yes
 ```
 
 ## 5. Обновление токенов
@@ -153,6 +169,10 @@ Auth store: secrets/tokens.json
 - **GLM:** `ZAI_TOKEN` истекает по JWT `exp`; после входа перезапуск не нужен,
   потому что токен читается из store на каждый запрос. Для captcha см.
   [providers.md](providers.md).
+- **Yandex:** API-ключ не истекает по расписанию; при ошибке `401/403`
+  проверьте ключ, folder ID и роли сервисного аккаунта. После `login yandex`
+  перезапустите шлюз, если он уже работал: config overlay применяется при
+  старте.
 
 ## 6. Капча Access Verification
 
@@ -207,10 +227,11 @@ CLI вызовет `/admin/verifications/{id}/prepare`, покажет инст�
 | `freeproxy-auth clear --provider qwen` | запись `qwen`, браузерный профиль, экспорты Qwen и их `qwen.bak-*` внутри `secrets/` |
 | `freeproxy-auth clear --provider deepseek` | запись `deepseek`, браузерный профиль, экспорты DeepSeek и их `deepseek.bak-*` внутри `secrets/` |
 | `freeproxy-auth clear --provider arena` | запись `arena`, браузерный профиль, экспорты Arena и их `arena.bak-*` внутри `secrets/` |
+| `freeproxy-auth clear --provider yandex` | запись `yandex` в token store; браузерных профилей/экспортов нет. `YANDEX_*` в `.env` не удаляются и имеют приоритет |
 | `freeproxy-auth clear --provider giga` | `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID`, `GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` из `.env` (или `--env-file`) |
 | `freeproxy-auth clear --provider giga --include-ca` | дополнительно файл, на который указывает `GIGA_CA_BUNDLE` |
 | `freeproxy-ca remove` | CA bundle: `--path`, иначе `GIGA_CA_BUNDLE` из `.env`/окружения; `--all` — ещё root/sub; `--dry-run`, `--yes`, `--json` |
-| `freeproxy-auth clear --provider all` | всё для `glm`/`qwen`/`deepseek`/`arena`, их `.bak-*`, `secrets/*.vault`, `tokens.json.bak-*`, `.env.bak-*`, временные `.vault-export-*`/`.vault-import-*`, `GIGA_*` и `FP_AUTH_PASSPHRASE` из `.env`; GigaChat в token store не хранится |
+| `freeproxy-auth clear --provider all` | всё для `glm`/`qwen`/`deepseek`/`arena`/`yandex`, их `.bak-*`, `secrets/*.vault`, `tokens.json.bak-*`, `.env.bak-*`, временные `.vault-export-*`/`.vault-import-*`, `GIGA_*` и `FP_AUTH_PASSPHRASE` из `.env`; GigaChat в token store не хранится |
 | `freeproxy-auth clear ... --dry-run` | ничего; только показывает, что было бы удалено |
 | `freeproxy-auth clear ... --yes` | без интерактивного подтверждения |
 
@@ -277,6 +298,10 @@ staging-каталоги для `clear all` ищутся в `secrets/` и ряд
   `shred`/secure erase вне репозитория;
 - `FP_GLM_TOKENS_DB` — отдельный harvested-пул, команда его не удаляет;
   удалите вручную, если он больше не нужен;
+- `clear --provider yandex` удаляет только запись из token store.
+  `YANDEX_API_KEY`/`YANDEX_FOLDER_ID` в `.env` имеют приоритет над store,
+  поэтому команда предупреждает о них и не удаляет значения молча; отредактируйте
+  `.env` вручную.
 - `clear --provider all` удаляет `FP_AUTH_PASSPHRASE` из `.env` (или
   `--env-file`) вместе с `GIGA_*`; одиночный `clear` и `clear --provider giga`
   её не трогают. Всё равно лучше не держать парольную фразу в той же папке, где
@@ -316,12 +341,15 @@ uv run freeproxy-auth profile import --in secrets/auth-profile.vault
 uv run freeproxy-auth profile import --in secrets/auth-profile.vault --force
 ```
 
-`--provider` принимает `deepseek`, `qwen`, `glm` или `all`. В архив попадают
-только провайдеры, у которых есть данные:
+`--provider` принимает `deepseek`, `qwen`, `glm`, `yandex` или `all`. В архив
+попадают только провайдеры, у которых есть данные:
 
 - запись провайдера из `secrets/tokens.json`;
 - каталог браузерного профиля `secrets/browser/<provider>`;
 - файлы `secrets/exports/<provider>`, если они есть.
+
+Yandex переносится только как token-only запись (`api_key`/`folder_id`);
+браузерного профиля и export-каталога у него нет.
 
 Из профиля исключаются кеши и служебные lock-файлы (`Cache`, `Code Cache`,
 `GPUCache`, `ShaderCache`, `DawnCache`, `SingletonLock`, `lockfile`,

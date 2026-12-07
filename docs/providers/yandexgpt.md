@@ -6,8 +6,9 @@ native-адаптера. Шлюз переиспользует общий routin
 circuit breaker и streaming.
 
 > Провайдер **отключён по умолчанию** в `config/providers.json` и
-> `config/providers.docker.json` и не входит ни в один alias. Включайте его
-> только в gitignored `config/providers.local.json`.
+> `config/providers.docker.json` и не входит ни в один alias. Включите его
+> через token store (`freeproxy-auth login yandex`) или локальный
+> `config/providers.local.json`.
 
 ## Что нужно
 
@@ -18,9 +19,32 @@ circuit breaker и streaming.
 Ключ и folder ID создаются в консоли Yandex Cloud. Не коммитьте их и не
 передавайте в issue/PR.
 
-## Настройка
+## Авторизация (предпочтительно)
 
-`.env`:
+```bash
+uv run freeproxy-auth login yandex
+```
+
+Команда открывает `https://console.yandex.cloud/` для ручного входа, скрыто
+спрашивает API-ключ (`getpass`) и folder ID (`input`) и сохраняет их в
+`secrets/tokens.json` под `yandex`. Значения не печатаются. Браузерная сессия,
+cookies и captcha не используются: это официальный API-ключ сервисного
+аккаунта, а не login в веб-чат.
+
+`login all` тоже включает Yandex; пустой ввод в `login all` пропускает
+провайдера без ошибки. `login yandex --headless` не открывает браузер, но
+ключ/folder ID всё равно запрашивает.
+
+В реестре у Yandex стоит `"auto_enable": true`: при старте шлюз читает
+`secrets/tokens.json` и включает провайдера, если есть и API-ключ, и folder ID.
+После `login yandex` перезапустите работающий шлюз. UI покажет
+`yandex/...` в `/ui/models` и playground сразу после включения; `/ui/auth`
+показывает только `API key: есть/нет` и `Folder ID: есть/нет`.
+
+## Настройка через `.env` (альтернатива)
+
+Переменные окружения имеют приоритет над token store. Этот путь полезен для
+systemd/Docker и не требует `login`:
 
 ```dotenv
 YANDEX_API_KEY=<API-ключ>
@@ -29,13 +53,11 @@ YANDEX_FOLDER_ID=<folder-id>
 YANDEX_BASE_URL=
 ```
 
-Скопируйте реестр в gitignored-файл, включите `yandex` и укажите его шлюзу:
-
-```bash
-cp config/providers.json config/providers.local.json
-# в config/providers.local.json: у провайдера "yandex" поставьте "enabled": true
-FP_PROVIDERS_FILE=config/providers.local.json
-```
+Для env-пути отдельный реестр не обязателен: `config/providers.json` уже содержит
+`auto_enable: true`, поэтому при наличии `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`
+провайдер включится при старте. Локальный `config/providers.local.json` нужен
+только чтобы переопределить поля/лимиты и указать его через
+`FP_PROVIDERS_FILE`:
 
 Запись в реестре уже содержит все нужные поля:
 
@@ -46,6 +68,7 @@ FP_PROVIDERS_FILE=config/providers.local.json
   "api_key": "${YANDEX_API_KEY:-}",
   "auth_mode": "api-key",
   "auth_required": true,
+  "auto_enable": true,
   "folder_id": "${YANDEX_FOLDER_ID:-}",
   "model_template": "gpt://{folder}/{model}",
   "max_tokens_field": "max_completion_tokens",
@@ -80,18 +103,25 @@ discovery дополнительно отбрасывает ID, содержащ
 доступность зависят от аккаунта; если модели нет в вашем каталоге, upstream
 вернёт ошибку.
 
+`/readyz` проверяет `GET /models` с `Api-Key` и project-заголовками. Если у
+сервисного аккаунта нет роли `ai.models.viewer`/`yc.ai.models.viewer`,
+readiness может вернуть `503`; `/v1/models` и playground при этом не скрывают
+Yandex, а chat-запрос покажет реальную ошибку upstream.
+
 ## Авторизация и заголовки
 
-- `auth_mode: "api-key"` → `Authorization: Api-Key <YANDEX_API_KEY>`.
+- `auth_mode: "api-key"` → `Authorization: Api-Key <key>`, где key берётся из
+  token store или `YANDEX_API_KEY`.
 - Folder ID передаётся заголовками `OpenAI-Project` и `x-project` из
   `extra_headers`, а также в model URI.
 - Клиентские `Authorization`/`X-API-Key` upstream не пересылаются; шлюз
   использует только ключ провайдера.
-- В реестре `auth_required: true`: включённый Yandex требует непустой
-  `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`, иначе загрузка конфига завершается
-  ошибкой. Выключенный провайдер может оставаться с пустыми значениями.
-  Это не даёт отправить prompt наверх без авторизации и получить только
-  поздний `503`.
+- В реестре `auto_enable: true`: при старте provider включается, если есть
+  API-ключ и folder ID из env/config или token store. Env/config важнее store.
+- В реестре `auth_required: true`: если итоговых `YANDEX_API_KEY` и
+  `YANDEX_FOLDER_ID` нет, провайдер остаётся disabled, а не роняет загрузку
+  конфига. Это не даёт отправить prompt наверх без авторизации и получить
+  только поздний `503`.
 
 ## max_completion_tokens
 

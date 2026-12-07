@@ -443,9 +443,11 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
 Официальный OpenAI-совместимый HTTP-провайдер `yandex`. Работает без
 native-адаптера, браузера и OAuth:
 
-- `auth_mode: "api-key"` → `Authorization: Api-Key <YANDEX_API_KEY>`;
-  включённый провайдер требует непустые `YANDEX_API_KEY` и
-  `YANDEX_FOLDER_ID` (`auth_required: true`), выключенный — нет;
+- `auth_mode: "api-key"` → `Authorization: Api-Key <key>`; ключ и folder ID
+  предпочтительно сохранять через `freeproxy-auth login yandex` (или
+  `login all`) в token store. `auth_required: true` не даёт включённому
+  провайдеру остаться без значений; при неполных кредах `auto_enable` оставляет
+  его disabled;
 - folder ID задаётся через `folder_id` и заголовки `OpenAI-Project` /
   `x-project` в `extra_headers`;
 - клиент видит `yandex/<model>`, наверх уходит
@@ -457,8 +459,9 @@ native-адаптера, браузера и OAuth:
   ID в JSON/SSE/error body;
 - `supports_vision: false`: запросы с изображениями в Yandex не уходят,
   explicit `yandex/...` + image даёт `400 unsupported_image_input`;
-- провайдер **выключен по умолчанию** и не входит в alias'ы; включайте его
-  через `config/providers.local.json` и `FP_PROVIDERS_FILE`.
+- провайдер **выключен по умолчанию** и не входит в alias'ы; `auto_enable`
+  включает его при старте, если креды есть в token store или
+  `YANDEX_*`/локальном реестре. Env/config важнее token store.
 
 Полный гайд: [providers/yandexgpt.md](providers/yandexgpt.md).
 Исследование: [providers/new-providers-research.md](providers/new-providers-research.md#yandexgpt-yandex-ai-studio).
@@ -585,6 +588,9 @@ ToS запрещают автоматизированный доступ. В э�
   [verification.md](verification.md).
 - `auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Api-Key <key>`) или
   `none`.
+- `auto_enable`: `true` только у Yandex; при старте включает провайдера, если
+  token store (или env/config) содержит API-ключ и folder ID. Неполные
+  credentials оставляют провайдера disabled.
 - `folder_id`: ID каталога/проекта для `model_template`; не выводится в
   статусе, логах и ответах. Обязателен, если включённый провайдер использует
   `{folder}` в шаблоне.
