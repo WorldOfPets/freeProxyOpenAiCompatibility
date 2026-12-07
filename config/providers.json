@@ -131,6 +131,46 @@
       "extra_headers": {}
     },
     {
+      "id": "yandex",
+      "name": "YandexGPT (Yandex AI Studio, HTTP)",
+      "base_url": "${YANDEX_BASE_URL:-https://llm.api.cloud.yandex.net/v1}",
+      "api_key": "${YANDEX_API_KEY:-}",
+      "auth_mode": "api-key",
+      "auth_required": false,
+      "folder_id": "${YANDEX_FOLDER_ID:-}",
+      "model_template": "gpt://{folder}/{model}",
+      "prefix": "yandex",
+      "enabled": false,
+      "models": [
+        "yandexgpt-5.1",
+        "yandexgpt-5-pro",
+        "aliceai-llm",
+        "aliceai-llm-flash"
+      ],
+      "default_model": "yandexgpt-5.1",
+      "models_path": "/models",
+      "chat_path": "/chat/completions",
+      "health_url": "${YANDEX_BASE_URL:-https://llm.api.cloud.yandex.net/v1}/models",
+      "max_rpm": 10,
+      "max_requests_per_day": 400,
+      "max_concurrency": 2,
+      "queue_timeout_seconds": 30,
+      "timeout_seconds": 300,
+      "max_retries": 0,
+      "max_tokens_field": "max_completion_tokens",
+      "discover_models": false,
+      "supports_vision": false,
+      "rewrite_response_model": true,
+      "session_header": false,
+      "supports_tools": true,
+      "inject_max_tokens": true,
+      "verification": false,
+      "extra_headers": {
+        "OpenAI-Project": "${YANDEX_FOLDER_ID:-}",
+        "x-project": "${YANDEX_FOLDER_ID:-}"
+      }
+    },
+    {
       "id": "arena",
       "name": "Arena.ai experimental (in-process browser)",
       "base_url": "http://arena.native",
