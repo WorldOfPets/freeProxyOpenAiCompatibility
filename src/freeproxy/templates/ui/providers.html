@@ -1,0 +1,220 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Провайдеры — FreeProxyAPI{% endblock %}
+{% block content %}
+{% set counters = namespace(healthy=0, degraded=0, disabled=0) %}
+{% for provider in providers %}
+  {% if not provider.enabled %}
+    {% set counters.disabled = counters.disabled + 1 %}
+  {% elif provider.breaker.open or not provider.health.ok %}
+    {% set counters.degraded = counters.degraded + 1 %}
+  {% else %}
+    {% set counters.healthy = counters.healthy + 1 %}
+  {% endif %}
+{% endfor %}
+
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Маршрутизация</p>
+    <h1>Провайдеры</h1>
+    <p class="lead">
+      Health, breaker и текущее потребление лимитов. Сброс очищает breaker,
+      RPM и суточный счётчик, не затрагивая модели и авторизацию.
+    </p>
+  </div>
+  <div class="page-head__actions">
+    <a class="button button--secondary" href="/ui/models">{{ icon("layers", 17) }}<span>Модели</span></a>
+  </div>
+</div>
+
+<section class="egress-strip" aria-label="Egress-прокси">
+  <span class="egress-strip__icon">{{ icon("globe", 19) }}</span>
+  <div class="egress-strip__body">
+    <strong>Egress-прокси</strong>
+    {% if egress.enabled %}
+    <span>включён · режим <code>{{ egress.mode }}</code> · endpoints: {{ egress.endpoints_count }}</span>
+    {% else %}
+    <span>выключен — запросы уходят к провайдерам напрямую</span>
+    {% endif %}
+  </div>
+  {% if egress.enabled %}
+  <span class="badge badge--ok">активен</span>
+  {% else %}
+  <span class="badge badge--plain">выключен</span>
+  {% endif %}
+</section>
+
+<div class="filterbar" data-requires-js>
+  <div class="chipbar" role="group" aria-label="Фильтр провайдеров по состоянию">
+    <button type="button" class="chip" data-provider-filter="all" aria-pressed="true">
+      Все <span class="chip__count">{{ providers|length }}</span>
+    </button>
+    <button type="button" class="chip" data-provider-filter="healthy" aria-pressed="false">
+      Здоровы <span class="chip__count">{{ counters.healthy }}</span>
+    </button>
+    <button type="button" class="chip" data-provider-filter="degraded" aria-pressed="false">
+      Проблемы <span class="chip__count">{{ counters.degraded }}</span>
+    </button>
+    <button type="button" class="chip" data-provider-filter="disabled" aria-pressed="false">
+      Выключены <span class="chip__count">{{ counters.disabled }}</span>
+    </button>
+  </div>
+  <p class="muted filterbar__hint" data-provider-filter-hint>
+    Показаны все {{ providers|length }} провайдеров
+  </p>
+</div>
+
+{% if providers %}
+<div class="provider-grid" data-provider-grid>
+  {% for provider in providers %}
+  {% set state = "disabled" if not provider.enabled else ("degraded" if provider.breaker.open or not provider.health.ok else "healthy") %}
+  <article class="card provider-card" data-provider-card data-state="{{ state }}">
+    <div class="provider-card__head">
+      <div>
+        <div class="provider-card__title">
+          <span class="provider-card__icon provider-card__icon--{{ state }}">{{ icon("server", 19) }}</span>
+          <div>
+            <h2>{{ provider.name }}</h2>
+            <p class="provider-card__id">
+              <code>{{ provider.id }}</code>
+              <span aria-hidden="true">·</span> префикс <code>{{ provider.prefix }}</code>
+            </p>
+          </div>
+        </div>
+      </div>
+      <div class="provider-card__badges">
+        {% if state == "healthy" %}
+        <span class="badge badge--ok" data-provider-state-badge>здоров</span>
+        {% elif state == "degraded" and not provider.health.status_code and not provider.breaker.open %}
+        <span class="badge badge--warn" data-provider-state-badge>не проверен</span>
+        {% elif state == "degraded" %}
+        <span class="badge badge--warn" data-provider-state-badge>проблема</span>
+        {% else %}
+        <span class="badge badge--plain" data-provider-state-badge>выключен</span>
+        {% endif %}
+        {% if provider.native %}<span class="badge badge--tag">native</span>{% endif %}
+        {% if provider.egress_proxy %}<span class="badge badge--tag">egress</span>{% endif %}
+      </div>
+    </div>
+
+    <div class="provider-card__metrics">
+      <div class="mini">
+        <span class="mini__label">Health</span>
+        <span class="mini__value">
+          {% if provider.health.status_code %}{{ provider.health.status_code }}{% else %}—{% endif %}
+          {% if provider.health.latency_ms %}<span class="muted">· {{ provider.health.latency_ms|round|int }} мс</span>{% endif %}
+        </span>
+        <span class="mini__sub">
+          {% if provider.health.ok %}отвечает{% elif provider.health.status_code %}ошибка health{% else %}нет данных{% endif %}
+        </span>
+      </div>
+      <div class="mini">
+        <span class="mini__label">Breaker</span>
+        <span class="mini__value">
+          {% if provider.breaker.open %}
+          <span class="badge badge--bad" data-provider-breaker>открыт</span>
+          {% else %}
+          <span class="badge badge--ok" data-provider-breaker>закрыт</span>
+          {% endif %}
+        </span>
+        <span class="mini__sub" data-provider-failures>ошибок подряд: {{ provider.breaker.consecutive_failures or 0 }}
+          {% if provider.breaker.open and provider.breaker.open_for %}<span class="muted nowrap">· ещё {{ provider.breaker.open_for }} с</span>{% endif %}
+        </span>
+      </div>
+
+      <div class="mini">
+        <div class="meter__head">
+          <span class="mini__label">RPM</span>
+          <span data-provider-rpm-text>
+            {{ provider.rpm.used }} / {{ provider.rpm.limit or "∞" }}
+          </span>
+        </div>
+        {% if provider.rpm.limit %}
+        {% set rpm_pct = provider.rpm.used * 100 / provider.rpm.limit %}
+        <progress class="meter{% if rpm_pct >= 90 %} meter--bad{% elif rpm_pct >= 70 %} meter--warn{% endif %}"
+                  value="{{ provider.rpm.used }}" max="{{ provider.rpm.limit }}"
+                  aria-label="RPM {{ provider.name }}: {{ provider.rpm.used }} из {{ provider.rpm.limit }}"
+                  data-provider-rpm-meter>{{ provider.rpm.used }} из {{ provider.rpm.limit }}</progress>
+        {% else %}
+        <progress class="meter" value="0" max="1" data-provider-rpm-meter hidden>без лимита</progress>
+        <span class="mini__sub">без ограничения</span>
+        {% endif %}
+      </div>
+
+      <div class="mini">
+        <div class="meter__head">
+          <span class="mini__label">Суточная квота</span>
+          <span data-provider-daily-text>
+            {{ provider.daily.used }} / {{ provider.daily.limit or "∞" }}
+          </span>
+        </div>
+        {% if provider.daily.limit %}
+        {% set daily_pct = provider.daily.used * 100 / provider.daily.limit %}
+        <progress class="meter{% if daily_pct >= 90 %} meter--bad{% elif daily_pct >= 70 %} meter--warn{% endif %}"
+                  value="{{ provider.daily.used }}" max="{{ provider.daily.limit }}"
+                  aria-label="Суточная квота {{ provider.name }}: {{ provider.daily.used }} из {{ provider.daily.limit }}"
+                  data-provider-daily-meter>{{ provider.daily.used }} из {{ provider.daily.limit }}</progress>
+        {% else %}
+        <progress class="meter" value="0" max="1" data-provider-daily-meter hidden>без лимита</progress>
+        <span class="mini__sub">без ограничения</span>
+        {% endif %}
+      </div>
+
+      <div class="mini">
+        <div class="meter__head">
+          <span class="mini__label">Concurrency</span>
+          <span>{{ provider.concurrency.active }} / {{ provider.concurrency.limit }}</span>
+        </div>
+        {% set concurrency_pct = provider.concurrency.active * 100 / provider.concurrency.limit if provider.concurrency.limit else 0 %}
+        <progress class="meter{% if concurrency_pct >= 90 %} meter--warn{% endif %}"
+                  value="{{ provider.concurrency.active }}" max="{{ provider.concurrency.limit or 1 }}"
+                  aria-label="Concurrency {{ provider.name }}: {{ provider.concurrency.active }} из {{ provider.concurrency.limit }}">
+          {{ provider.concurrency.active }} из {{ provider.concurrency.limit }}
+        </progress>
+        {% if provider.concurrency.pending %}
+        <span class="mini__sub"><span class="badge badge--warn">pending</span> применится после запросов</span>
+        {% endif %}
+      </div>
+
+      <div class="mini">
+        <span class="mini__label">Профиль</span>
+        <span class="mini__value"><code>{{ provider.rate_limit_profile }}</code>
+          {% if provider.rate_limit_pending %}<span class="badge badge--warn">pending</span>{% endif %}
+        </span>
+        <span class="mini__sub">источник: <code>{{ provider.rate_limit_source }}</code></span>
+      </div>
+    </div>
+
+    <div class="provider-card__foot">
+      <p class="provider-card__model">
+        Моделей: <strong>{{ provider.models_count }}</strong> ·
+        по умолчанию <code>{{ provider.default_model }}</code>
+      </p>
+      <div class="provider-card__actions" data-requires-js>
+        <button type="button" class="button button--secondary button--sm"
+                data-provider-reset="{{ provider.id }}">
+          {{ icon("refresh", 15) }}<span>Сбросить breaker</span>
+        </button>
+        <span class="provider-card__status" data-provider-reset-status="{{ provider.id }}" role="status"></span>
+      </div>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+<p class="empty-filter" data-provider-empty hidden>
+  <strong>Нет провайдеров с таким состоянием.</strong>
+  <span>Измените фильтр — данные остальных провайдеров не скрыты.</span>
+</p>
+{% else %}
+<div class="empty-state">
+  <span class="empty-state__icon">{{ icon("server", 26) }}</span>
+  <h2>Провайдеры не настроены</h2>
+  <p>Добавьте провайдера в <code>config/providers.json</code> и перезапустите шлюз.</p>
+</div>
+{% endif %}
+
+<p class="field__hint">
+  Сброс очищает breaker, RPM и суточный счётчик провайдера. Модели, авторизацию
+  и конфигурацию он не меняет.
+</p>
+{% endblock %}

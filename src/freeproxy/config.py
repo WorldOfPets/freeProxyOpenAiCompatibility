@@ -500,6 +500,7 @@ class Settings(BaseSettings):
     api_keys: SecretStr = SecretStr("")
     allow_anonymous: bool = False
     admin_api_key: SecretStr = SecretStr("")
+    trust_proxy_headers: bool = False
 
     providers_file: Path = Path("config/providers.json")
     auth_store_path: Path = Field(
@@ -581,6 +582,7 @@ class Settings(BaseSettings):
     global_queue_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
 
     max_body_bytes: int = Field(default=8_000_000, ge=1024, le=64_000_000)
+    control_max_body_bytes: int = Field(default=512 * 1024, ge=1024, le=8_000_000)
     body_read_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     max_upstream_bytes: int = Field(default=16_000_000, ge=1024, le=128_000_000)
     max_output_tokens: int = Field(default=8192, ge=1, le=131_072)

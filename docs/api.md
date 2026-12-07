@@ -3,7 +3,8 @@
 Base URL: `http://127.0.0.1:8080`
 
 Все `/v1/*` и `/admin/*` требуют авторизации. `/health` и `/readyz` — публичные.
-Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`.
+Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`. Локальный HTML-интерфейс:
+`/ui` (admin key или loopback, вне OpenAPI; см. [ui.md](ui.md)).
 
 ## Авторизация
 
@@ -421,6 +422,7 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 402 | `quota_exhausted` | исчерпана бесплатная квота upstream (код upstream'а, обычно `quota_exhausted`) |
 | 404 | `model_not_found` | неизвестный namespace/model |
 | 404 | `provider_not_found` | неизвестный provider в admin reset |
+| 408 | `request_timeout` | истёк `FP_BODY_READ_TIMEOUT_SECONDS` при чтении тела |
 | 413 | `payload_too_large` | тело больше `FP_MAX_BODY_BYTES` |
 | 422 | `validation_error` | ошибка FastAPI-валидации служебных endpoint'ов |
 | 429 | `rate_limit_exceeded` | клиентский/провайдерский лимит |
@@ -430,6 +432,11 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 503 | `provider_busy` | не дождались слота concurrency |
 | 503 | `gateway_busy` | не дождались общего слота |
 | 500 | `internal_error` | непредвиденная ошибка (детали только в логе) |
+
+`408 request_timeout` возвращается только при таймауте чтения тела запроса;
+для HTTP/1.x ответ закрывает соединение (`Connection: close`), чтобы клиент не
+переиспользовал незавершённый запрос. HTTP/2 терминируется на reverse proxy,
+который должен закрыть/reset stream.
 
 При `4xx` от upstream (кроме 401/403/408/429) шлюз возвращает статус и тело
 ошибки upstream'а, чтобы клиент видел причину. Для `402` и `429` заголовок

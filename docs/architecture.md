@@ -83,8 +83,13 @@ Qwen и Arena проксируют весь Playwright-контекст, пот�
 | `native/glm_captcha/` | порт Aliyun device-token/captcha (MIT) |
 | `verification/` | детектор captcha/WAF/auth, single-flight broker, профили, CLI, audit |
 | `middleware.py` | request ID, security headers, structured access log |
+| `logging.py` | JSON/text formatters + bounded redacted `LogBuffer` для UI |
+| `sanitize.py` | `safe_url`, `safe_path`, `redact_text` для логов и UI-ответов |
 | `metrics.py` | счётчики попыток/ошибок/токенов |
 | `api/admin.py` | состояние, статистика, сброс, статус auth |
+| `services/admin_ops.py` | общие операции `/admin` и `/ui`: status/providers/auth, rate-limit, reset, export |
+| `ui/` | `/ui` роутер, серверные сессии/CSRF/CSP, санитизированные payloads, SSE test-chat |
+| `templates/ui/`, `static/ui/` | Jinja2-страницы и локальные CSS/JS без CDN и сборки |
 | `auth/` | Playwright-захват токенов, token store, native export, encrypted profile export/import и audit log |
 
 ### Авторизация upstream'ов
@@ -109,6 +114,29 @@ native-провайдер возвращает структурированны�
 `verification/broker.py` создаёт in-memory сессию, а `freeproxy-verify`
 открывает профиль после явного подтверждения. Детали:
 [verification.md](verification.md).
+
+## Веб-интерфейс `/ui`
+
+`/ui` — отдельный HTML/Jinja2-роутер (`src/freeproxy/ui/`) с JSON API
+`/ui/api/*`. Он не меняет ни `/v1/*`, ни `/admin/*`:
+
+- UI-роуты исключены из OpenAPI (`include_in_schema=False`), `/v1` и `/admin`
+  сохраняют свои схемы и заголовки;
+- данные берутся из тех же runtime-объектов и `services/admin_ops.py`, без
+  копирования логики `ProxyService`/`ClientLimiter`;
+- HTML/JSON/SSE проходят через чистый ASGI middleware, который добавляет CSP и
+  остальные security-заголовки только для `/ui*`, не буферизуя поток;
+- сессии, CSRF и throttling живут в памяти процесса; cookie `fp_ui_session`
+  (`HttpOnly`, `SameSite=Lax`, `Path=/ui`, `Secure` на HTTPS) несёт только
+  случайный ID, а флаг авторизации и CSRF-токен хранятся на сервере;
+- playground вызывает `POST /v1/chat/completions` через
+  `StreamingASGITransport` с первым клиентским ключом, нормализует SSE в
+  события `meta/delta/reasoning/usage/done/error` и закрывает upstream/client
+  в `finally`. Admin key и client key в браузер не попадают.
+
+`configure_logging` создаёт ring buffer (`deque(maxlen=500)`) для страницы
+логов; записи редактируются `sanitize.redact_text`, traceback и тела запросов
+не сохраняются. Детали и ограничения: [ui.md](ui.md).
 
 ## Слоты и streaming
 

@@ -20,9 +20,11 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import admin, chat, health, models, responses
+from .api.body_limit import BodyLimitMiddleware, connection_close_headers
 from .auth.paths import AuthPaths
+from .auth_throttle import AuthThrottle
 from .cli_io import make_output_robust
-from .config import ProviderConfig, ProxyConfig, Settings, load_proxy_config
+from .config import ProviderConfig, ProxyConfig, Settings, is_loopback_host, load_proxy_config
 from .egress import EgressProxyMode, ProxyPool
 from .errors import ConfigurationError, ProxyError, VerificationRequired
 from .logging import configure_logging
@@ -40,6 +42,11 @@ from .providers.http import ProviderHTTP
 from .rate_limit import ClientLimiter
 from .services.proxy import ProxyService
 from .services.routing import ModelRouter
+from .ui import UIError, UISessionStore, render_error_page
+from .ui import router as ui_router
+from .ui.rendering import STATIC_DIR
+from .ui.security import UI_SECURITY_HEADERS, UISecurityHeadersMiddleware
+from .ui.static import LoopbackOnlyStaticFiles
 from .verification.broker import VerificationBroker
 from .verification.browser import validate_refreshed_credentials
 
@@ -155,7 +162,13 @@ def create_app(
             f"FP_DEFAULT_ALIAS='{settings.default_alias}' is not defined in "
             f"providers config aliases (available: {available})"
         )
-    configure_logging(settings.log_level, settings.log_format)
+    log_buffer = configure_logging(settings.log_level, settings.log_format)
+    if settings.admin_key and not is_loopback_host(settings.host):
+        logger.warning(
+            "UI and admin API are reachable over HTTP on non-loopback host %s; "
+            "use a TLS reverse proxy",
+            settings.host,
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -448,6 +461,9 @@ def create_app(
     app.state.settings = settings
     app.state.proxy_config = proxy_config
     app.state.started_at = time.time()
+    app.state.log_buffer = log_buffer
+    app.state.ui_sessions = UISessionStore()
+    app.state.admin_auth_throttle = AuthThrottle()
 
     app.add_middleware(
         RequestContextMiddleware,
@@ -457,6 +473,9 @@ def create_app(
             else settings.rate_limit_profile.value
         ),
     )
+    # Body limit must be inside CORS (added next) and inside the UI security
+    # middleware (added last), so its 413/408 responses keep CORS/UI headers.
+    app.add_middleware(BodyLimitMiddleware, settings_getter=lambda: app.state.settings)
     if settings.cors_origin_list:
         app.add_middleware(
             CORSMiddleware,
@@ -504,9 +523,13 @@ def create_app(
             ],
         )
 
+    app.add_middleware(UISecurityHeadersMiddleware)
+
     @app.exception_handler(ProxyError)
     async def proxy_error_handler(request: Request, exc: ProxyError) -> JSONResponse:
         headers = dict(exc.headers)
+        if exc.status_code in {408, 413}:
+            headers.update(connection_close_headers(request.scope))
         rate_headers = getattr(request.state, "rate_limit_headers", None)
         if isinstance(rate_headers, dict):
             for name, value in rate_headers.items():
@@ -532,10 +555,39 @@ def create_app(
             headers=headers,
         )
 
+    @app.exception_handler(UIError)
+    async def ui_error_handler(request: Request, exc: UIError) -> Any:
+        close_headers = (
+            connection_close_headers(request.scope) if exc.status_code in {408, 413} else None
+        )
+        if request.url.path.startswith("/ui/api/"):
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error": {"message": exc.message, "code": exc.code}},
+                headers=close_headers,
+            )
+        return render_error_page(
+            request,
+            exc.status_code,
+            exc.code,
+            exc.message,
+            headers=close_headers,
+        )
+
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        if request.url.path.startswith("/ui"):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": {
+                        "message": "Некорректный запрос.",
+                        "code": "validation_error",
+                    }
+                },
+            )
         return JSONResponse(
             status_code=422,
             content={
@@ -550,11 +602,19 @@ def create_app(
         )
 
     @app.exception_handler(StarletteHTTPException)
-    async def http_error_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    async def http_error_handler(request: Request, exc: StarletteHTTPException) -> Any:
         code = {
             404: "not_found",
             405: "method_not_allowed",
         }.get(exc.status_code, "http_error")
+        if request.url.path.startswith("/ui"):
+            if request.url.path.startswith("/ui/api/"):
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={"error": {"message": str(exc.detail), "code": code}},
+                    headers=exc.headers,
+                )
+            return render_error_page(request, exc.status_code, code, str(exc.detail))
         error_type = "invalid_request_error" if 400 <= exc.status_code < 500 else "api_error"
         return JSONResponse(
             status_code=exc.status_code,
@@ -570,11 +630,45 @@ def create_app(
         )
 
     @app.exception_handler(Exception)
-    async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception(
-            "unhandled error",
-            extra={"request_id": getattr(request.state, "request_id", None)},
-        )
+    async def unhandled_error_handler(request: Request, exc: Exception) -> Any:
+        path = request.url.path
+        is_ui = path == "/ui" or path.startswith("/ui/")
+        if is_ui:
+            # UI errors must not put a request body, prompt or token from the
+            # exception text into logs; keep only the exception type.
+            logger.error(
+                "unhandled ui error (%s)",
+                type(exc).__name__,
+                extra={
+                    "request_id": getattr(request.state, "request_id", None),
+                    "event": "ui.unhandled_error",
+                    "status": "failed",
+                },
+            )
+        else:
+            logger.exception(
+                "unhandled error",
+                extra={"request_id": getattr(request.state, "request_id", None)},
+            )
+        if path.startswith("/ui/api/"):
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "error": {
+                        "message": "Внутренняя ошибка UI.",
+                        "code": "internal_error",
+                    }
+                },
+                headers=dict(UI_SECURITY_HEADERS),
+            )
+        if is_ui:
+            return render_error_page(
+                request,
+                500,
+                "internal_error",
+                "Внутренняя ошибка UI.",
+                headers=dict(UI_SECURITY_HEADERS),
+            )
         return JSONResponse(
             status_code=500,
             content={
@@ -592,6 +686,15 @@ def create_app(
     app.include_router(responses.router)
     app.include_router(models.router)
     app.include_router(admin.router)
+    app.mount(
+        "/ui/static",
+        LoopbackOnlyStaticFiles(
+            str(STATIC_DIR),
+            settings_getter=lambda: app.state.settings,
+        ),
+        name="ui-static",
+    )
+    app.include_router(ui_router)
 
     def custom_openapi() -> dict[str, Any]:
         if app.openapi_schema:

@@ -33,6 +33,7 @@ _ERROR_RESPONSES = {
     400: {"description": "Invalid request"},
     401: {"description": "Invalid or missing API key"},
     404: {"description": "Unknown model or provider"},
+    408: {"description": "Request body read timeout"},
     413: {"description": "Request body too large"},
     429: {"description": "Client or provider rate limit"},
     500: {"description": "Internal error"},

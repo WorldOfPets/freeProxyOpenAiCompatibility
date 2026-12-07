@@ -22,6 +22,7 @@ async def root(request: Request) -> dict[str, Any]:
         "ready": "/readyz",
         "models": "/v1/models",
         "chat": "/v1/chat/completions",
+        "ui": "/ui",
     }
 
 

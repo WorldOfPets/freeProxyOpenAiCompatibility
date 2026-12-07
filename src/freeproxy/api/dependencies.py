@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from fastapi import Depends, Request
 
+from ..auth_throttle import AuthThrottle, throttle_peer
 from ..errors import AdminAuthorizationError, AuthenticationError, RateLimitExceeded
 from ..rate_limit import ClientLimiter, ClientLimitResult
 
@@ -120,33 +121,75 @@ async def enforce_client_concurrency(
         lease.release()
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_PROXY_MARKER_HEADERS = (
+    "forwarded",
+    "x-forwarded-for",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+)
+
+
+def loopback_admin_violation(request: Request) -> str | None:
+    """Return why this request is not a trusted loopback admin request.
+
+    The check is shared by ``/admin`` and the local UI.  Any forwarding/proxy
+    marker header is rejected because a reverse proxy without an admin key
+    must not turn the loopback-only mode into a network-exposed one.
+    """
+    forwarded = any(request.headers.get(name) for name in _PROXY_MARKER_HEADERS)
+    peer = request.client.host if request.client else ""
+    host_header = request.headers.get("host", "")
+    host_name = urlsplit(f"//{host_header}").hostname or ""
+    if forwarded or peer not in _LOOPBACK_HOSTS or host_name not in _LOOPBACK_HOSTS:
+        return (
+            "Admin endpoints are loopback-only when FP_ADMIN_API_KEY is not set; "
+            "set FP_ADMIN_API_KEY when using a reverse proxy or custom hostname"
+        )
+    return None
+
+
+def _admin_throttle(request: Request) -> AuthThrottle:
+    throttle = getattr(request.app.state, "admin_auth_throttle", None)
+    if throttle is None:
+        throttle = AuthThrottle()
+        request.app.state.admin_auth_throttle = throttle
+    return throttle
+
+
 async def require_admin(request: Request) -> None:
     settings = request.app.state.settings
     if settings.admin_key:
+        peer = throttle_peer(
+            request,
+            trust_proxy_headers=settings.trust_proxy_headers,
+            admin_key=settings.admin_key,
+        )
+        throttle = _admin_throttle(request)
+        if not throttle.consume(peer):
+            raise RateLimitExceeded(
+                "Too many failed admin authentication attempts",
+                retry_after=60,
+                scope="admin",
+            )
         candidates = _tokens_from_headers(request)
         admin_header = request.headers.get("x-admin-key", "").strip()
         if admin_header:
             candidates.append(admin_header)
-        if not any(
+        valid = any(
             secrets.compare_digest(candidate.encode("utf-8"), settings.admin_key.encode("utf-8"))
             for candidate in candidates
-        ):
+        )
+        if not valid:
             raise AdminAuthorizationError()
+        throttle.clear(peer)
         return
 
-    forwarded = request.headers.get("forwarded") or request.headers.get("x-forwarded-for")
-    peer = request.client.host if request.client else ""
-    host_header = request.headers.get("host", "")
-    host_name = urlsplit(f"//{host_header}").hostname or ""
-    if (
-        forwarded
-        or peer not in {"127.0.0.1", "::1", "localhost", "testclient"}
-        or host_name not in {"127.0.0.1", "::1", "localhost", "testclient"}
-    ):
-        raise AdminAuthorizationError(
-            "Admin endpoints are loopback-only when FP_ADMIN_API_KEY is not set; "
-            "set FP_ADMIN_API_KEY when using a reverse proxy or custom hostname"
-        )
+    violation = loopback_admin_violation(request)
+    if violation is not None:
+        raise AdminAuthorizationError(violation)
     # A browser cannot send this header on a simple cross-site request without
     # a CORS preflight, which blocks loopback CSRF.
     if request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get(
