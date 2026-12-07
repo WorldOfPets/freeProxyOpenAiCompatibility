@@ -88,7 +88,6 @@ def render_error_page(
     code: str,
     message: str,
     *,
-    csrf_token: str = "",
     headers: Mapping[str, str] | None = None,
 ) -> HTMLResponse:
     return render(
@@ -98,7 +97,6 @@ def render_error_page(
             "status_code": status_code,
             "code": code,
             "message": message,
-            "csrf_token": csrf_token,
         },
         status_code=status_code,
         headers=headers,

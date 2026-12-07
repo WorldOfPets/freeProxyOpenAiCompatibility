@@ -3,7 +3,6 @@ from __future__ import annotations
 import secrets
 import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated
@@ -15,14 +14,13 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..api.dependencies import loopback_admin_violation
+from ..auth_throttle import LOGIN_MAX_FAILURES, LOGIN_WINDOW_SECONDS, AuthThrottle
 from .errors import UIError
 
 SESSION_COOKIE = "fp_ui_session"
 SESSION_TTL_SECONDS = 8 * 60 * 60
 SESSION_IDLE_TTL_SECONDS = 30 * 60
 MAX_SESSIONS = 256
-LOGIN_MAX_FAILURES = 5
-LOGIN_WINDOW_SECONDS = 60.0
 
 CSP_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -157,70 +155,7 @@ class UISessionStore:
             return len(self._sessions)
 
 
-class LoginThrottle:
-    """Per-peer-IP failure window for the login form.
-
-    ``X-Forwarded-For`` and ``Forwarded`` are intentionally ignored: they are
-    client-controlled unless a reverse proxy is trusted, and trusting them
-    would let an attacker rotate the throttle key. ``consume`` performs the
-    prune/check/record step under one lock so concurrent logins cannot exceed
-    the configured budget.
-    """
-
-    def __init__(
-        self,
-        *,
-        max_failures: int = LOGIN_MAX_FAILURES,
-        window_seconds: float = LOGIN_WINDOW_SECONDS,
-        max_peers: int = 1024,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self.max_failures = max(1, max_failures)
-        self.window_seconds = window_seconds
-        self.max_peers = max(1, max_peers)
-        self._clock = clock
-        self._failures: dict[str, deque[float]] = {}
-        self._lock = threading.Lock()
-
-    def _prune_locked(self, key: str, now: float) -> deque[float]:
-        failures = self._failures.get(key)
-        if failures is None:
-            return deque()
-        cutoff = now - self.window_seconds
-        while failures and failures[0] <= cutoff:
-            failures.popleft()
-        if not failures:
-            self._failures.pop(key, None)
-        return failures
-
-    def _prune_all_locked(self, now: float) -> None:
-        for key in list(self._failures):
-            self._prune_locked(key, now)
-
-    def _evict_oldest_locked(self) -> None:
-        if not self._failures:
-            return
-        oldest = min(self._failures, key=lambda key: self._failures[key][-1])
-        self._failures.pop(oldest, None)
-
-    def consume(self, peer: str) -> bool:
-        """Atomically check and record one login attempt for *peer*."""
-        now = self._clock()
-        with self._lock:
-            failures = self._prune_locked(peer, now)
-            if len(failures) >= self.max_failures:
-                return False
-            if peer not in self._failures:
-                self._prune_all_locked(now)
-                if len(self._failures) >= self.max_peers:
-                    self._evict_oldest_locked()
-            failures.append(now)
-            self._failures[peer] = failures
-            return True
-
-    def clear(self, peer: str) -> None:
-        with self._lock:
-            self._failures.pop(peer, None)
+LoginThrottle = AuthThrottle
 
 
 def peer_address(request: Request) -> str:
@@ -244,13 +179,15 @@ def request_is_https(request: Request) -> bool:
 def _forwarded_proto(request: Request) -> str | None:
     """Return a trusted ``X-Forwarded-Proto`` value, or ``None``.
 
-    The header is only trusted when an admin key is configured and the direct
-    peer is loopback (a local reverse proxy). A remote client cannot influence
-    Origin validation or cookie security by sending the header itself.
+    The header is trusted only when an admin key is configured and either the
+    direct peer is loopback (a local reverse proxy) or the operator explicitly
+    enabled ``FP_TRUST_PROXY_HEADERS``. A bare client cannot influence Origin
+    validation or cookie security by sending the header itself.
     """
-    if not request.app.state.settings.admin_key:
+    settings = request.app.state.settings
+    if not settings.admin_key:
         return None
-    if peer_address(request) not in _TRUSTED_PROXY_PEERS:
+    if not settings.trust_proxy_headers and peer_address(request) not in _TRUSTED_PROXY_PEERS:
         return None
     forwarded = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
     return forwarded if forwarded in {"http", "https"} else None
@@ -319,9 +256,9 @@ def _expected_origin(request: Request) -> str:
 
     ``uvicorn`` is started with ``proxy_headers=False``, so a TLS reverse proxy
     that terminates HTTPS before the gateway is seen as ``http``. The
-    ``X-Forwarded-Proto`` header is only consulted for a loopback proxy peer in
-    admin-key mode: in loopback mode such forwarding headers are rejected
-    outright and a cross-site form cannot set a custom header anyway.
+    ``X-Forwarded-Proto`` header is consulted only for a loopback proxy peer or
+    when ``FP_TRUST_PROXY_HEADERS`` is explicitly enabled, and only in
+    admin-key mode: a cross-site form cannot set a custom header anyway.
     """
     base = urlsplit(str(request.base_url))
     scheme = _forwarded_proto(request) or base.scheme

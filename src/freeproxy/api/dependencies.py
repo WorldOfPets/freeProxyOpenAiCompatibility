@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from fastapi import Depends, Request
 
+from ..auth_throttle import AuthThrottle, throttle_peer
 from ..errors import AdminAuthorizationError, AuthenticationError, RateLimitExceeded
 from ..rate_limit import ClientLimiter, ClientLimitResult
 
@@ -150,18 +151,40 @@ def loopback_admin_violation(request: Request) -> str | None:
     return None
 
 
+def _admin_throttle(request: Request) -> AuthThrottle:
+    throttle = getattr(request.app.state, "admin_auth_throttle", None)
+    if throttle is None:
+        throttle = AuthThrottle()
+        request.app.state.admin_auth_throttle = throttle
+    return throttle
+
+
 async def require_admin(request: Request) -> None:
     settings = request.app.state.settings
     if settings.admin_key:
+        peer = throttle_peer(
+            request,
+            trust_proxy_headers=settings.trust_proxy_headers,
+            admin_key=settings.admin_key,
+        )
+        throttle = _admin_throttle(request)
+        if not throttle.consume(peer):
+            raise RateLimitExceeded(
+                "Too many failed admin authentication attempts",
+                retry_after=60,
+                scope="admin",
+            )
         candidates = _tokens_from_headers(request)
         admin_header = request.headers.get("x-admin-key", "").strip()
         if admin_header:
             candidates.append(admin_header)
-        if not any(
+        valid = any(
             secrets.compare_digest(candidate.encode("utf-8"), settings.admin_key.encode("utf-8"))
             for candidate in candidates
-        ):
+        )
+        if not valid:
             raise AdminAuthorizationError()
+        throttle.clear(peer)
         return
 
     violation = loopback_admin_violation(request)

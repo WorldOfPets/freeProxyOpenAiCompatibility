@@ -685,18 +685,18 @@ def test_log_buffer_ring_and_redaction() -> None:
     buffer.add(record("four", level=logging.ERROR, provider="qwen"))
 
     assert buffer.size == 3
-    entries = buffer.entries(after=0, limit=10)
+    entries = buffer.page(after=0, limit=10)[0]
     assert [entry["seq"] for entry in entries] == [2, 3, 4]
     assert "abcdefghijklmnop" not in entries[0]["message"]
     assert "supersecret" not in entries[0]["message"]
     assert "sk-abcdefghijkl" not in entries[0]["message"]
     assert "[redacted]" in entries[0]["message"]
 
-    after = buffer.entries(after=2)
+    after = buffer.page(after=2)[0]
     assert [entry["seq"] for entry in after] == [3, 4]
-    assert [entry["seq"] for entry in buffer.entries(level="warning")] == [3]
-    assert [entry["seq"] for entry in buffer.entries(provider="qwen")] == [4]
-    assert [entry["seq"] for entry in buffer.entries(after=3, level="error")] == [4]
+    assert [entry["seq"] for entry in buffer.page(level="warning")[0]] == [3]
+    assert [entry["seq"] for entry in buffer.page(provider="qwen")[0]] == [4]
+    assert [entry["seq"] for entry in buffer.page(after=3, level="error")[0]] == [4]
 
     exc = record("failed")
     exc.exc_info = (ValueError, ValueError("boom-secret"), None)
@@ -705,7 +705,7 @@ def test_log_buffer_ring_and_redaction() -> None:
     rendered = json.dumps(entry)
     assert "Traceback" not in rendered
     assert "boom-secret" not in rendered
-    assert buffer.next_after(0) == 5
+    assert buffer.page(after=0)[1] == 5
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .api import admin, chat, health, models, responses
 from .api.body_limit import BodyLimitMiddleware
 from .auth.paths import AuthPaths
+from .auth_throttle import AuthThrottle
 from .cli_io import make_output_robust
 from .config import ProviderConfig, ProxyConfig, Settings, is_loopback_host, load_proxy_config
 from .egress import EgressProxyMode, ProxyPool
@@ -457,6 +458,7 @@ def create_app(
     app.state.started_at = time.time()
     app.state.log_buffer = log_buffer
     app.state.ui_sessions = UISessionStore()
+    app.state.admin_auth_throttle = AuthThrottle()
 
     app.add_middleware(
         RequestContextMiddleware,
@@ -466,6 +468,9 @@ def create_app(
             else settings.rate_limit_profile.value
         ),
     )
+    # Body limit must be inside CORS (added next) and inside the UI security
+    # middleware (added last), so its 413/408 responses keep CORS/UI headers.
+    app.add_middleware(BodyLimitMiddleware, settings_getter=lambda: app.state.settings)
     if settings.cors_origin_list:
         app.add_middleware(
             CORSMiddleware,
@@ -513,7 +518,6 @@ def create_app(
             ],
         )
 
-    app.add_middleware(BodyLimitMiddleware, settings_getter=lambda: app.state.settings)
     app.add_middleware(UISecurityHeadersMiddleware)
 
     @app.exception_handler(ProxyError)

@@ -170,22 +170,6 @@ class LogBuffer:
                 next_after = after
             return result, max(after, next_after), len(self._entries)
 
-    def entries(
-        self,
-        *,
-        after: int = 0,
-        limit: int = 100,
-        level: str | None = None,
-        provider: str | None = None,
-    ) -> list[dict[str, Any]]:
-        return self.page(after=after, limit=limit, level=level, provider=provider)[0]
-
-    def next_after(self, after: int = 0) -> int:
-        with self._lock:
-            if not self._entries:
-                return after
-            return max(after, self._entries[-1]["seq"])
-
     def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(entry) for entry in self._entries]

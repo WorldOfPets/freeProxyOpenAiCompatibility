@@ -10,10 +10,14 @@ from typing import Any
 
 import httpx
 import pytest
+from starlette.requests import Request
 
 from freeproxy.api.body_limit import BodyLimitMiddleware
+from freeproxy.config import Settings
 from freeproxy.logging import LogBuffer
 from freeproxy.sanitize import redact_text, safe_url
+from freeproxy.ui.errors import UIError
+from freeproxy.ui.router import _read_form
 from freeproxy.ui.security import CSP_POLICY, LoginThrottle, UISessionStore
 from freeproxy.ui.stream import UITestChatResponse, UITestChatStream, _error_from_body
 
@@ -274,6 +278,8 @@ def test_redaction_covers_labels_json_keys_and_absolute_paths() -> None:
         ("token: Bearer short-secret", "short-secret"),
         ('{"token": "short secret"}', "short secret"),
         ('{"access_token": "two words"}', "two words"),
+        ("token='short", "short"),
+        ('{"token": "short secret}', "short secret"),
     ]
     for text, secret in cases:
         redacted = redact_text(text)
@@ -315,6 +321,9 @@ def test_redaction_covers_labels_json_keys_and_absolute_paths() -> None:
         assert redact_text(text) == text
     quoted_path = '"/Users/Alice Smith/secret"'
     assert quoted_path not in redact_text(quoted_path)
+    trail = redact_text("failed at /Users/alice/secret request_id=abc123")
+    assert "[path]" in trail
+    assert "request_id=abc123" in trail
     assert redact_text("/tmpfoo") == "/tmpfoo"
     assert redact_text("/homepage") == "/homepage"
     assert "max_tokens=10" in redact_text("max_tokens=10")
@@ -658,6 +667,13 @@ async def test_ui_audit_events_have_no_secrets_or_ips(caplog: pytest.LogCaptureF
     assert "wrong-key" not in rendered
     assert "127.0.0.1" not in rendered
     assert "10.0.0.5" not in rendered
+    serialized_records = json.dumps(
+        [{key: str(value) for key, value in record.__dict__.items()} for record in records]
+    )
+    assert ADMIN_KEY not in serialized_records
+    assert "wrong-key" not in serialized_records
+    assert "127.0.0.1" not in serialized_records
+    assert "10.0.0.5" not in serialized_records
 
 
 @pytest.mark.asyncio
@@ -874,3 +890,383 @@ async def test_auth_export_failure_is_audited(
         record.event == "ui.auth_export" and record.status == "failure" for record in records
     )
     assert "sentinel-export-body" not in caplog.text
+
+
+def test_control_body_limit_and_settings_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    default = Settings(_env_file=None, api_keys="q" * 32)
+    assert default.control_max_body_bytes == 512 * 1024
+    assert default.trust_proxy_headers is False
+
+    monkeypatch.setenv("FP_CONTROL_MAX_BODY_BYTES", "4096")
+    monkeypatch.setenv("FP_TRUST_PROXY_HEADERS", "true")
+    settings = Settings(_env_file=None, api_keys="q" * 32)
+    assert settings.control_max_body_bytes == 4096
+    assert settings.trust_proxy_headers is True
+
+    limited = make_settings(max_body_bytes=8192, control_max_body_bytes=1024)
+    middleware = BodyLimitMiddleware(
+        lambda scope, receive, send: None, settings_getter=lambda: limited
+    )
+    body = b"x" * 2048
+    sent, called = asyncio.run(
+        _run_body_limit(
+            middleware,
+            messages=[{"type": "http.request", "body": body, "more_body": False}],
+        )
+    )
+    assert _sent_status(sent) == 413
+    assert called == []
+
+    sent, called = asyncio.run(
+        _run_body_limit(
+            middleware,
+            path="/v1/chat/completions",
+            messages=[{"type": "http.request", "body": body, "more_body": False}],
+        )
+    )
+    assert _sent_status(sent) == 200
+    assert called == [body]
+
+
+@pytest.mark.asyncio
+async def test_control_body_limit_applies_to_ui_api() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(max_body_bytes=8192, control_max_body_bytes=1024)
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        response = await client.post(
+            "/ui/api/rate-limit",
+            content=b"x" * 2048,
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 413
+        assert response.json()["error"]["code"] == "payload_too_large"
+
+
+def _form_scope(app: Any, headers: list[tuple[bytes, bytes]] | None = None) -> dict[str, Any]:
+    return {
+        "type": "http",
+        "method": "POST",
+        "path": "/ui/login",
+        "headers": headers or [(b"content-type", b"application/x-www-form-urlencoded")],
+        "app": app,
+        "state": {},
+        "client": ("127.0.0.1", 1),
+        "query_string": b"",
+    }
+
+
+@pytest.mark.asyncio
+async def test_read_form_rejects_oversize_and_timeout() -> None:
+    from freeproxy.main import create_app
+
+    app = create_app(
+        make_settings(body_read_timeout_seconds=0.01),
+        make_config(),
+        start_discovery=False,
+    )
+    oversized = b"a" * (64 * 1024 + 1)
+    oversized_messages = [
+        {"type": "http.request", "body": oversized, "more_body": False},
+    ]
+
+    async def oversized_receive() -> dict[str, Any]:
+        return oversized_messages.pop(0)
+
+    with pytest.raises(UIError) as exc_info:
+        await _read_form(Request(_form_scope(app), oversized_receive))
+    assert exc_info.value.status_code == 413
+    assert exc_info.value.code == "payload_too_large"
+
+    blocker = asyncio.Event()
+
+    async def slow_receive() -> dict[str, Any]:
+        await blocker.wait()
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(UIError) as timeout_info:
+        await _read_form(Request(_form_scope(app), slow_receive))
+    assert timeout_info.value.status_code == 408
+    assert timeout_info.value.code == "request_timeout"
+
+
+@pytest.mark.asyncio
+async def test_trust_proxy_headers_allows_remote_tls_proxy() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        admin_api_key=ADMIN_KEY,
+        trust_proxy_headers=True,
+    )
+    async with gateway(settings, make_config(), handler) as (app, _client):
+        remote = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("10.0.0.7", 2345)),
+            base_url="http://127.0.0.1",
+        )
+        async with remote:
+            page = await remote.get("/ui", headers={"X-Forwarded-Proto": "https"})
+            csrf = _input_csrf(page.text)
+            session_cookie = page.headers["set-cookie"].split(";", 1)[0]
+            login = await remote.post(
+                "/ui/login",
+                data={"admin_key": ADMIN_KEY, "csrf_token": csrf},
+                headers={
+                    "Origin": "https://127.0.0.1",
+                    "X-Forwarded-Proto": "https",
+                    "Cookie": session_cookie,
+                },
+            )
+            assert login.status_code == 303
+            assert "secure" in page.headers["set-cookie"].lower()
+            assert "secure" in login.headers["set-cookie"].lower()
+
+
+@pytest.mark.asyncio
+async def test_trust_proxy_headers_without_admin_key_is_ignored() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(admin_api_key="", trust_proxy_headers=True)
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        page = await client.get("/ui", headers={"X-Forwarded-Proto": "https"})
+        assert "secure" not in page.headers["set-cookie"].lower()
+
+
+@pytest.mark.asyncio
+async def test_throttle_key_uses_forwarded_for_when_enabled() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        admin_api_key=ADMIN_KEY,
+        trust_proxy_headers=True,
+    )
+    async with gateway(settings, make_config(), handler) as (app, _client):
+        remote = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("10.0.0.8", 2346)),
+            base_url="http://127.0.0.1",
+        )
+        async with remote:
+            page = await remote.get("/ui", headers={"X-Forwarded-For": "198.51.100.7"})
+            csrf = _input_csrf(page.text)
+            for _ in range(5):
+                failed = await remote.post(
+                    "/ui/login",
+                    data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                    headers={"X-Forwarded-For": "198.51.100.7"},
+                )
+                assert failed.status_code == 401
+            blocked = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={"X-Forwarded-For": "198.51.100.7"},
+            )
+            assert blocked.status_code == 429
+
+            other_peer = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={"X-Forwarded-For": "198.51.100.8"},
+            )
+            assert other_peer.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_admin_key_throttle_is_atomic_and_clears_on_success() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        for _ in range(4):
+            failed = await client.get(
+                "/admin/status",
+                headers={"X-Admin-Key": "wrong-key-000000000000"},
+            )
+            assert failed.status_code == 403
+
+        allowed = await client.get(
+            "/admin/status",
+            headers={"X-Admin-Key": ADMIN_KEY},
+        )
+        assert allowed.status_code == 200
+
+        for _ in range(5):
+            failed = await client.get(
+                "/admin/status",
+                headers={"X-Admin-Key": "wrong-key-000000000000"},
+            )
+            assert failed.status_code == 403
+        blocked = await client.get(
+            "/admin/status",
+            headers={"X-Admin-Key": "wrong-key-000000000000"},
+        )
+        assert blocked.status_code == 429
+        assert blocked.json()["error"]["code"] == "rate_limit_exceeded"
+        assert blocked.headers["x-ratelimit-scope"] == "admin"
+
+
+@pytest.mark.asyncio
+async def test_admin_throttle_uses_forwarded_for_when_enabled() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        admin_api_key=ADMIN_KEY,
+        trust_proxy_headers=True,
+    )
+    async with gateway(settings, make_config(), handler) as (app, _client):
+        remote = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("10.0.0.9", 2347)),
+            base_url="http://127.0.0.1",
+        )
+        async with remote:
+            for _ in range(5):
+                failed = await remote.get(
+                    "/admin/status",
+                    headers={
+                        "X-Admin-Key": "wrong-key-000000000000",
+                        "X-Forwarded-For": "198.51.100.20",
+                    },
+                )
+                assert failed.status_code == 403
+            blocked = await remote.get(
+                "/admin/status",
+                headers={
+                    "X-Admin-Key": "wrong-key-000000000000",
+                    "X-Forwarded-For": "198.51.100.20",
+                },
+            )
+            assert blocked.status_code == 429
+            other = await remote.get(
+                "/admin/status",
+                headers={
+                    "X-Admin-Key": "wrong-key-000000000000",
+                    "X-Forwarded-For": "198.51.100.21",
+                },
+            )
+            assert other.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_413_keeps_cors_headers() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        cors_origins="https://admin.example",
+        max_body_bytes=8192,
+        control_max_body_bytes=1024,
+    )
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        response = await client.post(
+            "/admin/rate-limit-profile",
+            content=b"x" * 2048,
+            headers={
+                "Origin": "https://admin.example",
+                "Content-Type": "application/json",
+            },
+        )
+    assert response.status_code == 413
+    assert response.headers["access-control-allow-origin"] == "https://admin.example"
+
+
+@pytest.mark.asyncio
+async def test_error_page_keeps_real_csrf_for_logout() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        await _login(client)
+        page = await client.get("/ui/does-not-exist")
+        assert page.status_code == 404
+        csrf = _meta_csrf(page.text)
+        logout = await client.post("/ui/logout", data={"csrf_token": csrf})
+        assert logout.status_code == 303
+
+
+@pytest.mark.asyncio
+async def test_ui_test_chat_response_abort_closes_real_stream() -> None:
+    cleaned = asyncio.Event()
+
+    async def fake_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/event-stream")],
+                }
+            )
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    stream = UITestChatStream(
+        fake_app,
+        model="auto",
+        prompt="hi",
+        max_tokens=1,
+        api_key=None,
+    )
+    response = UITestChatResponse(stream, media_type="text/event-stream")
+    blocker = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await blocker.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body" and message.get("body"):
+            raise RuntimeError("client disconnected")
+
+    scope = {"type": "http", "method": "GET", "path": "/ui/api/test-chat", "headers": []}
+    with pytest.raises(RuntimeError):
+        await response(scope, receive, send)
+
+    assert stream.closed is True
+    assert stream._client.is_closed  # noqa: SLF001
+    assert stream._upstream is not None and stream._upstream.is_closed  # noqa: SLF001
+    await asyncio.wait_for(cleaned.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_ui_test_chat_aclose_can_retry_after_cancellation() -> None:
+    class FlakyUpstream:
+        calls = 0
+
+        async def aclose(self) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise asyncio.CancelledError
+
+    class FakeClient:
+        closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = UITestChatStream(
+        lambda scope, receive, send: None,  # noqa: ARG005 - not iterated
+        model="auto",
+        prompt="hi",
+        max_tokens=1,
+        api_key=None,
+    )
+    await stream._client.aclose()  # noqa: SLF001 - replace with fakes below
+    upstream = FlakyUpstream()
+    client = FakeClient()
+    stream._upstream = upstream  # noqa: SLF001
+    stream._client = client  # type: ignore[assignment]  # noqa: SLF001
+
+    with pytest.raises(asyncio.CancelledError):
+        await stream.aclose()
+    assert stream.closed is False
+    # Both resources are closed even when the upstream closer raises.
+    assert client.closed is True
+
+    await stream.aclose()
+    assert stream.closed is True
+    assert client.closed is True
+    assert upstream.calls == 2

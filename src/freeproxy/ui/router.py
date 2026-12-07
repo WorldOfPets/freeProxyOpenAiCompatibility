@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Stre
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..auth.paths import AuthPaths
+from ..auth_throttle import throttle_peer
 from ..config import RateLimitProfile
 from ..errors import ProviderNotFound
 from ..services import admin_ops
@@ -24,7 +25,6 @@ from .security import (
     UISessionCapacityError,
     UISessionStore,
     clear_session_cookie,
-    peer_address,
     request_is_https,
     require_authenticated,
     require_csrf,
@@ -226,7 +226,11 @@ async def login_submit(request: Request) -> Any:
         return RedirectResponse("/ui", status_code=303)
 
     throttle = _throttle(request)
-    peer = peer_address(request)
+    peer = throttle_peer(
+        request,
+        trust_proxy_headers=settings.trust_proxy_headers,
+        admin_key=settings.admin_key,
+    )
     if not throttle.consume(peer):
         _audit(request, "ui.login", status="blocked")
         raise UIError(
@@ -572,26 +576,36 @@ async def _read_form(request: Request) -> dict[str, str]:
             status_code=400,
             code="invalid_form",
         )
+    limit = 64 * 1024
     declared = request.headers.get("content-length")
     if declared:
         try:
-            if int(declared) > 64 * 1024:
+            if int(declared) > limit:
                 raise UIError(
                     "Слишком большая форма.",
                     status_code=413,
-                    code="invalid_form",
+                    code="payload_too_large",
                 )
         except ValueError:
             pass
+    settings = request.app.state.settings
     buffer = bytearray()
-    async for chunk in request.stream():
-        buffer.extend(chunk)
-        if len(buffer) > 64 * 1024:
-            raise UIError(
-                "Слишком большая форма.",
-                status_code=413,
-                code="invalid_form",
-            )
+    try:
+        async with asyncio.timeout(settings.body_read_timeout_seconds):
+            async for chunk in request.stream():
+                if len(buffer) + len(chunk) > limit:
+                    raise UIError(
+                        "Слишком большая форма.",
+                        status_code=413,
+                        code="payload_too_large",
+                    )
+                buffer.extend(chunk)
+    except TimeoutError:
+        raise UIError(
+            "Таймаут чтения формы.",
+            status_code=408,
+            code="request_timeout",
+        ) from None
     try:
         text = bytes(buffer).decode("utf-8")
     except UnicodeDecodeError:

@@ -27,7 +27,7 @@ _KEY_VALUE_RE = re.compile(
     r"client[\s_-]?secret|password|passwd|admin[\s_-]?key|key"
     r")\b(?P=key_quote)\s*(?P<sep>[=:])\s*"
     r"(?:"
-    r"(?P<value_quote>[\"'])(?P<quoted_value>.*?)(?P=value_quote)"
+    r"(?P<value_quote>[\"'])(?P<quoted_value>.*?)(?:(?P=value_quote)|$)"
     r"|"
     r"(?!\[redacted\])(?:bearer\s+)?(?P<value>[^\s,;&\"'}\]]+)"
     r")"
@@ -45,9 +45,10 @@ _ABS_PATH_RE = re.compile(
     r"Users|home|root|etc|srv|mnt|usr|opt|tmp|var|bin|lib|run|proc|dev|boot|"
     r"snap|app|data)"
     r"(?=/|$|\s|[\"'])"
-    r"[^\"'<>]*"
-    r"|[A-Za-z]:\\[^\"'<>]*"
-    r"|\\\\[A-Za-z0-9._-]+\\[^\"'<>]*"
+    r"(?:(?!\s+[A-Za-z_][A-Za-z0-9_]*=)[^\"'<>])*"
+    r"|[A-Za-z]:\\(?:(?!\s+[A-Za-z_][A-Za-z0-9_]*=)[^\"'<>])*"
+    r"|\\\\[A-Za-z0-9._-]+\\"
+    r"(?:(?!\s+[A-Za-z_][A-Za-z0-9_]*=)[^\"'<>])*"
     r")"
 )
 

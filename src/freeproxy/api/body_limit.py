@@ -111,7 +111,7 @@ class BodyLimitMiddleware:
             return
 
         settings = self._settings_getter()
-        limit = settings.max_body_bytes
+        limit = min(settings.control_max_body_bytes, settings.max_body_bytes)
         declared = _content_length(scope)
         if declared is not None and declared > limit:
             await _send_json(send, 413, _PAYLOAD_TOO_LARGE)

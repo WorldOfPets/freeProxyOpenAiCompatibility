@@ -163,6 +163,7 @@ class UITestChatStream:
         self._upstream: httpx.Response | None = None
         self._closed = False
         self._task: asyncio.Task[Any] | None = None
+        self._cleanup_task: asyncio.Task[None] | None = None
 
     @property
     def closed(self) -> bool:
@@ -321,21 +322,55 @@ class UITestChatStream:
     async def aclose(self) -> None:
         if self._closed:
             return
-        self._closed = True
         task = self._task
         current = asyncio.current_task()
         if task is not None and task is not current and not task.done():
             task.cancel()
+
+        cleanup = self._cleanup_task
+        if cleanup is None:
+            cleanup = asyncio.create_task(self._close_resources(), name="ui-test-chat-cleanup")
+            self._cleanup_task = cleanup
+
+        cancelled = False
+        while True:
+            try:
+                # Run cleanup in its own task so a cancellation of the response
+                # task cannot interrupt it between upstream and client close.
+                await asyncio.shield(cleanup)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+                if cleanup.done():
+                    break
+                continue
+
+        try:
+            cleanup.result()
+        except BaseException:
+            self._closed = False
+            self._cleanup_task = None
+            raise
+        self._closed = True
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _close_resources(self) -> None:
+        first_error: BaseException | None = None
         upstream = self._upstream
         if upstream is not None:
             try:
                 await upstream.aclose()
-            except Exception:  # noqa: BLE001 - cleanup must not mask the event stream
+            except BaseException as exc:  # noqa: BLE001 - close the other resource too
+                first_error = first_error or exc
                 logger.debug("error closing ui test-chat upstream", exc_info=True)
         try:
             await self._client.aclose()
-        except Exception:  # noqa: BLE001 - cleanup must not mask the event stream
+        except BaseException as exc:  # noqa: BLE001 - preserve the first error
+            first_error = first_error or exc
             logger.debug("error closing ui test-chat client", exc_info=True)
+        if first_error is not None:
+            raise first_error
 
 
 class UITestChatResponse(StreamingResponse):
@@ -350,29 +385,6 @@ class UITestChatResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self._ui_stream.aclose()
-
-
-async def test_chat_stream(
-    app: Any,
-    *,
-    model: str,
-    prompt: str,
-    max_tokens: int,
-    api_key: str | None,
-) -> AsyncIterator[bytes]:
-    """Compatibility wrapper returning the normalized SSE iterator."""
-    stream = UITestChatStream(
-        app,
-        model=model,
-        prompt=prompt,
-        max_tokens=max_tokens,
-        api_key=api_key,
-    )
-    try:
-        async for chunk in stream:
-            yield chunk
-    finally:
-        await stream.aclose()
 
 
 def safe_header(response: httpx.Response, name: str) -> str | None:
@@ -392,5 +404,4 @@ __all__ = [
     "sse_event",
     "sse_response_headers",
     "test_chat_max_tokens",
-    "test_chat_stream",
 ]
