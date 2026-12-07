@@ -43,7 +43,8 @@ class LaunchResult:
         return "шлюз запущен в фоне"
 
 
-def gateway_origin(raw: Mapping[str, str]) -> str:
+def _host_port(raw: Mapping[str, str]) -> tuple[str, int]:
+    """Resolve the validated host and port shared by the launcher and origin."""
     host = (env_value(raw, "FP_HOST") or up.DEFAULT_HOST).strip() or up.DEFAULT_HOST
     try:
         port = int((env_value(raw, "FP_PORT") or str(up.DEFAULT_PORT)).strip())
@@ -51,6 +52,11 @@ def gateway_origin(raw: Mapping[str, str]) -> str:
         port = up.DEFAULT_PORT
     if not 1 <= port <= 65535:
         port = up.DEFAULT_PORT
+    return host, port
+
+
+def gateway_origin(raw: Mapping[str, str]) -> str:
+    host, port = _host_port(raw)
     return up._gateway_origin(host, port)
 
 
@@ -101,12 +107,8 @@ def start_or_reuse_gateway(
     timeout: float = 30.0,
 ) -> LaunchResult:
     """Ensure exactly one healthy gateway answers at the configured origin."""
-    origin = gateway_origin(raw)
-    host = (env_value(raw, "FP_HOST") or up.DEFAULT_HOST).strip() or up.DEFAULT_HOST
-    try:
-        port = int((env_value(raw, "FP_PORT") or str(up.DEFAULT_PORT)).strip())
-    except ValueError:
-        port = up.DEFAULT_PORT
+    host, port = _host_port(raw)
+    origin = up._gateway_origin(host, port)
 
     client = _new_client()
     try:

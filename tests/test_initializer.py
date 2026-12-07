@@ -13,8 +13,10 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from unittest import mock
 
+import httpx
 import pytest
 
+from freeproxy import up
 from freeproxy.auth.store import TokenStore
 from freeproxy.check import CheckReport, CheckResult
 from freeproxy.config import DEFAULT_AUTH_STORE_PATH, Settings
@@ -764,6 +766,225 @@ def test_launch_timeout_stops_spawned(monkeypatch: pytest.MonkeyPatch, tmp_path:
     with pytest.raises(InitializerError):
         launch.start_or_reuse_gateway(cwd=tmp_path, raw={})
     assert stopped
+
+
+def test_launch_result_state_text() -> None:
+    reused = LaunchResult(
+        "http://127.0.0.1:8080", started=False, already_running=True, log_path=None
+    )
+    started = LaunchResult(
+        "http://127.0.0.1:8080", started=True, already_running=False, log_path=None
+    )
+
+    assert "переиспользован" in reused.state
+    assert "запущен" in started.state
+
+
+@pytest.mark.parametrize("port", ["not-a-port", "", "0", "-1", "65536", "999999"])
+def test_gateway_origin_falls_back_for_invalid_port(port: str) -> None:
+    assert launch.gateway_origin({"FP_PORT": port}) == "http://127.0.0.1:8080"
+
+
+def test_gateway_origin_blank_host_uses_default() -> None:
+    assert launch.gateway_origin({"FP_HOST": "   ", "FP_PORT": "9090"}) == "http://127.0.0.1:9090"
+
+
+class _FailingClient:
+    def __init__(self, error_type: type[Exception]) -> None:
+        self.error_type = error_type
+
+    def get(self, url: str) -> httpx.Response:
+        raise self.error_type("transport failed")
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [httpx.ConnectError, httpx.InvalidURL, ValueError, OSError, UnicodeError],
+)
+def test_health_ok_swallows_transport_errors(error_type: type[Exception]) -> None:
+    assert launch._health_ok(_FailingClient(error_type), "http://127.0.0.1:1") is False
+
+
+def test_health_ok_requires_a_2xx_status() -> None:
+    class _Client:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+
+        def get(self, url: str) -> httpx.Response:
+            return httpx.Response(self.status_code)
+
+    assert launch._health_ok(_Client(200), "http://127.0.0.1:1") is True
+    assert launch._health_ok(_Client(204), "http://127.0.0.1:1") is True
+    assert launch._health_ok(_Client(302), "http://127.0.0.1:1") is False
+    assert launch._health_ok(_Client(503), "http://127.0.0.1:1") is False
+
+
+def test_wait_for_health_polls_until_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers = iter([False, True])
+    sleeps: list[float] = []
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: next(answers))
+    monkeypatch.setattr(launch.time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(launch.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    assert launch._wait_for_health(object(), "http://127.0.0.1:8080", timeout=5.0) is True
+    assert sleeps == [launch.POLL_INTERVAL_SECONDS]
+
+
+def test_wait_for_health_times_out_without_sleeping(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
+    monkeypatch.setattr(launch.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(launch.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    assert launch._wait_for_health(object(), "http://127.0.0.1:8080", timeout=0.0) is False
+    assert sleeps == []
+
+
+class _FakeSocket:
+    instances: list[_FakeSocket] = []
+
+    def __init__(self, family: int, kind: int) -> None:
+        self.family = family
+        self.kind = kind
+        self.bound: tuple[str, int] | None = None
+        _FakeSocket.instances.append(self)
+
+    def __enter__(self) -> _FakeSocket:
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+    def setsockopt(self, *args: object) -> None:
+        return None
+
+    def bind(self, address: tuple[str, int]) -> None:
+        self.bound = address
+
+
+def test_port_free_wildcard_binds_all_interfaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    _FakeSocket.instances = []
+    monkeypatch.setattr(launch.socket, "socket", _FakeSocket)
+
+    assert launch._port_free("0.0.0.0", 8123) is True
+    sock = _FakeSocket.instances[-1]
+    assert sock.family == launch.socket.AF_INET
+    assert sock.bound == ("", 8123)
+
+
+def test_port_free_ipv6_host_uses_ipv6_family(monkeypatch: pytest.MonkeyPatch) -> None:
+    _FakeSocket.instances = []
+    monkeypatch.setattr(launch.socket, "socket", _FakeSocket)
+
+    assert launch._port_free("[::1]", 8123) is True
+    sock = _FakeSocket.instances[-1]
+    assert sock.family == launch.socket.AF_INET6
+    assert sock.bound == ("::1", 8123)
+
+
+@pytest.mark.parametrize("error_type", [OSError, OverflowError, ValueError, UnicodeError])
+def test_port_free_returns_false_when_bind_fails(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    class _BusySocket(_FakeSocket):
+        def bind(self, address: tuple[str, int]) -> None:
+            raise error_type("bind failed")
+
+    _FakeSocket.instances = []
+    monkeypatch.setattr(launch.socket, "socket", _BusySocket)
+
+    assert launch._port_free("127.0.0.1", 8123) is False
+
+
+def test_launch_invalid_port_falls_back_to_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_port_free(host: str, port: int) -> bool:
+        seen.update(host=host, port=port)
+        return False
+
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
+    monkeypatch.setattr(launch, "_port_free", fake_port_free)
+    with pytest.raises(InitializerError):
+        launch.start_or_reuse_gateway(cwd=tmp_path, raw={"FP_PORT": "not-a-port"})
+
+    assert seen == {"host": up.DEFAULT_HOST, "port": up.DEFAULT_PORT}
+
+
+@pytest.mark.parametrize(
+    ("raw_port", "expected_port"),
+    [
+        ("0", up.DEFAULT_PORT),
+        ("65536", up.DEFAULT_PORT),
+        ("999999", up.DEFAULT_PORT),
+        ("1", 1),
+        ("65535", 65535),
+    ],
+)
+def test_launch_uses_the_validated_port(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    raw_port: str,
+    expected_port: int,
+) -> None:
+    seen: dict[str, object] = {}
+    started: list[dict[str, object]] = []
+
+    def fake_port_free(host: str, port: int) -> bool:
+        seen.update(host=host, port=port)
+        return True
+
+    def fake_start_gateway(**kwargs: object) -> object:
+        started.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
+    monkeypatch.setattr(launch, "_port_free", fake_port_free)
+    monkeypatch.setattr(launch, "_wait_for_health", lambda client, origin, timeout: True)
+    monkeypatch.setattr(launch.up, "start_gateway", fake_start_gateway)
+    monkeypatch.setattr(launch.up, "log_path", lambda: tmp_path / "gateway.log")
+    monkeypatch.setattr(launch.up, "pid_path", lambda: tmp_path / "gateway.pid")
+
+    result = launch.start_or_reuse_gateway(cwd=tmp_path, raw={"FP_PORT": raw_port})
+
+    assert seen == {"host": up.DEFAULT_HOST, "port": expected_port}
+    assert result.origin == launch.gateway_origin({"FP_PORT": raw_port})
+    assert result.origin == f"http://127.0.0.1:{expected_port}"
+    assert result.started
+    assert started
+
+
+@pytest.mark.parametrize("raw_port", ["0", "65536", "999999"])
+def test_launch_busy_error_uses_the_validated_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw_port: str
+) -> None:
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
+    monkeypatch.setattr(launch, "_port_free", lambda host, port: False)
+
+    with pytest.raises(InitializerError) as excinfo:
+        launch.start_or_reuse_gateway(cwd=tmp_path, raw={"FP_PORT": raw_port})
+
+    assert f"порт {up.DEFAULT_PORT} " in excinfo.value.message
+    assert f"порт {raw_port} " not in excinfo.value.message
+
+
+def test_launch_wraps_start_gateway_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def boom(**kwargs: object) -> object:
+        raise up.UpError("не удалось запустить", "проверьте журнал")
+
+    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
+    monkeypatch.setattr(launch, "_port_free", lambda host, port: True)
+    monkeypatch.setattr(launch.up, "log_path", lambda: tmp_path / "gateway.log")
+    monkeypatch.setattr(launch.up, "pid_path", lambda: tmp_path / "gateway.pid")
+    monkeypatch.setattr(launch.up, "start_gateway", boom)
+
+    with pytest.raises(InitializerError) as excinfo:
+        launch.start_or_reuse_gateway(cwd=tmp_path, raw={})
+
+    assert excinfo.value.message == "не удалось запустить"
+    assert excinfo.value.hint == "проверьте журнал"
 
 
 # --------------------------------------------------------------------------- #
