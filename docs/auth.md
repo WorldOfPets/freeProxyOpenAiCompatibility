@@ -156,7 +156,7 @@ Auth store: secrets/tokens.json
   qwen      : ok, token=987 chars, expires=2026-11-22 12:30 UTC, cookies=True
   glm       : ok, token=1100 chars, expires=2026-12-01 10:00 UTC, cookies=True
   arena     : ok, session cookies=True
-  yandex    : ok, api_key=yes, folder=yes
+  yandex    : api_key=yes, folder=yes, source=env
 ```
 
 ## 5. Обновление токенов

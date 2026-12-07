@@ -735,11 +735,15 @@ captcha SDK и установка CA всегда идут напрямую. Е�
 | `qwen/qwen3.8-max`, `qwen/qwen3.7-plus`, ... | Qwen |
 | `deepseek/deepseek-chat`, `deepseek/deepseek-reasoner`, ... | DeepSeek |
 | `giga/GigaChat-3-Ultra`, `giga/GigaChat-3-Pro`, ... | GigaChat |
-| `yandex/yandexgpt-5.1`, `yandex/aliceai-llm`, ... | YandexGPT (только после локального opt-in) |
+| `yandex/yandexgpt-5.1`, `yandex/aliceai-llm`, ... | YandexGPT (после `freeproxy-auth login yandex` или `YANDEX_*`) |
 | `pollinations/openai-fast` | Pollinations Classic (только при `FP_DEMO_PROVIDER=true`) |
 
-YandexGPT выключен по умолчанию и не входит в alias'ы: пока он не включён в
-`config/providers.local.json`, `yandex/...` отвечает `404 model_not_found`.
+YandexGPT выключен по умолчанию и не входит в alias'ы. Основной путь —
+`uv run freeproxy-auth login yandex` (или `login all`): ключ и folder ID
+попадают в token store, а `auto_enable: true` включает провайдера при старте.
+`YANDEX_API_KEY`/`YANDEX_FOLDER_ID` в env — альтернатива с приоритетом над
+store. Без этих credentials `yandex/...` отвечает `404 model_not_found`.
+`config/providers.local.json` нужен только чтобы переопределить поля/лимиты.
 Настройка: [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
 Alias'ы из `config/providers.json`:

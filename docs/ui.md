@@ -203,8 +203,8 @@ cookies; `base_url` проходит через `safe_url` (userinfo удаля�
 не отдаёт абсолютный путь store: под CWD путь относительный, под домашним
 каталогом — `~/...`, иначе basename. GigaChat показывает только
 `SET|INCOMPLETE|MISSING` и наличие CA bundle, без значений. Для Yandex auth API
-отдаёт только `has_api_key`/`has_folder_id` и `profile_present: false`; значения
-`api_key`/`folder_id` не выводятся.
+отдаёт только `has_api_key`/`has_folder_id`, `profile_present: false` и
+`source` (`env`/`config`/`store`); значения `api_key`/`folder_id` не выводятся.
 
 `GET /ui/api/models` показывает все enabled-модели, включая `yandex/...`, если
 провайдер включён через token store или `YANDEX_*`/`auto_enable`. `/readyz`,
