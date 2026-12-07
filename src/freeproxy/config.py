@@ -188,7 +188,25 @@ class ProviderConfig(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     base_url: str
     api_key: SecretStr = SecretStr("")
-    auth_mode: Literal["bearer", "x-api-key", "none"] = "bearer"
+    auth_mode: Literal["bearer", "x-api-key", "api-key", "none"] = "bearer"
+    # Yandex AI Studio-style folder/project ID. It is substituted into
+    # ``model_template`` and is never logged or exposed to clients.
+    folder_id: str = Field(
+        default="",
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]*$",
+        repr=False,
+    )
+    # Upstream model URI template, e.g. ``gpt://{folder}/{model}``. Only the
+    # ``{model}`` and ``{folder}`` placeholders are supported; ``{model}`` must
+    # appear exactly once. Plain providers keep the identity template.
+    model_template: str = Field(default="{model}", min_length=1, max_length=300)
+    max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
+    discover_models: bool = True
+    supports_vision: bool = True
+    # Replace the upstream model string (which may contain a folder ID) with
+    # the public model ID in JSON, SSE and error bodies.
+    rewrite_response_model: bool = False
     prefix: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,31}$")
     enabled: bool = True
     models: list[str] = Field(default_factory=list)
@@ -296,6 +314,32 @@ class ProviderConfig(BaseModel):
             cleaned[name] = header_value
         return cleaned
 
+    @field_validator("model_template")
+    @classmethod
+    def _validate_model_template(cls, value: str) -> str:
+        if any(ch in value for ch in "\r\n"):
+            raise ValueError("model_template must not contain newlines")
+        value = value.strip()
+        if not value:
+            raise ValueError("model_template must not be empty")
+        if value.count("{model}") != 1:
+            raise ValueError("model_template must contain exactly one '{model}' placeholder")
+        remainder = value.replace("{model}", "").replace("{folder}", "")
+        if "{" in remainder or "}" in remainder:
+            raise ValueError(
+                "model_template supports only the '{model}' and '{folder}' placeholders"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_folder(self) -> ProviderConfig:
+        if self.enabled and "{folder}" in self.model_template and not self.folder_id:
+            raise ValueError(
+                f"provider '{self.id}': folder_id is required when model_template "
+                "uses the '{folder}' placeholder"
+            )
+        return self
+
     @model_validator(mode="after")
     def _validate_secrets(self) -> ProviderConfig:
         key = self.api_key.get_secret_value()
@@ -336,6 +380,17 @@ class ProviderConfig(BaseModel):
     @property
     def health_check_url(self) -> str:
         return self.health_url or f"{self.base_url}/health"
+
+    def upstream_model(self, model: str) -> str:
+        """Render the upstream model URI for a public model ID.
+
+        Uses plain ``str.replace`` instead of ``str.format`` so an operator's
+        template can never interpret model names as format expressions.
+        """
+        model = model.strip()
+        if "{folder}" in self.model_template and not self.folder_id:
+            raise ValueError(f"provider '{self.id}': folder_id is required to build the model URI")
+        return self.model_template.replace("{folder}", self.folder_id).replace("{model}", model)
 
 
 class ProxyConfig(BaseModel):
