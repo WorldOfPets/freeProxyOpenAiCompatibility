@@ -141,6 +141,7 @@
       "model_template": "gpt://{folder}/{model}",
       "prefix": "yandex",
       "enabled": false,
+      "auto_enable": true,
       "models": [
         "yandexgpt-5.1",
         "yandexgpt-5-pro",

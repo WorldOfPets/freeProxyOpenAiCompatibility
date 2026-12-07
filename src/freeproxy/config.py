@@ -108,6 +108,7 @@ _RESERVED_HEADERS = {
 }
 _ALIAS_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:/@+#-]{1,200}$")
+_FOLDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HEADER_NAME_PATTERN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -213,6 +214,9 @@ class ProviderConfig(BaseModel):
     rewrite_response_model: bool = False
     prefix: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,31}$")
     enabled: bool = True
+    # When true, load_proxy_config enables this provider if the manual-login
+    # token store already holds the required credentials (Yandex).
+    auto_enable: bool = False
     models: list[str] = Field(default_factory=list)
     default_model: str = Field(min_length=1, max_length=200)
     models_path: str = "/models"
@@ -1029,6 +1033,111 @@ def _provider_flag(value: object) -> bool:
     return bool(value)
 
 
+def _raw_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _valid_api_key_value(value: str) -> bool:
+    return bool(value) and "${" not in value and not any(ch in value for ch in "\r\n")
+
+
+def _valid_folder_value(value: str) -> bool:
+    return bool(_FOLDER_ID_PATTERN.fullmatch(value))
+
+
+def _valid_base_url_value(value: str) -> bool:
+    if not value:
+        return False
+    parts = urlsplit(value)
+    return (
+        parts.scheme in {"http", "https"}
+        and bool(parts.netloc)
+        and not parts.username
+        and not parts.password
+        and not parts.query
+        and not parts.fragment
+    )
+
+
+def _header_value(headers: object, name: str) -> str:
+    if not isinstance(headers, dict):
+        return ""
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == name.lower():
+            return _raw_text(value)
+    return ""
+
+
+def _apply_auth_store_overlay(providers: list[Any], auth_store: Path | None) -> None:
+    """Fill/enable ``auto_enable`` providers from the manual-login store.
+
+    Env/config values win. Missing, unreadable or incomplete store data leaves
+    the provider disabled instead of failing the whole registry. Only the
+    provider ID and exception type are logged.
+    """
+    store = None
+    if auth_store is not None:
+        try:
+            from .auth.store import TokenStore
+
+            store = TokenStore(auth_store)
+        except Exception as exc:  # noqa: BLE001 - config must never break on auth
+            logger.warning(
+                "auth store overlay unavailable (%s); auto_enable providers stay disabled",
+                type(exc).__name__,
+            )
+
+    for provider in providers:
+        if not isinstance(provider, dict) or not _provider_flag(provider.get("auto_enable", False)):
+            continue
+        provider_id = provider.get("id")
+        if not isinstance(provider_id, str) or not provider_id:
+            continue
+
+        stored: dict[str, Any] | None = None
+        if store is not None:
+            try:
+                stored = store.provider(provider_id)
+            except Exception as exc:  # noqa: BLE001 - log no values
+                logger.warning(
+                    "cannot read auth store entry for provider '%s' (%s); "
+                    "keeping it disabled unless env/config has credentials",
+                    provider_id,
+                    type(exc).__name__,
+                )
+
+        api_key = _raw_text(provider.get("api_key"))
+        if not _valid_api_key_value(api_key):
+            stored_key = _raw_text(stored.get("api_key")) if isinstance(stored, dict) else ""
+            if _valid_api_key_value(stored_key):
+                api_key = stored_key
+                provider["api_key"] = stored_key
+
+        folder_id = _raw_text(provider.get("folder_id"))
+        if not _valid_folder_value(folder_id):
+            stored_folder = _raw_text(stored.get("folder_id")) if isinstance(stored, dict) else ""
+            if _valid_folder_value(stored_folder):
+                folder_id = stored_folder
+                provider["folder_id"] = stored_folder
+
+        base_url = _raw_text(provider.get("base_url"))
+        stored_base_url = _raw_text(stored.get("base_url")) if isinstance(stored, dict) else ""
+        if not _valid_base_url_value(base_url) and _valid_base_url_value(stored_base_url):
+            provider["base_url"] = stored_base_url
+
+        if _valid_folder_value(folder_id):
+            extra_headers = provider.get("extra_headers")
+            if not isinstance(extra_headers, dict):
+                extra_headers = {}
+                provider["extra_headers"] = extra_headers
+            if not _header_value(extra_headers, "OpenAI-Project"):
+                extra_headers["OpenAI-Project"] = folder_id
+            if not _header_value(extra_headers, "x-project"):
+                extra_headers["x-project"] = folder_id
+
+        provider["enabled"] = bool(_valid_api_key_value(api_key) and _valid_folder_value(folder_id))
+
+
 def _expand_env(value: str, env: Mapping[str, str], missing: set[str]) -> str:
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
@@ -1058,6 +1167,7 @@ def load_proxy_config(
     path: Path | str,
     *,
     env: Mapping[str, str] | None = None,
+    auth_store: Path | None = None,
 ) -> ProxyConfig:
     config_path = Path(path)
     env_values = dict(env) if env is not None else _load_env()
@@ -1088,6 +1198,12 @@ def load_proxy_config(
             f"Missing environment variables referenced by providers config: {names}. "
             "Set them in the environment or in .env."
         )
+
+    # Manual-login providers (Yandex) stay disabled until the auth store has an
+    # API key and folder ID. The overlay runs before demo switches so a
+    # FP_DEMO_ONLY process can still disable them last.
+    if isinstance(data, dict) and isinstance(data.get("providers"), list):
+        _apply_auth_store_overlay(data["providers"], auth_store)
 
     # Demo providers are never enabled by accident: the registry ships them
     # disabled and only an explicit opt-in flips them on. A custom registry

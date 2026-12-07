@@ -383,7 +383,16 @@ def _local_config(
         )
         default_alias = env_value(raw, "FP_DEFAULT_ALIAS") or "auto"
     try:
-        return load_proxy_config(providers_file, env=raw), providers_file, default_alias, None
+        return (
+            load_proxy_config(
+                providers_file,
+                env=raw,
+                auth_store=settings.auth_store_path if settings is not None else None,
+            ),
+            providers_file,
+            default_alias,
+            None,
+        )
     except ConfigurationError as exc:
         return None, providers_file, default_alias, str(exc)
     except (OSError, UnicodeError) as exc:

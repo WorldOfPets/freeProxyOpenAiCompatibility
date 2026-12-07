@@ -167,7 +167,10 @@ def create_app(
     egress_pool: ProxyPool | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
-    proxy_config = proxy_config or load_proxy_config(settings.providers_file)
+    proxy_config = proxy_config or load_proxy_config(
+        settings.providers_file,
+        auth_store=settings.auth_store_path,
+    )
     if settings.default_alias not in proxy_config.aliases:
         available = ", ".join(sorted(proxy_config.aliases)) or "none"
         raise ConfigurationError(

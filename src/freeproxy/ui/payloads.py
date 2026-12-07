@@ -11,7 +11,7 @@ from ..auth.store import AuthStoreError
 from ..sanitize import safe_path, safe_url
 from ..services import admin_ops
 
-_STORE_PROVIDERS = ("deepseek", "qwen", "glm", "arena")
+_STORE_PROVIDERS = ("deepseek", "qwen", "glm", "arena", "yandex")
 _GIGA_FIELDS = ("giga_auth_key", "giga_client_id", "giga_client_secret")
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
 
@@ -130,10 +130,13 @@ def _auth_payload_sync(paths: AuthPaths, settings: Any) -> dict[str, Any]:
         status = {}
     for provider in _STORE_PROVIDERS:
         item = status.get(provider, {}) if isinstance(status, dict) else {}
-        try:
-            profile_present = paths.browser_profile(provider).exists()
-        except (OSError, ValueError):
-            profile_present = False
+        is_manual = provider == "yandex"
+        profile_present = False
+        if not is_manual:
+            try:
+                profile_present = paths.browser_profile(provider).exists()
+            except (OSError, ValueError):
+                profile_present = False
         result["providers"].append(
             {
                 "provider": provider,
@@ -142,6 +145,9 @@ def _auth_payload_sync(paths: AuthPaths, settings: Any) -> dict[str, Any]:
                 "has_cookies": bool(item.get("has_cookies")),
                 "token_length": int(item.get("token_length") or 0),
                 "profile_present": profile_present,
+                "has_api_key": bool(item.get("has_api_key")),
+                "has_folder_id": bool(item.get("has_folder_id")),
+                "manual": is_manual,
             }
         )
     return result

@@ -78,8 +78,8 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=5.0)
     args = parser.parse_args()
 
-    config = load_proxy_config(Path(args.config))
     settings = Settings()
+    config = load_proxy_config(Path(args.config), auth_store=settings.auth_store_path)
     auth = TokenStore(settings.auth_store_path)
     healthy = 0
     with httpx.Client(timeout=args.timeout, follow_redirects=False, trust_env=False) as client:
