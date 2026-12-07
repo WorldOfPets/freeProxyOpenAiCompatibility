@@ -152,6 +152,7 @@ async def test_yandex_admin_status_and_log_buffer_hide_folder(auth_headers):
     assert "extra_headers" not in yandex_status
     assert "folder_id" not in yandex_status
     serialized_logs = json.dumps(logs)
+    assert any(entry.get("provider") == "yandex" for entry in logs)
     assert FOLDER_ID not in serialized_logs
     assert "gpt://" not in serialized_logs
 
