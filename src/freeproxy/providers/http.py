@@ -99,6 +99,10 @@ class ProviderHTTP:
                 if not isinstance(model_id, str):
                     continue
                 model_id = model_id.strip()
+                # Discovery must not publish or route folder-scoped URIs such
+                # as ``gpt://<folder>/<model>``; those belong only upstream.
+                if "://" in model_id:
+                    continue
                 if is_safe_model_id(model_id) and model_id not in ids:
                     ids.append(model_id)
         return ids[:500]

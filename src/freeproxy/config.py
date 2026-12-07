@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
 from pydantic import (
@@ -196,6 +196,7 @@ class ProviderConfig(BaseModel):
         max_length=64,
         pattern=r"^[A-Za-z0-9_-]*$",
         repr=False,
+        exclude=True,
     )
     # Upstream model URI template, e.g. ``gpt://{folder}/{model}``. Only the
     # ``{model}`` and ``{folder}`` placeholders are supported; ``{model}`` must
@@ -263,7 +264,11 @@ class ProviderConfig(BaseModel):
             raise ValueError("health_url must not contain credentials")
         if parts.query or parts.fragment:
             raise ValueError("health_url must not contain a query or fragment")
-        return value
+        # ``${YANDEX_BASE_URL}/models`` keeps a trailing slash from the env
+        # value; collapse duplicate path separators so health checks do not
+        # request ``/v1//models``.
+        path = re.sub(r"/{2,}", "/", parts.path)
+        return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
     @field_validator("models_path", "chat_path")
     @classmethod
@@ -317,9 +322,8 @@ class ProviderConfig(BaseModel):
     @field_validator("model_template")
     @classmethod
     def _validate_model_template(cls, value: str) -> str:
-        if any(ch in value for ch in "\r\n"):
-            raise ValueError("model_template must not contain newlines")
-        value = value.strip()
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError("model_template must not contain whitespace or control characters")
         if not value:
             raise ValueError("model_template must not be empty")
         if value.count("{model}") != 1:
@@ -333,11 +337,24 @@ class ProviderConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_folder(self) -> ProviderConfig:
-        if self.enabled and "{folder}" in self.model_template and not self.folder_id:
-            raise ValueError(
-                f"provider '{self.id}': folder_id is required when model_template "
-                "uses the '{folder}' placeholder"
-            )
+        if "{folder}" in self.model_template:
+            if self.discover_models:
+                raise ValueError(
+                    f"provider '{self.id}': discover_models must be false when "
+                    "model_template uses '{folder}' because discovered model IDs "
+                    "would contain the folder ID"
+                )
+            if not self.rewrite_response_model:
+                raise ValueError(
+                    f"provider '{self.id}': rewrite_response_model must be true when "
+                    "model_template uses '{folder}' so responses do not expose the "
+                    "folder ID"
+                )
+            if self.enabled and not self.folder_id:
+                raise ValueError(
+                    f"provider '{self.id}': folder_id is required when model_template "
+                    "uses the '{folder}' placeholder"
+                )
         return self
 
     @model_validator(mode="after")

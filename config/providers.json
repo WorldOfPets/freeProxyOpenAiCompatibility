@@ -136,7 +136,7 @@
       "base_url": "${YANDEX_BASE_URL:-https://llm.api.cloud.yandex.net/v1}",
       "api_key": "${YANDEX_API_KEY:-}",
       "auth_mode": "api-key",
-      "auth_required": false,
+      "auth_required": true,
       "folder_id": "${YANDEX_FOLDER_ID:-}",
       "model_template": "gpt://{folder}/{model}",
       "prefix": "yandex",

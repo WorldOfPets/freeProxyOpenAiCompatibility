@@ -122,7 +122,7 @@ def test_default_provider_config_is_native_and_valid():
         assert yandex.enabled is False
         assert yandex.native is None
         assert yandex.auth_mode == "api-key"
-        assert yandex.auth_required is False
+        assert yandex.auth_required is True
         assert yandex.model_template == "gpt://{folder}/{model}"
         assert yandex.max_tokens_field == "max_completion_tokens"
         assert yandex.discover_models is False
@@ -303,6 +303,8 @@ def test_yandex_model_template_env_expansion(tmp_path):
                         "auth_required": False,
                         "folder_id": "${TEST_YANDEX_FOLDER}",
                         "model_template": "${TEST_YANDEX_TEMPLATE}",
+                        "discover_models": False,
+                        "rewrite_response_model": True,
                         "models": ["yandexgpt-5.1"],
                         "default_model": "yandexgpt-5.1",
                     }
@@ -335,6 +337,8 @@ def test_upstream_model_does_not_interpret_model_as_format_string():
         auth_mode="api-key",
         folder_id="folder-1",
         model_template="gpt://{folder}/{model}",
+        discover_models=False,
+        rewrite_response_model=True,
     )
     assert provider.upstream_model("model-{folder}") == "gpt://folder-1/model-{folder}"
 
@@ -348,6 +352,8 @@ def test_folder_placeholder_requires_folder_id():
             auth_mode="api-key",
             auth_required=False,
             enabled=True,
+            discover_models=False,
+            rewrite_response_model=True,
             models=["yandexgpt-5.1"],
             default_model="yandexgpt-5.1",
             model_template="gpt://{folder}/{model}",
@@ -360,6 +366,8 @@ def test_folder_placeholder_requires_folder_id():
         auth_mode="api-key",
         auth_required=False,
         enabled=False,
+        discover_models=False,
+        rewrite_response_model=True,
         models=["yandexgpt-5.1"],
         default_model="yandexgpt-5.1",
         model_template="gpt://{folder}/{model}",
@@ -409,6 +417,187 @@ def test_invalid_folder_ids_are_rejected(folder):
             models=["yandexgpt-5.1"],
             default_model="yandexgpt-5.1",
         )
+
+
+@pytest.mark.parametrize(
+    ("discover_models", "rewrite_response_model", "message"),
+    [
+        (True, True, "discover_models"),
+        (False, False, "rewrite_response_model"),
+    ],
+)
+def test_folder_model_template_requires_static_discovery_and_rewrite(
+    discover_models,
+    rewrite_response_model,
+    message,
+):
+    with pytest.raises(ValidationError, match=message):
+        ProviderConfig(
+            id="yandex",
+            name="Yandex",
+            base_url="https://yandex.test/v1",
+            auth_mode="api-key",
+            auth_required=False,
+            enabled=False,
+            folder_id="folder-1",
+            model_template="gpt://{folder}/{model}",
+            discover_models=discover_models,
+            rewrite_response_model=rewrite_response_model,
+            models=["yandexgpt-5.1"],
+            default_model="yandexgpt-5.1",
+        )
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "gpt://{folder}/ {model}",
+        "gpt://{folder}/\t{model}",
+        "gpt://{folder}/{model}\x00",
+        "gpt://{folder}/{model} ",
+    ],
+)
+def test_model_template_rejects_whitespace_and_control_characters(template):
+    with pytest.raises(ValidationError, match="whitespace or control"):
+        ProviderConfig(
+            id="yandex",
+            name="Yandex",
+            base_url="https://yandex.test/v1",
+            auth_mode="api-key",
+            auth_required=False,
+            enabled=False,
+            folder_id="folder-1",
+            discover_models=False,
+            rewrite_response_model=True,
+            models=["yandexgpt-5.1"],
+            default_model="yandexgpt-5.1",
+            model_template=template,
+        )
+
+
+def test_enabled_provider_with_folder_template_requires_api_key():
+    with pytest.raises(ValidationError, match="auth_required is true but api_key is empty"):
+        ProviderConfig(
+            id="yandex",
+            name="Yandex",
+            base_url="https://yandex.test/v1",
+            api_key="",
+            auth_mode="api-key",
+            auth_required=True,
+            enabled=True,
+            folder_id="folder-1",
+            discover_models=False,
+            rewrite_response_model=True,
+            models=["yandexgpt-5.1"],
+            default_model="yandexgpt-5.1",
+            model_template="gpt://{folder}/{model}",
+        )
+    disabled = ProviderConfig(
+        id="yandex",
+        name="Yandex",
+        base_url="https://yandex.test/v1",
+        api_key="",
+        auth_mode="api-key",
+        auth_required=True,
+        enabled=False,
+        folder_id="folder-1",
+        discover_models=False,
+        rewrite_response_model=True,
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        model_template="gpt://{folder}/{model}",
+    )
+    assert disabled.auth_required is True
+
+
+def test_folder_id_is_excluded_from_model_dump_and_repr():
+    provider = make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        auth_mode="none",
+        auth_required=False,
+        folder_id="folder-1",
+    )
+    assert "folder_id" not in provider.model_dump()
+    assert "folder-1" not in repr(provider)
+
+
+def test_health_url_collapses_duplicate_path_slashes():
+    provider = ProviderConfig(
+        id="yandex",
+        name="Yandex",
+        base_url="https://yandex.test/v1",
+        auth_mode="none",
+        auth_required=False,
+        health_url="https://yandex.test/v1//models",
+        default_model="m",
+    )
+    assert provider.health_url == "https://yandex.test/v1/models"
+    assert provider.health_check_url == "https://yandex.test/v1/models"
+
+
+def test_yandex_health_url_normalizes_env_trailing_slash():
+    config = load_proxy_config(
+        "config/providers.json",
+        env={
+            "YANDEX_API_KEY": "test-yandex-key",
+            "YANDEX_FOLDER_ID": "folder-1",
+            "YANDEX_BASE_URL": "https://yandex.test/v1/",
+        },
+    )
+    yandex = config.provider_map["yandex"]
+    assert yandex.base_url == "https://yandex.test/v1"
+    assert yandex.health_url == "https://yandex.test/v1/models"
+    assert yandex.health_check_url == "https://yandex.test/v1/models"
+
+
+@pytest.mark.parametrize("name", ["Authorization", "X-API-Key"])
+def test_reserved_extra_headers_are_rejected(name):
+    with pytest.raises(ValidationError, match="reserved"):
+        ProviderConfig(
+            id="yandex",
+            name="Yandex",
+            base_url="https://yandex.test/v1",
+            auth_mode="none",
+            auth_required=False,
+            default_model="m",
+            extra_headers={name: "secret"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_discovery_filters_folder_scoped_model_uris():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {"id": "gpt://folder-1/yandexgpt-5.1"},
+                    {"id": "yandexgpt-5-pro"},
+                ]
+            },
+        )
+
+    provider = make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        api_key="test-yandex-key",
+        auth_mode="api-key",
+        folder_id="folder-1",
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        http = ProviderHTTP(client, provider)
+        models = await http.list_models(1)
+    finally:
+        await client.aclose()
+    assert models == ["yandexgpt-5-pro"]
 
 
 def test_max_tokens_field_defaults_and_validation():
