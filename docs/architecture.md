@@ -54,8 +54,12 @@ POST /v1/chat/completions   (или /v1/responses)
 
 Сетевой транспорт провайдера может быть `ProxyPoolTransport`
 (`src/freeproxy/egress.py`), если у провайдера включён `egress_proxy` и пул
-`FP_PROXY_*` активен. Через пул идут только запросы, разрешённые режимом
-`off|egress|all`; login, captcha, OAuth и верификация всегда остаются прямыми.
+`FP_PROXY_*` активен. Пул принимает HTTP(S) и SOCKS5 (`socks5`/`socks5h`)
+endpoints для HTTP-транспортов; Playwright browser egress поддерживает только
+HTTP(S), поэтому `select(browser_only=True)` исключает SOCKS5, а
+`playwright_proxy` на SOCKS5 явно падает. Через пул идут только запросы,
+разрешённые режимом `off|egress|all`; login, captcha, OAuth и верификация
+всегда остаются прямыми.
 Для native Qwen/Arena HTTP- и browser-egress разделены: `egress_proxy`
 управляет HTTP control/catalog, а `egress_browser` — Playwright-контекстом.
 Без `egress_browser` браузер запускается с `--no-proxy-server`, поэтому
@@ -70,8 +74,9 @@ direct-fallback. Если у провайдера задан `egress_allow_hosts
 `native/common.py`, чтобы gateway не принял policy deny за auth/WAF-сигнал.
 `egress_region` добавляет второй фильтр: `ProxyPool.select` получает
 `(provider_id, region)`, оставляет только endpoints с этой меткой и хранит
-sticky per `(provider_id, region)`; HTTP-транспорт и Playwright-селектор
-используют один и тот же выбор. Если в регионе нет здорового endpoint'а,
+sticky per `(provider_id, region, browser_only)`; HTTP-транспорт и Playwright-селектор
+могут выбрать разные endpoints в mixed-пуле, потому что browser исключает
+SOCKS5. Если в регионе нет здорового endpoint'а (или нет HTTP(S) для browser),
 транспорт fail closed без кросс-регионального fallback. Регион — операторская
 метка, не GeoIP. Детали: [egress-proxy.md](egress-proxy.md).
 
@@ -86,7 +91,7 @@ sticky per `(provider_id, region)`; HTTP-транспорт и Playwright-сел
 | `services/proxy.py` | валидация, retry/fallback, SSE, слоты, ошибки |
 | `providers/base.py` | breaker, RPM/квота/concurrency, health, discovery |
 | `providers/http.py` | auth-заголовки, `/models`, `/health`, URL'ы |
-| `egress.py` | opt-in пул HTTP(S)-прокси: health-check, sticky, region-фильтр, cooldown, fail closed |
+| `egress.py` | opt-in пул HTTP(S)/SOCKS5-прокси для HTTP: health-check, sticky, region/scheme-фильтр, cooldown, fail closed |
 | `native/transport.py` | `StreamingASGITransport`: ответ на `http.response.start`, потоковая передача тела с back-pressure |
 | `native/deepseek.py` | DeepSeek: сессия, completion, SSE, tools, OpenAI JSON/SSE |
 | `native/pow.py` | DeepSeek PoW: WASM через `wasmtime`, `X-DS-PoW-Response` |

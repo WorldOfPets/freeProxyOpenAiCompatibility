@@ -59,7 +59,9 @@ GigaChat. Все провайдеры работают **внутри одног
   Защищён admin key или loopback, серверной сессией, CSRF и строгим CSP;
   `/v1/*` и `/admin/*` не меняются. Подробно: [docs/ui.md](docs/ui.md).
 - Opt-in egress-прокси пул (`FP_PROXY_*`): HTTP-трафик выбранных провайдеров
-  идёт через доверенные HTTP(S)-прокси; по умолчанию выключен. У Qwen/Arena
+  идёт через доверенные HTTP(S)- или SOCKS5-прокси; по умолчанию выключен.
+  SOCKS5 работает только для HTTP-транспортов, browser egress — только HTTP(S).
+  У Qwen/Arena
   browser egress включается отдельным флагом `egress_browser` и требует
   `egress_proxy`; без него браузер идёт напрямую (`--no-proxy-server`).
   `freeproxy-auth`, `freeproxy-verify`, OAuth/captcha и CA всегда напрямую.
@@ -695,13 +697,18 @@ Exit codes:
 > WAF/Cloudflare, streaming, rate limits и ToS. Автотесты не заменяют e2e.
 > Чек-лист: [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 
-Пул доверенных HTTP(S)-прокси для chat-трафика включается только opt-in и по
-умолчанию выключен (`FP_PROXY_MODE=off`). Укажите прокси в `.env`:
+Пул доверенных HTTP(S)/SOCKS5-прокси для chat-трафика включается только opt-in
+и по умолчанию выключен (`FP_PROXY_MODE=off`). Укажите прокси в `.env`:
 
 ```dotenv
 FP_PROXY_URLS=http://proxy1.example:3128,http://proxy2.example:3128
 FP_PROXY_MODE=egress
 ```
+
+Поддерживаются `http://`, `https://`, `socks5://` и `socks5h://` (порт SOCKS5
+по умолчанию 1080). SOCKS5 работает только для HTTP-транспортов; browser
+egress Qwen/Arena требует HTTP(S) endpoint. Оба SOCKS5-варианта передают
+доменное имя прокси (DNS на стороне прокси).
 
 Добавьте `"egress_proxy": true` нужному провайдеру в
 `config/providers.json` и перезапустите шлюз. `egress_proxy` включает

@@ -168,6 +168,26 @@ fallback нет: если в регионе нет здорового прокс
   `egress_region` у каждого провайдера — удобно проверить фактическую
   конфигурацию запущенного шлюза.
 
+### SOCKS5: browser не стартует / auth / DNS
+
+- `socks5://` и `socks5h://` поддерживаются только для HTTP-транспортов. Если
+  у провайдера включён `egress_browser=true`, в пуле и в регионе провайдера
+  должен быть хотя бы один `http://`/`https://` endpoint. Socks-only пул даёт
+  `ConfigurationError` на старте и ERROR в `freeproxy-doctor`; это
+  ожидаемое поведение, а не баг.
+- Mixed pool допустим: HTTP-транспорт может идти через SOCKS5, browser — через
+  HTTP(S). У них отдельный sticky scope, поэтому разные endpoints/IP — норма.
+- Auth задаётся в URL: `socks5://user:password@proxy.example:1080`. Неверные
+  credentials обычно дают connection/proxy error и failover/fail closed;
+  проверьте `last_error` в `/admin/providers` и doctor. Пароль не должен
+  попадать в логи — используйте percent-encoding для спецсимволов.
+- `socks5` и `socks5h` в текущем httpx/httpcore передают доменное имя
+  SOCKS5-прокси: DNS разрешается на стороне прокси для обоих вариантов.
+  Если нужен локальный DNS, текущая реализация этого не обещает.
+- SOCKS5 для Playwright не поддерживается: не пытайтесь включить
+  `egress_browser=true` с socks-only пулом и не документируйте/ожидайте
+  browser-SOCKS5.
+
 ### `FP_PROXY_MODE=... requires at least one proxy URL`
 
 `FP_PROXY_MODE=egress` или `all` без `FP_PROXY_URLS`. На старте `Settings`
@@ -217,11 +237,12 @@ proxy-`407` нельзя надёжно различить после `CONNECT`,
 
 ### `invalid FP_PROXY_URLS`
 
-Каждый entry должен быть абсолютным `http://` или `https://` URL без path
-(пустой path и `/` допустимы), query и fragment; порт — `1..65535`;
-credentials не должны содержать управляющих символов. Сообщение называет
-только номер entry и причину, без самого URL и пароля. Проверьте
-запятые/переводы строк и схему (SOCKS5 не поддерживается).
+Каждый entry должен быть абсолютным `http://`, `https://`, `socks5://` или
+`socks5h://` URL без path (пустой path и `/` допустимы), query и fragment;
+порт — `1..65535`; credentials не должны содержать управляющих символов.
+Default-порты: 80/443/1080/1080. Сообщение называет только номер entry и
+причину, без самого URL и пароля. Проверьте запятые/переводы строк и схему
+(`socks4` не поддерживается; для browser egress нужен http(s)).
 
 ### Qwen/Arena: WAF после смены IP
 

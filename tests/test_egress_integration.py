@@ -91,6 +91,39 @@ def _regional_pool(
     )
 
 
+def _mixed_pool(
+    mode: EgressProxyMode,
+    handlers: dict[str, Handler],
+    *,
+    regions: dict[str, str] | None = None,
+    failure_threshold: int = 1,
+    max_attempts: int = 2,
+) -> ProxyPool:
+    """Pool keyed by full proxy URL, so HTTP(S) and SOCKS5 can be mixed."""
+
+    raw = ",".join(handlers)
+    endpoints = parse_proxy_urls(raw)
+    by_safe_url = {
+        endpoint.safe_url: handler
+        for endpoint, handler in zip(endpoints, handlers.values(), strict=True)
+    }
+
+    def factory(endpoint: Any, verify: bool | str) -> httpx.AsyncBaseTransport:
+        return httpx.MockTransport(by_safe_url[endpoint.safe_url])
+
+    return ProxyPool(
+        endpoints,
+        mode=mode,
+        regions=regions,
+        transport_factory=factory,
+        health_probe=_healthy_probe,
+        health_interval_seconds=3600.0,
+        failure_threshold=failure_threshold,
+        max_attempts=max_attempts,
+        allow_private=True,
+    )
+
+
 def _provider_config(*, egress_proxy: bool, base_url: str = "https://glm.test/v1") -> ProxyConfig:
     provider = make_provider(
         "glm",
@@ -1506,3 +1539,140 @@ async def test_arena_catalog_transport_is_region_bound(
         )
         assert response.status_code == 200
         assert [request.url.host for request in eu_requests] == ["arena.ai"]
+
+
+# --- SOCKS5 for HTTP transports only ----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_generic_http_transport_can_use_socks_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    socks_requests: list[httpx.Request] = []
+
+    def socks_handler(request: httpx.Request) -> httpx.Response:
+        socks_requests.append(request)
+        return completion(model="glm-4.7", content="through socks")
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"direct transport must not be used: {request.url}")
+
+    pool = _mixed_pool(
+        EgressProxyMode.EGRESS,
+        {"socks5://socks.proxy:1080": socks_handler},
+    )
+    async with _gateway(
+        monkeypatch,
+        pool=pool,
+        config=_provider_config(egress_proxy=True),
+        direct_handler=direct_handler,
+    ) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions", json=CHAT_PAYLOAD, headers=auth_headers
+        )
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "through socks"
+    assert [request.url.host for request in socks_requests] == ["glm.test"]
+
+
+@pytest.mark.asyncio
+async def test_browser_egress_rejects_socks_only_pool() -> None:
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _mixed_pool(
+        EgressProxyMode.EGRESS,
+        {"socks5://socks.proxy:1080": unused_proxy},
+    )
+    app = create_app(
+        make_settings(),
+        _native_browser_config(
+            "qwen",
+            egress_proxy=True,
+            egress_browser=True,
+            model="qwen3.7-max",
+        ),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+
+    with pytest.raises(ConfigurationError, match=r"no http\(s\) proxy"):
+        async with LifespanManager(app):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_browser_provider_skips_socks_in_mixed_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_qwen_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_qwen_app", fake_create_qwen_app)
+
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _mixed_pool(
+        EgressProxyMode.EGRESS,
+        {
+            "socks5://socks.proxy:1080": unused_proxy,
+            "http://http.proxy:8080": unused_proxy,
+        },
+    )
+    app = create_app(
+        make_settings(),
+        _native_browser_config(
+            "qwen",
+            egress_proxy=True,
+            egress_browser=True,
+            model="qwen3.7-max",
+        ),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        provider = captured["proxy_provider"]
+        assert callable(provider)
+        assert provider() == (1, {"server": "http://http.proxy:8080"})
+
+
+@pytest.mark.asyncio
+async def test_browser_egress_requires_http_proxy_in_provider_region() -> None:
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _mixed_pool(
+        EgressProxyMode.EGRESS,
+        {
+            "http://http-eu.proxy:8080": unused_proxy,
+            "socks5://socks-us.proxy:1080": unused_proxy,
+        },
+        regions={
+            "http://http-eu.proxy:8080": "eu",
+            "socks5://socks-us.proxy:1080": "us",
+        },
+    )
+    app = create_app(
+        make_settings(),
+        _native_browser_config(
+            "qwen",
+            egress_proxy=True,
+            egress_browser=True,
+            egress_region="us",
+            model="qwen3.7-max",
+        ),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+
+    with pytest.raises(ConfigurationError, match=r"no http\(s\) proxy") as exc_info:
+        async with LifespanManager(app):
+            pass
+
+    assert "'us'" in str(exc_info.value)

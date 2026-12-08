@@ -1,8 +1,10 @@
 # Egress-прокси (opt-in пул)
 
 FreeProxyAPI умеет направлять часть исходящего трафика через **управляемый пул
-доверенных HTTP(S)-прокси**. Пул выключен по умолчанию и включается только
-явным opt-in. У провайдера два независимых флага:
+доверенных HTTP(S)- и SOCKS5-прокси**. SOCKS5 поддерживается только для
+HTTP-транспортов; Playwright/browser egress работает только через HTTP(S).
+Пул выключен по умолчанию и включается только явным opt-in. У провайдера два
+независимых флага:
 
 - `"egress_proxy": true` — HTTP-транспорт: chat/completions, а в режиме `all`
   ещё models/health/discovery и catalog HTTP Arena;
@@ -107,10 +109,11 @@ Egress-прокси нужен, когда upstream важно видеть др
   или не включайте `egress_proxy` для Qwen/Arena.
 - **Один пул для HTTP и browser.** `egress_proxy` и `egress_browser`
   используют один и тот же `ProxyPool` и `FP_PROXY_URLS`: отдельного
-  browser-пула нет. Так catalog HTTP Arena и её браузер по возможности
-  выходят через один endpoint/IP. Выбор прокси по схеме (например, для
-  будущего SOCKS5) пока не реализован; текущая точка расширения —
-  `ProxyPool.select` и `_browser_proxy_provider`.
+  browser-пула нет. HTTP-транспорт может выбрать HTTP(S) или SOCKS5, а
+  browser — только HTTP(S); sticky scope у них раздельный. Поэтому в
+  mixed-пуле catalog/chat HTTP и браузер могут выйти через разные endpoints и
+  IP. Точки расширения — `ProxyPool.select(browser_only=...)` и
+  `_browser_proxy_provider`.
 - **Учётные данные только в `FP_PROXY_URLS`.** Значение хранится как
   `SecretStr`, не печатается в логах, `freeproxy-status` и админке. В
   `/admin/*` отдаётся `safe_url` без userinfo. Не коммитьте `.env` и не
@@ -132,9 +135,10 @@ fail closed, redaction и сценарии с mock/local-proxy, но не зам
 end-to-end проверку с реальной инфраструктурой. Перед production пройдите
 чек-лист:
 
-- [ ] **Реальный доверенный HTTP(S)-прокси.** TLS и авторизация включены,
-  `CONNECT` работает, на неверные credentials прокси отвечает `407`, а не
-  пропускает запрос.
+- [ ] **Реальный доверенный HTTP(S)- или SOCKS5-прокси.** TLS/авторизация
+  включены, `CONNECT`/SOCKS5 handshake работают, на неверные credentials
+  прокси отвечает ошибкой, а не пропускает запрос. Для SOCKS5 отдельно
+  проверьте handshake, auth и CONNECT к реальному upstream.
 - [ ] **WARP/локальный sidecar.** Проверьте отдельно;
   `FP_PROXY_ALLOW_PRIVATE=true` допустим только для доверенного локального
   прокси.
@@ -159,6 +163,11 @@ end-to-end проверку с реальной инфраструктурой. 
   catalog): запрос на непокрытый хост обязан вернуть `403
   egress_destination_denied`, не уходить напрямую и не штрафовать прокси.
   Убедитесь, что `freeproxy-doctor` не показывает ERROR/WARNING по allowlist.
+- [ ] **SOCKS5 e2e.** Если используются `socks5`/`socks5h`, проверьте
+  handshake, auth (если нужна), CONNECT к реальному upstream и SSE через
+  SOCKS5-прокси. Отдельно убедитесь, что `egress_browser=true` с socks-only
+  пулом не стартует (нужен HTTP(S) endpoint), а mixed pool отдаёт browser
+  HTTP(S)-endpoint.
 - [ ] **Админка и CLI.** `/admin/status`, `/admin/providers`,
   `freeproxy-status` и `freeproxy-doctor` не показывают credentials.
 - [ ] **Никаких публичных/бесплатных прокси.** Реальные токены и cookies
@@ -179,9 +188,10 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 
 ## Быстрый старт
 
-1. Возьмите собственный доверенный HTTP(S)-прокси (VPS, WARP, корпоративный
-   egress). Проверьте его доступность вне шлюза, не записывая пароль в историю
-   shell.
+1. Возьмите собственный доверенный HTTP(S)- или SOCKS5-прокси (VPS, WARP,
+   корпоративный egress). SOCKS5 подходит только для HTTP-транспортов; для
+   `egress_browser=true` нужен HTTP(S). Проверьте доступность вне шлюза, не
+   записывая пароль в историю shell.
 2. Пропишите пул в `.env` (файл должен быть с правами `0600`):
 
    ```dotenv
@@ -201,6 +211,12 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 
    Спецсимволы в логине/пароле percent-encode'ьте (`@` → `%40`, `:` → `%3A`).
    Не используйте реальные значения в документации и скриншотах.
+
+   SOCKS5 для HTTP-транспортов (порт по умолчанию 1080):
+
+   ```dotenv
+   FP_PROXY_URLS=socks5://user:password@socks.example:1080,http://proxy.example:3128
+   ```
 
 3. В `config/providers.json` (или в вашем `FP_PROVIDERS_FILE`) добавьте флаги
    нужному провайдеру. Это фрагменты существующих записей:
@@ -240,6 +256,9 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
      (`--no-proxy-server`), даже если HTTP control/catalog использует пул.
    - `egress_browser` разрешён только для `native: qwen` и `native: arena`.
      Остальные комбинации шлюз отвергает при старте.
+   - `egress_browser=true` требует HTTP(S) endpoint в пуле (и в регионе
+     провайдера): Playwright SOCKS5 не поддерживает. Socks-only пул — ошибка
+     старта.
 
    Флаги добавляются в существующую запись провайдера, а не создают новую.
    Провайдер без флагов остаётся direct.
@@ -264,6 +283,8 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 | Тип трафика | `off` | `egress` | `all` |
 |---|---|---|---|
 | HTTP chat/completions у провайдера с `egress_proxy: true` | напрямую | через пул | через пул |
+| HTTP-транспорт через SOCKS5 endpoint | напрямую | через пул | через пул |
+| Qwen/Arena browser через SOCKS5 | не поддерживается | не поддерживается | не поддерживается |
 | `GET /models`, discovery и health generic HTTP-провайдера с opt-in | напрямую | напрямую | через пул |
 | Qwen/Arena browser при `egress_browser: true` | напрямую | через пул | через пул |
 | Qwen/Arena browser при `egress_browser: false` | напрямую (`--no-proxy-server`) | напрямую (`--no-proxy-server`) | напрямую (`--no-proxy-server`) |
@@ -569,6 +590,11 @@ Arena allowlist в `all` покрывает только catalog HTTP; browser c
 | Qwen (`native: qwen`) | служебный HTTP (models/health считаются локально) | весь Playwright-контекст: страница, WAF/Cloudflare-челлендж, localStorage-токен, `/api/v2/*`, SSE | `freeproxy-auth`, `freeproxy-verify`, token store |
 | Arena (`native: arena`) | catalog HTTP в `all` | весь Playwright-контекст: страница, Cloudflare/reCAPTCHA-челлендж, SSE | `freeproxy-auth`, `freeproxy-verify` |
 
+При `egress_browser=true` в пуле (и в регионе провайдера, если он задан) должен
+быть хотя бы один HTTP(S) endpoint: socks-only пул для browser — ошибка старта
+и ERROR в doctor. HTTP-транспорт при этом может использовать SOCKS5; в
+mixed-пуле browser и HTTP могут получить разные endpoints/IP.
+
 Выбор конкретного endpoint'а внутри разрешённого режима дополнительно
 фильтруется по `egress_region`: region-bound провайдер видит только прокси с
 этой меткой. Health-check при этом остаётся общим для всех endpoints.
@@ -597,7 +623,7 @@ Arena allowlist в `all` покрывает только catalog HTTP; browser c
 
 | Переменная | По умолчанию | Ограничения и смысл |
 |---|---:|---|
-| `FP_PROXY_URLS` | пусто | HTTP(S)-прокси через запятую или перевод строки; credentials в URL допустимы; пустые и дублирующиеся записи отбрасываются |
+| `FP_PROXY_URLS` | пусто | HTTP(S) или SOCKS5 (`socks5`/`socks5h`) прокси через запятую или перевод строки; credentials в URL допустимы; пустые и дублирующиеся записи отбрасываются |
 | `FP_PROXY_REGIONS` | пусто | JSON-объект `safe_url -> регион` (без credentials); пустое значение допустимо; неизвестный ключ или невалидный тег — ошибка старта |
 | `FP_PROXY_MODE` | `off` | `off`, `egress` или `all`; значение кроме `off` требует хотя бы одного URL |
 | `FP_PROXY_ALLOW_PRIVATE` | `false` | разрешить loopback/private/link-local/reserved/multicast/unspecified и `localhost`; только для доверенного локального sidecar |
@@ -614,10 +640,25 @@ Arena allowlist в `all` покрывает только catalog HTTP; browser c
 метка) и `egress_region` (провайдер). Пул для HTTP и browser один и тот же —
 `FP_PROXY_URLS`, `FP_PROXY_REGIONS` и режим `FP_PROXY_MODE` общие.
 
-Каждый URL должен быть абсолютным `http://` или `https://` без path (пустой
-path и `/` допустимы), query и fragment. Порт по умолчанию — `80` для HTTP и
-`443` для HTTPS. IPv6 записывается в скобках: `http://[2001:db8::1]:8080`.
-Схема `socks5` не поддерживается.
+Каждый URL должен быть абсолютным `http://`, `https://`, `socks5://` или
+`socks5h://` без path (пустой path и `/` допустимы), query и fragment. Порты по
+умолчанию: `80` для HTTP, `443` для HTTPS, `1080` для обоих SOCKS5-вариантов.
+IPv6 записывается в скобках: `http://[2001:db8::1]:8080`.
+
+SOCKS5:
+
+- используется только для HTTP-транспортов: chat/models/health/catalog,
+  health-check, failover, region/allowlist;
+- auth в URL поддерживается:
+  `socks5://user:password@proxy.example:1080` (спецсимволы percent-encode'ьте);
+- `socks5` и `socks5h` принимаются для совместимости URL-схем. В текущей
+  реализации httpx/httpcore (`Socks5Connection`) **оба варианта передают
+  доменное имя SOCKS5-прокси**, то есть DNS разрешается на стороне прокси.
+  Не рассчитывайте, что `socks5` сделает локальный DNS;
+- **Playwright/browser SOCKS5 не поддерживает**. `egress_browser=true` требует
+  хотя бы один HTTP(S) endpoint в регионе провайдера; socks-only пул для
+  browser — ошибка старта (и doctor ERROR), а не runtime-сюрприз. HTTP и
+  browser могут получить разные endpoints/IP в mixed-пуле.
 
 ## Health-check, sticky и fail closed
 
@@ -711,6 +752,7 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
     {
       "index": 0,
       "safe_url": "http://proxy.example:8080",
+      "scheme": "http",
       "region": "eu",
       "healthy": true,
       "latency_ms": 42.5,
@@ -724,7 +766,8 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 
 - `enabled` — создан ли активный пул; при `off` или пустом списке `false`.
 - `mode` — `off`, `egress` или `all`.
-- `safe_url` — `scheme://host:port` без username/password.
+- `safe_url` — `scheme://host:port` без username/password; `scheme` — один из
+  `http`, `https`, `socks5`, `socks5h`.
 - `region` — операторская метка endpoint'а или `null`.
 - `healthy` — `true`/`false`/`null` (последний — probe ещё не завершался).
 - `failures`, `cooldown_remaining`, `last_error` — состояние и последняя
@@ -773,14 +816,26 @@ credentials не выводятся; хосты allowlist и region-метки �
   endpoint с этим тегом — ERROR (шлюз не стартует). Disabled-провайдер со
   stale-регионом не даёт ERROR. При `FP_PROXY_MODE=off` регион провайдера не
   проверяется, остаётся warning про игнорируемый egress; при этом сам
-  `FP_PROXY_REGIONS` всё равно валидируется на старте.
+  `FP_PROXY_REGIONS` всё равно валидируется на старте;
+- enabled-провайдер с `egress_browser=true` при `FP_PROXY_MODE != off`, но без
+  HTTP(S) endpoint (в регионе, если он задан) — ERROR: Playwright не
+  поддерживает SOCKS5. Если browser egress выключен, socks endpoints — не
+  ошибка. При `FP_PROXY_MODE=off` проверка не блокирует запуск.
 
 Типовые ошибки и их разбор — в
 [troubleshooting.md](troubleshooting.md#egress-прокси).
 
 ## Ограничения
 
-- Только HTTP/HTTPS-прокси. SOCKS5, PAC и цепочки прокси не поддерживаются.
+- HTTP(S) и SOCKS5 (`socks5`/`socks5h`) поддерживаются для HTTP-транспортов.
+  PAC, цепочки прокси и SOCKS5 для Playwright/browser не поддерживаются.
+- Mixed pool может дать HTTP и browser разные endpoints/IP: browser выбирает
+  только HTTP(S), HTTP-транспорт может закрепиться за SOCKS5. Sticky для
+  browser и HTTP раздельный (`browser_only`), поэтому при mixed-пуле split IP
+  ожидаем и не является ошибкой.
+- В текущем httpx/httpcore и `socks5`, и `socks5h` передают доменное имя
+  SOCKS5-прокси (DNS на стороне прокси). Локальный DNS для `socks5` не
+  выполняется; не полагайтесь на различие схем.
 - `egress_region` — операторская метка, не GeoIP. Шлюз не проверяет страну,
   провайдера или физическое расположение прокси; неверная метка приведёт к
   fail closed, а не к автоматическому выбору «правильного» региона.
@@ -801,9 +856,10 @@ credentials не выводятся; хосты allowlist и region-метки �
   HTTP control/catalog может идти через пул, а браузер — напрямую. Для Arena
   это особенно заметно в `all`, где catalog HTTP проксируется, а chat — нет.
 - Отдельного browser-пула нет: HTTP и browser используют один `ProxyPool` и
-  один `FP_PROXY_URLS`. Выбор endpoint'а по схеме (например, для будущего
-  SOCKS5) не реализован; текущая точка расширения — `ProxyPool.select` и
-  `_browser_proxy_provider`.
+  один `FP_PROXY_URLS`. Browser может выбрать только HTTP(S) endpoint
+  (`select(browser_only=True)`), HTTP-транспорт — HTTP(S) или SOCKS5; sticky
+  scope у них раздельный (region + browser_only). В mixed-пуле возможны разные
+  endpoints/IP.
 - `egress_allow_hosts` проверяет только хост из URL: без порта, path, query и
   scheme. Он не резолвит DNS и не сверяет peer IP, поэтому DNS rebinding и
   подмена ответа прокси/резолвера остаются вне модели угроз. Это фильтр

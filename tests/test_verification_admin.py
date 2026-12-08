@@ -245,6 +245,7 @@ async def test_admin_status_and_providers_expose_egress_pool(auth_headers):
             assert "username" not in endpoint
             assert "password" not in endpoint
             assert "httpx_proxy" not in endpoint
+            assert endpoint["scheme"] in {"http", "https", "socks5", "socks5h"}
             assert "region" in endpoint
 
         providers_response = await client.get("/admin/providers", headers=ADMIN_HEADERS)

@@ -1271,7 +1271,7 @@ async def test_pool_timeout_does_not_punish_the_proxy() -> None:
     assert snapshot["last_error"] is None
 
 
-@pytest.mark.parametrize("error_type", [httpx.InvalidURL, ValueError])
+@pytest.mark.parametrize("error_type", [httpx.InvalidURL, ImportError, ValueError])
 async def test_invalid_transport_factory_fails_closed_without_500(error_type) -> None:
     def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
         raise error_type("invalid proxy configuration")
@@ -2063,7 +2063,10 @@ def test_sticky_selection_is_scoped_per_provider_and_region() -> None:
     assert eu_again is not None
     assert eu_first.index == eu_again.index
     assert us.endpoint.safe_url == "http://c.example:8080"
-    assert set(pool._sticky) == {("provider", "eu"), ("provider", "us")}
+    assert set(pool._sticky) == {
+        ("provider", "eu", False),
+        ("provider", "us", False),
+    }
 
 
 def test_pool_region_requires_regions_to_reference_known_endpoint() -> None:
@@ -2149,3 +2152,126 @@ async def test_transport_region_and_allowlist_are_both_enforced() -> None:
     response = await transport.handle_async_request(httpx.Request("GET", "https://allowed.test/"))
     assert response.status_code == 200
     assert fake.calls == 1
+
+
+# --- SOCKS5 HTTP transports -------------------------------------------------
+
+
+def test_parse_socks5_schemes_default_ports_and_credentials() -> None:
+    plain = parse_proxy_urls("socks5://proxy.example", allow_private=True)[0]
+    assert plain.scheme == "socks5"
+    assert plain.port == 1080
+    assert plain.safe_url == "socks5://proxy.example:1080"
+    assert plain.httpx_proxy == "socks5://proxy.example:1080"
+
+    remote_dns = parse_proxy_urls(
+        "socks5h://alice:p%40ss@proxy.example:9999",
+        allow_private=True,
+    )[0]
+    assert remote_dns.scheme == "socks5h"
+    assert remote_dns.port == 9999
+    assert remote_dns.username == "alice"
+    assert remote_dns.password == "p@ss"
+    assert remote_dns.safe_url == "socks5h://proxy.example:9999"
+    assert remote_dns.httpx_proxy == "socks5h://alice:p%40ss@proxy.example:9999"
+
+    ipv6 = parse_proxy_urls("socks5://[2001:db8::1]", allow_private=True)[0]
+    assert ipv6.safe_url == "socks5://[2001:db8::1]:1080"
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        ("socks4://proxy.example:1080", "expected http, https, socks5 or socks5h"),
+        ("socks5://proxy.example:1080/path", "path is not allowed"),
+        ("socks5h://proxy.example:1080?x=1", "query and fragment"),
+        ("socks5://proxy.example:1080#frag", "query and fragment"),
+    ],
+)
+def test_invalid_socks_urls(url: str, reason: str) -> None:
+    with pytest.raises(ValueError, match=reason):
+        parse_proxy_urls(url)
+
+
+def test_socks_endpoint_rejects_playwright_proxy() -> None:
+    endpoint = parse_proxy_urls("socks5://proxy.example:1080", allow_private=True)[0]
+
+    with pytest.raises(ValueError, match=r"HTTP\(S\)"):
+        _ = endpoint.playwright_proxy
+
+
+def test_socks_userinfo_is_redacted_from_failure_reasons() -> None:
+    pool = _pool("socks5://alice:topsecret@proxy.example:1080")
+    pool.mark_failure(0, "socks5://alice:topsecret@proxy.example:1080 failed")
+
+    reason = pool.snapshot()[0]["last_error"]
+    assert reason is not None
+    assert "alice" not in reason
+    assert "topsecret" not in reason
+    assert "socks5://[redacted]@proxy.example:1080" in reason
+
+
+def test_browser_selection_never_picks_socks() -> None:
+    pool = _pool("socks5://socks.example:1080,http://http.example:8080")
+
+    browser = pool.select("provider", browser_only=True)
+    assert browser is not None
+    assert browser.endpoint.safe_url == "http://http.example:8080"
+
+    socks_only = _pool("socks5://socks.example:1080")
+    assert socks_only.select("provider", browser_only=True) is None
+    assert socks_only.select("provider").endpoint.scheme == "socks5"
+
+
+def test_mixed_pool_browser_and_http_sticky_are_separate() -> None:
+    pool = _pool("socks5://socks.example:1080,http://http.example:8080")
+
+    assert pool.select("provider") is not None
+    assert pool.select("provider", browser_only=True).endpoint.is_http is True
+
+    assert {key[2] for key in pool._sticky} == {False, True}
+    browser_index = pool._sticky[("provider", "", True)]
+    assert pool.snapshot()[browser_index]["scheme"] in {"http", "https"}
+
+
+def test_has_http_endpoint_respects_scheme_and_region() -> None:
+    pool = _pool(
+        "http://http-eu.example:8080,socks5://socks-us.example:1080",
+        regions={
+            "http://http-eu.example:8080": "eu",
+            "socks5://socks-us.example:1080": "us",
+        },
+    )
+
+    assert pool.has_http_endpoint() is True
+    assert pool.has_http_endpoint("eu") is True
+    assert pool.has_http_endpoint("us") is False
+    assert pool.has_http_endpoint("EU") is True
+    assert pool.has_http_endpoint("invalid tag") is False
+
+    socks_only = _pool("socks5://socks.example:1080")
+    assert socks_only.has_http_endpoint() is False
+
+
+async def test_socks_transport_uses_fake_factory_and_region_allowlist() -> None:
+    fake = FakeTransport(_ok_handler)
+    pool = _pool(
+        "socks5://socks.example:1080",
+        transport_factory=lambda endpoint, verify: fake,
+        regions={"socks5://socks.example:1080": "eu"},
+    )
+    transport = pool.transport(
+        "provider",
+        region="eu",
+        allow_hosts=["allowed.test"],
+    )
+    assert isinstance(transport, ProxyPoolTransport)
+
+    with pytest.raises(EgressDestinationDenied):
+        await transport.handle_async_request(httpx.Request("GET", "https://denied.test/"))
+    assert fake.calls == 0
+
+    response = await transport.handle_async_request(httpx.Request("GET", "https://allowed.test/"))
+    assert response.status_code == 200
+    assert fake.calls == 1
+    assert pool.snapshot()[0]["scheme"] == "socks5"

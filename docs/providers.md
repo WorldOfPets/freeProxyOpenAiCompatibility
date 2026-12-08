@@ -30,13 +30,16 @@ uv run freeproxy
 
 По умолчанию провайдеры работают напрямую, а `HTTP_PROXY`/`HTTPS_PROXY` из
 окружения игнорируются. Флаг `"egress_proxy": true` в записи провайдера
-направляет его HTTP-трафик через доверенный пул HTTP(S)-прокси (`FP_PROXY_*`).
+направляет его HTTP-трафик через доверенный пул HTTP(S)- или SOCKS5-прокси
+(`FP_PROXY_*`). SOCKS5 (`socks5`/`socks5h`) используется только для
+HTTP-транспортов; browser egress Playwright требует HTTP(S) endpoint.
 Для native-провайдеров это работает так: GLM/DeepSeek/GigaChat проксируют
 chat-транспорт, Arena — ещё catalog HTTP в режиме `all`. Qwen/Arena chat
 выполняет Playwright-страница, поэтому их браузер проксируется только при
 отдельном флаге `"egress_browser": true` (требует `egress_proxy` и разрешён
 только для этих двух native-провайдеров); без него браузер идёт напрямую с
-`--no-proxy-server`. Login, captcha, OAuth GigaChat и `freeproxy-verify`
+`--no-proxy-server`. При `egress_browser=true` в пуле (и в регионе) должен
+быть HTTP(S) endpoint: socks-only пул — ошибка старта. Login, captcha, OAuth GigaChat и `freeproxy-verify`
 остаются прямыми; при отсутствии здоровых прокси провайдер не переключается на
 direct.
 

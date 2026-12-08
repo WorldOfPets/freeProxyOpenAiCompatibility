@@ -2045,3 +2045,87 @@ def test_egress_region_arena_with_browser_has_no_region_warning(tmp_path: Path) 
         for item in findings
         if item.level == WARN and item.check == "egress" and "egress_region" in item.message
     ]
+
+
+def test_egress_browser_with_socks_only_pool_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "socks5://socks.proxy:1080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="qwen",
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "no http(s) proxy" in item.message
+    ]
+
+    assert errors
+    assert "SOCKS5 is not supported" in (errors[0].hint or "")
+
+
+def test_egress_browser_with_mixed_pool_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "socks5://socks.proxy:1080,http://http.proxy:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="qwen",
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item for item in findings if item.level == ERROR and "no http(s) proxy" in item.message
+    ]
+
+
+def test_egress_socks_without_browser_egress_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "socks5://socks.proxy:1080",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    assert not [
+        item for item in findings if item.level == ERROR and "no http(s) proxy" in item.message
+    ]
+
+
+def test_egress_browser_socks_only_with_mode_off_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "off",
+            "FP_PROXY_URLS": "socks5://socks.proxy:1080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="qwen",
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item for item in findings if item.level == ERROR and "no http(s) proxy" in item.message
+    ]

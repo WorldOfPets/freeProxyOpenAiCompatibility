@@ -1459,6 +1459,42 @@ def _egress_findings(
                 )
             )
 
+    if mode is not EgressProxyMode.OFF:
+        for provider in enabled_opted_in:
+            if not provider.egress_browser:
+                continue
+            if provider.egress_region is not None and provider.egress_region not in set(
+                regions.values()
+            ):
+                # The missing-region ERROR above already explains this.
+                continue
+            http_endpoints = [
+                endpoint
+                for endpoint in (endpoints or [])
+                if endpoint.is_http
+                and (
+                    provider.egress_region is None
+                    or regions.get(endpoint.safe_url) == provider.egress_region
+                )
+            ]
+            if not http_endpoints:
+                region_hint = (
+                    f" in region '{provider.egress_region}'"
+                    if provider.egress_region is not None
+                    else ""
+                )
+                findings.append(
+                    Finding(
+                        ERROR,
+                        "egress",
+                        f"Provider '{provider.id}' enables browser egress"
+                        f"{region_hint}, but the pool has no http(s) proxy.",
+                        "Playwright supports only HTTP(S) proxies; SOCKS5 is not "
+                        "supported for browser egress. Add an http:// or https:// proxy"
+                        f"{region_hint} or disable egress_browser.",
+                    )
+                )
+
     arena_region_without_browser = [
         provider
         for provider in enabled_opted_in

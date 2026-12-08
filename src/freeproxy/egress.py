@@ -28,7 +28,12 @@ Finally, endpoints can carry an operator-declared region tag (for example
 ``eu`` or ``college``) configured through ``FP_PROXY_REGIONS``.  A provider
 with ``egress_region`` may only use endpoints with exactly that tag; a region
 without a healthy endpoint fails closed, and sticky selection is scoped per
-``(provider_id, region)``.  Regions are labels, not GeoIP data.
+``(provider_id, region, browser_only)``.  Regions are labels, not GeoIP data.
+
+The pool accepts HTTP(S) and SOCKS5 (``socks5``/``socks5h``) endpoints for HTTP
+transports.  Playwright browser egress supports only HTTP(S): ``select`` with
+``browser_only=True`` never returns a SOCKS5 endpoint and
+:attr:`ProxyEndpoint.playwright_proxy` rejects SOCKS5 explicitly.
 """
 
 from __future__ import annotations
@@ -67,13 +72,15 @@ HealthProbe = Callable[["ProxyEndpoint"], Awaitable[float]]
 TransportFactory = Callable[["ProxyEndpoint", bool | str], httpx.AsyncBaseTransport]
 
 _PROXY_URL_SEPARATOR = ","
-_PROXY_SCHEMES = {"http", "https"}
+_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
+_SOCKS_SCHEMES = frozenset({"socks5", "socks5h"})
+_PLAYWRIGHT_SCHEMES = frozenset({"http", "https"})
 _MAX_REASON_LENGTH = 200
 # Passive failure reasons can embed a proxy URL with userinfo. Redact it even
 # though callers are supposed to pass only safe text. The greedy match consumes
 # everything up to the last ``@`` so an unescaped ``@`` inside the password
-# cannot leak its tail.
-_URL_USERINFO_RE = re.compile(r"(https?://)[^\s]*@", re.IGNORECASE)
+# cannot leak its tail. SOCKS5 userinfo is redacted the same way.
+_URL_USERINFO_RE = re.compile(r"((?:https?|socks5h?)://)[^\s]*@", re.IGNORECASE)
 # Transport failures that can surface while the response body is being read or
 # closed, after headers have already arrived.
 _BODY_FAILURE_EXCEPTIONS = (
@@ -346,14 +353,15 @@ def _sanitize_reason(reason: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ProxyEndpoint:
-    """One validated HTTP(S) proxy endpoint.
+    """One validated HTTP(S)/SOCKS5 proxy endpoint.
 
     ``safe_url`` and the representation never contain credentials.  The
     credential-bearing ``httpx_proxy`` is only meant to be handed to httpx;
-    ``playwright_proxy`` is prepared for the browser integration phase.
+    ``playwright_proxy`` is prepared for the browser integration phase and
+    rejects SOCKS5 explicitly because Playwright supports only HTTP(S).
     """
 
-    scheme: Literal["http", "https"]
+    scheme: Literal["http", "https", "socks5", "socks5h"]
     host: str
     port: int
     username: str | None = None
@@ -361,11 +369,16 @@ class ProxyEndpoint:
 
     def __post_init__(self) -> None:
         if self.scheme not in _PROXY_SCHEMES:
-            raise ValueError("proxy scheme must be http or https")
+            raise ValueError("proxy scheme must be http, https, socks5 or socks5h")
         if not self.host:
             raise ValueError("proxy host is required")
         if not 1 <= self.port <= 65535:
             raise ValueError("proxy port must be between 1 and 65535")
+
+    @property
+    def is_http(self) -> bool:
+        """True for HTTP(S) proxies that Playwright can use."""
+        return self.scheme in _PLAYWRIGHT_SCHEMES
 
     @property
     def safe_url(self) -> str:
@@ -388,7 +401,12 @@ class ProxyEndpoint:
 
         ``None`` would tell Playwright to skip the proxy entirely, so even
         unauthenticated endpoints must be passed as ``{"server": ...}``.
+        Playwright supports only HTTP(S) proxies: asking for a SOCKS5 mapping
+        is a programming error and must not silently leak credentials into a
+        browser configuration.
         """
+        if not self.is_http:
+            raise ValueError("Playwright egress supports only HTTP(S) proxies")
         proxy = {"server": self.safe_url}
         if self.username is not None or self.password is not None:
             proxy["username"] = self.username or ""
@@ -417,7 +435,7 @@ def _parse_proxy_entry(
 
     scheme = parts.scheme.lower()
     if scheme not in _PROXY_SCHEMES:
-        raise ValueError(f"{prefix}: unsupported scheme; expected http or https")
+        raise ValueError(f"{prefix}: unsupported scheme; expected http, https, socks5 or socks5h")
     if parts.query or parts.fragment:
         raise ValueError(f"{prefix}: query and fragment are not allowed")
     if parts.path not in {"", "/"}:
@@ -438,7 +456,12 @@ def _parse_proxy_entry(
     except ValueError:
         raise ValueError(f"{prefix}: invalid port") from None
     if port is None:
-        port = 443 if scheme == "https" else 80
+        if scheme == "https":
+            port = 443
+        elif scheme in _SOCKS_SCHEMES:
+            port = 1080
+        else:
+            port = 80
     if not 1 <= port <= 65535:
         raise ValueError(f"{prefix}: invalid port")
 
@@ -465,11 +488,14 @@ def _parse_proxy_entry(
 def parse_proxy_urls(raw: str, *, allow_private: bool = True) -> list[ProxyEndpoint]:
     """Parse comma/newline-separated proxy URLs.
 
-    Empty input yields no endpoints.  Every entry must be an absolute HTTP(S)
-    proxy URL with an empty path (or ``/``) and no query or fragment.  With
-    ``allow_private=False`` literal non-global addresses (loopback/private/
-    CGNAT/link-local/reserved/multicast/unspecified) and ``localhost`` are
-    rejected.  Hostnames are resolved later by :meth:`ProxyPool.start`.
+    Empty input yields no endpoints.  Every entry must be an absolute
+    ``http``, ``https``, ``socks5`` or ``socks5h`` proxy URL with an empty path
+    (or ``/``) and no query or fragment.  Default ports are 80/443/1080/1080
+    respectively.  SOCKS5 is used for HTTP transports only; Playwright browser
+    egress rejects it separately.  With ``allow_private=False`` literal
+    non-global addresses (loopback/private/CGNAT/link-local/reserved/
+    multicast/unspecified) and ``localhost`` are rejected.  Hostnames are
+    resolved later by :meth:`ProxyPool.start`.
 
     Errors name only the entry index and the reason: they never echo the URL
     or its credentials.
@@ -689,9 +715,10 @@ class ProxyPool:
         self._transport_factory = transport_factory or self._default_transport_factory
         self._health_probe = health_probe or self._default_health_probe
         self._transports: dict[tuple[int, bool | str], httpx.AsyncBaseTransport] = {}
-        # Sticky selection is scoped per (provider, region): HTTP and browser
-        # traffic for the same provider and region share one endpoint.
-        self._sticky: dict[tuple[str, str], int] = {}
+        # Sticky selection is scoped per (provider, region, browser_only).
+        # HTTP and browser traffic normally share an endpoint, but browser
+        # selection can never stick to a SOCKS5 endpoint.
+        self._sticky: dict[tuple[str, str, bool], int] = {}
         self._cursor = 0
         self._health_task: asyncio.Task[None] | None = None
         self._started = False
@@ -743,6 +770,23 @@ class ProxyPool:
         except ValueError:
             return False
         return any(state.region == tag for state in self._states)
+
+    def has_http_endpoint(self, region: str | None = None) -> bool:
+        """True when an HTTP(S) endpoint can serve browser egress.
+
+        SOCKS5 endpoints are valid for HTTP transports but cannot be used by
+        Playwright.  With ``region`` set, only endpoints assigned to exactly
+        that region count; an invalid tag has no HTTP endpoint.
+        """
+        if region is not None:
+            try:
+                region = normalize_region_tag(region)
+            except ValueError:
+                return False
+        return any(
+            state.endpoint.is_http and (region is None or state.region == region)
+            for state in self._states
+        )
 
     async def start(self) -> None:
         """Validate addresses, run the first probe round and start the loop."""
@@ -800,12 +844,15 @@ class ProxyPool:
         provider_id: str,
         exclude: set[int] | None = None,
         region: str | None = None,
+        browser_only: bool = False,
     ) -> ProxyState | None:
         """Pick a healthy proxy, keeping the previous choice per provider/region.
 
         With ``region`` set, only endpoints carrying exactly that tag are
-        considered.  There is no cross-region fallback: an empty or unhealthy
-        region returns ``None`` so the caller fails closed.
+        considered.  With ``browser_only``, SOCKS5 endpoints are excluded
+        because Playwright supports only HTTP(S).  There is no cross-region or
+        cross-scheme fallback: an empty or unhealthy selection returns ``None``
+        so the caller fails closed.
         """
         if self._closed or not self.enabled:
             return None
@@ -821,13 +868,14 @@ class ProxyPool:
             state.index
             for state in self._states
             if (region is None or state.region == region)
+            and (not browser_only or state.endpoint.is_http)
             and self._is_available(state, now, excluded)
         }
         if not available:
             return None
 
         count = len(self._states)
-        sticky_key = (provider_id, region or "")
+        sticky_key = (provider_id, region or "", browser_only)
         sticky = self._sticky.get(sticky_key)
         if sticky is not None and sticky in available and self._states[sticky].failures == 0:
             self._activate(self._states[sticky], now)
@@ -899,6 +947,7 @@ class ProxyPool:
             {
                 "index": state.index,
                 "safe_url": state.endpoint.safe_url,
+                "scheme": state.endpoint.scheme,
                 "region": state.region,
                 "healthy": state.healthy,
                 "latency_ms": state.latency_ms,
@@ -1165,9 +1214,10 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
             started = time.perf_counter()
             try:
                 proxy_transport = self._pool._get_transport(state.index, self._verify)
-            except (httpx.InvalidURL, ValueError) as exc:
-                # A malformed proxy URL or CA configuration is a proxy-side
-                # failure: mark it, move on (or fail closed) instead of a 500.
+            except (httpx.InvalidURL, ImportError, ValueError) as exc:
+                # A malformed proxy URL, a missing SOCKS5 dependency or a CA
+                # configuration error is a proxy-side failure: mark it, move
+                # on (or fail closed) instead of a 500.
                 self._pool.mark_failure(state.index, _safe_reason(exc))
                 continue
             try:

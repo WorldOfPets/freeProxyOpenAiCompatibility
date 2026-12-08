@@ -366,6 +366,7 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
     {
       "index": 0,
       "safe_url": "http://proxy.example:8080",
+      "scheme": "http",
       "region": "eu",
       "healthy": true,
       "latency_ms": 42.5,
@@ -377,10 +378,12 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 }
 ```
 
-`mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo;
-`username`, `password` и credential-bearing `httpx_proxy` в ответ не
-попадают. `region` — операторская метка endpoint'а из `FP_PROXY_REGIONS` или
-`null`. Без активного пула возвращается `enabled=false`,
+`mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo и может
+начинаться с `http://`, `https://`, `socks5://` или `socks5h://`; `scheme`
+дублирует её явно. `username`, `password` и credential-bearing `httpx_proxy` в
+ответ не попадают. `region` — операторская метка endpoint'а из
+`FP_PROXY_REGIONS` или `null`. SOCKS5 используется только для HTTP-транспортов;
+browser egress требует HTTP(S). Без активного пула возвращается `enabled=false`,
 `mode` из настроек и пустой `endpoints`. `last_error` — короткая безопасная
 причина сбоя, без URL и traceback. `freeproxy-status` дополнительно печатает
 карту `regions` (`safe_url -> region`) и `region` в `provider_policies`.

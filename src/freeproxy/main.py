@@ -127,7 +127,7 @@ def _browser_proxy_provider(
     """
 
     def select() -> tuple[int, dict[str, str]] | None:
-        state = pool.select(provider_id, region=region)
+        state = pool.select(provider_id, region=region, browser_only=True)
         if state is None:
             return None
         return state.index, state.endpoint.playwright_proxy
@@ -214,6 +214,23 @@ def create_app(
                         f"Provider '{provider.id}' requires egress region "
                         f"'{provider.egress_region}', but no configured proxy has that "
                         "region; set FP_PROXY_REGIONS or remove egress_region."
+                    )
+                if (
+                    proxy_opt_in
+                    and provider.enabled
+                    and provider.egress_browser
+                    and not pool.has_http_endpoint(provider.egress_region)
+                ):
+                    region_hint = (
+                        f" in region '{provider.egress_region}'"
+                        if provider.egress_region is not None
+                        else ""
+                    )
+                    raise ConfigurationError(
+                        f"Provider '{provider.id}' enables browser egress{region_hint}, "
+                        "but the egress pool has no http(s) proxy; SOCKS5 is not "
+                        "supported for Playwright. Add an http:// or https:// proxy "
+                        "or disable egress_browser."
                     )
                 if proxy_opt_in and provider.native is None:
                     _require_https_egress_urls(provider)
