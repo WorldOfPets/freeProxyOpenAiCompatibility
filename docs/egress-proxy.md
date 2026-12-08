@@ -17,6 +17,12 @@ FreeProxyAPI умеет направлять часть исходящего т�
 Так cookies и localStorage не пересекают прокси, пока оператор явно этого не
 разрешил.
 
+Третий, необязательный параметр — `egress_allow_hosts`: allowlist назначений
+для HTTP-трафика через пул. Он ограничивает, **куда** провайдер может ходить
+через прокси, и включён по умолчанию в режим default deny, если список
+непустой. Подробности — в разделе
+[«Allowlist назначений»](#allowlist-назначений).
+
 Интерактивный вход (`freeproxy-auth`), проверка (`freeproxy-verify`), OAuth
 token endpoint GigaChat, Aliyun captcha SDK и установка CA **всегда идут
 напрямую**. Gateway-браузер Qwen/Arena использует прокси только при
@@ -144,6 +150,11 @@ end-to-end проверку с реальной инфраструктурой. 
   attempt — по правилам проекта; proxy failover не даёт дубль upstream.
 - [ ] **Fail closed.** Остановите все прокси и убедитесь, что direct-запросов
   нет; alias уходит на другого провайдера только если тот не opted-in.
+- [ ] **Allowlist назначений.** Если задан `egress_allow_hosts`, проверьте
+  реальный upstream host каждого запроса (chat, models, health, refresh,
+  catalog): запрос на непокрытый хост обязан вернуть `403
+  egress_destination_denied`, не уходить напрямую и не штрафовать прокси.
+  Убедитесь, что `freeproxy-doctor` не показывает ERROR/WARNING по allowlist.
 - [ ] **Админка и CLI.** `/admin/status`, `/admin/providers`,
   `freeproxy-status` и `freeproxy-doctor` не показывают credentials.
 - [ ] **Никаких публичных/бесплатных прокси.** Реальные токены и cookies
@@ -191,9 +202,15 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
    ```json
    {
      "id": "glm",
-     "egress_proxy": true
+     "egress_proxy": true,
+     "egress_allow_hosts": ["glm.example.com"]
    }
    ```
+
+   `egress_allow_hosts` необязателен: без него разрешены все назначения. С
+   непустым списком включается default deny — через прокси можно ходить только
+   на перечисленные хосты. Пустой список `[]` — ошибка конфигурации.
+   Механика и примеры: [«Allowlist назначений»](#allowlist-назначений).
 
    Для Qwen/Arena, у которых chat идёт через браузер, нужен второй флаг:
 
@@ -240,6 +257,7 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 | Qwen/Arena browser при `egress_browser: true` | напрямую | через пул | через пул |
 | Qwen/Arena browser при `egress_browser: false` | напрямую (`--no-proxy-server`) | напрямую (`--no-proxy-server`) | напрямую (`--no-proxy-server`) |
 | Arena catalog HTTP при `egress_proxy: true` | напрямую | напрямую | через пул |
+| HTTP-запрос на хост вне `egress_allow_hosts` | напрямую | fail closed (`403`) | fail closed (`403`) |
 | GigaChat: OAuth token endpoint | напрямую | напрямую | напрямую |
 | `freeproxy-auth`, `freeproxy-verify`, captcha, login, CA | напрямую | напрямую | напрямую |
 
@@ -257,6 +275,155 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 Админские endpoints шлюза (`/admin/*`) локальные: пул к ним не применяется.
 `freeproxy-check` — клиент шлюза; его тестовый chat подчиняется обычной
 маршрутизации и может пройти через пул.
+
+## Allowlist назначений
+
+`egress_allow_hosts` ограничивает, какие хосты провайдер может посещать через
+egress-прокси. Это защита от того, что скомпрометированный или изменённый
+upstream URL уведёт трафик (и токены) на чужой хост через доверенный прокси.
+Allowlist задаётся в записи провайдера в `config/providers.json`:
+
+```json
+{
+  "id": "glm",
+  "egress_proxy": true,
+  "egress_allow_hosts": ["chat.example.com", "*.example.com"]
+}
+```
+
+### Семантика
+
+| Значение | Поведение |
+|---|---|
+| поле отсутствует или `null` | разрешены все хосты (обратная совместимость) |
+| непустой список | **default deny**: через egress-прокси разрешены только перечисленные хосты |
+| `[]` | ошибка конфигурации: неоднозначно; для «разрешить всё» используйте `null`/отсутствие поля |
+
+- `egress_allow_hosts` без `"egress_proxy": true` — ошибка конфигурации.
+- `egress_allow_hosts` вместе с `"egress_browser": true` — ошибка
+  конфигурации. Gateway не видит browser-трафик Qwen/Arena и не может
+  проверить назначение каждого запроса. Для browser egress оставьте
+  `"egress_browser": false` или задайте ACL/allowlist на самом прокси.
+- Для Qwen/Arena с `"egress_browser": false` allowlist валиден: он применяется
+  только к HTTP control/catalog (в режиме `all` — catalog Arena), а браузер
+  идёт напрямую.
+
+### Формат записи
+
+- **Точный DNS host**, например `chat.example.com`. Регистр не важен,
+  завершающая точка нормализуется (`Chat.Example.COM.` → `chat.example.com`).
+- **Wildcard только ведущий**: `*.example.com` матчит поддомены
+  (`a.example.com`, `b.a.example.com`), но **не** apex `example.com`.
+  `*` в середине, `*.` без домена и `foo.*.example.com` запрещены.
+- **Точный IPv4/IPv6 literal.** IPv6 можно писать в скобках
+  (`[2001:db8::1]`) или без; каноническая форма — без скобок и сжатая
+  (`2001:db8::1`). IPv4 — `192.0.2.10`.
+- **IDNA**: Unicode-домены (`пример.рф`, `münchen.de`) нормализуются в
+  punycode (`xn--e1afmkfd.xn--p1ai`, `xn--mnchen-3ya.de`). Используется
+  IDNA2008/UTS46.
+- **Порт игнорируется** — его нельзя указать: `chat.example.com:443` и
+  `[2001:db8::1]:443` отвергаются при старте. Прокси и так видит `host:port`
+  из URL; allowlist оперирует только хостом.
+- Запрещены: пустые строки, whitespace/control chars, scheme
+  (`https://`), path, query, fragment, userinfo (`user:pass@host`), порт и
+  `*` где-либо, кроме ведущего `*.`.
+
+Ошибки валидации называют только номер записи и причину; исходное значение
+не эхоится, потому что ошибочная запись может содержать userinfo.
+
+### Поведение при запрете
+
+Проверка выполняется в `ProxyPoolTransport` **до** выбора прокси:
+
+- прокси не выбирается, запрос не отправляется, direct-fallback запрещён;
+- `mark_failure`/`mark_success` не вызываются: это политика, а не здоровье
+  прокси, поэтому cooldown/health пула не меняются;
+- breaker и метрики ошибок провайдера не штрафуются;
+- клиент получает OpenAI-совместимую ошибку:
+
+  ```json
+  {
+    "error": {
+      "message": "Egress destination 'denied.example' is not allowed by the provider allowlist",
+      "type": "permission_error",
+      "code": "egress_destination_denied",
+      "param": null,
+      "hint": "Add the destination host to the provider's egress_allow_hosts in config/providers.json, or set egress_allow_hosts to null to allow every host."
+    }
+  }
+  ```
+
+  В сообщении только нормализованный хост; полный URL, userinfo и токены не
+  попадают ни в ответ, ни в логи.
+
+- Native-провайдеры (DeepSeek/GLM/GigaChat/Qwen/Arena) маппят
+  `EgressDestinationDenied` в `403` с тем же кодом
+  `egress_destination_denied`, а не в `upstream_unavailable`. Gateway
+  распознаёт этот 403 как policy deny и не открывает HITL-сессию.
+- Alias fallback сохраняет обычную семантику: policy deny привязан к
+  конкретному target. Если следующий target и его allowlist разрешают
+  запрос, fallback работает. Если все targets закончились policy deny —
+  итоговый ответ `403 egress_destination_denied`. Если были и другие ошибки
+  (сеть, 5xx, rate limit) — остаётся `503 provider_unavailable`.
+- Policy deny не считается upstream attempt: для generic HTTP pre-check
+  выполняется до захвата provider slot, поэтому RPM/daily-квота провайдера не
+  расходуется. Native-провайдеры узнают о запрете внутри своего HTTP-клиента
+  уже после захвата slot; при этом breaker и метрики ошибок всё равно не
+  штрафуются.
+
+### Примеры
+
+Generic HTTP-провайдер с chat, models и health на одном хосте:
+
+```json
+{
+  "id": "glm",
+  "base_url": "https://glm.example.com/v1",
+  "egress_proxy": true,
+  "egress_allow_hosts": ["glm.example.com"]
+}
+```
+
+Если `models_url`/`health_check_url` указывают на другой хост (это возможно
+только для `health_url`, который обязан делить origin с `base_url`, поэтому на
+практике хост один), добавьте и его. В режиме `all` models/health/discovery
+тоже идут через пул и подчиняются allowlist; в режиме `egress` они идут
+напрямую.
+
+Native-провайдер:
+
+```json
+{
+  "id": "deepseek",
+  "native": "deepseek",
+  "egress_proxy": true,
+  "egress_allow_hosts": ["chat.deepseek.com", "*.deepseek.com"]
+}
+```
+
+> [!WARNING]
+> Указывайте **все** реальные хосты, которые посещает HTTP-путь провайдера:
+> chat, refresh/служебные endpoint'ы, model list/catalog. Для native
+> провайдеров gateway не может проверить это автоматически: `freeproxy-doctor`
+> выдаёт WARNING и просит свериться с реальным трафиком. Ошибка в allowlist
+> приводит к fail closed, а не к direct-fallback.
+
+Qwen/Arena с browser egress:
+
+```json
+{
+  "id": "arena",
+  "native": "arena",
+  "egress_proxy": true,
+  "egress_browser": false,
+  "egress_allow_hosts": ["arena.ai"]
+}
+```
+
+`egress_browser` здесь обязан быть `false`. Если нужен именно browser egress,
+уберите `egress_allow_hosts` и настройте allowlist на самом прокси: gateway
+увидит только `CONNECT host:port`, но не сможет применить политику к
+браузерным запросам.
 
 ## Матрица провайдеров
 
@@ -300,9 +467,10 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 | `FP_PROXY_COOLDOWN_SECONDS` | `60` | длительность cooldown; `> 0`, `<= 3600` |
 | `FP_PROXY_MAX_ATTEMPTS` | `2` | сколько endpoint'ов пробовать на один запрос; `1..5` |
 
-Новых переменных окружения для browser egress нет: `egress_browser` задаётся
-только в `config/providers.json`. Пул для HTTP и browser один и тот же —
-`FP_PROXY_URLS` и режим `FP_PROXY_MODE` общие.
+Новых переменных окружения для browser egress и destination allowlist нет:
+`egress_browser` и `egress_allow_hosts` задаются только в
+`config/providers.json`. Пул для HTTP и browser один и тот же — `FP_PROXY_URLS`
+и режим `FP_PROXY_MODE` общие.
 
 Каждый URL должен быть абсолютным `http://` или `https://` без path (пустой
 path и `/` допустимы), query и fragment. Порт по умолчанию — `80` для HTTP и
@@ -420,11 +588,14 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 
 В элементах массива `providers` у `GET /admin/providers` и `GET /admin/status`
 есть булевы `egress_proxy` и `egress_browser`: первый показывает HTTP-opt-in,
-второй — browser-opt-in Qwen/Arena.
+второй — browser-opt-in Qwen/Arena. Там же `egress_allow_hosts` — нормализованный
+список хостов или `null` (allowlist не задан, разрешены все назначения).
 
 `freeproxy-status` печатает секцию `Egress proxy` с mode, количеством
-валидных URL, списком opted-in провайдеров и ошибкой конфигурации. Сами URL и
-credentials не выводятся. `freeproxy-doctor` проверяет:
+валидных URL, списком opted-in провайдеров, их политикой
+(`provider_policies`: `id`, `allow_hosts`, `browser`) и ошибкой конфигурации.
+Сами URL прокси и credentials не выводятся; хосты allowlist — не секрет.
+`freeproxy-doctor` проверяет:
 
 - пустой `FP_PROXY_URLS` при `FP_PROXY_MODE != off`;
 - невалидный URL и неподдерживаемую схему (Settings проверяет синтаксис и при
@@ -438,7 +609,14 @@ credentials не выводятся. `freeproxy-doctor` проверяет:
   Arena проксирует только catalog HTTP в `all`; подсказка добавить
   `"egress_browser": true`;
 - `giga` + `egress_proxy: true` при `GIGA_VERIFY_SSL=false` — только при
-  активном пуле.
+  активном пуле;
+- generic-провайдер с `egress_allow_hosts`: покрывает ли список `base_url`
+  (ERROR) и, в режиме `all`, `models_url`/`health_check_url` (ERROR; в
+  `egress` — WARNING, потому что control-запросы идут напрямую). Hint
+  предлагает добавить хост или поставить `null`;
+- native-провайдер с `egress_allow_hosts` — WARNING: gateway не может
+  проверить реальные upstream-хосты; перечисляйте их вручную и держите
+  browser egress на ACL прокси.
 
 Типовые ошибки и их разбор — в
 [troubleshooting.md](troubleshooting.md#egress-прокси).
@@ -462,6 +640,13 @@ credentials не выводятся. `freeproxy-doctor` проверяет:
   один `FP_PROXY_URLS`. Выбор endpoint'а по схеме (например, для будущего
   SOCKS5) не реализован; текущая точка расширения — `ProxyPool.select` и
   `_browser_proxy_provider`.
+- `egress_allow_hosts` проверяет только хост из URL: без порта, path, query и
+  scheme. Он не резолвит DNS и не сверяет peer IP, поэтому DNS rebinding и
+  подмена ответа прокси/резолвера остаются вне модели угроз. Это фильтр
+  назначений, а не сетевая изоляция.
+- Allowlist не применяется к browser-трафику Qwen/Arena: при
+  `egress_browser: true` его нельзя задать, а при `egress_browser: false`
+  браузер идёт напрямую. Для browser egress нужен ACL на прокси.
 - Проверка приватных DNS-ответов выполняется при старте пула; последующая
   смена DNS (в том числе DNS rebinding) не перепроверяется, peer IP после
   подключения не сверяется. Используйте доверенные прокси и DNS.

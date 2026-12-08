@@ -64,6 +64,7 @@ def _provider_view(runtime: Any, *, verification_enabled: bool) -> dict[str, Any
         "rate_limit_pending": bool(status.get("rate_limit_pending")),
         "egress_proxy": bool(config.egress_proxy),
         "egress_browser": bool(config.egress_browser),
+        "egress_allow_hosts": status.get("egress_allow_hosts"),
         "verification": {
             "enabled": verification_enabled or bool(config.verification),
             "pending": bool(status.get("verification", {}).get("pending")),

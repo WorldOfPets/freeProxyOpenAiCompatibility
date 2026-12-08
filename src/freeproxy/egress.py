@@ -15,6 +15,14 @@ context is different: when a provider opts in, the whole Playwright browser
 uses the proxy, because Playwright cannot select a proxy per request.  That is
 an accepted risk for a trusted proxy.  The module is intentionally independent
 of the provider and API layers so that integration can be added separately.
+
+A provider may also restrict *where* the pool may send traffic with an
+``egress_allow_hosts`` allowlist.  The check happens in
+:class:`ProxyPoolTransport` before a proxy is selected: a denied destination
+fails with :class:`EgressDestinationDenied`, never falls back to a direct
+connection and never changes proxy health.  A missing allowlist (``None``)
+keeps the historical "any destination" behaviour; an empty allowlist is
+rejected by the provider config because it is ambiguous.
 """
 
 from __future__ import annotations
@@ -32,8 +40,9 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
+import idna
 
-from .errors import ConfigurationError
+from .errors import ConfigurationError, EgressDestinationDenied
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -125,6 +134,151 @@ def _is_restricted_host(host: str) -> bool:
         return True
     address = _parse_ip(host)
     return address is not None and _is_restricted_ip(address)
+
+
+_MAX_HOST_PATTERN_LENGTH = 253
+_WILDCARD_PREFIX = "*."
+_DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _idna_encode(host: str) -> str | None:
+    """Encode a DNS name to its ASCII form, or ``None`` when it is invalid."""
+    try:
+        host.encode("ascii")
+    except UnicodeEncodeError:
+        try:
+            return idna.encode(host, uts46=True).decode("ascii")
+        except idna.IDNAError:
+            return None
+    return host.lower()
+
+
+def _normalize_dns_pattern(host: str) -> str:
+    """Validate and normalise an exact or wildcard DNS host pattern."""
+    candidate = host.rstrip(".")
+    if not candidate:
+        raise ValueError("entry has an empty host")
+    encoded = _idna_encode(candidate)
+    if encoded is None:
+        raise ValueError("entry is not a valid internationalized domain name")
+    labels = encoded.split(".")
+    if any(not label or not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError("entry is not a valid DNS host name")
+    return encoded
+
+
+def normalize_host_pattern(value: str) -> str:
+    """Return the canonical form of one egress allowlist entry.
+
+    Accepted forms:
+
+    * an exact DNS host (``chat.example.com``), case-insensitive, with an
+      optional trailing dot and IDNA/Unicode labels;
+    * a leading wildcard (``*.example.com``) that matches subdomains only and
+      never the apex ``example.com``;
+    * an exact IPv4 or IPv6 literal.  IPv6 may be written with or without
+      brackets; the canonical form drops the brackets and compresses the
+      address (``2001:db8::1``).
+
+    Ports, schemes, paths, queries, fragments, userinfo, embedded whitespace or
+    control characters and non-leading wildcards are rejected.  Errors name
+    only the entry index or reason, never the raw value: a malformed entry can
+    contain userinfo that must not reach logs or diagnostics.
+    """
+    if not isinstance(value, str):
+        raise ValueError("entry must be a string")
+    text = value.strip()
+    if not text:
+        raise ValueError("entry must not be empty")
+    if len(text) > _MAX_HOST_PATTERN_LENGTH:
+        raise ValueError("entry is too long")
+    if any(
+        character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F for character in text
+    ):
+        raise ValueError("entry must not contain whitespace or control characters")
+    if "://" in text or any(character in text for character in "/?#@\\"):
+        raise ValueError("entry must be a bare host without a scheme, credentials, path or query")
+
+    wildcard = text.startswith(_WILDCARD_PREFIX)
+    remainder = text[len(_WILDCARD_PREFIX) :] if wildcard else text
+    if "*" in remainder:
+        raise ValueError("wildcards are only allowed as a leading '*.' label")
+    if wildcard and not remainder:
+        raise ValueError("wildcard entry requires a domain after '*.'")
+
+    bracketed = remainder.startswith("[")
+    if bracketed:
+        if not remainder.endswith("]"):
+            raise ValueError("IPv6 literals must be bracketed like [2001:db8::1]")
+        remainder = remainder[1:-1]
+        if not remainder:
+            raise ValueError("entry must not be empty")
+    elif remainder.endswith("]"):
+        raise ValueError("entry must be a bare host")
+    if "%" in remainder:
+        raise ValueError("entry must not contain an IPv6 scope id")
+
+    try:
+        address = ipaddress.ip_address(remainder)
+    except ValueError:
+        address = None
+    if address is not None:
+        if wildcard:
+            raise ValueError("wildcards are only allowed for DNS names")
+        if bracketed and address.version == 4:
+            raise ValueError("brackets are only allowed for IPv6 literals")
+        return address.compressed
+    if bracketed:
+        raise ValueError("brackets are only allowed for IPv6 literals")
+    if ":" in remainder:
+        raise ValueError("entry must not include a port")
+
+    host = _normalize_dns_pattern(remainder)
+    return f"{_WILDCARD_PREFIX}{host}" if wildcard else host
+
+
+def _normalize_request_host(host: str) -> str | None:
+    """Best-effort canonical form of a URL host for allowlist matching."""
+    if not isinstance(host, str):
+        return None
+    text = host.strip().strip("[]").rstrip(".").lower()
+    if not text:
+        return None
+    encoded = _idna_encode(text)
+    if encoded is None:
+        return None
+    try:
+        return ipaddress.ip_address(encoded).compressed
+    except ValueError:
+        return encoded
+
+
+def host_matches_allowlist(host: str, patterns: Sequence[str] | None) -> bool:
+    """Return True when *host* is covered by the allowlist.
+
+    ``None`` means "no allowlist": every destination is allowed.  An empty
+    sequence allows nothing; provider config rejects ``[]`` because "allow
+    everything" must be expressed with ``null``/omission.
+    """
+    if patterns is None:
+        return True
+    candidate = _normalize_request_host(host)
+    if candidate is None:
+        return False
+    for pattern in patterns:
+        try:
+            normalized = normalize_host_pattern(pattern)
+        except (TypeError, ValueError):
+            # Invalid entries are configuration errors elsewhere; matching must
+            # stay total so one bad item cannot crash a request.
+            continue
+        if normalized.startswith(_WILDCARD_PREFIX):
+            suffix = normalized[len(_WILDCARD_PREFIX) :]
+            if candidate != suffix and candidate.endswith(f".{suffix}"):
+                return True
+        elif candidate == normalized:
+            return True
+    return False
 
 
 def _safe_reason(exc: BaseException) -> str:
@@ -571,15 +725,18 @@ class ProxyPool:
         provider_id: str,
         *,
         verify: bool | str = True,
+        allow_hosts: Sequence[str] | None = None,
     ) -> ProxyPoolTransport | None:
         """Return a transport bound to this pool, or ``None`` when disabled.
 
         ``verify`` is forwarded to the proxy transport factory.  It is needed
         because httpx ignores a custom transport's client-level ``verify``.
+        ``allow_hosts`` restricts this provider's destinations; ``None`` keeps
+        the historical "any destination" behaviour.
         """
         if not self.enabled:
             return None
-        return ProxyPoolTransport(self, provider_id, verify=verify)
+        return ProxyPoolTransport(self, provider_id, verify=verify, allow_hosts=allow_hosts)
 
     def _default_transport_factory(
         self, endpoint: ProxyEndpoint, verify: bool | str
@@ -762,7 +919,14 @@ class _ProxyBodyStream(httpx.AsyncByteStream):
 
 
 class ProxyPoolTransport(httpx.AsyncBaseTransport):
-    """httpx transport that routes requests through the pool with failover."""
+    """httpx transport that routes requests through the pool with failover.
+
+    When ``allow_hosts`` is set, the destination host is checked before any
+    proxy is selected.  A denied destination is a configuration policy, not a
+    proxy failure: the transport raises :class:`EgressDestinationDenied`
+    immediately, without selecting a proxy, retrying, opening a cooldown or
+    falling back to a direct connection.
+    """
 
     def __init__(
         self,
@@ -770,12 +934,27 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
         provider_id: str,
         *,
         verify: bool | str = True,
+        allow_hosts: Sequence[str] | None = None,
     ) -> None:
         self._pool = pool
         self._provider_id = provider_id
         self._verify = verify
+        self._allow_hosts: tuple[str, ...] | None = (
+            tuple(normalize_host_pattern(pattern) for pattern in allow_hosts)
+            if allow_hosts is not None
+            else None
+        )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self._allow_hosts is not None:
+            host = _normalize_request_host(request.url.host)
+            if host is None or not host_matches_allowlist(host, self._allow_hosts):
+                display_host = host or "<unknown>"
+                raise EgressDestinationDenied(
+                    f"Egress destination '{display_host}' is not allowed by the provider allowlist",
+                    host=host,
+                )
+
         tried: set[int] = set()
         replayable = _request_is_replayable(request)
 

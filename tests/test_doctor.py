@@ -56,12 +56,14 @@ def _write_providers(
     root: Path,
     *,
     enabled: bool = True,
-    native: str = "deepseek",
+    native: str | None = "deepseek",
     provider_id: str | None = None,
+    base_url: str | None = None,
     egress_proxy: bool = False,
     egress_browser: bool = False,
+    egress_allow_hosts: list[str] | None = None,
 ) -> Path:
-    provider_id = provider_id or native
+    provider_id = provider_id or native or "generic"
     model = f"{provider_id}-chat"
     config = {
         "version": 1,
@@ -69,7 +71,7 @@ def _write_providers(
             {
                 "id": provider_id,
                 "name": f"{provider_id} native",
-                "base_url": f"http://{provider_id}.native",
+                "base_url": base_url or f"http://{provider_id}.native",
                 "auth_mode": "none",
                 "auth_required": False,
                 "native": native,
@@ -79,6 +81,7 @@ def _write_providers(
                 "default_model": model,
                 "egress_proxy": egress_proxy,
                 "egress_browser": egress_browser,
+                "egress_allow_hosts": egress_allow_hosts,
             }
         ],
         "aliases": {"auto": [f"{provider_id}/{model}"]},
@@ -1666,3 +1669,115 @@ def test_egress_output_never_contains_proxy_credentials(
     assert secret_pass not in output
     assert "proxy.example" not in output
     assert "1 valid proxy URL" in output
+
+
+def test_egress_allowlist_missing_generic_host_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=None,
+        base_url="https://glm.test/v1",
+        egress_proxy=True,
+        egress_allow_hosts=["other.test"],
+    )
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "egress_allow_hosts" in item.message
+    ]
+
+    assert errors
+    assert "base_url" in errors[0].message
+    assert "glm.test" in errors[0].message
+    assert "fail closed" in errors[0].message
+    assert "config/providers.json" in (errors[0].hint or "")
+    assert "null" in (errors[0].hint or "")
+
+
+def test_egress_allowlist_covering_generic_hosts_has_no_finding(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "all",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=None,
+        base_url="https://glm.test/v1",
+        egress_proxy=True,
+        egress_allow_hosts=["glm.test"],
+    )
+
+    findings = _run(tmp_path)
+    allowlist_findings = [
+        item for item in findings if item.check == "egress" and "egress_allow_hosts" in item.message
+    ]
+
+    assert allowlist_findings == []
+
+
+def test_egress_allowlist_missing_control_host_warns_in_egress_mode(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=None,
+        base_url="https://glm.test/v1",
+        egress_proxy=True,
+        egress_allow_hosts=["other.test"],
+    )
+
+    findings = _run(tmp_path)
+    control_findings = [
+        item
+        for item in findings
+        if item.check == "egress"
+        and "egress_allow_hosts" in item.message
+        and "models_url" in item.message
+    ]
+
+    assert control_findings
+    assert control_findings[0].level == WARN
+    assert "all mode" in (control_findings[0].hint or "")
+
+
+def test_egress_allowlist_native_provider_warns_unverifiable(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="deepseek",
+        egress_proxy=True,
+        egress_allow_hosts=["chat.deepseek.com"],
+    )
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_allow_hosts" in item.message
+    ]
+
+    assert warnings
+    assert "native provider" in warnings[0].message
+    assert "real upstream host" in warnings[0].message

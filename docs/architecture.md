@@ -62,7 +62,13 @@ POST /v1/chat/completions   (или /v1/responses)
 cookies/localStorage не пересекают прокси. Playwright не умеет выбирать прокси
 на отдельный запрос, поэтому при включённом `egress_browser` проксируется весь
 контекст. При отсутствии здоровых прокси транспорт fail closed и не делает
-direct-fallback. Детали: [egress-proxy.md](egress-proxy.md).
+direct-fallback. Если у провайдера задан `egress_allow_hosts`,
+`ProxyPoolTransport` проверяет `request.url.host` **до** выбора прокси и до
+попытки соединения: запрещённый хост даёт `EgressDestinationDenied`
+(`403 egress_destination_denied`), не меняет health/cooldown прокси и не
+штрафует breaker. Native-провайдеры маппят эту ошибку в свой 403 через
+`native/common.py`, чтобы gateway не принял policy deny за auth/WAF-сигнал.
+Детали: [egress-proxy.md](egress-proxy.md).
 
 ## Компоненты
 

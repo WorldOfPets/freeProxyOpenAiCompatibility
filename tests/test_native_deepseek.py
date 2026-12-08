@@ -8,6 +8,7 @@ import pytest
 
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig
+from freeproxy.errors import EgressDestinationDenied
 from freeproxy.native.common import NativeError
 from freeproxy.native.deepseek import (
     DeepSeekService,
@@ -159,6 +160,31 @@ async def test_native_deepseek_non_sse_json_is_mapped(tmp_path, monkeypatch):
     error = response.json()["error"]
     assert error["code"] == "upstream_auth_error"
     assert "session expired" in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_egress_denial_is_a_policy_403(tmp_path):
+    async def denying(request: httpx.Request) -> httpx.Response:
+        raise EgressDestinationDenied(
+            "Egress destination 'chat.deepseek.com' is not allowed",
+            host="chat.deepseek.com",
+        )
+
+    app = create_deepseek_app(_store(tmp_path), transport=httpx.MockTransport(denying))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "egress_destination_denied"
 
 
 @pytest.mark.asyncio

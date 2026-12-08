@@ -7,6 +7,7 @@ can touch a real network.
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -24,7 +25,7 @@ from freeproxy.egress import (
     ProxyPoolTransport,
     parse_proxy_urls,
 )
-from freeproxy.errors import ConfigurationError
+from freeproxy.errors import ConfigurationError, EgressDestinationDenied
 from freeproxy.main import create_app
 from freeproxy.native.giga import GIGA_MODELS, create_giga_app
 
@@ -561,6 +562,7 @@ def _native_browser_config(
     egress_proxy: bool,
     model: str,
     egress_browser: bool = False,
+    egress_allow_hosts: list[str] | None = None,
 ) -> ProxyConfig:
     provider = make_provider(
         provider_id,
@@ -576,6 +578,7 @@ def _native_browser_config(
             "native": provider_id,
             "egress_proxy": egress_proxy,
             "egress_browser": egress_browser,
+            "egress_allow_hosts": egress_allow_hosts,
             "auth_required": False,
             "models_path": "/v1/models",
             "chat_path": "/v1/chat/completions",
@@ -822,3 +825,366 @@ async def test_create_app_arena_catalog_uses_pool_with_browser_opt_in_disabled(
         assert isinstance(captured["http_transport"], ProxyPoolTransport)
         assert captured["proxy_provider"] is None
         assert captured["proxy_failure"] is None
+
+
+# --- destination allowlist ---------------------------------------------------
+
+
+def _allowlist_provider(
+    provider_id: str,
+    *,
+    base_url: str,
+    allow_hosts: list[str] | None,
+) -> Any:
+    return make_provider(
+        provider_id,
+        base_url=base_url,
+        prefix=provider_id,
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        api_key="glm-upstream-key",
+    ).model_copy(
+        update={
+            "egress_proxy": True,
+            "egress_allow_hosts": allow_hosts,
+        }
+    )
+
+
+def _allowlist_config(
+    providers: list[Any],
+    *,
+    alias_targets: list[str] | None = None,
+) -> ProxyConfig:
+    return ProxyConfig(
+        providers=providers,
+        aliases={"auto": alias_targets or [f"{providers[0].id}/glm-4.7"]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_allowlist_covering_generic_upstream_uses_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    proxy_requests: list[httpx.Request] = []
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        proxy_requests.append(request)
+        return completion(model="glm-4.7", content="allowed")
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"direct transport must not be used: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, proxy_handler)
+    config = _allowlist_config(
+        [_allowlist_provider("glm", base_url="https://glm.test/v1", allow_hosts=["glm.test"])]
+    )
+    async with _gateway(monkeypatch, pool=pool, config=config, direct_handler=direct_handler) as (
+        app,
+        client,
+    ):
+        response = await client.post(
+            "/v1/chat/completions", json=CHAT_PAYLOAD, headers=auth_headers
+        )
+        status = app.state.runtimes["glm"].status()
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "allowed"
+    assert [request.url.host for request in proxy_requests] == ["glm.test"]
+    assert status["egress_allow_hosts"] == ["glm.test"]
+
+
+@pytest.mark.asyncio
+async def test_allowlist_denies_generic_upstream_without_provider_penalty(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    proxy_requests: list[httpx.Request] = []
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        proxy_requests.append(request)
+        raise AssertionError(f"proxy must not be used: {request.url}")
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"direct fallback is forbidden: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, proxy_handler)
+    config = _allowlist_config(
+        [
+            _allowlist_provider(
+                "glm",
+                base_url="https://glm.test/v1",
+                allow_hosts=["other.test"],
+            )
+        ]
+    )
+    async with _gateway(monkeypatch, pool=pool, config=config, direct_handler=direct_handler) as (
+        app,
+        client,
+    ):
+        response = await client.post(
+            "/v1/chat/completions", json=CHAT_PAYLOAD, headers=auth_headers
+        )
+        provider_metrics = app.state.metrics.for_provider("glm")
+        breaker = app.state.runtimes["glm"].breaker.status()
+        verification = app.state.runtimes["glm"].status()["verification"]
+
+    assert response.status_code == 403
+    error = response.json()["error"]
+    assert error["code"] == "egress_destination_denied"
+    assert error["type"] == "permission_error"
+    assert "glm.test" in error["message"]
+    assert "egress_allow_hosts" in error["hint"]
+    assert proxy_requests == []
+    assert provider_metrics.attempts == 0
+    assert provider_metrics.errors == 0
+    assert breaker["consecutive_failures"] == 0
+    assert breaker["open"] is False
+    assert verification["pending"] is False
+
+
+@pytest.mark.asyncio
+async def test_alias_falls_back_past_a_denied_target(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    proxy_requests: list[httpx.Request] = []
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        proxy_requests.append(request)
+        return completion(model="glm-4.7", content="from allowed target")
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"direct transport must not be used: {request.url}")
+
+    blocked = _allowlist_provider(
+        "blocked", base_url="https://blocked.test/v1", allow_hosts=["allowed.test"]
+    )
+    allowed = _allowlist_provider(
+        "allowed", base_url="https://allowed.test/v1", allow_hosts=["allowed.test"]
+    )
+    config = _allowlist_config(
+        [blocked, allowed],
+        alias_targets=["blocked/glm-4.7", "allowed/glm-4.7"],
+    )
+    pool = _pool(EgressProxyMode.EGRESS, proxy_handler)
+    alias_payload = {**CHAT_PAYLOAD, "model": "auto"}
+    async with _gateway(monkeypatch, pool=pool, config=config, direct_handler=direct_handler) as (
+        app,
+        client,
+    ):
+        response = await client.post(
+            "/v1/chat/completions", json=alias_payload, headers=auth_headers
+        )
+        blocked_metrics = app.state.metrics.for_provider("blocked")
+        blocked_breaker = app.state.runtimes["blocked"].breaker.status()
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "from allowed target"
+    assert response.headers["X-FreeProxy-Provider"] == "allowed"
+    assert response.headers["X-FreeProxy-Fallback"] == "true"
+    assert [request.url.host for request in proxy_requests] == ["allowed.test"]
+    assert blocked_metrics.attempts == 0
+    assert blocked_metrics.errors == 0
+    assert blocked_breaker["consecutive_failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_alias_returns_403_when_every_target_is_denied(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"proxy must not be used: {request.url}")
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"direct fallback is forbidden: {request.url}")
+
+    first = _allowlist_provider(
+        "first", base_url="https://first.test/v1", allow_hosts=["other.test"]
+    )
+    second = _allowlist_provider(
+        "second", base_url="https://second.test/v1", allow_hosts=["other.test"]
+    )
+    config = _allowlist_config(
+        [first, second],
+        alias_targets=["first/glm-4.7", "second/glm-4.7"],
+    )
+    pool = _pool(EgressProxyMode.EGRESS, proxy_handler)
+    alias_payload = {**CHAT_PAYLOAD, "model": "auto"}
+    async with _gateway(monkeypatch, pool=pool, config=config, direct_handler=direct_handler) as (
+        app,
+        client,
+    ):
+        response = await client.post(
+            "/v1/chat/completions", json=alias_payload, headers=auth_headers
+        )
+        first_metrics = app.state.metrics.for_provider("first")
+        second_metrics = app.state.metrics.for_provider("second")
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "egress_destination_denied"
+    assert first_metrics.attempts == 0
+    assert second_metrics.attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_alias_keeps_provider_unavailable_when_a_denial_is_mixed_with_other_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("proxy unavailable", request=request)
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"direct fallback is forbidden: {request.url}")
+
+    denied = _allowlist_provider(
+        "denied", base_url="https://denied.test/v1", allow_hosts=["other.test"]
+    )
+    failing = _allowlist_provider(
+        "failing", base_url="https://failing.test/v1", allow_hosts=["failing.test"]
+    )
+    config = _allowlist_config(
+        [denied, failing],
+        alias_targets=["denied/glm-4.7", "failing/glm-4.7"],
+    )
+    pool = _pool(EgressProxyMode.EGRESS, proxy_handler)
+    alias_payload = {**CHAT_PAYLOAD, "model": "auto"}
+    async with _gateway(monkeypatch, pool=pool, config=config, direct_handler=direct_handler) as (
+        _app,
+        client,
+    ):
+        response = await client.post(
+            "/v1/chat/completions", json=alias_payload, headers=auth_headers
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "provider_unavailable"
+
+
+class _DenyingNativeApp:
+    """Minimal native app that returns the mapped allowlist denial."""
+
+    def __init__(self) -> None:
+        self.state = SimpleNamespace()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        body = json.dumps(
+            {
+                "error": {
+                    "message": "Egress destination 'chat.deepseek.com' is not allowed",
+                    "type": "upstream_error",
+                    "code": "egress_destination_denied",
+                    "param": None,
+                }
+            }
+        ).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 403,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+@pytest.mark.asyncio
+async def test_native_policy_denial_is_a_403_without_breaker_penalty(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    monkeypatch.setattr(
+        gateway_main,
+        "create_deepseek_app",
+        lambda *args, **kwargs: _DenyingNativeApp(),
+    )
+    provider = make_provider(
+        "deepseek",
+        base_url="http://deepseek.native/v1",
+        prefix="deepseek",
+        models=["deepseek-chat"],
+        default_model="deepseek-chat",
+        api_key="unused-upstream-key",
+    ).model_copy(update={"native": "deepseek"})
+    config = ProxyConfig(
+        providers=[provider],
+        aliases={"auto": ["deepseek/deepseek-chat"]},
+    )
+    app = create_app(make_settings(), config, start_discovery=False)
+    async with (
+        LifespanManager(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+        ) as client,
+    ):
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek/deepseek-chat",
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+            headers=auth_headers,
+        )
+        provider_metrics = app.state.metrics.for_provider("deepseek")
+        breaker = app.state.runtimes["deepseek"].breaker.status()
+        verification = app.state.runtimes["deepseek"].status()["verification"]
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "egress_destination_denied"
+    assert provider_metrics.errors == 0
+    assert breaker["consecutive_failures"] == 0
+    assert breaker["open"] is False
+    assert verification["pending"] is False
+
+
+@pytest.mark.asyncio
+async def test_arena_catalog_allowlist_applies_without_browser_egress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_arena_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_arena_app", fake_create_arena_app)
+
+    proxy_requests: list[httpx.Request] = []
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        proxy_requests.append(request)
+        return httpx.Response(200, json={"models": []})
+
+    pool = _pool(EgressProxyMode.ALL, proxy_handler)
+    app = create_app(
+        make_settings(),
+        _native_browser_config(
+            "arena",
+            egress_proxy=True,
+            egress_browser=False,
+            egress_allow_hosts=["arena.ai"],
+            model="model-one",
+        ),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        assert captured["proxy_provider"] is None
+        transport = captured["http_transport"]
+        assert isinstance(transport, ProxyPoolTransport)
+
+        allowed = await transport.handle_async_request(
+            httpx.Request("GET", "https://arena.ai/nextjs-api/model-catalog")
+        )
+        assert allowed.status_code == 200
+        assert [request.url.host for request in proxy_requests] == ["arena.ai"]
+
+        with pytest.raises(EgressDestinationDenied):
+            await transport.handle_async_request(
+                httpx.Request("GET", "https://other.test/nextjs-api/model-catalog")
+            )
+    assert len(proxy_requests) == 1

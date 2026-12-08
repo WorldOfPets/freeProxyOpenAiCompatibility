@@ -37,6 +37,7 @@ def _write_providers(
     enabled: bool = True,
     egress_proxy: bool = False,
     egress_browser: bool = False,
+    egress_allow_hosts: list[str] | None = None,
 ) -> Path:
     config = {
         "version": 1,
@@ -54,6 +55,7 @@ def _write_providers(
                 "default_model": "deepseek-chat",
                 "egress_proxy": egress_proxy,
                 "egress_browser": False,
+                "egress_allow_hosts": egress_allow_hosts,
             },
             {
                 "id": "qwen",
@@ -834,6 +836,7 @@ def test_egress_proxy_defaults_to_off(tmp_path: Path) -> None:
         "mode": "off",
         "configured": 0,
         "providers": [],
+        "provider_policies": [],
         "error": None,
     }
     human = status.render(data)
@@ -861,6 +864,10 @@ def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
         "mode": "egress",
         "configured": 2,
         "providers": ["deepseek", "qwen"],
+        "provider_policies": [
+            {"id": "deepseek", "allow_hosts": None, "browser": False},
+            {"id": "qwen", "allow_hosts": None, "browser": True},
+        ],
         "error": None,
     }
     human = status.render(data)
@@ -872,6 +879,35 @@ def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
         assert "proxy-two.example" not in output
     assert "Egress proxy" in human
     assert "deepseek, qwen" in human
+
+
+def test_egress_proxy_reports_destination_allowlist(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        egress_proxy=True,
+        egress_allow_hosts=["Chat.DeepSeek.com.", "*.deepseek.com"],
+    )
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+
+    assert data["egress_proxy"]["provider_policies"] == [
+        {
+            "id": "deepseek",
+            "allow_hosts": ["chat.deepseek.com", "*.deepseek.com"],
+            "browser": False,
+        },
+        {"id": "qwen", "allow_hosts": None, "browser": False},
+    ]
+    human = status.render(data)
+    assert "chat.deepseek.com" in human
+    assert "*.deepseek.com" in human
 
 
 def test_egress_proxy_invalid_url_reports_error_without_secrets(tmp_path: Path) -> None:

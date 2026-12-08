@@ -438,10 +438,28 @@ def _egress_payload(
         if config is not None
         else []
     )
+    provider_policies = (
+        [
+            {
+                "id": provider.id,
+                "allow_hosts": (
+                    list(provider.egress_allow_hosts)
+                    if provider.egress_allow_hosts is not None
+                    else None
+                ),
+                "browser": provider.egress_browser,
+            }
+            for provider in config.providers
+            if provider.egress_proxy
+        ]
+        if config is not None
+        else []
+    )
     return {
         "mode": mode.value,
         "configured": len(endpoints),
         "providers": providers,
+        "provider_policies": provider_policies,
         "error": error,
     }
 
@@ -842,6 +860,14 @@ def render(data: dict[str, Any], *, color: bool = False) -> str:
     lines.append(f"  Mode       {egress['mode']}")
     lines.append(f"  Configured {egress['configured']}")
     lines.append(f"  Providers  {', '.join(egress['providers']) or 'none'}")
+    for policy in egress.get("provider_policies", []):
+        allow = (
+            ", ".join(policy["allow_hosts"])
+            if policy["allow_hosts"] is not None
+            else "all destinations"
+        )
+        browser = "browser" if policy["browser"] else "no browser"
+        lines.append(f"  Policy     {policy['id']}: {allow}; {browser}")
     if egress["error"]:
         lines.append(f"  ERROR      {egress['error']}")
 

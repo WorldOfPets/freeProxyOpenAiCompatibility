@@ -22,6 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from dotenv import dotenv_values
@@ -43,7 +44,7 @@ from .config import (
     resolve_giga_env,
     validation_errors,
 )
-from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_urls
+from .egress import EgressProxyMode, ProxyEndpoint, host_matches_allowlist, parse_proxy_urls
 
 Level = Literal["ok", "warn", "error"]
 
@@ -1205,6 +1206,58 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
     return findings
 
 
+def _egress_allowlist_findings(
+    provider: Any,
+    mode: EgressProxyMode,
+) -> list[Finding]:
+    """Check that an egress destination allowlist covers real upstream hosts.
+
+    Generic providers have known URLs, so a mismatch is reported precisely:
+    chat coverage is mandatory whenever the pool is active, while
+    models/health only matter in ``all`` mode. Native providers hide their
+    upstream hosts inside the native app, so the doctor can only remind the
+    operator to include them.
+    """
+    allow_hosts = provider.egress_allow_hosts
+    if allow_hosts is None:
+        return []
+    if provider.native is not None:
+        return [
+            Finding(
+                WARN,
+                "egress",
+                f"Provider '{provider.id}' sets egress_allow_hosts for a native provider; "
+                "the gateway cannot verify that every real upstream host is covered.",
+                "Include every host the native HTTP path contacts (chat, token refresh, "
+                "model list/catalog). Qwen/Arena browser traffic stays direct with "
+                "egress_browser=false and is not governed by this allowlist.",
+            )
+        ]
+
+    findings: list[Finding] = []
+    for label, url in (
+        ("base_url", provider.base_url),
+        ("models_url", provider.models_url),
+        ("health_check_url", provider.health_check_url),
+    ):
+        host = urlsplit(url).hostname
+        if host is None or host_matches_allowlist(host, allow_hosts):
+            continue
+        level: Level = ERROR if label == "base_url" or mode is EgressProxyMode.ALL else WARN
+        findings.append(
+            Finding(
+                level,
+                "egress",
+                f"Provider '{provider.id}' has egress_allow_hosts that does not cover "
+                f"the {label} host '{host}'; requests to it fail closed.",
+                f"Add '{host}' to egress_allow_hosts in config/providers.json or set it "
+                "to null to allow every destination. In egress mode models/health stay "
+                "direct; all mode proxies them too.",
+            )
+        )
+    return findings
+
+
 def _egress_findings(
     ctx: _Context,
     *,
@@ -1344,6 +1397,11 @@ def _egress_findings(
                 'all mode. Set "egress_browser": true to proxy the browser.',
             )
         )
+
+    if mode is not EgressProxyMode.OFF:
+        for provider in config.providers:
+            if provider.enabled and provider.egress_allow_hosts is not None:
+                findings.extend(_egress_allowlist_findings(provider, mode))
 
     giga_opted_in = [
         provider

@@ -712,6 +712,7 @@ async def test_ui_xss_payloads_are_escaped_in_html() -> None:
     assert api.headers["content-type"].startswith("application/json")
     assert api.json()["providers"][0]["name"] == payload
     assert api.json()["providers"][0]["egress_browser"] is False
+    assert api.json()["providers"][0]["egress_allow_hosts"] is None
 
 
 @pytest.mark.asyncio
@@ -1306,3 +1307,25 @@ async def test_openapi_documents_body_read_timeout() -> None:
     for path in ("/v1/chat/completions", "/v1/responses"):
         responses = spec["paths"][path]["post"]["responses"]
         assert responses["408"]["description"] == "Request body read timeout"
+
+
+@pytest.mark.asyncio
+async def test_ui_api_providers_reports_egress_allow_hosts() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        runtime = app.state.runtimes["glm"]
+        runtime.config = runtime.config.model_copy(
+            update={
+                "egress_proxy": True,
+                "egress_allow_hosts": ["glm.test", "*.glm.test"],
+            }
+        )
+        response = await client.get("/ui/api/providers")
+
+    assert response.status_code == 200
+    provider = response.json()["providers"][0]
+    assert provider["egress_proxy"] is True
+    assert provider["egress_allow_hosts"] == ["glm.test", "*.glm.test"]

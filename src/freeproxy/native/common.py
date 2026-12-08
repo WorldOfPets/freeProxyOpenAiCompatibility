@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from ..errors import EgressDestinationDenied
 from ..retry import parse_retry_after
 
 MAX_TOOL_SCHEMA_CHARS = 24_000
@@ -65,6 +66,30 @@ class NativeError(RuntimeError):
         self.verification_reason = verification_reason
         self.verification_action = verification_action
         self.verification_retryable = verification_retryable
+
+
+def egress_destination_error(exc: BaseException) -> NativeError | None:
+    """Map an egress allowlist denial to a stable native 403.
+
+    The provider allowlist is a gateway policy, not an upstream auth/WAF
+    failure.  Keeping the dedicated code lets the gateway skip verification
+    and breaker penalties while still returning an OpenAI-shaped error.
+    """
+    if isinstance(exc, EgressDestinationDenied):
+        return NativeError(403, exc.message, "egress_destination_denied")
+    return None
+
+
+def native_network_error(provider: str, exc: BaseException) -> NativeError:
+    """Translate a transport failure without hiding egress policy denials."""
+    denial = egress_destination_error(exc)
+    if denial is not None:
+        return denial
+    return NativeError(
+        503,
+        f"{provider} network error: {type(exc).__name__}",
+        "upstream_unavailable",
+    )
 
 
 def native_error_body(exc: NativeError) -> dict[str, Any]:

@@ -253,7 +253,9 @@ async def test_admin_status_and_providers_expose_egress_pool(auth_headers):
         assert providers_body["providers"]
         assert all(item["egress_proxy"] is False for item in providers_body["providers"])
         assert all(item["egress_browser"] is False for item in providers_body["providers"])
+        assert all(item["egress_allow_hosts"] is None for item in providers_body["providers"])
         assert all(item["egress_browser"] is False for item in status_payload["providers"])
+        assert all(item["egress_allow_hosts"] is None for item in status_payload["providers"])
 
         rendered = json.dumps(status_payload)
         for secret in ("proxy-user", "proxy-secret", "httpx_proxy"):

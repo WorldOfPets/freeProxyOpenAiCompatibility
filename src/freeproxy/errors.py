@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import httpx
 from fastapi.responses import JSONResponse
 
 from .verification.instructions import error_code_for, hint_for, reason_label
@@ -21,6 +22,10 @@ PROVIDER_UNAVAILABLE_HINT = (
     "the provider may be in cooldown."
 )
 RATE_LIMIT_HINT = "Retry shortly; reduce concurrency."
+EGRESS_ALLOWLIST_HINT = (
+    "Add the destination host to the provider's egress_allow_hosts in "
+    "config/providers.json, or set egress_allow_hosts to null to allow every host."
+)
 
 
 class ProxyError(Exception):
@@ -323,6 +328,32 @@ class VerificationConflict(ProxyError):
             error_type="invalid_request_error",
             hint="Check GET /admin/verifications/{id} and retry the action.",
         )
+
+
+class EgressDestinationDenied(ProxyError, httpx.ProxyError):
+    """The provider allowlist forbids routing this destination through egress.
+
+    It doubles as an ``httpx.ProxyError`` (and therefore an
+    ``httpx.HTTPError``) so it propagates through httpx clients unchanged and
+    native providers can map it to their own error envelope.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str | None = None,
+        host: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=403,
+            code="egress_destination_denied",
+            error_type="permission_error",
+            provider=provider,
+            hint=EGRESS_ALLOWLIST_HINT,
+        )
+        self.host = host
 
 
 class ConfigurationError(RuntimeError):

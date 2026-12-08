@@ -384,12 +384,13 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 диагностики: [egress-proxy.md](egress-proxy.md).
 
 В массиве `providers` (в `GET /admin/status` и `GET /admin/providers`) у
-каждого провайдера есть два булевых поля:
+каждого провайдера есть поля egress-политики:
 
 ```json
 {
   "egress_proxy": true,
-  "egress_browser": false
+  "egress_browser": false,
+  "egress_allow_hosts": ["chat.example.com", "*.example.com"]
 }
 ```
 
@@ -397,6 +398,26 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 Playwright-контекст native Qwen/Arena. `egress_browser: true` требует
 `egress_proxy: true` и допустим только для `native: qwen`/`native: arena`;
 при `egress_browser: false` браузер идёт напрямую (`--no-proxy-server`).
+`egress_allow_hosts` — нормализованный allowlist назначений или `null`
+(разрешены все хосты). Пустой список в конфигурации запрещён; allowlist
+несовместим с `egress_browser: true`. Запрос на хост вне allowlist
+завершается ошибкой:
+
+```json
+{
+  "error": {
+    "message": "Egress destination 'denied.example' is not allowed by the provider allowlist",
+    "type": "permission_error",
+    "code": "egress_destination_denied",
+    "param": null,
+    "hint": "Add the destination host to the provider's egress_allow_hosts in config/providers.json, or set egress_allow_hosts to null to allow every host."
+  }
+}
+```
+
+Прямого fallback при этом нет, прокси не выбирается и не штрафуется, а alias
+может перейти к следующему target. Подробности:
+[egress-proxy.md](egress-proxy.md#allowlist-назначений).
 
 Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) дополнительно требуют
 `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым

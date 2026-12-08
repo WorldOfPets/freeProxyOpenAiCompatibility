@@ -29,7 +29,12 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
-from .egress import DEFAULT_PROXY_HEALTH_URL, EgressProxyMode, parse_proxy_urls
+from .egress import (
+    DEFAULT_PROXY_HEALTH_URL,
+    EgressProxyMode,
+    normalize_host_pattern,
+    parse_proxy_urls,
+)
 from .errors import ConfigurationError
 
 logger = logging.getLogger("freeproxy.config")
@@ -182,7 +187,9 @@ def is_loopback_host(value: str) -> bool:
 class ProviderConfig(BaseModel):
     """Configuration of one upstream OpenAI-compatible proxy."""
 
-    model_config = ConfigDict(extra="forbid")
+    # Validation errors can otherwise echo egress allowlist entries (a
+    # malformed entry may embed userinfo) and raw api_key values.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     id: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,31}$")
     name: str = Field(min_length=1, max_length=80)
@@ -223,6 +230,12 @@ class ProviderConfig(BaseModel):
     # with ``false`` the browser stays direct (``--no-proxy-server``) even when
     # HTTP control/catalog traffic uses the pool.
     egress_browser: bool = False
+    # Optional destination allowlist for the egress pool. ``None`` (omitted or
+    # null) allows every destination; a non-empty list denies everything else
+    # by default. An empty list is ambiguous and rejected. It requires
+    # ``egress_proxy`` and is rejected together with ``egress_browser`` because
+    # the gateway cannot inspect browser traffic to enforce it.
+    egress_allow_hosts: list[str] | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -301,6 +314,26 @@ class ProviderConfig(BaseModel):
             cleaned[name] = header_value
         return cleaned
 
+    @field_validator("egress_allow_hosts")
+    @classmethod
+    def _validate_egress_allow_hosts(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError(
+                "egress_allow_hosts must not be empty; omit it or set it to null "
+                "to allow every destination"
+            )
+        cleaned: list[str] = []
+        for index, item in enumerate(value, start=1):
+            try:
+                pattern = normalize_host_pattern(item)
+            except ValueError as exc:
+                raise ValueError(f"egress_allow_hosts entry {index}: {exc}") from None
+            if pattern not in cleaned:
+                cleaned.append(pattern)
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_secrets(self) -> ProviderConfig:
         key = self.api_key.get_secret_value()
@@ -318,6 +351,15 @@ class ProviderConfig(BaseModel):
             raise ValueError(
                 f"provider '{self.id}': egress_browser is only supported for "
                 "native qwen or arena providers"
+            )
+        if self.egress_allow_hosts is not None and not self.egress_proxy:
+            raise ValueError(f"provider '{self.id}': egress_allow_hosts requires egress_proxy=true")
+        if self.egress_allow_hosts is not None and self.egress_browser:
+            raise ValueError(
+                f"provider '{self.id}': egress_allow_hosts cannot be enforced together "
+                "with egress_browser=true because the gateway cannot inspect browser "
+                "traffic; set egress_browser=false or enforce a destination ACL on the "
+                "proxy itself"
             )
         if self.health_url:
             base = urlsplit(self.base_url)

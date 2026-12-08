@@ -396,6 +396,11 @@ class ProviderRuntime:
             "demo": self.config.demo,
             "egress_proxy": self.config.egress_proxy,
             "egress_browser": self.config.egress_browser,
+            "egress_allow_hosts": (
+                list(self.config.egress_allow_hosts)
+                if self.config.egress_allow_hosts is not None
+                else None
+            ),
             "rate_limit_profile": self.limit_policy.profile.value,
             "rate_limit_profile_desired": self._desired_policy.profile.value,
             "rate_limit_source": self.limit_policy.source,

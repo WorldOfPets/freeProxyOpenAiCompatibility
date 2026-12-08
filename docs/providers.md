@@ -38,7 +38,15 @@ chat-транспорт, Arena — ещё catalog HTTP в режиме `all`. Qw
 только для этих двух native-провайдеров); без него браузер идёт напрямую с
 `--no-proxy-server`. Login, captcha, OAuth GigaChat и `freeproxy-verify`
 остаются прямыми; при отсутствии здоровых прокси провайдер не переключается на
-direct. Настройка, режимы и ограничения: [egress-proxy.md](egress-proxy.md).
+direct.
+
+Необязательный `"egress_allow_hosts": ["chat.example.com"]` ограничивает
+назначения HTTP-трафика через пул (default deny для непустого списка; `null`
+или отсутствие поля разрешает всё; `[]` — ошибка). Запрос на хост вне
+allowlist возвращает `403 egress_destination_denied` без direct-fallback.
+Комбинация с `egress_browser: true` запрещена: browser-трафик Qwen/Arena
+gateway не видит, для него нужен ACL на прокси. Настройка, режимы и
+ограничения: [egress-proxy.md](egress-proxy.md#allowlist-назначений).
 
 ## Модели и alias'ы
 

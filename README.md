@@ -706,7 +706,23 @@ FP_PROXY_MODE=egress
 Добавьте `"egress_proxy": true` нужному провайдеру в
 `config/providers.json` и перезапустите шлюз. `egress_proxy` включает
 HTTP-транспорт: `egress` проксирует только chat/completions, `all` — ещё
-models/health. Для Qwen/Arena chat выполняет Playwright-страница, поэтому им
+models/health. При необходимости ограничьте назначения через прокси:
+
+```json
+{
+  "id": "glm",
+  "egress_proxy": true,
+  "egress_allow_hosts": ["glm.example.com"]
+}
+```
+
+`egress_allow_hosts` необязателен. Без поля/с `null` разрешены все хосты;
+непустой список включает default deny, а `[]` — ошибка конфигурации (для
+«разрешить всё» используйте `null`). Запрос на хост вне allowlist получает
+`403 egress_destination_denied` и не уходит напрямую. Allowlist несовместим с
+`egress_browser: true`: browser-трафик Qwen/Arena gateway не видит — для него
+нужен ACL на самом прокси. Для Qwen/Arena chat выполняет Playwright-страница,
+поэтому им
 нужен отдельный флаг `"egress_browser": true` (он требует `egress_proxy` и
 разрешён только для `native: qwen`/`native: arena`): только тогда весь
 gateway-браузер, включая загрузку страницы, in-page `fetch`,

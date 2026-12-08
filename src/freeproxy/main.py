@@ -223,7 +223,13 @@ def create_app(
                         settings.giga_verify_ssl, settings.giga_ca_bundle
                     )
                 proxy_transport = (
-                    pool.transport(provider.id, verify=proxy_verify) if proxy_opt_in else None
+                    pool.transport(
+                        provider.id,
+                        verify=proxy_verify,
+                        allow_hosts=provider.egress_allow_hosts,
+                    )
+                    if proxy_opt_in
+                    else None
                 )
                 browser_proxy_provider = None
                 browser_proxy_failure = None
@@ -401,6 +407,7 @@ def create_app(
                 metrics,
                 global_max_concurrency=client_policy.global_max_concurrency,
                 verification=verification,
+                egress_pool=pool,
             )
 
             app.state.settings = settings

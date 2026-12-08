@@ -39,6 +39,7 @@ from .common import (
     NativeError,
     format_prompt,
     native_error_body,
+    native_network_error,
     openai_chunk,
     openai_error_event,
     openai_response,
@@ -1325,11 +1326,7 @@ class ArenaService:
         except NativeError as exc:
             failure = exc
         except httpx.HTTPError as exc:
-            failure = NativeError(
-                503,
-                f"Arena network error: {type(exc).__name__}",
-                "upstream_unavailable",
-            )
+            failure = native_network_error("Arena", exc)
         finally:
             await completion.aclose()
 
@@ -1482,17 +1479,11 @@ def create_arena_app(
                 headers=headers,
             )
         except httpx.HTTPError as exc:
+            failure = native_network_error("Arena", exc)
             logger.warning("native Arena network error: %s", type(exc).__name__)
             return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "message": f"Arena network error: {type(exc).__name__}",
-                        "type": "upstream_error",
-                        "code": "upstream_unavailable",
-                        "param": None,
-                    }
-                },
+                status_code=failure.status_code,
+                content=native_error_body(failure),
             )
         except Exception:
             logger.exception("native Arena error")

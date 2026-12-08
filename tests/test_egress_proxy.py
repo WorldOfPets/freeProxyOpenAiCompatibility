@@ -14,9 +14,11 @@ from freeproxy.egress import (
     ProxyEndpoint,
     ProxyPool,
     ProxyPoolTransport,
+    host_matches_allowlist,
+    normalize_host_pattern,
     parse_proxy_urls,
 )
-from freeproxy.errors import ConfigurationError
+from freeproxy.errors import ConfigurationError, EgressDestinationDenied
 
 from .conftest import make_provider
 
@@ -200,6 +202,147 @@ def test_http_egress_without_browser_opt_in_is_valid(native: str) -> None:
 
     assert provider.egress_proxy is True
     assert provider.egress_browser is False
+
+
+def _allowlist_provider(**kwargs) -> ProviderConfig:
+    values = {
+        "id": "allow",
+        "name": "Allow",
+        "base_url": "https://glm.test/v1",
+        "api_key": "upstream-key",
+        "prefix": "allow",
+        "models": ["glm-4.7"],
+        "default_model": "glm-4.7",
+        "egress_proxy": True,
+    }
+    values.update(kwargs)
+    return ProviderConfig(**values)
+
+
+def test_egress_allow_hosts_defaults_to_none() -> None:
+    provider = make_provider(
+        "glm",
+        base_url="http://glm.test/v1",
+        prefix="glm",
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        api_key="upstream-key",
+    )
+
+    assert provider.egress_allow_hosts is None
+
+
+def test_egress_allow_hosts_are_normalized_and_deduplicated() -> None:
+    provider = _allowlist_provider(
+        egress_allow_hosts=[
+            "Chat.Example.COM.",
+            "chat.example.com",
+            "*.Sub.Example.com",
+            "[2001:DB8::1]",
+            "192.168.0.1",
+            "münchen.de",
+        ]
+    )
+
+    assert provider.egress_allow_hosts == [
+        "chat.example.com",
+        "*.sub.example.com",
+        "2001:db8::1",
+        "192.168.0.1",
+        "xn--mnchen-3ya.de",
+    ]
+
+
+def test_egress_allow_hosts_none_allows_every_destination() -> None:
+    provider = _allowlist_provider(egress_allow_hosts=None)
+
+    assert provider.egress_allow_hosts is None
+    assert host_matches_allowlist("anything.example", provider.egress_allow_hosts) is True
+
+
+def test_egress_allow_hosts_empty_list_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="must not be empty"):
+        _allowlist_provider(egress_allow_hosts=[])
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "",
+        "   ",
+        "*",
+        "*.",
+        "a.*.example.com",
+        "foo.*.com",
+        "https://chat.example.com",
+        "chat.example.com/v1",
+        "chat.example.com?x=1",
+        "chat.example.com#fragment",
+        "user@chat.example.com",
+        "user:pass@chat.example.com",
+        "chat.example.com:443",
+        "[2001:db8::1]:443",
+        "cha\t.example.com",
+        "cha t.example.com",
+        "foo_bar.example.com",
+        "-foo.example.com",
+        "foo-.example.com",
+        "*.example.com:443",
+        "*.1.2.3.4",
+    ],
+)
+def test_invalid_egress_allow_hosts_are_rejected(entry: str) -> None:
+    with pytest.raises(ValidationError, match="egress_allow_hosts entry 1"):
+        _allowlist_provider(egress_allow_hosts=[entry])
+
+
+def test_egress_allow_hosts_error_does_not_echo_credentials() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        _allowlist_provider(egress_allow_hosts=["https://alice:topsecret@chat.example.com"])
+
+    message = str(exc_info.value)
+    assert "topsecret" not in message
+    assert "alice" not in message
+    assert "https://alice" not in message
+    assert "chat.example.com" not in message
+
+
+def test_egress_allow_hosts_requires_egress_proxy() -> None:
+    with pytest.raises(ValidationError, match="requires egress_proxy=true"):
+        _allowlist_provider(egress_proxy=False, egress_allow_hosts=["chat.example.com"])
+
+
+@pytest.mark.parametrize("native", ["qwen", "arena"])
+def test_egress_allow_hosts_is_rejected_with_egress_browser(native: str) -> None:
+    with pytest.raises(ValidationError, match="egress_browser=false or enforce"):
+        _allowlist_provider(
+            native=native,
+            base_url="http://browser.native",
+            auth_mode="none",
+            auth_required=False,
+            api_key="",
+            egress_browser=True,
+            egress_allow_hosts=["chat.example.com"],
+        )
+
+
+@pytest.mark.parametrize("native", ["qwen", "arena"])
+def test_egress_allow_hosts_is_valid_for_browser_native_without_browser_opt_in(
+    native: str,
+) -> None:
+    provider = _allowlist_provider(
+        native=native,
+        base_url="http://browser.native",
+        auth_mode="none",
+        auth_required=False,
+        api_key="",
+        egress_browser=False,
+        egress_allow_hosts=["*.native"],
+    )
+
+    assert provider.egress_proxy is True
+    assert provider.egress_browser is False
+    assert provider.egress_allow_hosts == ["*.native"]
 
 
 def test_egress_proxy_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1289,3 +1432,180 @@ def test_main_validation_error_remains_readable(monkeypatch: pytest.MonkeyPatch,
     message = str(exc_info.value)
     assert "proxy_mode" in message
     assert "off" in message and "egress" in message and "all" in message
+
+
+# --- destination allowlist matching -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("host", "pattern"),
+    [
+        ("chat.example.com", "chat.example.com"),
+        ("CHAT.Example.COM.", "chat.example.com"),
+        ("a.example.com", "*.example.com"),
+        ("b.a.example.com", "*.example.com"),
+        ("xn--e1afmkfd.xn--p1ai", "пример.рф"),
+        ("192.0.2.10", "192.0.2.10"),
+        ("2001:db8::1", "[2001:db8::1]"),
+        ("2001:db8::1", "2001:db8::1"),
+    ],
+)
+def test_host_matches_allowlist(host: str, pattern: str) -> None:
+    assert host_matches_allowlist(host, [normalize_host_pattern(pattern)]) is True
+
+
+@pytest.mark.parametrize(
+    ("host", "pattern"),
+    [
+        ("example.com", "*.example.com"),
+        ("notexample.com", "*.example.com"),
+        ("example.com", "other.example.com"),
+        ("example.com", "example.org"),
+        ("2001:db8::2", "[2001:db8::1]"),
+        ("192.0.2.11", "192.0.2.10"),
+    ],
+)
+def test_host_does_not_match_allowlist(host: str, pattern: str) -> None:
+    assert host_matches_allowlist(host, [normalize_host_pattern(pattern)]) is False
+
+
+def test_host_matches_allowlist_none_allows_everything() -> None:
+    assert host_matches_allowlist("anything.example", None) is True
+    assert host_matches_allowlist("", None) is True
+
+
+def test_host_matches_allowlist_empty_sequence_denies_everything() -> None:
+    assert host_matches_allowlist("chat.example.com", ()) is False
+    assert host_matches_allowlist("chat.example.com", []) is False
+
+
+def test_host_matches_allowlist_ignores_invalid_patterns() -> None:
+    assert host_matches_allowlist("chat.example.com", ["", "*.", "chat.example.com"]) is True
+
+
+# --- destination allowlist enforcement --------------------------------------
+
+
+def _allowlist_pool() -> tuple[ProxyPool, FakeTransport, list[tuple[int, str]]]:
+    calls: list[tuple[int, str]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((len(calls), str(request.url.host)))
+        return httpx.Response(200, content=b"ok", request=request)
+
+    fake = FakeTransport(handler)
+    pool = ProxyPool(
+        parse_proxy_urls("http://proxy.example:8080"),
+        transport_factory=lambda endpoint, verify: fake,
+        health_probe=lambda endpoint: _healthy_probe(endpoint),
+        clock=FakeClock().monotonic,
+        allow_private=True,
+    )
+    return pool, fake, calls
+
+
+async def _healthy_probe(endpoint: ProxyEndpoint) -> float:
+    return 1.0
+
+
+async def test_transport_uses_proxy_when_destination_is_allowed() -> None:
+    pool, fake, calls = _allowlist_pool()
+    transport = pool.transport("provider", allow_hosts=["allowed.test"])
+    assert isinstance(transport, ProxyPoolTransport)
+
+    response = await transport.handle_async_request(
+        httpx.Request("POST", "https://allowed.test/v1/chat")
+    )
+
+    assert response.status_code == 200
+    assert fake.calls == 1
+    assert calls == [(0, "allowed.test")]
+
+
+async def test_transport_denies_destination_before_selecting_a_proxy() -> None:
+    pool, fake, _calls = _allowlist_pool()
+    mark_failure = []
+    mark_success = []
+    original_failure = pool.mark_failure
+    original_success = pool.mark_success
+
+    def track_failure(index: int, reason: str) -> None:
+        mark_failure.append((index, reason))
+        original_failure(index, reason)
+
+    def track_success(index: int, latency_ms: float) -> None:
+        mark_success.append((index, latency_ms))
+        original_success(index, latency_ms)
+
+    pool.mark_failure = track_failure  # type: ignore[method-assign]
+    pool.mark_success = track_success  # type: ignore[method-assign]
+    transport = pool.transport("provider", allow_hosts=["allowed.test"])
+    assert isinstance(transport, ProxyPoolTransport)
+
+    with pytest.raises(EgressDestinationDenied) as exc_info:
+        await transport.handle_async_request(
+            httpx.Request("POST", "https://user:topsecret@denied.test/v1/chat?q=1")
+        )
+
+    message = str(exc_info.value)
+    assert "denied.test" in message
+    assert "topsecret" not in message
+    assert "user" not in message
+    assert "?" not in message
+    assert fake.calls == 0
+    assert mark_failure == []
+    assert mark_success == []
+    assert pool.snapshot()[0]["failures"] == 0
+
+
+async def test_transport_allowlist_wildcard_covers_subdomains_only() -> None:
+    pool, fake, _calls = _allowlist_pool()
+    transport = pool.transport("provider", allow_hosts=["*.example.com"])
+    assert isinstance(transport, ProxyPoolTransport)
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://api.example.com/v1/models")
+    )
+    assert response.status_code == 200
+    assert fake.calls == 1
+
+    with pytest.raises(EgressDestinationDenied):
+        await transport.handle_async_request(httpx.Request("GET", "https://example.com/v1/models"))
+
+
+async def test_transport_allowlist_none_allows_every_host() -> None:
+    pool, fake, _calls = _allowlist_pool()
+    transport = pool.transport("provider")
+    assert isinstance(transport, ProxyPoolTransport)
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://anywhere.example/health")
+    )
+
+    assert response.status_code == 200
+    assert fake.calls == 1
+
+
+async def test_transport_empty_allowlist_denies_everything() -> None:
+    pool, fake, _calls = _allowlist_pool()
+    transport = pool.transport("provider", allow_hosts=([]))
+    assert isinstance(transport, ProxyPoolTransport)
+
+    with pytest.raises(EgressDestinationDenied):
+        await transport.handle_async_request(httpx.Request("GET", "https://anywhere.example/"))
+
+    assert fake.calls == 0
+
+
+async def test_policy_denial_is_not_reported_as_proxy_unavailable() -> None:
+    pool, fake, _calls = _allowlist_pool()
+    pool.mark_failure(0, "connection refused")
+    pool.mark_failure(0, "connection refused")
+    assert pool.snapshot()[0]["healthy"] is False
+    transport = pool.transport("provider", allow_hosts=["allowed.test"])
+    assert isinstance(transport, ProxyPoolTransport)
+
+    with pytest.raises(EgressDestinationDenied):
+        await transport.handle_async_request(httpx.Request("GET", "https://denied.test/"))
+
+    assert fake.calls == 0

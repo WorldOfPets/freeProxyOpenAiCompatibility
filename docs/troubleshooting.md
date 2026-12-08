@@ -74,6 +74,37 @@ Direct-fallback для opted-in провайдера нет. Чтобы врем
 соединение, поставьте `FP_PROXY_MODE=off` (или уберите `egress_proxy` и
 `egress_browser` у провайдера) и перезапустите шлюз.
 
+### `egress_destination_denied` / allowlist не пускает upstream
+
+Провайдер с `egress_proxy=true` и непустым `egress_allow_hosts` работает в
+режиме default deny: через пул разрешены только перечисленные хосты. Ответ
+`403` с `"type": "permission_error"` и `"code": "egress_destination_denied"`
+означает, что gateway заблокировал назначение **до** выбора прокси. Direct
+fallback и штраф прокси при этом не выполняются.
+
+В сообщении указан нормализованный хост. Что сделать:
+
+- добавьте этот хост в `egress_allow_hosts` нужного провайдера в
+  `config/providers.json` (для поддоменов можно `*.example.com`; apex
+  `example.com` wildcard не покрывает);
+- либо поставьте `"egress_allow_hosts": null`/уберите поле, если все
+  назначения допустимы;
+- проверьте `uv run freeproxy-doctor`: для generic-провайдера он сверяет
+  `base_url`/models/health с allowlist, для native выдаёт WARNING, потому что
+  реальные хосты скрыты внутри native-приложения;
+- помните, что `[]` — ошибка конфигурации; «разрешить всё» — только
+  `null`/отсутствие поля;
+- `egress_allow_hosts` нельзя совмещать с `egress_browser: true`. Для
+  browser-трафика Qwen/Arena настройте destination ACL на самом прокси и
+  уберите allowlist из записи провайдера.
+
+Если alias состоит из нескольких targets, запрет одного target может
+завершиться успехом следующего. Итоговый `403 egress_destination_denied`
+означает, что все targets либо запрещены, либо недоступны; смешанные ошибки
+дают `503 provider_unavailable`. Пул при этом здоров: в
+`/admin/providers` смотрите `egress_proxy.endpoints` и `egress_allow_hosts`,
+а не `last_error`.
+
 ### Qwen/Arena egress не работает
 
 Проверьте `egress_browser` в записи провайдера:

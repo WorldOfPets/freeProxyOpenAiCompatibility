@@ -8,6 +8,7 @@ from email.utils import format_datetime, parsedate_to_datetime
 import httpx
 import pytest
 
+from freeproxy.errors import EgressDestinationDenied
 from freeproxy.native.common import (
     MAX_SSE_LINE_BYTES,
     MAX_TOOL_SCHEMA_CHARS,
@@ -19,6 +20,7 @@ from freeproxy.native.common import (
     iter_sse_lines,
     looks_like_tool_markup,
     native_error_body,
+    native_network_error,
     openai_chunk,
     openai_error_event,
     openai_response,
@@ -623,3 +625,25 @@ async def test_iter_sse_lines_rejects_oversized_line():
     assert seen == ["data: ok"]
     assert info.value.status_code == 502
     assert info.value.code == "upstream_error"
+
+
+def test_native_network_error_preserves_egress_policy_denial():
+    denial = EgressDestinationDenied(
+        "Egress destination 'chat.deepseek.com' is not allowed by the provider allowlist",
+        host="chat.deepseek.com",
+    )
+
+    error = native_network_error("DeepSeek", denial)
+
+    assert error.status_code == 403
+    assert error.code == "egress_destination_denied"
+    assert "chat.deepseek.com" in error.message
+    assert error.verification_reason is None
+
+
+def test_native_network_error_maps_other_transport_failures_to_503():
+    error = native_network_error("GLM", httpx.ConnectError("connection refused"))
+
+    assert error.status_code == 503
+    assert error.code == "upstream_unavailable"
+    assert "ConnectError" in error.message
