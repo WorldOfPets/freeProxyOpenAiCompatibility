@@ -108,8 +108,11 @@ def test_default_provider_config_is_native_and_valid():
             "pollinations",
         }
         native_providers = [
-            provider for provider in config.providers if provider.native is not None
+            provider
+            for provider in config.providers
+            if not provider.demo and provider.id != "yandex"
         ]
+        assert all(provider.native is not None for provider in native_providers)
         assert {provider.native for provider in native_providers} == {
             "glm",
             "qwen",
@@ -359,6 +362,85 @@ def test_auto_enable_defaults_to_false():
         auth_required=False,
     )
     assert provider.auto_enable is False
+
+
+def _yandex_registry(tmp_path: Path, **overrides: object) -> Path:
+    data = json.loads(
+        (Path(__file__).resolve().parents[1] / "config" / "providers.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    for provider in data["providers"]:
+        if provider.get("id") != "yandex":
+            continue
+        for key, value in overrides.items():
+            if value is None:
+                provider.pop(key, None)
+            else:
+                provider[key] = value
+    path = tmp_path / "providers.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_auto_enable_respects_explicit_enabled_flag(tmp_path):
+    store_path = _yandex_store(
+        tmp_path,
+        {"api_key": "test-yandex-key", "folder_id": "folder-1"},
+    )
+
+    explicit_false = _yandex_registry(tmp_path / "false", enabled=False)
+    assert (
+        load_proxy_config(explicit_false, env={}, auth_store=store_path)
+        .provider_map["yandex"]
+        .enabled
+        is False
+    )
+
+    explicit_true = _yandex_registry(tmp_path / "true", enabled=True)
+    assert (
+        load_proxy_config(explicit_true, env={}, auth_store=store_path)
+        .provider_map["yandex"]
+        .enabled
+        is True
+    )
+
+    no_flag = _yandex_registry(tmp_path / "auto", enabled=None)
+    assert (
+        load_proxy_config(no_flag, env={}, auth_store=store_path).provider_map["yandex"].enabled
+        is True
+    )
+
+    auto_off = _yandex_registry(tmp_path / "off", enabled=None, auto_enable=False)
+    assert (
+        load_proxy_config(auto_off, env={}, auth_store=store_path).provider_map["yandex"].enabled
+        is False
+    )
+
+
+def test_auto_enable_placeholder_store_key_keeps_yandex_disabled(tmp_path):
+    store_path = _yandex_store(
+        tmp_path,
+        {
+            "api_key": "replace-with-a-yandex-key",
+            "folder_id": "folder-1",
+        },
+    )
+    config = load_proxy_config("config/providers.json", env={}, auth_store=store_path)
+    assert config.provider_map["yandex"].enabled is False
+
+
+def test_enabled_yandex_rejects_placeholder_api_key(tmp_path):
+    config_path = _yandex_registry(
+        tmp_path,
+        enabled=True,
+        api_key="replace-with-a-yandex-key",
+        folder_id="folder-1",
+        auto_enable=None,
+    )
+    with pytest.raises(ConfigurationError, match="public placeholder"):
+        load_proxy_config(config_path, env={})
 
 
 def test_yandex_model_template_env_expansion(tmp_path):

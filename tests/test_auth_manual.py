@@ -132,6 +132,8 @@ def test_manual_login_specs_contain_only_api_key_providers():
     assert spec.console_url.startswith("https://console.yandex.cloud")
     assert "ai.languageModels.user" in spec.instructions
     assert "ai.models.viewer" in spec.instructions
+    assert manual._valid_api_key("replace-with-a-yandex-key") is False
+    assert manual._valid_api_key("test-yandex-key") is True
 
 
 @pytest.mark.asyncio
@@ -164,6 +166,37 @@ async def test_login_one_dispatches_yandex_to_manual_login(tmp_path, monkeypatch
     assert called["provider"] == "yandex"
     assert called["kwargs"]["allow_skip"] is True
     assert called["kwargs"]["headless"] is False
+
+
+@pytest.mark.asyncio
+async def test_login_all_eof_skips_yandex_and_continues(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+
+    def eof(*args, **kwargs):
+        raise EOFError
+
+    async def fake_capture(provider, paths, **kwargs):
+        return SimpleNamespace(exported=[])
+
+    monkeypatch.setattr(manual.getpass, "getpass", eof)
+    monkeypatch.setattr("builtins.input", eof)
+    monkeypatch.setattr(
+        "freeproxy.verification.browser.capture_provider",
+        fake_capture,
+    )
+    args = SimpleNamespace(
+        provider="all",
+        headless=True,
+        no_export=True,
+        no_confirm=True,
+        cdp_url=None,
+    )
+
+    code = await auth_cli._run_login(args, paths, store)
+
+    assert code == 0
+    assert store.provider("yandex") is None
 
 
 @pytest.mark.asyncio

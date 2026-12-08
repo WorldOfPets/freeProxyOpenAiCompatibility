@@ -379,6 +379,13 @@ class ProviderConfig(BaseModel):
             raise ValueError(f"provider '{self.id}': api_key contains a newline")
         if self.enabled and self.auth_mode != "none" and self.auth_required and not key.strip():
             raise ValueError(f"provider '{self.id}': auth_required is true but api_key is empty")
+        if (
+            self.enabled
+            and self.auth_mode != "none"
+            and self.auth_required
+            and is_placeholder_key(key)
+        ):
+            raise ValueError(f"provider '{self.id}': api_key is a public placeholder")
         if self.health_url:
             base = urlsplit(self.base_url)
             health = urlsplit(self.health_url)
@@ -1038,7 +1045,12 @@ def _raw_text(value: object) -> str:
 
 
 def _valid_api_key_value(value: str) -> bool:
-    return bool(value) and "${" not in value and not any(ch in value for ch in "\r\n")
+    return (
+        bool(value)
+        and "${" not in value
+        and not any(ch in value for ch in "\r\n")
+        and not is_placeholder_key(value)
+    )
 
 
 def _valid_folder_value(value: str) -> bool:
@@ -1088,11 +1100,19 @@ def _apply_auth_store_overlay(providers: list[Any], auth_store: Path | None) -> 
             )
 
     for provider in providers:
-        if not isinstance(provider, dict) or not _provider_flag(provider.get("auto_enable", False)):
+        if not isinstance(provider, dict):
+            continue
+        if "auto_enable" not in provider:
+            continue
+        if not _provider_flag(provider.get("auto_enable", False)):
+            # auto_enable:false opts out of store-based enabling. Without an
+            # explicit enabled flag the provider stays disabled.
+            provider.setdefault("enabled", False)
             continue
         provider_id = provider.get("id")
         if not isinstance(provider_id, str) or not provider_id:
             continue
+        explicit_disabled = "enabled" in provider and not _provider_flag(provider["enabled"])
 
         stored: dict[str, Any] | None = None
         if store is not None:
@@ -1135,7 +1155,11 @@ def _apply_auth_store_overlay(providers: list[Any], auth_store: Path | None) -> 
             if not _header_value(extra_headers, "x-project"):
                 extra_headers["x-project"] = folder_id
 
-        provider["enabled"] = bool(_valid_api_key_value(api_key) and _valid_folder_value(folder_id))
+        provider["enabled"] = bool(
+            not explicit_disabled
+            and _valid_api_key_value(api_key)
+            and _valid_folder_value(folder_id)
+        )
 
 
 def _expand_env(value: str, env: Mapping[str, str], missing: set[str]) -> str:

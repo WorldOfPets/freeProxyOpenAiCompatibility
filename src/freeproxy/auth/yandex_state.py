@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ..config import is_placeholder_key
+
 _FOLDER_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -17,7 +19,12 @@ def _text(value: object) -> str:
 
 
 def _valid_key(value: str) -> bool:
-    return bool(value) and "${" not in value and not any(ch in value for ch in "\r\n")
+    return (
+        bool(value)
+        and "${" not in value
+        and not any(ch in value for ch in "\r\n")
+        and not is_placeholder_key(value)
+    )
 
 
 def _valid_folder(value: str) -> bool:

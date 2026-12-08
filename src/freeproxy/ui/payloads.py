@@ -6,7 +6,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .. import up
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
 from ..auth.yandex_state import yandex_auth_state
@@ -119,16 +118,16 @@ def _giga_summary(settings: Any) -> dict[str, Any]:
     }
 
 
-def _yandex_auth_sync(paths: AuthPaths, config: Any) -> dict[str, Any]:
+def _yandex_auth_sync(
+    paths: AuthPaths,
+    config: Any,
+    env_values: dict[str, str],
+) -> dict[str, Any]:
     """Yandex presence flags from env/config/store, with env priority."""
     try:
         store_entry = TokenStore(paths.store).provider("yandex") or {}
     except (AuthStoreError, OSError):
         store_entry = {}
-    try:
-        env_values = up.merged_env(Path.cwd())
-    except (OSError, UnicodeError):
-        env_values = {}
     provider = None
     if config is not None:
         provider = getattr(config, "provider_map", {}).get("yandex")
@@ -142,7 +141,12 @@ def _yandex_auth_sync(paths: AuthPaths, config: Any) -> dict[str, Any]:
     )
 
 
-def _auth_payload_sync(paths: AuthPaths, settings: Any, config: Any) -> dict[str, Any]:
+def _auth_payload_sync(
+    paths: AuthPaths,
+    settings: Any,
+    config: Any,
+    env_values: dict[str, str],
+) -> dict[str, Any]:
     result: dict[str, Any] = {
         "store": safe_path(paths.store),
         "providers": [],
@@ -176,7 +180,7 @@ def _auth_payload_sync(paths: AuthPaths, settings: Any, config: Any) -> dict[str
                 "manual": False,
             }
         )
-    yandex = _yandex_auth_sync(paths, config)
+    yandex = _yandex_auth_sync(paths, config, env_values)
     result["providers"].append(
         {
             "provider": "yandex",
@@ -202,6 +206,7 @@ async def auth_payload(state: Any) -> dict[str, Any]:
         paths,
         state.settings,
         getattr(state, "proxy_config", None),
+        dict(getattr(state, "yandex_env", {})),
     )
 
 
@@ -232,15 +237,24 @@ def _configured_counts(
     }
 
 
-def _auth_summary_sync(paths: AuthPaths, settings: Any, config: Any) -> dict[str, Any]:
+def _auth_summary_sync(
+    paths: AuthPaths,
+    settings: Any,
+    config: Any,
+    env_values: dict[str, str],
+) -> dict[str, Any]:
     try:
         status = admin_ops.store_status(paths)
     except AuthStoreError:
-        return _configured_counts(None, settings, _yandex_auth_sync(paths, config))
+        return _configured_counts(
+            None,
+            settings,
+            _yandex_auth_sync(paths, config, env_values),
+        )
     return _configured_counts(
         status,
         settings,
-        _yandex_auth_sync(paths, config),
+        _yandex_auth_sync(paths, config, env_values),
     )
 
 
@@ -252,6 +266,7 @@ async def auth_summary(state: Any) -> dict[str, Any]:
         paths,
         state.settings,
         getattr(state, "proxy_config", None),
+        dict(getattr(state, "yandex_env", {})),
     )
 
 

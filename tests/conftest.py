@@ -26,7 +26,7 @@ def _clear_giga_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     variables stay available because some tests rely on them.
     """
     for name in list(os.environ):
-        if name.upper().startswith(("GIGA_", "FP_GIGA_")):
+        if name.upper().startswith(("GIGA_", "FP_GIGA_", "YANDEX_", "FP_YANDEX_")):
             monkeypatch.delenv(name, raising=False)
     for name in ("FP_HOME", "FP_STATE_DIR"):
         monkeypatch.delenv(name, raising=False)

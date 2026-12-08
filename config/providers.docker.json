@@ -140,7 +140,6 @@
       "folder_id": "${YANDEX_FOLDER_ID:-}",
       "model_template": "gpt://{folder}/{model}",
       "prefix": "yandex",
-      "enabled": false,
       "auto_enable": true,
       "models": [
         "yandexgpt-5.1",

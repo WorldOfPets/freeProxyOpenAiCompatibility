@@ -16,6 +16,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 
+from ..config import is_placeholder_key
 from .capture import AuthCaptureError
 from .paths import AuthPaths
 from .store import TokenStore
@@ -53,7 +54,12 @@ class _SkipManualLogin(Exception):
 
 
 def _valid_api_key(value: str) -> bool:
-    return bool(value) and "${" not in value and not any(ch in value for ch in "\r\n")
+    return (
+        bool(value)
+        and "${" not in value
+        and not any(ch in value for ch in "\r\n")
+        and not is_placeholder_key(value)
+    )
 
 
 def _valid_folder_id(value: str) -> bool:
@@ -112,7 +118,6 @@ async def manual_login(
     store: TokenStore | None = None,
     headless: bool = False,
     allow_skip: bool = False,
-    base_url: str | None = None,
 ) -> bool:
     """Ask for manual API-key credentials and store them.
 
@@ -177,8 +182,6 @@ async def manual_login(
         return False
 
     values: dict[str, str] = {"api_key": api_key, "folder_id": folder_id}
-    if base_url:
-        values["base_url"] = base_url
     try:
         await asyncio.to_thread(token_store.upsert, provider, values)
     except Exception as exc:  # noqa: BLE001 - keep the message secret-free

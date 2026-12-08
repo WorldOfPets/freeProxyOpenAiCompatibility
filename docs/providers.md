@@ -590,7 +590,9 @@ ToS запрещают автоматизированный доступ. В э�
   `none`.
 - `auto_enable`: `true` только у Yandex; при старте включает провайдера, если
   token store (или env/config) содержит API-ключ и folder ID. Неполные
-  credentials оставляют провайдера disabled.
+  credentials оставляют провайдера disabled. Явный `"enabled": false` в JSON
+  или local config важнее `auto_enable`; `"enabled": true` без credentials
+  тоже не активирует его.
 - `folder_id`: ID каталога/проекта для `model_template`; не выводится в
   статусе, логах и ответах. Обязателен, если включённый провайдер использует
   `{folder}` в шаблоне.

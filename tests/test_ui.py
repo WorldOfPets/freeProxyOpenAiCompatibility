@@ -541,7 +541,46 @@ async def test_yandex_auth_env_only_is_visible_without_secrets(
 
 
 @pytest.mark.asyncio
-async def test_auth_store_error_is_safe(tmp_path: Path) -> None:
+async def test_yandex_auth_config_only_is_visible_without_secrets(tmp_path: Path) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+    base = make_config()
+    yandex = make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        api_key="config-yandex-key",
+        auth_mode="api-key",
+        folder_id="config-folder",
+        model_template="gpt://{folder}/{model}",
+        discover_models=False,
+        rewrite_response_model=True,
+        health_url="https://yandex.test/v1/models",
+    )
+    config = ProxyConfig(providers=[*base.providers, yandex], aliases=base.aliases)
+
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth = (await client.get("/ui/api/auth")).json()
+        yandex_auth = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert yandex_auth["configured"] is True
+        assert yandex_auth["source"] == "config"
+        serialized = json.dumps(auth)
+        assert "config-yandex-key" not in serialized
+        assert "config-folder" not in serialized
+
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 

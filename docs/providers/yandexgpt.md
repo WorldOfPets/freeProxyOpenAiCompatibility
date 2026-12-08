@@ -40,6 +40,8 @@ cookies и captcha не используются: это официальный 
 После `login yandex` перезапустите работающий шлюз. UI покажет
 `yandex/...` в `/ui/models` и playground сразу после включения; `/ui/auth`
 показывает только `API key: есть/нет` и `Folder ID: есть/нет`.
+Явный `"enabled": false` в JSON/local config перебивает `auto_enable`; без
+явного флага провайдер включается только при полных credentials.
 
 ## Настройка через `.env` (альтернатива)
 
@@ -106,7 +108,9 @@ discovery дополнительно отбрасывает ID, содержащ
 `/readyz` проверяет `GET /models` с `Api-Key` и project-заголовками. Если у
 сервисного аккаунта нет роли `ai.models.viewer`/`yc.ai.models.viewer`,
 readiness может вернуть `503`; `/v1/models` и playground при этом не скрывают
-Yandex, а chat-запрос покажет реальную ошибку upstream.
+Yandex, а chat-запрос покажет реальную ошибку upstream. Результат health
+кэшируется на 30 секунд, поэтому повторные `/readyz` не дёргают `/models`
+каждый раз.
 
 ## Авторизация и заголовки
 

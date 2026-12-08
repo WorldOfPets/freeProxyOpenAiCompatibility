@@ -407,6 +407,13 @@ def test_yandex_auth_state_source_priority() -> None:
     assert partial["has_api_key"] is True
     assert partial["has_folder_id"] is False
 
+    placeholder = yandex_auth_state(
+        env_api_key="replace-with-a-yandex-key",
+        env_folder_id="folder-1",
+    )
+    assert placeholder["configured"] is False
+    assert placeholder["has_api_key"] is False
+
 
 def test_gigachat_fp_aliases_are_recognized(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

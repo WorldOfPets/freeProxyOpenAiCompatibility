@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
@@ -421,6 +422,9 @@ def create_app(
             app.state.proxy = proxy
             app.state.verification_broker = verification
             app.state.auth_paths_loader = AuthPaths.from_env
+            # Stable snapshot for UI/status source labels. Do not read .env or
+            # the CLI module from request handlers.
+            app.state.yandex_env = dict(os.environ)
             app.state.started_at = time.time()
 
             if start_discovery:
