@@ -29,9 +29,9 @@ from .fslinks import is_link_like as _is_link_like
 from .paths import AuthPaths
 from .store import AuthStoreError, TokenStore
 
-PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek", "arena", "giga")
+PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek", "arena", "giga", "yandex")
 ALL_PROVIDERS = "all"
-STORE_PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek", "arena")
+STORE_PROVIDERS: tuple[str, ...] = ("glm", "qwen", "deepseek", "arena", "yandex")
 GIGA_ENV_KEYS: tuple[str, ...] = (
     "GIGA_AUTH_KEY",
     "GIGA_CLIENT_ID",
@@ -376,6 +376,11 @@ def plan(
     notes: list[str] = []
     if browser_root_note is not None:
         notes.append(browser_root_note)
+    if "yandex" in selected:
+        notes.append(
+            "YANDEX_API_KEY and YANDEX_FOLDER_ID in .env take precedence over the "
+            "token store and are not removed by this command; edit .env manually"
+        )
     if include_ca and not wants_giga:
         notes.append("--include-ca only applies to --provider giga or all; ignored")
 

@@ -13,7 +13,8 @@ from typing import Any
 from ..auth.exporters import export_all
 from ..auth.paths import AuthPaths
 from ..auth.store import TokenStore
-from ..config import RateLimitProfile
+from ..auth.yandex_state import yandex_auth_state
+from ..config import RateLimitProfile, env_value
 from ..errors import ProviderNotFound
 from ..profiles import build_client_policy, build_provider_policy
 
@@ -177,10 +178,31 @@ def auth_status_payload(
     paths: AuthPaths,
     *,
     store_cls: Any | None = None,
+    config: Any | None = None,
+    env_values: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    factory = store_cls or TokenStore
+    store = factory(paths.store)
+    providers = store_status(paths, store_cls=store_cls)
+    try:
+        store_entry = store.provider("yandex") or {}
+    except Exception:  # noqa: BLE001 - status must stay redacted and usable
+        store_entry = {}
+    provider = None
+    if config is not None:
+        provider = getattr(config, "provider_map", {}).get("yandex")
+    values = env_values or {}
+    providers["yandex"] = yandex_auth_state(
+        env_api_key=env_value(values, "YANDEX_API_KEY"),
+        env_folder_id=env_value(values, "YANDEX_FOLDER_ID"),
+        config_api_key=provider.api_key.get_secret_value() if provider is not None else "",
+        config_folder_id=provider.folder_id if provider is not None else "",
+        store_api_key=store_entry.get("api_key"),
+        store_folder_id=store_entry.get("folder_id"),
+    )
     return {
         "store": str(paths.store),
-        "providers": store_status(paths, store_cls=store_cls),
+        "providers": providers,
         "repos": {
             "deepseek": str(paths.deepseek_repo),
             "qwen": str(paths.qwen_repo),

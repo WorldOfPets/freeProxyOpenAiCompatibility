@@ -59,8 +59,10 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 
 ## 1. Что должно работать
 
-1. Все четыре store-провайдера авторизованы: `uv run freeproxy-auth login all`
-   (Arena — только при локальном opt-in; `login all --headless` её пропускает).
+1. Все четыре browser store-провайдера авторизованы:
+   `uv run freeproxy-auth login all` (Arena — только при локальном opt-in;
+   `login all --headless` её пропускает). Yandex при необходимости добавляется
+   через `uv run freeproxy-auth login yandex` (API key + folder ID).
 2. Запущен FreeProxyAPI на `http://127.0.0.1:8080`.
 3. Есть клиентский ключ из `FP_API_KEYS`.
 

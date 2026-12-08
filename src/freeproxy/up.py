@@ -56,6 +56,7 @@ from .config import (
     is_placeholder_key,
     load_proxy_config,
     parse_env_bool,
+    resolve_auth_store_path,
     resolve_giga_env,
 )
 from .doctor import ERROR, Finding, render, run_checks
@@ -984,7 +985,11 @@ def _provider_count(cwd: Path, raw: Mapping[str, str]) -> int | None:
     if not providers_file.is_absolute():
         providers_file = cwd / providers_file
     try:
-        config = load_proxy_config(providers_file, env=raw)
+        config = load_proxy_config(
+            providers_file,
+            env=raw,
+            auth_store=resolve_auth_store_path(raw),
+        )
     except (ConfigurationError, OSError, UnicodeError):
         return None
     return sum(1 for provider in config.providers if provider.enabled)
