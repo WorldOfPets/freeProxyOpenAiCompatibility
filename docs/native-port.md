@@ -7,12 +7,12 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
 
 Один процесс `uv run freeproxy`, один порт, без отдельных сервисов на `:3001`,
 `:3264` или `:9655`. Публичный OpenAI-совместимый API, первичная авторизация
-(onboarding), rate limits, alias'ы и конфиг OpenCode остаются прежними.
+(onboarding), rate limits, алиасы и конфиг OpenCode остаются прежними.
 
 ## Что уже можно переиспользовать
 
 - `freeproxy-auth`: сохраняет браузерные токены/cookies в `secrets/tokens.json`.
-- Клиентские API-ключи, rate limits, alias'ы, маршрутизация моделей и конфиг
+- Клиентские API-ключи, rate limits, алиасы, маршрутизация моделей и конфиг
   OpenCode.
 - Обвязка SSE/JSON-ответов и admin/status-эндпоинты.
 - `wasmtime` для WASM-решателя PoW в DeepSeek.
@@ -68,7 +68,7 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
   внешние прокси.
 - Остановка трёх upstream-проектов не влияет на `uv run freeproxy`.
 - Чат и стриминг DeepSeek/Qwen/GLM работают через `/v1/chat/completions`.
-- Tool calls работают из OpenCode хотя бы для alias'ов `coding`/`auto`.
+- Tool calls работают из OpenCode хотя бы для алиасов `coding`/`auto`.
 - Тесты мокают протоколы upstream; проверки на реальном аккаунте
   документируются отдельно.
 - README/docs больше не предлагают пользователю запускать три прокси-сервера.

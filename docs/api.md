@@ -14,7 +14,11 @@ Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`. Локальный HTML-ин
 `changeme`, `change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-` или
 `sk-placeholder-`. Проверка префиксная: например, `sk-your-...` отклоняется, а
 `sk-live-...` проходит. `FP_ADMIN_API_KEY`, если задан, подчиняется тем же
-правилам:
+правилам. `Settings` и шлюз проверяют это при загрузке: при найденной заглушке
+старт завершается ошибкой `FP_API_KEYS contains a public placeholder` без
+вывода значения ключа. `freeproxy-up --force-env` пересоздаёт `.env` с backup,
+но не исправляет placeholder в process environment; для явного анонимного
+loopback оставьте `FP_API_KEYS` пустым и задайте `FP_ALLOW_ANONYMOUS=true`:
 
 ```http
 Authorization: Bearer <key>
@@ -186,7 +190,7 @@ X-Accel-Buffering: no
 ```
 
 `X-FreeProxy-Fallback: true` означает, что ответ пришёл не от первого
-кандидата alias'а. Заголовки `X-FreeProxy-Fallback` и `X-FreeProxy-Provider`
+кандидата алиаса. Заголовки `X-FreeProxy-Fallback` и `X-FreeProxy-Provider`
 считаются по фактическому списку target'ов после фильтрации: например, при
 непустом `tools` Arena исключается, а `arena-ai` начинается с Qwen. Если provider
 вернул `404 model_not_found` (например, Arena не нашла модель в каталоге),
@@ -289,9 +293,9 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:8080/v1/models
 upstream'а; статический список из конфига используется, пока discovery не удался.
 Alias'ы и маршрутизация при этом продолжают принимать настроенные ID.
 
-Посмотреть alias'ы, провайдеров и тот же список моделей без запуска клиента:
+Посмотреть алиасы, провайдеров и тот же список моделей без запуска клиента:
 `uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`);
-подробнее — [README](../README.md#модели-и-aliasы). Вывод `--json` у CLI-команд
+подробнее — [README](../README.md#модели-и-алиасы). Вывод `--json` у CLI-команд
 ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. На не-UTF консоли обычный
 вывод продолжает работать: символы, которые не может закодировать её кодовая
 страница, заменяются на `?` в stdout и на `\uXXXX` в stderr, а JSON остаётся

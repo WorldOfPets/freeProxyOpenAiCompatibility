@@ -1,5 +1,9 @@
 # Новые провайдеры: исследование доступности в России
 
+> **Дата:** 2026-12-07 · **Обновлено:** 2026-12-07
+> **Статус:** заморожено (историческое исследование)
+> **Решение:** GigaChat реализован, YandexGPT вынесен в #129, Arena — experimental; остальные кандидаты — `not planned`.
+
 Дата проверки: 2026-12-07. Связано с issue #10 и трекером #2.
 
 ## Задача
@@ -117,4 +121,4 @@ OpenAI-совместимый endpoint и free tier 10 000 Neurons/день бе
 - OpenRouter limits: <https://openrouter.ai/docs/api-reference/limits>
 - Hugging Face Inference Providers: <https://huggingface.co/docs/inference-providers>
 - DuckDuckGo AI Chat / Pollinations / Arena: #15, #14 и
-  `docs/providers/demo-research.md`, `docs/providers/arena-research.md`.
+  `docs/research/demo-research.md`, `docs/research/arena-research.md`.
