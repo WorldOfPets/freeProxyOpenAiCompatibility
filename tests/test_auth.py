@@ -74,6 +74,12 @@ def test_yandex_status_requires_api_key_and_folder_and_redacts_values(tmp_path):
     assert partial["has_api_key"] is True
     assert partial["has_folder_id"] is False
 
+    store.upsert("yandex", {"api_key": "replace-with-a-yandex-key", "folder_id": "folder-1"})
+    placeholder = store.status()["yandex"]
+    assert placeholder["configured"] is False
+    assert placeholder["has_api_key"] is False
+    assert placeholder["has_folder_id"] is True
+
 
 def _yandex_status_registry(tmp_path: Path) -> Path:
     data = json.loads((ROOT / "config" / "providers.json").read_text(encoding="utf-8"))
@@ -132,7 +138,7 @@ def test_auth_paths_include_manual_yandex_provider(tmp_path):
     assert "yandex" in AuthPaths.providers()
     assert paths.browser_profile("yandex") == paths.browser_dir / "yandex"
     assert paths.export_dir_for("yandex") == paths.export_dir / "yandex"
-    assert paths.repo_for("yandex") == Path(".")
+    assert paths.repo_for("yandex") == paths.export_dir
 
 
 def test_token_store_load_rejects_non_utf8(tmp_path):

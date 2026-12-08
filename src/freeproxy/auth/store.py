@@ -10,6 +10,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+from ..config import is_placeholder_key
 from .fslinks import chmod_no_follow, is_link_like
 from .paths import is_secrets_root
 
@@ -224,10 +225,16 @@ class TokenStore:
                 continue
             if provider == "yandex":
                 api_key = str(value.get("api_key") or "").strip()
+                valid_key = bool(
+                    api_key
+                    and "${" not in api_key
+                    and not any(ch in api_key for ch in "\r\n")
+                    and not is_placeholder_key(api_key)
+                )
                 folder_id = str(value.get("folder_id") or "").strip()
+                valid_folder = bool(_YANDEX_FOLDER_PATTERN.fullmatch(folder_id))
                 result[provider] = {
-                    "configured": bool(api_key)
-                    and bool(_YANDEX_FOLDER_PATTERN.fullmatch(folder_id)),
+                    "configured": valid_key and valid_folder,
                     "token_length": 0,
                     "updated_at": value.get("updated_at"),
                     "expires_at": None,
@@ -235,8 +242,8 @@ class TokenStore:
                     "has_cookies": False,
                     "has_baxia": False,
                     "has_deepseek_headers": False,
-                    "has_api_key": bool(api_key),
-                    "has_folder_id": bool(_YANDEX_FOLDER_PATTERN.fullmatch(folder_id)),
+                    "has_api_key": valid_key,
+                    "has_folder_id": valid_folder,
                 }
                 continue
             token = str(value.get("token") or "")

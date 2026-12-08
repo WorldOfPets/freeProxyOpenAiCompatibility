@@ -23,6 +23,7 @@ from freeproxy.config import (
     ProxyConfig,
     Settings,
     env_flag,
+    load_env_values,
     load_proxy_config,
     resolve_giga_env,
 )
@@ -235,6 +236,21 @@ def test_arena_ai_alias_resolves_when_locally_enabled(tmp_path):
 
         by_id = {model["id"]: model for model in router.available_models()}
         assert by_id["arena-ai"]["routing"] == expected
+
+
+def test_load_env_values_merges_dotenv_and_process(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("YANDEX_API_KEY=dotenv-key\n", encoding="utf-8")
+    monkeypatch.setenv("YANDEX_FOLDER_ID", "process-folder")
+    monkeypatch.delenv("YANDEX_API_KEY", raising=False)
+
+    values = load_env_values(env_file)
+    assert values["YANDEX_API_KEY"] == "dotenv-key"
+    assert values["YANDEX_FOLDER_ID"] == "process-folder"
+
+    monkeypatch.setenv("YANDEX_API_KEY", "process-key")
+    values = load_env_values(env_file)
+    assert values["YANDEX_API_KEY"] == "process-key"
 
 
 def test_env_expansion_and_missing_variable(tmp_path, monkeypatch):
@@ -479,6 +495,26 @@ def test_yandex_model_template_env_expansion(tmp_path):
     provider = config.provider_map["yandex"]
     assert provider.model_template == "svc://{folder}/{model}"
     assert provider.upstream_model("yandexgpt-5.1") == "svc://folder-1/yandexgpt-5.1"
+
+
+def test_literal_gpt_template_requires_rewrite_and_static_discovery():
+    base = {
+        "id": "yandex",
+        "name": "Yandex",
+        "base_url": "https://yandex.test/v1",
+        "auth_mode": "none",
+        "auth_required": False,
+        "enabled": False,
+        "models": ["yandexgpt-5.1"],
+        "default_model": "yandexgpt-5.1",
+        "model_template": "gpt://known-folder/{model}",
+    }
+    with pytest.raises(ValidationError, match="rewrite_response_model"):
+        ProviderConfig(**base, discover_models=False, rewrite_response_model=False)
+    with pytest.raises(ValidationError, match="discover_models"):
+        ProviderConfig(**base, discover_models=True, rewrite_response_model=True)
+    provider = ProviderConfig(**base, discover_models=False, rewrite_response_model=True)
+    assert provider.upstream_model("yandexgpt-5.1") == "gpt://known-folder/yandexgpt-5.1"
 
 
 def test_upstream_model_does_not_interpret_model_as_format_string():

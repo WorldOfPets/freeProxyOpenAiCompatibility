@@ -199,7 +199,7 @@ class AuthPaths:
             "qwen": self.qwen_repo,
             "glm": self.glm_repo,
             "arena": Path("."),
-            "yandex": Path("."),
+            "yandex": self.export_dir,
         }[provider]
 
     @staticmethod

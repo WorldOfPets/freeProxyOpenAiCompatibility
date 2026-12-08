@@ -350,20 +350,22 @@ class ProviderConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_folder(self) -> ProviderConfig:
-        if "{folder}" in self.model_template:
-            if self.discover_models:
-                raise ValueError(
-                    f"provider '{self.id}': discover_models must be false when "
-                    "model_template uses '{folder}' because discovered model IDs "
-                    "would contain the folder ID"
-                )
+        uses_folder = "{folder}" in self.model_template
+        uses_upstream_uri = "gpt://" in self.model_template
+        if uses_folder or uses_upstream_uri:
             if not self.rewrite_response_model:
                 raise ValueError(
                     f"provider '{self.id}': rewrite_response_model must be true when "
-                    "model_template uses '{folder}' so responses do not expose the "
-                    "folder ID"
+                    "model_template uses '{folder}' or a gpt:// URI so responses do "
+                    "not expose the folder ID"
                 )
-            if self.enabled and not self.folder_id:
+            if self.discover_models:
+                raise ValueError(
+                    f"provider '{self.id}': discover_models must be false when "
+                    "model_template uses '{folder}' or a gpt:// URI because "
+                    "discovered model IDs would contain the folder ID"
+                )
+            if self.enabled and uses_folder and not self.folder_id:
                 raise ValueError(
                     f"provider '{self.id}': folder_id is required when model_template "
                     "uses the '{folder}' placeholder"
@@ -957,6 +959,11 @@ def _load_env(env_file: Path | None = None) -> dict[str, str]:
     # Real environment variables always win over .env, matching pydantic-settings.
     values.update(os.environ)
     return values
+
+
+def load_env_values(env_file: Path | None = None) -> dict[str, str]:
+    """Public wrapper around the ``.env`` + process-environment merge."""
+    return _load_env(env_file)
 
 
 def env_value(env: Mapping[str, str], name: str) -> str | None:
