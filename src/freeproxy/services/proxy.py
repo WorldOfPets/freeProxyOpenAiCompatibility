@@ -297,15 +297,16 @@ def _rewrite_model_in_value(
     upstream_model: str,
     public_model: str,
     *,
+    folder_id: str = "",
     depth: int = 0,
     budget: list[int] | None = None,
 ) -> Any:
-    """Replace the upstream model string inside a bounded JSON value.
+    """Replace the upstream model string and folder ID inside a bounded JSON value.
 
     Both keys and values are rewritten. Very deep or very large payloads are
     returned partly unchanged once the budget is exhausted; the response is
-    never corrupted. The residual leak risk for such payloads is documented in
-    ``docs/providers/yandexgpt.md``.
+    never corrupted. A key collision keeps the already-public key and skips the
+    transformed key instead of silently overwriting data.
     """
     if budget is None:
         budget = [_REWRITE_MAX_NODES]
@@ -313,35 +314,69 @@ def _rewrite_model_in_value(
         return value
     budget[0] -= 1
     if isinstance(value, str):
-        return value.replace(upstream_model, public_model) if upstream_model in value else value
+        if upstream_model:
+            value = value.replace(upstream_model, public_model)
+        if folder_id:
+            value = value.replace(folder_id, "[folder]")
+            # A truncated/malformed URI can lose the exact model suffix but
+            # still expose the scheme and folder. Keep only the redacted marker.
+            value = value.replace("gpt://", "[upstream]/")
+        return value
     if isinstance(value, list):
         return [
             _rewrite_model_in_value(
                 item,
                 upstream_model,
                 public_model,
+                folder_id=folder_id,
                 depth=depth + 1,
                 budget=budget,
             )
             for item in value
         ]
     if isinstance(value, dict):
-        return {
-            _rewrite_model_in_value(
+        rewritten: dict[Any, Any] = {}
+        public_keys: set[Any] = set()
+        for key, item in value.items():
+            new_key = _rewrite_model_in_value(
                 key,
                 upstream_model,
                 public_model,
-                depth=depth + 1,
-                budget=budget,
-            ): _rewrite_model_in_value(
-                item,
-                upstream_model,
-                public_model,
+                folder_id=folder_id,
                 depth=depth + 1,
                 budget=budget,
             )
-            for key, item in value.items()
-        }
+            if new_key in rewritten:
+                if new_key == key:
+                    # The original public key wins over an earlier rewritten
+                    # upstream key with the same name.
+                    rewritten[new_key] = _rewrite_model_in_value(
+                        item,
+                        upstream_model,
+                        public_model,
+                        folder_id=folder_id,
+                        depth=depth + 1,
+                        budget=budget,
+                    )
+                    public_keys.add(new_key)
+                elif new_key in public_keys:
+                    logger.warning("response rewrite key collision; keeping the public key")
+                else:
+                    logger.warning(
+                        "response rewrite key collision; keeping the first rewritten key"
+                    )
+                continue
+            rewritten[new_key] = _rewrite_model_in_value(
+                item,
+                upstream_model,
+                public_model,
+                folder_id=folder_id,
+                depth=depth + 1,
+                budget=budget,
+            )
+            if new_key == key:
+                public_keys.add(new_key)
+        return rewritten
     return value
 
 
@@ -388,6 +423,21 @@ async def _replace_stream_patterns(
                     best_index, best_old, best_new = index, old, new
             if best_index < 0:
                 break
+            deferred = False
+            if best_old:
+                for old, _new in replacements:
+                    if (
+                        len(old) > len(best_old)
+                        and old.startswith(best_old)
+                        and best_index + len(old) > len(buffer)
+                    ):
+                        # A shorter prefix may be the start of a model URI that
+                        # is split across chunks. Wait for more bytes instead of
+                        # corrupting the longer replacement.
+                        deferred = True
+                        break
+            if deferred:
+                break
             output += buffer[:best_index] + best_new
             buffer = buffer[best_index + len(best_old) :]
         keep = _holdback_length(buffer, patterns)
@@ -410,20 +460,30 @@ async def _rewrite_stream_model(
     source: AsyncIterator[bytes],
     upstream_model: str,
     public_model: str,
+    folder_id: str = "",
 ) -> AsyncIterator[bytes]:
-    """Replace the upstream model string in a byte stream.
+    """Replace the upstream model string and folder ID in a byte stream.
 
     Applied after ``_stream_body`` so SSE framing, ``[DONE]`` and terminal
     detection are unchanged. Both model strings are ASCII model IDs, so a byte
     replacement cannot break JSON quoting or SSE framing. JSON may escape
     slashes (``gpt:\\/\\/folder\\/model``), so that form is replaced too.
     """
-    old = upstream_model.encode("utf-8")
-    new = public_model.encode("utf-8")
-    replacements = [(old, new)]
-    escaped_old = upstream_model.replace("/", "\\/").encode("utf-8")
-    if escaped_old != old:
-        replacements.append((escaped_old, new))
+    replacements: list[tuple[bytes, bytes]] = []
+    if upstream_model:
+        old = upstream_model.encode("utf-8")
+        replacements.append((old, public_model.encode("utf-8")))
+        escaped_old = upstream_model.replace("/", "\\/").encode("utf-8")
+        if escaped_old != old:
+            replacements.append((escaped_old, public_model.encode("utf-8")))
+    if folder_id:
+        replacements.append((folder_id.encode("utf-8"), b"[folder]"))
+        replacements.append((b"gpt://", b"[upstream]/"))
+        replacements.append((b"gpt:\\/\\/", b"[upstream]/"))
+    if not replacements:
+        async for chunk in source:
+            yield chunk
+        return
     async for chunk in _replace_stream_patterns(source, replacements):
         yield chunk
 
@@ -1474,8 +1534,9 @@ class ProxyService:
         rewrite_model = (
             runtime.config.upstream_model(target.model)
             if runtime.config.rewrite_response_model
-            else None
+            else ""
         )
+        folder_id = runtime.config.folder_id
         if stream:
             if not _is_sse_content_type(upstream.headers.get("content-type", "")):
                 # A nominal 2xx that is not an SSE stream must not be committed:
@@ -1504,8 +1565,13 @@ class ProxyService:
                 self.settings.max_upstream_bytes,
             )
             content: AsyncIterator[bytes] = generator
-            if rewrite_model is not None:
-                content = _rewrite_stream_model(content, rewrite_model, target.model)
+            if rewrite_model or folder_id:
+                content = _rewrite_stream_model(
+                    content,
+                    rewrite_model,
+                    target.model,
+                    folder_id,
+                )
             if transform_stream is not None:
                 content = transform_stream(content)
             return (
@@ -1563,11 +1629,12 @@ class ProxyService:
         self._record_usage(target.provider_id, response_payload)
         if transform_response is not None:
             response_payload = transform_response(response_payload)
-        if rewrite_model is not None:
+        if rewrite_model or folder_id:
             response_payload = _rewrite_model_in_value(
                 response_payload,
                 rewrite_model,
                 target.model,
+                folder_id=folder_id,
             )
         return (
             JSONResponse(
@@ -1858,11 +1925,18 @@ class ProxyService:
                 hint += " Or disable the demo provider."
             error.setdefault("hint", hint)
         runtime = self.runtimes.get(target.provider_id)
-        if runtime is not None and runtime.config.rewrite_response_model:
+        if runtime is not None and (
+            runtime.config.rewrite_response_model or runtime.config.folder_id
+        ):
             content = _rewrite_model_in_value(
                 content,
-                runtime.config.upstream_model(target.model),
+                (
+                    runtime.config.upstream_model(target.model)
+                    if runtime.config.rewrite_response_model
+                    else ""
+                ),
                 target.model,
+                folder_id=runtime.config.folder_id,
             )
         headers = self._response_headers(target, request_id, limits, target_index, stream=False)
         headers["X-FreeProxy-Upstream-Status"] = str(status_code)
