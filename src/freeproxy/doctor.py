@@ -1301,11 +1301,25 @@ def _egress_allowlist_findings(
     return findings
 
 
+def _restricted_proxy_ip(value: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Match ProxyPool's private/local address policy without importing internals."""
+    return (
+        not value.is_global
+        or value.is_private
+        or value.is_loopback
+        or value.is_link_local
+        or value.is_reserved
+        or value.is_multicast
+        or value.is_unspecified
+    )
+
+
 def _egress_findings(
     ctx: _Context,
     *,
     process_env: dict[str, str] | None = None,
     env_file_values: dict[str, str] | None = None,
+    include_network: bool = False,
 ) -> list[Finding]:
     findings: list[Finding] = []
 
@@ -1334,8 +1348,8 @@ def _egress_findings(
                     "egress",
                     f"FP_PROXY_MODE={mode.value} requires at least one proxy URL, "
                     "but FP_PROXY_URLS is empty.",
-                    "Set FP_PROXY_URLS to a comma-separated list of http(s) proxy URLs, "
-                    "or set FP_PROXY_MODE=off.",
+                    "Set FP_PROXY_URLS to a comma-separated list of http(s) or "
+                    "socks5/socks5h proxy URLs, or set FP_PROXY_MODE=off.",
                 )
             )
         else:
@@ -1352,8 +1366,8 @@ def _egress_findings(
                     ERROR,
                     "egress",
                     f"FP_PROXY_URLS is invalid: {_clip(exc, 200)}.",
-                    "Every entry must be an absolute http(s) proxy URL without a path, "
-                    "query or fragment.",
+                    "Every entry must be an absolute http(s) or socks5/socks5h proxy "
+                    "URL without a path, query or fragment.",
                 )
             )
         else:
@@ -1388,6 +1402,68 @@ def _egress_findings(
                                 "only for a trusted local proxy.",
                             )
                         )
+                    if include_network:
+                        for endpoint in endpoints:
+                            try:
+                                literal = ipaddress.ip_address(endpoint.host.strip("[]"))
+                            except ValueError:
+                                literal = None
+                            if literal is not None:
+                                continue
+                            try:
+                                infos = socket.getaddrinfo(
+                                    endpoint.host,
+                                    endpoint.port,
+                                    type=socket.SOCK_STREAM,
+                                )
+                            except (OSError, OverflowError, UnicodeError):
+                                findings.append(
+                                    Finding(
+                                        WARN,
+                                        "egress",
+                                        f"FP_PROXY_URLS host '{endpoint.host}' could not be "
+                                        "resolved; the pool will mark that endpoint failed "
+                                        "at startup.",
+                                        "Check DNS from this machine. ProxyPool fail-closes "
+                                        "an endpoint whose hostname cannot be resolved.",
+                                    )
+                                )
+                                continue
+                            resolved: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+                            for info in infos:
+                                try:
+                                    address = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+                                except (IndexError, TypeError, ValueError):
+                                    continue
+                                resolved.append(address)
+                            restricted = next(
+                                (address for address in resolved if _restricted_proxy_ip(address)),
+                                None,
+                            )
+                            if restricted is not None:
+                                findings.append(
+                                    Finding(
+                                        ERROR,
+                                        "egress",
+                                        f"FP_PROXY_URLS host '{endpoint.host}' resolves to a "
+                                        f"private or local address ({restricted}); the pool "
+                                        "refuses to start.",
+                                        "Use a public proxy address, or set "
+                                        "FP_PROXY_ALLOW_PRIVATE=true only for a trusted local "
+                                        "proxy.",
+                                    )
+                                )
+                            elif not resolved:
+                                findings.append(
+                                    Finding(
+                                        WARN,
+                                        "egress",
+                                        f"FP_PROXY_URLS host '{endpoint.host}' resolved to no "
+                                        "usable IP address; the pool will mark that endpoint "
+                                        "failed at startup.",
+                                        "Check DNS from this machine.",
+                                    )
+                                )
 
     if ctx.settings is not None:
         regions_raw: object = ctx.settings.proxy_regions
@@ -1505,8 +1581,9 @@ def _egress_findings(
                         "egress",
                         f"Provider '{provider.id}' enables browser egress"
                         f"{region_hint}, but the pool has no http(s) proxy.",
-                        "Playwright supports only HTTP(S) proxies; SOCKS5 is not "
-                        "supported for browser egress. Add an http:// or https:// proxy"
+                        "Browser egress in phase 2 intentionally supports only HTTP(S): "
+                        "Playwright itself supports SOCKSv5, but SOCKS5 is not implemented "
+                        "for browser traffic. Add an http:// or https:// proxy"
                         f"{region_hint} or disable egress_browser.",
                     )
                 )
@@ -1568,9 +1645,30 @@ def _egress_findings(
             if provider.enabled and provider.egress_allow_hosts is not None:
                 findings.extend(_egress_allowlist_findings(provider, mode))
 
+    if mode is not EgressProxyMode.OFF:
+        for provider in enabled_opted_in:
+            if provider.native is not None:
+                continue
+            for label, url in (
+                ("base_url", provider.base_url),
+                ("models_url", provider.models_url),
+                ("health_check_url", provider.health_check_url),
+            ):
+                if urlsplit(url).scheme.lower() != "https":
+                    findings.append(
+                        Finding(
+                            ERROR,
+                            "egress",
+                            f"Provider '{provider.id}' opts into egress but {label} is not "
+                            "HTTPS; provider credentials would cross a plaintext proxy.",
+                            "Use https:// for all upstream URLs, or disable egress_proxy "
+                            "for this provider.",
+                        )
+                    )
+
     giga_opted_in = [
         provider
-        for provider in config.providers
+        for provider in enabled_opted_in
         if provider.native == "giga" and provider.egress_proxy
     ]
     if mode is not EgressProxyMode.OFF and giga_opted_in:
@@ -1887,6 +1985,7 @@ def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list
             ctx,
             process_env=process_env,
             env_file_values=env_file_values,
+            include_network=include_network,
         )
     )
     if include_network:

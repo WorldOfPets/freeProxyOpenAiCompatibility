@@ -31,8 +31,10 @@ without a healthy endpoint fails closed, and sticky selection is scoped per
 ``(provider_id, region, browser_only)``.  Regions are labels, not GeoIP data.
 
 The pool accepts HTTP(S) and SOCKS5 (``socks5``/``socks5h``) endpoints for HTTP
-transports.  Playwright browser egress supports only HTTP(S): ``select`` with
-``browser_only=True`` never returns a SOCKS5 endpoint and
+transports.  Browser egress in phase 2 intentionally uses only HTTP(S):
+Playwright itself supports SOCKSv5, but the gateway does not implement SOCKS5
+for browser traffic (trusted-proxy/cookies policy).  ``select`` with
+``browser_only=True`` therefore never returns a SOCKS5 endpoint and
 :attr:`ProxyEndpoint.playwright_proxy` rejects SOCKS5 explicitly.
 """
 
@@ -358,7 +360,8 @@ class ProxyEndpoint:
     ``safe_url`` and the representation never contain credentials.  The
     credential-bearing ``httpx_proxy`` is only meant to be handed to httpx;
     ``playwright_proxy`` is prepared for the browser integration phase and
-    rejects SOCKS5 explicitly because Playwright supports only HTTP(S).
+    rejects SOCKS5 explicitly because the gateway's browser egress
+    intentionally supports only HTTP(S) in phase 2.
     """
 
     scheme: Literal["http", "https", "socks5", "socks5h"]
@@ -401,12 +404,14 @@ class ProxyEndpoint:
 
         ``None`` would tell Playwright to skip the proxy entirely, so even
         unauthenticated endpoints must be passed as ``{"server": ...}``.
-        Playwright supports only HTTP(S) proxies: asking for a SOCKS5 mapping
-        is a programming error and must not silently leak credentials into a
-        browser configuration.
+        Browser egress intentionally supports only HTTP(S) in phase 2.
+        Playwright itself supports SOCKSv5, but the gateway does not implement
+        SOCKS5 for browser traffic (trusted-proxy/cookies policy).  Asking for
+        a SOCKS5 mapping is a programming error and must not silently leak
+        credentials into a browser configuration.
         """
         if not self.is_http:
-            raise ValueError("Playwright egress supports only HTTP(S) proxies")
+            raise ValueError("Browser egress supports only HTTP(S) proxies")
         proxy = {"server": self.safe_url}
         if self.username is not None or self.password is not None:
             proxy["username"] = self.username or ""
@@ -491,8 +496,8 @@ def parse_proxy_urls(raw: str, *, allow_private: bool = True) -> list[ProxyEndpo
     Empty input yields no endpoints.  Every entry must be an absolute
     ``http``, ``https``, ``socks5`` or ``socks5h`` proxy URL with an empty path
     (or ``/``) and no query or fragment.  Default ports are 80/443/1080/1080
-    respectively.  SOCKS5 is used for HTTP transports only; Playwright browser
-    egress rejects it separately.  With ``allow_private=False`` literal
+    respectively.  SOCKS5 is used for HTTP transports only; browser egress in
+    phase 2 intentionally rejects it.  With ``allow_private=False`` literal
     non-global addresses (loopback/private/CGNAT/link-local/reserved/
     multicast/unspecified) and ``localhost`` are rejected.  Hostnames are
     resolved later by :meth:`ProxyPool.start`.
@@ -850,9 +855,11 @@ class ProxyPool:
 
         With ``region`` set, only endpoints carrying exactly that tag are
         considered.  With ``browser_only``, SOCKS5 endpoints are excluded
-        because Playwright supports only HTTP(S).  There is no cross-region or
-        cross-scheme fallback: an empty or unhealthy selection returns ``None``
-        so the caller fails closed.
+        because the gateway's browser egress intentionally supports only
+        HTTP(S) in phase 2 (Playwright itself supports SOCKSv5, but browser
+        SOCKS5 is not implemented).  There is no cross-region or cross-scheme
+        fallback: an empty or unhealthy selection returns ``None`` so the
+        caller fails closed.
         """
         if self._closed or not self.enabled:
             return None

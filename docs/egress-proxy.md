@@ -2,9 +2,11 @@
 
 FreeProxyAPI умеет направлять часть исходящего трафика через **управляемый пул
 доверенных HTTP(S)- и SOCKS5-прокси**. SOCKS5 поддерживается только для
-HTTP-транспортов; Playwright/browser egress работает только через HTTP(S).
-Пул выключен по умолчанию и включается только явным opt-in. У провайдера два
-независимых флага:
+HTTP-транспортов. Browser-egress интеграция шлюза (Playwright) в phase 2
+использует только HTTP(S): Playwright умеет SOCKSv5, но SOCKS5 для browser
+сознательно не реализован (trusted-proxy/cookies policy). Пул выключен по
+умолчанию и включается только явным opt-in. У провайдера два независимых
+флага:
 
 - `"egress_proxy": true` — HTTP-транспорт: chat/completions, а в режиме `all`
   ещё models/health/discovery и catalog HTTP Arena;
@@ -262,8 +264,9 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
    - `egress_browser` разрешён только для `native: qwen` и `native: arena`.
      Остальные комбинации шлюз отвергает при старте.
    - `egress_browser=true` требует HTTP(S) endpoint в пуле (и в регионе
-     провайдера): Playwright SOCKS5 не поддерживает. Socks-only пул — ошибка
-     старта.
+     провайдера). Browser-egress шлюза в phase 2 сознательно поддерживает
+     только HTTP(S): Playwright умеет SOCKSv5, но browser SOCKS5 не
+     реализован. Socks-only пул — ошибка старта.
 
    Флаги добавляются в существующую запись провайдера, а не создают новую.
    Провайдер без флагов остаётся direct.
@@ -289,7 +292,7 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 |---|---|---|---|
 | HTTP chat/completions у провайдера с `egress_proxy: true` | напрямую | через пул | через пул |
 | HTTP-транспорт через SOCKS5 endpoint | напрямую | через пул | через пул |
-| Qwen/Arena browser через SOCKS5 | не поддерживается | не поддерживается | не поддерживается |
+| Qwen/Arena browser через SOCKS5 | не реализован в phase 2 | не реализован в phase 2 | не реализован в phase 2 |
 | `GET /models`, discovery и health generic HTTP-провайдера с opt-in | напрямую | напрямую | через пул |
 | Qwen/Arena browser при `egress_browser: true` | напрямую | через пул | через пул |
 | Qwen/Arena browser при `egress_browser: false` | напрямую (`--no-proxy-server`) | напрямую (`--no-proxy-server`) | напрямую (`--no-proxy-server`) |
@@ -661,10 +664,12 @@ SOCKS5:
   реализации httpx/httpcore (`Socks5Connection`) **оба варианта передают
   доменное имя SOCKS5-прокси**, то есть DNS разрешается на стороне прокси.
   Не рассчитывайте, что `socks5` сделает локальный DNS;
-- **Playwright/browser SOCKS5 не поддерживает**. `egress_browser=true` требует
-  хотя бы один HTTP(S) endpoint в регионе провайдера; socks-only пул для
-  browser — ошибка старта (и doctor ERROR), а не runtime-сюрприз. HTTP и
-  browser могут получить разные endpoints/IP в mixed-пуле.
+- **Browser SOCKS5 в phase 2 сознательно не реализован.** Playwright умеет
+  SOCKSv5, но browser-egress интеграция шлюза поддерживает только HTTP(S)
+  (trusted-proxy/cookies policy). `egress_browser=true` требует хотя бы один
+  HTTP(S) endpoint в регионе провайдера; socks-only пул для browser — ошибка
+  старта (и doctor ERROR), а не runtime-сюрприз. HTTP и browser могут получить
+  разные endpoints/IP в mixed-пуле.
 
 ## Health-check, sticky и fail closed
 
@@ -683,15 +688,24 @@ SOCKS5:
   стрим-застой в direct-режиме не закрывает здоровый браузер. Ошибка чтения
   или закрытия тела уже полученного ответа (обрыв/таймаут после заголовков, в
   том числе в SSE) помечает endpoint unhealthy; запрос при этом не повторяется.
-- **Любой `407` через пул — это ошибка прокси (proxy auth).** Для HTTP-target
-  пул закрывает ответ, помечает endpoint через `mark_failure("HTTP 407")` и,
-  если тело запроса replayable, пробует следующий прокси; для HTTPS-target
-  `407` на `CONNECT` приходит как `httpx.ProxyError`. Если origin сам вернул
-  `407` внутри уже установленного HTTPS-туннеля, пул всё равно считает это
-  proxy failure: отличить origin-`407` от proxy-auth нельзя надёжно, а fail
-  closed безопаснее, чем принять сомнительный ответ. Это осознанное решение.
-  Если запрос нельзя безопасно повторить, он завершается ошибкой без
-  direct-fallback.
+- **`407` от HTTP(S)-прокси — proxy auth failure.** Для HTTP-target пул
+  закрывает ответ, помечает endpoint через `mark_failure("HTTP 407")` и, если
+  тело запроса replayable, пробует следующий прокси; не-replayable запрос
+  завершается fail closed без direct-fallback. Для HTTPS-target `407` на
+  `CONNECT` приходит как `httpx.ProxyError` и также считается proxy failure.
+  Если origin сам вернул `407` внутри уже установленного HTTPS-туннеля, пул
+  всё равно считает это proxy failure: отличить origin-`407` от proxy-auth
+  нельзя надёжно, а fail closed безопаснее, чем принять сомнительный ответ.
+  Это осознанное решение.
+- **`407` через SOCKS5-туннель — ответ upstream, а не proxy auth.** После
+  успешного SOCKS5 CONNECT `407` приходит от origin; пул возвращает его
+  клиенту, **не** закрывает ответ, не вызывает `mark_failure` и не делает
+  failover. Ошибка SOCKS5 handshake/auth проявляется как `httpx.ProxyError` /
+  connection error и обрабатывается существующим failover/fail-closed путём,
+  а не этой веткой. Регрессионные тесты:
+  `test_socks_upstream_407_is_not_treated_as_proxy_auth`,
+  `test_socks_upstream_407_is_returned_without_penalty` и
+  `test_http_proxy_407_is_still_a_proxy_failure`.
 - `failures` растут до `FP_PROXY_FAILURE_THRESHOLD`, после чего endpoint
   помечается unhealthy и уходит в cooldown на
   `FP_PROXY_COOLDOWN_SECONDS`. Успешные заголовки обновляют latency и снимают
@@ -796,23 +810,30 @@ credentials и URL с userinfo не выводятся.
 `freeproxy-status` печатает секцию `Egress proxy` с mode, количеством
 валидных URL, списком opted-in провайдеров, их политикой
 (`provider_policies`: `id`, `allow_hosts`, `region`, `browser`), картой
-`regions` (`safe_url -> region`) и ошибкой конфигурации. Сами URL прокси и
-credentials не выводятся; хосты allowlist и region-метки — не секрет.
+`regions` (`safe_url -> region`) и ошибкой конфигурации. URL прокси с
+credentials/userinfo не выводятся; `safe_url` (`scheme://host:port`) без
+credentials может печататься в region-секции для диагностики. Хосты allowlist
+и region-метки — не секрет.
 `freeproxy-doctor` проверяет:
 
 - пустой `FP_PROXY_URLS` при `FP_PROXY_MODE != off`;
 - невалидный URL и неподдерживаемую схему (Settings проверяет синтаксис и при
   `off`);
-- private/loopback без `FP_PROXY_ALLOW_PRIVATE` — только при активном пуле
-  (`FP_PROXY_MODE != off`);
+- private/loopback без `FP_PROXY_ALLOW_PRIVATE` — literal-адреса и DNS-ответы
+  для hostname endpoints (как при старте пула). DNS-ошибка — WARNING:
+  startup сам пометит endpoint failed. С `--no-network` DNS-проверка
+  пропускается;
 - `FP_PROXY_MODE != off` без ни одного enabled-провайдера с opt-in;
 - `egress_proxy: true` при `FP_PROXY_MODE=off`;
+- enabled generic-провайдер с `egress_proxy=true` и не-HTTPS
+  `base_url`/models/health — ERROR (как на startup); disabled-провайдеры не
+  блокируют запуск и не дают ERROR;
 - Qwen/Arena с `egress_proxy: true`, но `egress_browser: false` при активном
   пуле — WARNING: browser traffic stays direct, chat Qwen не использует egress,
   Arena проксирует только catalog HTTP в `all`; подсказка добавить
   `"egress_browser": true`;
-- `giga` + `egress_proxy: true` при `GIGA_VERIFY_SSL=false` — только при
-  активном пуле;
+- enabled `giga` + `egress_proxy: true` при `GIGA_VERIFY_SSL=false` — только
+  при активном пуле; disabled giga не даёт ERROR;
 - generic-провайдер с `egress_allow_hosts`: покрывает ли список `base_url`
   (ERROR) и, в режиме `all`, `models_url`/`health_check_url` (ERROR; в
   `egress` — WARNING, потому что control-запросы идут напрямую). Hint
@@ -842,7 +863,9 @@ credentials не выводятся; хосты allowlist и region-метки �
 ## Ограничения
 
 - HTTP(S) и SOCKS5 (`socks5`/`socks5h`) поддерживаются для HTTP-транспортов.
-  PAC, цепочки прокси и SOCKS5 для Playwright/browser не поддерживаются.
+  PAC и цепочки прокси не поддерживаются. Browser SOCKS5 в phase 2 сознательно
+  не реализован: Playwright умеет SOCKSv5, но browser-egress шлюза использует
+  только HTTP(S).
 - Mixed pool может дать HTTP и browser разные endpoints/IP: browser выбирает
   только HTTP(S), HTTP-транспорт может закрепиться за SOCKS5. Sticky для
   browser и HTTP раздельный (`browser_only`), поэтому при mixed-пуле split IP

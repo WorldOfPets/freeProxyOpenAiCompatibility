@@ -238,15 +238,17 @@ def create_app(
                     )
                     raise ConfigurationError(
                         f"Provider '{provider.id}' enables browser egress{region_hint}, "
-                        "but the egress pool has no http(s) proxy; SOCKS5 is not "
-                        "supported for Playwright. Add an http:// or https:// proxy "
-                        "or disable egress_browser."
+                        "but the egress pool has no http(s) proxy. Browser egress in "
+                        "phase 2 intentionally supports only HTTP(S): Playwright itself "
+                        "supports SOCKSv5, but SOCKS5 is not implemented for browser "
+                        "traffic. Add an http:// or https:// proxy or disable "
+                        "egress_browser."
                     )
-                if proxy_opt_in and provider.native is None:
+                if proxy_opt_in and provider.enabled and provider.native is None:
                     _require_https_egress_urls(provider)
                 proxy_verify: bool | str = True
                 if provider.native == "giga":
-                    if proxy_opt_in:
+                    if proxy_opt_in and provider.enabled:
                         if not settings.giga_verify_ssl:
                             raise ConfigurationError(
                                 "GigaChat egress proxying requires TLS verification; "

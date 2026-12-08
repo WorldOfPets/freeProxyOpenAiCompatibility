@@ -1676,3 +1676,47 @@ async def test_browser_egress_requires_http_proxy_in_provider_region() -> None:
             pass
 
     assert "'us'" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_disabled_generic_http_egress_does_not_block_startup() -> None:
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
+    provider = _allowlist_provider(
+        "glm",
+        base_url="http://glm.test/v1",
+        allow_hosts=None,
+    ).model_copy(update={"enabled": False})
+    app = create_app(
+        make_settings(),
+        _allowlist_config([provider]),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+
+    async with LifespanManager(app):
+        assert app.state.runtimes["glm"].config.enabled is False
+
+
+@pytest.mark.asyncio
+async def test_disabled_giga_insecure_egress_does_not_block_startup() -> None:
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
+    provider = _giga_config().providers[0].model_copy(update={"enabled": False})
+    config = ProxyConfig(
+        providers=[provider],
+        aliases={"auto": ["giga/GigaChat-3-Ultra"]},
+    )
+    app = create_app(
+        make_settings(giga_auth_key="auth-key", giga_verify_ssl=False),
+        config,
+        egress_pool=pool,
+        start_discovery=False,
+    )
+
+    async with LifespanManager(app):
+        assert app.state.runtimes["giga"].config.enabled is False

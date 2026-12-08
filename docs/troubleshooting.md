@@ -188,9 +188,10 @@ fallback нет: если в регионе нет здорового прокс
   туннеля, а не ошибка auth SOCKS5-прокси. Шлюз возвращает его вызывающему и
   не штрафует SOCKS endpoint. Ошибка SOCKS-auth приходит как
   connection/proxy error, а не как `407`.
-- SOCKS5 для Playwright не поддерживается: не пытайтесь включить
-  `egress_browser=true` с socks-only пулом и не документируйте/ожидайте
-  browser-SOCKS5.
+- Browser SOCKS5 в phase 2 сознательно не реализован: Playwright умеет
+  SOCKSv5, но browser-egress интеграция шлюза использует только HTTP(S)
+  (trusted-proxy/cookies policy). Не включайте `egress_browser=true` с
+  socks-only пулом; HTTP-транспорты при этом SOCKS5 поддерживают.
 
 ### `FP_PROXY_MODE=... requires at least one proxy URL`
 
@@ -204,8 +205,12 @@ fallback нет: если в регионе нет здорового прокс
 При `FP_PROXY_ALLOW_PRIVATE=false` запрещены literal non-global адреса
 (loopback/private/CGNAT/link-local/reserved/multicast/unspecified), `localhost`
 и DNS-ответы с приватными адресами. При старте пула шлюз не запустится;
-doctor пишет `FP_PROXY_URLS contains a private or local proxy address`. При
-`FP_PROXY_MODE=off` эта проверка не блокирует запуск: пул не создаётся.
+doctor пишет `FP_PROXY_URLS contains a private or local proxy address` для
+literal-адресов и `resolves to a private or local address` после DNS-проверки
+hostname endpoints (как при startup). Если DNS не разрешается, doctor даёт
+WARNING: startup сам пометит endpoint failed. С `--no-network` DNS-проверка
+пропускается. При `FP_PROXY_MODE=off` эта проверка не блокирует запуск: пул не
+создаётся.
 
 Для локального WARP/сайдкара это ожидаемо: включите
 `FP_PROXY_ALLOW_PRIVATE=true` только если прокси действительно доверенный и
@@ -213,29 +218,29 @@ doctor пишет `FP_PROXY_URLS contains a private or local proxy address`. П�
 
 ### `407 Proxy Authentication Required`
 
-Прокси отклонил логин/пароль. Проверьте:
+Сначала определите, откуда пришёл `407`:
 
-- credentials в `FP_PROXY_URLS` и их percent-encoding (`@` → `%40`,
-  `:` → `%3A`);
-- не истекла ли учётная запись прокси и не включён ли allowlist по IP шлюза;
-- не перепутаны ли HTTP- и HTTPS-прокси.
+- **HTTP(S)-прокси** отклонил логин/пароль. Проверьте credentials в
+  `FP_PROXY_URLS` и их percent-encoding (`@` → `%40`, `:` → `%3A`), срок
+  действия учётной записи и allowlist по IP шлюза. Пул закрывает такой ответ,
+  помечает endpoint через `mark_failure("HTTP 407")` и, если тело запроса
+  replayable, пробует следующий прокси; не-replayable запрос завершается fail
+  closed без direct-fallback. Для HTTPS-target `407` на `CONNECT` приходит как
+  `httpx.ProxyError` и тоже помечает endpoint unhealthy. Если origin вернул
+  `407` внутри уже установленного HTTPS-туннеля, пул тоже считает это proxy
+  failure: origin-`407` и proxy-`407` нельзя надёжно различить после
+  `CONNECT`, а fail closed безопаснее, чем принять сомнительный ответ.
+- **SOCKS5 handshake/auth failure** — это не HTTP `407`, а
+  `httpx.ProxyError`/connection error. Он обрабатывается общим
+  failover/fail-closed путём и не создаёт origin-ответ `407`.
+- **`407` через SOCKS5-туннель** — это ответ **upstream** внутри уже
+  установленного туннеля. Шлюз возвращает его клиенту, не закрывает ответ, не
+  штрафует SOCKS endpoint и не делает failover. Не меняйте
+  `FP_PROXY_ALLOW_PRIVATE` и не считайте такой `407` ошибкой auth SOCKS5.
 
-`407` нормализован в пассивную ошибку прокси: для HTTP-target пул закрывает
-ответ, помечает endpoint через `mark_failure("HTTP 407")` и, если тело запроса
-replayable, пробует следующий прокси; не-replayable запрос завершается fail
-closed без direct-fallback. Для HTTPS-target `407` на `CONNECT` приходит как
-`httpx.ProxyError` и тоже помечает endpoint unhealthy. Пассивные
-read/write/timeout (кроме connect) и `RemoteProtocolError` также учитываются,
-но сам запрос не повторяется: upstream мог его получить.
-
-**Любой `407` через пул трактуется как ошибка самого прокси (proxy auth).**
-Если origin вернул `407` внутри уже установленного HTTPS-туннеля, пул тоже
-посчитает это proxy failure. Это осознанное решение: origin-`407` и
-proxy-`407` нельзя надёжно различить после `CONNECT`, а fail closed
-безопаснее, чем принять сомнительный ответ. Такой endpoint уйдёт в
-`failures`/cooldown, а в `last_error` будет `HTTP 407`.
-
-Ошибка чтения/закрытия тела уже полученного ответа (обрыв или таймаут после
+Пассивные read/write/timeout (кроме connect) и `RemoteProtocolError` также
+учитываются, но сам запрос не повторяется: upstream мог его получить. Ошибка
+чтения/закрытия тела уже полученного ответа (обрыв или таймаут после
 заголовков, включая SSE) также помечает endpoint unhealthy, но запрос не
 повторяется.
 

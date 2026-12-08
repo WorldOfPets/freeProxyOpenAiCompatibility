@@ -573,7 +573,9 @@ Playwright/Chromium, `config/providers.json`, egress-пул (`FP_PROXY_MODE` /
 `/admin/providers` (или количество моделей из `/v1/models`), а также
 провайдеров из конфига, alias'ы, egress-пул, auth store и лимиты. Секция
 `Egress proxy` показывает mode, количество валидных URL и провайдеров с
-`egress_proxy=true`, но никогда не печатает сами URL или credentials.
+`egress_proxy=true`. URL с credentials/userinfo не печатается; в region-секции
+может отображаться `safe_url` (`scheme://host:port`) без credentials — это
+нужно для диагностики и не является секретом.
 
 ```bash
 uv run freeproxy-status            # человекочитаемый отчёт

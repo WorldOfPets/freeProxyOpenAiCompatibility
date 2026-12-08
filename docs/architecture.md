@@ -56,9 +56,11 @@ POST /v1/chat/completions   (или /v1/responses)
 Сетевой транспорт провайдера может быть `ProxyPoolTransport`
 (`src/freeproxy/egress.py`), если у провайдера включён `egress_proxy` и пул
 `FP_PROXY_*` активен. Пул принимает HTTP(S) и SOCKS5 (`socks5`/`socks5h`)
-endpoints для HTTP-транспортов; Playwright browser egress поддерживает только
-HTTP(S), поэтому `select(browser_only=True)` исключает SOCKS5, а
-`playwright_proxy` на SOCKS5 явно падает. Через пул идут только запросы,
+endpoints для HTTP-транспортов. Browser egress шлюза в phase 2 сознательно
+использует только HTTP(S): Playwright умеет SOCKSv5, но browser SOCKS5 не
+реализован (trusted-proxy/cookies policy), поэтому `select(browser_only=True)`
+исключает SOCKS5, а `playwright_proxy` на SOCKS5 явно падает. Через пул идут
+только запросы,
 разрешённые режимом `off|egress|all`; login, captcha, OAuth и верификация
 всегда остаются прямыми.
 Для native Qwen/Arena HTTP- и browser-egress разделены: `egress_proxy`

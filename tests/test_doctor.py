@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from pathlib import Path
 
 import httpx
@@ -2070,7 +2071,8 @@ def test_egress_browser_with_socks_only_pool_is_error(tmp_path: Path) -> None:
     ]
 
     assert errors
-    assert "SOCKS5 is not supported" in (errors[0].hint or "")
+    assert "intentionally supports only HTTP(S)" in (errors[0].hint or "")
+    assert "SOCKSv5" in (errors[0].hint or "")
 
 
 def test_egress_browser_with_mixed_pool_is_not_error(tmp_path: Path) -> None:
@@ -2128,4 +2130,200 @@ def test_egress_browser_socks_only_with_mode_off_is_not_error(tmp_path: Path) ->
     findings = _run(tmp_path)
     assert not [
         item for item in findings if item.level == ERROR and "no http(s) proxy" in item.message
+    ]
+
+
+def _egress_ctx(tmp_path: Path, *, raw: dict[str, str], providers_path: Path) -> doctor._Context:
+    return doctor._Context(
+        cwd=tmp_path,
+        raw={**raw, "FP_PROVIDERS_FILE": str(providers_path)},
+        env_file=None,
+        settings=None,
+    )
+
+
+def test_egress_dns_private_resolution_is_error(tmp_path: Path, monkeypatch) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = _egress_ctx(
+        tmp_path,
+        raw={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+        providers_path=providers_path,
+    )
+
+    def fake_getaddrinfo(host, port, *, type=None):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", fake_getaddrinfo)
+
+    findings = doctor._egress_findings(ctx, include_network=True)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "resolves to a private" in item.message
+    ]
+
+    assert errors
+    assert "proxy.example" in errors[0].message
+    assert "127.0.0.1" in errors[0].message
+
+
+def test_egress_dns_private_resolution_allowed_when_opted_in(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = _egress_ctx(
+        tmp_path,
+        raw={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_ALLOW_PRIVATE": "true",
+        },
+        providers_path=providers_path,
+    )
+
+    def forbidden_getaddrinfo(*args, **kwargs):
+        raise AssertionError("DNS must not be checked when private addresses are allowed")
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", forbidden_getaddrinfo)
+
+    findings = doctor._egress_findings(ctx, include_network=True)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "resolves to a private" in item.message
+    ]
+
+
+def test_egress_dns_resolution_failure_is_warning(tmp_path: Path, monkeypatch) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = _egress_ctx(
+        tmp_path,
+        raw={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+        providers_path=providers_path,
+    )
+
+    def failing_getaddrinfo(*args, **kwargs):
+        raise socket.gaierror("name resolution failed")
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", failing_getaddrinfo)
+
+    findings = doctor._egress_findings(ctx, include_network=True)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "could not be resolved" in item.message
+    ]
+
+    assert warnings
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "resolves to a private" in item.message
+    ]
+
+
+def test_egress_dns_check_is_skipped_without_network(tmp_path: Path, monkeypatch) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = _egress_ctx(
+        tmp_path,
+        raw={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+        providers_path=providers_path,
+    )
+
+    def forbidden_getaddrinfo(*args, **kwargs):
+        raise AssertionError("--no-network must not resolve proxy hosts")
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", forbidden_getaddrinfo)
+
+    findings = doctor._egress_findings(ctx)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "could not be resolved" in item.message
+    ]
+
+
+def test_egress_disabled_generic_http_upstream_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        enabled=False,
+        native=None,
+        base_url="http://glm.test/v1",
+        egress_proxy=True,
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "not HTTPS" in item.message
+    ]
+
+
+def test_egress_enabled_generic_http_upstream_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=None,
+        base_url="http://glm.test/v1",
+        egress_proxy=True,
+    )
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "not HTTPS" in item.message
+    ]
+
+    assert errors
+
+
+def test_egress_disabled_giga_tls_check_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "GIGA_VERIFY_SSL": "false",
+        },
+    )
+    _write_providers(tmp_path, enabled=False, native="giga", egress_proxy=True)
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "GIGA_VERIFY_SSL" in item.message
     ]
