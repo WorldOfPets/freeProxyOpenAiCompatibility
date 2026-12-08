@@ -606,6 +606,61 @@ def test_packaged_templates_and_static_assets() -> None:
     assert "fp-ui-theme" in theme_init.read_text(encoding="utf-8")
 
 
+def test_ui_fonts_are_self_hosted_and_licensed() -> None:
+    package = importlib.resources.files("freeproxy")
+    ui = package / "static" / "ui"
+    fonts = ui / "fonts"
+    css = (ui / "app.css").read_text(encoding="utf-8")
+
+    assert "@font-face" in css
+    assert "IBM Plex Sans" in css
+    assert "IBM Plex Mono" in css
+    assert "fonts.googleapis.com" not in css
+    assert "fonts.gstatic.com" not in css
+    assert "@import" not in css
+
+    for name in (
+        "IBMPlexSans-Variable-cyrillic.woff2",
+        "IBMPlexSans-Variable-latin.woff2",
+        "IBMPlexMono-Regular-cyrillic.woff2",
+        "IBMPlexMono-Regular-latin.woff2",
+        "IBMPlexMono-Medium-cyrillic.woff2",
+        "IBMPlexMono-Medium-latin.woff2",
+    ):
+        data = (fonts / name).read_bytes()
+        assert data[:4] == b"wOF2", name
+        assert len(data) > 4_000, name
+
+    license_text = (fonts / "LICENSE-IBMPlex.txt").read_text(encoding="utf-8")
+    assert "SIL OPEN FONT LICENSE" in license_text
+    assert "IBM Corp." in license_text
+
+
+@pytest.mark.asyncio
+async def test_ui_font_asset_is_served_locally() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (
+        _app,
+        client,
+    ):
+        response = await client.get("/ui/static/fonts/IBMPlexSans-Variable-cyrillic.woff2")
+    assert response.status_code == 200
+    assert response.content[:4] == b"wOF2"
+
+
+def test_dashboard_ships_gateway_pause_hooks() -> None:
+    package = importlib.resources.files("freeproxy")
+    dashboard = (package / "templates" / "ui" / "dashboard.html").read_text(encoding="utf-8")
+    assert "data-gateway-pause" in dashboard
+    assert "data-gateway-pause-input" in dashboard
+    assert "data-gateway-pause-status" in dashboard
+    assert "Пауза шлюза" in dashboard
+    assert "Клиентские API" in dashboard
+    assert "/readyz" in dashboard
+
+
 def test_theme_bootstrap_precedes_stylesheet_and_css_supports_explicit_themes() -> None:
     package = importlib.resources.files("freeproxy")
     base = (package / "templates" / "ui" / "base.html").read_text(encoding="utf-8")

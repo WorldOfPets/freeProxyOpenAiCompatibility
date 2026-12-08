@@ -234,6 +234,20 @@ class GatewayBusy(ProxyError):
         )
 
 
+class GatewayPaused(ProxyError):
+    """The operator paused the gateway for new client API requests."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Gateway is paused by the operator",
+            status_code=503,
+            code="gateway_paused",
+            error_type="service_unavailable_error",
+            retry_after=30,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
 class UpstreamError(ProxyError):
     def __init__(
         self,

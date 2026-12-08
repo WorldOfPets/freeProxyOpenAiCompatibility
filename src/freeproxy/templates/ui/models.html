@@ -11,89 +11,60 @@
       по уже загруженному списку — без запросов к upstream.
     </p>
   </div>
-  <div class="page-head__actions">
-    <a class="button button--secondary" href="/ui/playground">{{ icon("terminal", 17) }}<span>Проверить в чате</span></a>
-  </div>
 </div>
 
-<div class="summary-strip">
-  <div class="summary-strip__item">
-    <span class="summary-strip__label">Алиас по умолчанию</span>
-    <code>{{ default_alias }}</code>
-  </div>
-  <div class="summary-strip__item">
-    <span class="summary-strip__label">Алиасов</span>
-    <strong>{{ aliases|length }}</strong>
-  </div>
-  <div class="summary-strip__item">
-    <span class="summary-strip__label">Всего ID</span>
-    <strong>{{ models|length }}</strong>
-  </div>
-  <div class="summary-strip__item">
-    <span class="summary-strip__label">Strict-модели</span>
-    {% if strict_models %}
-    <span class="badge badge--ok">включены</span>
-    {% else %}
-    <span class="badge badge--plain">выключены</span>
-    {% endif %}
-  </div>
-</div>
-
-{% if strict_models %}
-<div class="callout callout--info" role="note">
-  <span class="callout__icon">{{ icon("info", 18) }}</span>
-  <p><strong>Strict-модели включены.</strong> Запросы к моделям вне списка отклоняются,
-    а не уходят в свободный роутинг.</p>
-</div>
-{% endif %}
+<p class="page-sub">
+  Алиас по умолчанию: <code>{{ default_alias }}</code> ·
+  strict: {% if strict_models %}включён, запросы вне списка отклоняются{% else %}выключен{% endif %}
+</p>
 
 <div class="searchbar" data-requires-js>
   <label class="search" for="model-search">
-    <span class="search__icon">{{ icon("search", 17) }}</span>
+    <span class="search__icon">{{ icon("search", 16) }}</span>
     <input id="model-search" type="search" data-model-search placeholder="Поиск по алиасу, ID или провайдеру"
            aria-label="Поиск по моделям" autocomplete="off" spellcheck="false">
   </label>
-  <p class="muted" data-model-count>Показаны все {{ models|length }} записей</p>
+  <p class="muted" data-model-count>Показано {{ models|length }} из {{ models|length }}</p>
 </div>
 
 <section class="section" aria-labelledby="aliases-title">
   <div class="section-head">
     <h2 id="aliases-title">Алиасы и fallback</h2>
-    <span class="muted">Порядок слева направо</span>
+    <span class="muted">Алиасов: {{ aliases|length }} · порядок слева направо</span>
   </div>
-  <div class="alias-grid">
+  <ul class="alias-list">
     {% for alias in aliases %}
-    <article class="card alias-card" data-model-item>
-      <div class="alias-card__head">
-        <div class="alias-card__name">
+    <li class="alias-row" data-model-item>
+      <div class="alias-row__main">
+        <div class="alias-row__name">
           <code>{{ alias.name }}</code>
           {% if alias.name == default_alias %}
           <span class="badge badge--accent">по умолчанию</span>
           {% endif %}
         </div>
-        <button type="button" class="copy-button" data-requires-js data-copy="{{ alias.name }}"
-                aria-label="Скопировать алиас {{ alias.name }}" title="Скопировать алиас">
-          {{ icon("copy", 15) }}
-        </button>
+        <div class="chain" aria-label="Порядок fallback">
+          {% for target in alias.targets %}
+          <code class="chain__target">{{ target }}</code>
+          {% if not loop.last %}
+          <span class="chain__arrow" aria-hidden="true">{{ icon("arrow-right", 13) }}</span>
+          {% endif %}
+          {% endfor %}
+          {% if not alias.targets %}<span class="muted">Цепочка пуста</span>{% endif %}
+        </div>
       </div>
-      <div class="chain" aria-label="Порядок fallback">
-        {% for target in alias.targets %}
-        <code class="chain__target">{{ target }}</code>
-        {% if not loop.last %}
-        <span class="chain__arrow" aria-hidden="true">{{ icon("arrow-right", 13) }}</span>
-        {% endif %}
-        {% endfor %}
-        {% if not alias.targets %}<span class="muted">Цепочка пуста</span>{% endif %}
-      </div>
-    </article>
+      <button type="button" class="copy-button" data-requires-js data-copy="{{ alias.name }}"
+              aria-label="Скопировать алиас {{ alias.name }}" title="Скопировать алиас">
+        {{ icon("copy", 15) }}
+      </button>
+    </li>
     {% endfor %}
-  </div>
+  </ul>
 </section>
 
 <section class="section" aria-labelledby="models-title">
   <div class="section-head">
     <h2 id="models-title">Модели по провайдерам</h2>
-    <span class="muted">ID для <code>/v1/models</code></span>
+    <span class="muted">{{ models|rejectattr('routing')|list|length }} ID для <code>/v1/models</code></span>
   </div>
   <div class="table-wrap">
     <table class="table table--stack">
@@ -132,17 +103,10 @@
 </section>
 
 <section class="section" aria-labelledby="how-title">
-  <div class="card">
-    <h2 class="card__title" id="how-title">Как читать fallback</h2>
-    <p class="card__hint">
-      Алиас сначала пробует первый target. Если провайдер недоступен, открыт breaker
-      или исчерпан лимит, запрос переходит к следующему. Одна попытка алиаса — один
-      запрос к провайдеру; клиентский rate limit считает запрос один раз.
-    </p>
-    <div class="inline-links">
-      <a href="/ui/providers">Состояние провайдеров {{ icon("arrow-right", 14) }}</a>
-      <a href="/ui/playground">Отправить тестовый запрос {{ icon("arrow-right", 14) }}</a>
-    </div>
-  </div>
+  <h2 id="how-title">Как читать fallback</h2>
+  <p class="field__hint">
+    Одна попытка алиаса — один запрос к провайдеру; при ошибке, открытом breaker
+    или исчерпанном лимите запрос уходит следующему target.
+  </p>
 </section>
 {% endblock %}

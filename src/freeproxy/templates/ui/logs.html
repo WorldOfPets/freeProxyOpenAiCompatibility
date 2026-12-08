@@ -7,12 +7,9 @@
     <p class="eyebrow">Наблюдаемость</p>
     <h1>Логи</h1>
     <p class="lead">
-      Ring buffer в памяти процесса: последние {{ buffer_size }} записей.
-      Секреты, cookies и промпты в буфер не попадают — сообщения проходят redaction.
+      Ring buffer в памяти процесса. Ниже — снимок последних записей; секреты,
+      cookies и промпты в буфер не попадают — сообщения проходят redaction.
     </p>
-  </div>
-  <div class="page-head__actions">
-    <span class="badge badge--plain">{{ entries|length }} записей в снимке</span>
   </div>
 </div>
 
@@ -29,7 +26,7 @@
   </div>
   <div class="toolbar-field toolbar-field--grow">
     <label for="log-provider">Провайдер</label>
-    <input id="log-provider" data-log-provider type="text" placeholder="glm, qwen, deepseek…"
+    <input id="log-provider" data-log-provider type="text" placeholder="например, glm"
            autocomplete="off" spellcheck="false">
   </div>
   <label class="switch" for="log-follow">
@@ -46,9 +43,10 @@
     </button>
   </div>
   <div class="live" data-log-live role="status">
-    <span class="live__dot" aria-hidden="true"></span>
+    <span class="state-dot state-dot--ok" aria-hidden="true"></span>
     <span data-log-live-text>в реальном времени</span>
   </div>
+  <span class="log-count" data-log-count>{{ entries|length }} в снимке</span>
 </div>
 
 <div class="callout callout--bad" data-log-error role="alert" hidden>
@@ -101,7 +99,7 @@
       <tr data-log-empty>
         <td colspan="5">
           <div class="empty-state empty-state--compact">
-            <span class="empty-state__icon">{{ icon("list", 24) }}</span>
+            <span class="empty-state__icon">{{ icon("list", 20) }}</span>
             <strong>Пока нет записей</strong>
             <span>Новые строки появятся здесь автоматически.</span>
           </div>
@@ -113,7 +111,7 @@
 </div>
 
 <p class="field__hint">
-  Буфер хранит {{ buffer_size }} записей. Обновление — каждые 2 секунды при включённом
-  «Следить». «Очистить вид» не удаляет серверный буфер: новые записи продолжат приходить.
+  Обновление — каждые 2 секунды при включённом «Следить». «Очистить вид» не удаляет
+  серверный буфер: новые записи продолжат приходить.
 </p>
 {% endblock %}

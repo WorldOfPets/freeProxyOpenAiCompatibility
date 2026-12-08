@@ -2,9 +2,9 @@
 {% macro theme_toggle() %}
 <button type="button" class="theme-toggle" data-theme-toggle data-requires-js
         aria-label="Тема: авто. Переключить" title="Сменить тему">
-  <span class="theme-toggle__icon theme-toggle__icon--system">{{ icon("monitor", 17) }}</span>
-  <span class="theme-toggle__icon theme-toggle__icon--dark">{{ icon("moon", 17) }}</span>
-  <span class="theme-toggle__icon theme-toggle__icon--light">{{ icon("sun", 17) }}</span>
+  <span class="theme-toggle__icon theme-toggle__icon--system">{{ icon("monitor", 16) }}</span>
+  <span class="theme-toggle__icon theme-toggle__icon--dark">{{ icon("moon", 16) }}</span>
+  <span class="theme-toggle__icon theme-toggle__icon--light">{{ icon("sun", 16) }}</span>
   <span class="theme-toggle__label theme-toggle__label--system">Авто</span>
   <span class="theme-toggle__label theme-toggle__label--dark">Тёмная</span>
   <span class="theme-toggle__label theme-toggle__label--light">Светлая</span>
@@ -19,6 +19,10 @@
   <meta name="color-scheme" content="light dark">
   <title>{% block title %}FreeProxyAPI{% endblock %}</title>
   <script src="/ui/static/theme-init.js"></script>
+  <link rel="preload" href="/ui/static/fonts/IBMPlexSans-Variable-cyrillic.woff2"
+        as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/ui/static/fonts/IBMPlexSans-Variable-latin.woff2"
+        as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/ui/static/app.css">
   <script src="/ui/static/app.js" defer></script>
 </head>
@@ -29,7 +33,7 @@
     <div class="topbar__inner">
       <a class="brand" href="/ui" aria-label="FreeProxyAPI — локальная консоль">
         <span class="brand__mark" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
             <path d="M12 3 4.5 7.2v9.6L12 21l7.5-4.2V7.2L12 3Z" stroke="currentColor" stroke-width="1.7"
                   stroke-linejoin="round"/>
             <path d="M8.5 12h7M12 8.5v7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
@@ -63,15 +67,10 @@
 
       <div class="topbar__side">
         {{ theme_toggle() }}
-        {% if admin_key_required %}
-        <span class="badge badge--ok badge--plain topbar__mode">
-          {{ icon("shield", 13) }} Защищённый доступ
+        <span class="mode">
+          <span class="state-dot state-dot--ok" aria-hidden="true"></span>
+          {% if admin_key_required %}Защищённый доступ{% else %}Локальный доступ{% endif %}
         </span>
-        {% else %}
-        <span class="badge badge--ok badge--plain topbar__mode">
-          {{ icon("shield", 13) }} Локальный доступ
-        </span>
-        {% endif %}
         {% if admin_key_required %}
         <form method="post" action="/ui/logout" class="logout-form" data-logout-form>
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -84,15 +83,10 @@
       {% else %}
       <div class="topbar__side">
         {{ theme_toggle() }}
-        {% if admin_key_required %}
-        <span class="badge badge--ok badge--plain topbar__mode">
-          {{ icon("shield", 13) }} Защищённый доступ
+        <span class="mode">
+          <span class="state-dot state-dot--ok" aria-hidden="true"></span>
+          {% if admin_key_required %}Защищённый доступ{% else %}Локальный доступ{% endif %}
         </span>
-        {% else %}
-        <span class="badge badge--ok badge--plain topbar__mode">
-          {{ icon("shield", 13) }} Локальный доступ
-        </span>
-        {% endif %}
       </div>
       {% endif %}
     </div>
