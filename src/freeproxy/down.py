@@ -31,6 +31,7 @@ from dotenv import dotenv_values
 from . import paths, state
 from .cli_io import json_dumps, make_output_robust
 from .config import env_value
+from .ports import parse_port
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -311,10 +312,10 @@ def _configured_target() -> tuple[str, int]:
     merged.update(os.environ)
     host = (env_value(merged, "FP_HOST") or "").strip() or DEFAULT_HOST
     try:
-        port = int((env_value(merged, "FP_PORT") or str(DEFAULT_PORT)).strip())
+        port = parse_port(env_value(merged, "FP_PORT"))
     except ValueError:
-        port = DEFAULT_PORT
-    if not 1 <= port <= 65535:
+        # Stop is best-effort and must still work with a broken .env; the
+        # invalid value itself is surfaced by up/init/status.
         port = DEFAULT_PORT
     return host, port
 

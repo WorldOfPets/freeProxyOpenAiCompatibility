@@ -258,6 +258,11 @@ def test_no_admin_key_falls_back_to_models(tmp_path: Path, monkeypatch: pytest.M
     assert data["gateway"]["model_count"] == 1
 
 
+def test_host_port_invalid_fp_port_falls_back_for_display() -> None:
+    assert status._host_port(None, {"FP_PORT": "abc"}) == ("127.0.0.1", 8080)
+    assert status._host_port(None, {"FP_PORT": "70000"}) == ("127.0.0.1", 8080)
+
+
 def test_gateway_down_keeps_local_data_and_strict_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

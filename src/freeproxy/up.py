@@ -59,10 +59,10 @@ from .config import (
     resolve_giga_env,
 )
 from .doctor import ERROR, Finding, render, run_checks
+from .ports import DEFAULT_PORT, parse_port
 from .tty import can_launch_tui
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8080
 DEFAULT_TIMEOUT = 30.0
 POLL_INTERVAL_SECONDS = 1.0
 LOG_TAIL_LINES = 15
@@ -118,24 +118,6 @@ def _port_argument(value: str) -> int:
         raise argparse.ArgumentTypeError("port must be an integer") from None
     if not 1 <= port <= 65535:
         raise argparse.ArgumentTypeError("port must be between 1 and 65535")
-    return port
-
-
-def parse_port(value: str | None, *, default: int = DEFAULT_PORT) -> int:
-    """Parse an environment port, rejecting 0/out-of-range values.
-
-    A blank value means the default; an explicit invalid value must never
-    silently fall back, otherwise the launcher and health probe disagree.
-    """
-    text = "" if value is None else str(value).strip()
-    if not text:
-        return default
-    try:
-        port = int(text, 10)
-    except ValueError:
-        raise ValueError("FP_PORT must be an integer between 1 and 65535") from None
-    if not 1 <= port <= 65535:
-        raise ValueError("FP_PORT must be an integer between 1 and 65535")
     return port
 
 
@@ -400,9 +382,20 @@ def ensure_env(
             "and write a new regular .env.",
         )
     exists = path.is_file() and not is_symlink
+    previous = _read_dotenv(path) if exists else {}
+    try:
+        # Validate before any key generation, backup or .env write. In
+        # particular --force-env must not overwrite a file with a bad port.
+        port_value = parse_port(str(port) if port is not None else env_value(previous, "FP_PORT"))
+    except ValueError as exc:
+        raise UpError(
+            str(exc),
+            "Set FP_PORT to an integer between 1 and 65535 in .env, or pass "
+            "`--port <port>`; the file was not modified.",
+        ) from None
 
     if exists and not force_env:
-        values = _read_dotenv(path)
+        values = previous
         if not dry_run and _tighten_env_permissions(path):
             print(f"Tightened permissions on {path} to 0600 (the file holds API keys).")
         return _repair_env_keys(path, values, dry_run=dry_run)
@@ -416,18 +409,15 @@ def ensure_env(
                 "Fix or restore .env, or re-run with `--force-env` to regenerate it.",
             ) from None
         action = "overwrite"
-        previous = _read_dotenv(path)
     else:
         # A symlink only reaches this branch with ``force_env``: start from the
         # template/defaults instead of reading previous values from its target.
         base_text = _template_text(cwd)
         action = "overwrite" if is_symlink else "create"
-        previous = {}
 
+    host = (env_value(previous, "FP_HOST") or "").strip() or DEFAULT_HOST
     client_key = secrets.token_urlsafe(32)
     admin_key = secrets.token_urlsafe(32)
-    host = (env_value(previous, "FP_HOST") or "").strip() or DEFAULT_HOST
-    port_value = port if port is not None else int(env_value(previous, "FP_PORT") or DEFAULT_PORT)
     updates = {
         "FP_HOST": host,
         "FP_PORT": str(port_value),

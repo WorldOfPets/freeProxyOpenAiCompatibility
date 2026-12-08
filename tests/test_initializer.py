@@ -1352,6 +1352,28 @@ def test_first_time_real_preflight_creates_client_key(
         assert list(tmp_path.glob(".env.bak-*"))
 
 
+def test_first_time_invalid_port_blocks_before_env_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=abc\nFP_API_KEYS=replace-with-a-long-random-key-0123456789\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+
+    assert wiz.run() == 1
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = stream.getvalue()
+    assert "FP_PORT" in output
+    assert ".env не изменялся" in output
+
+
 def test_first_time_blocks_placeholder_in_process_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

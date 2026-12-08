@@ -1405,6 +1405,37 @@ def test_up_rejects_invalid_fp_port(
     assert "занят" not in error
 
 
+@pytest.mark.parametrize("raw_port", ["abc", "0", "70000"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_force_env_rejects_invalid_port_before_writing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raw_port: str,
+    dry_run: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT={raw_port}\nFP_API_KEYS={KEY}\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+
+    argv = ["--force-env", "--no-opencode"]
+    if dry_run:
+        argv.append("--dry-run")
+    code = up.main(argv)
+
+    assert code == 1
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    error = capsys.readouterr().err
+    assert "FP_PORT" in error
+    assert "65535" in error
+    assert "Traceback" not in error
+
+
 def test_check_port_only_probes_local_hosts() -> None:
     assert up._check_port("127.0.0.1") is True
     assert up._check_port("[::1]") is True

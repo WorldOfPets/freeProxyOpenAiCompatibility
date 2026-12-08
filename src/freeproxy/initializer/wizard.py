@@ -19,7 +19,7 @@ from ..check import render as render_report
 from ..config import env_value, is_placeholder_key
 from ..doctor import ERROR, WARN, Finding, summarize
 from ..doctor import render as render_findings
-from ..up import merged_env, read_dotenv
+from ..up import merged_env, parse_port, read_dotenv
 from . import clients, providers, recovery
 from .checks import run_preflight
 from .clients import DEFAULT_API_KEY_ENV
@@ -212,6 +212,15 @@ class Wizard:
         # Stage 1 ------------------------------------------------------
         self.console.stage(1, TOTAL_STAGES, STAGE_TITLES[0])
         self.console.progress(1, TOTAL_STAGES)
+        try:
+            parse_port(env_value(merged_env(self.cwd), "FP_PORT"))
+        except ValueError as exc:
+            self.console.error(
+                f"некорректный FP_PORT: {exc}.",
+                "Исправьте FP_PORT в .env или окружении (целое число 1..65535) "
+                "и запустите мастер снова. .env не изменялся.",
+            )
+            return 1
         process_placeholders = self._process_placeholder_names()
         if process_placeholders:
             self.console.error(
