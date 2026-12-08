@@ -33,6 +33,7 @@ from pydantic_settings import (
 from .egress import (
     DEFAULT_PROXY_HEALTH_URL,
     EgressProxyMode,
+    decode_proxy_regions_json,
     normalize_host_pattern,
     normalize_region_tag,
     parse_proxy_regions,
@@ -374,6 +375,12 @@ class ProviderConfig(BaseModel):
             raise ValueError(f"provider '{self.id}': egress_allow_hosts requires egress_proxy=true")
         if self.egress_region is not None and not self.egress_proxy:
             raise ValueError(f"provider '{self.id}': egress_region requires egress_proxy=true")
+        if self.egress_region is not None and self.native == "qwen" and not self.egress_browser:
+            raise ValueError(
+                f"provider '{self.id}': egress_region has no effect for native qwen "
+                "without egress_browser=true because Qwen chat is browser-only; set "
+                "egress_browser=true or remove egress_region"
+            )
         if self.egress_allow_hosts is not None and self.egress_browser:
             raise ValueError(
                 f"provider '{self.id}': egress_allow_hosts cannot be enforced together "
@@ -876,15 +883,9 @@ class Settings(BaseSettings):
             text = value.strip()
             if not text:
                 return {}
-            try:
-                decoded = json.loads(text)
-            except (json.JSONDecodeError, RecursionError):
-                raise ValueError(
-                    "FP_PROXY_REGIONS must be a JSON object mapping proxy safe_url to region"
-                ) from None
-            if not isinstance(decoded, dict):
-                raise ValueError("FP_PROXY_REGIONS must be a JSON object")
-            return decoded
+            # Rejects exact duplicate JSON keys; the helper never echoes raw
+            # input because proxy URLs may contain userinfo.
+            return decode_proxy_regions_json(text)
         raise ValueError("FP_PROXY_REGIONS must be a JSON object")
 
     @model_validator(mode="after")

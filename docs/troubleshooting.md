@@ -137,8 +137,11 @@ fallback нет: если в регионе нет здорового прокс
 - регион — операторская метка, не GeoIP: шлюз не проверяет фактическую страну
   прокси. Ошибочная метка приведёт к fail closed, а не к «умному» выбору.
 
-При `FP_PROXY_MODE=off` регион не используется: это не ошибка, действует
-общий warning про игнорируемый egress.
+При `FP_PROXY_MODE=off` `egress_region` провайдера не проверяется и не
+применяется: это не ошибка, действует общий warning про игнорируемый egress.
+Сам `FP_PROXY_REGIONS` при этом всё равно валидируется на старте, как и
+`FP_PROXY_URLS`: stale/неизвестный ключ или невалидный тег нужно убрать, даже
+если пул выключен.
 
 ### Qwen/Arena egress не работает
 
@@ -153,8 +156,17 @@ fallback нет: если в регионе нет здорового прокс
   конфигурации.
 - `freeproxy-doctor` показывает WARNING для Qwen/Arena с `egress_proxy=true` и
   `egress_browser=false` при активном пуле.
-- `/admin/providers` возвращает `egress_proxy` и `egress_browser` у каждого
-  провайдера — удобно проверить фактическую конфигурацию запущенного шлюза.
+- **Qwen + `egress_region`:** регион требует `egress_browser=true`, иначе шлюз
+  не стартует с ошибкой конфигурации. Без browser egress регион нечему
+  применять: Qwen chat полностью browser-only.
+- **Arena + `egress_region` без browser egress:** в `FP_PROXY_MODE=egress`
+  регион не действует (catalog и браузер direct), в `all` — только catalog
+  HTTP; chat идёт напрямую. Doctor выдаёт WARNING с hint про
+  `egress_browser=true` или ACL прокси. С browser egress регион применяется к
+  браузеру и warning не нужен.
+- `/admin/providers` возвращает `egress_proxy`, `egress_browser` и
+  `egress_region` у каждого провайдера — удобно проверить фактическую
+  конфигурацию запущенного шлюза.
 
 ### `FP_PROXY_MODE=... requires at least one proxy URL`
 

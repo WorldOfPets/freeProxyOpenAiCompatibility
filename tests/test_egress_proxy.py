@@ -1752,6 +1752,18 @@ def test_parse_proxy_regions_non_object_is_rejected(raw: str) -> None:
         parse_proxy_regions(raw, _region_endpoints())
 
 
+def test_parse_proxy_regions_rejects_exact_duplicate_json_keys() -> None:
+    with pytest.raises(ValueError, match="unique keys") as exc_info:
+        parse_proxy_regions(
+            '{"http://proxy-a.example:8080": "eu", "http://proxy-a.example:8080": "us"}',
+            _region_endpoints(),
+        )
+
+    message = str(exc_info.value)
+    assert "proxy-a.example" not in message
+    assert "credentials" not in message
+
+
 def test_parse_proxy_regions_unknown_key_reports_safe_url_only() -> None:
     with pytest.raises(ValueError) as exc_info:
         parse_proxy_regions(
@@ -1832,6 +1844,34 @@ def test_egress_region_requires_egress_proxy() -> None:
         _allowlist_provider(egress_proxy=False, egress_region="eu")
 
 
+def test_egress_region_is_rejected_for_qwen_without_browser_egress() -> None:
+    with pytest.raises(ValidationError, match="egress_region has no effect for native qwen"):
+        _allowlist_provider(
+            native="qwen",
+            base_url="http://browser.native",
+            auth_mode="none",
+            auth_required=False,
+            api_key="",
+            egress_browser=False,
+            egress_region="eu",
+        )
+
+
+def test_egress_region_is_valid_for_qwen_with_browser_egress() -> None:
+    provider = _allowlist_provider(
+        native="qwen",
+        base_url="http://browser.native",
+        auth_mode="none",
+        auth_required=False,
+        api_key="",
+        egress_browser=True,
+        egress_region="eu",
+    )
+
+    assert provider.egress_region == "eu"
+    assert provider.egress_browser is True
+
+
 def test_egress_region_can_be_combined_with_browser_and_allowlist() -> None:
     browser = _allowlist_provider(
         native="arena",
@@ -1884,6 +1924,32 @@ def test_proxy_regions_env_var_invalid_is_rejected(
     monkeypatch.setenv("FP_PROXY_REGIONS", raw)
 
     with pytest.raises(ValidationError, match="proxy_regions|FP_PROXY_REGIONS"):
+        Settings(_env_file=None, api_keys=API_KEY)
+
+
+def test_proxy_regions_env_var_exact_duplicate_keys_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FP_PROXY_URLS", "http://proxy.example:8080")
+    monkeypatch.setenv(
+        "FP_PROXY_REGIONS",
+        '{"http://proxy.example:8080": "eu", "http://proxy.example:8080": "us"}',
+    )
+
+    with pytest.raises(ValidationError, match="unique keys") as exc_info:
+        Settings(_env_file=None, api_keys=API_KEY)
+
+    assert "proxy.example" not in str(exc_info.value)
+
+
+def test_proxy_regions_are_validated_even_when_mode_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FP_PROXY_MODE", "off")
+    monkeypatch.setenv("FP_PROXY_URLS", "http://proxy.example:8080")
+    monkeypatch.setenv("FP_PROXY_REGIONS", '{"http://other.example:8080": "eu"}')
+
+    with pytest.raises(ValidationError, match="FP_PROXY_REGIONS"):
         Settings(_env_file=None, api_keys=API_KEY)
 
 

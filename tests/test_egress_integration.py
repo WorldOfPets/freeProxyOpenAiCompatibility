@@ -1373,6 +1373,33 @@ async def test_missing_provider_region_fails_startup() -> None:
 
 
 @pytest.mark.asyncio
+async def test_disabled_provider_with_stale_region_does_not_block_startup() -> None:
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _regional_pool(
+        EgressProxyMode.EGRESS,
+        {"us.proxy": unused_proxy},
+        {"http://us.proxy:8080": "us"},
+    )
+    provider = _allowlist_provider(
+        "glm",
+        base_url="https://glm.test/v1",
+        allow_hosts=None,
+        region="eu",
+    ).model_copy(update={"enabled": False})
+    app = create_app(
+        make_settings(),
+        _allowlist_config([provider]),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+
+    async with LifespanManager(app):
+        assert app.state.runtimes["glm"].config.enabled is False
+
+
+@pytest.mark.asyncio
 async def test_missing_provider_region_does_not_fail_startup_when_pool_is_off() -> None:
     provider = _allowlist_provider(
         "glm",

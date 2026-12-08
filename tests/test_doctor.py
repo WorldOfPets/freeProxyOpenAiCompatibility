@@ -1954,3 +1954,94 @@ def test_egress_provider_region_with_mode_off_is_not_error(tmp_path: Path) -> No
         and item.check == "egress"
         and "requires egress region" in item.message
     ]
+
+
+def test_egress_disabled_provider_missing_region_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "us"}',
+        },
+    )
+    _write_providers(
+        tmp_path,
+        enabled=False,
+        egress_proxy=True,
+        egress_region="eu",
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "requires egress region" in item.message
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "needle"),
+    [
+        ("egress", "no effect"),
+        ("all", "only to Arena catalog HTTP"),
+    ],
+)
+def test_egress_region_arena_without_browser_warns(
+    tmp_path: Path,
+    mode: str,
+    needle: str,
+) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": mode,
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "eu"}',
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="arena",
+        egress_proxy=True,
+        egress_browser=False,
+        egress_region="eu",
+    )
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_region" in item.message
+    ]
+
+    assert warnings
+    assert needle in warnings[0].message
+    assert "egress_browser=true" in (warnings[0].hint or "")
+
+
+def test_egress_region_arena_with_browser_has_no_region_warning(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "all",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "eu"}',
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="arena",
+        egress_proxy=True,
+        egress_browser=True,
+        egress_region="eu",
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_region" in item.message
+    ]

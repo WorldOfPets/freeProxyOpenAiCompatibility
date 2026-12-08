@@ -1442,7 +1442,7 @@ def _egress_findings(
 
     if mode is not EgressProxyMode.OFF:
         region_tags = set(regions.values())
-        for provider in opted_in:
+        for provider in enabled_opted_in:
             if provider.egress_region is None or provider.egress_region in region_tags:
                 continue
             findings.append(
@@ -1456,6 +1456,40 @@ def _egress_findings(
                     "safe_url to FP_PROXY_REGIONS, fix a typo, or remove egress_region "
                     "from config/providers.json. Startup fails and requests fail closed; "
                     "there is no cross-region fallback.",
+                )
+            )
+
+    arena_region_without_browser = [
+        provider
+        for provider in enabled_opted_in
+        if provider.native == "arena"
+        and provider.egress_region is not None
+        and not provider.egress_browser
+    ]
+    if mode is not EgressProxyMode.OFF and arena_region_without_browser:
+        names = ", ".join(provider.id for provider in arena_region_without_browser)
+        if mode is EgressProxyMode.ALL:
+            findings.append(
+                Finding(
+                    WARN,
+                    "egress",
+                    f"{names}: egress_region applies only to Arena catalog HTTP in all "
+                    "mode; browser chat stays direct.",
+                    "Set egress_browser=true to route the Arena browser through the region, "
+                    "or use a destination ACL on the proxy. The catalog-only region filter "
+                    "is intentional without browser egress.",
+                )
+            )
+        else:
+            findings.append(
+                Finding(
+                    WARN,
+                    "egress",
+                    f"{names}: egress_region has no effect in mode={mode.value}; Arena "
+                    "catalog HTTP and browser chat stay direct.",
+                    "Set FP_PROXY_MODE=all to apply the region to Arena catalog HTTP, or "
+                    "set egress_browser=true to route the browser; otherwise remove "
+                    "egress_region.",
                 )
             )
 

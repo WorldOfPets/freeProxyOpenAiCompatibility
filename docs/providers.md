@@ -62,8 +62,19 @@ catalog HTTP в `all`, а browser chat остаётся direct.
 Метки задаются в `FP_PROXY_REGIONS` как JSON `safe_url -> region` (не GeoIP).
 Провайдер с `egress_region` использует только прокси этого региона; без
 здорового endpoint'а в регионе запрос fail closed без кросс-регионального
-fallback. Регион сочетается с allowlist и `egress_browser`. Настройка, режимы
-и ограничения: [egress-proxy.md](egress-proxy.md#регионы).
+fallback. Регион сочетается с allowlist и `egress_browser`.
+
+Ограничения native-провайдеров:
+
+- Qwen: `egress_region` требует `egress_browser: true`; без browser egress
+  чат полностью browser-only, и регион был бы no-op — шлюз не стартует.
+- Arena: без browser egress регион действует только на catalog HTTP в
+  `FP_PROXY_MODE=all`; в `egress` он no-op, а browser chat всегда direct.
+  Doctor предупреждает; при `egress_browser: true` регион применяется к
+  браузеру.
+
+Настройка, режимы и ограничения:
+[egress-proxy.md](egress-proxy.md#регионы).
 
 ## Модели и alias'ы
 

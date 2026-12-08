@@ -743,7 +743,9 @@ FP_PROXY_REGIONS={"http://proxy1.example:3128": "eu", "http://proxy2.example:312
 endpoints без региона ему не подходят. Если в регионе нет здорового прокси,
 запрос завершается ошибкой без кросс-регионального fallback. Регион
 сочетается с `egress_browser` и `egress_allow_hosts`; пустой
-`FP_PROXY_REGIONS=` означает «регионов нет».
+`FP_PROXY_REGIONS=` означает «регионов нет». Для Qwen регион требует
+`egress_browser: true` (chat browser-only), для Arena без browser egress он
+действует только на catalog HTTP в `all`.
 
 Для Qwen/Arena chat выполняет Playwright-страница, поэтому им нужен отдельный
 флаг `"egress_browser": true` (он требует `egress_proxy` и разрешён только для

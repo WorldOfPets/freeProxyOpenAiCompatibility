@@ -520,6 +520,35 @@ def normalize_region_tag(value: object) -> str:
     return region
 
 
+def _unique_region_pairs(pairs: Sequence[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            # json.loads otherwise keeps the last value silently. The message
+            # is generic: the raw key may contain userinfo.
+            raise ValueError("proxy regions must be a JSON object with unique keys")
+        result[key] = value
+    return result
+
+
+def decode_proxy_regions_json(text: str) -> dict[str, object]:
+    """Decode ``FP_PROXY_REGIONS`` JSON and reject exact duplicate keys.
+
+    The raw string is never echoed: it can contain proxy URLs with userinfo.
+    Canonical duplicates (``http://p`` vs ``http://p:80``) are detected later
+    by :func:`parse_proxy_regions` and produce a conflict error.
+    """
+    try:
+        decoded = json.loads(text, object_pairs_hook=_unique_region_pairs)
+    except (json.JSONDecodeError, RecursionError):
+        raise ValueError(
+            "proxy regions must be a JSON object mapping proxy safe_url to region"
+        ) from None
+    if not isinstance(decoded, dict):
+        raise ValueError("proxy regions must be a JSON object")
+    return decoded
+
+
 def parse_proxy_regions(
     raw: str | Mapping[str, str] | None,
     endpoints: Sequence[ProxyEndpoint],
@@ -541,15 +570,7 @@ def parse_proxy_regions(
         text = raw.strip()
         if not text:
             return {}
-        try:
-            decoded = json.loads(text)
-        except (json.JSONDecodeError, RecursionError):
-            raise ValueError(
-                "proxy regions must be a JSON object mapping proxy safe_url to region"
-            ) from None
-        if not isinstance(decoded, dict):
-            raise ValueError("proxy regions must be a JSON object")
-        source: Mapping[object, object] = decoded
+        source: Mapping[object, object] = decode_proxy_regions_json(text)
     elif isinstance(raw, Mapping):
         source = raw
     else:

@@ -206,6 +206,7 @@ def create_app(
                 proxy_opt_in = pool is not None and pool.enabled and provider.egress_proxy
                 if (
                     proxy_opt_in
+                    and provider.enabled
                     and provider.egress_region is not None
                     and not pool.has_region(provider.egress_region)
                 ):

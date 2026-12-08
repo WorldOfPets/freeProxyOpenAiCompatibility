@@ -273,10 +273,13 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 | `freeproxy-auth`, `freeproxy-verify`, captcha, login, CA | напрямую | напрямую | напрямую |
 
 - `off` — значение по умолчанию. Пул не создаётся, даже если
-  `FP_PROXY_URLS` заполнен; `egress_proxy`/`egress_browser` игнорируются.
-  Синтаксис `FP_PROXY_URLS` при этом всё равно проверяется `Settings` при
-  старте: невалидный URL завершает запуск ошибкой, даже когда пул выключен
-  (fail-fast).
+  `FP_PROXY_URLS` заполнен; `egress_proxy`, `egress_browser` и
+  `egress_region` провайдеров не проверяются и не применяются. Синтаксис
+  `FP_PROXY_URLS` и `FP_PROXY_REGIONS` при этом всё равно проверяется
+  `Settings` при старте: невалидный URL, неизвестный регион-ключ или
+  невалидный тег завершают запуск ошибкой, даже когда пул выключен
+  (fail-fast). Stale/invalid значение нужно убрать, а не рассчитывать на
+  `off`.
 - `egress` — консервативный режим: проксируется только chat/completions
   (у Qwen/Arena — весь браузер при `egress_browser=true`, потому что Playwright
   не умеет выбирать прокси на отдельный запрос).
@@ -487,6 +490,18 @@ Arena catalog HTTP с allowlist (только `FP_PROXY_MODE=all`):
    `egress_allow_hosts` (применяются оба фильтра) и с `egress_browser: true`
    (регион применяется и к Playwright-контексту Qwen/Arena).
 
+   Ограничения по native-провайдерам:
+
+   - **Qwen:** `egress_region` требует `egress_browser: true`. Без browser
+     egress регион нечему применять (chat полностью browser-only), поэтому
+     такая комбинация — ошибка конфигурации. Включите `egress_browser` или
+     уберите `egress_region`.
+   - **Arena:** `egress_region` валиден и без browser egress, но тогда
+     действует только на catalog HTTP и только в `FP_PROXY_MODE=all`. В
+     `egress` режиме catalog и браузер direct, то есть регион — no-op.
+     Doctor предупреждает об обоих случаях; при `egress_browser: true`
+     предупреждения нет, потому что регион применяется к browser.
+
 ### Семантика выбора
 
 - Провайдер **без** `egress_region` может использовать любой endpoint, в том
@@ -502,10 +517,12 @@ Arena catalog HTTP с allowlist (только `FP_PROXY_MODE=all`):
 - Health-check не region-aware: проверяются все endpoints пула с общим
   `FP_PROXY_HEALTH_URL` и периодом. Наличие региона не исключает endpoint из
   проверок и не создаёт отдельный health URL.
-- При старте шлюз проверяет, что у каждого провайдера с `egress_proxy=true`
-  и `egress_region` есть хотя бы один endpoint с этим тегом; иначе —
-  `ConfigurationError` (без credentials). При `FP_PROXY_MODE=off` это не
-  ошибка: egress игнорируется целиком.
+- При старте шлюз проверяет, что у каждого **enabled**-провайдера с
+  `egress_proxy=true` и `egress_region` есть хотя бы один endpoint с этим
+  тегом; иначе — `ConfigurationError` (без credentials). Disabled-провайдер
+  не роутится и не блокирует запуск. При `FP_PROXY_MODE=off` регион
+  провайдера не проверяется и не применяется, но синтаксис/ключи
+  `FP_PROXY_REGIONS` всё равно валидируются, как и `FP_PROXY_URLS`.
 
 ### Примеры
 
@@ -752,9 +769,11 @@ credentials не выводятся; хосты allowlist и region-метки �
   конфигурации, шлюз не стартует;
 - `FP_PROXY_REGIONS` — ERROR при invalid JSON/не объекте, неизвестном
   `safe_url`, credentials в ключе, конфликтующих дубликатах и невалидном теге;
-- провайдер с `egress_region` при `FP_PROXY_MODE != off` и отсутствии endpoint
-  с этим тегом — ERROR (шлюз не стартует). При `FP_PROXY_MODE=off` это не
-  ERROR: egress игнорируется, остаётся warning про opt-in.
+- enabled-провайдер с `egress_region` при `FP_PROXY_MODE != off` и отсутствии
+  endpoint с этим тегом — ERROR (шлюз не стартует). Disabled-провайдер со
+  stale-регионом не даёт ERROR. При `FP_PROXY_MODE=off` регион провайдера не
+  проверяется, остаётся warning про игнорируемый egress; при этом сам
+  `FP_PROXY_REGIONS` всё равно валидируется на старте.
 
 Типовые ошибки и их разбор — в
 [troubleshooting.md](troubleshooting.md#egress-прокси).
