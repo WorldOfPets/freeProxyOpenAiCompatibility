@@ -1450,6 +1450,59 @@ async def test_ui_providers_page_renders_read_only_egress_card() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ui_providers_page_clarifies_native_egress_policy_labels() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    pool = ProxyPool(
+        parse_proxy_urls("http://eu.proxy:8080"),
+        mode=EgressProxyMode.EGRESS,
+        regions={"http://eu.proxy:8080": "eu"},
+    )
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        app.state.egress_pool = pool
+        app.state.runtimes["glm"].config = app.state.runtimes["glm"].config.model_copy(
+            update={"egress_proxy": True, "egress_region": "eu"}
+        )
+        app.state.runtimes["qwen"].config = app.state.runtimes["qwen"].config.model_copy(
+            update={"native": "qwen", "egress_proxy": True, "egress_browser": True}
+        )
+        app.state.runtimes["deepseek"].config = app.state.runtimes["deepseek"].config.model_copy(
+            update={"native": "arena", "name": "Arena", "egress_proxy": True}
+        )
+        page = await client.get("/ui/providers")
+
+    assert page.status_code == 200
+    html = page.text
+
+    def policy_block(name: str) -> str:
+        marker = f'<span class="egress-policy__name">{name}</span>'
+        start = html.index(marker)
+        start = html.rindex('<li class="egress-policy">', 0, start)
+        end = html.index("</li>", start)
+        return html[start:end]
+
+    generic = policy_block("Glm")
+    native_qwen = policy_block("Qwen")
+    native_arena = policy_block("Arena")
+
+    assert "<dt>HTTP</dt>" in generic
+    assert ">через пул</dd>" in generic
+    assert "<dt>Browser</dt>" not in generic
+
+    for native in (native_qwen, native_arena):
+        assert ">control/catalog</dd>" in native
+        assert "<dt>Browser</dt>" in native
+        assert "HTTP control/catalog" in native
+
+    assert ">через пул</dd>" in native_qwen
+    assert ">direct</dd>" in native_arena
+    assert html.count("<dt>Browser</dt>") == 2
+
+
+@pytest.mark.asyncio
 async def test_ui_providers_page_egress_disabled_state() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")

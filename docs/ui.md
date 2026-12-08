@@ -149,8 +149,11 @@ JavaScript; JS добавляет inline-ошибки и удобство. Дл�
 - endpoints: `safe_url` (без userinfo), схема, регион, health-статус, latency,
   failures, остаток cooldown и последняя санитизированная ошибка (усечена,
   полный текст — в `title`);
-- opted-in провайдеры: HTTP/browser-политика, регион и allowlist; усечённый
-  список хостов раскрывается в `title`;
+- opted-in провайдеры: для native Qwen/Arena — HTTP `control/catalog`
+  (служебный трафик, не chat; chat идёт в browser-контексте отдельно) и
+  Browser `через пул`/`direct`; для остальных провайдеров — HTTP `через пул`
+  без строки Browser. Также регион и allowlist; усечённый список хостов
+  раскрывается в `title`;
 - предупреждения о browser egress (cookies/localStorage/WAF через прокси),
   SOCKS5 только для HTTP-транспортов, fail closed без здоровых endpoints и
   напоминание, что карточка ничего не меняет.
@@ -179,7 +182,8 @@ uv run python scripts/ui_screenshots.py
 
 Скрипт поднимает приложение на свободном loopback-порту, снимает desktop
 1440×900 (все страницы в светлой теме и dashboard в тёмной), mobile 390×844
-для всех страниц и сохраняет 17 PNG в `docs/images/ui/`.
+для всех страниц, кроме `/ui/providers` (390×1400, чтобы read-only
+egress-карточка помещалась целиком), и сохраняет 17 PNG в `docs/images/ui/`.
 
 ## JSON API
 

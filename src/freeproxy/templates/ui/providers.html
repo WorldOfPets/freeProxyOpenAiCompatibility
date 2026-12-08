@@ -124,6 +124,7 @@
       {% if egress_stats.providers %}
       <ul class="egress-list" role="list">
         {% for provider in providers if provider.egress_proxy %}
+        {% set browser_native = provider.native in ("qwen", "arena") %}
         <li class="egress-policy">
           <div class="egress-policy__top">
             <span class="egress-policy__name">{{ provider.name }}</span>
@@ -132,9 +133,15 @@
           </div>
           <dl class="egress-policy__facts">
             <dt>HTTP</dt>
+            {% if browser_native %}
+            <dd title="HTTP control/catalog через пул; chat идёт в browser-контексте и настраивается отдельно">control/catalog</dd>
+            {% else %}
             <dd>через пул</dd>
+            {% endif %}
+            {% if browser_native %}
             <dt>Browser</dt>
             <dd>{% if provider.egress_browser %}через пул{% else %}direct{% endif %}</dd>
+            {% endif %}
             <dt>Region</dt>
             <dd>
               {% if provider.egress_region %}
