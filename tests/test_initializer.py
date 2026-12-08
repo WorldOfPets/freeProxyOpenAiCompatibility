@@ -267,6 +267,11 @@ def test_inspect_env_ignores_placeholder_key(tmp_path: Path) -> None:
     assert envfile.inspect_env(tmp_path, raw).has_client_key is False
 
 
+def test_inspect_env_invalid_port_falls_back_for_display(tmp_path: Path) -> None:
+    state = envfile.inspect_env(tmp_path, {"FP_PORT": "70000"})
+    assert state.port == 8080
+
+
 def test_inspect_env_marks_placeholder_admin(tmp_path: Path) -> None:
     state = envfile.inspect_env(
         tmp_path,
@@ -861,85 +866,77 @@ def test_wait_for_health_times_out_without_sleeping(monkeypatch: pytest.MonkeyPa
     assert sleeps == []
 
 
-class _FakeSocket:
-    instances: list[_FakeSocket] = []
+def test_port_free_delegates_to_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, int]] = []
 
-    def __init__(self, family: int, kind: int) -> None:
-        self.family = family
-        self.kind = kind
-        self.bound: tuple[str, int] | None = None
-        _FakeSocket.instances.append(self)
-
-    def __enter__(self) -> _FakeSocket:
-        return self
-
-    def __exit__(self, *args: object) -> bool:
+    def fake_port_is_free(host: str, port: int) -> bool:
+        calls.append((host, port))
         return False
 
-    def setsockopt(self, *args: object) -> None:
-        return None
+    monkeypatch.setattr(up, "_port_is_free", fake_port_is_free)
 
-    def bind(self, address: tuple[str, int]) -> None:
-        self.bound = address
-
-
-def test_port_free_wildcard_binds_all_interfaces(monkeypatch: pytest.MonkeyPatch) -> None:
-    _FakeSocket.instances = []
-    monkeypatch.setattr(launch.socket, "socket", _FakeSocket)
-
-    assert launch._port_free("0.0.0.0", 8123) is True
-    sock = _FakeSocket.instances[-1]
-    assert sock.family == launch.socket.AF_INET
-    assert sock.bound == ("", 8123)
+    assert launch._port_free("0.0.0.0", 8123) is False
+    assert calls == [("0.0.0.0", 8123)]
 
 
-def test_port_free_ipv6_host_uses_ipv6_family(monkeypatch: pytest.MonkeyPatch) -> None:
-    _FakeSocket.instances = []
-    monkeypatch.setattr(launch.socket, "socket", _FakeSocket)
-
-    assert launch._port_free("[::1]", 8123) is True
-    sock = _FakeSocket.instances[-1]
-    assert sock.family == launch.socket.AF_INET6
-    assert sock.bound == ("::1", 8123)
-
-
-@pytest.mark.parametrize("error_type", [OSError, OverflowError, ValueError, UnicodeError])
-def test_port_free_returns_false_when_bind_fails(
-    monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+@pytest.mark.parametrize(("connect_result", "expected"), [(0, False), (10061, True)])
+def test_port_free_uses_up_windows_listener_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    connect_result: int,
+    expected: bool,
 ) -> None:
-    class _BusySocket(_FakeSocket):
-        def bind(self, address: tuple[str, int]) -> None:
-            raise error_type("bind failed")
+    class ProbeSocket:
+        def __init__(self, _family: int, _kind: int) -> None:
+            pass
 
-    _FakeSocket.instances = []
-    monkeypatch.setattr(launch.socket, "socket", _BusySocket)
+        def __enter__(self):
+            return self
 
-    assert launch._port_free("127.0.0.1", 8123) is False
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def setsockopt(self, *_args: object) -> None:
+            return None
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def bind(self, _address: tuple[str, int]) -> None:
+            raise OSError(10048, "address already in use")
+
+        def connect_ex(self, _address: tuple[str, int]) -> int:
+            return connect_result
+
+    monkeypatch.setattr(up.os, "name", "nt")
+    monkeypatch.setattr(up.socket, "socket", ProbeSocket)
+
+    assert launch._port_free("127.0.0.1", 8080) is expected
 
 
-def test_launch_invalid_port_falls_back_to_default(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("raw_port", ["not-a-port", "0", "-1", "65536", "999999"])
+def test_launch_rejects_invalid_port_before_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw_port: str
 ) -> None:
-    seen: dict[str, object] = {}
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("health/probe/spawn must not run for invalid FP_PORT")
 
-    def fake_port_free(host: str, port: int) -> bool:
-        seen.update(host=host, port=port)
-        return False
+    monkeypatch.setattr(launch, "_health_ok", unexpected)
+    monkeypatch.setattr(launch, "_port_free", unexpected)
+    monkeypatch.setattr(launch.up, "start_gateway", unexpected)
 
-    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
-    monkeypatch.setattr(launch, "_port_free", fake_port_free)
-    with pytest.raises(InitializerError):
-        launch.start_or_reuse_gateway(cwd=tmp_path, raw={"FP_PORT": "not-a-port"})
+    with pytest.raises(InitializerError) as excinfo:
+        launch.start_or_reuse_gateway(cwd=tmp_path, raw={"FP_PORT": raw_port})
 
-    assert seen == {"host": up.DEFAULT_HOST, "port": up.DEFAULT_PORT}
+    message = excinfo.value.message
+    assert "FP_PORT" in message
+    assert "некоррект" in message.lower()
+    assert "занят" not in message
 
 
 @pytest.mark.parametrize(
     ("raw_port", "expected_port"),
     [
-        ("0", up.DEFAULT_PORT),
-        ("65536", up.DEFAULT_PORT),
-        ("999999", up.DEFAULT_PORT),
+        ("", up.DEFAULT_PORT),
         ("1", 1),
         ("65535", 65535),
     ],
@@ -977,8 +974,8 @@ def test_launch_uses_the_validated_port(
     assert started
 
 
-@pytest.mark.parametrize("raw_port", ["0", "65536", "999999"])
-def test_launch_busy_error_uses_the_validated_port(
+@pytest.mark.parametrize("raw_port", ["1", "65535"])
+def test_launch_busy_error_uses_the_configured_port(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw_port: str
 ) -> None:
     monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
@@ -987,8 +984,7 @@ def test_launch_busy_error_uses_the_validated_port(
     with pytest.raises(InitializerError) as excinfo:
         launch.start_or_reuse_gateway(cwd=tmp_path, raw={"FP_PORT": raw_port})
 
-    assert f"порт {up.DEFAULT_PORT} " in excinfo.value.message
-    assert f"порт {raw_port} " not in excinfo.value.message
+    assert f"порт {raw_port} " in excinfo.value.message
 
 
 def test_launch_wraps_start_gateway_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

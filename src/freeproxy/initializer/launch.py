@@ -13,7 +13,6 @@ error rather than a silent second process.
 from __future__ import annotations
 
 import os
-import socket
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -43,20 +42,29 @@ class LaunchResult:
         return "шлюз запущен в фоне"
 
 
+def _host(raw: Mapping[str, str]) -> str:
+    return (env_value(raw, "FP_HOST") or up.DEFAULT_HOST).strip() or up.DEFAULT_HOST
+
+
 def _host_port(raw: Mapping[str, str]) -> tuple[str, int]:
-    """Resolve the validated host and port shared by the launcher and origin."""
-    host = (env_value(raw, "FP_HOST") or up.DEFAULT_HOST).strip() or up.DEFAULT_HOST
-    try:
-        port = int((env_value(raw, "FP_PORT") or str(up.DEFAULT_PORT)).strip())
-    except ValueError:
-        port = up.DEFAULT_PORT
-    if not 1 <= port <= 65535:
-        port = up.DEFAULT_PORT
+    """Resolve the strict host/port used by the launcher and health probe."""
+    host = _host(raw)
+    port = up.parse_port(env_value(raw, "FP_PORT"))
     return host, port
 
 
 def gateway_origin(raw: Mapping[str, str]) -> str:
-    host, port = _host_port(raw)
+    """Best-effort origin for display/recovery; invalid ports show the default.
+
+    Stage 5 uses :func:`_host_port` and rejects an invalid FP_PORT before any
+    health probe or spawn, so this fallback cannot start a gateway on a
+    different port than the one the user configured.
+    """
+    host = _host(raw)
+    try:
+        port = up.parse_port(env_value(raw, "FP_PORT"))
+    except ValueError:
+        port = up.DEFAULT_PORT
     return up._gateway_origin(host, port)
 
 
@@ -87,17 +95,8 @@ def _wait_for_health(client: httpx.Client, origin: str, timeout: float) -> bool:
 
 
 def _port_free(host: str, port: int) -> bool:
-    raw_host = host.strip().strip("[]")
-    if raw_host in up._WILDCARD_HOSTS:
-        raw_host = ""
-    family = socket.AF_INET6 if ":" in raw_host else socket.AF_INET
-    try:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((raw_host, port))
-    except (OSError, OverflowError, ValueError, UnicodeError):
-        return False
-    return True
+    """Use the same Windows-safe probe as ``freeproxy-up``."""
+    return up._port_is_free(host, port)
 
 
 def start_or_reuse_gateway(
@@ -107,7 +106,14 @@ def start_or_reuse_gateway(
     timeout: float = 30.0,
 ) -> LaunchResult:
     """Ensure exactly one healthy gateway answers at the configured origin."""
-    host, port = _host_port(raw)
+    try:
+        host, port = _host_port(raw)
+    except ValueError as exc:
+        raise InitializerError(
+            f"некорректный FP_PORT: {exc}.",
+            "Исправьте FP_PORT в .env или окружении (целое число 1..65535) "
+            "и запустите мастер снова.",
+        ) from None
     origin = up._gateway_origin(host, port)
 
     client = _new_client()

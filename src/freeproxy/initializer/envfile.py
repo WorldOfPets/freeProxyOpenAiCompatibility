@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import env_flag, env_value, is_placeholder_key, resolve_giga_env
-from ..up import EnvPlan, ensure_env
+from ..up import EnvPlan, ensure_env, parse_port
 
 
 @dataclass(frozen=True)
@@ -71,10 +71,10 @@ def giga_configured(values: dict[str, str], env_file: dict[str, str] | None = No
 def _host_port(values: dict[str, str]) -> tuple[str, int]:
     host = (env_value(values, "FP_HOST") or "127.0.0.1").strip() or "127.0.0.1"
     try:
-        port = int((env_value(values, "FP_PORT") or "8080").strip())
+        port = parse_port(env_value(values, "FP_PORT"))
     except ValueError:
-        port = 8080
-    if not 1 <= port <= 65535:
+        # Inspection is display-only; stage 5 rejects the invalid value before
+        # probing or spawning, so do not crash the recovery menu here.
         port = 8080
     return host, port
 

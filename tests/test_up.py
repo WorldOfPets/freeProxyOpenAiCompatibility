@@ -1383,6 +1383,28 @@ def test_persist_ca_bundle_rejects_newline_without_writing(tmp_path: Path) -> No
     assert env_file.read_bytes() == before
 
 
+@pytest.mark.parametrize("raw_port", ["0", "abc", "70000"])
+def test_up_rejects_invalid_fp_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raw_port: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT={raw_port}\nFP_API_KEYS={KEY}\n",
+        encoding="utf-8",
+    )
+
+    code = up.main(["--dry-run", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "FP_PORT" in error
+    assert "65535" in error
+    assert "занят" not in error
+
+
 def test_check_port_only_probes_local_hosts() -> None:
     assert up._check_port("127.0.0.1") is True
     assert up._check_port("[::1]") is True

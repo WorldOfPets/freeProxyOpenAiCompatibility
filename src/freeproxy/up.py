@@ -121,6 +121,24 @@ def _port_argument(value: str) -> int:
     return port
 
 
+def parse_port(value: str | None, *, default: int = DEFAULT_PORT) -> int:
+    """Parse an environment port, rejecting 0/out-of-range values.
+
+    A blank value means the default; an explicit invalid value must never
+    silently fall back, otherwise the launcher and health probe disagree.
+    """
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return default
+    try:
+        port = int(text, 10)
+    except ValueError:
+        raise ValueError("FP_PORT must be an integer between 1 and 65535") from None
+    if not 1 <= port <= 65535:
+        raise ValueError("FP_PORT must be an integer between 1 and 65535")
+    return port
+
+
 def _timeout_argument(value: str) -> float:
     try:
         timeout = float(value)
@@ -1046,11 +1064,13 @@ def _resolve_target(args: argparse.Namespace, raw: Mapping[str, str]) -> tuple[s
         port = args.port
     else:
         try:
-            port = int((env_value(raw, "FP_PORT") or str(DEFAULT_PORT)).strip())
-        except ValueError:
-            port = DEFAULT_PORT
-    if not 1 <= port <= 65535:
-        port = DEFAULT_PORT
+            port = parse_port(env_value(raw, "FP_PORT"))
+        except ValueError as exc:
+            raise UpError(
+                str(exc),
+                "Set FP_PORT to an integer between 1 and 65535 in .env or the "
+                "process environment, or pass `--port <port>`.",
+            ) from None
     return _gateway_origin(host, port), host, port
 
 
