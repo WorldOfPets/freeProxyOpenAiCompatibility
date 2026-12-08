@@ -376,6 +376,74 @@ async def test_yandex_sse_error_redacts_folder_only_message(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_yandex_sse_error_redacts_api_key_split_across_chunks(auth_headers):
+    chunks = [
+        b'event: error\ndata: {"error":{"message":"bad api key test-yandex',
+        b'-key, retry","code":"upstream_error"}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=ChunkedSSE(chunks),
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+        )
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), yandex_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert "event: error" in response.text
+    assert "test-yandex-key" not in response.text
+    assert "[api-key]" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "gpt://folder-1X is invalid",
+        "gpt://folder-1/other-model is invalid",
+        "gpt://folder-1 not found",
+    ],
+)
+async def test_yandex_sse_partial_uri_is_redacted(auth_headers, message):
+    raw = (
+        b'event: error\ndata: {"error":{"message":"'
+        + message.encode()
+        + b'","code":"upstream_error"}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    split = raw.find(b"gpt://") + 7
+    chunks = [raw[:split], raw[split:]]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=ChunkedSSE(chunks),
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+        )
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), yandex_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert FOLDER_ID not in response.text
+    assert "gpt://" not in response.text
+
+
+@pytest.mark.asyncio
 async def test_yandex_truncated_stream_does_not_leak_partial_model_uri(auth_headers):
     chunks = [
         b'data: {"model":"gpt://folder-1/yandex',
@@ -400,6 +468,10 @@ async def test_yandex_truncated_stream_does_not_leak_partial_model_uri(auth_head
     assert response.status_code == 200
     assert FOLDER_ID not in response.text
     assert "gpt://" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_yandex_tools_and_tool_calls_pass_through(auth_headers):
     tool_calls = [
         {
             "id": "call-1",
@@ -473,6 +545,34 @@ async def test_yandex_400_openai_error_body_is_rewritten(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_yandex_400_redacts_api_key_in_openai_error(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "bad api key test-yandex-key",
+                    "type": "invalid_request_error",
+                    "code": "bad_request",
+                }
+            },
+        )
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    async with gateway(make_settings(), yandex_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "bad_request"
+    assert "[api-key]" in error["message"]
+    assert "test-yandex-key" not in response.text
+
+
+@pytest.mark.asyncio
 async def test_yandex_400_error_body_redacts_folder_only_message(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -501,9 +601,12 @@ async def test_yandex_400_error_body_redacts_folder_only_message(auth_headers):
 
 
 @pytest.mark.asyncio
-async def test_yandex_5xx_plain_text_is_redacted(auth_headers):
+async def test_yandex_5xx_is_generic_and_redacted(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500, text=f"internal error for folder {FOLDER_ID}")
+        return httpx.Response(
+            500,
+            text=f"internal error for folder {FOLDER_ID} key test-yandex-key",
+        )
 
     payload = {
         "model": "yandex/yandexgpt-5.1",
@@ -513,7 +616,9 @@ async def test_yandex_5xx_plain_text_is_redacted(auth_headers):
         response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
 
     assert response.status_code == 503
+    assert response.json()["error"]["code"] == "provider_unavailable"
     assert FOLDER_ID not in response.text
+    assert "test-yandex-key" not in response.text
 
 
 @pytest.mark.asyncio
@@ -554,10 +659,16 @@ async def test_yandex_json_key_collision_keeps_public_value(auth_headers):
     assert UPSTREAM_MODEL not in body
     assert FOLDER_ID not in response.text
 
+
+@pytest.mark.asyncio
+async def test_yandex_400_flat_error_body_is_wrapped_without_folder(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             400,
-            json={"message": f"{UPSTREAM_MODEL} is not allowed", "type": "bad_request"},
+            json={
+                "message": f"{UPSTREAM_MODEL} with test-yandex-key is not allowed",
+                "type": "bad_request",
+            },
         )
 
     payload = {
@@ -573,6 +684,7 @@ async def test_yandex_json_key_collision_keeps_public_value(auth_headers):
     assert "yandexgpt-5.1" in error["message"]
     assert "gpt://" not in response.text
     assert FOLDER_ID not in response.text
+    assert "test-yandex-key" not in response.text
 
 
 @pytest.mark.asyncio

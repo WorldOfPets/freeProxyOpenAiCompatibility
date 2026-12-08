@@ -298,6 +298,7 @@ def _rewrite_model_in_value(
     public_model: str,
     *,
     folder_id: str = "",
+    api_key: str = "",
     depth: int = 0,
     budget: list[int] | None = None,
 ) -> Any:
@@ -321,6 +322,8 @@ def _rewrite_model_in_value(
             # A truncated/malformed URI can lose the exact model suffix but
             # still expose the scheme and folder. Keep only the redacted marker.
             value = value.replace("gpt://", "[upstream]/")
+        if api_key:
+            value = value.replace(api_key, "[api-key]")
         return value
     if isinstance(value, list):
         return [
@@ -329,6 +332,7 @@ def _rewrite_model_in_value(
                 upstream_model,
                 public_model,
                 folder_id=folder_id,
+                api_key=api_key,
                 depth=depth + 1,
                 budget=budget,
             )
@@ -343,6 +347,7 @@ def _rewrite_model_in_value(
                 upstream_model,
                 public_model,
                 folder_id=folder_id,
+                api_key=api_key,
                 depth=depth + 1,
                 budget=budget,
             )
@@ -355,6 +360,7 @@ def _rewrite_model_in_value(
                         upstream_model,
                         public_model,
                         folder_id=folder_id,
+                        api_key=api_key,
                         depth=depth + 1,
                         budget=budget,
                     )
@@ -371,6 +377,7 @@ def _rewrite_model_in_value(
                 upstream_model,
                 public_model,
                 folder_id=folder_id,
+                api_key=api_key,
                 depth=depth + 1,
                 budget=budget,
             )
@@ -425,15 +432,18 @@ async def _replace_stream_patterns(
                 break
             deferred = False
             if best_old:
+                remainder = buffer[best_index:]
                 for old, _new in replacements:
                     if (
                         len(old) > len(best_old)
                         and old.startswith(best_old)
                         and best_index + len(old) > len(buffer)
+                        and old.startswith(remainder)
                     ):
                         # A shorter prefix may be the start of a model URI that
-                        # is split across chunks. Wait for more bytes instead of
-                        # corrupting the longer replacement.
+                        # is split across chunks. Defer only when the entire
+                        # remainder is still a prefix of the longer pattern;
+                        # otherwise replace the short pattern now.
                         deferred = True
                         break
             if deferred:
@@ -461,13 +471,14 @@ async def _rewrite_stream_model(
     upstream_model: str,
     public_model: str,
     folder_id: str = "",
+    api_key: str = "",
 ) -> AsyncIterator[bytes]:
-    """Replace the upstream model string and folder ID in a byte stream.
+    """Replace the upstream model string, folder ID and API key in a stream.
 
     Applied after ``_stream_body`` so SSE framing, ``[DONE]`` and terminal
-    detection are unchanged. Both model strings are ASCII model IDs, so a byte
-    replacement cannot break JSON quoting or SSE framing. JSON may escape
-    slashes (``gpt:\\/\\/folder\\/model``), so that form is replaced too.
+    detection are unchanged. Model strings are ASCII; exact folder/key values
+    are byte patterns too. JSON may escape slashes
+    (``gpt:\\/\\/folder\\/model``), so that form is replaced as well.
     """
     replacements: list[tuple[bytes, bytes]] = []
     if upstream_model:
@@ -480,6 +491,8 @@ async def _rewrite_stream_model(
         replacements.append((folder_id.encode("utf-8"), b"[folder]"))
         replacements.append((b"gpt://", b"[upstream]/"))
         replacements.append((b"gpt:\\/\\/", b"[upstream]/"))
+    if api_key:
+        replacements.append((api_key.encode("utf-8"), b"[api-key]"))
     if not replacements:
         async for chunk in source:
             yield chunk
@@ -1537,6 +1550,7 @@ class ProxyService:
             else ""
         )
         folder_id = runtime.config.folder_id
+        api_key = runtime.config.api_key.get_secret_value().strip()
         if stream:
             if not _is_sse_content_type(upstream.headers.get("content-type", "")):
                 # A nominal 2xx that is not an SSE stream must not be committed:
@@ -1565,12 +1579,13 @@ class ProxyService:
                 self.settings.max_upstream_bytes,
             )
             content: AsyncIterator[bytes] = generator
-            if rewrite_model or folder_id:
+            if rewrite_model or folder_id or api_key:
                 content = _rewrite_stream_model(
                     content,
                     rewrite_model,
                     target.model,
                     folder_id,
+                    api_key,
                 )
             if transform_stream is not None:
                 content = transform_stream(content)
@@ -1629,12 +1644,13 @@ class ProxyService:
         self._record_usage(target.provider_id, response_payload)
         if transform_response is not None:
             response_payload = transform_response(response_payload)
-        if rewrite_model or folder_id:
+        if rewrite_model or folder_id or api_key:
             response_payload = _rewrite_model_in_value(
                 response_payload,
                 rewrite_model,
                 target.model,
                 folder_id=folder_id,
+                api_key=api_key,
             )
         return (
             JSONResponse(
@@ -1925,8 +1941,9 @@ class ProxyService:
                 hint += " Or disable the demo provider."
             error.setdefault("hint", hint)
         runtime = self.runtimes.get(target.provider_id)
+        api_key = runtime.config.api_key.get_secret_value().strip() if runtime is not None else ""
         if runtime is not None and (
-            runtime.config.rewrite_response_model or runtime.config.folder_id
+            runtime.config.rewrite_response_model or runtime.config.folder_id or api_key
         ):
             content = _rewrite_model_in_value(
                 content,
@@ -1937,6 +1954,7 @@ class ProxyService:
                 ),
                 target.model,
                 folder_id=runtime.config.folder_id,
+                api_key=api_key,
             )
         headers = self._response_headers(target, request_id, limits, target_index, stream=False)
         headers["X-FreeProxy-Upstream-Status"] = str(status_code)
