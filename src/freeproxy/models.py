@@ -166,7 +166,11 @@ def collect(
 
     providers_file = _resolve_path(root, settings.providers_file)
     try:
-        config = load_proxy_config(providers_file, env=raw)
+        config = load_proxy_config(
+            providers_file,
+            env=raw,
+            auth_store=settings.auth_store_path,
+        )
     except ConfigurationError as exc:
         raise ModelsError(f"config: {exc}") from None
     except (OSError, UnicodeError) as exc:

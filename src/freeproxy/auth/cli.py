@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..cli_io import make_output_robust
+from ..config import ConfigurationError, env_value, load_proxy_config
 from .audit import append_audit
 from .capture import AuthCaptureError, capture
 from .cleanup import (
@@ -22,6 +23,7 @@ from .cleanup import (
     render_plan,
 )
 from .exporters import export_all
+from .manual import MANUAL_LOGIN_SPECS, manual_login
 from .paths import AuthPaths, auth_env
 from .store import AuthStoreError, TokenStore
 from .vault import (
@@ -36,6 +38,7 @@ from .vault import (
     preflight_import,
     resolve_passphrase,
 )
+from .yandex_state import yandex_auth_state
 
 
 def _paths(args: argparse.Namespace) -> AuthPaths:
@@ -52,8 +55,9 @@ def _paths(args: argparse.Namespace) -> AuthPaths:
 def _login_providers(provider: str, *, headless: bool = False) -> tuple[str, ...]:
     """Return providers for `login <provider>`.
 
-    ``all`` includes every store provider, but skips Arena in headless mode:
-    a visible Chrome is required for the Cloudflare/reCAPTCHA challenge.
+    ``all`` includes every store provider. Arena is skipped in headless mode
+    because it needs a visible Chrome for the Cloudflare/reCAPTCHA challenge;
+    Yandex is manual API-key input only, so headless still includes it.
     """
     if provider != "all":
         return (provider,)
@@ -188,11 +192,58 @@ def _read_line() -> str:
     return input("> ")
 
 
-def _print_status(store: TokenStore) -> None:
+def _yandex_status_state(
+    store: TokenStore,
+    paths: AuthPaths,
+    env: dict[str, str],
+) -> dict[str, object]:
+    config = None
+    providers_file = Path(env_value(env, "FP_PROVIDERS_FILE") or "config/providers.json")
+    try:
+        config = load_proxy_config(
+            providers_file,
+            env=env,
+            auth_store=paths.store,
+        )
+    except (ConfigurationError, OSError, UnicodeError):
+        config = None
+    provider = config.provider_map.get("yandex") if config is not None else None
+    store_entry = store.provider("yandex") or {}
+    return yandex_auth_state(
+        env_api_key=env_value(env, "YANDEX_API_KEY"),
+        env_folder_id=env_value(env, "YANDEX_FOLDER_ID"),
+        config_api_key=provider.api_key.get_secret_value() if provider is not None else "",
+        config_folder_id=provider.folder_id if provider is not None else "",
+        store_api_key=store_entry.get("api_key"),
+        store_folder_id=store_entry.get("folder_id"),
+    )
+
+
+def _print_status(
+    store: TokenStore,
+    paths: AuthPaths | None = None,
+    env: dict[str, str] | None = None,
+) -> None:
     print(f"Auth store: {store.path}")
+    resolved_paths = paths or AuthPaths(store=store.path)
+    resolved_env = env if env is not None else auth_env()
     status = store.status()
-    for provider in ("deepseek", "qwen", "glm", "arena"):
-        item = status[provider]
+    for provider in AuthPaths.providers():
+        item = status.get(provider, {})
+        if provider == "yandex":
+            yandex = _yandex_status_state(store, resolved_paths, resolved_env)
+            if yandex["configured"]:
+                print(
+                    f"  {provider:9} : api_key=yes, folder=yes, "
+                    f"source={yandex.get('source') or 'unknown'}"
+                )
+            else:
+                print(
+                    f"  {provider:9} : api_key={'yes' if yandex.get('has_api_key') else 'no'}, "
+                    f"folder={'yes' if yandex.get('has_folder_id') else 'no'}, "
+                    f"source={yandex.get('source') or 'none'}"
+                )
+            continue
         if not item.get("configured"):
             print(f"  {provider:9} : not configured")
             continue
@@ -230,7 +281,20 @@ async def _login_one(
     export_files: bool,
     require_confirmation: bool,
     cdp_url: str | None = None,
+    allow_skip: bool = False,
 ) -> None:
+    if provider in MANUAL_LOGIN_SPECS:
+        if cdp_url:
+            print(f"[{provider}] --cdp-url не применяется: ключ вводится вручную.")
+        await manual_login(
+            provider,
+            paths=paths,
+            store=store,
+            headless=headless,
+            allow_skip=allow_skip,
+        )
+        return
+
     from ..verification.browser import capture_provider
 
     confirm = (lambda: _terminal_confirm(provider)) if require_confirmation else None
@@ -260,9 +324,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-auth",
         description=(
-            "Open a provider login page, capture the web token from the browser, "
-            "and save it to secrets/tokens.json. DeepSeek is consumed natively; "
-            "GLM/Qwen tokens are also exported for their bridge-прокси."
+            "Authorize providers: capture a browser token into secrets/tokens.json, "
+            "or enter a service-account API key manually (Yandex)."
         ),
     )
     parser.add_argument("--store", help="Path to secrets/tokens.json")
@@ -277,8 +340,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    login = sub.add_parser("login", help="Capture a token for one provider")
-    login.add_argument("provider", choices=("deepseek", "qwen", "glm", "arena", "all"))
+    login = sub.add_parser("login", help="Authorize one provider")
+    login.add_argument("provider", choices=(*AuthPaths.providers(), "all"))
     login.add_argument(
         "--headless",
         action="store_true",
@@ -377,11 +440,12 @@ async def _run_login(args: argparse.Namespace, paths: AuthPaths, store: TokenSto
                 export_files=not args.no_export,
                 require_confirmation=not args.no_confirm,
                 cdp_url=args.cdp_url,
+                allow_skip=args.provider == "all",
             )
         except AuthCaptureError as exc:
             failures += 1
             print(f"[{provider}] ERROR: {exc}", file=sys.stderr)
-    _print_status(store)
+    _print_status(store, paths)
     return 1 if failures else 0
 
 
@@ -403,7 +467,7 @@ def _run(args: argparse.Namespace) -> int:
         return _run_profile(args, paths)
 
     if args.command == "status":
-        _print_status(store)
+        _print_status(store, paths)
         return 0
 
     if args.command == "export":

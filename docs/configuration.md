@@ -1,6 +1,7 @@
 # Конфигурация
 
-Все настройки шлюза имеют префикс `FP_`, кроме `GIGA_*`, и читаются из `.env`:
+Все настройки шлюза имеют префикс `FP_`, кроме `GIGA_*` и провайдерских
+`YANDEX_*`, и читаются из `.env`:
 
 | Переменная | По умолчанию | Описание |
 |---|---|---|
@@ -60,6 +61,9 @@
 | `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими Root+Sub CA |
 | `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
 | `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента GigaChat |
+| `YANDEX_API_KEY` | пусто | API-ключ Yandex AI Studio (`Authorization: Api-Key`); альтернатива `freeproxy-auth login yandex`, env важнее token store |
+| `YANDEX_FOLDER_ID` | пусто | folder ID для model URI `gpt://<folder>/<model>` и project-заголовков; альтернатива token store |
+| `YANDEX_BASE_URL` | `https://llm.api.cloud.yandex.net/v1` | base URL Yandex AI Studio; в консоли может быть `ai.api.cloud.yandex.net` |
 | `FP_DEEPSEEK_REPO` | `../FreeDeepseekAPI` | только для `freeproxy-auth export` |
 | `FP_QWEN_REPO` | `../FreeQwenApi` | только для `freeproxy-auth export` |
 | `FP_GLM_REPO` | `../GLM-Free-API` | только для `freeproxy-auth export` |
@@ -94,7 +98,10 @@
 
 Веб-провайдеры (GLM, Qwen, DeepSeek) работают в процессе и не требуют внешних
 upstream-ключей. GigaChat — официальный API, поэтому ему нужны креденшелы
-`GIGA_*` из окружения (см. выше).
+`GIGA_*` из окружения (см. выше). YandexGPT — официальный API Yandex AI Studio:
+включённому провайдеру нужны `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`; env/config
+важнее token store. Поля `auto_enable`, `folder_id`, `model_template` и лимиты
+описаны в [providers.md](providers.md#yandexgpt-yandex-ai-studio).
 
 ## `config/providers.json`
 
@@ -121,10 +128,11 @@ upstream-ключей. GigaChat — официальный API, поэтому �
 }
 ```
 
-`auth_mode`: `bearer`, `x-api-key` или `none`. `auth_required` (по умолчанию
-`true`) не даёт запуститься с пустым ключом; для нативных провайдеров
-используется `false` и `auth_mode: none`. Поле `"native": "glm" | "qwen" |
-"deepseek" | "giga"` включает встроенный провайдер; его `base_url` — только
+`auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Authorization: Api-Key`)
+или `none`. `auth_required` (по умолчанию `true`) не даёт запуститься с пустым
+ключом; для нативных провайдеров используется `false` и `auth_mode: none`.
+Поле `"native": "glm" | "qwen" | "deepseek" | "giga"` включает встроенный
+провайдер; его `base_url` — только
 синтетический хост для внутреннего `StreamingASGITransport`, который отдаёт SSE
 по мере генерации. `timeout_seconds` задаёт read-таймаут запроса;
 `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` относится к сетевым клиентам, а у

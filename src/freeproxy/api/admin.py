@@ -238,12 +238,15 @@ async def cancel_verification(request: Request, session_id: str) -> dict[str, An
 
 
 @router.get("/auth")
-async def admin_auth() -> dict[str, Any]:
+async def admin_auth(request: Request) -> dict[str, Any]:
     paths = await asyncio.to_thread(AuthPaths.from_env)
+    state = request.app.state
     return await asyncio.to_thread(
         admin_ops.auth_status_payload,
         paths,
         store_cls=TokenStore,
+        config=getattr(state, "proxy_config", None),
+        env_values=dict(getattr(state, "yandex_env", {})),
     )
 
 

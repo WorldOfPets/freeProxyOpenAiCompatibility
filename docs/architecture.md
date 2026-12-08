@@ -2,12 +2,13 @@
 
 ## Почему один процесс
 
-Четыре основных upstream-протокола работают внутри одного FastAPI-сервиса:
+Пять основных upstream-протоколов работают внутри одного FastAPI-сервиса:
 
 - GLM: подпись, legacy Aliyun captcha/device-token pool (opt-in), WAF-ошибки, SSE;
 - Qwen: встроенный Playwright-page для WAF-защищённых запросов, SSE;
 - DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim;
-- GigaChat: OAuth-токен, валидация `2xx` и проброс валидных OpenAI JSON/SSE.
+- GigaChat: OAuth-токен, валидация `2xx` и проброс валидных OpenAI JSON/SSE;
+- YandexGPT: официальный OpenAI HTTP, `Api-Key`, model template, JSON/SSE.
 
 Дополнительно в форке есть экспериментальный браузерный провайдер Arena.ai:
 в общих конфигах он выключен (`enabled: false`) и включается только локальным

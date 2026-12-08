@@ -1,7 +1,7 @@
 # FreeProxyAPI
 
-Единый OpenAI-совместимый прокси к веб-чатам GLM, Qwen и DeepSeek и к
-GigaChat. Все провайдеры работают **внутри одного Python-процесса**:
+Единый OpenAI-совместимый прокси к веб-чатам GLM, Qwen и DeepSeek, к
+GigaChat и YandexGPT. Все провайдеры работают **внутри одного Python-процесса**:
 
 - **DeepSeek Web** — PoW через `wasmtime`, сессии и SSE; порт
   [FreeDeepseekAPI](https://github.com/ForgetMeAI/FreeDeepseekAPI);
@@ -15,6 +15,12 @@ GigaChat. Все провайдеры работают **внутри одног
   российским CA bundle; `tools` транслируются в legacy `functions`, поэтому
   tool calling работает через адаптер. Креденшелы задаются в окружении.
   Гайд: [docs/gigachat.md](docs/gigachat.md).
+- **YandexGPT (Yandex AI Studio)** — официальный OpenAI-совместимый HTTP API:
+  `Authorization: Api-Key`, model URI `gpt://<folder>/<model>`,
+  `max_completion_tokens` и tools. Провайдер выключен по умолчанию; после
+  `freeproxy-auth login yandex` (или `login all`) `auto_enable` включает его при
+  старте. Гайд:
+  [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
 Прокси написан на **Python 3.12 / FastAPI / httpx** и управляется через **uv**.
 Он даёт один адрес `http://127.0.0.1:8080/v1`, один клиентский ключ, общий
@@ -36,7 +42,7 @@ GigaChat. Все провайдеры работают **внутри одног
   Vision-части пока не загружаются нативными провайдерами и заменяются на
   `[image]` (см. `docs/native-port.md`).
 - Единый `GET /v1/models` с пространствами имён `glm/...`, `qwen/...`,
-  `deepseek/...`, `giga/...`, `arena/...`.
+  `deepseek/...`, `giga/...`, `yandex/...`, `arena/...`.
 - Алиасы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
   провайдерами до первого байта ответа; `arena-ai` — fallback-цепочка
   Arena → Qwen Max → DeepSeek Chat (ToS/аккаунт risk). Arena выключена по
@@ -54,9 +60,13 @@ GigaChat. Все провайдеры работают **внутри одног
 - Opt-in egress-прокси пул (`FP_PROXY_*`) с fail closed; экспериментальная
   функция, требует ручной проверки:
   [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
-- Браузерная авторизация `freeproxy-auth login deepseek|qwen|glm|arena`,
-  шифрованный `profile export/import` (AES-256-GCM + scrypt) и журнал
-  `secrets/audit.log`.
+- Браузерная авторизация `freeproxy-auth login deepseek|qwen|glm|arena` и
+  ручной `freeproxy-auth login yandex` (API-ключ и folder ID в token store);
+  `login all` включает Yandex, если он настроен. Шифрованный
+  `profile export/import` (AES-256-GCM + scrypt) и журнал `secrets/audit.log`.
+- YandexGPT выключен по умолчанию: `auto_enable` включает его при старте,
+  когда API-ключ и folder ID есть в token store или в `YANDEX_*`; UI
+  playground сразу показывает `yandex/...`.
 - Human-in-the-loop верификация (`freeproxy-verify`): `hybrid`/`async`/`off`,
   `503` с `verification_id`, ручной проход в браузерном профиле, captcha не
   обходится автоматически. Подробно: [docs/verification.md](docs/verification.md).
@@ -185,7 +195,16 @@ opencode
 | `qwen/qwen3.8-max`, `qwen/qwen3.7-plus`, ... | Qwen |
 | `deepseek/deepseek-chat`, `deepseek/deepseek-reasoner`, ... | DeepSeek |
 | `giga/GigaChat-3-Ultra`, `giga/GigaChat-3-Pro`, ... | GigaChat |
+| `yandex/yandexgpt-5.1`, `yandex/aliceai-llm`, ... | YandexGPT (после `freeproxy-auth login yandex` или `YANDEX_*`) |
 | `pollinations/openai-fast` | Pollinations Classic (только при `FP_DEMO_PROVIDER=true`) |
+
+YandexGPT выключен по умолчанию и не входит в алиасы. Основной путь —
+`uv run freeproxy-auth login yandex` (или `login all`): ключ и folder ID
+попадают в token store, а `auto_enable: true` включает провайдера при старте.
+`YANDEX_API_KEY`/`YANDEX_FOLDER_ID` в env — альтернатива с приоритетом над
+store. Без этих credentials `yandex/...` отвечает `404 model_not_found`.
+`config/providers.local.json` нужен только чтобы переопределить поля/лимиты.
+Настройка: [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
 Алиасы из `config/providers.json`:
 
@@ -259,24 +278,28 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Конфигурация
 
-Все настройки шлюза имеют префикс `FP_`, кроме `GIGA_*`, и читаются из `.env`.
-Полная таблица переменных, значения по умолчанию, приоритет источников и
-`config/providers.json`: [docs/configuration.md](docs/configuration.md).
+Все настройки шлюза имеют префикс `FP_`, кроме `GIGA_*` и провайдерских
+`YANDEX_*`, и читаются из `.env`. Полная таблица переменных, значения по
+умолчанию, приоритет источников и `config/providers.json`:
+[docs/configuration.md](docs/configuration.md).
 
 Коротко о приоритете: переменная процесса важнее `.env`; каноническое `GIGA_*`
-важнее псевдонима `FP_GIGA_*`; пустое значение в `.env` означает «не задано», а
-пустое значение в процессе — явное пустое значение. Ключи в JSON задавайте через
-`${ENV_VAR}` или `${ENV_VAR:-default}`.
+важнее псевдонима `FP_GIGA_*`; для Yandex `YANDEX_*` важнее token store; пустое
+значение в `.env` означает «не задано», а пустое значение в процессе — явное
+пустое значение. Ключи в JSON задавайте через `${ENV_VAR}` или
+`${ENV_VAR:-default}`.
 
 Подключение GigaChat (Sber ID, scope, CA Минцифры, `.env`, проверка):
 [docs/gigachat.md](docs/gigachat.md).
+Подключение YandexGPT (ключ, folder ID, model URI, лимиты):
+[docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
 ## Docker
 
 ```bash
 cp .env.example .env
 # отредактируйте .env
-uv run freeproxy-auth login all
+uv run freeproxy-auth login all   # токены/cookies; Yandex — API key + folder ID
 docker compose up --build -d
 docker compose logs -f gateway
 ```
@@ -318,10 +341,12 @@ uv run pytest --cov=freeproxy --cov-report=term-missing
 - Upstream'ы авторизуются вручную; шлюз не открывает браузер и по умолчанию не
   обходит captcha. Исключение — legacy GLM solver `FP_GLM_CAPTCHA_SOLVER=1`
   (неподдерживаемо).
-- GLM, Qwen, DeepSeek и GigaChat могут менять API, лимиты и названия моделей.
-  При поломке проверяйте upstream и `scripts/check_upstreams.py`.
+- GLM, Qwen, DeepSeek, GigaChat и YandexGPT могут менять API, лимиты и названия
+  моделей. При поломке проверяйте upstream и `scripts/check_upstreams.py`.
 - GigaChat — официальный платный API: нужны `GIGA_*` и российский CA bundle;
   квоты и биллинг определяет аккаунт.
+- YandexGPT — официальный платный API: нужны `YANDEX_API_KEY` и
+  `YANDEX_FOLDER_ID`; квоты и биллинг определяет аккаунт Yandex Cloud.
 - Не публикуйте порты в интернет, держите их на loopback. Всегда задавайте
   `FP_API_KEYS`, если шлюз доступен не только с localhost;
   `FP_ALLOW_ANONYMOUS` действует только при пустом списке ключей.
@@ -344,10 +369,11 @@ uv run pytest --cov=freeproxy --cov-report=term-missing
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
 - [docs/opencode-demo-desktop.md](docs/opencode-demo-desktop.md) — демо OpenCode без входа и ключа.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
-- [docs/providers.md](docs/providers.md) — запуск и настройка четырёх upstream'ов.
+- [docs/providers.md](docs/providers.md) — запуск и настройка провайдеров.
 - [docs/research/arena-research.md](docs/research/arena-research.md) — исследование и оценка риска Arena.ai.
 - [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena.
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
+- [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md) — YandexGPT: ключ/folder ID, model URI, `max_completion_tokens`, tools, лимиты.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
 - [docs/ui.md](docs/ui.md) — локальный `/ui`: доступ, сессии/CSRF/CSP, API, SSE, логи.

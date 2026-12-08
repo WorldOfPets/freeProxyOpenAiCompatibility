@@ -78,6 +78,7 @@ def test_registry_enables_verification_for_browser_and_http_web_providers():
     assert flags["deepseek"] is True
     assert flags["arena"] is True
     assert flags["giga"] is False
+    assert flags["yandex"] is False
     assert flags["pollinations"] is False
 
 
@@ -89,6 +90,7 @@ def test_docker_registry_matches_verification_flags():
         "qwen": True,
         "deepseek": True,
         "giga": False,
+        "yandex": False,
         "arena": True,
         "pollinations": False,
     }

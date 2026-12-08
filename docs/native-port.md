@@ -75,8 +75,8 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
 
 ## Текущий статус
 
-- [x] Захват авторизации в браузере для всех четырёх store-провайдеров
-      (GLM, Qwen, DeepSeek, Arena).
+- [x] Захват авторизации в браузере для всех browser store-провайдеров
+      (GLM, Qwen, DeepSeek, Arena); Yandex вводится вручную (`login yandex`).
 - [x] Зависимость `wasmtime` для PoW в DeepSeek.
 - [x] Нативный адаптер DeepSeek (хранилище auth, PoW, создание сессии и
       удаление её после completion, bounded SSE/error bodies, SSE-парсер, шим

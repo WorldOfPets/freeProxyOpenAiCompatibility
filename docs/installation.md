@@ -166,8 +166,10 @@ Verification вручную, отправьте тестовое сообщен�
 нажмите Enter** как подтверждение авторизации. Для Arena нужен ручной проход
 Cloudflare/reCAPTCHA и тестовое сообщение в чате; `login all --headless`
 пропускает Arena, потому что для проверки нужен видимый Chrome. Только после
-этого CLI забирает креденшелы (токен, cookies, заголовки). Подробно:
-[auth.md](auth.md).
+этого CLI забирает креденшелы (токен, cookies, заголовки). YandexGPT
+авторизуется отдельно: `uv run freeproxy-auth login yandex` спрашивает
+API-ключ и folder ID без браузерной сессии; `login all` включает Yandex, если
+он настроен. Подробно: [auth.md](auth.md).
 
 Проверить захват:
 
@@ -189,7 +191,7 @@ CLI откроет обычный Chrome с сохранённым профил�
 [verification.md](verification.md).
 
 Удалить сохранённые креденшелы можно командой
-`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|arena|giga|all>` (см.
+`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|arena|yandex|giga|all>` (см.
 [auth.md](auth.md#7-отзыв-доступа-и-очистка)). Для `all` команда также убирает
 `*.bak-*` профилей/экспортов и `secrets/*.vault` внутри `secrets/`,
 `tokens.json.bak-*`, `.env.bak-*`, staging-каталоги и `FP_AUTH_PASSPHRASE`
