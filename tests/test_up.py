@@ -1535,7 +1535,10 @@ def test_gateway_health_timeout_terminates_spawned_process(
     _serve(monkeypatch, _handler(health=None))
     log = tmp_path / "state" / "gateway.log"
     log.parent.mkdir(parents=True)
-    log.write_text("[error] address already in use\n", encoding="utf-8")
+    log.write_text(
+        f"[error] address already in use\n[debug] old client key {KEY}\n",
+        encoding="utf-8",
+    )
     process = _RecordingProcess()
     _spawn_recording(monkeypatch, process)
 
@@ -1550,6 +1553,8 @@ def test_gateway_health_timeout_terminates_spawned_process(
     error = captured.err
     assert "did not become healthy" in error
     assert "address already in use" in error
+    assert "<redacted>" in error
+    assert KEY not in error
     assert "Traceback" not in captured.out + error
 
 

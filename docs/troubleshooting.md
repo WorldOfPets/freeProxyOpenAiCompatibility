@@ -14,7 +14,8 @@ CA bundle, провайдеры, шлюз), и подскажет команду
 Что именно запущено (шлюз, провайдеры, readiness, лимиты, auth store),
 показывает `uv run freeproxy-status`; добавьте `--json` для скриптов,
 `--no-network` для вывода без обращения к шлюзу и `--strict`, чтобы получить
-exit code `1` при недоступном/неготовом шлюзе. Если `.env` или
+exit code `1` при невалидных Settings или недоступном/неготовом шлюзе. Если
+`.env` или
 `config/providers.json` не читаются (права доступа, не-UTF-8), статус
 покажет ERROR в секциях `settings` / `config` и продолжит остальные
 проверки. `--base-url` принимает только `http(s)://host[:port]` без
@@ -257,10 +258,31 @@ uv run freeproxy
 
 Если `.env` в текущем каталоге отличается от того, с которым запущен старый
 процесс, `GET /v1/models` вернёт `401`. Убедитесь, что `.env` создан заново
-(например, `freeproxy-up`) и не является копией `.env.example` с
-плейсхолдерами; `uv run freeproxy-doctor` покажет WARN про placeholder и
+(например, `freeproxy-up`) и не остался старым файлом с placeholder из прежней
+документации; `uv run freeproxy-doctor` покажет ERROR (exit 1) про placeholder и
 подскажет про чужой/старый шлюз на порту. На Windows порт ищется через
 `Get-NetTCPConnection -LocalPort 8080`.
+
+### `FP_API_KEYS contains a public placeholder`
+
+В старом `.env` осталось публичное значение (`replace-with-...`, `changeme`,
+`your-...`, `sk-your-...` и т.п.) или оно было вставлено из прежней
+документации/примера. `Settings` и шлюз не принимают такие ключи.
+`freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init` делает это
+при первичной настройке, а в recovery-режиме только показывает issue.
+Замените ключи или пересоздайте `.env`:
+
+```bash
+uv run freeproxy-up --force-env
+```
+
+Команда сохранит backup старого `.env` и сгенерирует новые ключи. Если
+placeholder экспортирован в process environment (`export FP_API_KEYS=...`),
+сначала удалите или замените переменную: `--force-env` правит только `.env`.
+`--force-env` также выставляет `FP_ALLOW_ANONYMOUS=false`; для анонимного
+loopback-режима исправьте `.env` вручную. Для анонимного loopback-режима
+оставьте `FP_API_KEYS` пустым и задайте `FP_ALLOW_ANONYMOUS=true`; заглушка
+вместо пустого значения не подходит.
 
 ### `403 admin_forbidden`
 

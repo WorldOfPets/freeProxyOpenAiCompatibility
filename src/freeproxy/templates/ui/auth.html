@@ -48,9 +48,9 @@
       <thead>
         <tr>
           <th scope="col">Провайдер</th>
-          <th scope="col">Длина токена</th>
-          <th scope="col">Cookies</th>
-          <th scope="col">Профиль</th>
+          <th scope="col">Ключ / токен</th>
+          <th scope="col">Cookies / папка</th>
+          <th scope="col">Профиль / источник</th>
           <th scope="col">Команда входа</th>
         </tr>
       </thead>
@@ -72,15 +72,30 @@
             <span class="field__hint">Запустите вход в браузере вручную и проверьте статус.</span>
             {% endif %}
           </td>
-          <td data-label="Длина токена">
+          {% if provider.provider == "yandex" %}
+          <td data-label="Ключ / токен">
+            <span class="muted">API key</span>
+            {% if provider.has_api_key %}<span class="badge badge--ok">есть</span>{% else %}<span class="muted">нет</span>{% endif %}
+          </td>
+          <td data-label="Cookies / папка">
+            <span class="muted">Folder ID</span>
+            {% if provider.has_folder_id %}<span class="badge badge--ok">есть</span>{% else %}<span class="muted">нет</span>{% endif %}
+          </td>
+          <td data-label="Профиль / источник">
+            <span class="muted">Источник</span>
+            {% if provider.source %}<code>{{ provider.source }}</code>{% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          {% else %}
+          <td data-label="Ключ / токен">
             {% if provider.token_length %}<span class="num">{{ provider.token_length }}</span> символов{% else %}<span class="muted">нет данных</span>{% endif %}
           </td>
-          <td data-label="Cookies">
+          <td data-label="Cookies / папка">
             {% if provider.has_cookies %}есть{% else %}<span class="muted">нет</span>{% endif %}
           </td>
-          <td data-label="Профиль">
+          <td data-label="Профиль / источник">
             {% if provider.profile_present %}есть{% else %}<span class="muted">нет</span>{% endif %}
           </td>
+          {% endif %}
           <td data-label="Команда входа">
             <div class="command">
               <code>uv run freeproxy-auth login {{ provider.provider }}</code>

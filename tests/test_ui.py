@@ -17,13 +17,14 @@ from starlette.responses import HTMLResponse
 
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore
+from freeproxy.config import ProxyConfig
 from freeproxy.logging import LogBuffer, LogBufferHandler
 from freeproxy.main import create_app
 from freeproxy.services import admin_ops
 from freeproxy.ui import rendering
 from freeproxy.ui.security import CSP_POLICY, UISessionCapacityError, UISessionStore
 
-from .conftest import gateway, make_config, make_settings
+from .conftest import gateway, make_config, make_provider, make_settings
 
 ADMIN_KEY = "admin-key-0123456789abcdef"
 CLIENT_KEY = "test-key-0123456789abcdef"
@@ -436,6 +437,192 @@ async def test_auth_status_and_export_are_sanitized(
         }
         assert str(tmp_path) not in exported.text
         assert token not in exported.text
+
+
+@pytest.mark.asyncio
+async def test_yandex_auth_page_and_models_are_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+    TokenStore(paths.store).upsert(
+        "yandex",
+        {"api_key": "test-yandex-key", "folder_id": "folder-1"},
+    )
+    base = make_config()
+    yandex = make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        api_key="test-yandex-key",
+        auth_mode="api-key",
+        folder_id="folder-1",
+        model_template="gpt://{folder}/{model}",
+        discover_models=False,
+        rewrite_response_model=True,
+        health_url="https://yandex.test/v1/models",
+    )
+    config = ProxyConfig(providers=[*base.providers, yandex], aliases=base.aliases)
+
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth_page = await client.get("/ui/auth")
+        assert auth_page.status_code == 200
+        assert "API key" in auth_page.text
+        assert "Folder ID" in auth_page.text
+        assert "test-yandex-key" not in auth_page.text
+        assert "folder-1" not in auth_page.text
+
+        auth = (await client.get("/ui/api/auth")).json()
+        yandex_auth = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert yandex_auth["configured"] is True
+        assert yandex_auth["has_api_key"] is True
+        assert yandex_auth["has_folder_id"] is True
+        assert yandex_auth["profile_present"] is False
+        assert yandex_auth["source"] == "store"
+        assert "test-yandex-key" not in json.dumps(auth)
+        assert "folder-1" not in json.dumps(auth)
+
+        models = (await client.get("/ui/api/models")).json()
+        assert "yandex/yandexgpt-5.1" in {item["id"] for item in models["models"]}
+
+
+@pytest.mark.asyncio
+async def test_yandex_auth_env_only_is_visible_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.setenv("YANDEX_API_KEY", "env-yandex-key")
+    monkeypatch.setenv("YANDEX_FOLDER_ID", "env-folder")
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth = (await client.get("/ui/api/auth")).json()
+        yandex_auth = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert yandex_auth["configured"] is True
+        assert yandex_auth["has_api_key"] is True
+        assert yandex_auth["has_folder_id"] is True
+        assert yandex_auth["source"] == "env"
+        serialized = json.dumps(auth)
+        assert "env-yandex-key" not in serialized
+        assert "env-folder" not in serialized
+
+        page = await client.get("/ui/auth")
+        assert page.status_code == 200
+        assert "API key" in page.text
+        assert "Folder ID" in page.text
+        assert "Источник" in page.text
+        assert "<code>env</code>" in page.text
+        assert "env-yandex-key" not in page.text
+        assert "env-folder" not in page.text
+
+
+@pytest.mark.asyncio
+async def test_yandex_auth_from_dotenv_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "YANDEX_API_KEY=dotenv-yandex-key\nYANDEX_FOLDER_ID=dotenv-folder\n",
+        encoding="utf-8",
+    )
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+
+    async with gateway(
+        make_settings(admin_api_key=""),
+        make_config(),
+        handler,
+        yandex_env=None,
+    ) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth = (await client.get("/ui/api/auth")).json()
+        ui_yandex = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert ui_yandex["configured"] is True
+        assert ui_yandex["source"] == "env"
+
+        admin = await client.get("/admin/auth")
+        assert admin.status_code == 200
+        admin_yandex = admin.json()["providers"]["yandex"]
+        assert admin_yandex["configured"] is True
+        assert admin_yandex["source"] == "env"
+
+        for response in (auth, admin.json()):
+            serialized = json.dumps(response)
+            assert "dotenv-yandex-key" not in serialized
+            assert "dotenv-folder" not in serialized
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+    base = make_config()
+    yandex = make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        api_key="config-yandex-key",
+        auth_mode="api-key",
+        folder_id="config-folder",
+        model_template="gpt://{folder}/{model}",
+        discover_models=False,
+        rewrite_response_model=True,
+        health_url="https://yandex.test/v1/models",
+    )
+    config = ProxyConfig(providers=[*base.providers, yandex], aliases=base.aliases)
+
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth = (await client.get("/ui/api/auth")).json()
+        yandex_auth = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert yandex_auth["configured"] is True
+        assert yandex_auth["source"] == "config"
+        serialized = json.dumps(auth)
+        assert "config-yandex-key" not in serialized
+        assert "config-folder" not in serialized
 
 
 @pytest.mark.asyncio

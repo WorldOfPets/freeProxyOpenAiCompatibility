@@ -9,7 +9,12 @@ Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`. Локальный HTML-ин
 ## Авторизация
 
 Клиент передаёт один из ключей `FP_API_KEYS` (каждый ключ — минимум 16
-символов):
+символов). Публичные placeholder-значения запрещены: ключ не должен
+начинаться (без учёта регистра) с `replace-with`, `replace_with`, `replaceme`,
+`changeme`, `change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-` или
+`sk-placeholder-`. Проверка префиксная: например, `sk-your-...` отклоняется, а
+`sk-live-...` проходит. `FP_ADMIN_API_KEY`, если задан, подчиняется тем же
+правилам:
 
 ```http
 Authorization: Bearer <key>
