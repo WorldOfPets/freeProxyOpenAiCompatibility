@@ -175,7 +175,11 @@ uv run freeproxy-auth status
 Должно получиться: `ok, token=... chars`. Если `not configured` — повторите
 вход. Путь может быть `secrets/tokens.json` или `secrets\tokens.json`.
 
-![Статус провайдеров: «настроен» = токен сохранён; cookies могут быть пустыми](images/getting-started/provider-status.png)
+![Статус провайдеров: «настроен» = сохранены нужные креды (у DeepSeek/Qwen/GLM токен, у Arena cookies); пустые cookies у токен-провайдеров — норма.](images/getting-started/provider-status.png)
+
+В новом интерфейсе пять строк: Yandex необязателен, для этой инструкции
+достаточно deepseek/qwen/glm/arena; бейдж «настроен» означает, что сохранены
+нужные креды: токен или cookies.
 
 ### 9. Запустите шлюз
 
@@ -339,7 +343,11 @@ uv run freeproxy-auth status
 Должно получиться: `ok, token=... chars`. Если `not configured` — повторите
 вход.
 
-![Статус провайдеров: «настроен» = токен сохранён; cookies могут быть пустыми](images/getting-started/provider-status.png)
+![Статус провайдеров: «настроен» = сохранены нужные креды (у DeepSeek/Qwen/GLM токен, у Arena cookies); пустые cookies у токен-провайдеров — норма.](images/getting-started/provider-status.png)
+
+В новом интерфейсе пять строк: Yandex необязателен, для этой инструкции
+достаточно deepseek/qwen/glm/arena; бейдж «настроен» означает, что сохранены
+нужные креды: токен или cookies.
 
 ### 9. Запустите шлюз
 
