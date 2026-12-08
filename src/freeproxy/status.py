@@ -33,6 +33,7 @@ from .config import (
     load_proxy_config,
     resolve_auth_store_path_layers,
     resolve_giga_env,
+    validation_errors,
 )
 from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_urls
 
@@ -84,7 +85,8 @@ def _load_settings(env_file: Path | None) -> tuple[Settings | None, str | None]:
     try:
         settings = Settings(_env_file=str(env_file) if env_file is not None else None)
     except ValidationError as exc:
-        first = exc.errors()[0] if exc.errors() else {}
+        errors = validation_errors(exc)
+        first = errors[0] if errors else {}
         location = ".".join(str(part) for part in first.get("loc", ())) or "settings"
         message = str(first.get("msg", "invalid value"))
         return None, f"{location}: {message}"
@@ -888,6 +890,8 @@ def render(data: dict[str, Any], *, color: bool = False) -> str:
 
 
 def _strict_failure(data: dict[str, Any]) -> bool:
+    if data["settings"].get("error"):
+        return True
     gateway = data["gateway"]
     if gateway["checked"] and (not gateway["up"] or gateway["ready"] is not True):
         return True

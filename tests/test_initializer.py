@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from unittest import mock
@@ -115,16 +116,23 @@ def _ok_report() -> CheckReport:
     )
 
 
-def _patch_happy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, first_run: bool) -> None:
+def _patch_happy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    first_run: bool,
+    patch_preflight: bool = True,
+) -> None:
     """Patch the wizard's network/agent boundaries for a deterministic run."""
     state = _first_run_state(tmp_path) if first_run else _existing_state(tmp_path)
-    monkeypatch.setattr(
-        wizard,
-        "run_preflight",
-        lambda cwd=None, include_network=True, **kwargs: PreflightReport(
-            [Finding(OK, "python", "Python 3.12")]
-        ),
-    )
+    if patch_preflight:
+        monkeypatch.setattr(
+            wizard,
+            "run_preflight",
+            lambda cwd=None, include_network=True, **kwargs: PreflightReport(
+                [Finding(OK, "python", "Python 3.12")]
+            ),
+        )
     monkeypatch.setattr(
         recovery,
         "detect_installation",
@@ -257,6 +265,19 @@ def test_inspect_env_ignores_placeholder_key(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("FP_API_KEYS=replace-with-a-long-random-key\n", encoding="utf-8")
     raw = {"FP_API_KEYS": "replace-with-a-long-random-key"}
     assert envfile.inspect_env(tmp_path, raw).has_client_key is False
+
+
+def test_inspect_env_marks_placeholder_admin(tmp_path: Path) -> None:
+    state = envfile.inspect_env(
+        tmp_path,
+        {
+            "FP_API_KEYS": "a" * 40,
+            "FP_ADMIN_API_KEY": "replace-with-a-long-random-admin-key",
+        },
+    )
+    assert state.has_admin_key is False
+    assert state.admin_key_placeholder is True
+    assert "публичная заглушка" in state.summary()
 
 
 def test_inspect_env_detects_real_key_and_giga(tmp_path: Path) -> None:
@@ -1035,6 +1056,30 @@ def test_detect_installation_summarises(tmp_path: Path, monkeypatch: pytest.Monk
     assert "deepseek" in lines
 
 
+def test_detect_installation_reports_placeholder_admin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text(
+        "FP_API_KEYS=" + "a" * 40 + "\nFP_ADMIN_API_KEY=replace-with-a-long-random-admin-key\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        recovery, "configured_providers", lambda cwd, raw, env_file=None: ["deepseek"]
+    )
+    monkeypatch.setattr(recovery, "client_choices", lambda: [])
+    state = recovery.detect_installation(
+        tmp_path,
+        {
+            "FP_API_KEYS": "a" * 40,
+            "FP_ADMIN_API_KEY": "replace-with-a-long-random-admin-key",
+        },
+        include_network=False,
+    )
+    assert state.env.admin_key_placeholder is True
+    assert any("FP_ADMIN_API_KEY" in issue and "заглушк" in issue for issue in state.issues)
+    assert "публичная заглушка" in "\n".join(state.summary_lines())
+
+
 def test_detect_installation_empty_env_file_keeps_sources_separate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1186,6 +1231,25 @@ def test_first_time_skips_providers_when_noninteractive(
     assert "вход в браузере пропущен" in stream.getvalue()
 
 
+def test_repairable_placeholder_uses_structural_marker() -> None:
+    assert wizard._is_repairable_placeholder(
+        Finding(
+            ERROR,
+            "settings",
+            "Settings validation failed: FP_API_KEYS contains a public placeholder",
+            repairable=True,
+        )
+    )
+    # Message text alone is not a contract; unrelated settings errors must
+    # stay blocking even if their text happens to mention placeholder.
+    assert not wizard._is_repairable_placeholder(
+        Finding(ERROR, "settings", "Settings validation failed: public placeholder typo")
+    )
+    assert not wizard._is_repairable_placeholder(
+        Finding(ERROR, "settings", "Settings validation failed: invalid port")
+    )
+
+
 def test_first_time_repairs_placeholder_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1201,6 +1265,7 @@ def test_first_time_repairs_placeholder_env(
                     "client-auth",
                     "Client API key #1 is a public placeholder; anyone who knows it "
                     "can authenticate.",
+                    repairable=True,
                 ),
             ]
         ),
@@ -1221,6 +1286,98 @@ def test_first_time_repairs_placeholder_env(
     assert "ключи в существующем .env исправлены" in output
     if os.name == "posix":
         assert (env_file.stat().st_mode & 0o777) == 0o600
+
+
+def test_first_time_real_preflight_repairs_placeholder_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A real doctor/preflight settings ERROR must not block stage 2."""
+    _patch_happy(monkeypatch, tmp_path, first_run=True, patch_preflight=False)
+    (tmp_path / "config").mkdir()
+    shutil.copyfile(
+        Path(__file__).resolve().parents[1] / "config" / "providers.json",
+        tmp_path / "config" / "providers.json",
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\n"
+        "FP_PORT=18089\n"
+        "FP_API_KEYS=replace-with-a-long-random-key-0123456789\n"
+        "FP_ADMIN_API_KEY=replace-with-a-long-random-admin-key-0123456789\n",
+        encoding="utf-8",
+    )
+
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+
+    assert wiz.run() == 0
+    content = env_file.read_text(encoding="utf-8")
+    assert "replace-with" not in content
+    assert "replace-with-a-long-random-admin-key" not in content
+    assert list(tmp_path.glob(".env.bak-*"))
+    output = stream.getvalue()
+    assert "будет заменён на этапе 2" in output
+    assert "ключи в существующем .env исправлены" in output
+
+
+@pytest.mark.parametrize("source", ["missing", "example"])
+def test_first_time_real_preflight_creates_client_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: str,
+) -> None:
+    """Missing/empty .env must reach stage 2 and get a generated key."""
+    _patch_happy(monkeypatch, tmp_path, first_run=True, patch_preflight=False)
+    monkeypatch.setenv("FP_PORT", "18089")
+    (tmp_path / "config").mkdir()
+    shutil.copyfile(
+        Path(__file__).resolve().parents[1] / "config" / "providers.json",
+        tmp_path / "config" / "providers.json",
+    )
+    if source == "example":
+        shutil.copyfile(Path(__file__).resolve().parents[1] / ".env.example", tmp_path / ".env")
+    else:
+        assert not (tmp_path / ".env").exists()
+
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+
+    assert wiz.run() == 0
+    env_file = tmp_path / ".env"
+    assert env_file.is_file()
+    values = read_dotenv(tmp_path)
+    client_key = values.get("FP_API_KEYS", "")
+    assert len(client_key) >= 16
+    assert not client_key.startswith("replace-with")
+    assert not client_key.startswith("sk-your-")
+    if source == "missing":
+        assert not list(tmp_path.glob(".env.bak-*"))
+    else:
+        assert list(tmp_path.glob(".env.bak-*"))
+
+
+def test_first_time_blocks_placeholder_in_process_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\nFP_API_KEYS=" + "real-client-key-0123456789" + "\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    monkeypatch.setenv("FP_API_KEYS", "replace-with-a-long-random-key-0123456789")
+
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+
+    assert wiz.run() == 1
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = stream.getvalue()
+    assert "process environment" in output
+    assert "unset" in output.lower()
+    assert "replace-with" not in output
 
 
 def test_first_time_eof_in_the_middle_cancels(

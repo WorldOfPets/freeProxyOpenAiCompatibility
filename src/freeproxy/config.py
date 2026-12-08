@@ -91,6 +91,9 @@ PLACEHOLDER_PREFIXES = (
     "your-",
     "your_",
     "<",
+    "sk-your-",
+    "sk-test-",
+    "sk-placeholder-",
 )
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -152,6 +155,16 @@ def is_placeholder_key(value: str) -> bool:
     """True for public example values such as ``replace-with-...``."""
     lowered = value.strip().lower()
     return any(lowered.startswith(prefix) for prefix in PLACEHOLDER_PREFIXES)
+
+
+def validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
+    """Return pydantic errors without the parsed input mapping.
+
+    ``ValidationError.errors()`` includes the input by default, which can echo
+    API keys and other secrets into diagnostics. Every CLI/doctor formatter must
+    use this helper instead of calling ``errors()`` directly.
+    """
+    return exc.errors(include_input=False)
 
 
 def is_loopback_host(value: str) -> bool:
@@ -471,6 +484,9 @@ class Settings(BaseSettings):
         extra="ignore",
         case_sensitive=False,
         populate_by_name=True,
+        # ValidationError otherwise includes the parsed input mapping, which
+        # can echo FP_API_KEYS / FP_ADMIN_API_KEY into logs and CLI errors.
+        hide_input_in_errors=True,
     )
 
     @classmethod
@@ -789,6 +805,21 @@ class Settings(BaseSettings):
                 "loopback-only test instance. Provider tokens are configured separately "
                 "with `uv run freeproxy-auth login ...`."
             )
+        placeholder_keys = [key for key in self.api_key_list if is_placeholder_key(key)]
+        if placeholder_keys:
+            # Do not echo the value: a copied .env.example placeholder is
+            # public, but real keys in a mixed list are not.
+            raise ValueError(
+                "FP_API_KEYS contains a public placeholder; remove it from .env "
+                "and the process environment, or run "
+                "`uv run freeproxy-up --force-env`"
+            )
+        if self.admin_key and is_placeholder_key(self.admin_key):
+            raise ValueError(
+                "FP_ADMIN_API_KEY is a public placeholder; remove it from .env "
+                "and the process environment, or run "
+                "`uv run freeproxy-up --force-env`"
+            )
         short_keys = [key for key in self.api_key_list if len(key) < 16]
         if short_keys:
             raise ValueError("client API keys must be at least 16 characters")
@@ -1002,7 +1033,7 @@ def load_proxy_config(
         config = ProxyConfig.model_validate(data)
     except ValidationError as exc:
         details = []
-        for error in exc.errors()[:5]:
+        for error in validation_errors(exc)[:5]:
             location = ".".join(str(part) for part in error["loc"])
             details.append(f"{location}: {error['msg']}")
         raise ConfigurationError(

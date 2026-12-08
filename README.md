@@ -512,10 +512,24 @@ uv run freeproxy-init --check
 uv run freeproxy-init --check --chat
 ```
 
-Публичный ключ-заглушка (`replace-with-...`) считается отсутствующим: `--check`
-завершается с кодом `1`, `freeproxy-init` и `freeproxy-up` заменяют его с бэкапом
-до запуска шлюза, а если `FP_HOST` указывает не на loopback, доктор считает
-публичный ключ блокирующей ошибкой.
+Публичный ключ-заглушка (`replace-with-...`, `sk-your-...` и т.п.) считается
+отсутствующим: `--check` завершается с кодом `1`, первичная настройка
+`freeproxy-init` и `freeproxy-up` заменяют его с бэкапом до запуска шлюза.
+В recovery-режиме уже установленного окружения `freeproxy-init` только
+показывает issue; `.env` исправляет `freeproxy-up --force-env`. Доктор считает
+публичный ключ блокирующей ошибкой (в том числе при `FP_ALLOW_ANONYMOUS=true`,
+потому что шлюз не стартует).
+
+`Settings` и сам шлюз тоже отвергают такой ключ при загрузке: в ошибке будет
+`FP_API_KEYS contains a public placeholder` без значения ключа. Заглушка может
+остаться в старом `.env` или быть вставлена из прежней документации/примера —
+исправьте `.env` вручную или выполните `uv run freeproxy-up --force-env` (новые
+ключи, backup старого файла). Если значение экспортировано в process environment,
+`--force-env` не поможет, пока переменная не удалена или не заменена.
+`--force-env` также выставляет `FP_ALLOW_ANONYMOUS=false`: для анонимного
+loopback-режима это смена режима, поэтому такой `.env` лучше исправить вручную.
+Для явного анонимного loopback-режима `FP_API_KEYS` должен быть пустым, а не
+содержать заглушку.
 
 Перед тем как что-то менять, также можно запустить read-only диагностику:
 
@@ -549,10 +563,11 @@ Playwright/Chromium, `config/providers.json`, egress-пул (`FP_PROXY_MODE` /
 uv run freeproxy-status            # человекочитаемый отчёт
 uv run freeproxy-status --json     # машиночитаемый вывод
 uv run freeproxy-status --no-network
-uv run freeproxy-status --strict   # exit 1, если шлюз down/not ready
+uv run freeproxy-status --strict   # exit 1 при settings error или down/not ready
 ```
 
-`--strict` также возвращает `1`, если не включён ни один провайдер. Без
+`--strict` также возвращает `1`, если не загрузились `Settings` или не включён
+ни один провайдер. Без
 `--strict` exit code всегда `0`. Вывод содержит только длины токенов,
 флаги SET/MISSING, пути и HTTP-статусы, без значений секретов. Адрес можно
 переопределить через `--base-url http://host:port`; credentials, путь,

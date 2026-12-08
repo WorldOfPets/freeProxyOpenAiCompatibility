@@ -41,6 +41,7 @@ from .config import (
     parse_env_bool,
     resolve_auth_store_path_layers,
     resolve_giga_env,
+    validation_errors,
 )
 from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_urls
 
@@ -158,6 +159,8 @@ class Finding:
     check: str
     message: str
     hint: str | None = None
+    # Structural marker for findings the first-run wizard repairs in stage 2.
+    repairable: bool = False
 
 
 @dataclass
@@ -486,14 +489,18 @@ def _bind_findings(raw: dict[str, str]) -> tuple[str, int, bool, list[Finding]]:
     return host, port, valid, findings
 
 
-def _validation_summary(exc: ValidationError) -> str:
+def _format_validation_errors(errors: Sequence[Mapping[str, Any]]) -> str:
     parts: list[str] = []
-    for error in exc.errors()[:5]:
+    for error in errors[:5]:
         location = ".".join(str(part) for part in error.get("loc", ())) or "settings"
         # Keep the full actionable hint (field name + fix); only cap runaway text.
         message = _clip(error.get("msg", "invalid value"), 600)
         parts.append(f"{location}: {message}")
     return _clip("; ".join(parts), 1500)
+
+
+def _validation_summary(exc: ValidationError) -> str:
+    return _format_validation_errors(validation_errors(exc))
 
 
 def _load_settings(
@@ -502,12 +509,29 @@ def _load_settings(
     try:
         settings = Settings(_env_file=str(env_file) if env_file is not None else None)
     except ValidationError as exc:
+        errors = validation_errors(exc)
+        non_placeholder = [
+            error
+            for error in errors
+            if "public placeholder" not in str(error.get("msg", "")).lower()
+        ]
+        if not non_placeholder:
+            # The client-auth section reports placeholder keys with a more
+            # specific hint and already covers the admin key; do not duplicate
+            # the same ERROR twice.
+            return None, []
+        summary = _format_validation_errors(non_placeholder)
+        # The first-run wizard creates .env with a generated key in stage 2, so
+        # the empty-authentication error is repairable there. Other settings
+        # errors (bad port/host, proxy config, ...) stay blocking.
+        repairable = "Client authentication is not configured" in summary
         return None, [
             Finding(
                 ERROR,
                 "settings",
-                f"Settings validation failed: {_validation_summary(exc)}",
+                f"Settings validation failed: {summary}",
                 "Fix the listed FP_* fields in .env, then rerun freeproxy-doctor.",
+                repairable=repairable,
             )
         ]
     except (OSError, UnicodeError) as exc:
@@ -585,11 +609,14 @@ def _client_auth_findings(
                 if anonymous:
                     findings.append(
                         Finding(
-                            WARN,
+                            ERROR,
                             "client-auth",
-                            f"Client API key #{index} is a public placeholder, but "
-                            "anonymous access is enabled anyway.",
-                            "Replace it with a generated random key and restart freeproxy.",
+                            f"Client API key #{index} is a public placeholder; the "
+                            "gateway will refuse to start even with anonymous access.",
+                            "Remove the placeholder from FP_API_KEYS (leave it empty "
+                            "for anonymous loopback mode) or run "
+                            "`uv run freeproxy-up --force-env`.",
+                            repairable=True,
                         )
                     )
                 elif remote_bind:
@@ -601,6 +628,7 @@ def _client_auth_findings(
                             f"FP_HOST={host} exposes the gateway beyond loopback.",
                             "Replace it with a generated random key and restart freeproxy; "
                             "never publish a placeholder as the client key.",
+                            repairable=True,
                         )
                     )
                 else:
@@ -611,7 +639,8 @@ def _client_auth_findings(
                             f"Client API key #{index} is a public placeholder; anyone who "
                             "knows it can authenticate.",
                             "Replace it with a generated random key and restart freeproxy; "
-                            "run `uv run freeproxy-up` to replace it automatically.",
+                            "run `uv run freeproxy-up --force-env` to replace it automatically.",
+                            repairable=True,
                         )
                     )
             if len(key) < 16:
@@ -652,6 +681,17 @@ def _client_auth_findings(
                 "client-auth",
                 "FP_ADMIN_API_KEY is not set; /admin/* is available from loopback only.",
                 "Set a separate FP_ADMIN_API_KEY (at least 16 chars) to protect admin routes.",
+            )
+        )
+    elif is_placeholder_key(admin_key):
+        findings.append(
+            Finding(
+                ERROR,
+                "client-auth",
+                "FP_ADMIN_API_KEY is a public placeholder; the gateway will refuse to start.",
+                "Replace it with a generated random key and restart freeproxy; "
+                "run `uv run freeproxy-up --force-env` to replace it automatically.",
+                repairable=True,
             )
         )
     else:
@@ -1620,7 +1660,10 @@ def summarize(findings: Sequence[Finding]) -> dict[str, int]:
 
 def payload(findings: Sequence[Finding]) -> dict[str, Any]:
     return {
-        "findings": [asdict(item) for item in findings],
+        "findings": [
+            {key: value for key, value in asdict(item).items() if key != "repairable"}
+            for item in findings
+        ],
         "summary": summarize(findings),
     }
 

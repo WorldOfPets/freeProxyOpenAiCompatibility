@@ -24,7 +24,14 @@ from .api.body_limit import BodyLimitMiddleware, connection_close_headers
 from .auth.paths import AuthPaths
 from .auth_throttle import AuthThrottle
 from .cli_io import make_output_robust
-from .config import ProviderConfig, ProxyConfig, Settings, is_loopback_host, load_proxy_config
+from .config import (
+    ProviderConfig,
+    ProxyConfig,
+    Settings,
+    is_loopback_host,
+    load_proxy_config,
+    validation_errors,
+)
 from .egress import EgressProxyMode, ProxyPool
 from .errors import ConfigurationError, ProxyError, VerificationRequired
 from .logging import configure_logging
@@ -750,7 +757,7 @@ def _validation_error_summary(exc: ValidationError) -> str:
     print configuration values.
     """
     parts: list[str] = []
-    for error in exc.errors():
+    for error in validation_errors(exc):
         location = ".".join(str(part) for part in error.get("loc", ())) or "settings"
         message = " ".join(str(error.get("msg", "invalid value")).split()) or "invalid value"
         parts.append(f"{location}: {message}")
