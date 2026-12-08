@@ -1241,10 +1241,12 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
                 # proxy unhealthy is safe; replaying the request is not.
                 self._pool.mark_failure(state.index, _safe_reason(exc))
                 raise
-            if response.status_code == 407:
-                # An HTTP proxy rejected its credentials. This is a proxy
+            if response.status_code == 407 and state.endpoint.is_http:
+                # An HTTP(S) proxy rejected its credentials. This is a proxy
                 # failure, not an upstream response: close it and fail over
-                # when the body can be sent again.
+                # when the body can be sent again. A 407 that arrives through a
+                # SOCKS5 tunnel is the upstream's own response: return it and
+                # do not punish the SOCKS endpoint.
                 await response.aclose()
                 self._pool.mark_failure(state.index, "HTTP 407")
                 if not replayable:

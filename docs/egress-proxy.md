@@ -168,6 +168,11 @@ end-to-end проверку с реальной инфраструктурой. 
   SOCKS5-прокси. Отдельно убедитесь, что `egress_browser=true` с socks-only
   пулом не стартует (нужен HTTP(S) endpoint), а mixed pool отдаёт browser
   HTTP(S)-endpoint.
+- [ ] **HTTPS upstream через SOCKS + TLS verify.** Автотесты покрывают
+  HTTP-over-SOCKS и auth/407/failover, но не поднимают локальный HTTPS
+  upstream с CA. Вручную проверьте `https://` upstream через SOCKS5 с обычной
+  проверкой TLS и с `FP_GIGA_CA_BUNDLE`/кастомным CA, где применимо: неверный
+  CA должен отвергаться, `verify` не должен отключаться ради SOCKS.
 - [ ] **Админка и CLI.** `/admin/status`, `/admin/providers`,
   `freeproxy-status` и `freeproxy-doctor` не показывают credentials.
 - [ ] **Никаких публичных/бесплатных прокси.** Реальные токены и cookies
@@ -532,9 +537,10 @@ Arena catalog HTTP с allowlist (только `FP_PROXY_MODE=all`):
 - Если в регионе нет здорового прокси, запрос завершается fail closed:
   `EgressProxyUnavailable` (у клиента обычно `503 provider_unavailable`).
   Кросс-регионального fallback и direct-fallback нет.
-- Sticky selection привязан к `(provider_id, region)`: HTTP-транспорт и
-  browser Qwen/Arena одного провайдера с одним регионом используют один и тот
-  же endpoint. Отдельного browser-пула или отдельного sticky для browser нет.
+- Sticky selection привязан к `(provider_id, region, browser_only)`. HTTP и
+  browser используют один `ProxyPool`, но отдельный sticky scope: browser
+  выбирает только HTTP(S), HTTP-транспорт может закрепиться за SOCKS5. В
+  mixed-пуле они могут использовать разные endpoints/IP.
 - Health-check не region-aware: проверяются все endpoints пула с общим
   `FP_PROXY_HEALTH_URL` и периодом. Наличие региона не исключает endpoint из
   проверок и не создаёт отдельный health URL.
@@ -694,9 +700,10 @@ SOCKS5:
   только полностью прочитанное тело ответа и успешный active health probe.
 - После cooldown endpoint снова доступен для пробной попытки. Если она
   успешна — здоровье восстанавливается; если нет — снова cooldown.
-- Выбор **sticky per provider**: провайдер по возможности ходит через тот же
-  endpoint. Если endpoint начал сбоить, выбирается следующий здоровый; в
-  пределах одного запроса уже опробованные endpoint'ы исключаются.
+- Выбор **sticky per `(provider_id, region, browser_only)`**: провайдер по
+  возможности ходит через тот же endpoint. Если endpoint начал сбоить,
+  выбирается следующий здоровый; в пределах одного запроса уже опробованные
+  endpoint'ы исключаются.
 - `FP_PROXY_MAX_ATTEMPTS` ограничивает число попыток на запрос. Повтор возможен
   только для replayable тела (обычный JSON chat); потоковое тело не
   переотправляется.
@@ -841,8 +848,9 @@ credentials не выводятся; хосты allowlist и region-метки �
   fail closed, а не к автоматическому выбору «правильного» региона.
 - Один endpoint имеет не более одного региона; провайдер выбирает ровно один
   регион. Кросс-регионального fallback нет, endpoints без региона недоступны
-  region-bound провайдеру. Отдельного region-scope для HTTP и browser пока нет:
-  оба используют одну метку и один sticky endpoint.
+  region-bound провайдеру. HTTP и browser используют одну регион-метку, но
+  sticky scope включает `browser_only`, поэтому в mixed-пуле endpoint может
+  отличаться.
 - Playwright проксирует весь browser context; отдельный прокси на запрос
   невозможен. Внутри одного браузерного запроса failover нет. Без
   `egress_browser: true` браузер Qwen/Arena всегда стартует с

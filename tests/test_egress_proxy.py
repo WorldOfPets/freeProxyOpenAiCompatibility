@@ -2275,3 +2275,122 @@ async def test_socks_transport_uses_fake_factory_and_region_allowlist() -> None:
     assert response.status_code == 200
     assert fake.calls == 1
     assert pool.snapshot()[0]["scheme"] == "socks5"
+
+
+async def test_socks_upstream_407_is_not_treated_as_proxy_auth() -> None:
+    stream = TrackingBodyStream()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(407, stream=stream, request=request)
+
+    fake = FakeTransport(handler)
+    pool = _pool(
+        "socks5://socks.example:1080",
+        transport_factory=lambda endpoint, verify: fake,
+        failure_threshold=1,
+    )
+    transport = pool.transport("provider")
+    assert isinstance(transport, ProxyPoolTransport)
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://upstream.test/v1/chat")
+    )
+
+    assert response.status_code == 407
+    assert stream.closed == 0
+    assert fake.calls == 1
+    snapshot = pool.snapshot()[0]
+    assert snapshot["failures"] == 0
+    assert snapshot["healthy"] is not False
+    assert snapshot["cooldown_remaining"] == 0.0
+    assert snapshot["last_error"] is None
+
+    await response.aclose()
+    assert stream.closed == 1
+
+
+async def test_http_proxy_407_is_still_a_proxy_failure() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(407, request=request)
+
+    fake = FakeTransport(handler)
+    pool = _pool(
+        "http://proxy.example:8080",
+        transport_factory=lambda endpoint, verify: fake,
+        failure_threshold=1,
+        max_attempts=1,
+    )
+    transport = pool.transport("provider")
+    assert isinstance(transport, ProxyPoolTransport)
+
+    with pytest.raises(EgressProxyUnavailable):
+        await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    snapshot = pool.snapshot()[0]
+    assert snapshot["failures"] == 1
+    assert snapshot["healthy"] is False
+    assert snapshot["last_error"] == "HTTP 407"
+
+
+async def test_health_probe_import_error_marks_endpoint_unhealthy() -> None:
+    async def failing_probe(endpoint: ProxyEndpoint) -> float:
+        raise ImportError("socksio is not installed")
+
+    pool = _pool(
+        "socks5://socks.example:1080",
+        health_probe=failing_probe,
+        failure_threshold=1,
+    )
+
+    await pool.check_all()
+
+    snapshot = pool.snapshot()[0]
+    assert snapshot["failures"] == 1
+    assert snapshot["healthy"] is False
+    assert snapshot["last_error"] == "ImportError"
+
+
+async def test_transport_import_error_fails_over_to_http_endpoint() -> None:
+    fake = FakeTransport(_ok_handler)
+
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+        if endpoint.scheme in {"socks5", "socks5h"}:
+            raise ImportError("socksio is not installed")
+        return fake
+
+    pool = _pool(
+        "socks5://socks.example:1080,http://http.example:8080",
+        transport_factory=factory,
+        failure_threshold=1,
+    )
+    transport = pool.transport("provider")
+    assert isinstance(transport, ProxyPoolTransport)
+
+    response = await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    assert response.status_code == 200
+    assert fake.calls == 1
+    snapshot = pool.snapshot()
+    assert snapshot[0]["failures"] == 1
+    assert snapshot[0]["last_error"] == "ImportError"
+    assert snapshot[1]["failures"] == 0
+    assert snapshot[1]["healthy"] is True
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "socks5h://user:pa@ss@proxy.example:1080 failed",
+        "socks5h://user:p%40ss@proxy.example:1080 failed",
+        ("socks5h://u1:pa@ss@a.example:1080 failed; socks5://u2:p%40ss@b.example:1080 failed"),
+    ],
+)
+def test_mark_failure_redacts_socks_userinfo(reason: str) -> None:
+    pool = _pool("socks5://proxy.example:1080")
+
+    pool.mark_failure(0, reason)
+
+    last_error = pool.snapshot()[0]["last_error"] or ""
+    for secret in ("pa@ss", "p%40ss", "u1", "u2", "user"):
+        assert secret not in last_error
+    assert last_error.count("[redacted]@") >= 1
