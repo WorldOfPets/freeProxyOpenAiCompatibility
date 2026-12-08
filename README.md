@@ -563,10 +563,11 @@ Playwright/Chromium, `config/providers.json`, egress-пул (`FP_PROXY_MODE` /
 uv run freeproxy-status            # человекочитаемый отчёт
 uv run freeproxy-status --json     # машиночитаемый вывод
 uv run freeproxy-status --no-network
-uv run freeproxy-status --strict   # exit 1, если шлюз down/not ready
+uv run freeproxy-status --strict   # exit 1 при settings error или down/not ready
 ```
 
-`--strict` также возвращает `1`, если не включён ни один провайдер. Без
+`--strict` также возвращает `1`, если не загрузились `Settings` или не включён
+ни один провайдер. Без
 `--strict` exit code всегда `0`. Вывод содержит только длины токенов,
 флаги SET/MISSING, пути и HTTP-статусы, без значений секретов. Адрес можно
 переопределить через `--base-url http://host:port`; credentials, путь,

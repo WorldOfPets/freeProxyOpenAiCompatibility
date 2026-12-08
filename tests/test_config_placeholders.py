@@ -141,6 +141,7 @@ def test_force_env_dry_run_with_placeholder_shows_plan_without_writing(
     assert not list(tmp_path.glob(".env.bak-*"))
     output = capsys.readouterr().out
     assert "would-overwrite" in output
+    assert "FP_ALLOW_ANONYMOUS=false" in output
     assert "No changes were made." in output
     assert "replace-with" not in output
     assert "changeme" not in output

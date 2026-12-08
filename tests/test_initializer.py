@@ -116,16 +116,23 @@ def _ok_report() -> CheckReport:
     )
 
 
-def _patch_happy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, first_run: bool) -> None:
+def _patch_happy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    first_run: bool,
+    patch_preflight: bool = True,
+) -> None:
     """Patch the wizard's network/agent boundaries for a deterministic run."""
     state = _first_run_state(tmp_path) if first_run else _existing_state(tmp_path)
-    monkeypatch.setattr(
-        wizard,
-        "run_preflight",
-        lambda cwd=None, include_network=True, **kwargs: PreflightReport(
-            [Finding(OK, "python", "Python 3.12")]
-        ),
-    )
+    if patch_preflight:
+        monkeypatch.setattr(
+            wizard,
+            "run_preflight",
+            lambda cwd=None, include_network=True, **kwargs: PreflightReport(
+                [Finding(OK, "python", "Python 3.12")]
+            ),
+        )
     monkeypatch.setattr(
         recovery,
         "detect_installation",
@@ -1285,20 +1292,16 @@ def test_first_time_real_preflight_repairs_placeholder_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A real doctor/preflight settings ERROR must not block stage 2."""
-    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    _patch_happy(monkeypatch, tmp_path, first_run=True, patch_preflight=False)
     (tmp_path / "config").mkdir()
     shutil.copyfile(
         Path(__file__).resolve().parents[1] / "config" / "providers.json",
         tmp_path / "config" / "providers.json",
     )
-    monkeypatch.setattr(
-        wizard,
-        "run_preflight",
-        lambda cwd=None, **kw: checks.run_preflight(cwd, include_network=False, probe_writes=False),
-    )
     env_file = tmp_path / ".env"
     env_file.write_text(
         "FP_HOST=127.0.0.1\n"
+        "FP_PORT=18089\n"
         "FP_API_KEYS=replace-with-a-long-random-key-0123456789\n"
         "FP_ADMIN_API_KEY=replace-with-a-long-random-admin-key-0123456789\n",
         encoding="utf-8",
@@ -1315,6 +1318,66 @@ def test_first_time_real_preflight_repairs_placeholder_env(
     output = stream.getvalue()
     assert "будет заменён на этапе 2" in output
     assert "ключи в существующем .env исправлены" in output
+
+
+@pytest.mark.parametrize("source", ["missing", "example"])
+def test_first_time_real_preflight_creates_client_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source: str,
+) -> None:
+    """Missing/empty .env must reach stage 2 and get a generated key."""
+    _patch_happy(monkeypatch, tmp_path, first_run=True, patch_preflight=False)
+    monkeypatch.setenv("FP_PORT", "18089")
+    (tmp_path / "config").mkdir()
+    shutil.copyfile(
+        Path(__file__).resolve().parents[1] / "config" / "providers.json",
+        tmp_path / "config" / "providers.json",
+    )
+    if source == "example":
+        shutil.copyfile(Path(__file__).resolve().parents[1] / ".env.example", tmp_path / ".env")
+    else:
+        assert not (tmp_path / ".env").exists()
+
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+
+    assert wiz.run() == 0
+    env_file = tmp_path / ".env"
+    assert env_file.is_file()
+    values = read_dotenv(tmp_path)
+    client_key = values.get("FP_API_KEYS", "")
+    assert len(client_key) >= 16
+    assert not client_key.startswith("replace-with")
+    assert not client_key.startswith("sk-your-")
+    if source == "missing":
+        assert not list(tmp_path.glob(".env.bak-*"))
+    else:
+        assert list(tmp_path.glob(".env.bak-*"))
+
+
+def test_first_time_blocks_placeholder_in_process_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\nFP_API_KEYS=" + "real-client-key-0123456789" + "\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    monkeypatch.setenv("FP_API_KEYS", "replace-with-a-long-random-key-0123456789")
+
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+
+    assert wiz.run() == 1
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = stream.getvalue()
+    assert "process environment" in output
+    assert "unset" in output.lower()
+    assert "replace-with" not in output
 
 
 def test_first_time_eof_in_the_middle_cancels(

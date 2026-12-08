@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx
 
 from ..check import render as render_report
+from ..config import env_value, is_placeholder_key
 from ..doctor import ERROR, WARN, Finding, summarize
 from ..doctor import render as render_findings
 from ..up import merged_env, read_dotenv
@@ -95,6 +96,22 @@ class Wizard:
         "unset" and falls through to its alias.
         """
         return dict(os.environ), read_dotenv(self.cwd)
+
+    def _process_placeholder_names(self) -> list[str]:
+        """Names of placeholder client/admin variables in the process env.
+
+        Stage 2 repairs only ``.env``; a placeholder exported in the shell keeps
+        winning over the repaired file, so the wizard must not promise a repair
+        or tell the user to delete ``.env``.
+        """
+        process_env, _ = self._env_sources()
+        names: list[str] = []
+        for name in ("FP_API_KEYS", "FP_ADMIN_API_KEY"):
+            raw = env_value(process_env, name) or ""
+            items = raw.split(",") if name == "FP_API_KEYS" else [raw]
+            if any(is_placeholder_key(item.strip()) for item in items if item.strip()):
+                names.append(name)
+        return names
 
     # -- input helpers ---------------------------------------------------
     def _prompt(self, text: str) -> str:
@@ -195,6 +212,15 @@ class Wizard:
         # Stage 1 ------------------------------------------------------
         self.console.stage(1, TOTAL_STAGES, STAGE_TITLES[0])
         self.console.progress(1, TOTAL_STAGES)
+        process_placeholders = self._process_placeholder_names()
+        if process_placeholders:
+            self.console.error(
+                f"{', '.join(process_placeholders)} в process environment содержит "
+                "публичную заглушку.",
+                "Удалите переменную из окружения (unset) или задайте реальный ключ, "
+                "затем запустите мастер снова. Этап 2 исправляет только .env.",
+            )
+            return 1
         preflight = run_preflight(
             self.cwd,
             include_network=True,

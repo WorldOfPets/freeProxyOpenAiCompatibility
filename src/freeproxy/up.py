@@ -1074,6 +1074,8 @@ def _render_plan(
         f"  environment  {env_plan.path} ({env_plan.action})",
         "  doctor       would run read-only checks and print findings",
     ]
+    if args.force_env:
+        lines.append("  auth         would regenerate keys and set FP_ALLOW_ANONYMOUS=false")
     if ca_pending:
         lines.append("  CA           would install the GigaChat CA bundle")
     else:

@@ -521,12 +521,17 @@ def _load_settings(
             # the same ERROR twice.
             return None, []
         summary = _format_validation_errors(non_placeholder)
+        # The first-run wizard creates .env with a generated key in stage 2, so
+        # the empty-authentication error is repairable there. Other settings
+        # errors (bad port/host, proxy config, ...) stay blocking.
+        repairable = "Client authentication is not configured" in summary
         return None, [
             Finding(
                 ERROR,
                 "settings",
                 f"Settings validation failed: {summary}",
                 "Fix the listed FP_* fields in .env, then rerun freeproxy-doctor.",
+                repairable=repairable,
             )
         ]
     except (OSError, UnicodeError) as exc:
