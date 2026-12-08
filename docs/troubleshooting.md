@@ -55,11 +55,11 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 
 ### `proxy_unavailable` / все прокси unhealthy
 
-Qwen/Arena возвращают внутренний `proxy_unavailable`, когда пул не может
-выбрать здоровый endpoint. На уровне alias клиент часто видит
-`503 provider_unavailable` (если нет другого кандидата). В `/admin/providers`
-смотрите `egress_proxy.endpoints`: `healthy`, `failures`, `cooldown_remaining`,
-`last_error`.
+Qwen/Arena с `egress_browser=true` возвращают внутренний `proxy_unavailable`,
+когда пул не может выбрать здоровый endpoint. На уровне alias клиент часто
+видит `503 provider_unavailable` (если нет другого кандидата). В
+`/admin/providers` смотрите `egress_proxy.endpoints`: `healthy`, `failures`,
+`cooldown_remaining`, `last_error`.
 
 Что проверить:
 
@@ -71,8 +71,24 @@ Qwen/Arena возвращают внутренний `proxy_unavailable`, ког
 - `cooldown_remaining`: подождите или исправьте причину и перезапустите шлюз.
 
 Direct-fallback для opted-in провайдера нет. Чтобы временно вернуть прямое
-соединение, поставьте `FP_PROXY_MODE=off` (или уберите `egress_proxy` у
-провайдера) и перезапустите шлюз.
+соединение, поставьте `FP_PROXY_MODE=off` (или уберите `egress_proxy` и
+`egress_browser` у провайдера) и перезапустите шлюз.
+
+### Qwen/Arena egress не работает
+
+Проверьте `egress_browser` в записи провайдера:
+
+- `"egress_proxy": true` без `"egress_browser": true` не проксирует браузер
+  Qwen/Arena. Браузер стартует с `--no-proxy-server`, поэтому chat Qwen и
+  browser-сессия Arena идут с прямого IP; у Arena через пул может идти только
+  catalog HTTP в режиме `all` (возможен split IP).
+- `"egress_browser": true` требует `"egress_proxy": true` и разрешён только
+  для `native: qwen`/`native: arena`. Иначе шлюз не стартует с ошибкой
+  конфигурации.
+- `freeproxy-doctor` показывает WARNING для Qwen/Arena с `egress_proxy=true` и
+  `egress_browser=false` при активном пуле.
+- `/admin/providers` возвращает `egress_proxy` и `egress_browser` у каждого
+  провайдера — удобно проверить фактическую конфигурацию запущенного шлюза.
 
 ### `FP_PROXY_MODE=... requires at least one proxy URL`
 
@@ -138,9 +154,9 @@ chat отвечает challenge/`403`/`503 upstream_waf_blocked`. HITL-пров�
   прокси снова получит challenge;
 - cookies/сессия могут быть привязаны к IP, возможен конфликт IP-сессии.
 
-При проблемах временно уберите `egress_proxy` у Qwen/Arena, перезапустите
-шлюз и пройдите проверку в обычном режиме. Не повторяйте запросы в цикле:
-это продлевает WAF-блокировку.
+При проблемах временно уберите `egress_browser` (или оба egress-флага) у
+Qwen/Arena, перезапустите шлюз и пройдите проверку в обычном режиме. Не
+повторяйте запросы в цикле: это продлевает WAF-блокировку.
 
 ### Почему нельзя использовать публичные прокси
 

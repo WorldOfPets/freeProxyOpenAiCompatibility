@@ -58,11 +58,12 @@ GigaChat. Все провайдеры работают **внутри одног
   SSE-playground, переключатель rate-limit и генератор `opencode.jsonc`.
   Защищён admin key или loopback, серверной сессией, CSRF и строгим CSP;
   `/v1/*` и `/admin/*` не меняются. Подробно: [docs/ui.md](docs/ui.md).
-- Opt-in egress-прокси пул (`FP_PROXY_*`): chat-трафик выбранных провайдеров
-  идёт через доверенные HTTP(S)-прокси; по умолчанию выключен. `freeproxy-auth`,
-  `freeproxy-verify`, OAuth/captcha и CA всегда напрямую; gateway-браузер
-  Qwen/Arena с opt-in идёт через прокси целиком (осознанный риск доверенного
-  прокси). При отсутствии здоровых прокси — fail closed без direct-fallback.
+- Opt-in egress-прокси пул (`FP_PROXY_*`): HTTP-трафик выбранных провайдеров
+  идёт через доверенные HTTP(S)-прокси; по умолчанию выключен. У Qwen/Arena
+  browser egress включается отдельным флагом `egress_browser` и требует
+  `egress_proxy`; без него браузер идёт напрямую (`--no-proxy-server`).
+  `freeproxy-auth`, `freeproxy-verify`, OAuth/captcha и CA всегда напрямую.
+  При отсутствии здоровых прокси — fail closed без direct-fallback.
   Экспериментальная функция, требует ручной проверки; гайд и чек-лист:
   [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
@@ -543,9 +544,10 @@ uv run freeproxy-doctor --no-network
 и admin-ключи (только длины), токены в auth store, GigaChat CA bundle,
 Playwright/Chromium, `config/providers.json`, egress-пул (`FP_PROXY_MODE` /
 `FP_PROXY_URLS`: пустой или невалидный URL, private/loopback без
-`FP_PROXY_ALLOW_PRIVATE`, отсутствие opt-in, несовместимость giga с
-`GIGA_VERIFY_SSL=false`) и запущенный шлюз (`/health`, `/readyz`,
-`/v1/models`). Exit code `0` — нет ERROR, `1` — есть хотя бы одна ERROR.
+`FP_PROXY_ALLOW_PRIVATE`, отсутствие opt-in, Qwen/Arena с `egress_proxy` без
+`egress_browser`, несовместимость giga с `GIGA_VERIFY_SSL=false`) и запущенный
+шлюз (`/health`, `/readyz`, `/v1/models`). Exit code `0` — нет ERROR, `1` —
+есть хотя бы одна ERROR.
 Секреты в вывод не попадают. `FP_HOST` — это голое имя хоста или IP
 без схемы и порта; IPv6 можно писать как `::1` или `[::1]`. Подробнее:
 [docs/troubleshooting.md](docs/troubleshooting.md).
@@ -702,14 +704,25 @@ FP_PROXY_MODE=egress
 ```
 
 Добавьте `"egress_proxy": true` нужному провайдеру в
-`config/providers.json` и перезапустите шлюз. `egress` проксирует только
-chat/completions (у Qwen/Arena — весь gateway-браузер, включая загрузку
-страницы, in-page `fetch`, localStorage-токен и WAF/Cloudflare-челлендж,
-которые браузер проходит во время запроса), `all` — ещё models/health.
-`freeproxy-auth`, `freeproxy-verify`, OAuth token endpoint GigaChat, Aliyun
-captcha SDK и установка CA всегда идут напрямую. Если все прокси недоступны,
-запрос к opted-in провайдеру не переключается на direct: попытка завершается
-ошибкой, а alias переходит к следующему кандидату (если он есть).
+`config/providers.json` и перезапустите шлюз. `egress_proxy` включает
+HTTP-транспорт: `egress` проксирует только chat/completions, `all` — ещё
+models/health. Для Qwen/Arena chat выполняет Playwright-страница, поэтому им
+нужен отдельный флаг `"egress_browser": true` (он требует `egress_proxy` и
+разрешён только для `native: qwen`/`native: arena`): только тогда весь
+gateway-браузер, включая загрузку страницы, in-page `fetch`,
+localStorage-токен и WAF/Cloudflare-челлендж, идёт через пул. Без
+`egress_browser` браузер Qwen/Arena стартует с `--no-proxy-server`, а HTTP
+control/catalog может остаться в пуле: cookies/localStorage через прокси не
+проходят, но возможен split IP. `freeproxy-auth`, `freeproxy-verify`, OAuth
+token endpoint GigaChat, Aliyun captcha SDK и установка CA всегда идут
+напрямую. Если все прокси недоступны, запрос к opted-in провайдеру не
+переключается на direct: попытка завершается ошибкой, а alias переходит к
+следующему кандидату (если он есть).
+
+> **Миграция с phase 1.** Раньше `egress_proxy: true` включал и HTTP, и
+> браузер Qwen/Arena. Теперь browser egress — отдельный флаг. Если вы
+> использовали egress для Qwen/Arena, добавьте `"egress_browser": true`;
+> иначе их браузер начнёт ходить напрямую.
 
 Проверка: `uv run freeproxy-doctor`, `uv run freeproxy-status` и
 `GET /admin/providers` (credentials не выводятся, в админке только `safe_url`
@@ -1288,7 +1301,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/api.md](docs/api.md) — endpoints, ошибки, примеры.
 - [docs/ui.md](docs/ui.md) — локальный `/ui`: доступ, сессии/CSRF/CSP, API, SSE, логи.
 - [docs/architecture.md](docs/architecture.md) — устройство и поток запроса.
-- [docs/egress-proxy.md](docs/egress-proxy.md) — opt-in egress-прокси пул: режимы, матрица провайдеров, безопасность и диагностика.
+- [docs/egress-proxy.md](docs/egress-proxy.md) — opt-in egress-прокси пул: HTTP/browser флаги, режимы, матрица провайдеров, безопасность и диагностика.
 - [docs/troubleshooting.md](docs/troubleshooting.md) — диагностика.
 
 ## Лицензия

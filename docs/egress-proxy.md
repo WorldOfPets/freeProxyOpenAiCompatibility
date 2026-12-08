@@ -2,19 +2,32 @@
 
 FreeProxyAPI умеет направлять часть исходящего трафика через **управляемый пул
 доверенных HTTP(S)-прокси**. Пул выключен по умолчанию и включается только
-явным opt-in. Интерактивный вход (`freeproxy-auth`), проверка
-(`freeproxy-verify`), OAuth token endpoint GigaChat, Aliyun captcha SDK и
-установка CA **всегда идут напрямую**. Gateway-браузер Qwen/Arena при opt-in,
-наоборот, использует прокси целиком: загрузку страницы, in-page `fetch`,
-localStorage-токен и WAF/Cloudflare-челлендж, который браузер проходит во время
-запроса. Playwright не умеет выбирать прокси на отдельный запрос, поэтому это
-осознанный риск доверенного прокси, а не «auth всегда direct». Если все прокси
-недоступны, запросы выбранного провайдера завершаются ошибкой, а не уходят
-напрямую: это fail closed.
+явным opt-in. У провайдера два независимых флага:
+
+- `"egress_proxy": true` — HTTP-транспорт: chat/completions, а в режиме `all`
+  ещё models/health/discovery и catalog HTTP Arena;
+- `"egress_browser": true` — только Playwright-контекст native Qwen/Arena:
+  загрузка страницы, in-page `fetch`, localStorage-токен и
+  WAF/Cloudflare-челлендж, который браузер проходит во время запроса.
+
+`egress_browser` требует `egress_proxy` и допускается только для
+`native: qwen` или `native: arena`; остальные комбинации — ошибка конфигурации.
+Если `egress_proxy=true`, а `egress_browser=false`, браузер Qwen/Arena идёт
+напрямую с `--no-proxy-server`, а HTTP control/catalog может идти через пул.
+Так cookies и localStorage не пересекают прокси, пока оператор явно этого не
+разрешил.
+
+Интерактивный вход (`freeproxy-auth`), проверка (`freeproxy-verify`), OAuth
+token endpoint GigaChat, Aliyun captcha SDK и установка CA **всегда идут
+напрямую**. Gateway-браузер Qwen/Arena использует прокси только при
+`egress_browser=true`: Playwright не умеет выбирать прокси на отдельный запрос,
+поэтому это осознанный риск доверенного прокси, а не «auth всегда direct».
+Если все прокси недоступны, запросы выбранного провайдера завершаются ошибкой,
+а не уходят напрямую: это fail closed.
 
 Пул не связан с `HTTP_PROXY`/`HTTPS_PROXY` из окружения. Внутренние
 HTTP-клиенты по-прежнему работают с `trust_env=False`, а браузеры без
-egress-прокси — с `--no-proxy-server`. Поэтому случайная переменная в shell не
+browser-opt-in — с `--no-proxy-server`. Поэтому случайная переменная в shell не
 может перехватить токены провайдеров.
 
 > [!CAUTION]
@@ -23,6 +36,13 @@ egress-прокси — с `--no-proxy-server`. Поэтому случайна�
 > сценарии, но не заменяют ручной e2e с реальным доверенным прокси,
 > Chrome/Chromium и реальными аккаунтами. Не включайте egress в production,
 > пока не пройден чек-лист ниже.
+
+> [!NOTE]
+> **Миграция с phase 1.** В phase 1 флаг `egress_proxy: true` включал и
+> HTTP-трафик, и браузер Qwen/Arena. Теперь browser egress вынесен в
+> `egress_browser`. Если вы использовали egress для Qwen/Arena, добавьте
+> `"egress_browser": true` к их записям; иначе браузер начнёт ходить напрямую,
+> а HTTP control/catalog останется в выбранном режиме пула.
 
 ## Зачем и когда использовать
 
@@ -50,6 +70,15 @@ Egress-прокси нужен, когда upstream важно видеть др
   GigaChat и браузерные запросы Qwen/Arena сами содержат провайдерские
   токены/cookies/access token в заголовках. Поэтому прокси — доверенный
   элемент пути, а не «слепой туннель без секретов».
+- **Browser egress и cookies/localStorage.** При `egress_browser=true`
+  доверенный прокси видит весь сетевой путь браузерной сессии Qwen/Arena:
+  загрузку страницы, in-page `fetch`, WAF/Cloudflare-челлендж, запросы с
+  cookies и localStorage-токеном. При корректной TLS-проверке HTTPS-содержимое
+  остаётся зашифрованным (CONNECT-туннель), но прокси всё равно может
+  блокировать, логировать метаданные или подменять ответы при ослабленном TLS.
+  При `egress_browser=false` браузер стартует с `--no-proxy-server` и cookies
+  через прокси не отправляет; HTTP control/catalog при этом всё ещё может идти
+  через пул.
 - **TLS-проверка обязательна.** Не отключайте её. Для GigaChat egress-прокси
   запрещён при `GIGA_VERIFY_SSL=false`: шлюз не стартует, а
   `freeproxy-doctor` показывает ERROR. Иначе прокси мог бы стать MITM и
@@ -61,17 +90,17 @@ Egress-прокси нужен, когда upstream важно видеть др
   любом случае идёт напрямую). Шлюз отказывается стартовать при нарушении.
 - **«Auth не через прокси» — это про CLI, OAuth и captcha.** `freeproxy-auth`,
   `freeproxy-verify`, Aliyun captcha SDK, OAuth token endpoint GigaChat и
-  установка CA всегда идут напрямую. Это не относится к gateway-браузеру
-  Qwen/Arena: при opt-in он целиком работает через пул, включая in-page
-  WAF/Cloudflare-челлендж и localStorage-токен. Это осознанный риск
-  доверенного прокси; если такая модель не подходит, не включайте
-  `egress_proxy` для Qwen/Arena.
-- **Модель угроз для Qwen/Arena.** Прокси видит адреса назначения и весь
-  сетевой путь браузерной сессии, включая загрузку страницы, in-page `fetch`,
-  WAF/Cloudflare-челлендж и запросы с localStorage-токеном. При корректной
-  TLS-проверке HTTPS-содержимое остаётся зашифрованным (CONNECT-туннель), но
-  прокси всё равно может блокировать, логировать метаданные или подменять
-  ответы при ослабленном TLS. Считайте его доверенным участником сессии.
+  установка CA всегда идут напрямую. Gateway-браузер Qwen/Arena идёт через пул
+  только при `egress_browser=true`, включая in-page WAF/Cloudflare-челлендж и
+  localStorage-токен. Это осознанный риск доверенного прокси; если такая
+  модель не подходит, оставьте `egress_browser=false` (браузер будет direct)
+  или не включайте `egress_proxy` для Qwen/Arena.
+- **Один пул для HTTP и browser.** `egress_proxy` и `egress_browser`
+  используют один и тот же `ProxyPool` и `FP_PROXY_URLS`: отдельного
+  browser-пула нет. Так catalog HTTP Arena и её браузер по возможности
+  выходят через один endpoint/IP. Выбор прокси по схеме (например, для
+  будущего SOCKS5) пока не реализован; текущая точка расширения —
+  `ProxyPool.select` и `_browser_proxy_provider`.
 - **Учётные данные только в `FP_PROXY_URLS`.** Значение хранится как
   `SecretStr`, не печатается в логах, `freeproxy-status` и админке. В
   `/admin/*` отдаётся `safe_url` без userinfo. Не коммитьте `.env` и не
@@ -81,8 +110,10 @@ Egress-прокси нужен, когда upstream важно видеть др
   reserved/multicast/unspecified) и DNS-ответы с приватными адресами.
   Включайте `true` только для доверенного локального sidecar (например, WARP).
 - **Fail closed.** Для провайдера с `egress_proxy: true` нет direct-fallback.
-  Alias fallback на другого провайдера всё ещё работает; если тот провайдер не
-  opted-in, его трафик пойдёт напрямую.
+  Если `egress_browser: true`, браузер Qwen/Arena тоже не стартует без
+  здорового прокси и возвращает `proxy_unavailable`. Alias fallback на другого
+  провайдера всё ещё работает; если тот провайдер не opted-in, его трафик
+  пойдёт напрямую.
 
 ## Статус и обязательная ручная проверка
 
@@ -100,6 +131,11 @@ end-to-end проверку с реальной инфраструктурой. 
 - [ ] **Реальный Chrome/Chromium для Qwen/Arena.** Первый запуск, прохождение
   WAF/Cloudflare/Aliyun, смена IP, сохранение профиля; `freeproxy-verify`
   всегда идёт напрямую.
+- [ ] **Browser egress включён осознанно.** Для Qwen/Arena задан
+  `"egress_browser": true`; cookies/localStorage допустимы через доверенный
+  прокси, и вы понимаете, что прокси видит всю браузерную сессию.
+- [ ] **ToS проверены.** Провайдер и прокси-оператор разрешают такой трафик;
+  публичные/бесплатные списки не используются.
 - [ ] **GigaChat.** OAuth token endpoint идёт direct, TLS/CA bundle валиден,
   chat идёт через прокси.
 - [ ] **SSE/streaming.** Длинные ответы, обрыв клиента, таймауты, корректный
@@ -110,8 +146,6 @@ end-to-end проверку с реальной инфраструктурой. 
   нет; alias уходит на другого провайдера только если тот не opted-in.
 - [ ] **Админка и CLI.** `/admin/status`, `/admin/providers`,
   `freeproxy-status` и `freeproxy-doctor` не показывают credentials.
-- [ ] **Юридическая проверка.** ToS провайдера и правила выбранного прокси
-  допускают такой трафик.
 - [ ] **Никаких публичных/бесплатных прокси.** Реальные токены и cookies
   допустимы только через собственный доверенный прокси.
 
@@ -151,8 +185,8 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
    Спецсимволы в логине/пароле percent-encode'ьте (`@` → `%40`, `:` → `%3A`).
    Не используйте реальные значения в документации и скриншотах.
 
-3. В `config/providers.json` (или в вашем `FP_PROVIDERS_FILE`) добавьте флаг
-   нужному провайдеру. Это фрагмент существующей записи:
+3. В `config/providers.json` (или в вашем `FP_PROVIDERS_FILE`) добавьте флаги
+   нужному провайдеру. Это фрагменты существующих записей:
 
    ```json
    {
@@ -161,8 +195,26 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
    }
    ```
 
-   Флаг добавляется в существующую запись провайдера, а не создаёт новую.
-   Провайдер без флага остаётся direct.
+   Для Qwen/Arena, у которых chat идёт через браузер, нужен второй флаг:
+
+   ```json
+   {
+     "id": "qwen",
+     "egress_proxy": true,
+     "egress_browser": true
+   }
+   ```
+
+   - `egress_proxy` включает HTTP-транспорт (chat/completions, а в `all` —
+     models/health/discovery и catalog HTTP Arena).
+   - `egress_browser` включает только Playwright-контекст native Qwen/Arena и
+     требует `egress_proxy: true`. Без него браузер идёт напрямую
+     (`--no-proxy-server`), даже если HTTP control/catalog использует пул.
+   - `egress_browser` разрешён только для `native: qwen` и `native: arena`.
+     Остальные комбинации шлюз отвергает при старте.
+
+   Флаги добавляются в существующую запись провайдера, а не создают новую.
+   Провайдер без флагов остаётся direct.
 
 4. Перезапустите шлюз: `Settings` и реестр провайдеров читаются при старте.
 
@@ -183,20 +235,22 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 
 | Тип трафика | `off` | `egress` | `all` |
 |---|---|---|---|
-| `POST /v1/chat/completions` у провайдера с `egress_proxy: true` | напрямую | через пул | через пул |
+| HTTP chat/completions у провайдера с `egress_proxy: true` | напрямую | через пул | через пул |
 | `GET /models`, discovery и health generic HTTP-провайдера с opt-in | напрямую | напрямую | через пул |
-| Qwen/Arena с opt-in: весь gateway-браузер (страница и `fetch`) | напрямую | через пул | через пул |
-| Arena с opt-in: catalog HTTP | напрямую | напрямую | через пул |
+| Qwen/Arena browser при `egress_browser: true` | напрямую | через пул | через пул |
+| Qwen/Arena browser при `egress_browser: false` | напрямую (`--no-proxy-server`) | напрямую (`--no-proxy-server`) | напрямую (`--no-proxy-server`) |
+| Arena catalog HTTP при `egress_proxy: true` | напрямую | напрямую | через пул |
 | GigaChat: OAuth token endpoint | напрямую | напрямую | напрямую |
 | `freeproxy-auth`, `freeproxy-verify`, captcha, login, CA | напрямую | напрямую | напрямую |
 
 - `off` — значение по умолчанию. Пул не создаётся, даже если
-  `FP_PROXY_URLS` заполнен; `egress_proxy: true` игнорируется. Синтаксис
-  `FP_PROXY_URLS` при этом всё равно проверяется `Settings` при старте:
-  невалидный URL завершает запуск ошибкой, даже когда пул выключен (fail-fast).
+  `FP_PROXY_URLS` заполнен; `egress_proxy`/`egress_browser` игнорируются.
+  Синтаксис `FP_PROXY_URLS` при этом всё равно проверяется `Settings` при
+  старте: невалидный URL завершает запуск ошибкой, даже когда пул выключен
+  (fail-fast).
 - `egress` — консервативный режим: проксируется только chat/completions
-  (у Qwen/Arena — весь браузер, потому что Playwright не умеет выбирать прокси
-  на отдельный запрос).
+  (у Qwen/Arena — весь браузер при `egress_browser=true`, потому что Playwright
+  не умеет выбирать прокси на отдельный запрос).
 - `all` — дополнительно проксируются служебные HTTP-запросы generic
   провайдеров: models, health, discovery и catalog Arena.
 
@@ -206,23 +260,31 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 
 ## Матрица провайдеров
 
-| Провайдер | Что проксируется | Что всегда напрямую |
-|---|---|---|
-| GLM / Z.AI (`native: glm`) | chat-completion HTTP и связанные вызовы completion | token store, Aliyun captcha, login, verification |
-| DeepSeek (`native: deepseek`) | создание сессии, PoW-challenge, completion/SSE и cleanup | token store, login, verification |
-| GigaChat (`native: giga`) | `chat/completions` | OAuth token endpoint, CA bundle/download; HITL-сессий для GigaChat нет |
-| Generic HTTP / Pollinations | chat; в `all` — ещё models/health/discovery | в `egress` — models/health/discovery |
-| Qwen (`native: qwen`) | весь Playwright-контекст: страница, WAF/Cloudflare-челлендж, localStorage-токен, `/api/v2/*`, SSE | `freeproxy-auth`, `freeproxy-verify`, token store |
-| Arena (`native: arena`) | весь Playwright-контекст: страница, Cloudflare/reCAPTCHA-челлендж, SSE; в `all` — ещё catalog HTTP | в `egress` — catalog HTTP; `freeproxy-auth`, `freeproxy-verify` |
+| Провайдер | HTTP-трафик (`egress_proxy: true`) | Browser (`egress_browser: true`) | Всегда напрямую |
+|---|---|---|---|
+| GLM / Z.AI (`native: glm`) | chat-completion HTTP и связанные вызовы completion | не применимо | token store, Aliyun captcha, login, verification |
+| DeepSeek (`native: deepseek`) | создание сессии, PoW-challenge, completion/SSE и cleanup | не применимо | token store, login, verification |
+| GigaChat (`native: giga`) | `chat/completions` | не применимо | OAuth token endpoint, CA bundle/download; HITL-сессий для GigaChat нет |
+| Generic HTTP / Pollinations | chat; в `all` — ещё models/health/discovery | не применимо | в `egress` — models/health/discovery |
+| Qwen (`native: qwen`) | служебный HTTP (models/health считаются локально) | весь Playwright-контекст: страница, WAF/Cloudflare-челлендж, localStorage-токен, `/api/v2/*`, SSE | `freeproxy-auth`, `freeproxy-verify`, token store |
+| Arena (`native: arena`) | catalog HTTP в `all` | весь Playwright-контекст: страница, Cloudflare/reCAPTCHA-челлендж, SSE | `freeproxy-auth`, `freeproxy-verify` |
 
 У native-провайдеров health/models часто считаются локально по token store и
 не делают сетевой запрос. Поэтому `all` для GLM/DeepSeek/GigaChat почти не
 меняет картину: их chat-транспорт и так проксируется в обоих режимах.
 
-Важно для Qwen/Arena: проксируется **весь браузер**, включая загрузку
-страницы, запросы внутри `page.evaluate` и Cloudflare-челленджи. Прокси не
-умеет переключаться на другой endpoint посреди запроса: выбор происходит при
-запуске браузера, следующий запуск может взять другой здоровый прокси.
+Для Qwen/Arena важно разделение флагов:
+
+- **Qwen.** Chat выполняет Playwright-страница, отдельного HTTP chat-транспорта
+  нет. Поэтому `egress_proxy=true` без `egress_browser=true` не направляет chat
+  Qwen через пул: браузер остаётся прямым.
+- **Arena.** `egress_proxy=true` в режиме `all` проксирует catalog HTTP, но при
+  `egress_browser=false` сама браузерная сессия идёт напрямую. Upstream может
+  видеть разные IP у catalog и chat (split IP).
+- При `egress_browser=true` проксируется **весь браузер**, включая загрузку
+  страницы, запросы внутри `page.evaluate` и Cloudflare-челленджи. Прокси не
+  умеет переключаться на другой endpoint посреди запроса: выбор происходит при
+  запуске браузера, следующий запуск может взять другой здоровый прокси.
 
 ## Переменные окружения
 
@@ -237,6 +299,10 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 | `FP_PROXY_FAILURE_THRESHOLD` | `2` | сколько ошибок подряд до cooldown; `1..10` |
 | `FP_PROXY_COOLDOWN_SECONDS` | `60` | длительность cooldown; `> 0`, `<= 3600` |
 | `FP_PROXY_MAX_ATTEMPTS` | `2` | сколько endpoint'ов пробовать на один запрос; `1..5` |
+
+Новых переменных окружения для browser egress нет: `egress_browser` задаётся
+только в `config/providers.json`. Пул для HTTP и browser один и тот же —
+`FP_PROXY_URLS` и режим `FP_PROXY_MODE` общие.
 
 Каждый URL должен быть абсолютным `http://` или `https://` без path (пустой
 path и `/` допустимы), query и fragment. Порт по умолчанию — `80` для HTTP и
@@ -284,9 +350,9 @@ path и `/` допустимы), query и fragment. Порт по умолчан
   только для replayable тела (обычный JSON chat); потоковое тело не
   переотправляется.
 - Если здоровых прокси нет, транспорт выбрасывает `EgressProxyUnavailable`.
-  Для Qwen/Arena native-провайдер возвращает `proxy_unavailable`, а клиент в
-  зависимости от alias обычно получает `503 provider_unavailable`. Прямого
-  соединения не происходит.
+  Для Qwen/Arena с `egress_browser: true` native-провайдер возвращает
+  `proxy_unavailable`, а клиент в зависимости от alias обычно получает
+  `503 provider_unavailable`. Прямого соединения не происходит.
 
 ## Рекомендуемая инфраструктура
 
@@ -352,6 +418,10 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 - `failures`, `cooldown_remaining`, `last_error` — состояние и последняя
   безопасная причина сбоя без URL, traceback и credentials.
 
+В элементах массива `providers` у `GET /admin/providers` и `GET /admin/status`
+есть булевы `egress_proxy` и `egress_browser`: первый показывает HTTP-opt-in,
+второй — browser-opt-in Qwen/Arena.
+
 `freeproxy-status` печатает секцию `Egress proxy` с mode, количеством
 валидных URL, списком opted-in провайдеров и ошибкой конфигурации. Сами URL и
 credentials не выводятся. `freeproxy-doctor` проверяет:
@@ -363,6 +433,10 @@ credentials не выводятся. `freeproxy-doctor` проверяет:
   (`FP_PROXY_MODE != off`);
 - `FP_PROXY_MODE != off` без ни одного enabled-провайдера с opt-in;
 - `egress_proxy: true` при `FP_PROXY_MODE=off`;
+- Qwen/Arena с `egress_proxy: true`, но `egress_browser: false` при активном
+  пуле — WARNING: browser traffic stays direct, chat Qwen не использует egress,
+  Arena проксирует только catalog HTTP в `all`; подсказка добавить
+  `"egress_browser": true`;
 - `giga` + `egress_proxy: true` при `GIGA_VERIFY_SSL=false` — только при
   активном пуле.
 
@@ -373,12 +447,21 @@ credentials не выводятся. `freeproxy-doctor` проверяет:
 
 - Только HTTP/HTTPS-прокси. SOCKS5, PAC и цепочки прокси не поддерживаются.
 - Playwright проксирует весь browser context; отдельный прокси на запрос
-  невозможен. Внутри одного браузерного запроса failover нет.
+  невозможен. Внутри одного браузерного запроса failover нет. Без
+  `egress_browser: true` браузер Qwen/Arena всегда стартует с
+  `--no-proxy-server`, независимо от `egress_proxy`.
 - Смена IP может сама по себе вызвать WAF/Cloudflare, особенно у Qwen/Arena.
   HITL-проверка идёт напрямую, поэтому возможен конфликт IP-сессии.
 - В режиме `egress` chat идёт через прокси, а models/health/discovery —
   напрямую. У generic HTTP-провайдеров upstream может видеть два разных IP; для
   IP-привязанных сессий это иногда мешает.
+- У Qwen/Arena `egress_proxy: true` без `egress_browser: true` даёт split IP:
+  HTTP control/catalog может идти через пул, а браузер — напрямую. Для Arena
+  это особенно заметно в `all`, где catalog HTTP проксируется, а chat — нет.
+- Отдельного browser-пула нет: HTTP и browser используют один `ProxyPool` и
+  один `FP_PROXY_URLS`. Выбор endpoint'а по схеме (например, для будущего
+  SOCKS5) не реализован; текущая точка расширения — `ProxyPool.select` и
+  `_browser_proxy_provider`.
 - Проверка приватных DNS-ответов выполняется при старте пула; последующая
   смена DNS (в том числе DNS rebinding) не перепроверяется, peer IP после
   подключения не сверяется. Используйте доверенные прокси и DNS.
@@ -404,6 +487,27 @@ WAF или решения о блокировке. Не направляйте �
 согласия. Соблюдайте локальные законы, договоры с провайдерами и политику
 организации, чью инфраструктуру вы используете.
 
+Browser egress усиливает риск: через прокси проходит не отдельный chat-запрос,
+а вся сессия Qwen/Arena, включая cookies, localStorage-токен и прохождение
+WAF/Cloudflare. Включайте `egress_browser` только если провайдер и
+прокси-оператор явно допускают такой трафик.
+
+### Решение phase 2
+
+- **Только доверенные прокси.** Собственный VPS, корпоративный egress или
+  локальный sidecar. Публичные, бесплатные и чужие прокси-списки запрещены.
+- **Не обходить защиту и лимиты.** Прокси не должен использоваться для обхода
+  captcha, WAF, rate limit, региональных ограничений или решения провайдера о
+  блокировке. Шлюз не автоматизирует этот обход и не подключает сторонние
+  captcha-сервисы.
+- **Проверять ToS до включения.** Оператор проверяет условия Qwen/Arena и
+  правила прокси, включая допустимость передачи cookies, localStorage-токенов
+  и браузерной сессии, а также требования к IP и датацентровому трафику.
+- **Ответственность оператора.** Блокировка аккаунта, нарушение ToS и любой
+  трафик через прокси — зона ответственности того, кто включил флаги. Этот
+  раздел — документация, а не runtime-предупреждение: шлюз не проверяет ToS
+  автоматически.
+
 Прокси-оператор может вести собственные логи. Шлюз не логирует URL и
 credentials прокси, но это не отменяет рисков на стороне самого прокси.
 
@@ -414,5 +518,5 @@ credentials прокси, но это не отменяет рисков на с
 - [troubleshooting.md](troubleshooting.md) — ошибки egress и команды проверки.
 - [verification.md](verification.md) — HITL и прямое подключение браузера.
 - [providers.md](providers.md) — нативные провайдеры и их транспорт.
-- [api.md](api.md) — поля `egress_proxy` в админке.
+- [api.md](api.md) — поля `egress_proxy`/`egress_browser` в админке.
 - [.env.example](../.env.example) — шаблон переменных `FP_PROXY_*`.

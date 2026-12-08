@@ -56,10 +56,13 @@ POST /v1/chat/completions   (или /v1/responses)
 (`src/freeproxy/egress.py`), если у провайдера включён `egress_proxy` и пул
 `FP_PROXY_*` активен. Через пул идут только запросы, разрешённые режимом
 `off|egress|all`; login, captcha, OAuth и верификация всегда остаются прямыми.
-Qwen и Arena проксируют весь Playwright-контекст, потому что Playwright не
-умеет выбирать прокси на отдельный запрос. При отсутствии здоровых прокси
-транспорт fail closed и не делает direct-fallback. Детали:
-[egress-proxy.md](egress-proxy.md).
+Для native Qwen/Arena HTTP- и browser-egress разделены: `egress_proxy`
+управляет HTTP control/catalog, а `egress_browser` — Playwright-контекстом.
+Без `egress_browser` браузер запускается с `--no-proxy-server`, поэтому
+cookies/localStorage не пересекают прокси. Playwright не умеет выбирать прокси
+на отдельный запрос, поэтому при включённом `egress_browser` проксируется весь
+контекст. При отсутствии здоровых прокси транспорт fail closed и не делает
+direct-fallback. Детали: [egress-proxy.md](egress-proxy.md).
 
 ## Компоненты
 

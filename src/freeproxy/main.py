@@ -227,7 +227,7 @@ def create_app(
                 )
                 browser_proxy_provider = None
                 browser_proxy_failure = None
-                if proxy_opt_in and pool is not None:
+                if proxy_opt_in and provider.egress_browser:
                     browser_proxy_provider = _browser_proxy_provider(pool, provider.id)
                     browser_proxy_failure = pool.mark_failure
                 if provider.native is not None:

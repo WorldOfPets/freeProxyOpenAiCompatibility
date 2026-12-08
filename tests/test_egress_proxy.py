@@ -7,7 +7,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from freeproxy.config import Settings
+from freeproxy.config import ProviderConfig, Settings
 from freeproxy.egress import (
     EgressProxyMode,
     EgressProxyUnavailable,
@@ -138,6 +138,68 @@ def test_egress_proxy_is_disabled_by_default() -> None:
         api_key="upstream-key",
     )
     assert provider.egress_proxy is False
+
+
+def test_egress_browser_is_disabled_by_default() -> None:
+    provider = make_provider(
+        "glm",
+        base_url="http://glm.test/v1",
+        prefix="glm",
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        api_key="upstream-key",
+    )
+
+    assert provider.egress_browser is False
+
+
+def _browser_provider(
+    *,
+    native: str | None = "qwen",
+    egress_proxy: bool = False,
+    egress_browser: bool = False,
+) -> ProviderConfig:
+    return ProviderConfig(
+        id="browser",
+        name="Browser",
+        base_url="http://browser.native",
+        api_key="",
+        auth_mode="none",
+        auth_required=False,
+        native=native,
+        prefix="browser",
+        models=["browser-model"],
+        default_model="browser-model",
+        egress_proxy=egress_proxy,
+        egress_browser=egress_browser,
+    )
+
+
+def test_egress_browser_requires_egress_proxy() -> None:
+    with pytest.raises(ValidationError, match="egress_browser=true requires egress_proxy=true"):
+        _browser_provider(native="qwen", egress_proxy=False, egress_browser=True)
+
+
+@pytest.mark.parametrize("native", [None, "deepseek", "glm", "giga"])
+def test_egress_browser_is_rejected_for_non_browser_natives(native: str | None) -> None:
+    with pytest.raises(ValidationError, match="only supported for native qwen or arena"):
+        _browser_provider(native=native, egress_proxy=True, egress_browser=True)
+
+
+@pytest.mark.parametrize("native", ["qwen", "arena"])
+def test_egress_browser_is_valid_for_qwen_and_arena(native: str) -> None:
+    provider = _browser_provider(native=native, egress_proxy=True, egress_browser=True)
+
+    assert provider.egress_proxy is True
+    assert provider.egress_browser is True
+
+
+@pytest.mark.parametrize("native", ["qwen", "arena"])
+def test_http_egress_without_browser_opt_in_is_valid(native: str) -> None:
+    provider = _browser_provider(native=native, egress_proxy=True, egress_browser=False)
+
+    assert provider.egress_proxy is True
+    assert provider.egress_browser is False
 
 
 def test_egress_proxy_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:

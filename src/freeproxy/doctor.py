@@ -1327,6 +1327,24 @@ def _egress_findings(
             )
         )
 
+    browser_direct = [
+        provider
+        for provider in enabled_opted_in
+        if provider.native in {"qwen", "arena"} and not provider.egress_browser
+    ]
+    if mode is not EgressProxyMode.OFF and browser_direct:
+        names = ", ".join(provider.id for provider in browser_direct)
+        findings.append(
+            Finding(
+                WARN,
+                "egress",
+                f"{names}: egress_proxy=true, but egress_browser=false; "
+                "browser traffic stays direct.",
+                "Qwen chat will not use egress; Arena only proxies catalog HTTP in "
+                'all mode. Set "egress_browser": true to proxy the browser.',
+            )
+        )
+
     giga_opted_in = [
         provider
         for provider in config.providers

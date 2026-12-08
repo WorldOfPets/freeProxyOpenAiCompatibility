@@ -30,12 +30,15 @@ uv run freeproxy
 
 По умолчанию провайдеры работают напрямую, а `HTTP_PROXY`/`HTTPS_PROXY` из
 окружения игнорируются. Флаг `"egress_proxy": true` в записи провайдера
-направляет его chat-трафик через доверенный пул HTTP(S)-прокси (`FP_PROXY_*`).
+направляет его HTTP-трафик через доверенный пул HTTP(S)-прокси (`FP_PROXY_*`).
 Для native-провайдеров это работает так: GLM/DeepSeek/GigaChat проксируют
-chat-транспорт, Qwen/Arena — весь gateway-браузер. Login, captcha, OAuth
-GigaChat и `freeproxy-verify` остаются прямыми; при отсутствии здоровых прокси
-провайдер не переключается на direct. Настройка, режимы и ограничения:
-[egress-proxy.md](egress-proxy.md).
+chat-транспорт, Arena — ещё catalog HTTP в режиме `all`. Qwen/Arena chat
+выполняет Playwright-страница, поэтому их браузер проксируется только при
+отдельном флаге `"egress_browser": true` (требует `egress_proxy` и разрешён
+только для этих двух native-провайдеров); без него браузер идёт напрямую с
+`--no-proxy-server`. Login, captcha, OAuth GigaChat и `freeproxy-verify`
+остаются прямыми; при отсутствии здоровых прокси провайдер не переключается на
+direct. Настройка, режимы и ограничения: [egress-proxy.md](egress-proxy.md).
 
 ## Модели и alias'ы
 

@@ -36,6 +36,7 @@ def _write_providers(
     *,
     enabled: bool = True,
     egress_proxy: bool = False,
+    egress_browser: bool = False,
 ) -> Path:
     config = {
         "version": 1,
@@ -52,6 +53,7 @@ def _write_providers(
                 "models": ["deepseek-chat"],
                 "default_model": "deepseek-chat",
                 "egress_proxy": egress_proxy,
+                "egress_browser": False,
             },
             {
                 "id": "qwen",
@@ -65,6 +67,7 @@ def _write_providers(
                 "models": ["qwen3-max", "qwen3-plus"],
                 "default_model": "qwen3-max",
                 "egress_proxy": egress_proxy,
+                "egress_browser": egress_browser,
             },
         ],
         "aliases": {"auto": ["deepseek/deepseek-chat", "qwen/qwen3-max"]},
@@ -850,7 +853,7 @@ def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
             ),
         },
     )
-    _write_providers(tmp_path, egress_proxy=True)
+    _write_providers(tmp_path, egress_proxy=True, egress_browser=True)
 
     data = status.collect(cwd=tmp_path, include_network=False)
 

@@ -560,6 +560,7 @@ def _native_browser_config(
     *,
     egress_proxy: bool,
     model: str,
+    egress_browser: bool = False,
 ) -> ProxyConfig:
     provider = make_provider(
         provider_id,
@@ -574,6 +575,7 @@ def _native_browser_config(
         update={
             "native": provider_id,
             "egress_proxy": egress_proxy,
+            "egress_browser": egress_browser,
             "auth_required": False,
             "models_path": "/v1/models",
             "chat_path": "/v1/chat/completions",
@@ -586,7 +588,7 @@ def _native_browser_config(
 
 
 @pytest.mark.asyncio
-async def test_create_app_passes_egress_proxy_to_qwen_browser(
+async def test_create_app_passes_egress_browser_to_qwen_browser(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, Any] = {}
@@ -603,7 +605,12 @@ async def test_create_app_passes_egress_proxy_to_qwen_browser(
     pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
     app = create_app(
         make_settings(),
-        _native_browser_config("qwen", egress_proxy=True, model="qwen3.7-max"),
+        _native_browser_config(
+            "qwen",
+            egress_proxy=True,
+            egress_browser=True,
+            model="qwen3.7-max",
+        ),
         egress_pool=pool,
         start_discovery=False,
     )
@@ -613,6 +620,9 @@ async def test_create_app_passes_egress_proxy_to_qwen_browser(
         assert provider() == (0, {"server": "http://proxy.test:8080"})
         assert captured["proxy_failure"] == pool.mark_failure
         assert captured["transport"] is None
+        status = app.state.runtimes["qwen"].status()
+        assert status["egress_proxy"] is True
+        assert status["egress_browser"] is True
 
 
 @pytest.mark.asyncio
@@ -643,6 +653,77 @@ async def test_create_app_keeps_qwen_browser_direct_without_opt_in(
 
 
 @pytest.mark.asyncio
+async def test_create_app_keeps_qwen_browser_direct_with_http_only_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_qwen_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_qwen_app", fake_create_qwen_app)
+
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
+    app = create_app(
+        make_settings(),
+        _native_browser_config(
+            "qwen",
+            egress_proxy=True,
+            egress_browser=False,
+            model="qwen3.7-max",
+        ),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        assert captured["proxy_provider"] is None
+        assert captured["proxy_failure"] is None
+        status = app.state.runtimes["qwen"].status()
+        assert status["egress_proxy"] is True
+        assert status["egress_browser"] is False
+
+
+@pytest.mark.asyncio
+async def test_create_app_browser_egress_fails_closed_without_healthy_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_qwen_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_qwen_app", fake_create_qwen_app)
+
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
+    app = create_app(
+        make_settings(),
+        _native_browser_config(
+            "qwen",
+            egress_proxy=True,
+            egress_browser=True,
+            model="qwen3.7-max",
+        ),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        provider = captured["proxy_provider"]
+        assert callable(provider)
+        pool.mark_failure(0, "test failure")
+        # The native browser converts this ``None`` into ``proxy_unavailable``
+        # instead of starting a direct browser.
+        assert provider() is None
+
+
+@pytest.mark.asyncio
 async def test_create_app_arena_catalog_stays_direct_in_egress_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -660,7 +741,12 @@ async def test_create_app_arena_catalog_stays_direct_in_egress_mode(
     pool = _pool(EgressProxyMode.EGRESS, unused_proxy)
     app = create_app(
         make_settings(),
-        _native_browser_config("arena", egress_proxy=True, model="model-one"),
+        _native_browser_config(
+            "arena",
+            egress_proxy=True,
+            egress_browser=True,
+            model="model-one",
+        ),
         egress_pool=pool,
         start_discovery=False,
     )
@@ -691,10 +777,48 @@ async def test_create_app_arena_catalog_uses_pool_in_all_mode(
     pool = _pool(EgressProxyMode.ALL, unused_proxy)
     app = create_app(
         make_settings(),
-        _native_browser_config("arena", egress_proxy=True, model="model-one"),
+        _native_browser_config(
+            "arena",
+            egress_proxy=True,
+            egress_browser=True,
+            model="model-one",
+        ),
         egress_pool=pool,
         start_discovery=False,
     )
     async with LifespanManager(app):
         assert isinstance(captured["http_transport"], ProxyPoolTransport)
         assert callable(captured["proxy_provider"])
+
+
+@pytest.mark.asyncio
+async def test_create_app_arena_catalog_uses_pool_with_browser_opt_in_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_arena_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_arena_app", fake_create_arena_app)
+
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _pool(EgressProxyMode.ALL, unused_proxy)
+    app = create_app(
+        make_settings(),
+        _native_browser_config(
+            "arena",
+            egress_proxy=True,
+            egress_browser=False,
+            model="model-one",
+        ),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        assert isinstance(captured["http_transport"], ProxyPoolTransport)
+        assert captured["proxy_provider"] is None
+        assert captured["proxy_failure"] is None

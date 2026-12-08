@@ -395,6 +395,7 @@ class ProviderRuntime:
             "supports_tools": self.config.supports_tools,
             "demo": self.config.demo,
             "egress_proxy": self.config.egress_proxy,
+            "egress_browser": self.config.egress_browser,
             "rate_limit_profile": self.limit_policy.profile.value,
             "rate_limit_profile_desired": self._desired_policy.profile.value,
             "rate_limit_source": self.limit_policy.source,

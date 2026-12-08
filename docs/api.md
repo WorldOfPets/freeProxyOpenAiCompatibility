@@ -383,6 +383,21 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 причина сбоя, без URL и traceback. Полное описание режимов, переменных и
 диагностики: [egress-proxy.md](egress-proxy.md).
 
+В массиве `providers` (в `GET /admin/status` и `GET /admin/providers`) у
+каждого провайдера есть два булевых поля:
+
+```json
+{
+  "egress_proxy": true,
+  "egress_browser": false
+}
+```
+
+`egress_proxy` — HTTP-трафик провайдера через пул; `egress_browser` — только
+Playwright-контекст native Qwen/Arena. `egress_browser: true` требует
+`egress_proxy: true` и допустим только для `native: qwen`/`native: arena`;
+при `egress_browser: false` браузер идёт напрямую (`--no-proxy-server`).
+
 Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) дополнительно требуют
 `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым
 cross-site POST с loopback. GET-запросы админки доступны только с loopback и

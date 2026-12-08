@@ -711,6 +711,7 @@ async def test_ui_xss_payloads_are_escaped_in_html() -> None:
 
     assert api.headers["content-type"].startswith("application/json")
     assert api.json()["providers"][0]["name"] == payload
+    assert api.json()["providers"][0]["egress_browser"] is False
 
 
 @pytest.mark.asyncio

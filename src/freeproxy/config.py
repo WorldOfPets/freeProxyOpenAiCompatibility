@@ -218,6 +218,11 @@ class ProviderConfig(BaseModel):
     # Opt-in to the managed egress proxy pool. Auth, captcha, login and
     # verification traffic never uses the pool even when this is true.
     egress_proxy: bool = False
+    # Opt-in to routing the Qwen/Arena Playwright context through the same
+    # pool. It requires ``egress_proxy`` and only applies to browser natives:
+    # with ``false`` the browser stays direct (``--no-proxy-server``) even when
+    # HTTP control/catalog traffic uses the pool.
+    egress_browser: bool = False
 
     @field_validator("base_url")
     @classmethod
@@ -305,6 +310,15 @@ class ProviderConfig(BaseModel):
             raise ValueError(f"provider '{self.id}': api_key contains a newline")
         if self.enabled and self.auth_mode != "none" and self.auth_required and not key.strip():
             raise ValueError(f"provider '{self.id}': auth_required is true but api_key is empty")
+        if self.egress_browser and not self.egress_proxy:
+            raise ValueError(
+                f"provider '{self.id}': egress_browser=true requires egress_proxy=true"
+            )
+        if self.egress_browser and self.native not in {"qwen", "arena"}:
+            raise ValueError(
+                f"provider '{self.id}': egress_browser is only supported for "
+                "native qwen or arena providers"
+            )
         if self.health_url:
             base = urlsplit(self.base_url)
             health = urlsplit(self.health_url)

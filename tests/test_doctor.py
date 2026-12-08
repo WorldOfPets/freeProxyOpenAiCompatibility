@@ -59,6 +59,7 @@ def _write_providers(
     native: str = "deepseek",
     provider_id: str | None = None,
     egress_proxy: bool = False,
+    egress_browser: bool = False,
 ) -> Path:
     provider_id = provider_id or native
     model = f"{provider_id}-chat"
@@ -77,6 +78,7 @@ def _write_providers(
                 "models": [model],
                 "default_model": model,
                 "egress_proxy": egress_proxy,
+                "egress_browser": egress_browser,
             }
         ],
         "aliases": {"auto": [f"{provider_id}/{model}"]},
@@ -1523,6 +1525,65 @@ def test_egress_opt_in_with_mode_off_warns_ignored(tmp_path: Path) -> None:
 
     assert warnings
     assert "ignored" in warnings[0].message
+
+
+@pytest.mark.parametrize("native", ["qwen", "arena"])
+def test_egress_browser_direct_warns_for_browser_natives(tmp_path: Path, native: str) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=native,
+        egress_proxy=True,
+        egress_browser=False,
+    )
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+    browser_warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_browser" in item.message
+    ]
+
+    assert not errors
+    assert browser_warnings
+    assert "browser traffic stays direct" in browser_warnings[0].message
+    assert native in browser_warnings[0].message
+    assert 'Set "egress_browser": true' in browser_warnings[0].hint
+
+
+@pytest.mark.parametrize("native", ["qwen", "arena"])
+def test_egress_browser_opt_in_has_no_direct_warning(tmp_path: Path, native: str) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=native,
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+    browser_warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_browser" in item.message
+    ]
+
+    assert not errors
+    assert not browser_warnings
 
 
 def test_egress_private_url_with_mode_off_is_not_error(tmp_path: Path) -> None:
