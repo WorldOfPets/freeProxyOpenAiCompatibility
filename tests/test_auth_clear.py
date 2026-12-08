@@ -192,6 +192,30 @@ def test_clear_giga_env_keeps_ca_and_unrelated_lines(tmp_path):
     assert "giga-auth-secret" not in render_outcome(outcome)
 
 
+def test_clear_yandex_removes_store_entry_and_warns_about_env(tmp_path):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": "folder-1"})
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "YANDEX_API_KEY=env-key\nYANDEX_FOLDER_ID=env-folder\nKEEP_ME=1\n",
+        encoding="utf-8",
+    )
+
+    cleanup_plan = plan(paths=paths, provider="yandex", env_file=env_file)
+    rendered = render_plan(cleanup_plan)
+    assert "YANDEX_API_KEY" in rendered
+    assert "take precedence" in rendered
+    assert "test-yandex-key" not in rendered
+    assert "folder-1" not in rendered
+
+    outcome = execute(cleanup_plan)
+    assert outcome.store_entries == ("yandex",)
+    assert store.provider("yandex") is None
+    assert "YANDEX_API_KEY=env-key" in env_file.read_text(encoding="utf-8")
+    assert "KEEP_ME=1" in env_file.read_text(encoding="utf-8")
+
+
 def test_clear_all_removes_vault_passphrase_and_keeps_other_env(tmp_path):
     paths = _paths(tmp_path)
     env_file = tmp_path / ".env"

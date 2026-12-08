@@ -49,9 +49,10 @@ FP_VERIFICATION_FALLBACK_ON_TIMEOUT=false
 | `FP_VERIFICATION_FALLBACK_ON_TIMEOUT` | `false` | bool | после hold-timeout продолжить alias fallback, оставив сессию открытой |
 
 В `config/providers.json` у провайдера есть флаг `"verification": true`.
-Он включён для `glm`, `qwen`, `deepseek`, `arena` и выключен для `giga` и
-`pollinations`. GigaChat обрабатывается отдельно: у него нет браузерного
-профиля, поэтому возвращается actionable-ошибка `env_config` без сессии.
+Он включён для `glm`, `qwen`, `deepseek`, `arena` и выключен для `giga`,
+`yandex` и `pollinations`. GigaChat обрабатывается отдельно: у него нет браузерного
+профиля, поэтому возвращается actionable-ошибка `env_config` без сессии. Yandex
+тоже без browser-профиля: его API-ключ вводится вручную, HITL-сессия не нужна.
 
 ## Поток
 

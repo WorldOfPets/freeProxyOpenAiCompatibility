@@ -16,6 +16,11 @@ from .http import HealthResult, ProviderHTTP
 
 logger = logging.getLogger("freeproxy.provider")
 
+# /readyz is unauthenticated and each provider health probe may call upstream
+# metadata. A 30 s cache bounds that traffic without hiding a real outage for
+# long; force=True is still available for explicit checks.
+_HEALTH_CACHE_SECONDS = 30.0
+
 
 class _CircuitBreaker:
     def __init__(self) -> None:
@@ -347,6 +352,10 @@ class ProviderRuntime:
             await resume()
 
     async def refresh_models(self, timeout_seconds: float) -> list[str]:
+        if not self.config.discover_models:
+            # Static registries (e.g. Yandex AI Studio returns gpt:// URIs plus
+            # a folder ID) must never be queried for discovery.
+            return []
         try:
             models = await self.http.list_models(timeout_seconds)
         except Exception as exc:  # noqa: BLE001 - discovery must never break serving
@@ -366,7 +375,7 @@ class ProviderRuntime:
     async def check_health(self, *, force: bool = False) -> HealthResult:
         async with self._health_lock:
             now = time.monotonic()
-            if not force and now - self._health_checked_at < 5.0:
+            if not force and now - self._health_checked_at < _HEALTH_CACHE_SECONDS:
                 return self._health
             self._health = await self.http.health(self._health_timeout)
             self._health_checked_at = time.monotonic()
@@ -393,6 +402,10 @@ class ProviderRuntime:
             "models": self.known_models,
             "default_model": self.config.default_model,
             "supports_tools": self.config.supports_tools,
+            "supports_vision": self.config.supports_vision,
+            "max_tokens_field": self.config.max_tokens_field,
+            "discover_models": self.config.discover_models,
+            "rewrite_response_model": self.config.rewrite_response_model,
             "demo": self.config.demo,
             "egress_proxy": self.config.egress_proxy,
             "egress_browser": self.config.egress_browser,

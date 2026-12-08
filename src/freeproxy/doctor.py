@@ -1068,7 +1068,11 @@ def _giga_provider_enabled(ctx: _Context) -> bool:
     just mean we cannot tell, so the GigaChat check stays silent about enablement.
     """
     try:
-        config = load_proxy_config(_providers_file(ctx), env=ctx.raw)
+        config = load_proxy_config(
+            _providers_file(ctx),
+            env=ctx.raw,
+            auth_store=ctx.settings.auth_store_path if ctx.settings else None,
+        )
     except (ConfigurationError, OSError, UnicodeError):
         return False
     return any(provider.enabled and provider.native == "giga" for provider in config.providers)
@@ -1082,7 +1086,11 @@ def _enabled_store_providers(ctx: _Context) -> set[str] | None:
     themselves are surfaced by `_providers_findings`.
     """
     try:
-        config = load_proxy_config(_providers_file(ctx), env=ctx.raw)
+        config = load_proxy_config(
+            _providers_file(ctx),
+            env=ctx.raw,
+            auth_store=ctx.settings.auth_store_path if ctx.settings else None,
+        )
     except (ConfigurationError, OSError, UnicodeError):
         return None
     return {
@@ -1101,7 +1109,11 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
         default_alias = env_value(ctx.raw, "FP_DEFAULT_ALIAS") or "auto"
 
     try:
-        config = load_proxy_config(providers_file, env=ctx.raw)
+        config = load_proxy_config(
+            providers_file,
+            env=ctx.raw,
+            auth_store=ctx.settings.auth_store_path if ctx.settings else None,
+        )
     except ConfigurationError as exc:
         findings.append(
             Finding(
@@ -1407,7 +1419,11 @@ def _egress_findings(
             )
 
     try:
-        config = load_proxy_config(_providers_file(ctx), env=ctx.raw)
+        config = load_proxy_config(
+            _providers_file(ctx),
+            env=ctx.raw,
+            auth_store=ctx.settings.auth_store_path if ctx.settings else None,
+        )
     except (ConfigurationError, OSError, UnicodeError):
         # The providers check already reports an unreadable/invalid registry.
         config = None
