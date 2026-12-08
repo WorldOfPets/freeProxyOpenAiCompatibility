@@ -23,6 +23,10 @@ FreeProxyAPI умеет направлять часть исходящего т�
 непустой. Подробности — в разделе
 [«Allowlist назначений»](#allowlist-назначений).
 
+Четвёртый — `egress_region`: выбор endpoints по операторской метке из
+`FP_PROXY_REGIONS` (не GeoIP). Подробности — в разделе
+[«Регионы»](#регионы).
+
 Интерактивный вход (`freeproxy-auth`), проверка (`freeproxy-verify`), OAuth
 token endpoint GigaChat, Aliyun captcha SDK и установка CA **всегда идут
 напрямую**. Gateway-браузер Qwen/Arena использует прокси только при
@@ -183,6 +187,8 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
    ```dotenv
    FP_PROXY_URLS=http://proxy1.example:3128,http://proxy2.example:3128
    FP_PROXY_MODE=egress
+   # Необязательно: операторские регионы для выбора endpoint'а провайдером.
+   FP_PROXY_REGIONS={"http://proxy1.example:3128": "eu", "http://proxy2.example:3128": "us"}
    # Только для локального доверенного sidecar:
    # FP_PROXY_ALLOW_PRIVATE=true
    ```
@@ -211,6 +217,11 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
    непустым списком включается default deny — через прокси можно ходить только
    на перечисленные хосты. Пустой список `[]` — ошибка конфигурации.
    Механика и примеры: [«Allowlist назначений»](#allowlist-назначений).
+
+   Необязательный `"egress_region": "eu"` ограничивает провайдера прокси с
+   этой меткой из `FP_PROXY_REGIONS`; без здорового endpoint'а в регионе
+   запрос fail closed, кросс-регионального fallback нет. См.
+   [«Регионы»](#регионы).
 
    Для Qwen/Arena, у которых chat идёт через браузер, нужен второй флаг:
 
@@ -435,6 +446,101 @@ Arena catalog HTTP с allowlist (только `FP_PROXY_MODE=all`):
 на самом прокси: gateway увидит только `CONNECT host:port`, но не сможет
 применить политику к браузерным запросам.
 
+## Регионы
+
+`egress_region` ограничивает провайдера конкретной группой прокси. Регион —
+**операторская метка, а не GeoIP**: шлюз не определяет страну или провайдера
+прокси и не проверяет, где он физически находится. Смысл метки задаёт
+оператор: `eu`, `us`, `college`, `warp`, `home` и т.п.
+
+### Настройка
+
+1. Пометьте прокси в `FP_PROXY_REGIONS` — JSON-объект `safe_url` → тег:
+
+   ```dotenv
+   FP_PROXY_REGIONS={"http://proxy1.example:3128": "eu", "http://proxy2.example:3128": "us"}
+   ```
+
+   - ключ — `safe_url` без credentials, path, query и fragment;
+     default-порты нормализуются: `http://proxy.example` и
+     `http://proxy.example:80` — один и тот же ключ;
+   - значение — lowercase-тег `^[a-z0-9][a-z0-9_-]{0,31}$`; пробелы вокруг
+     срезаются, регистр приводится к нижнему;
+   - ключ должен соответствовать одному из `FP_PROXY_URLS`. Неизвестный
+     ключ, credentials в ключе, конфликтующие дубликаты и невалидный тег —
+     ошибка старта;
+   - если два endpoint'а имеют одинаковый `safe_url` (разные credentials),
+     регион применяется к обоим;
+   - пустой `FP_PROXY_REGIONS=` означает «регионов нет», а не ошибку.
+
+2. Укажите регион у провайдера в `config/providers.json`:
+
+   ```json
+   {
+     "id": "glm",
+     "egress_proxy": true,
+     "egress_region": "eu"
+   }
+   ```
+
+   `egress_region` требует `egress_proxy: true`. Его можно совмещать с
+   `egress_allow_hosts` (применяются оба фильтра) и с `egress_browser: true`
+   (регион применяется и к Playwright-контексту Qwen/Arena).
+
+### Семантика выбора
+
+- Провайдер **без** `egress_region` может использовать любой endpoint, в том
+  числе помеченный регионом.
+- Провайдер **с** `egress_region` использует только endpoints с точно этим
+  регионом. Endpoints без региона и endpoints других регионов ему не подходят.
+- Если в регионе нет здорового прокси, запрос завершается fail closed:
+  `EgressProxyUnavailable` (у клиента обычно `503 provider_unavailable`).
+  Кросс-регионального fallback и direct-fallback нет.
+- Sticky selection привязан к `(provider_id, region)`: HTTP-транспорт и
+  browser Qwen/Arena одного провайдера с одним регионом используют один и тот
+  же endpoint. Отдельного browser-пула или отдельного sticky для browser нет.
+- Health-check не region-aware: проверяются все endpoints пула с общим
+  `FP_PROXY_HEALTH_URL` и периодом. Наличие региона не исключает endpoint из
+  проверок и не создаёт отдельный health URL.
+- При старте шлюз проверяет, что у каждого провайдера с `egress_proxy=true`
+  и `egress_region` есть хотя бы один endpoint с этим тегом; иначе —
+  `ConfigurationError` (без credentials). При `FP_PROXY_MODE=off` это не
+  ошибка: egress игнорируется целиком.
+
+### Примеры
+
+Generic HTTP-провайдер с регионом и allowlist:
+
+```json
+{
+  "id": "glm",
+  "base_url": "https://glm.example.com/v1",
+  "egress_proxy": true,
+  "egress_region": "eu",
+  "egress_allow_hosts": ["glm.example.com"]
+}
+```
+
+Qwen/Arena browser egress с регионом:
+
+```json
+{
+  "id": "qwen",
+  "native": "qwen",
+  "egress_proxy": true,
+  "egress_browser": true,
+  "egress_region": "college"
+}
+```
+
+Для Qwen `egress_allow_hosts` по-прежнему запрещён (chat browser-only). У
+Arena allowlist в `all` покрывает только catalog HTTP; browser chat direct,
+поэтому для browser нужен ACL на прокси.
+
+Если несколько провайдеров должны выходить через разные регионы, пометьте
+прокси и задайте каждому провайдеру свой `egress_region`. Один endpoint может
+иметь только один регион.
+
 ## Матрица провайдеров
 
 | Провайдер | HTTP-трафик (`egress_proxy: true`) | Browser (`egress_browser: true`) | Всегда напрямую |
@@ -445,6 +551,10 @@ Arena catalog HTTP с allowlist (только `FP_PROXY_MODE=all`):
 | Generic HTTP / Pollinations | chat; в `all` — ещё models/health/discovery | не применимо | в `egress` — models/health/discovery |
 | Qwen (`native: qwen`) | служебный HTTP (models/health считаются локально) | весь Playwright-контекст: страница, WAF/Cloudflare-челлендж, localStorage-токен, `/api/v2/*`, SSE | `freeproxy-auth`, `freeproxy-verify`, token store |
 | Arena (`native: arena`) | catalog HTTP в `all` | весь Playwright-контекст: страница, Cloudflare/reCAPTCHA-челлендж, SSE | `freeproxy-auth`, `freeproxy-verify` |
+
+Выбор конкретного endpoint'а внутри разрешённого режима дополнительно
+фильтруется по `egress_region`: region-bound провайдер видит только прокси с
+этой меткой. Health-check при этом остаётся общим для всех endpoints.
 
 У native-провайдеров health/models часто считаются локально по token store и
 не делают сетевой запрос. Поэтому `all` для GLM/DeepSeek/GigaChat почти не
@@ -471,6 +581,7 @@ Arena catalog HTTP с allowlist (только `FP_PROXY_MODE=all`):
 | Переменная | По умолчанию | Ограничения и смысл |
 |---|---:|---|
 | `FP_PROXY_URLS` | пусто | HTTP(S)-прокси через запятую или перевод строки; credentials в URL допустимы; пустые и дублирующиеся записи отбрасываются |
+| `FP_PROXY_REGIONS` | пусто | JSON-объект `safe_url -> регион` (без credentials); пустое значение допустимо; неизвестный ключ или невалидный тег — ошибка старта |
 | `FP_PROXY_MODE` | `off` | `off`, `egress` или `all`; значение кроме `off` требует хотя бы одного URL |
 | `FP_PROXY_ALLOW_PRIVATE` | `false` | разрешить loopback/private/link-local/reserved/multicast/unspecified и `localhost`; только для доверенного локального sidecar |
 | `FP_PROXY_HEALTH_URL` | `https://1.1.1.1/cdn-cgi/trace` | абсолютный HTTP(S)-URL без credentials, query и fragment; через него проверяется каждый прокси |
@@ -480,10 +591,11 @@ Arena catalog HTTP с allowlist (только `FP_PROXY_MODE=all`):
 | `FP_PROXY_COOLDOWN_SECONDS` | `60` | длительность cooldown; `> 0`, `<= 3600` |
 | `FP_PROXY_MAX_ATTEMPTS` | `2` | сколько endpoint'ов пробовать на один запрос; `1..5` |
 
-Новых переменных окружения для browser egress и destination allowlist нет:
+Переменных окружения для browser egress и destination allowlist нет:
 `egress_browser` и `egress_allow_hosts` задаются только в
-`config/providers.json`. Пул для HTTP и browser один и тот же — `FP_PROXY_URLS`
-и режим `FP_PROXY_MODE` общие.
+`config/providers.json`. Регионы задаются в `FP_PROXY_REGIONS` (endpoint ->
+метка) и `egress_region` (провайдер). Пул для HTTP и browser один и тот же —
+`FP_PROXY_URLS`, `FP_PROXY_REGIONS` и режим `FP_PROXY_MODE` общие.
 
 Каждый URL должен быть абсолютным `http://` или `https://` без path (пустой
 path и `/` допустимы), query и fragment. Порт по умолчанию — `80` для HTTP и
@@ -582,6 +694,7 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
     {
       "index": 0,
       "safe_url": "http://proxy.example:8080",
+      "region": "eu",
       "healthy": true,
       "latency_ms": 42.5,
       "failures": 0,
@@ -595,6 +708,7 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 - `enabled` — создан ли активный пул; при `off` или пустом списке `false`.
 - `mode` — `off`, `egress` или `all`.
 - `safe_url` — `scheme://host:port` без username/password.
+- `region` — операторская метка endpoint'а или `null`.
 - `healthy` — `true`/`false`/`null` (последний — probe ещё не завершался).
 - `failures`, `cooldown_remaining`, `last_error` — состояние и последняя
   безопасная причина сбоя без URL, traceback и credentials.
@@ -602,12 +716,14 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 В элементах массива `providers` у `GET /admin/providers` и `GET /admin/status`
 есть булевы `egress_proxy` и `egress_browser`: первый показывает HTTP-opt-in,
 второй — browser-opt-in Qwen/Arena. Там же `egress_allow_hosts` — нормализованный
-список хостов или `null` (allowlist не задан, разрешены все назначения).
+список хостов или `null` (allowlist не задан, разрешены все назначения), и
+`egress_region` — операторская метка региона или `null`.
 
 `freeproxy-status` печатает секцию `Egress proxy` с mode, количеством
 валидных URL, списком opted-in провайдеров, их политикой
-(`provider_policies`: `id`, `allow_hosts`, `browser`) и ошибкой конфигурации.
-Сами URL прокси и credentials не выводятся; хосты allowlist — не секрет.
+(`provider_policies`: `id`, `allow_hosts`, `region`, `browser`), картой
+`regions` (`safe_url -> region`) и ошибкой конфигурации. Сами URL прокси и
+credentials не выводятся; хосты allowlist и region-метки — не секрет.
 `freeproxy-doctor` проверяет:
 
 - пустой `FP_PROXY_URLS` при `FP_PROXY_MODE != off`;
@@ -633,7 +749,12 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 - Arena с `egress_allow_hosts` — отдельный WARNING: в `egress` режиме allowlist
   не действует (catalog и браузер direct), в `all` покрывает только catalog
   HTTP; browser chat всегда direct. Qwen с `egress_allow_hosts` — ошибка
-  конфигурации, шлюз не стартует.
+  конфигурации, шлюз не стартует;
+- `FP_PROXY_REGIONS` — ERROR при invalid JSON/не объекте, неизвестном
+  `safe_url`, credentials в ключе, конфликтующих дубликатах и невалидном теге;
+- провайдер с `egress_region` при `FP_PROXY_MODE != off` и отсутствии endpoint
+  с этим тегом — ERROR (шлюз не стартует). При `FP_PROXY_MODE=off` это не
+  ERROR: egress игнорируется, остаётся warning про opt-in.
 
 Типовые ошибки и их разбор — в
 [troubleshooting.md](troubleshooting.md#egress-прокси).
@@ -641,6 +762,13 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 ## Ограничения
 
 - Только HTTP/HTTPS-прокси. SOCKS5, PAC и цепочки прокси не поддерживаются.
+- `egress_region` — операторская метка, не GeoIP. Шлюз не проверяет страну,
+  провайдера или физическое расположение прокси; неверная метка приведёт к
+  fail closed, а не к автоматическому выбору «правильного» региона.
+- Один endpoint имеет не более одного региона; провайдер выбирает ровно один
+  регион. Кросс-регионального fallback нет, endpoints без региона недоступны
+  region-bound провайдеру. Отдельного region-scope для HTTP и browser пока нет:
+  оба используют одну метку и один sticky endpoint.
 - Playwright проксирует весь browser context; отдельный прокси на запрос
   невозможен. Внутри одного браузерного запроса failover нет. Без
   `egress_browser: true` браузер Qwen/Arena всегда стартует с

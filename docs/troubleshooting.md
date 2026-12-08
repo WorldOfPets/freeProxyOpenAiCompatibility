@@ -112,6 +112,34 @@ fallback и штраф прокси при этом не выполняются.
 `/admin/providers` смотрите `egress_proxy.endpoints` и `egress_allow_hosts`,
 а не `last_error`.
 
+### `egress_region` / нет прокси в регионе
+
+Провайдер с `egress_region` использует только endpoints, которым в
+`FP_PROXY_REGIONS` назначен **точно этот** тег. Endpoints без региона и
+endpoints других регионов не подходят. Кросс-регионального fallback и direct
+fallback нет: если в регионе нет здорового прокси, клиент обычно получает
+`503 provider_unavailable`.
+
+Что проверить:
+
+- ключ в `FP_PROXY_REGIONS` — это `safe_url` без credentials, path, query и
+  fragment (`http://proxy.example:3128`, а не `proxy.example` и не URL с
+  логином/паролем); default-порты нормализуются;
+- тег провайдера и тег в `FP_PROXY_REGIONS` совпадают после lowercase/strip;
+  `eu` и `us` — разные регионы, опечатка (`EU `, `europe`) не матчится;
+- все endpoint'ы региона реально присутствуют в `FP_PROXY_URLS`; unknown key —
+  ошибка старта, а не молчаливое игнорирование;
+- если шлюз не стартует с `requires egress region`, добавьте тег хотя бы
+  одному прокси или уберите `egress_region` у провайдера;
+- `freeproxy-doctor` показывает ERROR для unknown key, invalid tag и
+  отсутствующего у пула региона; `freeproxy-status` печатает карту `regions`
+  и регион в `provider_policies`;
+- регион — операторская метка, не GeoIP: шлюз не проверяет фактическую страну
+  прокси. Ошибочная метка приведёт к fail closed, а не к «умному» выбору.
+
+При `FP_PROXY_MODE=off` регион не используется: это не ошибка, действует
+общий warning про игнорируемый egress.
+
 ### Qwen/Arena egress не работает
 
 Проверьте `egress_browser` в записи провайдера:

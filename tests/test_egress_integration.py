@@ -63,6 +63,34 @@ def _pool(
     )
 
 
+def _regional_pool(
+    mode: EgressProxyMode,
+    handlers: dict[str, Handler],
+    regions: dict[str, str],
+    *,
+    failure_threshold: int = 1,
+    max_attempts: int = 2,
+) -> ProxyPool:
+    """Pool with one endpoint per host, each bound to its own MockTransport."""
+
+    raw = ",".join(f"http://{host}:8080" for host in handlers)
+
+    def factory(endpoint: Any, verify: bool | str) -> httpx.AsyncBaseTransport:
+        return httpx.MockTransport(handlers[endpoint.host])
+
+    return ProxyPool(
+        parse_proxy_urls(raw),
+        mode=mode,
+        regions=regions,
+        transport_factory=factory,
+        health_probe=_healthy_probe,
+        health_interval_seconds=3600.0,
+        failure_threshold=failure_threshold,
+        max_attempts=max_attempts,
+        allow_private=True,
+    )
+
+
 def _provider_config(*, egress_proxy: bool, base_url: str = "https://glm.test/v1") -> ProxyConfig:
     provider = make_provider(
         "glm",
@@ -563,6 +591,7 @@ def _native_browser_config(
     model: str,
     egress_browser: bool = False,
     egress_allow_hosts: list[str] | None = None,
+    egress_region: str | None = None,
 ) -> ProxyConfig:
     provider = make_provider(
         provider_id,
@@ -579,6 +608,7 @@ def _native_browser_config(
             "egress_proxy": egress_proxy,
             "egress_browser": egress_browser,
             "egress_allow_hosts": egress_allow_hosts,
+            "egress_region": egress_region,
             "auth_required": False,
             "models_path": "/v1/models",
             "chat_path": "/v1/chat/completions",
@@ -835,6 +865,7 @@ def _allowlist_provider(
     *,
     base_url: str,
     allow_hosts: list[str] | None,
+    region: str | None = None,
 ) -> Any:
     return make_provider(
         provider_id,
@@ -847,6 +878,7 @@ def _allowlist_provider(
         update={
             "egress_proxy": True,
             "egress_allow_hosts": allow_hosts,
+            "egress_region": region,
         }
     )
 
@@ -1259,3 +1291,191 @@ async def test_arena_catalog_allowlist_applies_without_browser_egress(
                 httpx.Request("GET", "https://other.test/nextjs-api/model-catalog")
             )
     assert len(proxy_requests) == 1
+
+
+# --- operator regions -------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_provider_region_uses_only_the_matching_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    eu_requests: list[httpx.Request] = []
+
+    async def eu_handler(request: httpx.Request) -> httpx.Response:
+        eu_requests.append(request)
+        return completion(model="glm-4.7", content="from eu")
+
+    def us_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected us proxy request: {request.url}")
+
+    pool = _regional_pool(
+        EgressProxyMode.EGRESS,
+        {"eu.proxy": eu_handler, "us.proxy": us_handler},
+        {"http://eu.proxy:8080": "eu", "http://us.proxy:8080": "us"},
+    )
+    provider = _allowlist_provider(
+        "glm",
+        base_url="https://glm.test/v1",
+        allow_hosts=None,
+        region="eu",
+    )
+    config = _allowlist_config([provider])
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"direct transport must not be used: {request.url}")
+
+    async with _gateway(
+        monkeypatch,
+        pool=pool,
+        config=config,
+        direct_handler=direct_handler,
+    ) as (app, client):
+        response = await client.post(
+            "/v1/chat/completions", json=CHAT_PAYLOAD, headers=auth_headers
+        )
+        status = app.state.runtimes["glm"].status()
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "from eu"
+    assert [request.url.host for request in eu_requests] == ["glm.test"]
+    assert status["egress_region"] == "eu"
+    assert pool.regions == {"http://eu.proxy:8080": "eu", "http://us.proxy:8080": "us"}
+
+
+@pytest.mark.asyncio
+async def test_missing_provider_region_fails_startup() -> None:
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _regional_pool(
+        EgressProxyMode.EGRESS,
+        {"us.proxy": unused_proxy},
+        {"http://us.proxy:8080": "us"},
+    )
+    provider = _allowlist_provider(
+        "glm",
+        base_url="https://glm.test/v1",
+        allow_hosts=None,
+        region="eu",
+    )
+    app = create_app(
+        make_settings(),
+        _allowlist_config([provider]),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+
+    with pytest.raises(ConfigurationError, match="requires egress region 'eu'"):
+        async with LifespanManager(app):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_missing_provider_region_does_not_fail_startup_when_pool_is_off() -> None:
+    provider = _allowlist_provider(
+        "glm",
+        base_url="https://glm.test/v1",
+        allow_hosts=None,
+        region="eu",
+    )
+    app = create_app(
+        make_settings(proxy_mode="off"),
+        _allowlist_config([provider]),
+        start_discovery=False,
+    )
+
+    async with LifespanManager(app):
+        assert app.state.egress_pool is None
+
+
+@pytest.mark.asyncio
+async def test_qwen_browser_provider_is_region_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_create_qwen_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_qwen_app", fake_create_qwen_app)
+
+    def unused_proxy(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected proxy request: {request.url}")
+
+    pool = _regional_pool(
+        EgressProxyMode.EGRESS,
+        {"eu.proxy": unused_proxy, "us.proxy": unused_proxy},
+        {"http://eu.proxy:8080": "eu", "http://us.proxy:8080": "us"},
+    )
+    app = create_app(
+        make_settings(),
+        _native_browser_config(
+            "qwen",
+            egress_proxy=True,
+            egress_browser=True,
+            egress_region="eu",
+            model="qwen3.7-max",
+        ),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        # Qwen chat is browser-only: there is no HTTP chat transport, but the
+        # Playwright selector must be region-bound.
+        assert captured["transport"] is None
+        provider = captured["proxy_provider"]
+        assert callable(provider)
+        assert provider() == (0, {"server": "http://eu.proxy:8080"})
+
+
+@pytest.mark.asyncio
+async def test_arena_catalog_transport_is_region_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    eu_requests: list[httpx.Request] = []
+
+    def fake_create_arena_app(*args: Any, **kwargs: Any) -> _StubNativeApp:
+        captured.update(kwargs)
+        return _StubNativeApp()
+
+    monkeypatch.setattr(gateway_main, "create_arena_app", fake_create_arena_app)
+
+    def eu_handler(request: httpx.Request) -> httpx.Response:
+        eu_requests.append(request)
+        return httpx.Response(200, json={"models": []})
+
+    def us_handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected us proxy request: {request.url}")
+
+    pool = _regional_pool(
+        EgressProxyMode.ALL,
+        {"eu.proxy": eu_handler, "us.proxy": us_handler},
+        {"http://eu.proxy:8080": "eu", "http://us.proxy:8080": "us"},
+    )
+    app = create_app(
+        make_settings(),
+        _native_browser_config(
+            "arena",
+            egress_proxy=True,
+            egress_browser=False,
+            egress_region="eu",
+            model="model-one",
+        ),
+        egress_pool=pool,
+        start_discovery=False,
+    )
+    async with LifespanManager(app):
+        assert captured["proxy_provider"] is None
+        transport = captured["http_transport"]
+        assert isinstance(transport, ProxyPoolTransport)
+        assert transport._region == "eu"
+
+        response = await transport.handle_async_request(
+            httpx.Request("GET", "https://arena.ai/nextjs-api/model-catalog")
+        )
+        assert response.status_code == 200
+        assert [request.url.host for request in eu_requests] == ["arena.ai"]

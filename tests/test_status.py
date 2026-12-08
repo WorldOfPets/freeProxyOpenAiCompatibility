@@ -38,6 +38,7 @@ def _write_providers(
     egress_proxy: bool = False,
     egress_browser: bool = False,
     egress_allow_hosts: list[str] | None = None,
+    egress_region: str | None = None,
 ) -> Path:
     config = {
         "version": 1,
@@ -56,6 +57,7 @@ def _write_providers(
                 "egress_proxy": egress_proxy,
                 "egress_browser": False,
                 "egress_allow_hosts": egress_allow_hosts,
+                "egress_region": egress_region,
             },
             {
                 "id": "qwen",
@@ -837,6 +839,7 @@ def test_egress_proxy_defaults_to_off(tmp_path: Path) -> None:
         "configured": 0,
         "providers": [],
         "provider_policies": [],
+        "regions": {},
         "error": None,
     }
     human = status.render(data)
@@ -865,9 +868,10 @@ def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
         "configured": 2,
         "providers": ["deepseek", "qwen"],
         "provider_policies": [
-            {"id": "deepseek", "allow_hosts": None, "browser": False},
-            {"id": "qwen", "allow_hosts": None, "browser": True},
+            {"id": "deepseek", "allow_hosts": None, "region": None, "browser": False},
+            {"id": "qwen", "allow_hosts": None, "region": None, "browser": True},
         ],
+        "regions": {},
         "error": None,
     }
     human = status.render(data)
@@ -901,13 +905,43 @@ def test_egress_proxy_reports_destination_allowlist(tmp_path: Path) -> None:
         {
             "id": "deepseek",
             "allow_hosts": ["chat.deepseek.com", "*.deepseek.com"],
+            "region": None,
             "browser": False,
         },
-        {"id": "qwen", "allow_hosts": None, "browser": False},
+        {"id": "qwen", "allow_hosts": None, "region": None, "browser": False},
     ]
     human = status.render(data)
     assert "chat.deepseek.com" in human
     assert "*.deepseek.com" in human
+
+
+def test_egress_proxy_reports_regions_and_provider_region(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "EU"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True, egress_region="eu")
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+
+    assert data["egress_proxy"]["regions"] == {"http://proxy.example:8080": "eu"}
+    assert data["egress_proxy"]["provider_policies"] == [
+        {
+            "id": "deepseek",
+            "allow_hosts": None,
+            "region": "eu",
+            "browser": False,
+        },
+        {"id": "qwen", "allow_hosts": None, "region": None, "browser": False},
+    ]
+    human = status.render(data)
+    assert "http://proxy.example:8080 -> eu" in human
+    assert "region eu" in human
+    assert "proxy-pass" not in human
 
 
 def test_egress_proxy_invalid_url_reports_error_without_secrets(tmp_path: Path) -> None:
@@ -1019,3 +1053,18 @@ def test_egress_raw_fallback_private_flag_still_defaults_to_false() -> None:
     assert payload["configured"] == 1
     assert payload["error"] is not None
     assert "private or local" in payload["error"]
+
+
+def test_egress_raw_fallback_parses_proxy_regions() -> None:
+    payload = status._egress_payload(
+        None,
+        None,
+        {
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "EU"}',
+        },
+    )
+
+    assert payload["regions"] == {"http://proxy.example:8080": "eu"}
+    assert payload["error"] is None

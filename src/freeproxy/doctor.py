@@ -44,7 +44,13 @@ from .config import (
     resolve_giga_env,
     validation_errors,
 )
-from .egress import EgressProxyMode, ProxyEndpoint, host_matches_allowlist, parse_proxy_urls
+from .egress import (
+    EgressProxyMode,
+    ProxyEndpoint,
+    host_matches_allowlist,
+    parse_proxy_regions,
+    parse_proxy_urls,
+)
 
 Level = Literal["ok", "warn", "error"]
 
@@ -1371,6 +1377,35 @@ def _egress_findings(
                             )
                         )
 
+    if ctx.settings is not None:
+        regions_raw: object = ctx.settings.proxy_regions
+    else:
+        regions_raw = env_value(ctx.raw, "FP_PROXY_REGIONS") or ""
+    regions: dict[str, str] = {}
+    try:
+        regions = parse_proxy_regions(regions_raw, endpoints or [])
+    except ValueError as exc:
+        # The helper names only the entry index or canonical safe_url; the raw
+        # JSON and any credentials never reach the finding.
+        findings.append(
+            Finding(
+                ERROR,
+                "egress",
+                f"FP_PROXY_REGIONS is invalid: {_clip(exc, 200)}.",
+                "Use a JSON object mapping each configured proxy safe_url (scheme://host:port, "
+                "no credentials) to a lowercase region tag such as eu, us, college or warp.",
+            )
+        )
+    else:
+        if regions:
+            findings.append(
+                Finding(
+                    OK,
+                    "egress",
+                    f"FP_PROXY_REGIONS: {len(regions)} endpoint(s) assigned to a region.",
+                )
+            )
+
     try:
         config = load_proxy_config(_providers_file(ctx), env=ctx.raw)
     except (ConfigurationError, OSError, UnicodeError):
@@ -1404,6 +1439,25 @@ def _egress_findings(
                 "egress_proxy from config/providers.json.",
             )
         )
+
+    if mode is not EgressProxyMode.OFF:
+        region_tags = set(regions.values())
+        for provider in opted_in:
+            if provider.egress_region is None or provider.egress_region in region_tags:
+                continue
+            findings.append(
+                Finding(
+                    ERROR,
+                    "egress",
+                    f"Provider '{provider.id}' requires egress region "
+                    f"'{provider.egress_region}', but no configured proxy is assigned "
+                    "to that region.",
+                    f"Add a '{provider.egress_region}' entry for at least one proxy "
+                    "safe_url to FP_PROXY_REGIONS, fix a typo, or remove egress_region "
+                    "from config/providers.json. Startup fails and requests fail closed; "
+                    "there is no cross-region fallback.",
+                )
+            )
 
     browser_direct = [
         provider

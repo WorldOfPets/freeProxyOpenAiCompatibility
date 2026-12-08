@@ -68,7 +68,12 @@ direct-fallback. Если у провайдера задан `egress_allow_hosts
 (`403 egress_destination_denied`), не меняет health/cooldown прокси и не
 штрафует breaker. Native-провайдеры маппят эту ошибку в свой 403 через
 `native/common.py`, чтобы gateway не принял policy deny за auth/WAF-сигнал.
-Детали: [egress-proxy.md](egress-proxy.md).
+`egress_region` добавляет второй фильтр: `ProxyPool.select` получает
+`(provider_id, region)`, оставляет только endpoints с этой меткой и хранит
+sticky per `(provider_id, region)`; HTTP-транспорт и Playwright-селектор
+используют один и тот же выбор. Если в регионе нет здорового endpoint'а,
+транспорт fail closed без кросс-регионального fallback. Регион — операторская
+метка, не GeoIP. Детали: [egress-proxy.md](egress-proxy.md).
 
 ## Компоненты
 
@@ -81,7 +86,7 @@ direct-fallback. Если у провайдера задан `egress_allow_hosts
 | `services/proxy.py` | валидация, retry/fallback, SSE, слоты, ошибки |
 | `providers/base.py` | breaker, RPM/квота/concurrency, health, discovery |
 | `providers/http.py` | auth-заголовки, `/models`, `/health`, URL'ы |
-| `egress.py` | opt-in пул HTTP(S)-прокси: health-check, sticky, cooldown, fail closed |
+| `egress.py` | opt-in пул HTTP(S)-прокси: health-check, sticky, region-фильтр, cooldown, fail closed |
 | `native/transport.py` | `StreamingASGITransport`: ответ на `http.response.start`, потоковая передача тела с back-pressure |
 | `native/deepseek.py` | DeepSeek: сессия, completion, SSE, tools, OpenAI JSON/SSE |
 | `native/pow.py` | DeepSeek PoW: WASM через `wasmtime`, `X-DS-PoW-Response` |

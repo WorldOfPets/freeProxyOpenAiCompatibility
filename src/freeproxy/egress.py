@@ -23,17 +23,24 @@ fails with :class:`EgressDestinationDenied`, never falls back to a direct
 connection and never changes proxy health.  A missing allowlist (``None``)
 keeps the historical "any destination" behaviour; an empty allowlist is
 rejected by the provider config because it is ambiguous.
+
+Finally, endpoints can carry an operator-declared region tag (for example
+``eu`` or ``college``) configured through ``FP_PROXY_REGIONS``.  A provider
+with ``egress_region`` may only use endpoints with exactly that tag; a region
+without a healthy endpoint fails closed, and sticky selection is scoped per
+``(provider_id, region)``.  Regions are labels, not GeoIP data.
 """
 
 from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import re
 import socket
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
@@ -400,8 +407,9 @@ def _parse_proxy_entry(
     *,
     position: int,
     allow_private: bool,
+    label: str = "proxy entry",
 ) -> ProxyEndpoint:
-    prefix = f"proxy entry {position}"
+    prefix = f"{label} {position}"
     try:
         parts = urlsplit(value)
     except ValueError:
@@ -492,12 +500,108 @@ def parse_proxy_urls(raw: str, *, allow_private: bool = True) -> list[ProxyEndpo
     return endpoints
 
 
+_REGION_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def normalize_region_tag(value: object) -> str:
+    """Validate and normalise an operator-declared region tag.
+
+    Regions are free-form labels chosen by the operator (``eu``, ``us``,
+    ``college``, ``warp``), not GeoIP data.  They are lowercased and must match
+    ``^[a-z0-9][a-z0-9_-]{0,31}$``.  Error messages never echo the raw value.
+    """
+    if not isinstance(value, str):
+        raise ValueError("region must be a string")
+    region = value.strip().lower()
+    if not region:
+        raise ValueError("region must not be blank")
+    if not _REGION_TAG_RE.fullmatch(region):
+        raise ValueError("region must match ^[a-z0-9][a-z0-9_-]{0,31}$")
+    return region
+
+
+def parse_proxy_regions(
+    raw: str | Mapping[str, str] | None,
+    endpoints: Sequence[ProxyEndpoint],
+) -> dict[str, str]:
+    """Parse ``FP_PROXY_REGIONS`` into canonical ``safe_url -> region``.
+
+    ``None``, an empty string, ``{}`` or a blank string mean "no regions".
+    A string must be a JSON object.  Every key must be a credential-free HTTP
+    proxy URL that exists in *endpoints*; it is canonicalised to
+    :attr:`ProxyEndpoint.safe_url`, so default ports are normalised and two
+    endpoints that share a ``safe_url`` (different credentials) receive the
+    same region.  Unknown keys, credentials in keys and invalid tags are
+    errors.  Messages name only the entry index or canonical ``safe_url`` and
+    never echo the raw JSON or credentials.
+    """
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        try:
+            decoded = json.loads(text)
+        except (json.JSONDecodeError, RecursionError):
+            raise ValueError(
+                "proxy regions must be a JSON object mapping proxy safe_url to region"
+            ) from None
+        if not isinstance(decoded, dict):
+            raise ValueError("proxy regions must be a JSON object")
+        source: Mapping[object, object] = decoded
+    elif isinstance(raw, Mapping):
+        source = raw
+    else:
+        raise ValueError("proxy regions must be a JSON object or mapping")
+    if not source:
+        return {}
+
+    known = {endpoint.safe_url for endpoint in endpoints}
+    regions: dict[str, str] = {}
+    for index, (key, value) in enumerate(source.items(), start=1):
+        if not isinstance(key, str):
+            raise ValueError(f"proxy regions entry {index}: key must be a string")
+        try:
+            endpoint = _parse_proxy_entry(
+                key,
+                position=index,
+                allow_private=True,
+                label="proxy regions entry",
+            )
+        except ValueError as exc:
+            # The parser names only the entry and reason, never the raw URL.
+            raise ValueError(str(exc)) from None
+        if endpoint.username is not None or endpoint.password is not None:
+            raise ValueError(
+                f"proxy regions entry {index}: proxy keys must not contain credentials"
+            )
+        safe_url = endpoint.safe_url
+        if safe_url not in known:
+            raise ValueError(
+                f"proxy regions entry {index}: unknown proxy '{safe_url}' "
+                "(not present in FP_PROXY_URLS)"
+            )
+        try:
+            region = normalize_region_tag(value)
+        except ValueError as exc:
+            raise ValueError(f"proxy regions entry {index}: {exc}") from None
+        existing = regions.get(safe_url)
+        if existing is not None and existing != region:
+            raise ValueError(
+                f"proxy regions entry {index}: proxy '{safe_url}' has conflicting regions"
+            )
+        regions[safe_url] = region
+    return regions
+
+
 @dataclass(slots=True)
 class ProxyState:
     """Mutable health state of one endpoint inside the pool."""
 
     index: int
     endpoint: ProxyEndpoint
+    region: str | None = None
     healthy: bool | None = None
     failures: int = 0
     latency_ms: float | None = None
@@ -520,6 +624,7 @@ class ProxyPool:
         endpoints: Sequence[ProxyEndpoint],
         *,
         mode: EgressProxyMode = EgressProxyMode.EGRESS,
+        regions: Mapping[str, str] | None = None,
         health_url: str = DEFAULT_PROXY_HEALTH_URL,
         health_interval_seconds: float = 60.0,
         health_timeout_seconds: float = 5.0,
@@ -542,8 +647,14 @@ class ProxyPool:
         if cooldown_seconds <= 0:
             raise ValueError("cooldown_seconds must be positive")
 
+        self._regions = parse_proxy_regions(regions, endpoints)
         self._states = [
-            ProxyState(index=index, endpoint=endpoint) for index, endpoint in enumerate(endpoints)
+            ProxyState(
+                index=index,
+                endpoint=endpoint,
+                region=self._regions.get(endpoint.safe_url),
+            )
+            for index, endpoint in enumerate(endpoints)
         ]
         self._mode = EgressProxyMode(mode)
         self._health_url = health_url
@@ -557,7 +668,9 @@ class ProxyPool:
         self._transport_factory = transport_factory or self._default_transport_factory
         self._health_probe = health_probe or self._default_health_probe
         self._transports: dict[tuple[int, bool | str], httpx.AsyncBaseTransport] = {}
-        self._sticky: dict[str, int] = {}
+        # Sticky selection is scoped per (provider, region): HTTP and browser
+        # traffic for the same provider and region share one endpoint.
+        self._sticky: dict[tuple[str, str], int] = {}
         self._cursor = 0
         self._health_task: asyncio.Task[None] | None = None
         self._started = False
@@ -579,6 +692,7 @@ class ProxyPool:
         return cls(
             endpoints,
             mode=settings.proxy_mode,
+            regions=parse_proxy_regions(settings.proxy_regions, endpoints),
             health_url=settings.proxy_health_url,
             health_interval_seconds=settings.proxy_health_interval_seconds,
             health_timeout_seconds=settings.proxy_health_timeout_seconds,
@@ -595,6 +709,19 @@ class ProxyPool:
     @property
     def mode(self) -> EgressProxyMode:
         return self._mode
+
+    @property
+    def regions(self) -> dict[str, str]:
+        """Canonical ``safe_url -> region`` mapping (a copy)."""
+        return dict(self._regions)
+
+    def has_region(self, region: str) -> bool:
+        """True when at least one endpoint carries this region tag."""
+        try:
+            tag = normalize_region_tag(region)
+        except ValueError:
+            return False
+        return any(state.region == tag for state in self._states)
 
     async def start(self) -> None:
         """Validate addresses, run the first probe round and start the loop."""
@@ -651,20 +778,36 @@ class ProxyPool:
         self,
         provider_id: str,
         exclude: set[int] | None = None,
+        region: str | None = None,
     ) -> ProxyState | None:
-        """Pick a healthy proxy, keeping the previous choice per provider."""
+        """Pick a healthy proxy, keeping the previous choice per provider/region.
+
+        With ``region`` set, only endpoints carrying exactly that tag are
+        considered.  There is no cross-region fallback: an empty or unhealthy
+        region returns ``None`` so the caller fails closed.
+        """
         if self._closed or not self.enabled:
             return None
+        if region is not None:
+            try:
+                region = normalize_region_tag(region)
+            except ValueError:
+                # An invalid tag cannot match any endpoint; fail closed.
+                return None
         excluded = exclude or set()
         now = self._clock()
         available = {
-            state.index for state in self._states if self._is_available(state, now, excluded)
+            state.index
+            for state in self._states
+            if (region is None or state.region == region)
+            and self._is_available(state, now, excluded)
         }
         if not available:
             return None
 
         count = len(self._states)
-        sticky = self._sticky.get(provider_id)
+        sticky_key = (provider_id, region or "")
+        sticky = self._sticky.get(sticky_key)
         if sticky is not None and sticky in available and self._states[sticky].failures == 0:
             self._activate(self._states[sticky], now)
             return self._states[sticky]
@@ -684,7 +827,7 @@ class ProxyPool:
         for offset in range(count):
             state = self._states[(start + offset) % count]
             if state.index in choices:
-                self._sticky[provider_id] = state.index
+                self._sticky[sticky_key] = state.index
                 self._activate(state, now)
                 return state
         return None
@@ -735,6 +878,7 @@ class ProxyPool:
             {
                 "index": state.index,
                 "safe_url": state.endpoint.safe_url,
+                "region": state.region,
                 "healthy": state.healthy,
                 "latency_ms": state.latency_ms,
                 "failures": state.failures,
@@ -750,17 +894,25 @@ class ProxyPool:
         *,
         verify: bool | str = True,
         allow_hosts: Sequence[str] | None = None,
+        region: str | None = None,
     ) -> ProxyPoolTransport | None:
         """Return a transport bound to this pool, or ``None`` when disabled.
 
         ``verify`` is forwarded to the proxy transport factory.  It is needed
         because httpx ignores a custom transport's client-level ``verify``.
         ``allow_hosts`` restricts this provider's destinations; ``None`` keeps
-        the historical "any destination" behaviour.
+        the historical "any destination" behaviour.  ``region`` restricts the
+        endpoints to exactly that operator tag.
         """
         if not self.enabled:
             return None
-        return ProxyPoolTransport(self, provider_id, verify=verify, allow_hosts=allow_hosts)
+        return ProxyPoolTransport(
+            self,
+            provider_id,
+            verify=verify,
+            allow_hosts=allow_hosts,
+            region=region,
+        )
 
     def _default_transport_factory(
         self, endpoint: ProxyEndpoint, verify: bool | str
@@ -959,10 +1111,12 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
         *,
         verify: bool | str = True,
         allow_hosts: Sequence[str] | None = None,
+        region: str | None = None,
     ) -> None:
         self._pool = pool
         self._provider_id = provider_id
         self._verify = verify
+        self._region = region
         self._allow_hosts: tuple[str, ...] | None = (
             tuple(normalize_host_pattern(pattern) for pattern in allow_hosts)
             if allow_hosts is not None
@@ -983,7 +1137,7 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
         replayable = _request_is_replayable(request)
 
         for _ in range(self._pool._max_attempts):
-            state = self._pool.select(self._provider_id, exclude=tried)
+            state = self._pool.select(self._provider_id, exclude=tried, region=self._region)
             if state is None:
                 break
             tried.add(state.index)

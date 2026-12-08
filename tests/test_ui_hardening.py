@@ -14,6 +14,7 @@ from starlette.requests import Request
 
 from freeproxy.api.body_limit import BodyLimitMiddleware, connection_close_headers
 from freeproxy.config import Settings
+from freeproxy.egress import EgressProxyMode, ProxyPool, parse_proxy_urls
 from freeproxy.logging import LogBuffer
 from freeproxy.sanitize import redact_text, safe_url
 from freeproxy.ui.errors import UIError
@@ -713,6 +714,7 @@ async def test_ui_xss_payloads_are_escaped_in_html() -> None:
     assert api.json()["providers"][0]["name"] == payload
     assert api.json()["providers"][0]["egress_browser"] is False
     assert api.json()["providers"][0]["egress_allow_hosts"] is None
+    assert api.json()["providers"][0]["egress_region"] is None
 
 
 @pytest.mark.asyncio
@@ -1321,6 +1323,7 @@ async def test_ui_api_providers_reports_egress_allow_hosts() -> None:
             update={
                 "egress_proxy": True,
                 "egress_allow_hosts": ["glm.test", "*.glm.test"],
+                "egress_region": "eu",
             }
         )
         response = await client.get("/ui/api/providers")
@@ -1329,3 +1332,29 @@ async def test_ui_api_providers_reports_egress_allow_hosts() -> None:
     provider = response.json()["providers"][0]
     assert provider["egress_proxy"] is True
     assert provider["egress_allow_hosts"] == ["glm.test", "*.glm.test"]
+    assert provider["egress_region"] == "eu"
+
+
+@pytest.mark.asyncio
+async def test_ui_api_providers_reports_egress_regions() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    pool = ProxyPool(
+        parse_proxy_urls("http://eu.proxy:8080,http://us.proxy:8080"),
+        mode=EgressProxyMode.EGRESS,
+        regions={"http://eu.proxy:8080": "eu", "http://us.proxy:8080": "us"},
+    )
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        app.state.egress_pool = pool
+        response = await client.get("/ui/api/providers")
+
+    assert response.status_code == 200
+    assert response.json()["egress"]["regions"] == {
+        "http://eu.proxy:8080": "eu",
+        "http://us.proxy:8080": "us",
+    }
+    rendered = json.dumps(response.json())
+    assert "username" not in rendered
+    assert "password" not in rendered

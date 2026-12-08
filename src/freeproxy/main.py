@@ -113,17 +113,21 @@ def _giga_provider_config(provider: ProviderConfig, settings: Settings) -> Provi
 
 
 def _browser_proxy_provider(
-    pool: ProxyPool, provider_id: str
+    pool: ProxyPool,
+    provider_id: str,
+    region: str | None = None,
 ) -> Callable[[], tuple[int, dict[str, str]] | None]:
     """Bind the egress pool to a Playwright ``proxy=`` selector.
 
     The returned callable yields ``(index, playwright_proxy)`` or ``None``
     when no healthy proxy is available; the browser transport fails closed in
-    that case.  Only the index is ever logged.
+    that case.  Only the index is ever logged.  ``region`` scopes the selection
+    exactly like the HTTP transport, so one provider/region keeps one sticky
+    endpoint for both paths.
     """
 
     def select() -> tuple[int, dict[str, str]] | None:
-        state = pool.select(provider_id)
+        state = pool.select(provider_id, region=region)
         if state is None:
             return None
         return state.index, state.endpoint.playwright_proxy
@@ -200,6 +204,16 @@ def create_app(
                 control_client: httpx.AsyncClient | None = None
                 profile_controller = None
                 proxy_opt_in = pool is not None and pool.enabled and provider.egress_proxy
+                if (
+                    proxy_opt_in
+                    and provider.egress_region is not None
+                    and not pool.has_region(provider.egress_region)
+                ):
+                    raise ConfigurationError(
+                        f"Provider '{provider.id}' requires egress region "
+                        f"'{provider.egress_region}', but no configured proxy has that "
+                        "region; set FP_PROXY_REGIONS or remove egress_region."
+                    )
                 if proxy_opt_in and provider.native is None:
                     _require_https_egress_urls(provider)
                 proxy_verify: bool | str = True
@@ -227,6 +241,7 @@ def create_app(
                         provider.id,
                         verify=proxy_verify,
                         allow_hosts=provider.egress_allow_hosts,
+                        region=provider.egress_region,
                     )
                     if proxy_opt_in
                     else None
@@ -234,7 +249,11 @@ def create_app(
                 browser_proxy_provider = None
                 browser_proxy_failure = None
                 if proxy_opt_in and provider.egress_browser:
-                    browser_proxy_provider = _browser_proxy_provider(pool, provider.id)
+                    browser_proxy_provider = _browser_proxy_provider(
+                        pool,
+                        provider.id,
+                        provider.egress_region,
+                    )
                     browser_proxy_failure = pool.mark_failure
                 if provider.native is not None:
                     # Test transports double as the direct token path for

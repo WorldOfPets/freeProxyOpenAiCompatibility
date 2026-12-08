@@ -366,6 +366,7 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
     {
       "index": 0,
       "safe_url": "http://proxy.example:8080",
+      "region": "eu",
       "healthy": true,
       "latency_ms": 42.5,
       "failures": 0,
@@ -378,10 +379,13 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 
 `mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo;
 `username`, `password` и credential-bearing `httpx_proxy` в ответ не
-попадают. Без активного пула возвращается `enabled=false`,
+попадают. `region` — операторская метка endpoint'а из `FP_PROXY_REGIONS` или
+`null`. Без активного пула возвращается `enabled=false`,
 `mode` из настроек и пустой `endpoints`. `last_error` — короткая безопасная
-причина сбоя, без URL и traceback. Полное описание режимов, переменных и
-диагностики: [egress-proxy.md](egress-proxy.md).
+причина сбоя, без URL и traceback. `freeproxy-status` дополнительно печатает
+карту `regions` (`safe_url -> region`) и `region` в `provider_policies`.
+Полное описание режимов, регионов, переменных и диагностики:
+[egress-proxy.md](egress-proxy.md).
 
 В массиве `providers` (в `GET /admin/status` и `GET /admin/providers`) у
 каждого провайдера есть поля egress-политики:
@@ -390,7 +394,8 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 {
   "egress_proxy": true,
   "egress_browser": false,
-  "egress_allow_hosts": ["chat.example.com", "*.example.com"]
+  "egress_allow_hosts": ["chat.example.com", "*.example.com"],
+  "egress_region": "eu"
 }
 ```
 
@@ -400,7 +405,9 @@ Playwright-контекст native Qwen/Arena. `egress_browser: true` требу
 при `egress_browser: false` браузер идёт напрямую (`--no-proxy-server`).
 `egress_allow_hosts` — нормализованный allowlist назначений или `null`
 (разрешены все хосты). Пустой список в конфигурации запрещён; allowlist
-несовместим с `egress_browser: true`. Запрос на хост вне allowlist
+несовместим с `egress_browser: true`. `egress_region` — операторская метка
+региона или `null`; провайдер с регионом использует только endpoints с этой
+меткой (без кросс-регионального fallback). Запрос на хост вне allowlist
 завершается ошибкой:
 
 ```json

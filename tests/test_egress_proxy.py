@@ -16,6 +16,8 @@ from freeproxy.egress import (
     ProxyPoolTransport,
     host_matches_allowlist,
     normalize_host_pattern,
+    normalize_region_tag,
+    parse_proxy_regions,
     parse_proxy_urls,
 )
 from freeproxy.errors import ConfigurationError, EgressDestinationDenied
@@ -108,9 +110,11 @@ def _pool(
     failure_threshold: int = 2,
     clock=None,
     allow_private: bool = True,
+    regions=None,
 ) -> ProxyPool:
     return ProxyPool(
         parse_proxy_urls(raw),
+        regions=regions,
         transport_factory=transport_factory,
         health_probe=health_probe,
         max_attempts=max_attempts,
@@ -1678,3 +1682,404 @@ async def test_policy_denial_is_not_reported_as_proxy_unavailable() -> None:
         await transport.handle_async_request(httpx.Request("GET", "https://denied.test/"))
 
     assert fake.calls == 0
+
+
+# --- operator regions -------------------------------------------------------
+
+_REGION_URLS = "http://proxy-a.example:8080,http://proxy-b.example:3128"
+
+
+def _region_endpoints(raw: str = _REGION_URLS):
+    return parse_proxy_urls(raw)
+
+
+def test_normalize_region_tag() -> None:
+    assert normalize_region_tag("EU") == "eu"
+    assert normalize_region_tag("  College_1 ") == "college_1"
+    assert normalize_region_tag("warp") == "warp"
+
+
+@pytest.mark.parametrize("value", ["", "   ", "-eu", "eu west", "eu!", "ä", "x" * 33])
+def test_invalid_region_tags_are_rejected(value: str) -> None:
+    with pytest.raises(ValueError, match="region"):
+        normalize_region_tag(value)
+
+
+def test_parse_proxy_regions_valid_json_and_default_port() -> None:
+    endpoints = _region_endpoints("http://proxy-a.example,http://proxy-b.example:3128")
+
+    regions = parse_proxy_regions(
+        '{"http://proxy-a.example": "EU", "http://proxy-b.example:3128": "us"}',
+        endpoints,
+    )
+
+    assert regions == {
+        "http://proxy-a.example:80": "eu",
+        "http://proxy-b.example:3128": "us",
+    }
+
+
+def test_parse_proxy_regions_accepts_mapping_input() -> None:
+    regions = parse_proxy_regions(
+        {"http://proxy-b.example:3128": "US", "http://proxy-a.example:8080": "eu"},
+        _region_endpoints(),
+    )
+
+    assert regions == {
+        "http://proxy-b.example:3128": "us",
+        "http://proxy-a.example:8080": "eu",
+    }
+
+
+@pytest.mark.parametrize("raw", [None, "", "   ", {}])
+def test_parse_proxy_regions_empty_inputs(raw) -> None:
+    assert parse_proxy_regions(raw, _region_endpoints()) == {}
+
+
+def test_parse_proxy_regions_invalid_json_does_not_echo_input() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        parse_proxy_regions('{"proxy": "topsecret"', _region_endpoints())
+
+    message = str(exc_info.value)
+    assert "topsecret" not in message
+    assert '{"' not in message
+    assert "JSON object" in message
+
+
+@pytest.mark.parametrize("raw", ["[]", '"eu"', "1", "[{}]"])
+def test_parse_proxy_regions_non_object_is_rejected(raw: str) -> None:
+    with pytest.raises(ValueError, match="JSON object"):
+        parse_proxy_regions(raw, _region_endpoints())
+
+
+def test_parse_proxy_regions_unknown_key_reports_safe_url_only() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        parse_proxy_regions(
+            '{"http://user:secret@other.example:8080": "eu"}',
+            _region_endpoints(),
+        )
+
+    message = str(exc_info.value)
+    assert "must not contain credentials" in message
+    assert "secret" not in message
+
+
+def test_parse_proxy_regions_unknown_key_is_rejected() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        parse_proxy_regions({"http://other.example:8080": "eu"}, _region_endpoints())
+
+    message = str(exc_info.value)
+    assert "unknown proxy 'http://other.example:8080'" in message
+    assert "secret" not in message
+
+
+def test_parse_proxy_regions_invalid_key_is_rejected_without_raw() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        parse_proxy_regions({"ftp://user:secret@proxy.example": "eu"}, _region_endpoints())
+
+    message = str(exc_info.value)
+    assert "proxy regions entry 1" in message
+    assert "secret" not in message
+
+
+def test_parse_proxy_regions_invalid_tag_is_rejected_without_value() -> None:
+    with pytest.raises(ValueError, match="proxy regions entry 1"):
+        parse_proxy_regions({"http://proxy-a.example:8080": "eu west"}, _region_endpoints())
+
+
+def test_parse_proxy_regions_duplicate_canonical_key_same_region_is_deduped() -> None:
+    regions = parse_proxy_regions(
+        {
+            "http://proxy-a.example:80": "eu",
+            "http://proxy-a.example": "EU",
+        },
+        _region_endpoints("http://proxy-a.example"),
+    )
+
+    assert regions == {"http://proxy-a.example:80": "eu"}
+
+
+def test_parse_proxy_regions_duplicate_canonical_key_conflict_is_rejected() -> None:
+    with pytest.raises(ValueError, match="conflicting regions"):
+        parse_proxy_regions(
+            {
+                "http://proxy-a.example:80": "eu",
+                "http://proxy-a.example": "us",
+            },
+            _region_endpoints("http://proxy-a.example"),
+        )
+
+
+# --- provider and settings region config ------------------------------------
+
+
+def test_egress_region_defaults_to_none_and_is_normalized() -> None:
+    provider = _allowlist_provider(egress_allow_hosts=None)
+    assert provider.egress_region is None
+
+    provider = _allowlist_provider(egress_region=" EU ")
+    assert provider.egress_region == "eu"
+
+
+@pytest.mark.parametrize("region", ["", "   ", "-eu", "eu west", "eu!"])
+def test_invalid_egress_region_is_rejected(region: str) -> None:
+    with pytest.raises(ValidationError, match="egress_region"):
+        _allowlist_provider(egress_region=region)
+
+
+def test_egress_region_requires_egress_proxy() -> None:
+    with pytest.raises(ValidationError, match="egress_region requires egress_proxy=true"):
+        _allowlist_provider(egress_proxy=False, egress_region="eu")
+
+
+def test_egress_region_can_be_combined_with_browser_and_allowlist() -> None:
+    browser = _allowlist_provider(
+        native="arena",
+        base_url="http://browser.native",
+        auth_mode="none",
+        auth_required=False,
+        api_key="",
+        egress_browser=True,
+        egress_region="eu",
+    )
+    allowed = _allowlist_provider(
+        egress_allow_hosts=["glm.test"],
+        egress_region="us",
+    )
+
+    assert browser.egress_region == "eu"
+    assert browser.egress_browser is True
+    assert browser.egress_allow_hosts is None
+    assert allowed.egress_region == "us"
+    assert allowed.egress_allow_hosts == ["glm.test"]
+
+
+def test_proxy_regions_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FP_PROXY_URLS", "http://proxy.example:8080")
+    monkeypatch.setenv(
+        "FP_PROXY_REGIONS",
+        '{"http://proxy.example:8080": "EU"}',
+    )
+
+    settings = Settings(_env_file=None, api_keys=API_KEY)
+
+    assert settings.proxy_regions == {"http://proxy.example:8080": "eu"}
+
+
+def test_proxy_regions_env_var_empty_means_no_regions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FP_PROXY_URLS", "http://proxy.example:8080")
+    monkeypatch.setenv("FP_PROXY_REGIONS", "")
+
+    settings = Settings(_env_file=None, api_keys=API_KEY)
+
+    assert settings.proxy_regions == {}
+
+
+@pytest.mark.parametrize("raw", ["{bad", "[]", '{"http://other.example:8080": "eu"}'])
+def test_proxy_regions_env_var_invalid_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str,
+) -> None:
+    monkeypatch.setenv("FP_PROXY_URLS", "http://proxy.example:8080")
+    monkeypatch.setenv("FP_PROXY_REGIONS", raw)
+
+    with pytest.raises(ValidationError, match="proxy_regions|FP_PROXY_REGIONS"):
+        Settings(_env_file=None, api_keys=API_KEY)
+
+
+# --- pool region selection --------------------------------------------------
+
+
+def test_pool_assigns_regions_and_snapshot() -> None:
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080",
+        regions={
+            "http://a.example:8080": "eu",
+            "http://b.example:8080": "us",
+        },
+    )
+
+    assert pool.regions == {
+        "http://a.example:8080": "eu",
+        "http://b.example:8080": "us",
+    }
+    assert pool.has_region("EU") is True
+    assert pool.has_region("college") is False
+    assert [item["region"] for item in pool.snapshot()] == ["eu", "us"]
+
+
+def test_region_applies_to_endpoints_with_the_same_safe_url() -> None:
+    pool = _pool(
+        "http://user1:pass1@proxy.example:8080,http://user2:pass2@proxy.example:8080",
+        regions={"http://proxy.example:8080": "eu"},
+    )
+
+    assert [item["region"] for item in pool.snapshot()] == ["eu", "eu"]
+    assert pool.has_region("eu") is True
+
+
+def test_pool_rejects_unknown_region_key_without_credentials() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        _pool(
+            "http://a.example:8080",
+            regions={"http://user:secret@other.example:8080": "eu"},
+        )
+
+    message = str(exc_info.value)
+    assert "secret" not in message
+    assert "credentials" in message
+
+
+def test_select_filters_by_region_and_excludes_unassigned_endpoints() -> None:
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080,http://c.example:8080",
+        regions={"http://b.example:8080": "eu", "http://c.example:8080": "us"},
+    )
+
+    assert pool.select("provider", region="eu") is not None
+    assert pool.select("provider", region="eu").endpoint.safe_url == "http://b.example:8080"
+    assert pool.select("provider", region="us").endpoint.safe_url == "http://c.example:8080"
+
+
+def test_select_normalizes_region_tag_and_rejects_invalid_tags() -> None:
+    pool = _pool(
+        "http://a.example:8080",
+        regions={"http://a.example:8080": "eu"},
+    )
+
+    assert pool.select("provider", region=" EU ").endpoint.safe_url == "http://a.example:8080"
+    assert pool.select("provider", region="eu west") is None
+
+
+def test_provider_without_region_can_use_any_endpoint() -> None:
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080",
+        regions={"http://b.example:8080": "eu"},
+    )
+
+    selected = pool.select("provider")
+    assert selected is not None
+    assert selected.endpoint.safe_url in {"http://a.example:8080", "http://b.example:8080"}
+
+
+def test_no_cross_region_fallback_when_region_has_no_healthy_endpoint() -> None:
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080",
+        failure_threshold=1,
+        regions={"http://a.example:8080": "eu", "http://b.example:8080": "us"},
+    )
+
+    assert pool.select("provider", region="eu").index == 0
+    pool.mark_failure(0, "connection refused")
+
+    assert pool.select("provider", region="eu") is None
+    # The endpoint in another region remains available for unbound providers...
+    assert pool.select("other").endpoint.safe_url == "http://b.example:8080"
+    # ...and for its own region.
+    assert pool.select("provider", region="us").endpoint.safe_url == "http://b.example:8080"
+
+
+def test_sticky_selection_is_scoped_per_provider_and_region() -> None:
+    pool = _pool(
+        "http://a.example:8080,http://b.example:8080,http://c.example:8080",
+        regions={
+            "http://a.example:8080": "eu",
+            "http://b.example:8080": "eu",
+            "http://c.example:8080": "us",
+        },
+    )
+
+    eu_first = pool.select("provider", region="eu")
+    us = pool.select("provider", region="us")
+    eu_again = pool.select("provider", region="eu")
+
+    assert eu_first is not None and us is not None
+    assert eu_again is not None
+    assert eu_first.index == eu_again.index
+    assert us.endpoint.safe_url == "http://c.example:8080"
+    assert set(pool._sticky) == {("provider", "eu"), ("provider", "us")}
+
+
+def test_pool_region_requires_regions_to_reference_known_endpoint() -> None:
+    with pytest.raises(ValueError, match="unknown proxy"):
+        _pool("http://a.example:8080", regions={"http://b.example:8080": "eu"})
+
+
+async def test_transport_selects_only_endpoints_from_its_region() -> None:
+    calls: dict[str, int] = {"eu": 0, "us": 0}
+    fake = {
+        "eu.example": FakeTransport(_ok_handler),
+        "us.example": FakeTransport(_ok_handler),
+    }
+
+    async def eu_handler(request: httpx.Request) -> httpx.Response:
+        calls["eu"] += 1
+        return httpx.Response(200, content=b"eu", request=request)
+
+    async def us_handler(request: httpx.Request) -> httpx.Response:
+        calls["us"] += 1
+        return httpx.Response(200, content=b"us", request=request)
+
+    fake["eu.example"].handler = eu_handler
+    fake["us.example"].handler = us_handler
+
+    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+        return fake[endpoint.host]
+
+    pool = _pool(
+        "http://eu.example:8080,http://us.example:8080",
+        transport_factory=factory,
+        regions={"http://eu.example:8080": "eu", "http://us.example:8080": "us"},
+    )
+    transport = pool.transport("provider", region="eu")
+    assert isinstance(transport, ProxyPoolTransport)
+
+    response = await transport.handle_async_request(
+        httpx.Request("GET", "https://upstream.test/v1/chat")
+    )
+
+    assert response.status_code == 200
+    assert response.content == b"eu"
+    assert calls == {"eu": 1, "us": 0}
+
+
+async def test_transport_region_with_no_endpoint_fails_closed() -> None:
+    fake = FakeTransport(_ok_handler)
+    pool = _pool(
+        "http://proxy.example:8080",
+        transport_factory=lambda endpoint, verify: fake,
+        health_probe=_healthy_probe,
+        regions={"http://proxy.example:8080": "us"},
+    )
+    transport = pool.transport("provider", region="eu")
+    assert isinstance(transport, ProxyPoolTransport)
+
+    with pytest.raises(EgressProxyUnavailable):
+        await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
+
+    assert fake.calls == 0
+
+
+async def test_transport_region_and_allowlist_are_both_enforced() -> None:
+    fake = FakeTransport(_ok_handler)
+    pool = _pool(
+        "http://proxy.example:8080",
+        transport_factory=lambda endpoint, verify: fake,
+        health_probe=_healthy_probe,
+        regions={"http://proxy.example:8080": "eu"},
+    )
+    transport = pool.transport(
+        "provider",
+        allow_hosts=["allowed.test"],
+        region="eu",
+    )
+    assert isinstance(transport, ProxyPoolTransport)
+
+    with pytest.raises(EgressDestinationDenied):
+        await transport.handle_async_request(httpx.Request("GET", "https://denied.test/"))
+
+    assert fake.calls == 0
+
+    response = await transport.handle_async_request(httpx.Request("GET", "https://allowed.test/"))
+    assert response.status_code == 200
+    assert fake.calls == 1

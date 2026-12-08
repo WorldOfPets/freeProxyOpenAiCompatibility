@@ -62,6 +62,7 @@ def _write_providers(
     egress_proxy: bool = False,
     egress_browser: bool = False,
     egress_allow_hosts: list[str] | None = None,
+    egress_region: str | None = None,
 ) -> Path:
     provider_id = provider_id or native or "generic"
     model = f"{provider_id}-chat"
@@ -82,6 +83,7 @@ def _write_providers(
                 "egress_proxy": egress_proxy,
                 "egress_browser": egress_browser,
                 "egress_allow_hosts": egress_allow_hosts,
+                "egress_region": egress_region,
             }
         ],
         "aliases": {"auto": [f"{provider_id}/{model}"]},
@@ -1822,3 +1824,133 @@ def test_egress_allowlist_arena_warns_about_partial_coverage(
     assert warnings
     assert needle in warnings[0].message
     assert "ACL" in (warnings[0].hint or "")
+
+
+def test_egress_regions_unknown_key_is_error_without_secrets(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://other.example:8080": "eu"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "FP_PROXY_REGIONS" in item.message
+    ]
+
+    assert errors
+    assert "unknown proxy" in errors[0].message
+    assert "credentials" not in errors[0].message
+
+
+def test_egress_regions_reject_credentials_in_key(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://alice:topsecret@proxy.example:8080": "eu"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "FP_PROXY_REGIONS" in item.message
+    ]
+
+    assert errors
+    assert "credentials" in errors[0].message
+    assert "topsecret" not in errors[0].message
+    assert "alice" not in errors[0].message
+
+
+def test_egress_regions_invalid_tag_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "eu west"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "FP_PROXY_REGIONS" in item.message
+    ]
+
+    assert errors
+    assert "proxy regions entry 1" in errors[0].message
+
+
+def test_egress_regions_valid_mapping_has_no_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "EU"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True, egress_region="eu")
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "region" in item.message.lower()
+    ]
+    assert any(
+        item.level == OK and item.check == "egress" and "FP_PROXY_REGIONS" in item.message
+        for item in findings
+    )
+
+
+def test_egress_provider_region_without_endpoint_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "us"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True, egress_region="eu")
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "requires egress region 'eu'" in item.message
+    ]
+
+    assert errors
+    assert "cross-region" in (errors[0].hint or "")
+
+
+def test_egress_provider_region_with_mode_off_is_not_error(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_PROXY_MODE": "off"})
+    _write_providers(tmp_path, egress_proxy=True, egress_region="eu")
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "requires egress region" in item.message
+    ]

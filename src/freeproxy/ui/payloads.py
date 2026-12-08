@@ -26,6 +26,8 @@ def _egress_summary(state: Any) -> dict[str, Any]:
         "enabled": bool(pool is not None and pool.enabled),
         "mode": pool.mode.value if pool is not None else state.settings.proxy_mode.value,
         "endpoints_count": len(pool.snapshot()) if pool is not None else 0,
+        # Canonical safe_url -> region; never contains proxy credentials.
+        "regions": pool.regions if pool is not None else {},
     }
 
 
@@ -65,6 +67,7 @@ def _provider_view(runtime: Any, *, verification_enabled: bool) -> dict[str, Any
         "egress_proxy": bool(config.egress_proxy),
         "egress_browser": bool(config.egress_browser),
         "egress_allow_hosts": status.get("egress_allow_hosts"),
+        "egress_region": status.get("egress_region"),
         "verification": {
             "enabled": verification_enabled or bool(config.verification),
             "pending": bool(status.get("verification", {}).get("pending")),

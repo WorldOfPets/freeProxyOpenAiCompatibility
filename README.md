@@ -724,6 +724,27 @@ models/health. При необходимости ограничьте назна
 для Arena покрывает только catalog HTTP в режиме `all`. Browser-трафик
 Qwen/Arena gateway не видит — для него нужен ACL на самом прокси.
 
+Прокси можно пометить операторскими регионами (это не GeoIP, а метка
+оператора) и выбирать регион у провайдера:
+
+```dotenv
+FP_PROXY_REGIONS={"http://proxy1.example:3128": "eu", "http://proxy2.example:3128": "us"}
+```
+
+```json
+{
+  "id": "glm",
+  "egress_proxy": true,
+  "egress_region": "eu"
+}
+```
+
+Провайдер с `egress_region` использует только прокси с точно этой меткой;
+endpoints без региона ему не подходят. Если в регионе нет здорового прокси,
+запрос завершается ошибкой без кросс-регионального fallback. Регион
+сочетается с `egress_browser` и `egress_allow_hosts`; пустой
+`FP_PROXY_REGIONS=` означает «регионов нет».
+
 Для Qwen/Arena chat выполняет Playwright-страница, поэтому им нужен отдельный
 флаг `"egress_browser": true` (он требует `egress_proxy` и разрешён только для
 `native: qwen`/`native: arena`): только тогда весь

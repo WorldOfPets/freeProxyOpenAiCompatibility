@@ -47,8 +47,23 @@ allowlist возвращает `403 egress_destination_denied` без direct-fal
 Комбинация с `egress_browser: true` запрещена: browser-трафик Qwen/Arena
 gateway не видит, для него нужен ACL на прокси. Для `native: qwen` allowlist
 запрещён (chat browser-only). Для `native: arena` он действует только на
-catalog HTTP в `all`, а browser chat остаётся direct. Настройка, режимы и
-ограничения: [egress-proxy.md](egress-proxy.md#allowlist-назначений).
+catalog HTTP в `all`, а browser chat остаётся direct.
+
+Регион выбирается операторской меткой:
+
+```json
+{
+  "id": "glm",
+  "egress_proxy": true,
+  "egress_region": "eu"
+}
+```
+
+Метки задаются в `FP_PROXY_REGIONS` как JSON `safe_url -> region` (не GeoIP).
+Провайдер с `egress_region` использует только прокси этого региона; без
+здорового endpoint'а в регионе запрос fail closed без кросс-регионального
+fallback. Регион сочетается с allowlist и `egress_browser`. Настройка, режимы
+и ограничения: [egress-proxy.md](egress-proxy.md#регионы).
 
 ## Модели и alias'ы
 
