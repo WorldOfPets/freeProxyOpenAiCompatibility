@@ -581,6 +581,9 @@ async def test_yandex_auth_config_only_is_visible_without_secrets(tmp_path: Path
         assert "config-yandex-key" not in serialized
         assert "config-folder" not in serialized
 
+
+@pytest.mark.asyncio
+async def test_auth_store_error_is_safe(tmp_path: Path) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 

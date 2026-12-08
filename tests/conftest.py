@@ -249,6 +249,7 @@ async def gateway(
         native_http_transports=native_http_transports,
         native_transports=native_transports,
         start_discovery=start_discovery,
+        yandex_env=dict(os.environ),
     )
     async with (
         LifespanManager(app),

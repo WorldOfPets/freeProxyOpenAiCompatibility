@@ -332,13 +332,22 @@ async def test_readyz_health_probe_is_cached(auth_headers):
         calls.append(request.url.host)
         return httpx.Response(200, json={"ok": True, "healthy": True})
 
-    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
         first = await client.get("/readyz")
         second = await client.get("/readyz")
+        assert len(calls) == 3
+
+        for runtime in app.state.runtimes.values():
+            runtime._health_checked_at = 0.0  # noqa: SLF001 - expire the cache
+        third = await client.get("/readyz")
+        assert len(calls) == 6
+
+        await app.state.runtimes["glm"].check_health(force=True)
+        assert len(calls) == 7
 
     assert first.status_code == 200
     assert second.status_code == 200
-    assert len(calls) == 3
+    assert third.status_code == 200
 
 
 @pytest.mark.asyncio

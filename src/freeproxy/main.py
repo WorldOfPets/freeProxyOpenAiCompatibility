@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 from urllib.parse import urlsplit
@@ -30,6 +29,7 @@ from .config import (
     ProxyConfig,
     Settings,
     is_loopback_host,
+    load_env_values,
     load_proxy_config,
     validation_errors,
 )
@@ -166,6 +166,7 @@ def create_app(
     native_transports: dict[str, Any] | None = None,
     start_discovery: bool = True,
     egress_pool: ProxyPool | None = None,
+    yandex_env: Mapping[str, str] | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     proxy_config = proxy_config or load_proxy_config(
@@ -422,9 +423,9 @@ def create_app(
             app.state.proxy = proxy
             app.state.verification_broker = verification
             app.state.auth_paths_loader = AuthPaths.from_env
-            # Stable snapshot for UI/status source labels. Do not read .env or
-            # the CLI module from request handlers.
-            app.state.yandex_env = dict(os.environ)
+            # Stable merged .env + process snapshot for UI/status source
+            # labels. Tests may inject yandex_env to stay isolated.
+            app.state.yandex_env = dict(yandex_env) if yandex_env is not None else load_env_values()
             app.state.started_at = time.time()
 
             if start_discovery:
