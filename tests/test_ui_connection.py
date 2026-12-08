@@ -34,6 +34,10 @@ def _recv_until_eof(port: int, payload: bytes, *, timeout: float = 3.0) -> bytes
                 chunk = sock.recv(65536)
             except TimeoutError:
                 pytest.fail("connection stayed open after early 413/408 (no EOF)")
+            except (ConnectionResetError, ConnectionAbortedError):
+                # A client that is still writing when the early 413 closes can
+                # observe WSAECONNABORTED instead of a clean FIN.
+                break
             if not chunk:
                 break
             chunks.append(chunk)
@@ -75,6 +79,59 @@ def _post_no_body(
         + "\r\n"
     ).encode() + body
     return _recv_until_eof(port, request)
+
+
+def _post_chunked(
+    port: int,
+    path: str,
+    *,
+    headers: list[str],
+    chunks: int,
+) -> bytes:
+    """Send one HTTP/1.1 chunk per write so uvicorn yields ASGI messages."""
+    request = (
+        f"POST {path} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        + "\r\n".join(headers)
+        + "\r\n"
+        + "Connection: keep-alive\r\n"
+        + "\r\n"
+    ).encode()
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(5.0)
+        chunks_out = bytearray()
+
+        def read_response() -> None:
+            while True:
+                try:
+                    chunk = sock.recv(65536)
+                except (TimeoutError, ConnectionResetError, ConnectionAbortedError):
+                    return
+                if not chunk:
+                    return
+                chunks_out.extend(chunk)
+
+        # Read concurrently: Windows can reset a connection that still has
+        # unread server data after the early 413.
+        reader = threading.Thread(target=read_response, daemon=True)
+        reader.start()
+        sock.sendall(request)
+        try:
+            for _ in range(chunks):
+                sock.sendall(b"1\r\nx\r\n")
+                # httptools accumulates body fragments until the app reads;
+                # a tiny pause makes each chunk a separate ASGI message.
+                time.sleep(0.0001)
+            # Do not send the terminating chunk: read_limited_body rejects the
+            # 10_001st fragment and the server closes immediately.
+        except OSError:
+            # The server may close right after rejecting chunk 10_001.
+            pass
+        reader.join(timeout=5.0)
+        if reader.is_alive():
+            pytest.fail("connection stayed open after chunk-limit 413 (no EOF)")
+        return bytes(chunks_out)
 
 
 def _wait_started(server: Any, thread: threading.Thread, timeout: float = 5.0) -> None:
@@ -222,6 +279,70 @@ async def test_early_body_errors_close_http11_connection() -> None:
             assert headers.get("connection", "").lower() == "close"
             assert json.loads(body)["error"]["code"] == "request_timeout"
             assert _get(port, "/health")[0] == 200
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_chunk_limit_closes_http11_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The unit test covers the real 10_001 threshold. Lower it here so the
+    # socket-level test can force early uvicorn responses without a 6s write
+    # loop and the Windows RST that a long chunk stream produces.
+    monkeypatch.setattr("freeproxy.api.utils.MAX_BODY_CHUNKS", 2)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"no upstream call expected: {request.url}")
+
+    settings = make_settings(
+        admin_api_key="admin-key-0123456789abcdef",
+        control_max_body_bytes=1024,
+        max_body_bytes=65_536,
+        body_read_timeout_seconds=15.0,
+        log_level="WARNING",
+        log_format="text",
+    )
+    app = create_app(
+        settings,
+        make_config(),
+        http_transport=httpx.MockTransport(handler),
+        start_discovery=False,
+    )
+    port = _free_port()
+    import uvicorn
+
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            http="httptools",
+            limit_concurrency=2,
+            lifespan="on",
+            log_level="warning",
+            access_log=False,
+        )
+    )
+    thread = threading.Thread(target=server.run, name="freeproxy-chunk-test", daemon=True)
+    thread.start()
+    try:
+        _wait_started(server, thread)
+        response = _post_chunked(
+            port,
+            "/v1/chat/completions",
+            headers=[
+                "Authorization: Bearer test-key-0123456789abcdef",
+                "Content-Type: application/json",
+                "Transfer-Encoding: chunked",
+            ],
+            chunks=3,
+        )
+        status, headers, body = _parse_response(response)
+        assert status == 413
+        assert headers.get("connection", "").lower() == "close"
+        assert json.loads(body)["error"]["code"] == "request_too_many_chunks"
+        assert _get(port, "/health")[0] == 200
     finally:
         server.should_exit = True
         thread.join(timeout=5)

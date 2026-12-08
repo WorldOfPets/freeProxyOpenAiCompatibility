@@ -7,7 +7,9 @@ from typing import Any
 
 from fastapi import Request
 
-from ..errors import InvalidRequest, PayloadTooLarge, RequestTimeout
+from ..errors import InvalidRequest, PayloadTooLarge, RequestTimeout, TooManyChunks
+
+MAX_BODY_CHUNKS = 10_000
 
 
 async def read_limited_body(
@@ -31,8 +33,8 @@ async def read_limited_body(
         async with asyncio.timeout(timeout_seconds):
             async for chunk in request.stream():
                 chunks += 1
-                if chunks > 10_000:
-                    raise InvalidRequest("Request body uses too many chunks")
+                if chunks > MAX_BODY_CHUNKS:
+                    raise TooManyChunks(MAX_BODY_CHUNKS)
                 total += len(chunk)
                 if total > limit:
                     raise PayloadTooLarge(limit)
