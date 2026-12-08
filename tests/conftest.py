@@ -15,6 +15,7 @@ from freeproxy.config import ProviderConfig, ProxyConfig, Settings
 from freeproxy.main import create_app
 
 Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
+_DEFAULT_YANDEX_ENV = object()
 
 
 @pytest.fixture(autouse=True)
@@ -240,8 +241,11 @@ async def gateway(
     start_discovery: bool = False,
     native_http_transports: dict[str, httpx.AsyncBaseTransport] | None = None,
     native_transports: dict[str, Any] | None = None,
+    yandex_env: dict[str, str] | None | object = _DEFAULT_YANDEX_ENV,
 ) -> AsyncIterator[tuple[Any, httpx.AsyncClient]]:
     transport = httpx.MockTransport(handler)
+    if yandex_env is _DEFAULT_YANDEX_ENV:
+        yandex_env = dict(os.environ)
     app = create_app(
         settings,
         config,
@@ -249,7 +253,7 @@ async def gateway(
         native_http_transports=native_http_transports,
         native_transports=native_transports,
         start_discovery=start_discovery,
-        yandex_env=dict(os.environ),
+        yandex_env=yandex_env,
     )
     async with (
         LifespanManager(app),

@@ -413,14 +413,15 @@ async def test_yandex_sse_error_redacts_api_key_split_across_chunks(auth_headers
         "gpt://folder-1 not found",
     ],
 )
-async def test_yandex_sse_partial_uri_is_redacted(auth_headers, message):
+@pytest.mark.parametrize("split_offset", [4, 7, 12, 18])
+async def test_yandex_sse_partial_uri_is_redacted(auth_headers, message, split_offset):
     raw = (
         b'event: error\ndata: {"error":{"message":"'
         + message.encode()
         + b'","code":"upstream_error"}}\n\n'
         b"data: [DONE]\n\n"
     )
-    split = raw.find(b"gpt://") + 7
+    split = raw.find(b"gpt://") + split_offset
     chunks = [raw[:split], raw[split:]]
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -622,6 +623,54 @@ async def test_yandex_5xx_is_generic_and_redacted(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_yandex_400_plain_text_does_not_leak_secrets(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            text=f"plain bad request test-yandex-key folder {FOLDER_ID}",
+        )
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    async with gateway(make_settings(), yandex_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 400
+    assert "test-yandex-key" not in response.text
+    assert FOLDER_ID not in response.text
+
+
+@pytest.mark.asyncio
+async def test_yandex_sse_data_without_event_redacts_secrets(auth_headers):
+    chunks = [
+        b'data: {"error":{"message":"bad test-yandex-key folder folder-1",'
+        b'"code":"upstream_error"}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=ChunkedSSE(chunks),
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+        )
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }
+    async with gateway(make_settings(), yandex_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert "test-yandex-key" not in response.text
+    assert FOLDER_ID not in response.text
+
+
+@pytest.mark.asyncio
 async def test_yandex_client_model_uri_is_rejected_without_upstream(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"unexpected upstream call: {request.url}")
@@ -685,6 +734,28 @@ async def test_yandex_400_flat_error_body_is_wrapped_without_folder(auth_headers
     assert "gpt://" not in response.text
     assert FOLDER_ID not in response.text
     assert "test-yandex-key" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_yandex_json_key_collision_public_first_wins_with_warning(auth_headers, capsys):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        payload = completion(model=UPSTREAM_MODEL).json()
+        payload["yandexgpt-5.1"] = "public-value"
+        payload[f"gpt://{FOLDER_ID}/yandexgpt-5.1"] = "upstream-value"
+        return httpx.Response(200, json=payload)
+
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    async with gateway(make_settings(), yandex_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    body = response.json()
+    assert body["yandexgpt-5.1"] == "public-value"
+    assert UPSTREAM_MODEL not in body
+    assert FOLDER_ID not in response.text
+    assert "key collision" in capsys.readouterr().out
 
 
 @pytest.mark.asyncio
@@ -1048,6 +1119,33 @@ def test_build_auth_headers_supports_api_key_scheme():
     provider = yandex_provider()
     assert build_auth_headers(provider) == {"Authorization": "Api-Key test-yandex-key"}
     assert build_auth_headers(yandex_provider(api_key="", auth_required=False)) == {}
+
+
+@pytest.mark.asyncio
+async def test_empty_api_key_does_not_trigger_redaction(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "plain upstream message",
+                    "type": "invalid_request_error",
+                    "code": "bad_request",
+                }
+            },
+        )
+
+    config = yandex_config(providers=[yandex_provider(api_key="", auth_required=False)])
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    async with gateway(make_settings(), config, handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == "plain upstream message"
+    assert "[api-key]" not in response.text
 
 
 @pytest.mark.asyncio

@@ -541,7 +541,50 @@ async def test_yandex_auth_env_only_is_visible_without_secrets(
 
 
 @pytest.mark.asyncio
-async def test_yandex_auth_config_only_is_visible_without_secrets(tmp_path: Path) -> None:
+async def test_yandex_auth_from_dotenv_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "YANDEX_API_KEY=dotenv-yandex-key\nYANDEX_FOLDER_ID=dotenv-folder\n",
+        encoding="utf-8",
+    )
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+
+    async with gateway(
+        make_settings(admin_api_key=""),
+        make_config(),
+        handler,
+        yandex_env=None,
+    ) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth = (await client.get("/ui/api/auth")).json()
+        ui_yandex = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert ui_yandex["configured"] is True
+        assert ui_yandex["source"] == "env"
+
+        admin = await client.get("/admin/auth")
+        assert admin.status_code == 200
+        admin_yandex = admin.json()["providers"]["yandex"]
+        assert admin_yandex["configured"] is True
+        assert admin_yandex["source"] == "env"
+
+        for response in (auth, admin.json()):
+            serialized = json.dumps(response)
+            assert "dotenv-yandex-key" not in serialized
+            assert "dotenv-folder" not in serialized
+
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
