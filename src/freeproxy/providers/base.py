@@ -16,6 +16,11 @@ from .http import HealthResult, ProviderHTTP
 
 logger = logging.getLogger("freeproxy.provider")
 
+# /readyz is unauthenticated and each provider health probe may call upstream
+# metadata. A 30 s cache bounds that traffic without hiding a real outage for
+# long; force=True is still available for explicit checks.
+_HEALTH_CACHE_SECONDS = 30.0
+
 
 class _CircuitBreaker:
     def __init__(self) -> None:
@@ -370,7 +375,7 @@ class ProviderRuntime:
     async def check_health(self, *, force: bool = False) -> HealthResult:
         async with self._health_lock:
             now = time.monotonic()
-            if not force and now - self._health_checked_at < 5.0:
+            if not force and now - self._health_checked_at < _HEALTH_CACHE_SECONDS:
                 return self._health
             self._health = await self.http.health(self._health_timeout)
             self._health_checked_at = time.monotonic()

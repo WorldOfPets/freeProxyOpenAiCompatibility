@@ -325,6 +325,23 @@ async def test_readyz_reports_upstream_health(auth_headers):
 
 
 @pytest.mark.asyncio
+async def test_readyz_health_probe_is_cached(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"ok": True, "healthy": True})
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        first = await client.get("/readyz")
+        second = await client.get("/readyz")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
 async def test_readyz_is_503_when_all_upstreams_are_down(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(503, json={"ok": False})
