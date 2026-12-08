@@ -91,6 +91,9 @@ PLACEHOLDER_PREFIXES = (
     "your-",
     "your_",
     "<",
+    "sk-your-",
+    "sk-test-",
+    "sk-placeholder-",
 )
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -152,6 +155,16 @@ def is_placeholder_key(value: str) -> bool:
     """True for public example values such as ``replace-with-...``."""
     lowered = value.strip().lower()
     return any(lowered.startswith(prefix) for prefix in PLACEHOLDER_PREFIXES)
+
+
+def validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
+    """Return pydantic errors without the parsed input mapping.
+
+    ``ValidationError.errors()`` includes the input by default, which can echo
+    API keys and other secrets into diagnostics. Every CLI/doctor formatter must
+    use this helper instead of calling ``errors()`` directly.
+    """
+    return exc.errors(include_input=False)
 
 
 def is_loopback_host(value: str) -> bool:
@@ -1020,7 +1033,7 @@ def load_proxy_config(
         config = ProxyConfig.model_validate(data)
     except ValidationError as exc:
         details = []
-        for error in exc.errors(include_input=False)[:5]:
+        for error in validation_errors(exc)[:5]:
             location = ".".join(str(part) for part in error["loc"])
             details.append(f"{location}: {error['msg']}")
         raise ConfigurationError(

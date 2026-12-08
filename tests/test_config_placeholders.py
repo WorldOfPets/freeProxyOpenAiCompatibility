@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from freeproxy import check, doctor, status, up
-from freeproxy.config import Settings, is_placeholder_key
+from freeproxy.config import Settings, is_placeholder_key, validation_errors
 
 PLACEHOLDER = "replace-with-a-long-random-key-0123456789"
 REAL_KEY = "real-client-key-0123456789"
@@ -33,6 +33,9 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "your-key-0123456789",
         "your_key_0123456789",
         "<your-key-0123456789>",
+        "sk-your-key-0123456789",
+        "sk-test-key-0123456789",
+        "sk-placeholder-key-0123456789",
     ],
 )
 def test_public_placeholder_client_keys_are_rejected(placeholder: str) -> None:
@@ -71,13 +74,14 @@ def test_placeholder_detection_is_case_insensitive() -> None:
 
 
 def test_real_keys_are_accepted() -> None:
+    sk_live = "sk-live-key-0123456789"
     settings = Settings(
         _env_file=None,
-        api_keys=f"{REAL_KEY},{'second-real-key-0123456789'}",
+        api_keys=f"{REAL_KEY},{'second-real-key-0123456789'},{sk_live}",
         admin_api_key=REAL_ADMIN,
         allow_anonymous=False,
     )
-    assert settings.api_key_list == [REAL_KEY, "second-real-key-0123456789"]
+    assert settings.api_key_list == [REAL_KEY, "second-real-key-0123456789", sk_live]
     assert settings.admin_key == REAL_ADMIN
 
 
@@ -194,9 +198,10 @@ def test_validation_helpers_drop_parsed_input() -> None:
         Settings(_env_file=None, api_keys=PLACEHOLDER, allow_anonymous=False)
     exc = info.value
 
-    # Pydantic's default errors() still carries input; our CLI helpers must
-    # request errors(include_input=False) and never pass the key through.
+    # Pydantic's default errors() still carries input; the shared helper must
+    # strip it before any formatter sees the error.
     assert any("input" in error for error in exc.errors())
+    assert all("input" not in error for error in validation_errors(exc))
     assert PLACEHOLDER not in doctor._validation_summary(exc)
 
 

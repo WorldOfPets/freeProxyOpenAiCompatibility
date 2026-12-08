@@ -257,17 +257,19 @@ uv run freeproxy
 
 Если `.env` в текущем каталоге отличается от того, с которым запущен старый
 процесс, `GET /v1/models` вернёт `401`. Убедитесь, что `.env` создан заново
-(например, `freeproxy-up`) и не является копией `.env.example` с
-плейсхолдерами; `uv run freeproxy-doctor` покажет WARN про placeholder и
+(например, `freeproxy-up`) и не остался старым файлом с placeholder из прежней
+документации; `uv run freeproxy-doctor` покажет ERROR (exit 1) про placeholder и
 подскажет про чужой/старый шлюз на порту. На Windows порт ищется через
 `Get-NetTCPConnection -LocalPort 8080`.
 
 ### `FP_API_KEYS contains a public placeholder`
 
 В старом `.env` осталось публичное значение (`replace-with-...`, `changeme`,
-`your-...` и т.п.) или оно было вставлено из прежней документации/примера.
-`Settings` и шлюз не принимают такие ключи; `freeproxy-up`/`freeproxy-init`
-исправляют `.env` с backup. Замените их или пересоздайте `.env`:
+`your-...`, `sk-your-...` и т.п.) или оно было вставлено из прежней
+документации/примера. `Settings` и шлюз не принимают такие ключи.
+`freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init` делает это
+при первичной настройке, а в recovery-режиме только показывает issue.
+Замените ключи или пересоздайте `.env`:
 
 ```bash
 uv run freeproxy-up --force-env

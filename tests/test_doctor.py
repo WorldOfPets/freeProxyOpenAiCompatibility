@@ -321,6 +321,7 @@ def test_placeholder_key_with_anonymous_fails_doctor_main(
     assert code == 1
     assert output["summary"]["error"] >= 1
     assert any("public placeholder" in item["message"] for item in output["findings"])
+    assert all("repairable" not in item for item in output["findings"])
 
 
 def test_short_key_warns_even_when_settings_fails(tmp_path: Path) -> None:
@@ -1144,6 +1145,7 @@ def test_json_shape_and_exit_codes(
     assert isinstance(output["findings"], list)
     assert set(output["summary"]) == {"ok", "warn", "error"}
     assert output["summary"]["error"] == 0
+    assert all("repairable" not in item for item in output["findings"])
 
     (tmp_path / "config" / "providers.json").write_text("{not-json", encoding="utf-8")
     code = main(["--json", "--no-network"])

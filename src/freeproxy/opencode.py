@@ -26,7 +26,7 @@ import httpx
 from pydantic import ValidationError
 
 from .cli_io import make_output_robust
-from .config import Settings
+from .config import Settings, validation_errors
 from .setup.backup import atomic_write_bytes
 from .tty import can_launch_tui
 
@@ -108,7 +108,7 @@ def _load_settings() -> Settings:
     try:
         return Settings()
     except ValidationError as exc:
-        errors = exc.errors(include_input=False)
+        errors = validation_errors(exc)
         joined = " ".join(str(error.get("msg", "")) for error in errors)
         if "Client authentication is not configured" in joined or "FP_API_KEYS is empty" in joined:
             raise OpenCodeError(

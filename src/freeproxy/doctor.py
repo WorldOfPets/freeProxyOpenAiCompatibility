@@ -41,6 +41,7 @@ from .config import (
     parse_env_bool,
     resolve_auth_store_path_layers,
     resolve_giga_env,
+    validation_errors,
 )
 from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_urls
 
@@ -488,14 +489,18 @@ def _bind_findings(raw: dict[str, str]) -> tuple[str, int, bool, list[Finding]]:
     return host, port, valid, findings
 
 
-def _validation_summary(exc: ValidationError) -> str:
+def _format_validation_errors(errors: Sequence[Mapping[str, Any]]) -> str:
     parts: list[str] = []
-    for error in exc.errors(include_input=False)[:5]:
+    for error in errors[:5]:
         location = ".".join(str(part) for part in error.get("loc", ())) or "settings"
         # Keep the full actionable hint (field name + fix); only cap runaway text.
         message = _clip(error.get("msg", "invalid value"), 600)
         parts.append(f"{location}: {message}")
     return _clip("; ".join(parts), 1500)
+
+
+def _validation_summary(exc: ValidationError) -> str:
+    return _format_validation_errors(validation_errors(exc))
 
 
 def _load_settings(
@@ -504,12 +509,18 @@ def _load_settings(
     try:
         settings = Settings(_env_file=str(env_file) if env_file is not None else None)
     except ValidationError as exc:
-        summary = _validation_summary(exc)
-        if "public placeholder" in summary.lower():
+        errors = validation_errors(exc)
+        non_placeholder = [
+            error
+            for error in errors
+            if "public placeholder" not in str(error.get("msg", "")).lower()
+        ]
+        if not non_placeholder:
             # The client-auth section reports placeholder keys with a more
             # specific hint and already covers the admin key; do not duplicate
             # the same ERROR twice.
             return None, []
+        summary = _format_validation_errors(non_placeholder)
         return None, [
             Finding(
                 ERROR,
@@ -1644,7 +1655,10 @@ def summarize(findings: Sequence[Finding]) -> dict[str, int]:
 
 def payload(findings: Sequence[Finding]) -> dict[str, Any]:
     return {
-        "findings": [asdict(item) for item in findings],
+        "findings": [
+            {key: value for key, value in asdict(item).items() if key != "repairable"}
+            for item in findings
+        ],
         "summary": summarize(findings),
     }
 
