@@ -5,6 +5,9 @@ GLM, GigaChat и Arena. Клиент думает, что говорит с Open
 запрос в чат провайдера. Нужен Windows или Linux, 10-20 минут и аккаунт
 DeepSeek или Qwen.
 
+Инструкция для Windows и Linux. macOS не проверялся: команды Linux обычно
+подходят, но Chrome/Playwright могут настраиваться иначе.
+
 > **Секреты.** `.env`, папку `secrets/`, ключи и токены не публикуйте.
 > Пароль вводится в браузере, не в терминале.
 
@@ -161,7 +164,7 @@ Qwen:
 uv run freeproxy-auth login qwen
 ```
 
-![Пример страницы входа (Qwen): пароль вводится в браузере, а не в терминале](images/getting-started/provider-auth-window.png)
+![Пример страницы входа (Qwen): вход происходит в браузере, а не в терминале](images/getting-started/provider-auth-window.png)
 
 Проверьте:
 
@@ -202,6 +205,9 @@ curl.exe -H "Authorization: Bearer $env:FP_KEY" http://127.0.0.1:8080/v1/models
 здоровы. Список моделей начинается с alias'ов, затем идут модели всех
 включённых провайдеров, даже если токен ещё не настроен. Пример `/health`:
 `{"status":"ok","service":"FreeProxyAPI","version":"0.1.0","environment":"local","uptime_seconds":1.19,"providers":6}`.
+`/health` считает все настроенные провайдеры, включая выключенные arena и
+pollinations, поэтому там `providers:6`; `/readyz` перечисляет только
+включённых и их здоровье, поэтому там 4.
 
 ```json
 {"id":"auto","object":"model","created":0,"owned_by":"freeproxy","provider":"auto","routing":["glm/glm-5.3-flash","qwen/qwen3.7-max","deepseek/deepseek-chat"]}
@@ -215,14 +221,9 @@ curl.exe -H "Authorization: Bearer $env:FP_KEY" http://127.0.0.1:8080/v1/models
 python3.12 --version
 ```
 
-Должно получиться: `Python 3.12.x`. Если не найдено, установите:
-
-```bash
-sudo apt install python3.12
-```
-
-Для других дистрибутивов — пакет `python3.12` или `uv python install 3.12`
-после шага 2.
+Должно получиться: `Python 3.12.x`. Если не найдено: поставьте uv (шаг 2) и
+выполните `uv python install 3.12`; на Debian/Ubuntu также подойдёт
+`sudo apt install python3.12`.
 
 ### 2. Установите uv
 
@@ -327,7 +328,7 @@ Qwen:
 uv run freeproxy-auth login qwen
 ```
 
-![Пример страницы входа (Qwen): пароль вводится в браузере, а не в терминале](images/getting-started/provider-auth-window.png)
+![Пример страницы входа (Qwen): вход происходит в браузере, а не в терминале](images/getting-started/provider-auth-window.png)
 
 Проверьте:
 
