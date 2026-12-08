@@ -96,7 +96,14 @@ fallback и штраф прокси при этом не выполняются.
   `null`/отсутствие поля;
 - `egress_allow_hosts` нельзя совмещать с `egress_browser: true`. Для
   browser-трафика Qwen/Arena настройте destination ACL на самом прокси и
-  уберите allowlist из записи провайдера.
+  уберите allowlist из записи провайдера;
+- для `native: qwen` allowlist запрещён полностью: chat выполняется только в
+  браузере, HTTP chat-трафика через пул нет. Шлюз не стартует с этой
+  комбинацией; используйте ACL прокси;
+- для `native: arena` allowlist действует только на catalog HTTP в
+  `FP_PROXY_MODE=all`. В `egress` он не ограничивает ничего (catalog и
+  браузер direct), а browser chat всегда идёт напрямую — для него нужен ACL
+  прокси. `freeproxy-doctor` предупреждает об обеих ситуациях.
 
 Если alias состоит из нескольких targets, запрет одного target может
 завершиться успехом следующего. Итоговый `403 egress_destination_denied`

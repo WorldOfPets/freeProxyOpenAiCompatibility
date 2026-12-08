@@ -34,6 +34,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore, has_arena_cookies
+from ..errors import EgressDestinationDenied
 from ..retry import parse_retry_after
 from .common import (
     NativeError,
@@ -302,6 +303,15 @@ class ArenaCatalog:
                 response = await self._client.get(MODEL_CATALOG_PATH)
                 response.raise_for_status()
                 parsed = parse_model_catalog(response.json())
+            except EgressDestinationDenied as exc:
+                # Policy result, not catalog health. Log only the normalized
+                # host: the exception never carries a full URL or credentials.
+                logger.warning(
+                    "Arena model catalog egress allowlist denied destination: %s",
+                    exc.host or "unknown",
+                )
+                self._failure_until = time.monotonic() + MODEL_FAILURE_TTL_SECONDS
+                return list(self._models) if self._models is not None else None
             except (httpx.HTTPError, ValueError, TypeError) as exc:
                 logger.warning("Arena model catalog is unavailable: %s", type(exc).__name__)
                 self._failure_until = time.monotonic() + MODEL_FAILURE_TTL_SECONDS

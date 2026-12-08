@@ -1781,3 +1781,44 @@ def test_egress_allowlist_native_provider_warns_unverifiable(tmp_path: Path) -> 
     assert warnings
     assert "native provider" in warnings[0].message
     assert "real upstream host" in warnings[0].message
+
+
+@pytest.mark.parametrize(
+    ("mode", "needle"),
+    [
+        ("egress", "no effect"),
+        ("all", "only to catalog HTTP"),
+    ],
+)
+def test_egress_allowlist_arena_warns_about_partial_coverage(
+    tmp_path: Path,
+    mode: str,
+    needle: str,
+) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": mode,
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="arena",
+        egress_proxy=True,
+        egress_allow_hosts=["arena.ai"],
+    )
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "egress_allow_hosts" in item.message
+        and "Arena" in item.message
+    ]
+
+    assert warnings
+    assert needle in warnings[0].message
+    assert "ACL" in (warnings[0].hint or "")

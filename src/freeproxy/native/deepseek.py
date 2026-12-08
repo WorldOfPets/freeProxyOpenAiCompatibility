@@ -21,6 +21,7 @@ from ..retry import parse_retry_after
 from .common import (
     NativeError,
     clean_inline_message,
+    egress_destination_error,
     iter_sse_lines,
     looks_like_tool_markup,
     native_error_body,
@@ -716,6 +717,13 @@ class DeepSeekService:
         try:
             answer = await solver.solve(challenge)
         except (PowError, httpx.HTTPError) as exc:
+            # The WASM module is fetched through the same transport, so an
+            # egress allowlist denial can surface here. It is a gateway policy
+            # result, not a PoW/upstream failure: keep the dedicated 403 code
+            # so the gateway does not punish the provider breaker/metrics.
+            denial = egress_destination_error(exc)
+            if denial is not None:
+                raise denial from exc
             raise NativeError(502, f"DeepSeek PoW failed: {exc}", "upstream_pow_error") from exc
         return PowSolver.build_header(challenge, answer, COMPLETION_PATH)
 

@@ -304,9 +304,17 @@ Allowlist задаётся в записи провайдера в `config/provi
   конфигурации. Gateway не видит browser-трафик Qwen/Arena и не может
   проверить назначение каждого запроса. Для browser egress оставьте
   `"egress_browser": false` или задайте ACL/allowlist на самом прокси.
-- Для Qwen/Arena с `"egress_browser": false` allowlist валиден: он применяется
-  только к HTTP control/catalog (в режиме `all` — catalog Arena), а браузер
-  идёт напрямую.
+- **Qwen: allowlist не поддерживается.** Chat Qwen выполняется только в
+  браузере, отдельного HTTP chat-транспорта через пул нет, поэтому
+  `egress_allow_hosts` ничего не ограничивал бы. Комбинация
+  `native: qwen` + `egress_allow_hosts` — ошибка конфигурации; уберите
+  allowlist или задайте destination ACL на самом прокси.
+- **Arena: allowlist частичный.** При `"egress_browser": false` он валиден,
+  но применяется **только к catalog HTTP** и только в `FP_PROXY_MODE=all`.
+  В `egress` режиме catalog и браузер идут напрямую, поэтому allowlist —
+  no-op; `freeproxy-doctor` предупреждает об этом. Browser chat Arena всегда
+  идёт напрямую и allowlist не покрывает; для browser egress нужен ACL
+  прокси.
 
 ### Формат записи
 
@@ -356,7 +364,7 @@ Allowlist задаётся в записи провайдера в `config/provi
   В сообщении только нормализованный хост; полный URL, userinfo и токены не
   попадают ни в ответ, ни в логи.
 
-- Native-провайдеры (DeepSeek/GLM/GigaChat/Qwen/Arena) маппят
+- Native-провайдеры (DeepSeek/GLM/GigaChat/Arena) маппят
   `EgressDestinationDenied` в `403` с тем же кодом
   `egress_destination_denied`, а не в `upstream_unavailable`. Gateway
   распознаёт этот 403 как policy deny и не открывает HITL-сессию.
@@ -408,7 +416,7 @@ Native-провайдер:
 > выдаёт WARNING и просит свериться с реальным трафиком. Ошибка в allowlist
 > приводит к fail closed, а не к direct-fallback.
 
-Qwen/Arena с browser egress:
+Arena catalog HTTP с allowlist (только `FP_PROXY_MODE=all`):
 
 ```json
 {
@@ -420,10 +428,12 @@ Qwen/Arena с browser egress:
 }
 ```
 
-`egress_browser` здесь обязан быть `false`. Если нужен именно browser egress,
-уберите `egress_allow_hosts` и настройте allowlist на самом прокси: gateway
-увидит только `CONNECT host:port`, но не сможет применить политику к
-браузерным запросам.
+`egress_browser` здесь обязан быть `false`. В режиме `egress` эта запись
+валидна, но allowlist не ограничивает ничего: catalog и браузер идут напрямую.
+Для Qwen `egress_allow_hosts` вообще запрещён: chat полностью browser-only.
+Если нужен browser egress, уберите `egress_allow_hosts` и настройте allowlist
+на самом прокси: gateway увидит только `CONNECT host:port`, но не сможет
+применить политику к браузерным запросам.
 
 ## Матрица провайдеров
 
@@ -444,10 +454,13 @@ Qwen/Arena с browser egress:
 
 - **Qwen.** Chat выполняет Playwright-страница, отдельного HTTP chat-транспорта
   нет. Поэтому `egress_proxy=true` без `egress_browser=true` не направляет chat
-  Qwen через пул: браузер остаётся прямым.
+  Qwen через пул: браузер остаётся прямым. `egress_allow_hosts` для Qwen
+  запрещён: ему нечего ограничивать, а browser-трафик gateway не видит.
 - **Arena.** `egress_proxy=true` в режиме `all` проксирует catalog HTTP, но при
   `egress_browser=false` сама браузерная сессия идёт напрямую. Upstream может
-  видеть разные IP у catalog и chat (split IP).
+  видеть разные IP у catalog и chat (split IP). `egress_allow_hosts` для Arena
+  действует только на catalog HTTP в `all`; в `egress` он не ограничивает
+  ничего, а browser chat всегда direct — для browser нужен ACL прокси.
 - При `egress_browser=true` проксируется **весь браузер**, включая загрузку
   страницы, запросы внутри `page.evaluate` и Cloudflare-челленджи. Прокси не
   умеет переключаться на другой endpoint посреди запроса: выбор происходит при
@@ -616,7 +629,11 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
   предлагает добавить хост или поставить `null`;
 - native-провайдер с `egress_allow_hosts` — WARNING: gateway не может
   проверить реальные upstream-хосты; перечисляйте их вручную и держите
-  browser egress на ACL прокси.
+  browser egress на ACL прокси;
+- Arena с `egress_allow_hosts` — отдельный WARNING: в `egress` режиме allowlist
+  не действует (catalog и браузер direct), в `all` покрывает только catalog
+  HTTP; browser chat всегда direct. Qwen с `egress_allow_hosts` — ошибка
+  конфигурации, шлюз не стартует.
 
 Типовые ошибки и их разбор — в
 [troubleshooting.md](troubleshooting.md#egress-прокси).
@@ -646,7 +663,9 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
   назначений, а не сетевая изоляция.
 - Allowlist не применяется к browser-трафику Qwen/Arena: при
   `egress_browser: true` его нельзя задать, а при `egress_browser: false`
-  браузер идёт напрямую. Для browser egress нужен ACL на прокси.
+  браузер идёт напрямую. Для Qwen он вообще запрещён (chat browser-only). Для
+  Arena в `all` он покрывает только catalog HTTP, в `egress` — ничего. Для
+  browser egress нужен ACL на прокси.
 - Проверка приватных DNS-ответов выполняется при старте пула; последующая
   смена DNS (в том числе DNS rebinding) не перепроверяется, peer IP после
   подключения не сверяется. Используйте доверенные прокси и DNS.

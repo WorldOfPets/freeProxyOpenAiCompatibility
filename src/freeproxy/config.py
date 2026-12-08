@@ -361,6 +361,13 @@ class ProviderConfig(BaseModel):
                 "traffic; set egress_browser=false or enforce a destination ACL on the "
                 "proxy itself"
             )
+        if self.egress_allow_hosts is not None and self.native == "qwen":
+            raise ValueError(
+                f"provider '{self.id}': egress_allow_hosts is not supported for native "
+                "qwen because its chat is browser-only and the gateway cannot enforce "
+                "the allowlist; remove egress_allow_hosts or enforce a destination ACL "
+                "on the proxy itself"
+            )
         if self.health_url:
             base = urlsplit(self.base_url)
             health = urlsplit(self.health_url)
@@ -397,7 +404,9 @@ class ProviderConfig(BaseModel):
 class ProxyConfig(BaseModel):
     """Validated provider registry and routing aliases."""
 
-    model_config = ConfigDict(extra="forbid")
+    # Nested provider errors must not echo the original registry, which can
+    # contain malformed allowlist entries with userinfo or provider keys.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     version: int = 1
     providers: list[ProviderConfig]

@@ -7,7 +7,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from freeproxy.config import ProviderConfig, Settings
+from freeproxy.config import ProviderConfig, ProxyConfig, Settings
 from freeproxy.egress import (
     EgressProxyMode,
     EgressProxyUnavailable,
@@ -307,6 +307,34 @@ def test_egress_allow_hosts_error_does_not_echo_credentials() -> None:
     assert "chat.example.com" not in message
 
 
+def test_proxy_config_validation_error_hides_allowlist_input() -> None:
+    data = {
+        "providers": [
+            {
+                "id": "glm",
+                "name": "GLM",
+                "base_url": "https://glm.test/v1",
+                "api_key": "upstream-key",
+                "prefix": "glm",
+                "models": ["glm-4.7"],
+                "default_model": "glm-4.7",
+                "egress_proxy": True,
+                "egress_allow_hosts": ["https://alice:topsecret@glm.test"],
+            }
+        ],
+        "aliases": {"auto": ["glm/glm-4.7"]},
+    }
+
+    with pytest.raises(ValidationError) as exc_info:
+        ProxyConfig.model_validate(data)
+
+    message = str(exc_info.value)
+    assert "egress_allow_hosts" in message
+    assert "alice" not in message
+    assert "topsecret" not in message
+    assert "https://alice" not in message
+
+
 def test_egress_allow_hosts_requires_egress_proxy() -> None:
     with pytest.raises(ValidationError, match="requires egress_proxy=true"):
         _allowlist_provider(egress_proxy=False, egress_allow_hosts=["chat.example.com"])
@@ -326,12 +354,22 @@ def test_egress_allow_hosts_is_rejected_with_egress_browser(native: str) -> None
         )
 
 
-@pytest.mark.parametrize("native", ["qwen", "arena"])
-def test_egress_allow_hosts_is_valid_for_browser_native_without_browser_opt_in(
-    native: str,
-) -> None:
+def test_egress_allow_hosts_is_rejected_for_qwen() -> None:
+    with pytest.raises(ValidationError, match="not supported for native qwen"):
+        _allowlist_provider(
+            native="qwen",
+            base_url="http://browser.native",
+            auth_mode="none",
+            auth_required=False,
+            api_key="",
+            egress_browser=False,
+            egress_allow_hosts=["*.native"],
+        )
+
+
+def test_egress_allow_hosts_is_valid_for_arena_without_browser_opt_in() -> None:
     provider = _allowlist_provider(
-        native=native,
+        native="arena",
         base_url="http://browser.native",
         auth_mode="none",
         auth_required=False,
@@ -1467,6 +1505,37 @@ def test_host_matches_allowlist(host: str, pattern: str) -> None:
 )
 def test_host_does_not_match_allowlist(host: str, pattern: str) -> None:
     assert host_matches_allowlist(host, [normalize_host_pattern(pattern)]) is False
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        ".example.com",
+        "..example.com",
+        "example.com..",
+        "evil%2f.example.com",
+        "evil%5c.example.com",
+        "evil\\example.com",
+        "*.example.com",
+        "*",
+    ],
+)
+def test_host_matches_allowlist_rejects_malformed_request_hosts(host: str) -> None:
+    assert host_matches_allowlist(host, [normalize_host_pattern("*.example.com")]) is False
+    assert host_matches_allowlist(host, [normalize_host_pattern("example.com")]) is False
+
+
+def test_host_matches_allowlist_strips_exactly_one_trailing_dot() -> None:
+    assert host_matches_allowlist("example.com.", ["example.com"]) is True
+    assert host_matches_allowlist("example.com..", ["example.com"]) is False
+
+
+def test_host_matches_allowlist_accepts_bracketed_ipv6_request_host() -> None:
+    assert host_matches_allowlist("[2001:db8::1]", ["2001:db8::1"]) is True
+
+
+def test_host_matches_allowlist_rejects_ipv6_scope_id() -> None:
+    assert host_matches_allowlist("fe80::1%eth0", ["fe80::1"]) is False
 
 
 def test_host_matches_allowlist_none_allows_everything() -> None:

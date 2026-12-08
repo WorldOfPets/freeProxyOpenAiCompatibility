@@ -238,11 +238,31 @@ def normalize_host_pattern(value: str) -> str:
 
 
 def _normalize_request_host(host: str) -> str | None:
-    """Best-effort canonical form of a URL host for allowlist matching."""
+    """Canonical form of a URL host for allowlist matching.
+
+    The URL host is untrusted input (it ultimately comes from provider config
+    and the URL parser), so it is validated as strictly as an allowlist entry:
+    exactly one trailing dot is removed, brackets are accepted only as one
+    matching IPv6 pair, IPv6 scope ids are rejected, and DNS labels must pass
+    the same label validation as patterns.  Unusual hosts resolve to ``None``
+    and therefore never match a wildcard.
+    """
     if not isinstance(host, str):
         return None
-    text = host.strip().strip("[]").rstrip(".").lower()
+    text = host.strip()
     if not text:
+        return None
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    elif text.startswith("[") or text.endswith("]"):
+        return None
+    # Exactly one root-label dot, not every trailing dot: ``example.com..`` is
+    # malformed and must not collapse into ``example.com``.
+    if text.endswith("."):
+        text = text[:-1]
+    if not text or "%" in text:
+        # A scope id (``fe80::1%en0``) identifies a local interface and has no
+        # meaning for an egress destination.
         return None
     encoded = _idna_encode(text)
     if encoded is None:
@@ -250,7 +270,11 @@ def _normalize_request_host(host: str) -> str | None:
     try:
         return ipaddress.ip_address(encoded).compressed
     except ValueError:
-        return encoded
+        pass
+    labels = encoded.split(".")
+    if any(not label or not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        return None
+    return encoded
 
 
 def host_matches_allowlist(host: str, patterns: Sequence[str] | None) -> bool:

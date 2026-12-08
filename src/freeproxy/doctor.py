@@ -1221,6 +1221,31 @@ def _egress_allowlist_findings(
     allow_hosts = provider.egress_allow_hosts
     if allow_hosts is None:
         return []
+    if provider.native == "arena":
+        if mode is EgressProxyMode.ALL:
+            return [
+                Finding(
+                    WARN,
+                    "egress",
+                    f"Provider '{provider.id}' (Arena) sets egress_allow_hosts, but it "
+                    "applies only to catalog HTTP in all mode; browser chat stays direct.",
+                    "Include the real Arena catalog host in egress_allow_hosts. The "
+                    "browser session and chat are not governed by this allowlist; use a "
+                    "destination ACL on the proxy itself for browser traffic.",
+                )
+            ]
+        return [
+            Finding(
+                WARN,
+                "egress",
+                f"Provider '{provider.id}' (Arena) sets egress_allow_hosts, but mode="
+                f"{mode.value} leaves both catalog HTTP and browser chat direct, so the "
+                "allowlist has no effect.",
+                "Set FP_PROXY_MODE=all to proxy the Arena catalog HTTP and apply the "
+                "allowlist, or remove egress_allow_hosts. For browser traffic use a "
+                "destination ACL on the proxy itself.",
+            )
+        ]
     if provider.native is not None:
         return [
             Finding(

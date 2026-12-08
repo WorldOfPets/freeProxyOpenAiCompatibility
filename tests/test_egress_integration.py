@@ -1091,6 +1091,77 @@ class _DenyingNativeApp:
         await send({"type": "http.response.body", "body": body})
 
 
+class _StreamDenyingNativeApp:
+    """Native app that starts a 200 SSE stream and then reports a denial."""
+
+    def __init__(self) -> None:
+        self.state = SimpleNamespace()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        body = (
+            b'data: {"error": {"message": "blocked", "code": '
+            b'"egress_destination_denied"}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+@pytest.mark.asyncio
+async def test_native_stream_policy_denial_does_not_penalize_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    monkeypatch.setattr(
+        gateway_main,
+        "create_deepseek_app",
+        lambda *args, **kwargs: _StreamDenyingNativeApp(),
+    )
+    provider = make_provider(
+        "deepseek",
+        base_url="http://deepseek.native/v1",
+        prefix="deepseek",
+        models=["deepseek-chat"],
+        default_model="deepseek-chat",
+        api_key="unused-upstream-key",
+    ).model_copy(update={"native": "deepseek"})
+    config = ProxyConfig(
+        providers=[provider],
+        aliases={"auto": ["deepseek/deepseek-chat"]},
+    )
+    app = create_app(make_settings(), config, start_discovery=False)
+    async with (
+        LifespanManager(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+        ) as client,
+    ):
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek/deepseek-chat",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+            headers=auth_headers,
+        )
+        provider_metrics = app.state.metrics.for_provider("deepseek")
+        breaker = app.state.runtimes["deepseek"].breaker.status()
+
+    assert response.status_code == 200
+    assert "egress_destination_denied" in response.text
+    assert provider_metrics.errors == 0
+    assert breaker["consecutive_failures"] == 0
+    assert breaker["open"] is False
+
+
 @pytest.mark.asyncio
 async def test_native_policy_denial_is_a_403_without_breaker_penalty(
     monkeypatch: pytest.MonkeyPatch,

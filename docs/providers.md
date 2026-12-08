@@ -45,7 +45,9 @@ direct.
 или отсутствие поля разрешает всё; `[]` — ошибка). Запрос на хост вне
 allowlist возвращает `403 egress_destination_denied` без direct-fallback.
 Комбинация с `egress_browser: true` запрещена: browser-трафик Qwen/Arena
-gateway не видит, для него нужен ACL на прокси. Настройка, режимы и
+gateway не видит, для него нужен ACL на прокси. Для `native: qwen` allowlist
+запрещён (chat browser-only). Для `native: arena` он действует только на
+catalog HTTP в `all`, а browser chat остаётся direct. Настройка, режимы и
 ограничения: [egress-proxy.md](egress-proxy.md#allowlist-назначений).
 
 ## Модели и alias'ы

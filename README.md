@@ -720,11 +720,13 @@ models/health. При необходимости ограничьте назна
 непустой список включает default deny, а `[]` — ошибка конфигурации (для
 «разрешить всё» используйте `null`). Запрос на хост вне allowlist получает
 `403 egress_destination_denied` и не уходит напрямую. Allowlist несовместим с
-`egress_browser: true`: browser-трафик Qwen/Arena gateway не видит — для него
-нужен ACL на самом прокси. Для Qwen/Arena chat выполняет Playwright-страница,
-поэтому им
-нужен отдельный флаг `"egress_browser": true` (он требует `egress_proxy` и
-разрешён только для `native: qwen`/`native: arena`): только тогда весь
+`egress_browser: true`; для `native: qwen` он запрещён (chat browser-only), а
+для Arena покрывает только catalog HTTP в режиме `all`. Browser-трафик
+Qwen/Arena gateway не видит — для него нужен ACL на самом прокси.
+
+Для Qwen/Arena chat выполняет Playwright-страница, поэтому им нужен отдельный
+флаг `"egress_browser": true` (он требует `egress_proxy` и разрешён только для
+`native: qwen`/`native: arena`): только тогда весь
 gateway-браузер, включая загрузку страницы, in-page `fetch`,
 localStorage-токен и WAF/Cloudflare-челлендж, идёт через пул. Без
 `egress_browser` браузер Qwen/Arena стартует с `--no-proxy-server`, а HTTP

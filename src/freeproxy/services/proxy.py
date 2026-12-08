@@ -62,6 +62,7 @@ _INLINE_ERROR_STATUS = {
     "upstream_auth_error": 401,
     "captcha_failed": 403,
     "captcha_required": 403,
+    "egress_destination_denied": 403,
     "forbidden": 403,
     "permission_error": 403,
     "upstream_waf_blocked": 403,
@@ -124,9 +125,13 @@ def _inline_error_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _inline_error_status(error: dict[str, Any]) -> int:
+def _inline_error_code(error: dict[str, Any]) -> str | None:
     key = str(error.get("code") or error.get("type") or "").strip().lower()
-    return _INLINE_ERROR_STATUS.get(key, 502)
+    return key or None
+
+
+def _inline_error_status(error: dict[str, Any]) -> int:
+    return _INLINE_ERROR_STATUS.get(_inline_error_code(error) or "", 502)
 
 
 def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
@@ -141,28 +146,28 @@ def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
     return obj.get("type") == "response.completed"
 
 
-def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None]:
-    """Return ``(has_data, is_terminal, error_status)`` for one SSE line."""
+def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None, str | None]:
+    """Return ``(has_data, is_terminal, error_status, error_code)`` for one SSE line."""
     stripped = line.strip()
     if not stripped.startswith(b"data:"):
-        return False, False, None
+        return False, False, None, None
     data = stripped[len(b"data:") :].strip()
     if not data:
-        return False, False, None
+        return False, False, None, None
     if data == b"[DONE]":
-        return False, True, None
+        return False, True, None, None
     try:
         obj = json.loads(data)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-        return False, False, None
+        return False, False, None, None
     if not isinstance(obj, dict):
-        return False, False, None
+        return False, False, None, None
     error = obj.get("error")
     if isinstance(error, dict) and error:
-        return True, False, _inline_error_status(error)
+        return True, False, _inline_error_status(error), _inline_error_code(error)
     if error and not isinstance(error, dict):
-        return True, False, 502
-    return True, _stream_terminal_frame(obj), None
+        return True, False, 502, None
+    return True, _stream_terminal_frame(obj), None, None
 
 
 class ProxyStreamingResponse(StreamingResponse):
@@ -1559,15 +1564,17 @@ class ProxyService:
         saw_data = False
         saw_terminal = False
         saw_error_status: int | None = None
+        saw_error_code: str | None = None
         buffer = b""
 
         def consume(line: bytes) -> None:
-            nonlocal saw_data, saw_terminal, saw_error_status
-            has_data, is_terminal, error_status = _scan_sse_line(line)
+            nonlocal saw_data, saw_terminal, saw_error_status, saw_error_code
+            has_data, is_terminal, error_status, error_code = _scan_sse_line(line)
             saw_data = saw_data or has_data
             saw_terminal = saw_terminal or is_terminal
             if error_status is not None:
                 saw_error_status = error_status
+                saw_error_code = error_code or saw_error_code
 
         try:
             async for chunk in upstream.aiter_bytes():
@@ -1601,6 +1608,21 @@ class ProxyService:
                 # stream the client already saw as an error. Use the frame's
                 # code so client/request errors do not open the provider
                 # breaker.
+                if saw_error_code == "egress_destination_denied":
+                    # Local egress policy result surfaced by a native/upstream
+                    # stream: do not punish provider health or metrics.
+                    error_payload = {
+                        "error": {
+                            "message": "Upstream stream was blocked by the egress "
+                            "destination allowlist",
+                            "type": "permission_error",
+                            "code": "egress_destination_denied",
+                            "param": None,
+                            "provider": target.provider_id,
+                        }
+                    }
+                    yield (b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n")
+                    return
                 runtime.record_failure(status_code=saw_error_status, detail="stream_error")
                 self.metrics.record_error(target.provider_id)
                 error_payload = {
