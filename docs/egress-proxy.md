@@ -780,6 +780,13 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 - `failures`, `cooldown_remaining`, `last_error` — состояние и последняя
   безопасная причина сбоя без URL, traceback и credentials.
 
+В локальной консоли `/ui/providers` эта же сводка доступна в **read-only
+карточке «Egress-прокси»**: режим, счётчики healthy/cooldown/unchecked,
+`safe_url`/схема/регион/health/latency/failures/`last_error` каждого endpoint
+и opted-in провайдеры с HTTP/browser-политикой, регионом и allowlist. Карточка
+ничего не редактирует; настройка остаётся в `.env` и `config/providers.json`,
+credentials и URL с userinfo не выводятся.
+
 В элементах массива `providers` у `GET /admin/providers` и `GET /admin/status`
 есть булевы `egress_proxy` и `egress_browser`: первый показывает HTTP-opt-in,
 второй — browser-opt-in Qwen/Arena. Там же `egress_allow_hosts` — нормализованный

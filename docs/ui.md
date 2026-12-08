@@ -116,7 +116,7 @@ HTML-шаблоны используют Jinja autoescape; динамическ�
 | `/ui` | dashboard: состояние, профиль лимитов, метрики, сводка auth |
 | `/ui/login` | форма admin key (в loopback-режиме редиректит на `/ui`) |
 | `/ui/logout` | `POST` + CSRF, завершение сессии |
-| `/ui/providers` | health, breaker, RPM/квоты/concurrency, сброс провайдера |
+| `/ui/providers` | health, breaker, RPM/квоты/concurrency, сброс провайдера, read-only egress-карточка |
 | `/ui/models` | алиасы, fallback-цепочки, доступные модели |
 | `/ui/auth` | auth-статус, GigaChat credentials, экспорт auth-файлов |
 | `/ui/logs` | ring buffer логов с фильтрами и polling |
@@ -138,6 +138,26 @@ JavaScript; JS добавляет inline-ошибки и удобство. Дл�
 не было вспышки неверной темы. Без JS остаётся системная тема. Максимальная
 ширина контента — 1240 px, на мобильном навигация сворачивается в меню,
 таблицы превращаются в карточки или прокручиваются локально.
+
+Над списком провайдеров выводится **read-only карточка «Egress-прокси»**:
+
+- режим пула (`off|egress|all`), число здоровых/cooldown/непроверенных
+  endpoints и badge «активен»/«выключен»;
+- при выключенном пуле — пояснение, что запросы идут напрямую, и где
+  настраивается egress (`FP_PROXY_MODE` в `.env`,
+  `egress_proxy`/`egress_browser` в `config/providers.json`);
+- endpoints: `safe_url` (без userinfo), схема, регион, health-статус, latency,
+  failures, остаток cooldown и последняя санитизированная ошибка (усечена,
+  полный текст — в `title`);
+- opted-in провайдеры: HTTP/browser-политика, регион и allowlist; усечённый
+  список хостов раскрывается в `title`;
+- предупреждения о browser egress (cookies/localStorage/WAF через прокси),
+  SOCKS5 только для HTTP-транспортов, fail closed без здоровых endpoints и
+  напоминание, что карточка ничего не меняет.
+
+Форм и кнопок редактирования egress в UI нет: источник истины — `.env` и
+`config/providers.json`. Карточка рендерится сервером, JS не требуется;
+статусы передаются текстом, а не только цветом.
 
 ## Скриншоты
 
@@ -188,7 +208,7 @@ Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/
 |---|---|---|
 | `GET` | `/ui/api/session` | `authenticated`, `admin_key_required`, `csrf_token`, `expires_at`; требуется сессия, pre-auth создаёт страница входа |
 | `GET` | `/ui/api/overview` | service/version/environment/uptime, alias, лимиты, сводка провайдеров/auth/verification, metrics |
-| `GET` | `/ui/api/providers` | санитизированный список провайдеров |
+| `GET` | `/ui/api/providers` | санитизированный список провайдеров и сводка egress |
 | `POST` | `/ui/api/providers/{id}/reset` | сброс breaker/RPM/суточной квоты |
 | `GET` | `/ui/api/models` | alias'ы, `available_models()`, `default_alias`, `strict_models` |
 | `GET` | `/ui/api/auth` | статус auth store, профили, GigaChat, безопасный путь store |
@@ -203,6 +223,15 @@ cookies; `base_url` проходит через `safe_url` (userinfo удаля�
 не отдаёт абсолютный путь store: под CWD путь относительный, под домашним
 каталогом — `~/...`, иначе basename. GigaChat показывает только
 `SET|INCOMPLETE|MISSING` и наличие CA bundle, без значений.
+
+Ответ `/ui/api/providers` также содержит объект `egress`: `enabled`, `mode`,
+`endpoints_count` (сохранён для обратной совместимости), `healthy_count`,
+`cooldown_count`, `unchecked_count`, `regions` (`safe_url -> region`) и
+`endpoints`. Элемент `endpoints` содержит `index`, `safe_url`, `scheme`,
+`region`, `healthy`, `latency_ms`, `failures`, `cooldown_remaining` и
+`last_error`. `safe_url` — только `scheme://host:port` без userinfo;
+`last_error` санитизируется пулом (URL с credentials редактируются), поэтому
+payload можно показывать оператору без дополнительной очистки.
 
 ## SSE-тест чата
 

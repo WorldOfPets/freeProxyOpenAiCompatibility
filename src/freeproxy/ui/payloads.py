@@ -22,12 +22,24 @@ def _provider_status(runtime: Any) -> dict[str, Any]:
 
 def _egress_summary(state: Any) -> dict[str, Any]:
     pool = getattr(state, "egress_pool", None)
+    endpoints = pool.snapshot() if pool is not None else []
     return {
         "enabled": bool(pool is not None and pool.enabled),
         "mode": pool.mode.value if pool is not None else state.settings.proxy_mode.value,
-        "endpoints_count": len(pool.snapshot()) if pool is not None else 0,
+        "endpoints_count": len(endpoints),
+        "healthy_count": sum(1 for endpoint in endpoints if endpoint.get("healthy") is True),
+        "cooldown_count": sum(
+            1
+            for endpoint in endpoints
+            if endpoint.get("healthy") is False
+            and float(endpoint.get("cooldown_remaining") or 0) > 0
+        ),
+        "unchecked_count": sum(1 for endpoint in endpoints if endpoint.get("healthy") is None),
         # Canonical safe_url -> region; never contains proxy credentials.
         "regions": pool.regions if pool is not None else {},
+        # Snapshot entries are already sanitized by ProxyPool: no userinfo and a
+        # redacted last_error.
+        "endpoints": endpoints,
     }
 
 

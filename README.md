@@ -66,6 +66,8 @@ GigaChat. Все провайдеры работают **внутри одног
   `egress_proxy`; без него браузер идёт напрямую (`--no-proxy-server`).
   `freeproxy-auth`, `freeproxy-verify`, OAuth/captcha и CA всегда напрямую.
   При отсутствии здоровых прокси — fail closed без direct-fallback.
+  В `/ui/providers` есть read-only карточка «Egress-прокси»: health, регионы,
+  allowlist и предупреждения, без редактирования.
   Экспериментальная функция, требует ручной проверки; гайд и чек-лист:
   [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 - Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама

@@ -685,6 +685,12 @@ async def test_ui_audit_events_have_no_secrets_or_ips(caplog: pytest.LogCaptureF
 @pytest.mark.asyncio
 async def test_ui_xss_payloads_are_escaped_in_html() -> None:
     payload = '<script>alert(1)</script><img src=x onerror="alert(2)">'
+    pool = ProxyPool(
+        parse_proxy_urls("http://proxy.test:8080"),
+        mode=EgressProxyMode.EGRESS,
+        failure_threshold=1,
+    )
+    pool.mark_failure(0, payload)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
@@ -692,7 +698,14 @@ async def test_ui_xss_payloads_are_escaped_in_html() -> None:
     async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
         await _loopback_csrf(client)
         runtime = app.state.runtimes["glm"]
-        runtime.config = runtime.config.model_copy(update={"name": payload})
+        runtime.config = runtime.config.model_copy(
+            update={
+                "name": payload,
+                "egress_proxy": True,
+                "egress_allow_hosts": [payload],
+            }
+        )
+        app.state.egress_pool = pool
         app.state.proxy_config.aliases[payload] = ["glm/glm-4.7"]
         record = logging.LogRecord(
             "freeproxy.test", logging.WARNING, __file__, 1, payload, (), None
@@ -713,7 +726,7 @@ async def test_ui_xss_payloads_are_escaped_in_html() -> None:
     assert api.headers["content-type"].startswith("application/json")
     assert api.json()["providers"][0]["name"] == payload
     assert api.json()["providers"][0]["egress_browser"] is False
-    assert api.json()["providers"][0]["egress_allow_hosts"] is None
+    assert api.json()["providers"][0]["egress_allow_hosts"] == [payload]
     assert api.json()["providers"][0]["egress_region"] is None
 
 
@@ -1341,20 +1354,144 @@ async def test_ui_api_providers_reports_egress_regions() -> None:
         raise AssertionError("no upstream call expected")
 
     pool = ProxyPool(
-        parse_proxy_urls("http://eu.proxy:8080,http://us.proxy:8080"),
+        parse_proxy_urls("http://eu.proxy:8080,https://us.proxy:8443,socks5://sg.proxy:1080"),
         mode=EgressProxyMode.EGRESS,
-        regions={"http://eu.proxy:8080": "eu", "http://us.proxy:8080": "us"},
+        regions={
+            "http://eu.proxy:8080": "eu",
+            "https://us.proxy:8443": "us",
+        },
     )
+    pool.mark_success(0, 42.5)
+    pool.mark_failure(1, "HTTP 407 from http://sentinel-user:sentinel-pass@proxy:8080")
+    pool.mark_failure(1, "HTTP 407 from http://sentinel-user:sentinel-pass@proxy:8080")
     async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
         await _loopback_csrf(client)
         app.state.egress_pool = pool
         response = await client.get("/ui/api/providers")
 
     assert response.status_code == 200
-    assert response.json()["egress"]["regions"] == {
+    egress = response.json()["egress"]
+    assert egress["regions"] == {
         "http://eu.proxy:8080": "eu",
-        "http://us.proxy:8080": "us",
+        "https://us.proxy:8443": "us",
     }
+    assert egress["endpoints_count"] == 3
+    assert egress["healthy_count"] == 1
+    assert egress["cooldown_count"] == 1
+    assert egress["unchecked_count"] == 1
+    assert [endpoint["scheme"] for endpoint in egress["endpoints"]] == [
+        "http",
+        "https",
+        "socks5",
+    ]
+    assert [endpoint["region"] for endpoint in egress["endpoints"]] == ["eu", "us", None]
+    assert egress["endpoints"][0]["latency_ms"] == 42.5
+    assert egress["endpoints"][1]["healthy"] is False
+    assert egress["endpoints"][1]["cooldown_remaining"] > 0
+    assert "[redacted]" in egress["endpoints"][1]["last_error"]
+    assert egress["endpoints"][2]["healthy"] is None
+
     rendered = json.dumps(response.json())
+    assert "sentinel-user" not in rendered
+    assert "sentinel-pass" not in rendered
     assert "username" not in rendered
     assert "password" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_ui_providers_page_renders_read_only_egress_card() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    pool = ProxyPool(
+        parse_proxy_urls("http://eu.proxy:8080,https://us.proxy:8443,socks5://sg.proxy:1080"),
+        mode=EgressProxyMode.EGRESS,
+        regions={
+            "http://eu.proxy:8080": "eu",
+            "https://us.proxy:8443": "us",
+        },
+    )
+    pool.mark_success(0, 25.0)
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        app.state.egress_pool = pool
+        app.state.runtimes["glm"].config = app.state.runtimes["glm"].config.model_copy(
+            update={
+                "egress_proxy": True,
+                "egress_allow_hosts": ["glm.test", "*.glm.test"],
+                "egress_region": "eu",
+            }
+        )
+        app.state.runtimes["qwen"].config = app.state.runtimes["qwen"].config.model_copy(
+            update={"egress_proxy": True, "egress_browser": True}
+        )
+        app.state.runtimes["deepseek"].config = app.state.runtimes["deepseek"].config.model_copy(
+            update={"enabled": False, "egress_proxy": True}
+        )
+        page = await client.get("/ui/providers")
+
+    assert page.status_code == 200
+    html = page.text
+    assert "Egress-прокси" in html
+    assert "здоровых: <strong>1</strong> из 3" in html
+    assert "http://eu.proxy:8080" in html
+    assert "https://us.proxy:8443" in html
+    assert ">eu</span>" in html
+    assert ">us</span>" in html
+    assert "без региона" in html
+    assert ">SOCKS5</span>" in html
+    assert "glm.test, *.glm.test" in html
+    assert "все хосты" in html
+    assert "Browser egress передаёт cookies" in html
+    assert "SOCKS5 используется только для HTTP-транспортов" in html
+    assert "Только чтение" in html
+    assert ">disabled</span>" in html
+
+
+@pytest.mark.asyncio
+async def test_ui_providers_page_egress_disabled_state() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        await _loopback_csrf(client)
+        page = await client.get("/ui/providers")
+        api = await client.get("/ui/api/providers")
+
+    assert page.status_code == 200
+    assert "Egress-прокси" in page.text
+    assert "Пул выключен" in page.text
+    assert "FP_PROXY_MODE" in page.text
+    assert "config/providers.json" in page.text
+    assert ">выключен</span>" in page.text
+    assert "Только чтение" not in page.text
+    assert api.status_code == 200
+    assert api.json()["egress"]["enabled"] is False
+    assert api.json()["egress"]["endpoints"] == []
+    assert api.json()["egress"]["healthy_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_ui_providers_egress_never_renders_credentials() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    pool = ProxyPool(
+        parse_proxy_urls("http://sentinel-user:sentinel-pass@proxy:8080"),
+        mode=EgressProxyMode.EGRESS,
+        failure_threshold=1,
+    )
+    pool.mark_failure(0, "407 from http://sentinel-user:sentinel-pass@proxy:8080")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        app.state.egress_pool = pool
+        page = await client.get("/ui/providers")
+        api = await client.get("/ui/api/providers")
+
+    for body in (page.text, api.text):
+        assert "sentinel-user" not in body
+        assert "sentinel-pass" not in body
+    assert "http://proxy:8080" in page.text
+    assert "[redacted]" in page.text
