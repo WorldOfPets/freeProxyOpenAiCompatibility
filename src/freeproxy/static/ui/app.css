@@ -1896,8 +1896,17 @@ progress.meter--bad::-moz-progress-bar {
 /* ---------- Auth ---------- */
 
 .auth-store {
+  display: grid;
+  gap: var(--space-1);
   margin: -8px 0 4px;
   font-size: 12px;
+}
+
+.auth-store__path,
+.auth-store__note {
+  display: block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .auth-export-status {

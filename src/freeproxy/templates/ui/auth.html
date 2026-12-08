@@ -19,9 +19,9 @@
 </div>
 
 <p class="muted auth-store">
-  Auth store: <code>{{ auth.store }}</code>
-  <span aria-hidden="true">·</span>
-  <span>путь показан относительно рабочей папки, как <code>~/…</code> для домашнего каталога или как имя файла</span>
+  <span class="auth-store__label">Auth store</span>
+  <code class="auth-store__path">{{ auth.store }}</code>
+  <span class="auth-store__note">путь показан относительно рабочей папки, как <code>~/…</code> для домашнего каталога или как имя файла</span>
 </p>
 <p class="muted auth-export-status" data-auth-export-status role="status"></p>
 
@@ -83,7 +83,7 @@
           </td>
           <td data-label="Профиль / источник">
             <span class="muted">Источник</span>
-            {% if provider.source %}<code>{{ provider.source }}</code>{% else %}<span class="muted">—</span>{% endif %}
+            {% if provider.source %}<code>{{ provider.source }}</code>{% else %}<span class="muted">не задан</span>{% endif %}
           </td>
           {% else %}
           <td data-label="Ключ / токен">

@@ -29,9 +29,9 @@
   <div class="egress-strip__body">
     <strong>Egress-прокси</strong>
     {% if egress.enabled %}
-    <span>включён · режим <code>{{ egress.mode }}</code> · endpoints: {{ egress.endpoints_count }}</span>
+    <span>режим <code>{{ egress.mode }}</code> · endpoints: {{ egress.endpoints_count }}</span>
     {% else %}
-    <span>выключен — запросы уходят к провайдерам напрямую</span>
+    <span>Запросы уходят к провайдерам напрямую</span>
     {% endif %}
   </div>
   {% if egress.enabled %}

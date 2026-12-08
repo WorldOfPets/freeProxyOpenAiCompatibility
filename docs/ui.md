@@ -79,9 +79,9 @@ UI не нужно включать отдельным флагом и он не
   превышение — `413 payload_too_large`, таймаут — `408 request_timeout`.
   Проверка размера выполняется до добавления чанка в буфер.
 - UI пишет audit-события `ui.login` (success/failure/blocked), `ui.logout`,
-  `ui.rate_limit`, `ui.provider_reset`, `ui.auth_export` в
-  `freeproxy.audit`: только `event`, `status`, `actor="ui"`, profile/provider и
-  `request_id`, без ключей, токенов, prompt и IP.
+  `ui.rate_limit`, `ui.provider_reset`, `ui.auth_export`, `ui.gateway_pause` в
+  `freeproxy.audit`: только `event`, `status`, `state`, `actor="ui"`,
+  profile/provider и `request_id`, без ключей, токенов, prompt и IP.
 - CSRF-токен не является секретом, но и он, и session ID не пишутся в логи.
 
 ## Заголовки безопасности
@@ -144,10 +144,12 @@ JavaScript; JS добавляет inline-ошибки и удобство. Дл�
 
 В статус-строке dashboard есть переключатель «Пауза шлюза». Это не остановка
 процесса: новые клиентские запросы (`/v1`, `/v1/*`, `/chat/completions`,
-`/responses`, `/models`) получают `503`, а UI, `/admin`, логи и переключение
-темы продолжают работать. Состояние показывается как «Шлюз работает» / «Шлюз
-на паузе»; при паузе статус-строка использует предупреждающий цвет, а подпись
-под switch напоминает про `503` для клиентских API и `/readyz`.
+`/responses`, `/models`) получают `503`. UI-страницы, `/health`, `/admin`,
+логи и переключение темы работают; Playground/test chat ходит через
+`/v1/chat/completions` и получает `503` как клиент. Состояние показывается как
+«Шлюз работает» / «Шлюз на паузе»; при паузе статус-строка использует
+предупреждающий цвет, а подпись под switch напоминает про `503` для клиентских
+API и `/readyz`.
 
 UI вызывает `POST /ui/api/gateway-pause` с JSON `{"paused": true|false}`
 (strict boolean) и CSRF-заголовком; ответ — `{"paused": bool}`. Backend ставит
@@ -268,7 +270,7 @@ Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/
 | Метод | Путь | Назначение |
 |---|---|---|
 | `GET` | `/ui/api/session` | `authenticated`, `admin_key_required`, `csrf_token`, `expires_at`; требуется сессия, pre-auth создаёт страница входа |
-| `GET` | `/ui/api/overview` | service/version/environment/uptime, alias, лимиты, сводка провайдеров/auth/verification, metrics |
+| `GET` | `/ui/api/overview` | service/version/environment/uptime, alias, limits, `gateway_paused`, сводка провайдеров/auth/verification, metrics |
 | `GET` | `/ui/api/providers` | санитизированный список провайдеров |
 | `POST` | `/ui/api/providers/{id}/reset` | сброс breaker/RPM/суточной квоты |
 | `GET` | `/ui/api/models` | alias'ы, `available_models()`, `default_alias`, `strict_models` |

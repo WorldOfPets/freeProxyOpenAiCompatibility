@@ -335,7 +335,8 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 
 Публичный `/readyz` не раскрывает коды/латентность/режим upstream'ов.
 Детали доступны в `/admin/status`. При включённой паузе `/readyz` сразу
-отвечает `503` со `status: paused` и не опрашивает провайдеров.
+отвечает `503` со `status: paused` и `Cache-Control: no-store`, намеренно без
+карты `providers`, и не опрашивает провайдеров.
 
 ### Пауза шлюза
 
@@ -363,7 +364,8 @@ Endpoint требует UI-сессию и CSRF-заголовок: в режи�
 запросы; стримы, начатые до паузы, не обрываются. `/ui`, `/ui/*`, `/health`,
 `/admin/*` и `/docs` продолжают работать, `/health` отвечает `200` с
 `"paused": true`, а `/readyz` отвечает `503` с телом
-`{"status": "paused", "paused": true, ...}` и не опрашивает upstream'ы.
+`{"status": "paused", "paused": true, ...}`, `Cache-Control: no-store` и без
+карты `providers`; upstream'ы при этом не опрашиваются.
 
 ## Админка
 

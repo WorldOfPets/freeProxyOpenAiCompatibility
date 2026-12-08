@@ -202,6 +202,7 @@ async def test_readyz_reports_paused_without_probing_upstreams() -> None:
 
     assert ready.status_code == 503
     body = ready.json()
+    assert ready.headers["cache-control"] == "no-store"
     assert body["status"] == "paused"
     assert body["paused"] is True
     assert body["rate_limit_profile"]

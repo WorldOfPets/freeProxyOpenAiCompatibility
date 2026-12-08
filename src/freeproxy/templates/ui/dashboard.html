@@ -94,9 +94,9 @@
     <div>
       <dt>Concurrency</dt>
       <dd>
-        <span data-limit="concurrency">{{ overview.rate_limit.limits.client_max_concurrency|num }}</span> /
-        <span data-limit="global_concurrency">{{ overview.rate_limit.limits.global_max_concurrency|num }}</span>
-        <span class="muted">клиент / общий</span>
+        <span class="nowrap"><span data-limit="concurrency">{{ overview.rate_limit.limits.client_max_concurrency|num }}</span> <span class="muted">клиент</span></span>
+        <span aria-hidden="true">·</span>
+        <span class="nowrap"><span data-limit="global_concurrency">{{ overview.rate_limit.limits.global_max_concurrency|num }}</span> <span class="muted">общий</span></span>
       </dd>
     </div>
   </dl>
