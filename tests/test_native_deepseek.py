@@ -8,6 +8,7 @@ import pytest
 
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig
+from freeproxy.errors import EgressDestinationDenied
 from freeproxy.native.common import NativeError
 from freeproxy.native.deepseek import (
     DeepSeekService,
@@ -19,7 +20,7 @@ from freeproxy.native.pow import PowSolver
 from .conftest import gateway, make_provider, make_settings
 
 
-def _store(tmp_path: Path) -> Path:
+def _store(tmp_path: Path, *, wasm_url: str = "http://wasm.test/test.wasm") -> Path:
     store = TokenStore(tmp_path / "tokens.json")
     store.upsert(
         "deepseek",
@@ -28,7 +29,7 @@ def _store(tmp_path: Path) -> Path:
             "cookie": "ds_session_id=abc",
             "hif_dliq": "dliq",
             "hif_leim": "leim",
-            "wasm_url": "http://wasm.test/test.wasm",
+            "wasm_url": wasm_url,
         },
     )
     return store.path
@@ -159,6 +160,118 @@ async def test_native_deepseek_non_sse_json_is_mapped(tmp_path, monkeypatch):
     error = response.json()["error"]
     assert error["code"] == "upstream_auth_error"
     assert "session expired" in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_egress_denial_is_a_policy_403(tmp_path):
+    async def denying(request: httpx.Request) -> httpx.Response:
+        raise EgressDestinationDenied(
+            "Egress destination 'chat.deepseek.com' is not allowed",
+            host="chat.deepseek.com",
+        )
+
+    app = create_deepseek_app(_store(tmp_path), transport=httpx.MockTransport(denying))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "egress_destination_denied"
+
+
+@pytest.mark.asyncio
+async def test_gateway_deepseek_pow_wasm_denial_is_policy_403(tmp_path):
+    store_path = _store(
+        tmp_path,
+        wasm_url="https://fe-static.deepseek.com/audit-pow-test.wasm",
+    )
+
+    async def native_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "fe-static.deepseek.com":
+            raise EgressDestinationDenied(
+                "Egress destination 'fe-static.deepseek.com' is not allowed",
+                host="fe-static.deepseek.com",
+            )
+        path = request.url.path
+        if path.endswith("/chat_session/create"):
+            return httpx.Response(
+                200,
+                json={"data": {"biz_data": {"chat_session": {"id": "session-1"}}}},
+            )
+        if path.endswith("/create_pow_challenge"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "biz_data": {
+                            "challenge": {
+                                "algorithm": "sha3",
+                                "challenge": "challenge",
+                                "salt": "salt",
+                                "expire_at": 2_000_000_000,
+                                "difficulty": 100,
+                                "signature": "sig",
+                            }
+                        }
+                    }
+                },
+            )
+        if path.endswith("/chat_session/delete"):
+            return httpx.Response(200, json={"code": 0})
+        raise AssertionError(f"unexpected native request: {path}")
+
+    provider = make_provider(
+        "deepseek",
+        base_url="http://deepseek.native",
+        prefix="deepseek",
+        models=["deepseek-chat"],
+        default_model="deepseek-chat",
+        auth_mode="none",
+        health_url="http://deepseek.native/health",
+    ).model_copy(
+        update={
+            "native": "deepseek",
+            "auth_required": False,
+            "models_path": "/v1/models",
+            "chat_path": "/v1/chat/completions",
+        }
+    )
+    config = ProxyConfig(
+        providers=[provider],
+        aliases={"auto": ["deepseek/deepseek-chat"]},
+    )
+    async with gateway(
+        make_settings(auth_store_path=store_path),
+        config,
+        native_handler,
+        native_http_transports={"deepseek": httpx.MockTransport(native_handler)},
+    ) as (app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            headers={"Authorization": "Bearer test-key-0123456789abcdef"},
+        )
+        provider_metrics = app.state.metrics.for_provider("deepseek")
+        breaker = app.state.runtimes["deepseek"].breaker.status()
+        verification = app.state.runtimes["deepseek"].status()["verification"]
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "egress_destination_denied"
+    assert provider_metrics.errors == 0
+    assert breaker["consecutive_failures"] == 0
+    assert breaker["open"] is False
+    assert verification["pending"] is False
 
 
 @pytest.mark.asyncio

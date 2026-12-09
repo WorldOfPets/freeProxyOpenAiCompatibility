@@ -408,6 +408,13 @@ class ProviderRuntime:
             "rewrite_response_model": self.config.rewrite_response_model,
             "demo": self.config.demo,
             "egress_proxy": self.config.egress_proxy,
+            "egress_browser": self.config.egress_browser,
+            "egress_allow_hosts": (
+                list(self.config.egress_allow_hosts)
+                if self.config.egress_allow_hosts is not None
+                else None
+            ),
+            "egress_region": self.config.egress_region,
             "rate_limit_profile": self.limit_policy.profile.value,
             "rate_limit_profile_desired": self._desired_policy.profile.value,
             "rate_limit_source": self.limit_policy.source,

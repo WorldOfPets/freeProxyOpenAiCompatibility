@@ -22,6 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from dotenv import dotenv_values
@@ -43,7 +44,13 @@ from .config import (
     resolve_giga_env,
     validation_errors,
 )
-from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_urls
+from .egress import (
+    EgressProxyMode,
+    ProxyEndpoint,
+    host_matches_allowlist,
+    parse_proxy_regions,
+    parse_proxy_urls,
+)
 
 Level = Literal["ok", "warn", "error"]
 
@@ -1217,11 +1224,102 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
     return findings
 
 
+def _egress_allowlist_findings(
+    provider: Any,
+    mode: EgressProxyMode,
+) -> list[Finding]:
+    """Check that an egress destination allowlist covers real upstream hosts.
+
+    Generic providers have known URLs, so a mismatch is reported precisely:
+    chat coverage is mandatory whenever the pool is active, while
+    models/health only matter in ``all`` mode. Native providers hide their
+    upstream hosts inside the native app, so the doctor can only remind the
+    operator to include them.
+    """
+    allow_hosts = provider.egress_allow_hosts
+    if allow_hosts is None:
+        return []
+    if provider.native == "arena":
+        if mode is EgressProxyMode.ALL:
+            return [
+                Finding(
+                    WARN,
+                    "egress",
+                    f"Provider '{provider.id}' (Arena) sets egress_allow_hosts, but it "
+                    "applies only to catalog HTTP in all mode; browser chat stays direct.",
+                    "Include the real Arena catalog host in egress_allow_hosts. The "
+                    "browser session and chat are not governed by this allowlist; use a "
+                    "destination ACL on the proxy itself for browser traffic.",
+                )
+            ]
+        return [
+            Finding(
+                WARN,
+                "egress",
+                f"Provider '{provider.id}' (Arena) sets egress_allow_hosts, but mode="
+                f"{mode.value} leaves both catalog HTTP and browser chat direct, so the "
+                "allowlist has no effect.",
+                "Set FP_PROXY_MODE=all to proxy the Arena catalog HTTP and apply the "
+                "allowlist, or remove egress_allow_hosts. For browser traffic use a "
+                "destination ACL on the proxy itself.",
+            )
+        ]
+    if provider.native is not None:
+        return [
+            Finding(
+                WARN,
+                "egress",
+                f"Provider '{provider.id}' sets egress_allow_hosts for a native provider; "
+                "the gateway cannot verify that every real upstream host is covered.",
+                "Include every host the native HTTP path contacts (chat, token refresh, "
+                "model list/catalog). Qwen/Arena browser traffic stays direct with "
+                "egress_browser=false and is not governed by this allowlist.",
+            )
+        ]
+
+    findings: list[Finding] = []
+    for label, url in (
+        ("base_url", provider.base_url),
+        ("models_url", provider.models_url),
+        ("health_check_url", provider.health_check_url),
+    ):
+        host = urlsplit(url).hostname
+        if host is None or host_matches_allowlist(host, allow_hosts):
+            continue
+        level: Level = ERROR if label == "base_url" or mode is EgressProxyMode.ALL else WARN
+        findings.append(
+            Finding(
+                level,
+                "egress",
+                f"Provider '{provider.id}' has egress_allow_hosts that does not cover "
+                f"the {label} host '{host}'; requests to it fail closed.",
+                f"Add '{host}' to egress_allow_hosts in config/providers.json or set it "
+                "to null to allow every destination. In egress mode models/health stay "
+                "direct; all mode proxies them too.",
+            )
+        )
+    return findings
+
+
+def _restricted_proxy_ip(value: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Match ProxyPool's private/local address policy without importing internals."""
+    return (
+        not value.is_global
+        or value.is_private
+        or value.is_loopback
+        or value.is_link_local
+        or value.is_reserved
+        or value.is_multicast
+        or value.is_unspecified
+    )
+
+
 def _egress_findings(
     ctx: _Context,
     *,
     process_env: dict[str, str] | None = None,
     env_file_values: dict[str, str] | None = None,
+    include_network: bool = False,
 ) -> list[Finding]:
     findings: list[Finding] = []
 
@@ -1250,8 +1348,8 @@ def _egress_findings(
                     "egress",
                     f"FP_PROXY_MODE={mode.value} requires at least one proxy URL, "
                     "but FP_PROXY_URLS is empty.",
-                    "Set FP_PROXY_URLS to a comma-separated list of http(s) proxy URLs, "
-                    "or set FP_PROXY_MODE=off.",
+                    "Set FP_PROXY_URLS to a comma-separated list of http(s) or "
+                    "socks5/socks5h proxy URLs, or set FP_PROXY_MODE=off.",
                 )
             )
         else:
@@ -1268,8 +1366,8 @@ def _egress_findings(
                     ERROR,
                     "egress",
                     f"FP_PROXY_URLS is invalid: {_clip(exc, 200)}.",
-                    "Every entry must be an absolute http(s) proxy URL without a path, "
-                    "query or fragment.",
+                    "Every entry must be an absolute http(s) or socks5/socks5h proxy "
+                    "URL without a path, query or fragment.",
                 )
             )
         else:
@@ -1304,6 +1402,97 @@ def _egress_findings(
                                 "only for a trusted local proxy.",
                             )
                         )
+                    if include_network:
+                        for endpoint in endpoints:
+                            try:
+                                literal = ipaddress.ip_address(endpoint.host.strip("[]"))
+                            except ValueError:
+                                literal = None
+                            if literal is not None:
+                                continue
+                            try:
+                                infos = socket.getaddrinfo(
+                                    endpoint.host,
+                                    endpoint.port,
+                                    type=socket.SOCK_STREAM,
+                                )
+                            except (OSError, OverflowError, UnicodeError):
+                                findings.append(
+                                    Finding(
+                                        WARN,
+                                        "egress",
+                                        f"FP_PROXY_URLS host '{endpoint.host}' could not be "
+                                        "resolved; the pool will mark that endpoint failed "
+                                        "at startup.",
+                                        "Check DNS from this machine. ProxyPool fail-closes "
+                                        "an endpoint whose hostname cannot be resolved.",
+                                    )
+                                )
+                                continue
+                            resolved: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+                            for info in infos:
+                                try:
+                                    address = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+                                except (IndexError, TypeError, ValueError):
+                                    continue
+                                resolved.append(address)
+                            restricted = next(
+                                (address for address in resolved if _restricted_proxy_ip(address)),
+                                None,
+                            )
+                            if restricted is not None:
+                                findings.append(
+                                    Finding(
+                                        ERROR,
+                                        "egress",
+                                        f"FP_PROXY_URLS host '{endpoint.host}' resolves to a "
+                                        f"private or local address ({restricted}); the pool "
+                                        "refuses to start.",
+                                        "Use a public proxy address, or set "
+                                        "FP_PROXY_ALLOW_PRIVATE=true only for a trusted local "
+                                        "proxy.",
+                                    )
+                                )
+                            elif not resolved:
+                                findings.append(
+                                    Finding(
+                                        WARN,
+                                        "egress",
+                                        f"FP_PROXY_URLS host '{endpoint.host}' resolved to no "
+                                        "usable IP address; the pool will mark that endpoint "
+                                        "failed at startup.",
+                                        "Check DNS from this machine.",
+                                    )
+                                )
+
+    if ctx.settings is not None:
+        regions_raw: object = ctx.settings.proxy_regions
+    else:
+        regions_raw = env_value(ctx.raw, "FP_PROXY_REGIONS") or ""
+    regions: dict[str, str] = {}
+    try:
+        regions = parse_proxy_regions(regions_raw, endpoints or [])
+    except ValueError as exc:
+        # The helper names only the entry index or canonical safe_url; the raw
+        # JSON and any credentials never reach the finding.
+        findings.append(
+            Finding(
+                ERROR,
+                "egress",
+                f"FP_PROXY_REGIONS is invalid: {_clip(exc, 200)}.",
+                "Use a JSON object mapping each configured proxy safe_url (scheme://host:port, "
+                "no credentials) to a lowercase region tag such as eu, us, college or warp.",
+            )
+        )
+    else:
+        if regions:
+            findings.append(
+                Finding(
+                    OK,
+                    "egress",
+                    f"FP_PROXY_REGIONS: {len(regions)} endpoint(s) assigned to a region.",
+                )
+            )
 
     try:
         config = load_proxy_config(
@@ -1343,9 +1532,143 @@ def _egress_findings(
             )
         )
 
+    if mode is not EgressProxyMode.OFF:
+        region_tags = set(regions.values())
+        for provider in enabled_opted_in:
+            if provider.egress_region is None or provider.egress_region in region_tags:
+                continue
+            findings.append(
+                Finding(
+                    ERROR,
+                    "egress",
+                    f"Provider '{provider.id}' requires egress region "
+                    f"'{provider.egress_region}', but no configured proxy is assigned "
+                    "to that region.",
+                    f"Add a '{provider.egress_region}' entry for at least one proxy "
+                    "safe_url to FP_PROXY_REGIONS, fix a typo, or remove egress_region "
+                    "from config/providers.json. Startup fails and requests fail closed; "
+                    "there is no cross-region fallback.",
+                )
+            )
+
+    if mode is not EgressProxyMode.OFF:
+        for provider in enabled_opted_in:
+            if not provider.egress_browser:
+                continue
+            if provider.egress_region is not None and provider.egress_region not in set(
+                regions.values()
+            ):
+                # The missing-region ERROR above already explains this.
+                continue
+            http_endpoints = [
+                endpoint
+                for endpoint in (endpoints or [])
+                if endpoint.is_http
+                and (
+                    provider.egress_region is None
+                    or regions.get(endpoint.safe_url) == provider.egress_region
+                )
+            ]
+            if not http_endpoints:
+                region_hint = (
+                    f" in region '{provider.egress_region}'"
+                    if provider.egress_region is not None
+                    else ""
+                )
+                findings.append(
+                    Finding(
+                        ERROR,
+                        "egress",
+                        f"Provider '{provider.id}' enables browser egress"
+                        f"{region_hint}, but the pool has no http(s) proxy.",
+                        "Browser egress in phase 2 intentionally supports only HTTP(S): "
+                        "Playwright itself supports SOCKSv5, but SOCKS5 is not implemented "
+                        "for browser traffic. Add an http:// or https:// proxy"
+                        f"{region_hint} or disable egress_browser.",
+                    )
+                )
+
+    arena_region_without_browser = [
+        provider
+        for provider in enabled_opted_in
+        if provider.native == "arena"
+        and provider.egress_region is not None
+        and not provider.egress_browser
+    ]
+    if mode is not EgressProxyMode.OFF and arena_region_without_browser:
+        names = ", ".join(provider.id for provider in arena_region_without_browser)
+        if mode is EgressProxyMode.ALL:
+            findings.append(
+                Finding(
+                    WARN,
+                    "egress",
+                    f"{names}: egress_region applies only to Arena catalog HTTP in all "
+                    "mode; browser chat stays direct.",
+                    "Set egress_browser=true to route the Arena browser through the region, "
+                    "or use a destination ACL on the proxy. The catalog-only region filter "
+                    "is intentional without browser egress.",
+                )
+            )
+        else:
+            findings.append(
+                Finding(
+                    WARN,
+                    "egress",
+                    f"{names}: egress_region has no effect in mode={mode.value}; Arena "
+                    "catalog HTTP and browser chat stay direct.",
+                    "Set FP_PROXY_MODE=all to apply the region to Arena catalog HTTP, or "
+                    "set egress_browser=true to route the browser; otherwise remove "
+                    "egress_region.",
+                )
+            )
+
+    browser_direct = [
+        provider
+        for provider in enabled_opted_in
+        if provider.native in {"qwen", "arena"} and not provider.egress_browser
+    ]
+    if mode is not EgressProxyMode.OFF and browser_direct:
+        names = ", ".join(provider.id for provider in browser_direct)
+        findings.append(
+            Finding(
+                WARN,
+                "egress",
+                f"{names}: egress_proxy=true, but egress_browser=false; "
+                "browser traffic stays direct.",
+                "Qwen chat will not use egress; Arena only proxies catalog HTTP in "
+                'all mode. Set "egress_browser": true to proxy the browser.',
+            )
+        )
+
+    if mode is not EgressProxyMode.OFF:
+        for provider in config.providers:
+            if provider.enabled and provider.egress_allow_hosts is not None:
+                findings.extend(_egress_allowlist_findings(provider, mode))
+
+    if mode is not EgressProxyMode.OFF:
+        for provider in enabled_opted_in:
+            if provider.native is not None:
+                continue
+            for label, url in (
+                ("base_url", provider.base_url),
+                ("models_url", provider.models_url),
+                ("health_check_url", provider.health_check_url),
+            ):
+                if urlsplit(url).scheme.lower() != "https":
+                    findings.append(
+                        Finding(
+                            ERROR,
+                            "egress",
+                            f"Provider '{provider.id}' opts into egress but {label} is not "
+                            "HTTPS; provider credentials would cross a plaintext proxy.",
+                            "Use https:// for all upstream URLs, or disable egress_proxy "
+                            "for this provider.",
+                        )
+                    )
+
     giga_opted_in = [
         provider
-        for provider in config.providers
+        for provider in enabled_opted_in
         if provider.native == "giga" and provider.egress_proxy
     ]
     if mode is not EgressProxyMode.OFF and giga_opted_in:
@@ -1662,6 +1985,7 @@ def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list
             ctx,
             process_env=process_env,
             env_file_values=env_file_values,
+            include_network=include_network,
         )
     )
     if include_network:

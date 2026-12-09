@@ -12,6 +12,20 @@
     {% set counters.healthy = counters.healthy + 1 %}
   {% endif %}
 {% endfor %}
+{% set egress_stats = namespace(providers=0, browser=0, socks=0) %}
+{% for provider in providers %}
+  {% if provider.egress_proxy %}
+    {% set egress_stats.providers = egress_stats.providers + 1 %}
+    {% if provider.enabled and provider.egress_browser %}
+      {% set egress_stats.browser = egress_stats.browser + 1 %}
+    {% endif %}
+  {% endif %}
+{% endfor %}
+{% for endpoint in egress.endpoints %}
+  {% if endpoint.scheme in ("socks5", "socks5h") %}
+    {% set egress_stats.socks = egress_stats.socks + 1 %}
+  {% endif %}
+{% endfor %}
 
 <div class="page-head">
   <div>
@@ -29,7 +43,7 @@
   <div class="egress-strip__body">
     <strong>Egress-прокси</strong>
     {% if egress.enabled %}
-    <span>режим <code>{{ egress.mode }}</code> · endpoints: {{ egress.endpoints_count }}</span>
+    <span>режим <code>{{ egress.mode }}</code> · endpoints: {{ egress.endpoints_count }} · здоровых: {{ egress.healthy_count }}</span>
     {% else %}
     <span>Запросы уходят к провайдерам напрямую</span>
     {% endif %}
@@ -40,6 +54,148 @@
   <span class="badge badge--plain">выключен</span>
   {% endif %}
 </section>
+
+{% if egress.enabled %}
+<section class="egress-card" aria-labelledby="egress-title">
+  <div class="egress-card__head">
+    <div class="egress-card__heading">
+      <h2 id="egress-title">Детали egress</h2>
+      <p class="egress-card__summary">
+        <span class="egress-card__stat">здоровых: <strong>{{ egress.healthy_count }}</strong> из {{ egress.endpoints_count }}</span>
+        {% if egress.cooldown_count %}<span class="egress-card__stat"><span aria-hidden="true">·</span> cooldown: {{ egress.cooldown_count }}</span>{% endif %}
+        {% if egress.unchecked_count %}<span class="egress-card__stat"><span aria-hidden="true">·</span> не проверено: {{ egress.unchecked_count }}</span>{% endif %}
+      </p>
+    </div>
+  </div>
+  <div class="egress-card__grid">
+    <section class="egress-section" aria-labelledby="egress-endpoints-title">
+      <h3 class="egress-section__title" id="egress-endpoints-title">
+        Endpoints <span class="egress-section__count">{{ egress.endpoints_count }}</span>
+      </h3>
+      {% if egress.endpoints %}
+      <ul class="egress-list" role="list">
+        {% for endpoint in egress.endpoints %}
+        <li class="egress-endpoint" data-health="{{ 'ok' if endpoint.healthy is true else ('cooldown' if endpoint.healthy is false and endpoint.cooldown_remaining else ('down' if endpoint.healthy is false else 'unchecked')) }}">
+          <div class="egress-endpoint__top">
+            <code class="egress-endpoint__url" title="{{ endpoint.safe_url }}">{{ endpoint.safe_url }}</code>
+            <span class="badge badge--tag">{{ endpoint.scheme|upper }}</span>
+            {% if endpoint.region %}
+            <span class="badge badge--tag">{{ endpoint.region }}</span>
+            {% else %}
+            <span class="badge badge--tag egress-badge--muted">без региона</span>
+            {% endif %}
+            {% if endpoint.healthy is true %}
+            <span class="badge badge--ok">healthy</span>
+            {% elif endpoint.healthy is false and endpoint.cooldown_remaining %}
+            <span class="badge badge--warn">cooldown</span>
+            {% elif endpoint.healthy is false %}
+            <span class="badge badge--bad">unhealthy</span>
+            {% else %}
+            <span class="badge badge--plain">не проверен</span>
+            {% endif %}
+          </div>
+          <p class="egress-endpoint__meta">
+            {% if endpoint.latency_ms is not none %}<span>latency {{ endpoint.latency_ms|round|int }} мс</span>{% endif %}
+            <span>failures {{ endpoint.failures }}</span>
+            {% if endpoint.cooldown_remaining %}<span>cooldown ещё {{ endpoint.cooldown_remaining|round|int }} с</span>{% endif %}
+          </p>
+          {% if endpoint.last_error %}
+          <p class="egress-endpoint__error" title="{{ endpoint.last_error }}">{{ endpoint.last_error }}</p>
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="egress-empty">нет endpoints</p>
+      {% endif %}
+    </section>
+
+    <section class="egress-section" aria-labelledby="egress-policies-title">
+      <h3 class="egress-section__title" id="egress-policies-title">
+        Провайдеры <span class="egress-section__count">{{ egress_stats.providers }}</span>
+      </h3>
+      {% if egress_stats.providers %}
+      <ul class="egress-list" role="list">
+        {% for provider in providers if provider.egress_proxy %}
+        {% set browser_native = provider.native in ("qwen", "arena") %}
+        <li class="egress-policy">
+          <div class="egress-policy__top">
+            <span class="egress-policy__name">{{ provider.name }}</span>
+            <code>{{ provider.id }}</code>
+            {% if not provider.enabled %}<span class="badge badge--plain">disabled</span>{% endif %}
+          </div>
+          <dl class="egress-policy__facts">
+            <dt>HTTP</dt>
+            {% if browser_native %}
+            <dd title="HTTP control/catalog через пул; chat идёт в browser-контексте и настраивается отдельно">control/catalog</dd>
+            {% else %}
+            <dd>через пул</dd>
+            {% endif %}
+            {% if browser_native %}
+            <dt>Browser</dt>
+            <dd>{% if provider.egress_browser %}через пул{% else %}direct{% endif %}</dd>
+            {% endif %}
+            <dt>Region</dt>
+            <dd>
+              {% if provider.egress_region %}
+              <span class="badge badge--tag">{{ provider.egress_region }}</span>
+              {% else %}
+              любой
+              {% endif %}
+            </dd>
+            <dt>Allowlist</dt>
+            <dd>
+              {% if provider.egress_allow_hosts %}
+              <span class="egress-policy__allow" title="{{ provider.egress_allow_hosts|join(', ') }}">{{ provider.egress_allow_hosts|join(', ') }}</span>
+              {% else %}
+              все хосты
+              {% endif %}
+            </dd>
+          </dl>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="egress-empty">нет провайдеров с egress_proxy=true</p>
+      {% endif %}
+    </section>
+  </div>
+
+  <ul class="egress-hints" role="list">
+    {% if egress_stats.browser %}
+    <li class="egress-hint">
+      {{ icon("alert", 15) }}
+      <span>Browser egress передаёт cookies, localStorage-токен и WAF-трафик Qwen/Arena через доверенный прокси.</span>
+    </li>
+    {% endif %}
+    {% if egress_stats.socks %}
+    <li class="egress-hint">
+      {{ icon("alert", 15) }}
+      <span>SOCKS5 используется только для HTTP-транспортов; browser работает только через HTTP(S).</span>
+    </li>
+    {% endif %}
+    {% if egress.healthy_count == 0 %}
+    <li class="egress-hint egress-hint--bad">
+      {{ icon("alert", 15) }}
+      <span>Нет здоровых endpoints — запросы fail closed.</span>
+    </li>
+    {% endif %}
+    <li class="egress-hint egress-hint--readonly">
+      {{ icon("info", 15) }}
+      <span>Только чтение: настройка в <code>.env</code> и <code>config/providers.json</code>.</span>
+    </li>
+  </ul>
+</section>
+{% else %}
+<p class="egress-card__note">
+  {{ icon("info", 16) }}
+  <span>
+    Пул выключен: запросы идут к провайдерам напрямую. Включение —
+    <code>FP_PROXY_MODE</code> в <code>.env</code>, opt-in провайдеров — в
+    <code>config/providers.json</code>.
+  </span>
+</p>
+{% endif %}
 
 <div class="filterbar" data-requires-js>
   <div class="chipbar" role="group" aria-label="Фильтр провайдеров по состоянию">

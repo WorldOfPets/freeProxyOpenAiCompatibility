@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
@@ -25,11 +25,20 @@ from pydantic import (
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
+    NoDecode,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
 
-from .egress import DEFAULT_PROXY_HEALTH_URL, EgressProxyMode, parse_proxy_urls
+from .egress import (
+    DEFAULT_PROXY_HEALTH_URL,
+    EgressProxyMode,
+    decode_proxy_regions_json,
+    normalize_host_pattern,
+    normalize_region_tag,
+    parse_proxy_regions,
+    parse_proxy_urls,
+)
 from .errors import ConfigurationError
 
 logger = logging.getLogger("freeproxy.config")
@@ -186,7 +195,9 @@ def is_loopback_host(value: str) -> bool:
 class ProviderConfig(BaseModel):
     """Configuration of one upstream OpenAI-compatible proxy."""
 
-    model_config = ConfigDict(extra="forbid")
+    # Validation errors can otherwise echo egress allowlist entries (a
+    # malformed entry may embed userinfo) and raw api_key values.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     id: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,31}$")
     name: str = Field(min_length=1, max_length=80)
@@ -248,6 +259,22 @@ class ProviderConfig(BaseModel):
     # Opt-in to the managed egress proxy pool. Auth, captcha, login and
     # verification traffic never uses the pool even when this is true.
     egress_proxy: bool = False
+    # Opt-in to routing the Qwen/Arena Playwright context through the same
+    # pool. It requires ``egress_proxy`` and only applies to browser natives:
+    # with ``false`` the browser stays direct (``--no-proxy-server``) even when
+    # HTTP control/catalog traffic uses the pool.
+    egress_browser: bool = False
+    # Optional destination allowlist for the egress pool. ``None`` (omitted or
+    # null) allows every destination; a non-empty list denies everything else
+    # by default. An empty list is ambiguous and rejected. It requires
+    # ``egress_proxy`` and is rejected together with ``egress_browser`` because
+    # the gateway cannot inspect browser traffic to enforce it.
+    egress_allow_hosts: list[str] | None = None
+    # Operator-declared region tag for the egress pool (for example ``eu``).
+    # Only endpoints assigned to exactly this region are used; there is no
+    # cross-region fallback. It requires ``egress_proxy`` and applies to HTTP
+    # and browser egress alike.
+    egress_region: str | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -332,6 +359,36 @@ class ProviderConfig(BaseModel):
             cleaned[name] = header_value
         return cleaned
 
+    @field_validator("egress_allow_hosts")
+    @classmethod
+    def _validate_egress_allow_hosts(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError(
+                "egress_allow_hosts must not be empty; omit it or set it to null "
+                "to allow every destination"
+            )
+        cleaned: list[str] = []
+        for index, item in enumerate(value, start=1):
+            try:
+                pattern = normalize_host_pattern(item)
+            except ValueError as exc:
+                raise ValueError(f"egress_allow_hosts entry {index}: {exc}") from None
+            if pattern not in cleaned:
+                cleaned.append(pattern)
+        return cleaned
+
+    @field_validator("egress_region")
+    @classmethod
+    def _validate_egress_region(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_region_tag(value)
+        except ValueError as exc:
+            raise ValueError(f"egress_region: {exc}") from None
+
     @field_validator("model_template")
     @classmethod
     def _validate_model_template(cls, value: str) -> str:
@@ -381,6 +438,39 @@ class ProviderConfig(BaseModel):
             raise ValueError(f"provider '{self.id}': api_key contains a newline")
         if self.enabled and self.auth_mode != "none" and self.auth_required and not key.strip():
             raise ValueError(f"provider '{self.id}': auth_required is true but api_key is empty")
+        if self.egress_browser and not self.egress_proxy:
+            raise ValueError(
+                f"provider '{self.id}': egress_browser=true requires egress_proxy=true"
+            )
+        if self.egress_browser and self.native not in {"qwen", "arena"}:
+            raise ValueError(
+                f"provider '{self.id}': egress_browser is only supported for "
+                "native qwen or arena providers"
+            )
+        if self.egress_allow_hosts is not None and not self.egress_proxy:
+            raise ValueError(f"provider '{self.id}': egress_allow_hosts requires egress_proxy=true")
+        if self.egress_region is not None and not self.egress_proxy:
+            raise ValueError(f"provider '{self.id}': egress_region requires egress_proxy=true")
+        if self.egress_region is not None and self.native == "qwen" and not self.egress_browser:
+            raise ValueError(
+                f"provider '{self.id}': egress_region has no effect for native qwen "
+                "without egress_browser=true because Qwen chat is browser-only; set "
+                "egress_browser=true or remove egress_region"
+            )
+        if self.egress_allow_hosts is not None and self.egress_browser:
+            raise ValueError(
+                f"provider '{self.id}': egress_allow_hosts cannot be enforced together "
+                "with egress_browser=true because the gateway cannot inspect browser "
+                "traffic; set egress_browser=false or enforce a destination ACL on the "
+                "proxy itself"
+            )
+        if self.egress_allow_hosts is not None and self.native == "qwen":
+            raise ValueError(
+                f"provider '{self.id}': egress_allow_hosts is not supported for native "
+                "qwen because its chat is browser-only and the gateway cannot enforce "
+                "the allowlist; remove egress_allow_hosts or enforce a destination ACL "
+                "on the proxy itself"
+            )
         if (
             self.enabled
             and self.auth_mode != "none"
@@ -435,7 +525,9 @@ class ProviderConfig(BaseModel):
 class ProxyConfig(BaseModel):
     """Validated provider registry and routing aliases."""
 
-    model_config = ConfigDict(extra="forbid")
+    # Nested provider errors must not echo the original registry, which can
+    # contain malformed allowlist entries with userinfo or provider keys.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     version: int = 1
     providers: list[ProviderConfig]
@@ -716,6 +808,10 @@ class Settings(BaseSettings):
     # never logged. The private-address policy is enforced by ProxyPool.start()
     # so a disabled pool stays valid while configured.
     proxy_urls: SecretStr = SecretStr("")
+    # JSON object mapping each proxy safe_url to an operator-declared region.
+    # NoDecode keeps pydantic-settings from JSON-decoding the raw env value, so
+    # an empty FP_PROXY_REGIONS= means "no regions" instead of a parse error.
+    proxy_regions: Annotated[dict[str, str], NoDecode] = Field(default_factory=dict)
     proxy_mode: EgressProxyMode = EgressProxyMode.OFF
     proxy_allow_private: bool = False
     proxy_health_url: str = DEFAULT_PROXY_HEALTH_URL
@@ -864,6 +960,28 @@ class Settings(BaseSettings):
             raise ValueError("default_alias must match ^[a-z][a-z0-9_-]{0,31}$")
         return value
 
+    @field_validator("proxy_regions", mode="before")
+    @classmethod
+    def _decode_proxy_regions(cls, value: object) -> object:
+        """Decode ``FP_PROXY_REGIONS`` without echoing its raw value.
+
+        ``NoDecode`` disables pydantic-settings' JSON decoding, so this
+        validator receives the raw string and can treat an empty value as "no
+        regions".  A mapping (programmatic ``Settings(...)``) passes through.
+        """
+        if value is None:
+            return {}
+        if isinstance(value, Mapping):
+            return dict(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return {}
+            # Rejects exact duplicate JSON keys; the helper never echoes raw
+            # input because proxy URLs may contain userinfo.
+            return decode_proxy_regions_json(text)
+        raise ValueError("FP_PROXY_REGIONS must be a JSON object")
+
     @model_validator(mode="after")
     def _validate_egress_proxy(self) -> Settings:
         try:
@@ -873,6 +991,12 @@ class Settings(BaseSettings):
             )
         except ValueError as exc:
             raise ValueError(f"invalid FP_PROXY_URLS: {exc}") from None
+        try:
+            # Canonicalise safe_url keys and lowercase tags so every downstream
+            # consumer (pool, status, UI) sees the same mapping.
+            self.proxy_regions = parse_proxy_regions(self.proxy_regions, endpoints)
+        except ValueError as exc:
+            raise ValueError(f"invalid FP_PROXY_REGIONS: {exc}") from None
         if self.proxy_mode is not EgressProxyMode.OFF and not endpoints:
             raise ValueError(
                 f"FP_PROXY_MODE={self.proxy_mode.value} requires at least one proxy URL "

@@ -57,8 +57,10 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
 - Health/readiness и админ-статистика без утечки ключей; локальный `/ui`
   (Jinja2 + vanilla JS, без CDN и сборки), защищённый admin key/loopback,
   сессией, CSRF и CSP. Подробно: [docs/ui.md](docs/ui.md).
-- Opt-in egress-прокси пул (`FP_PROXY_*`) с fail closed; экспериментальная
-  функция, требует ручной проверки:
+- Opt-in egress-прокси пул (`FP_PROXY_*`) с fail closed: HTTP(S) и SOCKS5
+  только для HTTP-транспортов; browser egress Qwen/Arena — только HTTP(S)
+  через `egress_browser`; allowlist назначений, регионы и read-only карточка
+  `/ui/providers`. Экспериментальная функция, требует ручной проверки:
   [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 - Браузерная авторизация `freeproxy-auth login deepseek|qwen|glm|arena` и
   ручной `freeproxy-auth login yandex` (API-ключ и folder ID в token store);

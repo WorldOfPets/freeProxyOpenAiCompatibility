@@ -16,6 +16,7 @@ import pytest
 import freeproxy.native.arena as arena_module
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig, load_proxy_config
+from freeproxy.errors import EgressDestinationDenied
 from freeproxy.native.arena import (
     BASE_URL,
     CREATE_EVALUATION_PATH,
@@ -287,6 +288,28 @@ async def test_arena_catalog_reads_public_catalog():
         assert await catalog.model_id("uuid-2") == "uuid-2"
     finally:
         await catalog.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arena_catalog_logs_allowlist_denial_without_url(caplog):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise EgressDestinationDenied(
+            "Egress destination 'arena.ai' is not allowed by the provider allowlist",
+            host="arena.ai",
+        )
+
+    catalog = ArenaCatalog(transport=httpx.MockTransport(handler))
+    try:
+        with caplog.at_level(logging.WARNING, logger="freeproxy.native.arena"):
+            assert await catalog.models() is None
+    finally:
+        await catalog.aclose()
+
+    rendered = "\n".join(record.getMessage() for record in caplog.records)
+    assert "arena.ai" in rendered
+    assert "http://" not in rendered
+    assert "https://" not in rendered
+    assert "allowlist" in rendered
 
 
 @pytest.mark.asyncio

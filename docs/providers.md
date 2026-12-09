@@ -31,12 +31,54 @@ uv run freeproxy
 
 По умолчанию провайдеры работают напрямую, а `HTTP_PROXY`/`HTTPS_PROXY` из
 окружения игнорируются. Флаг `"egress_proxy": true` в записи провайдера
-направляет его chat-трафик через доверенный пул HTTP(S)-прокси (`FP_PROXY_*`).
+направляет его HTTP-трафик через доверенный пул HTTP(S)- или SOCKS5-прокси
+(`FP_PROXY_*`). SOCKS5 (`socks5`/`socks5h`) используется только для
+HTTP-транспортов; browser egress Playwright требует HTTP(S) endpoint.
 Для native-провайдеров это работает так: GLM/DeepSeek/GigaChat проксируют
-chat-транспорт, Qwen/Arena — весь gateway-браузер. Login, captcha, OAuth
-GigaChat и `freeproxy-verify` остаются прямыми; при отсутствии здоровых прокси
-провайдер не переключается на direct. Настройка, режимы и ограничения:
-[egress-proxy.md](egress-proxy.md).
+chat-транспорт, Arena — ещё catalog HTTP в режиме `all`. Qwen/Arena chat
+выполняет Playwright-страница, поэтому их браузер проксируется только при
+отдельном флаге `"egress_browser": true` (требует `egress_proxy` и разрешён
+только для этих двух native-провайдеров); без него браузер идёт напрямую с
+`--no-proxy-server`. При `egress_browser=true` в пуле (и в регионе) должен
+быть HTTP(S) endpoint: socks-only пул — ошибка старта. Login, captcha, OAuth GigaChat и `freeproxy-verify`
+остаются прямыми; при отсутствии здоровых прокси провайдер не переключается на
+direct.
+
+Необязательный `"egress_allow_hosts": ["chat.example.com"]` ограничивает
+назначения HTTP-трафика через пул (default deny для непустого списка; `null`
+или отсутствие поля разрешает всё; `[]` — ошибка). Запрос на хост вне
+allowlist возвращает `403 egress_destination_denied` без direct-fallback.
+Комбинация с `egress_browser: true` запрещена: browser-трафик Qwen/Arena
+gateway не видит, для него нужен ACL на прокси. Для `native: qwen` allowlist
+запрещён (chat browser-only). Для `native: arena` он действует только на
+catalog HTTP в `all`, а browser chat остаётся direct.
+
+Регион выбирается операторской меткой:
+
+```json
+{
+  "id": "glm",
+  "egress_proxy": true,
+  "egress_region": "eu"
+}
+```
+
+Метки задаются в `FP_PROXY_REGIONS` как JSON `safe_url -> region` (не GeoIP).
+Провайдер с `egress_region` использует только прокси этого региона; без
+здорового endpoint'а в регионе запрос fail closed без кросс-регионального
+fallback. Регион сочетается с allowlist и `egress_browser`.
+
+Ограничения native-провайдеров:
+
+- Qwen: `egress_region` требует `egress_browser: true`; без browser egress
+  чат полностью browser-only, и регион был бы no-op — шлюз не стартует.
+- Arena: без browser egress регион действует только на catalog HTTP в
+  `FP_PROXY_MODE=all`; в `egress` он no-op, а browser chat всегда direct.
+  Doctor предупреждает; при `egress_browser: true` регион применяется к
+  браузеру.
+
+Настройка, режимы и ограничения:
+[egress-proxy.md](egress-proxy.md#регионы).
 
 ## Модели и алиасы
 

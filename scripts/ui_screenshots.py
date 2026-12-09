@@ -37,6 +37,7 @@ import uvicorn
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProviderConfig, ProxyConfig, Settings
+from freeproxy.egress import EgressProxyMode, ProxyEndpoint, ProxyPool, parse_proxy_urls
 from freeproxy.main import create_app
 
 ADMIN_KEY = "screenshot-admin-key"
@@ -70,21 +71,54 @@ def _provider(
     concurrency: int,
     daily: int = 0,
     enabled: bool = True,
+    secure: bool = False,
+    egress_proxy: bool = False,
+    egress_allow_hosts: list[str] | None = None,
+    egress_region: str | None = None,
 ) -> ProviderConfig:
+    scheme = "https" if secure else "http"
     return ProviderConfig(
         id=provider_id,
         name=name,
-        base_url=f"http://{provider_id}.test/v1",
+        base_url=f"{scheme}://{provider_id}.test/v1",
         api_key="screenshot-upstream-key",
         prefix=provider_id,
         enabled=enabled,
         models=models,
         default_model=default_model,
-        health_url=f"http://{provider_id}.test/health",
+        health_url=f"{scheme}://{provider_id}.test/health",
         max_rpm=max_rpm,
         max_requests_per_day=daily,
         max_concurrency=concurrency,
         timeout_seconds=20,
+        egress_proxy=egress_proxy,
+        egress_allow_hosts=egress_allow_hosts,
+        egress_region=egress_region,
+    )
+
+
+async def _egress_health_probe(endpoint: ProxyEndpoint) -> float:
+    """Keep the screenshot app offline with plausible per-endpoint latencies."""
+    return (42.0, 27.0, 18.0)[endpoint.index]
+
+
+def _egress_transport(_endpoint: ProxyEndpoint, _verify: bool | str) -> httpx.AsyncBaseTransport:
+    """Serve pool traffic through the same in-process upstream stub."""
+    return httpx.MockTransport(_upstream)
+
+
+def _egress_pool() -> ProxyPool:
+    return ProxyPool(
+        parse_proxy_urls("http://8.8.8.8:8080,https://1.1.1.1:8443,socks5://9.9.9.9:1080"),
+        mode=EgressProxyMode.EGRESS,
+        regions={
+            "http://8.8.8.8:8080": "eu",
+            "https://1.1.1.1:8443": "us",
+        },
+        health_interval_seconds=3600,
+        health_timeout_seconds=1,
+        transport_factory=_egress_transport,
+        health_probe=_egress_health_probe,
     )
 
 
@@ -97,6 +131,10 @@ def _config() -> ProxyConfig:
             default_model="glm-4.7",
             max_rpm=120,
             concurrency=4,
+            secure=True,
+            egress_proxy=True,
+            egress_allow_hosts=["glm.test", "*.glm.test"],
+            egress_region="eu",
         ),
         _provider(
             "qwen",
@@ -105,6 +143,9 @@ def _config() -> ProxyConfig:
             default_model="qwen3.7-max",
             max_rpm=60,
             concurrency=2,
+            secure=True,
+            egress_proxy=True,
+            egress_region="us",
         ),
         _provider(
             "deepseek",
@@ -114,6 +155,8 @@ def _config() -> ProxyConfig:
             max_rpm=30,
             concurrency=2,
             daily=2_000,
+            secure=True,
+            egress_proxy=True,
         ),
         _provider(
             "arena",
@@ -370,6 +413,16 @@ def _prime_app(app: Any, base_url: str) -> None:
             )
             response.raise_for_status()
 
+    pool = getattr(app.state, "egress_pool", None)
+    if pool is not None:
+        # Show one healthy HTTP endpoint, one cooling-down HTTPS endpoint and
+        # one healthy SOCKS5 endpoint in the read-only egress card.
+        pool.mark_success(0, 42.5)
+        pool.mark_success(1, 27.0)
+        pool.mark_failure(1, "connect timeout")
+        pool.mark_failure(1, "connect timeout")
+        pool.mark_success(2, 18.4)
+
     runtime = app.state.runtimes["deepseek"]
     for _ in range(3):
         runtime.record_failure(status_code=503)
@@ -518,7 +571,12 @@ def _run_browser(base_url: str, output: Path) -> int:
             _open(page, base_url, "/ui", ".status-strip")
             _capture(page, output, "dashboard", "mobile")
             _open(page, base_url, "/ui/providers", ".provider-table")
+            # The enabled egress card is taller than the standard 390x844
+            # viewport; capture the whole read-only card for the docs.
+            page.set_viewport_size({"width": 390, "height": 1400})
+            page.wait_for_timeout(100)
             _capture(page, output, "providers", "mobile")
+            page.set_viewport_size({"width": 390, "height": 844})
             _open(page, base_url, "/ui/models", ".alias-list")
             _capture(page, output, "models", "mobile")
             _open(page, base_url, "/ui/auth", ".auth-table")
@@ -565,11 +623,13 @@ def main() -> int:
     base_url = f"http://127.0.0.1:{port}"
     # Bind a free port but advertise the normal local URL in generated configs,
     # so repeated screenshot runs produce stable images.
+    egress_pool = _egress_pool()
     app = create_app(
         _settings(),
         _config(),
         http_transport=httpx.MockTransport(_upstream),
         start_discovery=False,
+        egress_pool=egress_pool,
     )
 
     with tempfile.TemporaryDirectory(prefix="freeproxy-ui-screenshots-") as temp:

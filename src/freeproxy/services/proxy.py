@@ -7,16 +7,19 @@ import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ..config import ProviderConfig, Settings, is_safe_model_id
+from ..egress import host_matches_allowlist
 from ..errors import (
     MODEL_NOT_FOUND_HINT,
     PROVIDER_NOT_FOUND_HINT,
+    EgressDestinationDenied,
     GatewayBusy,
     InvalidRequest,
     ProviderBusy,
@@ -35,6 +38,9 @@ from ..verification.detector import VerificationSignal, classify_error
 from ..verification.instructions import instruction_for
 from ..verification.models import VerificationAction, VerificationReason
 from .routing import ModelRouter, ModelTarget
+
+if TYPE_CHECKING:
+    from ..egress import ProxyPool
 
 logger = logging.getLogger("freeproxy.proxy")
 stream_logger = logging.getLogger("freeproxy.stream")
@@ -56,6 +62,7 @@ _INLINE_ERROR_STATUS = {
     "upstream_auth_error": 401,
     "captcha_failed": 403,
     "captcha_required": 403,
+    "egress_destination_denied": 403,
     "forbidden": 403,
     "permission_error": 403,
     "upstream_waf_blocked": 403,
@@ -118,9 +125,13 @@ def _inline_error_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _inline_error_status(error: dict[str, Any]) -> int:
+def _inline_error_code(error: dict[str, Any]) -> str | None:
     key = str(error.get("code") or error.get("type") or "").strip().lower()
-    return _INLINE_ERROR_STATUS.get(key, 502)
+    return key or None
+
+
+def _inline_error_status(error: dict[str, Any]) -> int:
+    return _INLINE_ERROR_STATUS.get(_inline_error_code(error) or "", 502)
 
 
 def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
@@ -135,28 +146,28 @@ def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
     return obj.get("type") == "response.completed"
 
 
-def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None]:
-    """Return ``(has_data, is_terminal, error_status)`` for one SSE line."""
+def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None, str | None]:
+    """Return ``(has_data, is_terminal, error_status, error_code)`` for one SSE line."""
     stripped = line.strip()
     if not stripped.startswith(b"data:"):
-        return False, False, None
+        return False, False, None, None
     data = stripped[len(b"data:") :].strip()
     if not data:
-        return False, False, None
+        return False, False, None, None
     if data == b"[DONE]":
-        return False, True, None
+        return False, True, None, None
     try:
         obj = json.loads(data)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-        return False, False, None
+        return False, False, None, None
     if not isinstance(obj, dict):
-        return False, False, None
+        return False, False, None, None
     error = obj.get("error")
     if isinstance(error, dict) and error:
-        return True, False, _inline_error_status(error)
+        return True, False, _inline_error_status(error), _inline_error_code(error)
     if error and not isinstance(error, dict):
-        return True, False, 502
-    return True, _stream_terminal_frame(obj), None
+        return True, False, 502, None
+    return True, _stream_terminal_frame(obj), None, None
 
 
 class ProxyStreamingResponse(StreamingResponse):
@@ -642,12 +653,17 @@ class ProxyService:
         *,
         global_max_concurrency: int | None = None,
         verification: VerificationBroker | None = None,
+        egress_pool: ProxyPool | None = None,
     ) -> None:
         self.settings = settings
         self.router = router
         self.runtimes = runtimes
         self.metrics = metrics
         self.verification = verification
+        # Used only to reject a denied chat destination before a provider slot
+        # and its rate limits are consumed. The proxy transport remains the
+        # authoritative enforcement point.
+        self._egress_pool = egress_pool
         self._global_semaphore = asyncio.Semaphore(
             global_max_concurrency or settings.global_max_concurrency
         )
@@ -762,6 +778,30 @@ class ProxyService:
             self.metrics.record_client_rate_limit()
             raise
 
+    def _egress_denied_host(self, runtime: ProviderRuntime) -> str | None:
+        """Return the chat host when policy forbids proxying it, else ``None``.
+
+        Checked before the provider slot is acquired so a policy denial does
+        not consume provider rate limits or count as an upstream attempt.
+        Native providers contact their real hosts inside the native app, so
+        there the proxy transport raises the denial and the native error is
+        handled after the response.
+        """
+        pool = self._egress_pool
+        config = runtime.config
+        if (
+            pool is None
+            or not pool.enabled
+            or config.native is not None
+            or not config.egress_proxy
+            or config.egress_allow_hosts is None
+        ):
+            return None
+        host = urlsplit(config.chat_url).hostname
+        if host is None or host_matches_allowlist(host, config.egress_allow_hosts):
+            return None
+        return host
+
     async def chat(
         self,
         request: Request,
@@ -857,6 +897,9 @@ class ProxyService:
         retry_afters: list[int] = []
         had_rate_limit = False
         had_other_failure = False
+        had_policy_denial = False
+        denied_provider: str | None = None
+        denied_host: str | None = None
         try:
             for target_index, target in enumerate(targets):
                 runtime = self.runtimes[target.provider_id]
@@ -892,6 +935,23 @@ class ProxyService:
                 request.state.model = target.model
                 request.state.route = target.route_label
 
+                denied = self._egress_denied_host(runtime)
+                if denied is not None:
+                    # Policy, not provider health: no slot, no rate-limit
+                    # consumption, no breaker/metrics penalty. A later alias
+                    # target may still serve the request.
+                    had_policy_denial = True
+                    denied_provider = target.provider_id
+                    denied_host = denied
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": 403,
+                            "kind": "egress_destination_denied",
+                        }
+                    )
+                    continue
+
                 for attempt in range(runtime.config.max_retries + 1):
                     slot: ProviderSlot | None = None
                     try:
@@ -926,6 +986,21 @@ class ProxyService:
                         started = time.perf_counter()
                         try:
                             upstream = await runtime.http.client.send(upstream_request, stream=True)
+                        except EgressDestinationDenied as exc:
+                            # The pre-check above normally catches this; keep the
+                            # transport denial authoritative and treat it as a
+                            # policy result, never as a provider failure.
+                            had_policy_denial = True
+                            denied_provider = target.provider_id
+                            denied_host = denied_host or exc.host
+                            failures.append(
+                                {
+                                    "provider": target.provider_id,
+                                    "status": 403,
+                                    "kind": "egress_destination_denied",
+                                }
+                            )
+                            break
                         except httpx.TimeoutException:
                             had_other_failure = True
                             runtime.record_failure(status_code=None, detail="timeout")
@@ -989,6 +1064,25 @@ class ProxyService:
                         assert failure is not None
                         status_code = failure.status_code
                         raw = failure.raw
+                        if (
+                            runtime.config.native is not None
+                            and status_code == 403
+                            and _error_code_from_body(raw) == "egress_destination_denied"
+                        ):
+                            # Native providers surface the transport allowlist
+                            # denial as a 403 JSON envelope. It is a policy
+                            # result, not an auth/WAF failure: no verification
+                            # session, breaker or metrics penalty.
+                            had_policy_denial = True
+                            denied_provider = target.provider_id
+                            failures.append(
+                                {
+                                    "provider": target.provider_id,
+                                    "status": 403,
+                                    "kind": "egress_destination_denied",
+                                }
+                            )
+                            break
                         retry_after = ProviderHTTP.retry_after_seconds(upstream)
                         signal = self._verification_signal(runtime, status_code, raw)
                         if signal is not None:
@@ -1026,6 +1120,12 @@ class ProxyService:
                                 global_owned = True
                             if verification_retry_state.get("rate_limited"):
                                 had_rate_limit = True
+                            elif verification_retry_state.get("egress_denied"):
+                                had_policy_denial = True
+                                denied_provider = target.provider_id
+                                denied_host = (
+                                    verification_retry_state.get("egress_host") or denied_host
+                                )
                             else:
                                 had_other_failure = True
                             break
@@ -1089,7 +1189,15 @@ class ProxyService:
                 f"{item['provider']}={item.get('status') or item.get('kind')}"
                 for item in failures[:4]
             )
-            if had_rate_limit and not had_other_failure:
+            if had_policy_denial and not had_other_failure and not had_rate_limit:
+                destination = f" for provider '{denied_provider}'" if denied_provider else ""
+                host = f" (host '{denied_host}')" if denied_host else ""
+                raise EgressDestinationDenied(
+                    f"Egress proxy allowlist denied every alias target{destination}{host}",
+                    provider=denied_provider,
+                    host=denied_host,
+                )
+            if had_rate_limit and not had_other_failure and not had_policy_denial:
                 raise RateLimitExceeded(
                     f"All candidate providers are rate limited ({summary})",
                     retry_after=max(1, min(retry_afters or [5])),
@@ -1365,6 +1473,25 @@ class ProxyService:
                 started = time.perf_counter()
                 try:
                     upstream = await runtime.http.client.send(upstream_request, stream=True)
+                except EgressDestinationDenied as exc:
+                    # Policy denial on the post-verification retry: no provider
+                    # health or metrics penalty, no second session. Let the
+                    # caller continue with the next alias target.
+                    retry_state["egress_denied"] = True
+                    retry_state["egress_host"] = exc.host
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": 403,
+                            "kind": "egress_destination_denied",
+                        }
+                    )
+                    slot.release()
+                    slot = None
+                    self._release_global()
+                    global_owned = False
+                    runtime.clear_verification()
+                    return None, None, False
                 except httpx.TimeoutException:
                     runtime.record_failure(status_code=None, detail="timeout")
                     self.metrics.record_error(target.provider_id)
@@ -1427,6 +1554,30 @@ class ProxyService:
                 assert failure is not None
                 status_code = failure.status_code
                 raw = failure.raw
+                if (
+                    runtime.config.native is not None
+                    and status_code == 403
+                    and _error_code_from_body(raw) == "egress_destination_denied"
+                ):
+                    # A native allowlist denial after a HITL retry is still a
+                    # policy result: no breaker/metrics penalty, no second
+                    # session, no verification error for the client.
+                    retry_state["egress_denied"] = True
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": 403,
+                            "kind": "egress_destination_denied",
+                        }
+                    )
+                    runtime.clear_verification()
+                    if slot is not None:
+                        slot.release()
+                        slot = None
+                    if global_owned:
+                        self._release_global()
+                        global_owned = False
+                    return None, None, False
                 retry_after = ProviderHTTP.retry_after_seconds(upstream)
                 repeated = self._verification_signal(runtime, status_code, raw)
                 if repeated is not None:
@@ -1724,15 +1875,17 @@ class ProxyService:
         saw_data = False
         saw_terminal = False
         saw_error_status: int | None = None
+        saw_error_code: str | None = None
         buffer = b""
 
         def consume(line: bytes) -> None:
-            nonlocal saw_data, saw_terminal, saw_error_status
-            has_data, is_terminal, error_status = _scan_sse_line(line)
+            nonlocal saw_data, saw_terminal, saw_error_status, saw_error_code
+            has_data, is_terminal, error_status, error_code = _scan_sse_line(line)
             saw_data = saw_data or has_data
             saw_terminal = saw_terminal or is_terminal
             if error_status is not None:
                 saw_error_status = error_status
+                saw_error_code = error_code or saw_error_code
 
         try:
             async for chunk in upstream.aiter_bytes():
@@ -1766,6 +1919,21 @@ class ProxyService:
                 # stream the client already saw as an error. Use the frame's
                 # code so client/request errors do not open the provider
                 # breaker.
+                if saw_error_code == "egress_destination_denied":
+                    # Local egress policy result surfaced by a native/upstream
+                    # stream: do not punish provider health or metrics.
+                    error_payload = {
+                        "error": {
+                            "message": "Upstream stream was blocked by the egress "
+                            "destination allowlist",
+                            "type": "permission_error",
+                            "code": "egress_destination_denied",
+                            "param": None,
+                            "provider": target.provider_id,
+                        }
+                    }
+                    yield (b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n")
+                    return
                 runtime.record_failure(status_code=saw_error_status, detail="stream_error")
                 self.metrics.record_error(target.provider_id)
                 error_payload = {

@@ -32,6 +32,7 @@ from .common import (
     NativeError,
     clean_inline_message,
     native_error_body,
+    native_network_error,
     openai_error_event,
     read_bounded_body,
     retry_after_seconds,
@@ -1022,11 +1023,9 @@ class GigaService:
             yield openai_error_event(exc.message, exc.code)
             yield b"data: [DONE]\n\n"
         except httpx.HTTPError as exc:
+            failure = native_network_error("GigaChat", exc)
             logger.warning("native GigaChat stream error: %s", type(exc).__name__)
-            yield openai_error_event(
-                f"GigaChat network error: {type(exc).__name__}",
-                "upstream_unavailable",
-            )
+            yield openai_error_event(failure.message, failure.code)
             yield b"data: [DONE]\n\n"
         finally:
             await completion.aclose()
@@ -1184,17 +1183,11 @@ def create_giga_app(
         except NativeError as exc:
             return _native_error_response(exc)
         except httpx.HTTPError as exc:
+            failure = native_network_error("GigaChat", exc)
             logger.warning("native GigaChat network error: %s", type(exc).__name__)
             return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "message": f"GigaChat network error: {type(exc).__name__}",
-                        "type": "upstream_error",
-                        "code": "upstream_unavailable",
-                        "param": None,
-                    }
-                },
+                status_code=failure.status_code,
+                content=native_error_body(failure),
             )
         except Exception:
             logger.exception("native GigaChat error")

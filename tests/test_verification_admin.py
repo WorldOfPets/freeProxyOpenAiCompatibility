@@ -245,10 +245,21 @@ async def test_admin_status_and_providers_expose_egress_pool(auth_headers):
             assert "username" not in endpoint
             assert "password" not in endpoint
             assert "httpx_proxy" not in endpoint
+            assert endpoint["scheme"] in {"http", "https", "socks5", "socks5h"}
+            assert "region" in endpoint
 
         providers_response = await client.get("/admin/providers", headers=ADMIN_HEADERS)
         assert providers_response.status_code == 200
-        assert providers_response.json()["egress_proxy"] == egress
+        providers_body = providers_response.json()
+        assert providers_body["egress_proxy"] == egress
+        assert providers_body["providers"]
+        assert all(item["egress_proxy"] is False for item in providers_body["providers"])
+        assert all(item["egress_browser"] is False for item in providers_body["providers"])
+        assert all(item["egress_allow_hosts"] is None for item in providers_body["providers"])
+        assert all(item["egress_region"] is None for item in providers_body["providers"])
+        assert all(item["egress_browser"] is False for item in status_payload["providers"])
+        assert all(item["egress_allow_hosts"] is None for item in status_payload["providers"])
+        assert all(item["egress_region"] is None for item in status_payload["providers"])
 
         rendered = json.dumps(status_payload)
         for secret in ("proxy-user", "proxy-secret", "httpx_proxy"):

@@ -36,7 +36,7 @@ from .config import (
     resolve_giga_env,
     validation_errors,
 )
-from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_urls
+from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_regions, parse_proxy_urls
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -416,6 +416,7 @@ def _egress_payload(
         mode = settings.proxy_mode
         urls = settings.proxy_urls.get_secret_value()
         allow_private = settings.proxy_allow_private
+        regions_raw: str | dict[str, str] = settings.proxy_regions
     else:
         # Raw fallback when Settings failed: pydantic-settings matches these
         # names case-insensitively, so the raw view must too.
@@ -427,14 +428,17 @@ def _egress_payload(
             error = "FP_PROXY_MODE must be one of: off, egress, all"
         urls = env_value(raw, "FP_PROXY_URLS") or ""
         allow_private = env_flag(raw, "FP_PROXY_ALLOW_PRIVATE")
+        regions_raw = env_value(raw, "FP_PROXY_REGIONS") or ""
 
     endpoints: list[ProxyEndpoint] = []
+    endpoints_ok = False
     try:
         endpoints = parse_proxy_urls(urls, allow_private=True)
     except ValueError as exc:
         # parse_proxy_urls never includes the URL or its userinfo in errors.
         error = str(exc) if error is None else f"{error}; {exc}"
     else:
+        endpoints_ok = True
         if mode is not EgressProxyMode.OFF and not allow_private:
             # The pool enforces this policy at startup; status must not claim a
             # configured pool without surfacing the pending failure.
@@ -443,8 +447,34 @@ def _egress_payload(
             except ValueError as exc:
                 error = str(exc) if error is None else f"{error}; {exc}"
 
+    regions: dict[str, str] = {}
+    if endpoints_ok:
+        try:
+            regions = parse_proxy_regions(regions_raw, endpoints)
+        except ValueError as exc:
+            # The helper names only the entry index or canonical safe_url.
+            error = str(exc) if error is None else f"{error}; {exc}"
+
     providers = (
         [provider.id for provider in config.providers if provider.egress_proxy]
+        if config is not None
+        else []
+    )
+    provider_policies = (
+        [
+            {
+                "id": provider.id,
+                "allow_hosts": (
+                    list(provider.egress_allow_hosts)
+                    if provider.egress_allow_hosts is not None
+                    else None
+                ),
+                "region": provider.egress_region,
+                "browser": provider.egress_browser,
+            }
+            for provider in config.providers
+            if provider.egress_proxy
+        ]
         if config is not None
         else []
     )
@@ -452,6 +482,8 @@ def _egress_payload(
         "mode": mode.value,
         "configured": len(endpoints),
         "providers": providers,
+        "provider_policies": provider_policies,
+        "regions": regions,
         "error": error,
     }
 
@@ -873,6 +905,17 @@ def render(data: dict[str, Any], *, color: bool = False) -> str:
     lines.append(f"  Mode       {egress['mode']}")
     lines.append(f"  Configured {egress['configured']}")
     lines.append(f"  Providers  {', '.join(egress['providers']) or 'none'}")
+    for safe_url, region in egress.get("regions", {}).items():
+        lines.append(f"  Region     {safe_url} -> {region}")
+    for policy in egress.get("provider_policies", []):
+        allow = (
+            ", ".join(policy["allow_hosts"])
+            if policy["allow_hosts"] is not None
+            else "all destinations"
+        )
+        browser = "browser" if policy["browser"] else "no browser"
+        region = f"; region {policy['region']}" if policy.get("region") else ""
+        lines.append(f"  Policy     {policy['id']}: {allow}; {browser}{region}")
     if egress["error"]:
         lines.append(f"  ERROR      {egress['error']}")
 

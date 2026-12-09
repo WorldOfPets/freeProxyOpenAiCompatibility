@@ -402,6 +402,8 @@ Endpoint требует UI-сессию и CSRF-заголовок: в режи�
     {
       "index": 0,
       "safe_url": "http://proxy.example:8080",
+      "scheme": "http",
+      "region": "eu",
       "healthy": true,
       "latency_ms": 42.5,
       "failures": 0,
@@ -412,12 +414,56 @@ Endpoint требует UI-сессию и CSRF-заголовок: в режи�
 }
 ```
 
-`mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo;
-`username`, `password` и credential-bearing `httpx_proxy` в ответ не
-попадают. Без активного пула возвращается `enabled=false`,
+`mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo и может
+начинаться с `http://`, `https://`, `socks5://` или `socks5h://`; `scheme`
+дублирует её явно. `username`, `password` и credential-bearing `httpx_proxy` в
+ответ не попадают. `region` — операторская метка endpoint'а из
+`FP_PROXY_REGIONS` или `null`. SOCKS5 используется только для HTTP-транспортов;
+browser egress требует HTTP(S). Без активного пула возвращается `enabled=false`,
 `mode` из настроек и пустой `endpoints`. `last_error` — короткая безопасная
-причина сбоя, без URL и traceback. Полное описание режимов, переменных и
-диагностики: [egress-proxy.md](egress-proxy.md).
+причина сбоя, без URL и traceback. `freeproxy-status` дополнительно печатает
+карту `regions` (`safe_url -> region`) и `region` в `provider_policies`.
+Полное описание режимов, регионов, переменных и диагностики:
+[egress-proxy.md](egress-proxy.md).
+
+В массиве `providers` (в `GET /admin/status` и `GET /admin/providers`) у
+каждого провайдера есть поля egress-политики:
+
+```json
+{
+  "egress_proxy": true,
+  "egress_browser": false,
+  "egress_allow_hosts": ["chat.example.com", "*.example.com"],
+  "egress_region": "eu"
+}
+```
+
+`egress_proxy` — HTTP-трафик провайдера через пул; `egress_browser` — только
+Playwright-контекст native Qwen/Arena. `egress_browser: true` требует
+`egress_proxy: true` и допустим только для `native: qwen`/`native: arena`;
+при `egress_browser: false` браузер идёт напрямую (`--no-proxy-server`).
+`egress_allow_hosts` — нормализованный allowlist назначений или `null`
+(разрешены все хосты). Пустой список в конфигурации запрещён; allowlist
+несовместим с `egress_browser: true`. `egress_region` — операторская метка
+региона или `null`; провайдер с регионом использует только endpoints с этой
+меткой (без кросс-регионального fallback). Запрос на хост вне allowlist
+завершается ошибкой:
+
+```json
+{
+  "error": {
+    "message": "Egress destination 'denied.example' is not allowed by the provider allowlist",
+    "type": "permission_error",
+    "code": "egress_destination_denied",
+    "param": null,
+    "hint": "Add the destination host to the provider's egress_allow_hosts in config/providers.json, or set egress_allow_hosts to null to allow every host."
+  }
+}
+```
+
+Прямого fallback при этом нет, прокси не выбирается и не штрафуется, а alias
+может перейти к следующему target. Подробности:
+[egress-proxy.md](egress-proxy.md#allowlist-назначений).
 
 Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) дополнительно требуют
 `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым

@@ -1530,6 +1530,222 @@ label {
   color: var(--text);
 }
 
+/* Read-only egress detail card (egress phase 2), adapted to the console theme. */
+.egress-card {
+  margin-bottom: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+
+.egress-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.egress-card__heading h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.egress-card__summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.egress-card__summary code,
+.egress-card__note code,
+.egress-hint code {
+  font-family: var(--font-mono);
+}
+
+.egress-card__stat {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.egress-card__note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.egress-card__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+}
+
+.egress-section {
+  min-width: 0;
+}
+
+.egress-section__title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.egress-section__count {
+  color: var(--text);
+  font-family: var(--font-mono);
+}
+
+.egress-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.egress-endpoint,
+.egress-policy {
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+
+.egress-endpoint[data-health="cooldown"] {
+  border-left: 3px solid var(--warn);
+}
+
+.egress-endpoint[data-health="down"] {
+  border-left: 3px solid var(--bad);
+}
+
+.egress-endpoint__top,
+.egress-policy__top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.egress-endpoint__url {
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.egress-badge--muted {
+  color: var(--muted);
+}
+
+.egress-endpoint__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.egress-endpoint__error {
+  margin: 6px 0 0;
+  overflow: hidden;
+  color: var(--bad);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.egress-policy__name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.egress-policy__top code {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.egress-policy__facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 10px;
+  margin: var(--space-2) 0 0;
+  font-size: 12px;
+}
+
+.egress-policy__facts dt {
+  color: var(--muted);
+}
+
+.egress-policy__facts dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.egress-policy__allow {
+  display: block;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.egress-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.egress-hints {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.egress-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.egress-hint--bad {
+  color: var(--bad);
+}
+
+.egress-hint--readonly {
+  color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .egress-card__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .filterbar {
   display: flex;
   align-items: center;

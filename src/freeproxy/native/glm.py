@@ -28,6 +28,7 @@ from .common import (
     iter_sse_lines,
     looks_like_tool_markup,
     native_error_body,
+    native_network_error,
     openai_chunk,
     openai_error_event,
     openai_response,
@@ -795,11 +796,7 @@ class GlmService:
         except NativeError as exc:
             failure = exc
         except httpx.HTTPError as exc:
-            failure = NativeError(
-                503,
-                f"GLM network error: {type(exc).__name__}",
-                "upstream_unavailable",
-            )
+            failure = native_network_error("GLM", exc)
         finally:
             await completion.aclose()
 
@@ -983,17 +980,11 @@ def create_glm_app(
                 headers=headers,
             )
         except httpx.HTTPError as exc:
+            failure = native_network_error("GLM", exc)
             logger.warning("native GLM network error: %s", type(exc).__name__)
             return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "message": f"GLM network error: {type(exc).__name__}",
-                        "type": "upstream_error",
-                        "code": "upstream_unavailable",
-                        "param": None,
-                    }
-                },
+                status_code=failure.status_code,
+                content=native_error_body(failure),
             )
         except Exception as exc:
             logger.exception("native GLM error")

@@ -21,9 +21,11 @@ from ..retry import parse_retry_after
 from .common import (
     NativeError,
     clean_inline_message,
+    egress_destination_error,
     iter_sse_lines,
     looks_like_tool_markup,
     native_error_body,
+    native_network_error,
     parse_tool_call,
     read_bounded_body,
 )
@@ -715,6 +717,13 @@ class DeepSeekService:
         try:
             answer = await solver.solve(challenge)
         except (PowError, httpx.HTTPError) as exc:
+            # The WASM module is fetched through the same transport, so an
+            # egress allowlist denial can surface here. It is a gateway policy
+            # result, not a PoW/upstream failure: keep the dedicated 403 code
+            # so the gateway does not punish the provider breaker/metrics.
+            denial = egress_destination_error(exc)
+            if denial is not None:
+                raise denial from exc
             raise NativeError(502, f"DeepSeek PoW failed: {exc}", "upstream_pow_error") from exc
         return PowSolver.build_header(challenge, answer, COMPLETION_PATH)
 
@@ -950,11 +959,7 @@ class DeepSeekService:
         except NativeError as exc:
             failure = exc
         except httpx.HTTPError as exc:
-            failure = NativeError(
-                503,
-                f"DeepSeek network error: {type(exc).__name__}",
-                "upstream_unavailable",
-            )
+            failure = native_network_error("DeepSeek", exc)
         finally:
             await completion.close_response()
 
@@ -1129,17 +1134,11 @@ def create_deepseek_app(
                 headers=headers,
             )
         except httpx.HTTPError as exc:
+            failure = native_network_error("DeepSeek", exc)
             logger.warning("native DeepSeek network error: %s", type(exc).__name__)
             return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "message": f"DeepSeek network error: {type(exc).__name__}",
-                        "type": "upstream_error",
-                        "code": "upstream_unavailable",
-                        "param": None,
-                    }
-                },
+                status_code=failure.status_code,
+                content=native_error_body(failure),
             )
         except Exception as exc:
             logger.exception("native DeepSeek error")
