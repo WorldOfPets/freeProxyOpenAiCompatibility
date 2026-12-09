@@ -226,4 +226,4 @@ endpoint.
 - Реальный Yandex API в unit-тестах не вызывается: тесты используют
   `httpx.MockTransport`.
 
-Исследование и решение: [new-providers-research.md](../providers/new-providers-research.md#yandexgpt-yandex-ai-studio).
+Исследование и решение: [new-providers-research.md](../research/new-providers-research.md#yandexgpt-yandex-ai-studio).

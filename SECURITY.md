@@ -50,6 +50,47 @@ PR records both of these decisions:
 Reviewers should treat a missing confirmation as a blocking security gate, not
 as a documentation nit.
 
+## Deployment and safe operation
+
+- This is an unofficial tool. Using web chats through a proxy may violate
+  provider ToS and accounts may be restricted. It is intended for local
+  experiments, not production.
+- Upstreams must be authorized manually; the gateway does not open a browser and
+  does not bypass captcha by default. The only exception is the legacy GLM
+  solver, enabled explicitly with `FP_GLM_CAPTCHA_SOLVER=1` (unsupported). For
+  expired sessions/captcha, use `freeproxy-verify`; it opens the profile only
+  after your confirmation.
+- GLM, Qwen, DeepSeek and GigaChat may change internal APIs, limits and model
+  names. When something breaks, check the upstream first, then run
+  `scripts/check_upstreams.py`.
+- GigaChat is an official paid API: it needs `GIGA_*` credentials and the
+  Russian CA bundle; quotas and billing are controlled by the GigaChat account.
+- Do not expose upstream ports to the internet. Keep them on loopback.
+- Always set `FP_API_KEYS` when the gateway is reachable beyond localhost.
+  `FP_ALLOW_ANONYMOUS` works only when the key list is empty.
+- Behind a reverse proxy, set `FP_ADMIN_API_KEY`: without it the admin UI is
+  allowed only for a direct loopback request with a loopback `Host`; requests
+  with `X-Forwarded-For` are blocked, and POST additionally requires
+  `X-FreeProxy-Admin: true` (CSRF protection).
+- For a TLS proxy in front of `/ui`, set `FP_ADMIN_API_KEY` and, if the proxy is
+  not a loopback peer, `FP_TRUST_PROXY_HEADERS=true`. Enable the flag only when
+  the proxy removes client `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP`;
+  otherwise scheme/Origin and throttling can be spoofed.
+- Never log `.env`, `secrets/tokens.json`, `deepseek-auth.json`, `session/`,
+  `tokens.sqlite` or browser profiles. `secrets/` is excluded through
+  `.gitignore`.
+- `X-Forwarded-For` is not used to identify API clients: `freeproxy` and the
+  Docker image run uvicorn with `--no-proxy-headers`. Behind a reverse proxy,
+  anonymous mode treats all clients as one; use API keys. If you run uvicorn
+  manually and trust the proxy, enable proxy headers explicitly and restrict
+  `--forwarded-allow-ips`. For UI/admin throttling and `X-Forwarded-Proto`
+  there is a separate `FP_TRUST_PROXY_HEADERS` opt-in (only with an admin key
+  and a trusted proxy).
+
+See [docs/configuration.md](docs/configuration.md) for environment variables,
+[docs/installation.md](docs/installation.md) for setup, and
+[docs/troubleshooting.md](docs/troubleshooting.md) for diagnostics.
+
 ## Supported versions
 
 Security fixes are applied to the latest `master` and the current `0.1.x`

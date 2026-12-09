@@ -7,21 +7,21 @@
     <p class="eyebrow">Доступ к upstream</p>
     <h1>Авторизация провайдеров</h1>
     <p class="lead">
-      Статус токенов, cookies и браузерных профилей. Значения токенов и cookies
-      здесь не отображаются — только факт наличия и длина.
+      Статус токенов, cookies и браузерных профилей.
     </p>
   </div>
   <div class="page-head__actions" data-requires-js>
-    <button type="button" class="button" data-auth-export>
-      {{ icon("download", 17) }}<span>Экспортировать auth-файлы</span>
+    <button type="button" class="button button--secondary" data-auth-export>
+      {{ icon("download", 16) }}<span>Экспортировать auth-файлы</span>
     </button>
+    <span class="page-head__note">Создаёт копии auth-файлов; значения токенов не печатаются.</span>
   </div>
 </div>
 
 <p class="muted auth-store">
-  Auth store: <code>{{ auth.store }}</code>
-  <span aria-hidden="true">·</span>
-  <span>путь показан относительно рабочей папки, как <code>~/…</code> для домашнего каталога или как имя файла</span>
+  <span class="auth-store__label">Auth store</span>
+  <code class="auth-store__path">{{ auth.store }}</code>
+  <span class="auth-store__note">путь показан относительно рабочей папки, как <code>~/…</code> для домашнего каталога или как имя файла</span>
 </p>
 <p class="muted auth-export-status" data-auth-export-status role="status"></p>
 
@@ -41,87 +41,80 @@
 <section class="section" aria-labelledby="providers-auth-title">
   <div class="section-head">
     <h2 id="providers-auth-title">Провайдеры</h2>
-    <span class="muted">в auth store: {{ auth.providers|length }}</span>
+    <span class="muted">Провайдеров: {{ auth.providers|length }}</span>
   </div>
-  <div class="auth-grid">
-    {% for provider in auth.providers %}
-    <article class="card auth-card">
-      <div class="auth-card__head">
-        <div class="auth-card__title">
-          <span class="provider-card__icon provider-card__icon--{{ 'healthy' if provider.configured and not provider.expired else ('degraded' if provider.expired else 'disabled') }}">
-            {{ icon("key", 18) }}
-          </span>
-          <code>{{ provider.provider }}</code>
-        </div>
-        {% if provider.configured and not provider.expired %}
-        <span class="badge badge--ok">настроен</span>
-        {% elif provider.expired %}
-        <span class="badge badge--bad">истёк</span>
-        {% else %}
-        <span class="badge badge--plain">не настроен</span>
-        {% endif %}
-      </div>
-
-      <dl class="auth-facts">
-        {% if provider.provider == "yandex" %}
-        <div>
-          <dt>API key</dt>
-          <dd>
-            {% if provider.has_api_key %}<span class="badge badge--ok">есть</span>
-            {% else %}<span class="muted">нет</span>{% endif %}
-          </dd>
-        </div>
-        <div>
-          <dt>Folder ID</dt>
-          <dd>
-            {% if provider.has_folder_id %}<span class="badge badge--ok">есть</span>
-            {% else %}<span class="muted">нет</span>{% endif %}
-          </dd>
-        </div>
-        <div>
-          <dt>Источник</dt>
-          <dd>{% if provider.source %}<code>{{ provider.source }}</code>{% else %}<span class="muted">—</span>{% endif %}</dd>
-        </div>
-        {% else %}
-        <div>
-          <dt>Cookies</dt>
-          <dd>
-            {% if provider.has_cookies %}<span class="badge badge--ok">есть</span>
-            {% else %}<span class="muted">нет</span>{% endif %}
-          </dd>
-        </div>
-        <div>
-          <dt>Длина токена</dt>
-          <dd>{% if provider.token_length %}{{ provider.token_length }} символов{% else %}<span class="muted">—</span>{% endif %}</dd>
-        </div>
-        <div>
-          <dt>Браузерный профиль</dt>
-          <dd>
-            {% if provider.profile_present %}<span class="badge badge--ok">есть</span>
-            {% else %}<span class="muted">нет</span>{% endif %}
-          </dd>
-        </div>
-        {% endif %}
-      </dl>
-
-      <div class="command">
-        <code>uv run freeproxy-auth login {{ provider.provider }}</code>
-        <button type="button" class="copy-button" data-requires-js
-                data-copy="uv run freeproxy-auth login {{ provider.provider }}"
-                aria-label="Скопировать команду входа для {{ provider.provider }}" title="Скопировать команду">
-          {{ icon("copy", 15) }}
-        </button>
-      </div>
-      {% if provider.expired %}
-      <p class="field__hint">Токен истёк. Запустите команду, войдите в браузере вручную и проверьте статус.</p>
-      {% endif %}
-    </article>
-    {% endfor %}
+  <div class="table-wrap">
+    <table class="table table--stack auth-table">
+      <thead>
+        <tr>
+          <th scope="col">Провайдер</th>
+          <th scope="col">Ключ / токен</th>
+          <th scope="col">Cookies / папка</th>
+          <th scope="col">Профиль / источник</th>
+          <th scope="col">Команда входа</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for provider in auth.providers %}
+        <tr>
+          <td data-label="Провайдер">
+            <div class="auth-provider">
+              <code>{{ provider.provider }}</code>
+            </div>
+            {% if provider.configured and not provider.expired %}
+            <span class="badge badge--ok">настроен</span>
+            {% elif provider.expired %}
+            <span class="badge badge--bad">истёк</span>
+            {% else %}
+            <span class="badge badge--plain">не настроен</span>
+            {% endif %}
+            {% if provider.expired %}
+            <span class="field__hint">Запустите вход в браузере вручную и проверьте статус.</span>
+            {% endif %}
+          </td>
+          {% if provider.provider == "yandex" %}
+          <td data-label="Ключ / токен">
+            <span class="muted">API key</span>
+            {% if provider.has_api_key %}<span class="badge badge--ok">есть</span>{% else %}<span class="muted">нет</span>{% endif %}
+          </td>
+          <td data-label="Cookies / папка">
+            <span class="muted">Folder ID</span>
+            {% if provider.has_folder_id %}<span class="badge badge--ok">есть</span>{% else %}<span class="muted">нет</span>{% endif %}
+          </td>
+          <td data-label="Профиль / источник">
+            <span class="muted">Источник</span>
+            {% if provider.source %}<code>{{ provider.source }}</code>{% else %}<span class="muted">не задан</span>{% endif %}
+          </td>
+          {% else %}
+          <td data-label="Ключ / токен">
+            {% if provider.token_length %}<span class="num">{{ provider.token_length }}</span> символов{% else %}<span class="muted">нет данных</span>{% endif %}
+          </td>
+          <td data-label="Cookies / папка">
+            {% if provider.has_cookies %}есть{% else %}<span class="muted">нет</span>{% endif %}
+          </td>
+          <td data-label="Профиль / источник">
+            {% if provider.profile_present %}есть{% else %}<span class="muted">нет</span>{% endif %}
+          </td>
+          {% endif %}
+          <td data-label="Команда входа">
+            <div class="command">
+              <code>uv run freeproxy-auth login {{ provider.provider }}</code>
+              <button type="button" class="copy-button" data-requires-js
+                      data-copy="uv run freeproxy-auth login {{ provider.provider }}"
+                      aria-label="Скопировать команду входа для {{ provider.provider }}" title="Скопировать команду">
+                {{ icon("copy", 15) }}
+              </button>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
   </div>
 </section>
 
 <section class="section" aria-labelledby="giga-title">
-  <div class="card giga-card">
+  <div class="card">
     <div class="card__head">
       <div>
         <h2 class="card__title" id="giga-title">GigaChat</h2>
@@ -136,7 +129,7 @@
       {% endif %}
     </div>
     <div class="giga-grid">
-      <dl class="facts">
+      <dl class="facts facts--ruled">
         <dt>Credentials</dt>
         <dd>
           {% if auth.giga.credentials == "SET" %}заданы
@@ -151,8 +144,7 @@
         </dd>
         <dt>Проверка TLS</dt>
         <dd>
-          {% if auth.giga.verify_ssl %}<span class="badge badge--ok">включена</span>
-          {% else %}<span class="badge badge--warn">выключена</span>{% endif %}
+          {% if auth.giga.verify_ssl %}включена{% else %}выключена{% endif %}
         </dd>
       </dl>
       <div class="giga-note">
@@ -170,50 +162,12 @@
 </section>
 
 <section class="section" aria-labelledby="refresh-auth-title">
-  <div class="card">
-    <h2 class="card__title" id="refresh-auth-title">Как обновить авторизацию</h2>
-    <ol class="steps">
-      <li>
-        <span class="steps__num">1</span>
-        <div>
-          <strong>Запустите вход в CLI</strong>
-          <p>Для всех провайдеров сразу или для одного:</p>
-          <div class="command">
-            <code>uv run freeproxy-auth login all</code>
-            <button type="button" class="copy-button" data-requires-js
-                    data-copy="uv run freeproxy-auth login all"
-                    aria-label="Скопировать команду входа для всех провайдеров" title="Скопировать">
-              {{ icon("copy", 15) }}
-            </button>
-          </div>
-        </div>
-      </li>
-      <li>
-        <span class="steps__num">2</span>
-        <div>
-          <strong>Войдите и пройдите капчу вручную</strong>
-          <p>Откроется локальный браузер. UI не автоматизирует капчу, WAF и логин.</p>
-        </div>
-      </li>
-      <li>
-        <span class="steps__num">3</span>
-        <div>
-          <strong>Проверьте статус</strong>
-          <div class="command">
-            <code>uv run freeproxy-auth status</code>
-            <button type="button" class="copy-button" data-requires-js
-                    data-copy="uv run freeproxy-auth status"
-                    aria-label="Скопировать команду статуса" title="Скопировать">
-              {{ icon("copy", 15) }}
-            </button>
-          </div>
-        </div>
-      </li>
-    </ol>
-    <p class="field__hint">
-      Экспорт auth-файлов нужен для внешних репозиториев провайдеров. Он не печатает
-      значения токенов. Destructive clear-all в UI намеренно отсутствует.
-    </p>
+  <div class="section-head">
+    <h2 id="refresh-auth-title">Проверка статуса</h2>
   </div>
+  <p class="field__hint">
+    <code>uv run freeproxy-auth status</code>. Вход — командой из строки провайдера;
+    браузер открывается локально, капчу и WAF проходите вручную.
+  </p>
 </section>
 {% endblock %}

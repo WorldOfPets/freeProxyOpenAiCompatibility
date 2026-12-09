@@ -1,5 +1,9 @@
 # Arena.ai — исследование провайдера
 
+> **Дата:** 2026-12-01 · **Обновлено:** 2026-12-03
+> **Статус документа:** заморожено (историческое исследование)
+> **Решение:** upstream `not planned`; в этом форке провайдер реализован как experimental opt-in.
+
 - **Статус:** `implemented (experimental, opt-in) in this fork`
 - **Upstream:** `not planned` (не планируется)
 - **Дата исследования:** 2026-12-01
@@ -7,7 +11,7 @@
 - **Задача:** [#14](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/14)
 - **PR исследования:** [#50](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/pull/50)
 - **Связанный трекер:** [#2](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/2)
-- **Реализация в форке:** [arena-experimental.md](arena-experimental.md)
+- **Реализация в форке:** [arena-experimental.md](../providers/arena-experimental.md)
 
 ## Краткий вывод
 
@@ -299,7 +303,7 @@ issue:
   `/health`, ошибки `provider_not_configured`, `model_not_found`,
   `upstream_rate_limited`, `captcha_failed`, `upstream_error`,
   `upstream_unavailable`.
-- **Конфиг и alias'ы.** В текущих `config/providers.json` и
+- **Конфиг и алиасы.** В текущих `config/providers.json` и
   `config/providers.docker.json` провайдер `arena` выключен
   (`enabled: false`); локальный opt-in — через
   `config/providers.local.json`. Default — `gemini-3.8-flash-high`. Alias
@@ -355,7 +359,7 @@ issue:
   порядок fallback и отсутствие Arena в `reasoning`/`vision`.
 - [`tests/test_doctor.py`](../../tests/test_doctor.py) — проверки платформы и
   браузерных зависимостей.
-- Полный suite: `uv run python -m pytest -q` — **1459 passed** (10 skipped).
+- Полный suite: `uv run python -m pytest -q`.
 - Ручная проверка этого форка: non-stream `HTTP 200`, `content="pong"`;
   stream `HTTP 200` с OpenAI chunks и `[DONE]` на
   `arena/gemini-3.8-flash-high`.
@@ -367,7 +371,7 @@ issue:
 | Research doc с выводами и ссылками | ✓ этот документ |
 | Решение: реализовать / отложить / not planned | ✓ `implemented (experimental, opt-in) in this fork`; upstream — `not planned` |
 | Если реализуем — тесты с mock transport | ✓ `tests/test_native_arena.py`, `tests/test_arena_cookies.py` |
-| Docs | ✓ этот документ, [arena-experimental.md](arena-experimental.md), `providers.md`, `opencode.md`, `troubleshooting.md` |
+| Docs | ✓ этот документ, [arena-experimental.md](../providers/arena-experimental.md), `providers.md`, `opencode.md`, `troubleshooting.md` |
 | Конфиг | ✓ `config/providers.json`, `config/providers.docker.json`, alias `arena-ai` |
 
 ## Решение
@@ -464,7 +468,7 @@ HTTP-клиентам из-за Cloudflare — это ожидаемо и не �
 - [Тесты cookies](../../tests/test_arena_cookies.py).
 - [Конфиг `providers.json`](../../config/providers.json).
 - [Конфиг `providers.docker.json`](../../config/providers.docker.json).
-- [Экспериментальный провайдер](arena-experimental.md).
+- [Экспериментальный провайдер](../providers/arena-experimental.md).
 - [CloudWaddie/LMArenaBridge](https://github.com/CloudWaddie/LMArenaBridge) —
   неофициальный OpenAI/Anthropic-совместимый мост.
 - [deanxv/lmarena2api](https://github.com/deanxv/lmarena2api) — неофициальный

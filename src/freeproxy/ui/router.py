@@ -9,7 +9,7 @@ from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..auth.paths import AuthPaths
 from ..auth_throttle import throttle_peer
@@ -55,6 +55,7 @@ def _audit(
     event: str,
     *,
     status: str,
+    state: str | None = None,
     provider: str | None = None,
     rate_limit_profile: str | None = None,
 ) -> None:
@@ -67,6 +68,8 @@ def _audit(
     request_id = getattr(request.state, "request_id", None)
     if request_id:
         extra["request_id"] = request_id
+    if state:
+        extra["state"] = state
     if provider:
         extra["provider"] = provider
     if rate_limit_profile:
@@ -374,6 +377,29 @@ async def api_overview(
     _session: Annotated[UISession, Depends(require_authenticated)],
 ) -> dict[str, Any]:
     return await payloads.overview_payload(request.app.state)
+
+
+class GatewayPauseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    paused: StrictBool
+
+
+@router.post("/api/gateway-pause")
+async def api_gateway_pause(
+    request: Request,
+    payload: GatewayPauseRequest,
+    _session: Annotated[UISession, Depends(require_csrf)],
+) -> dict[str, Any]:
+    request.app.state.gateway_paused = bool(payload.paused)
+    paused = bool(getattr(request.app.state, "gateway_paused", False))
+    _audit(
+        request,
+        "ui.gateway_pause",
+        status="success",
+        state="paused" if paused else "resumed",
+    )
+    return {"paused": paused}
 
 
 @router.get("/api/providers")

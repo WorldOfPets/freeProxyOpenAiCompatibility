@@ -9,7 +9,31 @@ from typing import Any
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .errors import GatewayPaused
+
 logger = logging.getLogger("freeproxy.request")
+
+_CLIENT_API_PREFIXES = (
+    "/v1",
+    "/models",
+    "/chat/completions",
+    "/responses",
+)
+
+
+def _strip_root_path(scope: Scope) -> str:
+    """Return the request path without the application's mount prefix."""
+    path = scope.get("path", "") or "/"
+    root_path = (scope.get("root_path", "") or "").rstrip("/")
+    if root_path and (path == root_path or path.startswith(f"{root_path}/")):
+        return path[len(root_path) :] or "/"
+    return path
+
+
+def _is_client_api_path(path: str) -> bool:
+    # Match each client route and its subpaths, but only on a path boundary:
+    # /v10 and /v1alpha stay routed normally.
+    return any(path == prefix or path.startswith(f"{prefix}/") for prefix in _CLIENT_API_PREFIXES)
 
 
 def _safe_request_id(raw: str | None) -> str:
@@ -90,3 +114,28 @@ class RequestContextMiddleware:
                 "request",
                 extra={key: value for key, value in extra.items() if value is not None},
             )
+
+
+class GatewayPauseMiddleware:
+    """Reject new client API requests while the operator paused the gateway.
+
+    ``app.state.gateway_paused`` is process-local and flips from the UI. Every
+    client route (``/v1*`` and the unprefixed ``/models``, ``/chat/completions``
+    and ``/responses`` aliases) is blocked; streams already in flight are not
+    interrupted.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not _is_client_api_path(_strip_root_path(scope)):
+            await self.app(scope, receive, send)
+            return
+        state = getattr(scope.get("app"), "state", None)
+        if not getattr(state, "gateway_paused", False):
+            await self.app(scope, receive, send)
+            return
+        # A paused 503 is an operator control action, not an upstream/gateway
+        # failure, so it deliberately does not increment metrics.gateway_errors.
+        await GatewayPaused().response()(scope, receive, send)

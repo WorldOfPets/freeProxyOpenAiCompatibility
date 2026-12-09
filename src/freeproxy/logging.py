@@ -30,6 +30,7 @@ _EXTRA_FIELDS = (
     "reason",
     "action",
     "status",
+    "state",
     "actor",
     "attempt",
 )

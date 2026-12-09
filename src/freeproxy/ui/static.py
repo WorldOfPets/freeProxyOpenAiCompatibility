@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import mimetypes
 from collections.abc import Callable
 from typing import Any
 
@@ -10,6 +11,11 @@ from starlette.types import Receive, Scope, Send
 
 from ..api.dependencies import loopback_admin_violation
 from ..config import Settings
+
+# Some Windows registries and minimal images have no .woff2 mapping, so
+# Starlette would serve fonts as application/octet-stream and browsers reject
+# them. Register the correct type before any static response is built.
+mimetypes.add_type("font/woff2", ".woff2")
 
 
 class LoopbackOnlyStaticFiles(StaticFiles):
