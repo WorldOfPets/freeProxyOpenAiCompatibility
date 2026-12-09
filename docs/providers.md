@@ -40,8 +40,12 @@ chat-транспорт, Arena — ещё catalog HTTP в режиме `all`. Qw
 отдельном флаге `"egress_browser": true` (требует `egress_proxy` и разрешён
 только для этих двух native-провайдеров); без него браузер идёт напрямую с
 `--no-proxy-server`. При `egress_browser=true` в пуле (и в регионе) должен
-быть HTTP(S) endpoint: socks-only пул — ошибка старта. Login, captcha, OAuth GigaChat и `freeproxy-verify`
-остаются прямыми; при отсутствии здоровых прокси провайдер не переключается на
+быть HTTP(S) endpoint: socks-only пул — ошибка старта. Login
+(`freeproxy-auth`), verification (`freeproxy-verify`), captcha, OAuth GigaChat
+и установка CA не используют управляемый пул. Когда auth/verification CLI
+сами запускают браузер, они передают `--no-proxy-server`;
+`freeproxy-auth login <provider> --cdp-url` — ручное подключение к внешнему
+Chrome. Egress их не покрывает. При отсутствии здоровых прокси провайдер не переключается на
 direct.
 
 Необязательный `"egress_allow_hosts": ["chat.example.com"]` ограничивает

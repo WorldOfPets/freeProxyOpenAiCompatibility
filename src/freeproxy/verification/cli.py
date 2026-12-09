@@ -21,6 +21,7 @@ import httpx
 from dotenv import dotenv_values
 
 from ..auth.capture import AuthCaptureError
+from ..auth.egress_notice import auth_direct_notice
 from ..auth.paths import AuthPaths
 from ..cli_io import json_dumps, make_output_robust
 from .browser import (
@@ -435,6 +436,14 @@ async def _handle_session(
             if no_open:
                 print("Browser will NOT be opened (--no-open).")
         return 0
+
+    if not no_open:
+        try:
+            notice = auth_direct_notice(provider, _dotenv_config())
+        except Exception:  # noqa: BLE001 - informational warning must not cancel the session
+            notice = None
+        if notice:
+            print(f"[{provider}] WARNING: {notice}", file=sys.stderr)
 
     completed = False
     try:

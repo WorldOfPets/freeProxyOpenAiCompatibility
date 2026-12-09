@@ -424,8 +424,13 @@ Endpoint требует UI-сессию и CSRF-заголовок: в режи�
 `FP_PROXY_REGIONS` или `null`. SOCKS5 используется только для HTTP-транспортов;
 browser egress требует HTTP(S). Без активного пула возвращается `enabled=false`,
 `mode` из настроек и пустой `endpoints`. `last_error` — короткая безопасная
-причина сбоя, без URL и traceback. `freeproxy-status` дополнительно печатает
-карту `regions` (`safe_url -> region`) и `region` в `provider_policies`.
+причина сбоя, без URL и traceback.
+
+HTTP admin endpoints отдают `egress_proxy` только с полями `enabled`, `mode` и
+`endpoints`; `configured`, `providers`, `provider_policies`, `regions` и
+`error` в HTTP-ответ не входят. Их собирает только CLI `freeproxy-status`
+локально из `.env` и `config/providers.json`: см.
+[«Egress-политика в CLI»](#egress-политика-в-cli).
 Полное описание режимов, регионов, переменных и диагностики:
 [egress-proxy.md](egress-proxy.md).
 
@@ -479,6 +484,42 @@ cross-site POST с loopback. GET-запросы админки доступны 
 curl http://127.0.0.1:8080/admin/status \
   -H "X-Admin-Key: <admin-key>"
 ```
+
+## Egress-политика в CLI
+
+`freeproxy-status --json` собирает объект `egress_proxy` локально из `.env` и
+`config/providers.json` и отдаёт расширенный набор полей:
+
+- `mode` — `off`, `egress` или `all`;
+- `configured` — число валидных proxy URL;
+- `providers` — id opted-in провайдеров;
+- `provider_policies` — по элементу на opted-in провайдера: `id`,
+  `allow_hosts`, `region`, `browser`, `auth`;
+- `regions` — карта `safe_url -> region`;
+- `error` — безопасная ошибка конфигурации или `null`.
+
+`provider_policies` и `regions` есть только в CLI-выводе `freeproxy-status`;
+HTTP admin endpoints их не отдают. `freeproxy-check` использует общие
+настройки, но egress-объект не печатает.
+
+`provider_policies[]`:
+
+```json
+{
+  "id": "glm",
+  "allow_hosts": null,
+  "region": "eu",
+  "browser": false,
+  "auth": "direct"
+}
+```
+
+`auth` всегда равен `"direct"`: `freeproxy-auth` и `freeproxy-verify` —
+отдельные CLI-процессы, которые не используют управляемый пул. При
+самостоятельном запуске браузера они передают `--no-proxy-server`;
+`freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome и
+является ручным исключением. `browser` относится только к gateway-браузеру
+Qwen/Arena и `egress_browser`.
 
 ## Ошибки
 

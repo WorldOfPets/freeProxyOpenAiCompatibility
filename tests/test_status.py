@@ -946,8 +946,20 @@ def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
         "configured": 2,
         "providers": ["deepseek", "qwen"],
         "provider_policies": [
-            {"id": "deepseek", "allow_hosts": None, "region": None, "browser": False},
-            {"id": "qwen", "allow_hosts": None, "region": None, "browser": True},
+            {
+                "id": "deepseek",
+                "allow_hosts": None,
+                "region": None,
+                "browser": False,
+                "auth": "direct",
+            },
+            {
+                "id": "qwen",
+                "allow_hosts": None,
+                "region": None,
+                "browser": True,
+                "auth": "direct",
+            },
         ],
         "regions": {},
         "error": None,
@@ -961,6 +973,33 @@ def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
         assert "proxy-two.example" not in output
     assert "Egress proxy" in human
     assert "deepseek, qwen" in human
+
+
+def test_egress_provider_policies_mark_auth_direct_without_secrets(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy-user:proxy-pass@proxy-one.example:8080",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True, egress_browser=True)
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+    policies = data["egress_proxy"]["provider_policies"]
+
+    assert policies
+    assert all(policy["auth"] == "direct" for policy in policies)
+    assert all(
+        set(policy) == {"id", "allow_hosts", "region", "browser", "auth"} for policy in policies
+    )
+    human = status.render(data)
+    machine = json.dumps(data)
+    for output in (human, machine):
+        assert "proxy-user" not in output
+        assert "proxy-pass" not in output
+        assert "proxy-one.example" not in output
+    assert "auth direct" in human
 
 
 def test_egress_proxy_reports_destination_allowlist(tmp_path: Path) -> None:
@@ -985,8 +1024,15 @@ def test_egress_proxy_reports_destination_allowlist(tmp_path: Path) -> None:
             "allow_hosts": ["chat.deepseek.com", "*.deepseek.com"],
             "region": None,
             "browser": False,
+            "auth": "direct",
         },
-        {"id": "qwen", "allow_hosts": None, "region": None, "browser": False},
+        {
+            "id": "qwen",
+            "allow_hosts": None,
+            "region": None,
+            "browser": False,
+            "auth": "direct",
+        },
     ]
     human = status.render(data)
     assert "chat.deepseek.com" in human
@@ -1013,8 +1059,15 @@ def test_egress_proxy_reports_regions_and_provider_region(tmp_path: Path) -> Non
             "allow_hosts": None,
             "region": "eu",
             "browser": False,
+            "auth": "direct",
         },
-        {"id": "qwen", "allow_hosts": None, "region": None, "browser": False},
+        {
+            "id": "qwen",
+            "allow_hosts": None,
+            "region": None,
+            "browser": False,
+            "auth": "direct",
+        },
     ]
     human = status.render(data)
     assert "http://proxy.example:8080 -> eu" in human
