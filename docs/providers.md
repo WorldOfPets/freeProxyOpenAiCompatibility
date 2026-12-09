@@ -80,9 +80,9 @@ fallback. Регион сочетается с allowlist и `egress_browser`.
 Настройка, режимы и ограничения:
 [egress-proxy.md](egress-proxy.md#регионы).
 
-## Модели и alias'ы
+## Модели и алиасы
 
-Список моделей, префиксов и alias'ов без догадок:
+Список моделей, префиксов и алиасов без догадок:
 
 ```bash
 uv run freeproxy-models              # локальный конфиг + /v1/models шлюза
@@ -94,8 +94,17 @@ uv run freeproxy-models --aliases
 
 Команда не печатает значения ключей. Если шлюз недоступен, она показывает
 локальный конфиг и примечание. Exit code: `0` — успех, `1` — ошибка
-настроек/`config/providers.json`, `2` — неверные аргументы. Подробнее:
-[README](../README.md#модели-и-aliasы).
+настроек/`config/providers.json`, `2` — неверные аргументы. `--json` отдаёт
+`aliases`, `providers` (`id`, `prefix`, `enabled`, `models`, `default_model`),
+`advertised`, `source` (`gateway`/`local`) и `default_alias`.
+
+Список моделей обновляется из upstream'ов в фоне (`/models`), TTL задаётся
+`FP_MODEL_DISCOVERY_TTL_SECONDS`. После успешного discovery `/v1/models`
+показывает только модели upstream'а; если он недоступен, используются
+статически прописанные модели из конфига. Для Qwen список аккаунта появляется
+только после первого чата, который запускает браузер: до этого `/v1/models`
+отдаёт статический список. Подробнее:
+[README](../README.md#модели-и-алиасы).
 
 ## GLM / Z.AI
 
@@ -501,12 +510,12 @@ native-адаптера, браузера и OAuth:
   ID в JSON/SSE/error body;
 - `supports_vision: false`: запросы с изображениями в Yandex не уходят,
   explicit `yandex/...` + image даёт `400 unsupported_image_input`;
-- провайдер **выключен по умолчанию** и не входит в alias'ы; `auto_enable`
+- провайдер **выключен по умолчанию** и не входит в алиасы; `auto_enable`
   включает его при старте, если креды есть в token store или
   `YANDEX_*`/локальном реестре. Env/config важнее token store.
 
 Полный гайд: [providers/yandexgpt.md](providers/yandexgpt.md).
-Исследование: [providers/new-providers-research.md](providers/new-providers-research.md#yandexgpt-yandex-ai-studio).
+Исследование: [research/new-providers-research.md](research/new-providers-research.md#yandexgpt-yandex-ai-studio).
 
 ## Pollinations Classic (демо-провайдер)
 
@@ -553,7 +562,11 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 Endpoint upstream: `POST https://text.pollinations.ai/openai`, каталог моделей —
 `GET https://text.pollinations.ai/models`. Модель по умолчанию — `openai-fast`;
-`tools` и принудительный `max_tokens` для демо отключены.
+`tools` и принудительный `max_tokens` для демо отключены. Модель
+`pollinations/openai-fast` доступна напрямую и **не входит** в алиас `auto`.
+Перед отправкой в Pollinations шлюз убирает `tools` и обрезает длинные
+системные промпты/историю демо-запроса, чтобы не получать `413` от публичного
+API с лимитом 16 000 символов.
 
 Ошибки: `402` (и `429`) приходят клиенту с сохранённым `Retry-After` и
 OpenAI-совместимым телом; `401` upstream не даёт утечки заголовков клиента и
@@ -562,7 +575,7 @@ OpenAI-совместимым телом; `401` upstream не даёт утеч�
 `/admin/status` содержит `"demo": true`.
 
 Исследование кандидатов (DuckDuckGo AI Chat, AI Horde и другие):
-[demo-research.md](providers/demo-research.md).
+[demo-research.md](research/demo-research.md).
 
 ## Исследованные кандидаты
 
@@ -584,7 +597,7 @@ ToS запрещают автоматизированный доступ. В э�
 
 - [providers/arena-experimental.md](providers/arena-experimental.md) — запуск,
   ограничения и предупреждение о ToS.
-- [providers/arena-research.md](providers/arena-research.md) — исследование,
+- [research/arena-research.md](research/arena-research.md) — исследование,
   ссылки и обоснование решения для upstream.
 
 ## Конфигурация
@@ -704,15 +717,15 @@ OAuth-креденшелы из окружения (`GIGA_*`) и не испол
 
 ## Research
 
-- [Новые провайдеры: доступность в России](providers/new-providers-research.md) —
+- [Новые провайдеры: доступность в России](research/new-providers-research.md) —
   YandexGPT, Cloudflare Workers AI, OpenRouter, Hugging Face, DuckDuckGo,
   Pollinations и Arena: решения и причины.
 - [YandexGPT (Yandex AI Studio)](providers/yandexgpt.md) — HTTP-провайдер:
   ключ/folder ID, model URI, `max_completion_tokens`, tools, лимиты и ошибки.
-- [arena.ai](providers/arena-research.md) — upstream `not planned`; в этом форке
+- [arena.ai](research/arena-research.md) — upstream `not planned`; в этом форке
   реализован экспериментальный opt-in (`native: "arena"`), но ToS по-прежнему
   запрещают автоматизацию и прокси-доступ третьих лиц.
-- [Pollinations Classic](providers/demo-research.md) — сравнение демо-провайдеров
+- [Pollinations Classic](research/demo-research.md) — сравнение демо-провайдеров
   без авторизации.
 
 ## Проверка

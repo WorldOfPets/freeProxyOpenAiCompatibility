@@ -35,20 +35,15 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
 
 ## Возможности
 
-- OpenAI-compatible `POST /v1/chat/completions` (JSON и SSE streaming).
-- Профили rate-limit `safe` / `balanced` / `max` (`FP_RATE_LIMIT_PROFILE`) и
-  per-provider override `rate_limit_profile`; `safe` добавляет jitter и паузы,
-  `max` снимает RPM/суточные лимиты шлюза (concurrency ограничена конфигом и
-  потолками), но не обходит upstream `429`.
-- OpenAI Responses API `POST /v1/responses` (JSON и SSE streaming, function
-  calling и custom tools вроде `apply_patch`) для современного Codex CLI —
-  stateless-подмножество поверх того же chat-стека.
+- OpenAI-compatible `POST /v1/chat/completions` (JSON и SSE streaming) и
+  `POST /v1/responses` (JSON/SSE, function calling и custom tools вроде
+  `apply_patch`) для современного Codex CLI.
 - Проброс `tools`, `tool_calls` и reasoning-полей без потери структуры.
   Vision-части пока не загружаются нативными провайдерами и заменяются на
   `[image]` (см. `docs/native-port.md`).
 - Единый `GET /v1/models` с пространствами имён `glm/...`, `qwen/...`,
   `deepseek/...`, `giga/...`, `yandex/...`, `arena/...`.
-- Alias'ы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
+- Алиасы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
   провайдерами до первого байта ответа; `arena-ai` — fallback-цепочка
   Arena → Qwen Max → DeepSeek Chat (ToS/аккаунт risk). Arena выключена по
   умолчанию и включается только локальным opt-in; при запросах с непустым
@@ -75,28 +70,36 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
   В `/ui/providers` есть read-only карточка «Egress-прокси»: health, регионы,
   allowlist и предупреждения, без редактирования.
   Экспериментальная функция, требует ручной проверки; гайд и чек-лист:
+  умолчанию и включается только локальным opt-in; запросы с непустым `tools`
+  не идут в провайдеров с `supports_tools: false` (Arena), а демо-провайдер
+  сам вычищает `tools`.
+- Аутентификация клиентов по API-ключу (`Bearer` или `X-API-Key`), лимиты
+  RPM/сутки/concurrency, очередь, circuit breaker, `429` с `Retry-After` и
+  `X-RateLimit-*`.
+- Профили rate-limit `safe` / `balanced` / `max` (`FP_RATE_LIMIT_PROFILE`) и
+  per-provider override `rate_limit_profile`.
+- Health/readiness и админ-статистика без утечки ключей; локальный `/ui`
+  (Jinja2 + vanilla JS, без CDN и сборки), защищённый admin key/loopback,
+  сессией, CSRF и CSP. Подробно: [docs/ui.md](docs/ui.md).
+- Opt-in egress-прокси пул (`FP_PROXY_*`) с fail closed; экспериментальная
+  функция, требует ручной проверки:
   [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
-- Браузерная авторизация: `freeproxy-auth login deepseek|qwen|glm|arena` сама
-  забирает токены/cookies (localStorage и cookie jar) в `secrets/tokens.json`.
-- YandexGPT авторизуется вручную: `freeproxy-auth login yandex` (или
-  `login all`) спрашивает API-ключ и folder ID и кладёт их в тот же token
-  store; `auto_enable` включает провайдера при старте, UI playground сразу
-  показывает `yandex/...`.
-- Шифрованный перенос авторизации: `freeproxy-auth profile export/import`
-  (AES-256-GCM + scrypt) и журнал операций `secrets/audit.log` (по умолчанию
-  рядом с token store).
-- Human-in-the-loop верификация (`freeproxy-verify`): при captcha/WAF/истёкшей
-  авторизации шлюз может приостановить запрос, вернуть `503` с
-  `verification_id` и дождаться ручного прохода в браузерном профиле. Капча не
-  обходится автоматически; режимы `hybrid`/`async`/`off`. Подробно:
-  [docs/verification.md](docs/verification.md).
-- `freeproxy-setup` подключает OpenCode, Codex и Continue (и печатает шаги для
-  Cline/Roo/Cursor), не записывая API-ключи в конфиги.
-- JSON-логи с `X-Request-ID`, без логирования промптов и секретов.
-- Docker/Compose, smoke-скрипты, pytest-тесты, ruff.
-- Готовый конфиг OpenCode V2 в `examples/opencode.jsonc`.
-- Демо-конфиг OpenCode V2 без ключа в `examples/opencode.demo.jsonc`.
-- Пример мульти-агентной схемы OpenCode V2 в `examples/opencode-multi-agent.jsonc`.
+- Браузерная авторизация `freeproxy-auth login deepseek|qwen|glm|arena` и
+  ручной `freeproxy-auth login yandex` (API-ключ и folder ID в token store);
+  `login all` включает Yandex, если он настроен. Шифрованный
+  `profile export/import` (AES-256-GCM + scrypt) и журнал `secrets/audit.log`.
+- YandexGPT выключен по умолчанию: `auto_enable` включает его при старте,
+  когда API-ключ и folder ID есть в token store или в `YANDEX_*`; UI
+  playground сразу показывает `yandex/...`.
+- Human-in-the-loop верификация (`freeproxy-verify`): `hybrid`/`async`/`off`,
+  `503` с `verification_id`, ручной проход в браузерном профиле, captcha не
+  обходится автоматически. Подробно: [docs/verification.md](docs/verification.md).
+- `freeproxy-setup` подключает OpenCode, Codex и Continue и печатает шаги для
+  Cline/Roo/Cursor, не записывая API-ключи в конфиги.
+- JSON-логи с `X-Request-ID`, без логирования промптов и секретов;
+  Docker/Compose, smoke-скрипты, pytest и ruff.
+- Готовые конфиги OpenCode V2: `examples/opencode.jsonc`,
+  `examples/opencode.demo.jsonc`, `examples/opencode-multi-agent.jsonc`.
 
 ## Архитектура
 
@@ -117,404 +120,94 @@ OpenCode / OpenAI SDK / curl
 
 Один клиентский запрос может породить несколько upstream-попыток (например,
 `auto` сначала идёт в GLM, затем в Qwen). Это учитывается в лимитах
-провайдеров, но клиентский лимит считает запрос один раз.
+провайдеров, но клиентский лимит считает запрос один раз. Подробнее:
+[docs/architecture.md](docs/architecture.md).
 
 ## Быстрый старт
 
-### 0. Мастер Smart Setup (рекомендуется)
+Краткая версия. Полный справочник по установке, ручному запуску и всем режимам:
+[docs/installation.md](docs/installation.md).
 
-Если вы не хотите разбираться с `.env`, ключами, браузерной авторизацией и
-запуском шлюза по отдельности — запустите один интерактивный мастер. Он сам
-проведёт вас за руку по всем шагам и на каждом шаге подскажет, что происходит и
-что делать дальше. Всё меню, подсказки и сообщения об ошибках — **на русском**.
+### Требования
 
-```bash
-uv run freeproxy-init
-```
-
-**Зачем это обычному пользователю.** Вместо ручной правки конфигов и запоминания
-десятка команд вы запускаете одну команду и просто отвечаете на вопросы. Мастер:
-
-1. **Проверяет, что всё готово** — Python, зависимости, Playwright/Chrome, `.env`,
-   права на каталоги, вход в провайдеры, порт и запущенный шлюз. Если чего-то не
-   хватает, он скажет что именно и как это исправить.
-2. **Готовит конфигурацию сам** — создаёт `.env` из шаблона и безопасно
-   генерирует клиентский/admin ключи. Если в существующем `.env` ключ пустой или
-   остался публичной заглушкой из `.env.example`, мастер заменит его на случайный
-   (с бэкапом файла). Ключи **никогда не показываются на экране**, а прежний `.env`
-   перед заменой сохраняется в бэкап.
-3. **Помогает войти в провайдеры** — DeepSeek, Qwen, GLM через обычный браузер
-   (CAPTCHA проходите вручную, ничего не обходится). Для GigaChat мастер
-   напомнит, какие поля `GIGA_*` заполнить.
-4. **Настраивает ваш AI-клиент** (Codex, OpenCode и др.) через существующий
-   `freeproxy-setup` — с бэкапом и подтверждением, ничего не перезаписывая молча.
-5. **Запускает шлюз** — и не поднимает второй экземпляр, если он уже работает.
-6. **Проверяет, что всё реально работает** — `health`, `readyz`, список моделей и
-   тестовый запрос к чату.
-
-**Что вас защищает:**
-- секреты и токены не печатаются и не пишутся в логи;
-- перед изменением файлов делаются бэкапы;
-- публичный доступ не включается, TLS не отключается;
-- удаление/замена токенов, сертификатов и конфигов — только после вашего явного
-  подтверждения;
-- мастер корректно работает без цветного терминала и по `Ctrl+C` аккуратно
-  завершается, ничего не ломая.
-
-Полезные режимы:
-
-- `uv run freeproxy-init --check` — только проверить, ничего не менять: без
-  временных файлов и без реального запроса в чат; добавьте `--chat`, если нужен
-  сквозной тест до провайдера;
-- `uv run freeproxy-init --dry-run` — показать план без записи файлов и запуска;
-- `uv run freeproxy-init --yes` — без вопросов: используются безопасные значения по
-  умолчанию; браузерный вход в провайдеры и настройка AI-клиентов пропускаются
-  (для CI). Опасные действия этим флагом не подтверждаются.
-
-Повторный запуск на уже установленной системе открывает меню восстановления
-(проверить / исправить безопасное / добавить провайдера / новый клиент / модели /
-API / расширенная диагностика) — удобно, чтобы «подлечить» установку без
-переустановки с нуля.
-
-### 0b. Одна команда
-
-```bash
-uv run freeproxy-up
-```
-
-`freeproxy-up` создаёт `.env` с client/admin ключами (0600, значения не
-печатаются), прогоняет `freeproxy-doctor`, при необходимости ставит CA
-Минцифры для GigaChat и запускает gateway. OpenCode по умолчанию **не**
-запускается: добавьте `--opencode` или стартуйте `opencode` отдельно. Если у
-уже существующего обычного `.env` были права шире `0600`, `up` ужимает их до
-`0600` и сообщает об этом. Невалидный `GIGA_CA_BUNDLE` переустанавливается и
-заменяется; загружаемый существующий путь сохраняется. Полезные
-режимы: `--dry-run` (только план), `--opencode` (запустить OpenCode),
-`--no-opencode` (совместимый синоним пропуска), `--no-start`, `--yes`
-(без вопросов), `--force-env` (пересоздать `.env` с бэкапом).
-`.env` должен быть обычным файлом: симлинк (висячий или рабочий) отклоняется
-без `--force-env`. С `--force-env` сама ссылка сохраняется как `.env.bak-*`,
-а новый обычный `.env` пишется с правами `0600`; цель ссылки не читается и не
-меняется. Бэкап обычного `.env` создаётся с правами `0600`; висячее имя
-`.env.bak-*` пропускается в пользу `-1`, `-2`, .... Если бэкап не удался,
-`up` не перезаписывает `.env`. В не-TTY терминале (захват вывода, запуск из
-другого приложения) OpenCode не запускается даже с `--opencode`: `up` печатает
-сводку и подсказывает запустить `opencode` отдельно.
-Если в существующем `.env` включён `FP_ALLOW_ANONYMOUS=true`, а `FP_API_KEYS`
-пуст, `freeproxy-up` сохраняет анонимный loopback-режим: ключ не генерируется,
-`/v1/models` проверяется без `Authorization`, а OpenCode без ключа не
-запускается. При создании нового `.env` ключ генерируется, а
-`FP_ALLOW_ANONYMOUS` выставляется в `false` — это безопасный дефолт.
-Имена `FP_*` и `GIGA_*` в `.env` читаются без учёта регистра — так же, как их
-читает сам gateway.
-Ручной путь — ниже.
-
-### Справка по командам
-
-`freeproxy-help` — офлайн-справка по всем консольным скриптам из
-`pyproject.toml`: шлюз она не запускает и секретов не читает.
-
-```bash
-uv run freeproxy-help              # список всех команд с краткими описаниями
-uv run freeproxy-help doctor       # argparse-справка команды (можно freeproxy-doctor)
-uv run freeproxy-help --json       # стабильный реестр {"commands": [...]}
-```
-
-Вывод `--json` у всех команд ASCII-safe: не-ASCII символы экранируются как
-`\uXXXX`, поэтому его можно перенаправлять в файл даже на консоли с cp1252.
-На не-UTF консоли обычный вывод продолжает работать: символы, которые не может
-закодировать её кодовая страница, заменяются на `?` в stdout и на `\uXXXX` в
-stderr; JSON остаётся валидным. Потоки UTF-16 и UTF-32 не трогаются. Для
-полного текста используйте `chcp 65001` или `PYTHONIOENCODING=utf-8`.
-Отдельно: поток UTF-8 с `errors="strict"` по-прежнему падает на одиночном
-суррогате (например, в битом имени файла); это было и до исправления и в него
-не входит.
-
-### Portable-сборки для Windows и Linux
-
-Если не хочется ставить Python, uv и зависимости вручную, скачайте архив из
-раздела **Releases**:
-
-| Платформа | Core | Browser (Chromium внутри) |
-| --- | --- | --- |
-| Windows | `*-windows-x64-core.zip` | `*-windows-x64-browser.zip` |
-| Linux | `*-linux-x64-core.tar.gz` | `*-linux-x64-browser.tar.gz` |
-
-Права администратора/`sudo` не нужны. Core-архив маленький и не содержит
-Chromium. Для Qwen установите его отдельно или используйте системный Chrome.
-Browser-архив уже содержит Chromium и подходит для офлайн-установки. Если
-нужен только Chromium для core-сборки, запустите `install-browser.cmd`
-(Windows) или `./install-browser` (Linux).
-
-Windows:
-
-```powershell
-# Распакуйте ZIP в любую папку, доступную на запись, затем:
-.\freeproxy-up.cmd
-```
-
-Первый запуск создаёт приватное окружение в
-`%LOCALAPPDATA%\FreeProxyAPI` (данные, `secrets/`, `.env`). Ничего не
-записывается в `Program Files` и не требует UAC.
-PowerShell требуется для настройки ACL; каталог данных должен быть на NTFS
-(стандартный `%LOCALAPPDATA%` подходит). ZIP можно распаковать в другой
-доступный каталог, но `FP_HOME` на FAT/exFAT не поддерживается.
-
-Linux:
-
-```bash
-tar -xzf freeproxyapi-*-linux-x64-core.tar.gz
-./freeproxy-up
-```
-
-Данные хранятся в `$XDG_DATA_HOME/freeproxy` (обычно
-`~/.local/share/freeproxy`). Для автозапуска без `sudo`:
-
-```bash
-./install-systemd.sh
-systemctl --user status freeproxy.service
-```
-
-Обе сборки перечислены в `SHA256SUMS`, который публикуется рядом с архивами в
-релизе; скачайте его и проверьте архив до запуска:
-
-```bash
-sha256sum -c SHA256SUMS
-```
-
-```powershell
-Get-FileHash -Algorithm SHA256 .\freeproxyapi-*-core.zip
-```
-
-Секретов внутри архивов нет: `secrets/` создаётся при первом запуске.
-Сборка релизов описана в `.github/workflows/release.yml`; локально архивы
-собираются командой `uv run python packaging/build_portable.py`. Подробности,
-включая чек-лист проверки на чистой VM: [docs/portable.md](docs/portable.md).
-
-### 1. Требования
-
-- Python **3.12+**
-- [uv](https://docs.astral.sh/uv/)
+- Python **3.12+**, [uv](https://docs.astral.sh/uv/)
 - Google Chrome или Chromium для Qwen (`uv run playwright install chromium`)
 - Node.js и Go больше не нужны
 
-### 2. Установите зависимости
+### Установка
 
 ```bash
 uv sync
-uv run playwright install chromium   # не нужно, если установлен Google Chrome
+uv run playwright install chromium   # не нужно при установленном Google Chrome
 ```
 
-### 3. Авторизуйте сервисы в браузере
+### Вход в провайдеры
 
 ```bash
 uv run freeproxy-auth login all
-```
-
-CLI откроет обычный Chrome (без automation-флагов Playwright) для DeepSeek,
-Qwen, GLM и Arena. Войдите в аккаунт, при необходимости пройдите слайдер Access
-Verification вручную, отправьте тестовое сообщение и **вернитесь в терминал —
-нажмите Enter** как подтверждение авторизации. Для Arena нужен ручной проход
-Cloudflare/reCAPTCHA и тестовое сообщение в чате; `login all --headless`
-пропускает Arena, потому что для проверки нужен видимый Chrome. Только после этого CLI
-забирает креденшелы (токен, cookies, заголовки). Подробно:
-[docs/auth.md](docs/auth.md).
-
-Проверить захват:
-
-```bash
 uv run freeproxy-auth status
 ```
 
-Если шлюз вернул `503 captcha_required`/`waf_challenge`/`auth_required`,
-пройдите проверку вручную по сессии:
-
-```bash
-uv run freeproxy-verify --list
-uv run freeproxy-verify --provider glm
-# или: uv run freeproxy-verify --session ver_...
-```
-
-CLI откроет обычный Chrome с сохранённым профилем только после подтверждения.
-`--dry-run` и `--no-open` браузер не открывают. Подробно:
+CLI откроет обычный Chrome. Войдите в аккаунт, при необходимости пройдите
+слайдер Access Verification вручную, отправьте тестовое сообщение и нажмите
+Enter в терминале. Для Arena нужен ручной проход Cloudflare/reCAPTCHA;
+`login all --headless` пропускает Arena. Если шлюз вернул `503
+captcha_required`/`waf_challenge`/`auth_required`, используйте
+`uv run freeproxy-verify --list`, затем `--provider glm` или `--session ver_...`.
+Подробно: [docs/auth.md](docs/auth.md) и
 [docs/verification.md](docs/verification.md).
 
-Удалить сохранённые креденшелы можно командой
-`uv run freeproxy-auth clear --provider <glm|qwen|deepseek|arena|yandex|giga|all>` (см.
-[docs/auth.md](docs/auth.md#7-отзыв-доступа-и-очистка)). Для `all` команда также
-убирает `*.bak-*` профилей/экспортов и `secrets/*.vault` внутри `secrets/`,
-`tokens.json.bak-*`, `.env.bak-*`, staging-каталоги и `FP_AUTH_PASSPHRASE`
-рядом с ними.
+### Ключ и запуск
 
-Перенести авторизацию на другую машину можно зашифрованным архивом:
-
-```bash
-uv run freeproxy-auth profile export --provider all --out secrets/auth-profile.vault
-# на другой машине:
-uv run freeproxy-auth profile import --in secrets/auth-profile.vault
-# на той же машине, где профиль уже есть:
-uv run freeproxy-auth profile import --in secrets/auth-profile.vault --force
-```
-
-Подробности, включая парольную фразу, ограничения Windows/Chrome и журнал
-`secrets/audit.log`: [docs/auth.md](docs/auth.md#8-шифрованный-экспорт-и-импорт-профиля).
-
-### 4. Настройте и запустите прокси
-
-```bash
-cp .env.example .env
-uv run python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
+Запустите `uv run freeproxy-up`. Одна команда создаёт `.env` с client/admin
+ключами, запускает doctor, при необходимости ставит CA Минцифры для GigaChat и
+запускает gateway. OpenCode по умолчанию не запускается (`--opencode` включает
+его). Полезные флаги: `--dry-run`, `--yes` (без вопроса об установке CA),
+`--no-start`, `--force-env`. Для ручного запуска задайте в `.env` длинный
+`FP_API_KEYS` и
+`FP_ALLOW_ANONYMOUS=false` (полный список — в
+[docs/configuration.md](docs/configuration.md)).
 
 В шаблоне `FP_API_KEYS` намеренно пуст: `freeproxy-up` и `freeproxy-init`
-сгенерируют ключ сами, а прямой запуск шлюза с пустым или публичным ключом
-завершится ошибкой.
+сгенерируют ключ сами, а прямой запуск с пустым или публичным ключом завершится
+ошибкой. Автоматический GLM captcha solver по умолчанию выключен, считается
+legacy и может нарушать ToS; включайте его только явно
+(`FP_GLM_CAPTCHA_SOLVER=1`) и на свой риск. Полные предупреждения и ручной
+запуск: [docs/installation.md](docs/installation.md).
 
-Минимум, что нужно изменить в `.env`:
-
-```dotenv
-FP_API_KEYS=<ваш-длинный-ключ>
-FP_ALLOW_ANONYMOUS=false
-```
-
-Автоматический GLM captcha solver по умолчанию **выключен**. Он собирает
-Aliyun captcha без человека, считается legacy и не поддерживается; рабочего
-HITL-пути, который выдаёт `captcha_verify_param`, нет. При настроенном
-GLM-токене и `FP_VERIFICATION_MODE != off` без флага GLM отвечает `503` с
-`error.code=captcha_failed` и `verification_action=env_config`. Через gateway та
-же ошибка выглядит как `503 captcha_required` с
-`error.verification.action=env_config`. Без GLM-токена native отвечает
-`provider_not_configured` (`auth`/`browser_login`), а в `mode=off` gateway
-возвращает обычный `provider_unavailable`/fallback. Если у alias есть следующий
-target, non-parkable GLM-сигнал может уйти в fallback, и ошибка будет не видна
-клиенту.
-
-Legacy-поведение можно вернуть только явным операторским исключением:
-
-```dotenv
-FP_GLM_CAPTCHA_SOLVER=1
-FP_ALIYUN_CAPTCHA_ACCESS_KEY=...
-FP_ALIYUN_CAPTCHA_SECRET_KEY=...
-```
-
-При включённом solver нужны креденшелы Aliyun captcha SDK
-(`FP_ALIYUN_CAPTCHA_ACCESS_KEY`, `FP_ALIYUN_CAPTCHA_SECRET_KEY`; в репозиторий
-они не попадают), а при наличии `tokens.sqlite` от старого token-collector —
-`FP_GLM_TOKENS_DB=...`. `FP_VERIFICATION_MODE` управляет HITL отдельно и solver
-не включает.
-
-**Риск.** Включение solver может нарушать условия upstream и привести к
-ограничению аккаунта. Используйте только собственный Aliyun-аккаунт, не берите
-и не передавайте чужие credentials. `tokens.sqlite` содержит живые токены
-аккаунта: храните его вне репозитория, ограничьте доступ и ротируйте токены
-после любого подозрения на утечку.
-
-Достаточно авторизовать **один** провайдер: `/readyz` вернёт `200`, если хотя бы
-один провайдер здоров, а alias'ы с fallback обойдут недоступные. `FP_API_KEYS`
-при этом — клиентский ключ для OpenCode/curl, а не токен провайдера.
+### Проверка
 
 ```bash
-uv run python scripts/check_upstreams.py
-uv run freeproxy
-```
-
-`scripts/run_upstreams.py` оставлен только как совместимый алиас и просто
-запускает `freeproxy`.
-
-Для демо-проверки без ключа и без ручного ввода команд есть отдельные
-[демо-лаунчеры](#демо-провайдер-без-авторизации); обычный запуск оставляет
-демо-провайдера выключенным.
-
-Проверка:
-
-```bash
+uv run freeproxy-init --check
 curl http://127.0.0.1:8080/health
 curl -H "Authorization: Bearer <ваш-ключ>" http://127.0.0.1:8080/v1/models
 uv run python scripts/smoke.py --api-key <ваш-ключ>
 ```
 
-Swagger: `http://127.0.0.1:8080/docs`.
+Swagger: `http://127.0.0.1:8080/docs`. UI: `http://127.0.0.1:8080/ui`
+(admin key или loopback; [docs/ui.md](docs/ui.md)).
 
-Локальный UI: `http://127.0.0.1:8080/ui`. Если задан `FP_ADMIN_API_KEY`,
-потребуется вход; без ключа UI доступен только с loopback. Подробности:
-[docs/ui.md](docs/ui.md).
-
-### 6. Подключите OpenCode
-
-Скопируйте пример в корень проекта, откуда запускается OpenCode:
+### Клиент
 
 ```bash
 cp examples/opencode.jsonc ./opencode.jsonc
-```
-
-Задайте ключ в окружении **до** запуска OpenCode:
-
-```powershell
-# PowerShell
-$env:FREEPROXY_API_KEY = "<ваш-ключ>"
+export FREEPROXY_API_KEY="<ваш-ключ>"   # PowerShell: $env:FREEPROXY_API_KEY = "..."
 opencode
 ```
 
-```bash
-# bash
-export FREEPROXY_API_KEY="<ваш-ключ>"
-opencode
-```
+Затем `/models` → `FreeProxyAPI` → `auto` или `coding`. Мульти-агентный пример:
+`examples/opencode-multi-agent.jsonc`; детали —
+[docs/agents/opencode.md](docs/agents/opencode.md). Другие агенты:
+`uv run freeproxy-setup --agent <name>`, матрица поддержки —
+[docs/agents.md](docs/agents.md).
 
-Затем `/models` → `FreeProxyAPI` → `auto` или `coding`. Подробная инструкция:
-[docs/opencode.md](docs/opencode.md).
+### Дальше
 
-Для распределения нагрузки между провайдерами есть готовый пример
-`examples/opencode-multi-agent.jsonc`: primary работает на `auto`, а субагенты
-`explore`, `review` и `docs` — на `fast`, `reasoning` и `glm-flash`. Как это
-сочетается с fallback и лимитами: [docs/agents/opencode.md](docs/agents/opencode.md).
-
-Другие агенты (Codex, Continue, Cline, Roo, Cursor) настраиваются командой
-`uv run freeproxy-setup --agent <name>`; матрица поддержки и ограничения —
-[docs/agents.md](docs/agents.md). Для Codex CLI `freeproxy-setup` выбирает
-wire-протокол по версии: современные версии (0.81+) получают
-`wire_api = "responses"` и работают через нативный `POST /v1/responses`; старые
-(≤ 0.80.x) — совместимый `wire_api = "chat"`.
-
-Гайды по агентам: [OpenCode](docs/agents/opencode.md),
-[Codex](docs/agents/codex.md), [Continue](docs/agents/continue.md),
-[Cline](docs/agents/cline.md), [Roo Code](docs/agents/roo.md),
-[Cursor](docs/agents/cursor.md), [Claude Code](docs/agents/claude.md).
-
-### Быстрый запуск: `freeproxy-opencode`
-
-При обычном запуске лаунчер делает всё перечисленное выше за один шаг:
-проверяет запущенный шлюз (`/health` и `/v1/models` с ключом), создаёт
-`opencode.jsonc` из `examples/opencode.jsonc`, если файла ещё нет, экспортирует
-первый клиентский ключ из `FP_API_KEYS` в `FREEPROXY_API_KEY` и запускает
-`opencode --standalone`. Значение ключа нигде не печатается.
-
-TUI запускается только из интерактивного терминала: stdin и stdout должны быть
-TTY. В неинтерактивном окружении (CI, pipe) без `--dry-run` команда завершится
-с кодом `1` и подсказкой; `--dry-run` работает и без TTY.
-
-```bash
-uv run freeproxy-opencode                  # проверить шлюз и запустить OpenCode
-uv run freeproxy-opencode --dry-run        # показать команду, адрес и имя env-переменной
-uv run freeproxy-opencode --model freeproxy/giga-ultra
-uv run freeproxy-opencode --base-url http://127.0.0.1:8080/v1
-uv run freeproxy-opencode --force          # перезаписать opencode.jsonc (с бэкапом)
-```
-
-Шлюз лаунчер не запускает: если `/health` недоступен, он подскажет
-`uv run freeproxy`. Обычный запуск создаёт отсутствующий `opencode.jsonc`;
-существующий файл не перезаписывается без `--force`, а с `--force` рядом
-остаётся бэкап `opencode.jsonc.bak-YYYYmmdd-HHMMSS`. `--dry-run` печатает
-команду запуска, адрес шлюза и имя env-переменной: он не создаёт, не
-перезаписывает и не бэкапит `opencode.jsonc`, поэтому `--dry-run --force`
-работает как обычный dry-run (`--force` игнорируется). Аргументы после `--`
-передаются OpenCode как есть. Exit code: `0` — запуск или `--dry-run`, `1` —
-ошибка конфигурации/шлюза/бинарника или неинтерактивный терминал, `2` — неверные
-аргументы. Полная генерация конфига остаётся за
-`freeproxy-setup --agent opencode`; этот лаунчер только использует готовый
-пример.
-
-## Диагностика
+- [docs/installation.md](docs/installation.md) — `freeproxy-init`,
+  `freeproxy-up`, `freeproxy-help`, ручной запуск, portable и проверка.
+- [docs/configuration.md](docs/configuration.md) — переменные окружения и
+  `config/providers.json`.
+- [docs/troubleshooting.md](docs/troubleshooting.md) — диагностика и ошибки.
 
 Если что-то не работает, сначала проще всего прогнать мастер в режиме проверки
 (он объединяет проверки окружения и, если ключ в порядке, read-only пробы
@@ -791,6 +484,7 @@ token endpoint GigaChat, Aliyun captcha SDK и установка CA всегд�
 без userinfo). Полный гайд: [docs/egress-proxy.md](docs/egress-proxy.md).
 
 ## Модели и alias'ы
+## Модели и алиасы
 
 Пространства имён:
 
@@ -803,7 +497,7 @@ token endpoint GigaChat, Aliyun captcha SDK и установка CA всегд�
 | `yandex/yandexgpt-5.1`, `yandex/aliceai-llm`, ... | YandexGPT (после `freeproxy-auth login yandex` или `YANDEX_*`) |
 | `pollinations/openai-fast` | Pollinations Classic (только при `FP_DEMO_PROVIDER=true`) |
 
-YandexGPT выключен по умолчанию и не входит в alias'ы. Основной путь —
+YandexGPT выключен по умолчанию и не входит в алиасы. Основной путь —
 `uv run freeproxy-auth login yandex` (или `login all`): ключ и folder ID
 попадают в token store, а `auto_enable: true` включает провайдера при старте.
 `YANDEX_API_KEY`/`YANDEX_FOLDER_ID` в env — альтернатива с приоритетом над
@@ -811,9 +505,9 @@ store. Без этих credentials `yandex/...` отвечает `404 model_not_
 `config/providers.local.json` нужен только чтобы переопределить поля/лимиты.
 Настройка: [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
-Alias'ы из `config/providers.json`:
+Алиасы из `config/providers.json`:
 
-| Alias | Порядок fallback | Когда использовать |
+| Алиас | Порядок fallback | Когда использовать |
 |---|---|---|
 | `auto` | GLM Flash → Qwen Max → DeepSeek Chat → Arena | обычный чат по умолчанию |
 | `fast` | GLM Flash → Qwen Plus → DeepSeek Chat → Arena | короткие ответы |
@@ -823,162 +517,18 @@ Alias'ы из `config/providers.json`:
 | `arena-ai` | Arena → Qwen Max → DeepSeek Chat | экспериментальный Arena; ToS и риск блокировки аккаунта |
 
 Arena по умолчанию выключена: пока она не включена в
-`config/providers.local.json`, alias `arena-ai` сразу уходит в Qwen/DeepSeek.
-Запросы с непустым `tools` никогда не маршрутизируются в провайдеров с
-`supports_tools: false` (Arena), даже если они включены. Пустой `tools: []` и
-`tool_choice` без `tools` фильтр не включают. Локальный opt-in
-описан в [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md#локальный-opt-in).
+`config/providers.local.json`, `arena-ai` сразу уходит в Qwen/DeepSeek.
+Запросы с непустым `tools` не маршрутизируются в провайдеров с
+`supports_tools: false` (Arena); пустой `tools: []` и `tool_choice` без `tools`
+фильтр не включают. Локальный opt-in:
+[docs/providers/arena-experimental.md](docs/providers/arena-experimental.md#локальный-opt-in).
 
-Любую модель можно вызвать и напрямую: `"model": "qwen/qwen3.7-max"`.
+Любую модель можно вызвать напрямую: `"model": "qwen/qwen3.7-max"`.
 Для Qwen explicit-имя не подменяется на `DEFAULT_MODEL`: account-only модель
 сохраняется на холодном старте, а неизвестная/опечатка получает
-`404 model_not_found` после проверки по списку аккаунта.
-Заголовок `X-FreeProxy-Provider: qwen` принудительно сужает alias до одного
-провайдера.
-
-### Демо-провайдер без авторизации
-
-Для короткой проверки установки есть отдельные демо-лаунчеры. Они включают
-Pollinations Classic, разрешают анонимные запросы и слушают только loopback:
-
-- Windows: двойной клик по `Запустить_демо.cmd`;
-- Linux/macOS: `./start-demo.sh` (или `sh start-demo.sh`).
-
-Лаунчеры читают `.env` так же, как сам шлюз (`python-dotenv`: допускаются
-`export KEY=value`, BOM и отступы табами), всегда из корня чекаута — даже при
-запуске из подкаталога; относительные пути из `.env` поэтому считаются от корня,
-а не от текущего каталога. Любое значение `FP_DEMO_PROVIDER`,
-кроме `1`/`true`/`yes`/`on`/`t`/`y`, — это отказ: лаунчер сообщит об этом и
-завершится, ничего не устанавливая. Остальные значения `.env` уважаются, но для
-своего процесса лаунчер принудительно ставит loopback, анонимный доступ, квоту
-5/сутки, очищает `FP_API_KEYS` и CORS и включает `FP_DEMO_ONLY=1`: доступен
-только демо-провайдер, а не реальные GLM/Qwen/DeepSeek/GigaChat. Порт
-(`FP_PORT`) и файл реестра (`FP_PROVIDERS_FILE`) лаунчер намеренно не
-переопределяет: заданные в `.env` значения дочерний шлюз использует как обычно.
-Обычный запуск `uv run freeproxy` оставляет демо-провайдера выключенным; включить
-его вручную можно так:
-
-```dotenv
-FP_DEMO_PROVIDER=true
-```
-
-Модель `pollinations/openai-fast` тогда доступна напрямую; она **не входит** в
-alias `auto`. Локальный предохранитель шлюза для демо — 60 запросов/мин и
-1000 запросов/день, чтобы не превращать короткую проверку в ожидание локального
-`429`. Сам upstream бесплатный и best-effort: практический лимит — примерно один
-текстовый запрос в 45 секунд. Upstream-ключи и браузерный вход не нужны.
-Промпты уходят третьей стороне и могут логироваться, поэтому используйте модель
-только для короткой проверки. **Не отправляйте через демо секреты и персональные
-данные.**
-
-Демо-лаунчеры принудительно ставят `FP_ANONYMOUS_DAILY_REQUESTS=5` для своего
-процесса: анонимный клиент без ключа получает **5 запросов в сутки** на
-демо-модели. Это отдельная настройка, её обычное значение по умолчанию —
-`1000`. Клиенты с ключом сохраняют `FP_CLIENT_DAILY_REQUESTS` (по умолчанию
-1000), но в демо-процессе `FP_API_KEYS` очищены, поэтому клиент OpenCode идёт
-как анонимный. При ручном запуске без лаунчера анонимная квота также остаётся
-`1000`, если не задать её явно.
-Перед отправкой в Pollinations шлюз автоматически
-убирает `tools` и обрезает длинные системные промпты/историю демо-запроса, чтобы
-не получать `413` от публичного API с лимитом 16 000 символов. Готовый конфиг OpenCode для демо —
-[`examples/opencode.demo.jsonc`](examples/opencode.demo.jsonc). Демо-лаунчеры
-устанавливают его в корень как `opencode.jsonc` сами и сохраняют каждый
-заменяемый конфиг как `opencode.jsonc.normal-backup-N`; при ручном запуске
-сделайте то же вручную.
-Откройте папку в OpenCode и просто напишите сообщение — модель
-`freeproxy-demo/pollinations-demo` выбрана по умолчанию, а агент настроен на
-короткие ответы без инструментов. В репозитории корневой `opencode.jsonc` и
-[`examples/opencode.jsonc`](examples/opencode.jsonc) демо-провайдера не содержат:
-он остаётся только в демо-конфиге.
-
-В демо-конфиге есть отдельные пункты `demo-glm`, `demo-qwen`, `demo-deepseek` и
-`demo-giga`. Это **не настоящие GLM/Qwen/DeepSeek/GigaChat**: все четыре
-посылают запрос в один и тот же публичный Pollinations и явно помечены как демо.
-Настоящие модели требуют соответственно вход в свои сервисы и токены
-(`freeproxy-auth login ...`, `GIGA_AUTH_KEY`); шлюз не может выдать их работы без
-авторизации upstream.
-Подробности и причины, почему остальные кандидаты не интегрированы:
-[docs/providers/demo-research.md](docs/providers/demo-research.md).
-
-Пошаговая инструкция для десктопного OpenCode без входа и ключа:
-[docs/opencode-demo-desktop.md](docs/opencode-demo-desktop.md).
-
-### Смотреть модели: `freeproxy-models`
-
-`freeproxy-models` показывает alias'ы, провайдеров, префиксы и списки моделей
-без догадок. Локальные данные берутся из `Settings` и
-`config/providers.json`; если шлюз запущен, команда дополнительно читает
-`GET /v1/models` (первый клиентский ключ, 3 с, без redirects) и показывает,
-что реально рекламируется клиентам. Если шлюз недоступен, выводится
-примечание и локальный конфиг.
-
-```bash
-uv run freeproxy-models              # alias'ы, провайдеры и /v1/models
-uv run freeproxy-models --json       # машиночитаемый вывод
-uv run freeproxy-models --no-network # только локальный конфиг, без HTTP
-uv run freeproxy-models --provider giga
-uv run freeproxy-models --aliases    # только alias'ы (человекочитаемый вывод)
-```
-
-`--json` отдаёт `aliases`, `providers` (`id`, `prefix`, `enabled`, `models`,
-`default_model`), `advertised`, `source` (`gateway`/`local`) и `default_alias`.
-Значения ключей не печатаются. Exit code: `0` — успех, `1` — ошибка
-настроек/конфига, `2` — неверные аргументы (включая неизвестный
-`--provider`).
-
-Список моделей обновляется из upstream'ов в фоне (`/models`), TTL задаётся
-`FP_MODEL_DISCOVERY_TTL_SECONDS`. После успешного discovery `/v1/models`
-показывает только модели upstream'а; если он недоступен, используются
-статически прописанные модели из конфига. Для Qwen список аккаунта появляется
-только после первого чата, который запускает браузер: до этого `/v1/models`
-отдаёт статический список.
-
-## Лимиты
-
-Слои ограничений:
-
-1. **Клиент**: `FP_CLIENT_RPM` запросов/мин, `FP_CLIENT_MAX_CONCURRENCY`
-   одновременных запросов и `FP_CLIENT_DAILY_REQUESTS` в сутки (UTC).
-   Идентификатор — хэш API-ключа; в анонимном режиме — IP.
-2. **Шлюз**: `FP_GLOBAL_RPM` и `FP_GLOBAL_MAX_CONCURRENCY`.
-3. **Провайдер**: `max_rpm`, `max_requests_per_day`, `max_concurrency` в
-   `config/providers.json`.
-4. **Очередь**: запрос ждёт слот провайдера `queue_timeout_seconds`; не
-   дождался — `503` + `Retry-After`.
-5. **Circuit breaker**: после серии ошибок/`429` провайдер временно исключается,
-   остальные alias-кандидаты продолжают работать.
-6. **Размер запроса/ответа**: `FP_MAX_BODY_BYTES`, `FP_MAX_OUTPUT_TOKENS`,
-   `FP_DEFAULT_MAX_TOKENS`.
-
-При превышении клиентского лимита возвращается `429`:
-
-```json
-{
-  "error": {
-    "message": "Client rate limit exceeded (30 requests/minute)",
-    "type": "rate_limit_error",
-    "code": "rate_limit_exceeded",
-    "param": null
-  }
-}
-```
-
-Заголовки ответа:
-
-```text
-X-RateLimit-Limit: 30
-X-RateLimit-Remaining: 27
-X-RateLimit-Reset: 1760000000
-X-RateLimit-Daily-Limit: 1000
-X-RateLimit-Daily-Remaining: 997
-X-RateLimit-Global-Limit: 60
-X-RateLimit-Global-Remaining: 58
-Retry-After: 60          # только при 429/503
-```
-
-Значения по умолчанию в `config/providers.json` — консервативная стартовая
-точка, а не официальные квоты провайдеров. Подробнее:
-[docs/rate-limiting.md](docs/rate-limiting.md).
+`404 model_not_found`. Заголовок `X-FreeProxy-Provider: qwen` принудительно
+сужает alias до одного провайдера. Демо-подробности:
+[docs/providers.md](docs/providers.md#pollinations-classic-демо-провайдер).
 
 ## API
 
@@ -988,22 +538,12 @@ Retry-After: 60          # только при 429/503
 |---|---|---|---|
 | `GET` | `/health` | нет | liveness |
 | `GET` | `/readyz` | нет | проверка upstream'ов |
-| `GET` | `/ui` | admin key / loopback | локальный веб-интерфейс (вне OpenAPI) |
-| `*` | `/ui/api/*` | GET — сессия UI; POST — сессия UI + CSRF | JSON/SSE API интерфейса (вне OpenAPI) |
 | `GET` | `/v1/models` | да | список моделей |
 | `POST` | `/v1/chat/completions` | да | чат, JSON или SSE |
 | `POST` | `/v1/responses` | да | Responses API (Codex), JSON или SSE |
 | `GET` | `/admin/status` | admin | состояние провайдеров |
-| `GET` | `/admin/stats` | admin | счётчики |
-| `GET` | `/admin/limits` | admin | использование лимитов |
-| `GET` | `/admin/auth` | admin | статус захваченных токенов/cookies (`glm`, `qwen`, `deepseek`, `arena`, `yandex`) |
-| `GET` | `/admin/verifications` | admin | сессии ручной верификации без секретов |
-| `GET` | `/admin/verifications/{id}` | admin | детали сессии и инструкция |
-| `POST` | `/admin/verifications/{id}/prepare` | admin | подготовить профиль и показать инструкцию |
-| `POST` | `/admin/verifications/{id}/complete` | admin | подтвердить ручное завершение |
-| `POST` | `/admin/verifications/{id}/cancel` | admin | отменить сессию |
-| `POST` | `/admin/auth/export` | admin | повторный экспорт auth-файлов |
-| `POST` | `/admin/providers/{id}/reset` | admin | сброс breaker/лимитов |
+| `GET` | `/ui` | admin key / loopback | локальный веб-интерфейс (вне OpenAPI) |
+| `*` | `/ui/api/*` | сессия UI (+ CSRF для POST) | JSON/SSE API интерфейса |
 
 Пример:
 
@@ -1011,188 +551,47 @@ Retry-After: 60          # только при 429/503
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Authorization: Bearer <ваш-ключ>" \
   -H "Content-Type: application/json" \
-  -d '{
-    "model": "auto",
-    "messages": [{"role": "user", "content": "Привет! Кто ты?"}],
-    "max_tokens": 256
-  }'
+  -d '{"model":"auto","messages":[{"role":"user","content":"Привет!"}]}'
 ```
 
-Streaming:
+Полный список admin/verification endpoints, поля, ошибки, streaming и SDK:
+[docs/api.md](docs/api.md).
 
-```bash
-curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer <ваш-ключ>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "coding",
-    "messages": [{"role": "user", "content": "Напиши Hello World на Python"}],
-    "stream": true
-  }'
-```
+## Диагностика
 
-OpenAI Python SDK:
+- `uv run freeproxy-init --check` — read-only проверка окружения; `--chat`
+  добавляет сквозной запрос.
+- `uv run freeproxy-doctor` — проверки `.env`, ключей, auth store, CA,
+  Playwright, провайдеров, egress и шлюза; `--json`, `--no-network`.
+- `uv run freeproxy-status` — что реально запущено; `--json`, `--no-network`,
+  `--strict`.
+- `uv run freeproxy-check` — весь путь клиента, включая короткий чат;
+  `--no-chat`, `--json`.
+- `uv run freeproxy-ca install|check|remove` — CA bundle GigaChat.
+- `uv run freeproxy-down` и `uv run freeproxy-logs` — остановка и логи.
 
-```python
-from openai import OpenAI
-
-client = OpenAI(
-    base_url="http://127.0.0.1:8080/v1",
-    api_key="<ваш-ключ>",
-)
-
-response = client.chat.completions.create(
-    model="auto",
-    messages=[{"role": "user", "content": "Привет!"}],
-)
-print(response.choices[0].message.content)
-```
-
-Полное описание полей, ошибок и заголовков: [docs/api.md](docs/api.md).
+Типовые ошибки, коды выхода и подробности команд:
+[docs/troubleshooting.md](docs/troubleshooting.md). Egress-прокси остаётся
+экспериментальным и требует ручной проверки:
+[docs/egress-proxy.md](docs/egress-proxy.md).
 
 ## Конфигурация
 
-### Переменные окружения
-
 Все настройки шлюза имеют префикс `FP_`, кроме `GIGA_*` и провайдерских
-`YANDEX_*`, и читаются из `.env`:
+`YANDEX_*`, и читаются из `.env`. Полная таблица переменных, значения по
+умолчанию, приоритет источников и `config/providers.json`:
+[docs/configuration.md](docs/configuration.md).
 
-| Переменная | По умолчанию | Описание |
-|---|---|---|
-| `FP_HOST` | `127.0.0.1` | адрес прослушивания |
-| `FP_PORT` | `8080` | порт |
-| `FP_SERVER_LIMIT_CONCURRENCY` | `128` | лимит соединений uvicorn |
-| `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
-| `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
-| `FP_ADMIN_API_KEY` | пусто | ключ для `/admin/*`; без него админка только с loopback |
-| `FP_TRUST_PROXY_HEADERS` | `false` | доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` от reverse proxy; включать только для доверенного прокси, очищающего клиентские заголовки |
-| `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`; см. [docs/rate-limiting.md](docs/rate-limiting.md) |
-| `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |
-| `FP_CLIENT_MAX_CONCURRENCY` | `2` | одновременных запросов на клиента |
-| `FP_CLIENT_DAILY_REQUESTS` | `1000` | запросов/сутки на клиента с ключом |
-| `FP_ANONYMOUS_DAILY_REQUESTS` | `1000` | запросов/сутки на анонимного клиента (демо-лаунчеры ставят `5`) |
-| `FP_GLOBAL_RPM` | `60` | запросов/мин на весь шлюз |
-| `FP_GLOBAL_MAX_CONCURRENCY` | `8` | одновременных запросов |
-| `FP_GLOBAL_QUEUE_TIMEOUT_SECONDS` | `10` | сколько ждать общий слот |
-| `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` | `10` | connect-таймаут сетевых клиентов провайдеров (read — `timeout_seconds`; у in-process ASGI-транспорта фазы connect нет) |
-| `FP_MODEL_DISCOVERY_TTL_SECONDS` | `300` | период обновления `/models` |
-| `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса `/v1` |
-| `FP_CONTROL_MAX_BODY_BYTES` | `524288` | максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`) |
-| `FP_BODY_READ_TIMEOUT_SECONDS` | `30` | таймаут чтения тела |
-| `FP_MAX_UPSTREAM_BYTES` | `16000000` | максимум ответа upstream |
-| `FP_MAX_OUTPUT_TOKENS` | `8192` | максимум `max_tokens` |
-| `FP_DEFAULT_MAX_TOKENS` | `4096` | подставляется, если клиент не указал |
-| `FP_STRICT_MODELS` | `false` | запрещать неизвестные bare-модели |
-| `FP_PROVIDERS_FILE` | `config/providers.json` | реестр провайдеров |
-| `FP_DEMO_PROVIDER` | `false` | включает демо-провайдера Pollinations (без ключа; локальный лимит 60/мин, 1000/день) |
-| `FP_DEMO_ONLY` | `false` | отключает всех не-демо провайдеров; требует включённого демо-провайдера (демо-лаунчеры ставят `1`) |
-| `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище захваченных токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
-| `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
-| `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
-| `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
-| `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа |
-| `FP_AUTH_PASSPHRASE` | пусто | парольная фраза для `freeproxy-auth profile export/import` (окружение или `.env`); если не задана, CLI спросит скрыто. `clear --provider all` удаляет её из `.env`; лучше не держать фразу рядом с архивом |
-| `FP_VERIFICATION_MODE` | `hybrid` | `hybrid`, `async` или `off` для human-in-the-loop |
-| `FP_VERIFICATION_HOLD_SECONDS` | `90` | сколько держать запрос в `hybrid` (меньше TTL) |
-| `FP_VERIFICATION_MAX_PARKED_PER_CLIENT` | `2` | сколько удерживаемых запросов один ключ может держать одновременно |
-| `FP_VERIFICATION_TTL_SECONDS` | `600` | срок жизни сессии верификации |
-| `FP_VERIFICATION_MAX_ATTEMPTS` | `3` | максимум раундов проверки до `failed` |
-| `FP_VERIFICATION_RETRY_AFTER_SECONDS` | `5` | `Retry-After` для `503 verification_required` |
-| `FP_VERIFICATION_FALLBACK_ON_TIMEOUT` | `false` | продолжить alias fallback после hold-timeout |
-| `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
-| `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
-| `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; используется только при включённом legacy solver, значение из `.env` важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
-| `FP_GLM_CAPTCHA_SOLVER` | `false` | legacy-исключение: включает автоматический GLM captcha solver (неподдерживаемо). При настроенном GLM-токене и `FP_VERIFICATION_MODE != off` без него GLM возвращает `503`: native `captcha_failed`, через gateway `captcha_required`; без токена native отдаёт `provider_not_configured`, а non-parkable сигнал с следующим target может уйти в fallback |
-| `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для legacy GLM captcha solver |
-| `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для legacy GLM captcha solver |
-| `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается |
-| `GIGA_CLIENT_ID` | пусто | client id для Basic-авторизации (альтернатива ключу) |
-| `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
-| `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope (`..._PERS`, `..._B2B`, `..._CORP`) |
-| `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию (применяется, только если есть в `models` провайдера) |
-| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-compatible base URL |
-| `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
-| `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими Root+Sub CA |
-| `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
-| `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента GigaChat |
-| `YANDEX_API_KEY` | пусто | API-ключ Yandex AI Studio (`Authorization: Api-Key`); альтернатива `freeproxy-auth login yandex`, env важнее token store |
-| `YANDEX_FOLDER_ID` | пусто | folder ID для model URI `gpt://<folder>/<model>` и project-заголовков; альтернатива token store |
-| `YANDEX_BASE_URL` | `https://llm.api.cloud.yandex.net/v1` | base URL Yandex AI Studio; в консоли может быть `ai.api.cloud.yandex.net` |
-| `FP_DEEPSEEK_REPO` | `../FreeDeepseekAPI` | только для `freeproxy-auth export` |
-| `FP_QWEN_REPO` | `../FreeQwenApi` | только для `freeproxy-auth export` |
-| `FP_GLM_REPO` | `../GLM-Free-API` | только для `freeproxy-auth export` |
-| `FP_LOG_LEVEL` | `INFO` | уровень логов |
-| `FP_LOG_FORMAT` | `json` | `json` или `text` |
-| `FP_CORS_ORIGINS` | пусто | origins через запятую |
+Коротко о приоритете: переменная процесса важнее `.env`; каноническое `GIGA_*`
+важнее псевдонима `FP_GIGA_*`; для Yandex `YANDEX_*` важнее token store; пустое
+значение в `.env` означает «не задано», а пустое значение в процессе — явное
+пустое значение. Ключи в JSON задавайте через `${ENV_VAR}` или
+`${ENV_VAR:-default}`.
 
-Для всех переменных `GIGA_*` выше принимаются псевдонимы `FP_GIGA_*` во всех
-командах, включая `freeproxy-up`, `freeproxy-status` и doctor.
-
-Порядок важнее всего перечисленного:
-
-1. переменная процесса важнее значения из `.env`;
-2. внутри одного источника каноническое `GIGA_*` важнее псевдонима `FP_GIGA_*`;
-3. пустое значение в `.env` означает «не задано»: поиск продолжается к
-   псевдониму, затем к следующему источнику;
-4. пустое значение в окружении процесса это явное пустое значение, и оно
-   важнее `.env`. Пустые `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID` или
-   `GIGA_CLIENT_SECRET` выключают GigaChat, например в systemd или Docker, без
-   редактирования `.env`; пустой `GIGA_CA_BUNDLE` означает «без своего
-   CA-бандла»; пустые `GIGA_VERIFY_SSL`, `GIGA_TIMEOUT_SECONDS` или `GIGA_MODEL`
-   это ошибка конфигурации, в которой названо имя переменной.
-
-Пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` теперь даёт значение по
-умолчанию `120`, а не ошибку валидации. Ошибкой остаются только нечисловые
-значения и значения вне диапазона.
-
-Пошаговое подключение GigaChat (Sber ID, scope, CA Минцифры, `.env`, проверка):
+Подключение GigaChat (Sber ID, scope, CA Минцифры, `.env`, проверка):
 [docs/gigachat.md](docs/gigachat.md).
-
-Веб-провайдеры (GLM, Qwen, DeepSeek) работают в процессе и не требуют внешних
-upstream-ключей. GigaChat — официальный API, поэтому ему нужны креденшелы
-`GIGA_*` из окружения (см. выше). YandexGPT — официальный API Yandex AI Studio:
-включённому провайдеру нужны `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`.
-
-### `config/providers.json`
-
-Для каждого провайдера задаются:
-
-```json
-{
-  "id": "glm",
-  "base_url": "http://glm.native",
-  "api_key": "",
-  "auth_mode": "none",
-  "auth_required": false,
-  "native": "glm",
-  "prefix": "glm",
-  "models": ["glm-5.3-flash"],
-  "default_model": "glm-5.3-flash",
-  "models_path": "/v1/models",
-  "chat_path": "/v1/chat/completions",
-  "max_rpm": 6,
-  "max_requests_per_day": 300,
-  "max_concurrency": 1,
-  "timeout_seconds": 600,
-  "verification": true
-}
-```
-
-`auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Authorization: Api-Key`)
-или `none`. `auth_required` (по умолчанию `true`) не даёт запуститься с пустым
-ключом; для нативных провайдеров
-используется `false` и `auth_mode: none`. Поле `"native": "glm" | "qwen" |
-"deepseek" | "giga"` включает встроенный провайдер; его `base_url` — только
-синтетический хост для внутреннего `StreamingASGITransport`, который отдаёт SSE
-по мере генерации. `timeout_seconds` задаёт read-таймаут запроса;
-`FP_REQUEST_CONNECT_TIMEOUT_SECONDS` относится к сетевым клиентам, а у
-in-process ASGI-транспорта фазы connect нет. `health_url` для нативных
-провайдеров не нужен: health проверяет token store (для `giga` — наличие
-`GIGA_*` креденшелов). Алиасы находятся в конце файла в `aliases`.
-
-Ключи в JSON можно не хранить: используйте `${ENV_VAR}` или
-`${ENV_VAR:-default}`. При отсутствии переменной без default старт завершится
-понятной ошибкой.
+Подключение YandexGPT (ключ, folder ID, model URI, лимиты):
+[docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
 ## Docker
 
@@ -1205,18 +604,16 @@ docker compose logs -f gateway
 ```
 
 Compose монтирует `./secrets` в контейнер: веб-провайдеры читают токены оттуда,
-а GLM удаляет израсходованные device-токены из `tokens.sqlite`. GigaChat
-работает без `secrets/`: его `GIGA_*` креденшелы и CA bundle передаются через
-окружение/volume. Образ собирается с Chromium для нативного Qwen. Если
-используете внешний `tokens.sqlite` для GLM, положите его в `secrets/` и задайте
-`FP_GLM_TOKENS_DB`. Прокси слушает только `127.0.0.1:8080`; не меняйте это без
-reverse proxy и TLS/аутентификации.
+GLM удаляет израсходованные device-токены из `tokens.sqlite`. GigaChat работает
+без `secrets/`: его `GIGA_*` и CA bundle передаются через окружение/volume.
+Образ собирается с Chromium для Qwen. Внешний `tokens.sqlite` для GLM положите
+в `secrets/` и задайте `FP_GLM_TOKENS_DB`. Прокси слушает только
+`127.0.0.1:8080`; не меняйте это без reverse proxy и TLS/аутентификации.
 
-Arena в `config/providers.docker.json` выключена (`"enabled": false`). Не
-включайте её в Docker по умолчанию: в контейнере нет видимого Chrome, а
-Cloudflare/reCAPTCHA требует ручного прохождения, поэтому headless-запросы
-скорее всего получат challenge. Docker-путь не рекомендуется для Arena;
-локальный opt-in с видимым браузером описан в
+Arena в `config/providers.docker.json` выключена (`"enabled": false`).
+Не включайте её в Docker по умолчанию: в контейнере нет видимого Chrome, а
+Cloudflare/reCAPTCHA требует ручного прохождения, поэтому Docker-путь не
+рекомендуется для Arena. Локальный opt-in:
 [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md#локальный-opt-in).
 
 ## Разработка
@@ -1225,157 +622,55 @@ Cloudflare/reCAPTCHA требует ручного прохождения, по�
 uv sync
 uv run ruff check .
 uv run ruff format --check .
+uv run python scripts/check_docs_links.py
 uv run pytest -q
 uv run pytest --cov=freeproxy --cov-report=term-missing
 ```
 
-Структура:
-
-```text
-src/freeproxy/
-├── main.py              # create_app, lifespan, exception handlers
-├── config.py            # pydantic-settings + providers.json
-├── rate_limit.py        # sliding window, daily quota, client limiter
-├── middleware.py        # request id, security headers, access log
-├── metrics.py
-├── providers/           # HTTP-адаптер и runtime провайдера
-├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
-├── verification/        # HITL captcha/WAF/auth broker, CLI and profile handoff
-├── services/            # routing + proxy/streaming + shared admin operations
-├── auth/                # Playwright capture, token store, encrypted profile export/import
-├── ui/                  # /ui router, session/CSRF/CSP, payloads, SSE test chat
-├── templates/ui/        # Jinja2 pages (русский интерфейс)
-├── static/ui/           # локальные app.css/app.js без CDN
-└── api/                 # chat, models, health, admin
-tests/                   # pytest + mock upstream transport
-scripts/                 # smoke, check_upstreams, run_upstreams
-config/                  # реестр провайдеров
-examples/opencode.jsonc  # готовый provider для OpenCode V2
-examples/opencode.demo.jsonc  # демо-конфиг без ключа (Pollinations)
-examples/opencode-multi-agent.jsonc  # primary + субагенты на разных моделях
-```
-
-## Участие в разработке
-
-Как настроить окружение, прогнать проверки и оформить PR, описано в
-[CONTRIBUTING.md](CONTRIBUTING.md). Об уязвимостях сообщайте приватно по
-[SECURITY.md](SECURITY.md), а не через публичные issues.
-
-## Оригинальные проекты
-
-FreeProxyAPI вырос из трёх прокси-серверов для веб-чатов. Их протоколы
-портированы в `src/freeproxy/native/`, но сами проекты остаются полезным
-референсом и обновляются при изменениях веб-API:
-
-| Провайдер | Оригинальный прокси | Лицензия |
-|---|---|---|
-| DeepSeek Web | [ForgetMeAI/FreeDeepseekAPI](https://github.com/ForgetMeAI/FreeDeepseekAPI) | MIT |
-| Qwen Chat | [y13sint/FreeQwenApi](https://github.com/y13sint/FreeQwenApi) | не указана |
-| GLM / Z.AI | [izaart95-jpg/GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) | MIT |
-
-Запускать их вместе с FreeProxyAPI больше не нужно: все три провайдера
-работают внутри одного процесса. Код GLM captcha портирован из
-[GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) с сохранением
-MIT-атрибуции в
-[`src/freeproxy/native/glm_captcha/LICENSE.glm-free-api`](src/freeproxy/native/glm_captcha/LICENSE.glm-free-api).
-Пакет оставлен для совместимости, но legacy solver по умолчанию выключен
-(`FP_GLM_CAPTCHA_SOLVER=false`).
-
-## GitHub Wiki
-
-Документация из `docs/` автоматически публикуется в
-[GitHub Wiki](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/wiki)
-workflow-ом [`.github/workflows/wiki.yml`](.github/workflows/wiki.yml) при
-пуше в `master` (и вручную через `workflow_dispatch`).
-
-- Источник истины — `docs/*.md`; страницы вики генерируются, не редактируйте
-  их вручную.
-- `Home.md` и `_Sidebar.md` собираются автоматически.
-- Ссылки между документами превращаются в ссылки вики, ссылки на файлы
-  репозитория — в абсолютные GitHub URL.
-- Удалённые из `docs/` страницы удаляются из вики; страницы, созданные
-  вручную, не трогаются.
-- Нужно один раз включить **Settings → Actions → General → Workflow
-  permissions → Read and write permissions**, иначе `GITHUB_TOKEN` не сможет
-  запушить вики. Первую страницу вики GitHub создаёт только через веб-интерфейс
-  (она уже создана).
-
-Локальная проверка:
-
-```bash
-git clone https://github.com/WorldOfPets/freeProxyOpenAiCompatibility.wiki.git /tmp/wiki
-python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
-  --repo-url https://github.com/WorldOfPets/freeProxyOpenAiCompatibility
-```
-
-## ECC (skills / agents / plugins)
-
-Проект использует подход и материалы
-[affaan-m/ECC](https://github.com/affaan-m/ecc) (MIT):
-
-- В `.opencode/skills/` лежат адаптированные ECC-навыки:
-  `fastapi-patterns`, `python-patterns`, `api-design`, `security-review`,
-  `error-handling`, `verification-loop`.
-- В `.opencode/agents/` лежат read-only субагенты ECC:
-  `fastapi-reviewer`, `python-reviewer`, `security-reviewer`. Их frontmatter
-  переведён на формат OpenCode V2, модель наследуется от родителя, edit/shell
-  ограничены.
-- `AGENTS.md` содержит проектные правила для агентов.
-- Полный ECC OpenCode plugin не вендорится: он тянет Node/TypeScript runtime и
-  hooks, которые не нужны Python-сервису. Если нужен полный ECC, установите его
-  по инструкции upstream-репозитория и не дублируйте skills.
-
-Атрибуция и лицензия: [.opencode/README.md](.opencode/README.md),
-`.opencode/ECC-LICENSE`.
+Окружение, структура проекта, тесты, инварианты streaming/лимитов, правила PR,
+оригинальные проекты, GitHub Wiki и ECC: [CONTRIBUTING.md](CONTRIBUTING.md).
+Об уязвимостях сообщайте приватно по [SECURITY.md](SECURITY.md), а не через
+публичные issues.
 
 ## Ограничения и безопасность
 
 - Это неофициальный инструмент. Использование веб-чатов через прокси может
-  нарушать ToS провайдеров; аккаунты могут получить ограничения. Решение для
-  локальных экспериментов, а не для production.
-- Upstream'ы должны быть авторизованы вручную; шлюз не открывает браузер и по
-  умолчанию не обходит captcha. Единственное исключение — legacy GLM solver,
-  включаемый явно через `FP_GLM_CAPTCHA_SOLVER=1` (неподдерживаемо). Для
-  просроченной сессии/captcha используйте `freeproxy-verify`: он открывает
-  профиль только после вашего подтверждения.
-- GLM, Qwen, DeepSeek, GigaChat и YandexGPT могут менять внутренние API,
-  лимиты и названия моделей. При поломке сначала проверяйте upstream, затем
-  `scripts/check_upstreams.py`.
-- GigaChat — официальный платный API: нужны `GIGA_*` креденшелы и российский
-  CA bundle; квоты и биллинг определяет аккаунт GigaChat.
-- YandexGPT — официальный платный API: включённый провайдер требует
-  `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`; квоты и биллинг определяет аккаунт
-  Yandex Cloud.
-- Не публикуйте upstream-порты в интернет. Держите их на loopback.
-- Всегда задавайте `FP_API_KEYS`, если шлюз доступен не только с localhost.
+  нарушать ToS провайдеров; аккаунты могут получить ограничения. Только для
+  локальных экспериментов, не для production.
+- Upstream'ы авторизуются вручную; шлюз не открывает браузер и по умолчанию не
+  обходит captcha. Исключение — legacy GLM solver `FP_GLM_CAPTCHA_SOLVER=1`
+  (неподдерживаемо).
+- GLM, Qwen, DeepSeek, GigaChat и YandexGPT могут менять API, лимиты и названия
+  моделей. При поломке проверяйте upstream и `scripts/check_upstreams.py`.
+- GigaChat — официальный платный API: нужны `GIGA_*` и российский CA bundle;
+  квоты и биллинг определяет аккаунт.
+- YandexGPT — официальный платный API: нужны `YANDEX_API_KEY` и
+  `YANDEX_FOLDER_ID`; квоты и биллинг определяет аккаунт Yandex Cloud.
+- Не публикуйте порты в интернет, держите их на loopback. Всегда задавайте
+  `FP_API_KEYS`, если шлюз доступен не только с localhost;
   `FP_ALLOW_ANONYMOUS` действует только при пустом списке ключей.
-- За reverse proxy задавайте `FP_ADMIN_API_KEY`: без него админка разрешена
-  только для прямого loopback-запроса с loopback `Host`; запросы с
-  `X-Forwarded-For` блокируются, а POST дополнительно требует
-  `X-FreeProxy-Admin: true` (защита от CSRF).
-- Для TLS-прокси перед `/ui` задайте `FP_ADMIN_API_KEY` и, если прокси не на
-  loopback-peer, `FP_TRUST_PROXY_HEADERS=true`. Включайте флаг только если
-  прокси сам удаляет клиентские `X-Forwarded-Proto`/`X-Forwarded-For`/
-  `X-Real-IP`; иначе scheme/Origin и throttle можно подделать.
+- За reverse proxy задавайте `FP_ADMIN_API_KEY` и не доверяйте
+  `X-Forwarded-For` без очистки на прокси. `FP_TRUST_PROXY_HEADERS` включайте
+  только для доверенного прокси.
 - Не логируйте `.env`, `secrets/tokens.json`, `deepseek-auth.json`, `session/`,
-  `tokens.sqlite` и browser-профили. `secrets/` исключён через `.gitignore`.
-- `X-Forwarded-For` не используется для идентификации API-клиента: `freeproxy` и
-  Docker-образ запускают uvicorn с `--no-proxy-headers`. За reverse proxy
-  анонимный режим будет считать всех одним клиентом. Используйте API-ключи.
-  Если запускаете uvicorn вручную и доверяете прокси, включайте proxy headers
-  явно и ограничивайте `--forwarded-allow-ips`. Для UI/admin throttle и
-  `X-Forwarded-Proto` есть отдельный opt-in `FP_TRUST_PROXY_HEADERS` (только с
-  admin key и только для доверенного прокси).
+  `tokens.sqlite` и browser-профили; `secrets/` исключён через `.gitignore`.
+
+Полные правила развёртывания и защиты: [SECURITY.md](SECURITY.md).
 
 ## Документация
 
+- [docs/installation.md](docs/installation.md) — установка, `freeproxy-init/up/help`, portable, ручной запуск.
+- [docs/portable.md](docs/portable.md) — portable-архивы Windows/Linux, systemd, проверка на чистой VM.
+- [docs/configuration.md](docs/configuration.md) — переменные окружения и `config/providers.json`.
+- [docs/glossary.md](docs/glossary.md) — единые термины: шлюз, провайдер, алиас, апстрим.
 - [docs/auth.md](docs/auth.md) — вход в браузере, захват токенов/cookies и экспорт.
 - [docs/verification.md](docs/verification.md) — human-in-the-loop captcha/WAF/auth.
 - [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
+- [docs/opencode-demo-desktop.md](docs/opencode-demo-desktop.md) — демо OpenCode без входа и ключа.
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
 - [docs/providers.md](docs/providers.md) — запуск и настройка провайдеров.
-- [docs/providers/arena-research.md](docs/providers/arena-research.md) — исследование и оценка риска Arena.ai: upstream `not planned`, в этом форке — experimental opt-in.
-- [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena в этом форке.
+- [docs/research/arena-research.md](docs/research/arena-research.md) — исследование и оценка риска Arena.ai.
+- [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena.
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
 - [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md) — YandexGPT: ключ/folder ID, model URI, `max_completion_tokens`, tools, лимиты.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
@@ -1383,6 +678,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 - [docs/ui.md](docs/ui.md) — локальный `/ui`: доступ, сессии/CSRF/CSP, API, SSE, логи.
 - [docs/architecture.md](docs/architecture.md) — устройство и поток запроса.
 - [docs/egress-proxy.md](docs/egress-proxy.md) — opt-in egress-прокси пул: HTTP/browser флаги, режимы, матрица провайдеров, безопасность и диагностика.
+- [docs/egress-proxy.md](docs/egress-proxy.md) — opt-in egress-прокси пул.
 - [docs/troubleshooting.md](docs/troubleshooting.md) — диагностика.
 
 ## Лицензия

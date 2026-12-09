@@ -130,6 +130,19 @@ class PayloadTooLarge(ProxyError):
         )
 
 
+class TooManyChunks(ProxyError):
+    """Body-limit failure for chunked requests with too many fragments."""
+
+    def __init__(self, limit: int = 10_000) -> None:
+        super().__init__(
+            f"Request body uses more than {limit} chunks",
+            status_code=413,
+            code="request_too_many_chunks",
+            error_type="invalid_request_error",
+            hint=PAYLOAD_TOO_LARGE_HINT,
+        )
+
+
 class ModelNotFound(ProxyError):
     def __init__(self, model: str) -> None:
         super().__init__(
