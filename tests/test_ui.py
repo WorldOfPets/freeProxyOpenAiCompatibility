@@ -232,6 +232,59 @@ async def test_loopback_mode_bootstraps_without_key_and_rejects_forwarding() -> 
 
 
 @pytest.mark.asyncio
+async def test_keyless_ui_and_admin_are_closed_without_local_ui() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(admin_api_key="", local_ui=False)
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        ui_page = await client.get("/ui")
+        assert ui_page.status_code == 403
+        assert "ui_forbidden" in ui_page.text
+
+        static = await client.get("/ui/static/app.css")
+        assert static.status_code == 403
+
+        denied = await client.get("/admin/status")
+        assert denied.status_code == 403
+        # Even the header that unlocks local mutations in local mode is refused.
+        denied_mutation = await client.get("/admin/status", headers={"X-FreeProxy-Admin": "true"})
+        assert denied_mutation.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_key_mode_still_requires_credentials_from_loopback() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        denied = await client.get("/admin/status")
+        assert denied.status_code == 403
+        wrong = await client.get("/admin/status", headers={"X-Admin-Key": "wrong-key"})
+        assert wrong.status_code == 403
+
+        # The login page must stay reachable so the key can actually be entered,
+        # but a pre-auth session must not be treated as authenticated.
+        login = await client.get("/ui")
+        assert login.status_code == 200
+        assert 'action="/ui/login"' in login.text
+        session = (await client.get("/ui/api/session")).json()
+        assert session["authenticated"] is False
+        assert session["admin_key_required"] is True
+        assert (await client.get("/ui/api/overview")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_local_ui_does_not_bypass_a_configured_admin_key() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(local_ui=True), make_config(), handler) as (_app, client):
+        assert (await client.get("/ui")).status_code == 200
+        assert (await client.get("/admin/status")).status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_csrf_origin_and_fetch_site_protection() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
@@ -1045,7 +1098,9 @@ async def test_logs_api_filters_and_after() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+    async with gateway(
+        make_settings(admin_api_key="", log_level="ERROR"), make_config(), handler
+    ) as (app, client):
         await _loopback_csrf(client)
         buffer = app.state.log_buffer
         assert buffer is not None

@@ -452,7 +452,17 @@ def _bind_findings(raw: dict[str, str]) -> tuple[str, int, bool, list[Finding]]:
     valid = True
 
     raw_host = env_value(raw, "FP_HOST")
-    if raw_host is not None and raw_host.strip():
+    if raw_host is not None and not raw_host.strip():
+        valid = False
+        findings.append(
+            Finding(
+                ERROR,
+                "env",
+                "FP_HOST is empty or whitespace, which uvicorn treats as all interfaces.",
+                "Set FP_HOST=127.0.0.1 (the default) or another explicit address.",
+            )
+        )
+    elif raw_host is not None:
         cleaned_host, host_error = _clean_host(raw_host)
         if cleaned_host is None:
             valid = False
@@ -681,25 +691,38 @@ def _client_auth_findings(
         )
 
     admin_key = (env_value(raw, "FP_ADMIN_API_KEY") or "").strip()
+    local_ui = env_flag(raw, "FP_LOCAL_UI")
     if not admin_key:
-        findings.append(
-            Finding(
-                WARN,
-                "client-auth",
-                "FP_ADMIN_API_KEY is not set; /admin/* is available from loopback only.",
-                "Set a separate FP_ADMIN_API_KEY (at least 16 chars) to protect admin routes.",
+        if local_ui:
+            findings.append(
+                Finding(
+                    WARN,
+                    "client-auth",
+                    "FP_ADMIN_API_KEY is not set but FP_LOCAL_UI is enabled; "
+                    "/ui and /admin/* are open to loopback callers.",
+                    "Use this only on a trusted single-user machine: a same-host "
+                    "reverse proxy is not detected and can bypass the loopback "
+                    "check. Set FP_ADMIN_API_KEY for a shared or proxied host.",
+                )
             )
-        )
+        else:
+            findings.append(
+                Finding(
+                    WARN,
+                    "client-auth",
+                    "FP_ADMIN_API_KEY is not set; /ui and /admin/* are disabled.",
+                    "Set a separate FP_ADMIN_API_KEY (at least 16 chars), or enable "
+                    "FP_LOCAL_UI=true for a keyless loopback-only UI.",
+                )
+            )
     elif is_placeholder_key(admin_key):
         findings.append(
             Finding(
                 ERROR,
                 "client-auth",
                 "FP_ADMIN_API_KEY is a public placeholder; the gateway will refuse to start.",
-                "Clear the placeholder in .env and restart freeproxy; "
-                "`uv run freeproxy-up --force-env` clears it (with a backup), "
-                "or `uv run freeproxy-up --local-ui` clears an existing key for a "
-                "loopback-only UI.",
+                "Replace it with a generated random key and restart freeproxy; "
+                "run `uv run freeproxy-up --force-env` to replace it automatically.",
                 repairable=True,
             )
         )

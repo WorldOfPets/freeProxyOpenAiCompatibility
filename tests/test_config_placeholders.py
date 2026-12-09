@@ -266,3 +266,27 @@ def test_check_reports_placeholder_and_force_env_hint(
     assert "public placeholder" in output
     assert "freeproxy-up --force-env" in output
     assert PLACEHOLDER not in output
+
+
+def test_local_ui_defaults_off() -> None:
+    settings = Settings(_env_file=None, api_keys=REAL_KEY)
+    assert settings.local_ui is False
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("0", False), ("false", False), ("no", False), ("1", True), ("true", True)],
+)
+def test_local_ui_reads_the_process_environment(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
+) -> None:
+    monkeypatch.setenv("FP_LOCAL_UI", value)
+    settings = Settings(_env_file=None, api_keys=REAL_KEY)
+    assert settings.local_ui is expected
+
+
+@pytest.mark.parametrize("value", ["", "   ", b"", b"   "])
+def test_blank_host_including_bytes_is_rejected(value: object) -> None:
+    with pytest.raises(ValidationError) as excinfo:
+        Settings(_env_file=None, api_keys=REAL_KEY, host=value)
+    assert "FP_HOST must not be empty or whitespace" in str(excinfo.value)

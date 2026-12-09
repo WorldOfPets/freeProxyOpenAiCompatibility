@@ -190,6 +190,12 @@ def create_app(
             "use a TLS reverse proxy",
             settings.host,
         )
+    if settings.local_ui and not settings.admin_key:
+        logger.warning(
+            "FP_LOCAL_UI is enabled without FP_ADMIN_API_KEY: /ui and /admin/* are "
+            "open to loopback callers. A same-host reverse proxy is NOT detected, "
+            "so keep FP_ADMIN_API_KEY on a shared or proxied host."
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

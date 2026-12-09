@@ -68,20 +68,22 @@ as a documentation nit.
 - Do not expose upstream ports to the internet. Keep them on loopback.
 - Always set `FP_API_KEYS` when the gateway is reachable beyond localhost.
   `FP_ALLOW_ANONYMOUS` works only when the key list is empty.
-- Behind a reverse proxy, set `FP_ADMIN_API_KEY`: without it the admin UI is
-  allowed only for a direct loopback request with a loopback `Host`; requests
-  with `X-Forwarded-For` are blocked, and POST additionally requires
+- Behind a reverse proxy, set `FP_ADMIN_API_KEY`: without it `/ui` and
+  `/admin/*` stay closed. Only an explicit `FP_LOCAL_UI=1` opens them, and then
+  only for a direct loopback request with a loopback `Host`; requests with
+  `X-Forwarded-For` are blocked, and POST additionally requires
   `X-FreeProxy-Admin: true` (CSRF protection).
-- For a local-only setup, leave `FP_ADMIN_API_KEY` empty: the UI opens on
-  `127.0.0.1` without a key while `/admin/*` stays loopback-only and keeps
-  rejecting forwarding headers. Keep the key as the network boundary; do not
-  add a loopback bypass, because a same-host reverse proxy can rewrite `Host`
-  and hide the real peer. To clear a key you no longer want, run
-  `uv run freeproxy-up --local-ui`; it backs up `.env` first, refuses when a key
-  is exported in the process environment, and refuses without `--force` when
-  either `FP_HOST` or the `--base-url` host is not loopback or
-  `FP_TRUST_PROXY_HEADERS=true`. Clearing the key on a proxied or non-loopback
-  host is unsafe; restart the gateway to apply the change.
+- Default installs generate an admin key: `/ui` and `/admin/*` require it. For a
+  single-user loopback-only setup, `uv run freeproxy-up --local-ui` clears
+  `FP_ADMIN_API_KEY` in `.env` (with a backup) and writes `FP_LOCAL_UI=1`. The UI
+  then opens on `127.0.0.1` without a key and `/admin/*` remains loopback-only
+  with forwarding headers rejected. Keyless mode is never the default: a
+  same-host reverse proxy is not detected and can rewrite `Host` to loopback and
+  hide the real peer, so any shared or proxied host must keep an admin key. The
+  command refuses when a key is exported in the process environment, and refuses
+  without `--force` when either `FP_HOST` (in `.env` or the process environment)
+  or the `--base-url` host is not loopback, or `FP_TRUST_PROXY_HEADERS=true`.
+  Restart the gateway to apply the change.
 - For a TLS proxy in front of `/ui`, set `FP_ADMIN_API_KEY` and, if the proxy is
   not a loopback peer, `FP_TRUST_PROXY_HEADERS=true`. Enable the flag only when
   the proxy removes client `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP`;

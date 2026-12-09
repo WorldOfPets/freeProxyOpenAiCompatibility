@@ -257,8 +257,9 @@ fallback, и ошибка GLM может быть не видна клиенту
 ## Admin API
 
 Все endpoints защищены `require_admin`; при заданном `FP_ADMIN_API_KEY`
-нужен `X-Admin-Key` (или Bearer), иначе только loopback + для POST
-`X-FreeProxy-Admin: true`.
+нужен `X-Admin-Key` (или Bearer). Без ключа они отвечают `403`, пока не
+включён `FP_LOCAL_UI=1`; в этом режиме доступен только loopback и для POST
+нужен `X-FreeProxy-Admin: true`.
 
 | Метод | Путь | Назначение |
 |---|---|---|
@@ -388,7 +389,8 @@ Audit пишется в общий structured log через logger `freeproxy.a
   раньше. Увеличьте таймаут клиента или используйте `async`.
 - **Один процесс.** Сессии и single-flight живут в памяти. Несколько
   uvicorn-воркеров увидят разные сессии и смогут открыть два профиля.
-- **Reverse proxy.** Убедитесь, что `FP_ADMIN_API_KEY` задан, а прокси не
+- **Reverse proxy.** Убедитесь, что `FP_ADMIN_API_KEY` задан (без него UI и
+  `/admin/*` закрыты, а `FP_LOCAL_UI` на прокси небезопасен), а прокси не
   режет `X-FreeProxy-Verification*`.
 - **Перезапуск.** Незавершённые сессии теряются; клиент повторит запрос и
   получит новую сессию.

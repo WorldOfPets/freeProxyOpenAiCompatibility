@@ -1,10 +1,9 @@
 """Stage 2: подготовка конфигурации (`.env`).
 
 Never reinvents key handling: ``ensure_env`` from :mod:`freeproxy.up` already
-creates ``.env`` from ``.env.example`` (or a safe fallback), generates a strong
-random client key with :mod:`secrets` (the admin key stays empty unless a valid
-one exists), writes the file atomically with mode ``0600`` and backs up any
-existing ``.env`` before overwriting.
+creates ``.env`` from ``.env.example`` (or a safe fallback), generates strong
+random client/admin keys with :mod:`secrets`, writes the file atomically with
+mode ``0600`` and backs up any existing ``.env`` before overwriting.
 
 This module only adds the wizard-friendly inspection helpers: whether ``.env``
 exists, whether it holds a real (non-placeholder) client key, and a redacted

@@ -298,7 +298,25 @@ def test_placeholder_key_with_remote_bind_mentions_exposure(tmp_path: Path) -> N
     assert "beyond loopback" in errors[0].message
 
 
-def test_placeholder_admin_key_is_error_and_hint_says_cleared(tmp_path: Path) -> None:
+def test_blank_fp_host_is_an_env_error(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_HOST": ""})
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "env"
+        and "FP_HOST is empty or whitespace" in item.message
+    ]
+    assert errors
+    assert "uvicorn treats as all interfaces" in errors[0].message
+    assert not any(
+        item.level == OK and item.check == "env" and "Gateway bind" in item.message
+        for item in findings
+    )
+
+
+def test_placeholder_admin_key_is_error_and_hint_says_regenerated(tmp_path: Path) -> None:
     _setup(tmp_path, admin_key="replace-with-a-long-random-admin-key-0123456789")
     findings = _run(tmp_path)
     errors = [
@@ -310,8 +328,33 @@ def test_placeholder_admin_key_is_error_and_hint_says_cleared(tmp_path: Path) ->
     ]
     assert errors
     hint = errors[0].hint or ""
-    assert "clears it" in hint
-    assert "generate" not in hint.lower()
+    assert "generated random key" in hint
+    assert "--force-env" in hint
+
+
+def test_missing_admin_key_mentions_local_ui_opt_in(tmp_path: Path) -> None:
+    _setup(tmp_path, admin_key="")
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "client-auth"
+        and "FP_ADMIN_API_KEY is not set" in item.message
+    ]
+    assert warnings
+    assert "disabled" in warnings[0].message
+    assert "FP_LOCAL_UI=true" in (warnings[0].hint or "")
+
+
+def test_local_ui_without_admin_key_is_a_warning(tmp_path: Path) -> None:
+    _setup(tmp_path, admin_key="", extra={"FP_LOCAL_UI": "true"})
+    findings = _run(tmp_path)
+    warnings = [
+        item for item in findings if item.level == WARN and "FP_LOCAL_UI is enabled" in item.message
+    ]
+    assert warnings
+    assert "same-host reverse proxy" in (warnings[0].hint or "")
 
 
 def test_short_admin_key_is_error_with_clear_hint(tmp_path: Path) -> None:

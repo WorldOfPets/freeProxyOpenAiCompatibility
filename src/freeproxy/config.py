@@ -706,6 +706,10 @@ class Settings(BaseSettings):
     allow_anonymous: bool = False
     admin_api_key: SecretStr = SecretStr("")
     trust_proxy_headers: bool = False
+    # Opt-in keyless loopback mode for /ui and /admin/*. Off by default: without
+    # an admin key both surfaces stay closed, because a same-host reverse proxy
+    # can present loopback peer/Host and bypass the loopback checks.
+    local_ui: bool = False
 
     providers_file: Path = Path("config/providers.json")
     auth_store_path: Path = Field(
@@ -940,6 +944,32 @@ class Settings(BaseSettings):
                 "GIGA_TIMEOUT_SECONDS must not be blank; set a number of seconds "
                 "or remove the variable"
             )
+        return value
+
+    @field_validator("host", mode="before")
+    @classmethod
+    def _validate_host(cls, value: object) -> object:
+        """Reject a blank bind host.
+
+        pydantic would accept ``""`` and uvicorn treats an empty host as "bind
+        every interface", which silently defeats every loopback check. A
+        process-environment ``FP_HOST=""`` also wins over ``.env``, so validate
+        the final value here rather than in one CLI path.
+        """
+        if value is None:
+            return value
+        if isinstance(value, (bytes, bytearray)):
+            # Decode before the blank check: pydantic would otherwise coerce
+            # b"" to "" and bind every interface.
+            value = bytes(value).decode("utf-8", "replace")
+        if isinstance(value, str):
+            host = value.strip()
+            if not host:
+                raise ValueError(
+                    "FP_HOST must not be empty or whitespace; use 127.0.0.1 for a "
+                    "loopback-only instance"
+                )
+            return host
         return value
 
     @field_validator("proxy_health_url")
