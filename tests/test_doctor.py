@@ -298,6 +298,34 @@ def test_placeholder_key_with_remote_bind_mentions_exposure(tmp_path: Path) -> N
     assert "beyond loopback" in errors[0].message
 
 
+def test_placeholder_admin_key_is_error_and_hint_says_cleared(tmp_path: Path) -> None:
+    _setup(tmp_path, admin_key="replace-with-a-long-random-admin-key-0123456789")
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "client-auth"
+        and "FP_ADMIN_API_KEY" in item.message
+    ]
+    assert errors
+    hint = errors[0].hint or ""
+    assert "clears it" in hint
+    assert "generate" not in hint.lower()
+
+
+def test_short_admin_key_is_error_with_clear_hint(tmp_path: Path) -> None:
+    _setup(tmp_path, admin_key="short-key")
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and "shorter than 16 characters" in item.message
+    ]
+    assert errors
+    assert "--local-ui" in (errors[0].hint or "")
+
+
 def test_placeholder_key_with_anonymous_is_error(tmp_path: Path) -> None:
     _setup(
         tmp_path,

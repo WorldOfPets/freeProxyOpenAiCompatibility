@@ -106,6 +106,42 @@ async def test_admin_key_mode_requires_login_and_does_not_echo_key() -> None:
 
 
 @pytest.mark.asyncio
+async def test_login_page_hints_how_to_open_localhost_without_admin_key() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+
+        assert page.status_code == 200
+        assert 'action="/ui/login"' in page.text
+        assert "Ключ администратора" in page.text
+        assert "FP_ADMIN_API_KEY" in page.text
+        assert "uv run freeproxy-up --local-ui" in page.text
+        assert "127.0.0.1" in page.text
+        assert "окружении процесса" in page.text
+        assert "reverse proxy" in page.text
+        assert "перезапустите gateway" in page.text
+        # A hint only: no loopback bypass button, form or query flag.
+        assert "local=1" not in page.text
+        assert 'name="local"' not in page.text
+
+
+@pytest.mark.asyncio
+async def test_loopback_ui_has_no_login_hint_or_bypass() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+
+        assert page.status_code == 200
+        assert "uv run freeproxy-up --local-ui" not in page.text
+        assert "local=1" not in page.text
+        assert 'name="local"' not in page.text
+
+
+@pytest.mark.asyncio
 async def test_login_rotates_session_and_old_cookie_is_dead() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")

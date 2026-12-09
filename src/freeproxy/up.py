@@ -3,7 +3,9 @@
 ``freeproxy-up`` is the "just make it work" entry point. Every step is
 idempotent and safe to re-run:
 
-1. create ``.env`` (0600) with a generated client/admin key when it is missing;
+1. create ``.env`` (0600) with a generated client key when it is missing; the
+   admin key stays empty unless a valid one already exists, so the local UI
+   opens without a key while ``/admin`` keeps its network boundary;
 2. run the read-only doctor and stop on blocking ERROR findings;
 3. install the GigaChat CA bundle when credentials are set but the bundle is
    missing or unloadable (never silently: ``--yes`` is required when the
@@ -53,6 +55,7 @@ from .config import (
     ConfigurationError,
     env_flag,
     env_value,
+    is_loopback_host,
     is_placeholder_key,
     load_proxy_config,
     parse_env_bool,
@@ -285,16 +288,28 @@ def _first_client_key(values: Mapping[str, str]) -> str:
     return ""
 
 
+def _valid_admin_key(values: Mapping[str, str]) -> str:
+    """Existing admin key worth keeping, or ``""``.
+
+    Placeholders and values shorter than the ``Settings`` minimum are not
+    useful: keeping them would only make the gateway refuse to start.
+    """
+    admin_key = (env_value(values, "FP_ADMIN_API_KEY") or "").strip()
+    if not admin_key or is_placeholder_key(admin_key) or len(admin_key) < 16:
+        return ""
+    return admin_key
+
+
 def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> EnvPlan:
     """Replace a missing or public (placeholder) key in an existing ``.env``.
 
     A copied ``.env.example`` keeps a public placeholder that every reader of
-    the repository knows. Treat it as absent: generate a fresh client key (and a
-    fresh admin key when that one is a placeholder too), back up the file and
-    write it atomically with mode 0600. Real keys are never touched. An existing
-    explicit ``FP_ALLOW_ANONYMOUS=true`` with an empty key stays keyless.
-    Names are matched case-insensitively, like ``Settings``; repaired lines keep
-    the spelling already used by the file.
+    the repository knows. Treat it as absent: generate a fresh client key and
+    clear a public admin placeholder to empty (never generate a new admin key),
+    back up the file and write it atomically with mode 0600. Real keys are never
+    touched. An existing explicit ``FP_ALLOW_ANONYMOUS=true`` with an empty key
+    stays keyless. Names are matched case-insensitively, like ``Settings``;
+    repaired lines keep the spelling already used by the file.
     """
     raw_keys = _key_list(env_value(values, "FP_API_KEYS") or "")
     usable = [key for key in raw_keys if not is_placeholder_key(key)]
@@ -317,7 +332,7 @@ def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> En
             # Drop public placeholders from a mixed list; keep the real keys.
             updates["FP_API_KEYS"] = ",".join(usable)
     if admin_is_placeholder:
-        updates["FP_ADMIN_API_KEY"] = secrets.token_urlsafe(32)
+        updates["FP_ADMIN_API_KEY"] = ""
 
     if not updates:
         return EnvPlan(path=path, action="existing", values=values, client_key=client_key)
@@ -359,6 +374,96 @@ def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> En
         ) from None
     print(f"Replaced a missing or public (placeholder) key in {path}; backup: {backup}.")
     return EnvPlan(path=path, action="repaired", values=values_after, client_key=client_key)
+
+
+def _local_ui_precheck(cwd: Path, *, force: bool) -> None:
+    """Refuse to clear admin auth where it is still the network boundary.
+
+    ``--local-ui`` is only safe on a gateway that binds to loopback and does
+    not trust proxy headers. A process-environment admin key also wins over
+    ``.env``, so clearing the file would not actually remove the login prompt.
+    Both checks run before ``ensure_env`` writes anything.
+    """
+    process_env = dict(os.environ)
+    process_admin = (env_value(process_env, "FP_ADMIN_API_KEY") or "").strip()
+    if process_admin:
+        raise UpError(
+            "FP_ADMIN_API_KEY is set in the process environment; --local-ui only "
+            "clears .env, so the gateway would still ask for the key.",
+            "Unset FP_ADMIN_API_KEY in the shell (or set it to an empty value), "
+            "then re-run. A non-empty process value overrides .env.",
+        )
+
+    raw = {**_read_dotenv(cwd / ".env"), **process_env}
+    host = (env_value(raw, "FP_HOST") or "").strip() or DEFAULT_HOST
+    trust_proxy = env_flag(raw, "FP_TRUST_PROXY_HEADERS")
+    if is_loopback_host(host) and not trust_proxy:
+        return
+
+    reason = (
+        "FP_TRUST_PROXY_HEADERS=true is set"
+        if trust_proxy
+        else f"FP_HOST={host} is not a loopback address"
+    )
+    message = (
+        f"--local-ui would clear admin auth while the gateway can serve beyond "
+        f"localhost ({reason})."
+    )
+    hint = (
+        "A same-host reverse proxy can rewrite Host to loopback and reach "
+        "/admin without a key. Keep FP_ADMIN_API_KEY on a proxied or "
+        "non-loopback host; re-run with `--force` only if you accept that risk."
+    )
+    if not force:
+        raise UpError(message, hint)
+    print(f"WARNING: {message}")
+    print(f"  {hint}")
+
+
+def _clear_admin_key(path: Path, *, dry_run: bool) -> str:
+    """Set ``FP_ADMIN_API_KEY`` to empty in an existing ``.env``.
+
+    Used only by ``--local-ui``: an explicit opt-in to open the loopback-only
+    UI without an admin key. Everything else in the file is preserved, and a
+    backup is written before the change. Returns ``cleared``, ``would-clear``,
+    ``absent`` (no file) or ``unchanged`` (already empty).
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "absent"
+    except (OSError, UnicodeError) as exc:
+        raise UpError(
+            f"cannot read {path} ({type(exc).__name__}).",
+            "Fix or restore .env, then re-run.",
+        ) from None
+    # dotenv parsing treats FP_ADMIN_API_KEY="" as an empty value, so a quoted
+    # empty key does not trigger a pointless backup and rewrite.
+    current = (env_value(_read_dotenv(path), "FP_ADMIN_API_KEY") or "").strip()
+    if not current:
+        return "unchanged"
+    updated = _set_last_env_value(text, "FP_ADMIN_API_KEY", "")
+    if dry_run:
+        return "would-clear"
+    backup = _backup_path(path)
+    try:
+        # The backup still contains the admin key: use the same 0600 writer.
+        _write_private(backup, text)
+    except OSError as exc:
+        raise UpError(
+            f"cannot back up {path} to {backup} "
+            f"({exc.strerror or type(exc).__name__}); refusing to modify it.",
+            "Check the directory permissions and free space, then re-run.",
+        ) from None
+    try:
+        _write_private(path, updated)
+    except OSError as exc:
+        raise UpError(
+            f"cannot write {path} ({exc.strerror or type(exc).__name__}).",
+            "Check the directory permissions.",
+        ) from None
+    print(f"Cleared FP_ADMIN_API_KEY in {path}; backup: {backup}.")
+    return "cleared"
 
 
 def ensure_env(
@@ -408,7 +513,10 @@ def ensure_env(
         previous = {}
 
     client_key = secrets.token_urlsafe(32)
-    admin_key = secrets.token_urlsafe(32)
+    # Never invent an admin key: the local UI must not ask for a secret the
+    # user did not choose. Keep a valid existing one, clear anything else.
+    previous_admin = (env_value(previous, "FP_ADMIN_API_KEY") or "").strip()
+    admin_key = _valid_admin_key(previous)
     host = (env_value(previous, "FP_HOST") or "").strip() or DEFAULT_HOST
     port_value = port if port is not None else int(env_value(previous, "FP_PORT") or DEFAULT_PORT)
     updates = {
@@ -466,6 +574,11 @@ def ensure_env(
             f"cannot write {path} ({exc.strerror or type(exc).__name__}).",
             "Check the directory permissions.",
         ) from None
+    if previous_admin and not admin_key:
+        print(
+            f"Cleared an invalid FP_ADMIN_API_KEY in {path} (placeholder or shorter "
+            "than 16 characters); the local UI can open on loopback without it."
+        )
     return EnvPlan(path=path, action=action, values=values, client_key=client_key)
 
 
@@ -1080,7 +1193,14 @@ def _render_plan(
         "  doctor       would run read-only checks and print findings",
     ]
     if args.force_env:
-        lines.append("  auth         would regenerate keys and set FP_ALLOW_ANONYMOUS=false")
+        lines.append(
+            "  auth         would regenerate the client key and set FP_ALLOW_ANONYMOUS=false"
+        )
+    if args.local_ui:
+        lines.append(
+            "  local UI     would clear FP_ADMIN_API_KEY (loopback only; /admin keeps "
+            "its key when one is set)"
+        )
     if ca_pending:
         lines.append("  CA           would install the GigaChat CA bundle")
     else:
@@ -1106,6 +1226,8 @@ def _render_plan(
 
 def _run(args: argparse.Namespace) -> UpResult:
     cwd = paths.working_dir()
+    if args.local_ui:
+        _local_ui_precheck(cwd, force=args.force)
     env_plan = ensure_env(
         cwd,
         port=args.port,
@@ -1113,6 +1235,15 @@ def _run(args: argparse.Namespace) -> UpResult:
         dry_run=args.dry_run,
     )
     _print_env(env_plan)
+    if args.local_ui:
+        local_ui_action = _clear_admin_key(env_plan.path, dry_run=args.dry_run)
+        if local_ui_action == "would-clear":
+            print(f"Local UI: would clear FP_ADMIN_API_KEY in {env_plan.path}.")
+        if local_ui_action in {"cleared", "would-clear"}:
+            print(
+                "Local UI: loopback only; /admin/* remains key-protected whenever "
+                "FP_ADMIN_API_KEY is set. Restart a running gateway to apply .env changes."
+            )
 
     env_file = _read_dotenv(cwd / ".env")
     process_env = dict(os.environ)
@@ -1363,7 +1494,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force-env",
         action="store_true",
-        help="back up and regenerate an existing .env (new keys)",
+        help=("back up and regenerate an existing .env (new client key; keeps a valid admin key)"),
+    )
+    parser.add_argument(
+        "--local-ui",
+        action="store_true",
+        help=(
+            "clear FP_ADMIN_API_KEY in .env (with a backup) so the loopback UI "
+            "opens without a key; /admin keeps its key when one is set"
+        ),
     )
     opencode_group = parser.add_mutually_exclusive_group()
     opencode_group.add_argument(

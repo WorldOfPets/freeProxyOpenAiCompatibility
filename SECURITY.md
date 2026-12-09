@@ -72,6 +72,16 @@ as a documentation nit.
   allowed only for a direct loopback request with a loopback `Host`; requests
   with `X-Forwarded-For` are blocked, and POST additionally requires
   `X-FreeProxy-Admin: true` (CSRF protection).
+- For a local-only setup, leave `FP_ADMIN_API_KEY` empty: the UI opens on
+  `127.0.0.1` without a key while `/admin/*` stays loopback-only and keeps
+  rejecting forwarding headers. Keep the key as the network boundary; do not
+  add a loopback bypass, because a same-host reverse proxy can rewrite `Host`
+  and hide the real peer. To clear a key you no longer want, run
+  `uv run freeproxy-up --local-ui`; it backs up `.env` first, does not clear a
+  key exported in the process environment, and refuses without `--force` when
+  `FP_HOST` is not loopback or `FP_TRUST_PROXY_HEADERS=true`. Clearing the key
+  on a proxied or non-loopback host is unsafe; restart the gateway to apply the
+  change.
 - For a TLS proxy in front of `/ui`, set `FP_ADMIN_API_KEY` and, if the proxy is
   not a loopback peer, `FP_TRUST_PROXY_HEADERS=true`. Enable the flag only when
   the proxy removes client `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP`;

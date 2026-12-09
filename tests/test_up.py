@@ -196,8 +196,8 @@ def test_creates_env_with_private_mode_and_keys(
         if "=" in line
     )
     assert len(values["FP_API_KEYS"]) >= 32
-    assert len(values["FP_ADMIN_API_KEY"]) >= 32
-    assert values["FP_API_KEYS"] != values["FP_ADMIN_API_KEY"]
+    # A new .env never invents an admin key: the loopback UI opens without one.
+    assert values["FP_ADMIN_API_KEY"] == ""
     assert values["FP_ALLOW_ANONYMOUS"] == "false"
     output = capsys.readouterr().out
     assert "client key stored in .env" in output
@@ -338,7 +338,7 @@ def test_anonymous_env_skips_opencode(
     assert "OpenCode: skipped (anonymous gateway" in capsys.readouterr().out
 
 
-def test_existing_env_with_placeholder_key_is_repaired(tmp_path: Path) -> None:
+def test_existing_env_placeholders_are_repaired_and_admin_is_cleared(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text(
         "FP_HOST=127.0.0.1\n"
@@ -360,11 +360,28 @@ def test_existing_env_with_placeholder_key_is_repaired(tmp_path: Path) -> None:
         if "=" in line
     )
     assert values["FP_API_KEYS"] == plan.client_key
-    assert "replace-with" not in values["FP_ADMIN_API_KEY"]
+    # A public admin placeholder is removed, not replaced with a generated key.
+    assert values["FP_ADMIN_API_KEY"] == ""
+    assert "replace-with" not in env_file.read_text(encoding="utf-8")
     backups = list(tmp_path.glob(".env.bak-*"))
     assert len(backups) == 1
     assert backups[0].read_text(encoding="utf-8") == before
     assert_private_mode(env_file)
+
+
+def test_real_admin_key_is_kept_when_env_is_not_forced(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_API_KEYS={KEY}\nFP_ADMIN_API_KEY={ADMIN_KEY}\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+
+    plan = up.ensure_env(tmp_path)
+
+    assert plan.action == "existing"
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
 
 
 def test_existing_env_empty_key_is_repaired(tmp_path: Path) -> None:
@@ -547,6 +564,44 @@ def test_force_env_backs_up_and_regenerates(
     assert f"FP_API_KEYS={KEY}" not in env_file.read_text(encoding="utf-8")
 
 
+def test_force_env_preserves_a_valid_admin_key(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=127.0.0.1\nFP_API_KEYS={KEY}\nFP_ADMIN_API_KEY={ADMIN_KEY}\n",
+        encoding="utf-8",
+    )
+
+    plan = up.ensure_env(tmp_path, force_env=True)
+
+    assert plan.action == "overwrite"
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_ADMIN_API_KEY"] == ADMIN_KEY
+    assert values["FP_API_KEYS"] != KEY
+    assert plan.client_key == values["FP_API_KEYS"]
+
+
+def test_force_env_clears_a_placeholder_admin_key(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_API_KEYS={KEY}\nFP_ADMIN_API_KEY=replace-with-an-admin-key-0123456789\n",
+        encoding="utf-8",
+    )
+
+    up.ensure_env(tmp_path, force_env=True)
+
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_ADMIN_API_KEY"] == ""
+    assert "replace-with" not in env_file.read_text(encoding="utf-8")
+
+
 def test_force_env_backup_failure_aborts_without_overwrite(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -573,6 +628,277 @@ def test_force_env_backup_failure_aborts_without_overwrite(
     error = capsys.readouterr().err
     assert "cannot back up" in error
     assert "refusing to overwrite" in error
+
+
+def test_local_ui_clears_admin_key_with_backup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    before = env_file.read_text(encoding="utf-8")
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--local-ui", "--no-opencode"])
+
+    assert code == 0
+    content = env_file.read_text(encoding="utf-8")
+    assert "FP_ADMIN_API_KEY=\n" in content
+    assert ADMIN_KEY not in content
+    backups = list(tmp_path.glob(".env.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == before
+    assert_private_mode(backups[0])
+    output = capsys.readouterr().out
+    assert "Cleared FP_ADMIN_API_KEY" in output
+    assert "backup:" in output
+    assert "loopback only" in output
+    assert "/admin/* remains key-protected" in output
+    assert "Restart a running gateway" in output
+
+
+def test_local_ui_with_missing_env_creates_without_admin_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--local-ui", "--no-opencode"])
+
+    assert code == 0
+    values = dict(
+        line.split("=", 1)
+        for line in (tmp_path / ".env").read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_API_KEYS"]
+    assert values["FP_ADMIN_API_KEY"] == ""
+    assert not list(tmp_path.glob(".env.bak-*"))
+    assert "loopback only" not in capsys.readouterr().out
+
+
+def test_local_ui_dry_run_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    before = env_file.read_bytes()
+
+    code = up.main(["--local-ui", "--dry-run"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = capsys.readouterr().out
+    assert "would clear FP_ADMIN_API_KEY" in output
+
+
+def test_existing_admin_key_is_not_removed_without_local_ui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    before = env_file.read_bytes()
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_local_ui_refuses_a_process_environment_admin_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    before = env_file.read_bytes()
+    monkeypatch.setenv("FP_ADMIN_API_KEY", ADMIN_KEY)
+
+    code = up.main(["--local-ui", "--no-opencode"])
+
+    assert code == 1
+    assert "process environment" in capsys.readouterr().err
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_local_ui_refuses_a_non_loopback_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=0.0.0.0\nFP_API_KEYS={KEY}\n"
+        f"FP_ALLOW_ANONYMOUS=false\nFP_ADMIN_API_KEY={ADMIN_KEY}\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+
+    code = up.main(["--local-ui", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "not a loopback address" in error
+    assert "reverse proxy" in error
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_local_ui_refuses_trusted_proxy_headers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=127.0.0.1\nFP_API_KEYS={KEY}\n"
+        f"FP_ALLOW_ANONYMOUS=false\nFP_TRUST_PROXY_HEADERS=true\n"
+        f"FP_ADMIN_API_KEY={ADMIN_KEY}\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+
+    code = up.main(["--local-ui", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "FP_TRUST_PROXY_HEADERS=true" in error
+    assert "reverse proxy" in error
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_local_ui_force_clears_admin_key_on_a_non_loopback_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=0.0.0.0\nFP_PORT=8080\nFP_API_KEYS={KEY}\n"
+        f"FP_ALLOW_ANONYMOUS=false\nFP_ADMIN_API_KEY={ADMIN_KEY}\n",
+        encoding="utf-8",
+    )
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--local-ui", "--force", "--no-opencode"])
+
+    assert code == 0
+    assert "WARNING:" in capsys.readouterr().out
+    content = env_file.read_text(encoding="utf-8")
+    assert "FP_ADMIN_API_KEY=\n" in content
+    assert ADMIN_KEY not in content
+    assert len(list(tmp_path.glob(".env.bak-*"))) == 1
+
+
+def test_force_env_with_local_ui_ends_with_an_empty_admin_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--force-env", "--local-ui", "--no-opencode"])
+
+    assert code == 0
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_API_KEYS"] != KEY
+    assert values["FP_ADMIN_API_KEY"] == ""
+    backups = list(tmp_path.glob(".env.bak-*"))
+    assert len(backups) == 2
+    assert any(ADMIN_KEY in backup.read_text(encoding="utf-8") for backup in backups)
+
+
+def test_force_env_clears_a_short_admin_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_API_KEYS={KEY}\nFP_ADMIN_API_KEY=short-key\n",
+        encoding="utf-8",
+    )
+
+    up.ensure_env(tmp_path, force_env=True)
+
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_ADMIN_API_KEY"] == ""
+    assert "Cleared an invalid FP_ADMIN_API_KEY" in capsys.readouterr().out
+
+
+def test_local_ui_treats_a_quoted_empty_admin_key_as_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra='FP_ADMIN_API_KEY=""\n')
+    before = env_file.read_bytes()
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--local-ui", "--no-opencode"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = capsys.readouterr().out
+    assert "Cleared FP_ADMIN_API_KEY" not in output
+    assert "loopback only" not in output
+
+
+def test_local_ui_backup_failure_aborts_without_clearing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    before = env_file.read_bytes()
+    original = up._write_private
+
+    def fail_backup(path: Path, text: str) -> None:
+        if ".bak-" in path.name:
+            raise OSError(28, "No space left on device")
+        original(path, text)
+
+    monkeypatch.setattr(up, "_write_private", fail_backup)
+
+    code = up.main(["--local-ui", "--no-opencode"])
+
+    assert code == 1
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    error = capsys.readouterr().err
+    assert "cannot back up" in error
+    assert "refusing to modify" in error
 
 
 def test_missing_env_example_uses_fallback_template(tmp_path: Path) -> None:
@@ -637,8 +963,8 @@ def test_secrets_never_appear_in_output(
     for line in content.splitlines():
         if line.startswith(("FP_API_KEYS=", "FP_ADMIN_API_KEY=")):
             value = line.split("=", 1)[1]
-            assert value
-            assert value not in text
+            if value:
+                assert value not in text
 
 
 # ---------------------------------------------------------------------------

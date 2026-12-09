@@ -696,9 +696,21 @@ def _client_auth_findings(
                 ERROR,
                 "client-auth",
                 "FP_ADMIN_API_KEY is a public placeholder; the gateway will refuse to start.",
-                "Replace it with a generated random key and restart freeproxy; "
-                "run `uv run freeproxy-up --force-env` to replace it automatically.",
+                "Clear the placeholder in .env and restart freeproxy; "
+                "`uv run freeproxy-up --force-env` clears it (with a backup), "
+                "or `uv run freeproxy-up --local-ui` clears an existing key for a "
+                "loopback-only UI.",
                 repairable=True,
+            )
+        )
+    elif len(admin_key) < 16:
+        findings.append(
+            Finding(
+                ERROR,
+                "client-auth",
+                "FP_ADMIN_API_KEY is shorter than 16 characters; the gateway will refuse to start.",
+                "Set a longer key, or clear it with "
+                "`uv run freeproxy-up --local-ui` for a loopback-only UI.",
             )
         )
     else:
