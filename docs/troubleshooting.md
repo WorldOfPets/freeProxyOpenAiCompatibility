@@ -586,7 +586,10 @@ uv run freeproxy
 uv run freeproxy-up --force-env
 ```
 
-Команда сохранит backup старого `.env` и сгенерирует новые ключи. Если
+Команда сохранит backup старого `.env` и сгенерирует новый клиентский ключ;
+валидный `FP_ADMIN_API_KEY` сохранится, а placeholder или слишком короткий
+admin key будет очищен (тоже с backup). Уже заданный admin key очищается
+отдельным флагом `--local-ui`. Если
 placeholder экспортирован в process environment (`export FP_API_KEYS=...`),
 сначала удалите или замените переменную: `--force-env` правит только `.env`.
 `--force-env` также выставляет `FP_ALLOW_ANONYMOUS=false`; для анонимного

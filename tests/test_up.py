@@ -757,6 +757,87 @@ def test_local_ui_refuses_a_non_loopback_host(
     assert not list(tmp_path.glob(".env.bak-*"))
 
 
+def test_local_ui_refuses_a_non_loopback_base_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    before = env_file.read_bytes()
+
+    code = up.main(["--local-ui", "--base-url", "http://0.0.0.0:8080", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "--base-url host=0.0.0.0" in error
+    assert "not a loopback address" in error
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_local_ui_refuses_a_private_lan_base_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    before = env_file.read_bytes()
+
+    code = up.main(["--local-ui", "--base-url", "http://192.168.1.10:8080", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "--base-url host=192.168.1.10" in error
+    assert "not a loopback address" in error
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_local_ui_accepts_a_loopback_base_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--local-ui", "--base-url", "http://127.0.0.1:8080", "--no-opencode"])
+
+    assert code == 0
+    content = env_file.read_text(encoding="utf-8")
+    assert "FP_ADMIN_API_KEY=\n" in content
+    assert ADMIN_KEY not in content
+    assert len(list(tmp_path.glob(".env.bak-*"))) == 1
+
+
+@requires_posix
+def test_local_ui_never_reads_a_symlinked_env_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "real.env"
+    target_text = f"FP_HOST=0.0.0.0\nFP_API_KEYS={KEY}\nFP_ADMIN_API_KEY={ADMIN_KEY}\n"
+    target.write_text(target_text, encoding="utf-8")
+    (tmp_path / ".env").symlink_to(target)
+
+    code = up.main(["--local-ui", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "symlink" in error
+    # The precheck must not learn the target's non-loopback host.
+    assert "not a loopback" not in error
+    assert target.read_text(encoding="utf-8") == target_text
+
+
 def test_local_ui_refuses_trusted_proxy_headers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -850,6 +931,36 @@ def test_force_env_clears_a_short_admin_key(
     )
     assert values["FP_ADMIN_API_KEY"] == ""
     assert "Cleared an invalid FP_ADMIN_API_KEY" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("host_lines", "needle"),
+    [
+        ("FP_HOST=0.0.0.0", "FP_HOST=0.0.0.0 is not a loopback address"),
+        (
+            "FP_HOST=127.0.0.1\nFP_TRUST_PROXY_HEADERS=true",
+            "FP_TRUST_PROXY_HEADERS=true is set",
+        ),
+    ],
+)
+def test_force_env_warns_when_clearing_admin_on_a_proxied_host(
+    tmp_path: Path,
+    host_lines: str,
+    needle: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"{host_lines}\nFP_API_KEYS={KEY}\nFP_ADMIN_API_KEY=replace-with-an-admin-key-0123456789\n",
+        encoding="utf-8",
+    )
+
+    up.ensure_env(tmp_path, force_env=True)
+
+    output = capsys.readouterr().out
+    assert "Cleared an invalid FP_ADMIN_API_KEY" in output
+    assert needle in output
+    assert "reverse proxy" in output
 
 
 def test_local_ui_treats_a_quoted_empty_admin_key_as_empty(

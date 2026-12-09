@@ -376,13 +376,23 @@ def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> En
     return EnvPlan(path=path, action="repaired", values=values_after, client_key=client_key)
 
 
-def _local_ui_precheck(cwd: Path, *, force: bool) -> None:
+def _non_local_reason(host: str, trust_proxy: bool, *, source: str = "FP_HOST") -> str | None:
+    """Why this host/proxy combination is not a safe localhost-only gateway."""
+    if trust_proxy:
+        return "FP_TRUST_PROXY_HEADERS=true is set"
+    if not is_loopback_host(host):
+        return f"{source}={host} is not a loopback address"
+    return None
+
+
+def _local_ui_precheck(cwd: Path, *, force: bool, base_url: str | None = None) -> None:
     """Refuse to clear admin auth where it is still the network boundary.
 
     ``--local-ui`` is only safe on a gateway that binds to loopback and does
     not trust proxy headers. A process-environment admin key also wins over
     ``.env``, so clearing the file would not actually remove the login prompt.
-    Both checks run before ``ensure_env`` writes anything.
+    The checks run before ``ensure_env`` writes anything, and a symlinked
+    ``.env`` is never read: ``ensure_env`` refuses it or replaces the link.
     """
     process_env = dict(os.environ)
     process_admin = (env_value(process_env, "FP_ADMIN_API_KEY") or "").strip()
@@ -394,17 +404,19 @@ def _local_ui_precheck(cwd: Path, *, force: bool) -> None:
             "then re-run. A non-empty process value overrides .env.",
         )
 
-    raw = {**_read_dotenv(cwd / ".env"), **process_env}
-    host = (env_value(raw, "FP_HOST") or "").strip() or DEFAULT_HOST
-    trust_proxy = env_flag(raw, "FP_TRUST_PROXY_HEADERS")
-    if is_loopback_host(host) and not trust_proxy:
+    path = cwd / ".env"
+    file_values = {} if path.is_symlink() else _read_dotenv(path)
+    raw = {**file_values, **process_env}
+    if base_url:
+        host = urlsplit(base_url).hostname or ""
+        source = "--base-url host"
+    else:
+        host = (env_value(raw, "FP_HOST") or "").strip() or DEFAULT_HOST
+        source = "FP_HOST"
+    reason = _non_local_reason(host, env_flag(raw, "FP_TRUST_PROXY_HEADERS"), source=source)
+    if reason is None:
         return
 
-    reason = (
-        "FP_TRUST_PROXY_HEADERS=true is set"
-        if trust_proxy
-        else f"FP_HOST={host} is not a loopback address"
-    )
     message = (
         f"--local-ui would clear admin auth while the gateway can serve beyond "
         f"localhost ({reason})."
@@ -575,10 +587,22 @@ def ensure_env(
             "Check the directory permissions.",
         ) from None
     if previous_admin and not admin_key:
-        print(
+        effective = {**previous, **os.environ}
+        reason = _non_local_reason(
+            (env_value(effective, "FP_HOST") or "").strip() or DEFAULT_HOST,
+            env_flag(effective, "FP_TRUST_PROXY_HEADERS"),
+        )
+        message = (
             f"Cleared an invalid FP_ADMIN_API_KEY in {path} (placeholder or shorter "
             "than 16 characters); the local UI can open on loopback without it."
         )
+        if reason:
+            message += (
+                f" WARNING: admin auth was cleared while {reason}; a same-host "
+                "reverse proxy can rewrite Host to loopback and reach /admin "
+                "without a key."
+            )
+        print(message)
     return EnvPlan(path=path, action=action, values=values, client_key=client_key)
 
 
@@ -1227,7 +1251,7 @@ def _render_plan(
 def _run(args: argparse.Namespace) -> UpResult:
     cwd = paths.working_dir()
     if args.local_ui:
-        _local_ui_precheck(cwd, force=args.force)
+        _local_ui_precheck(cwd, force=args.force, base_url=args.base_url)
     env_plan = ensure_env(
         cwd,
         port=args.port,
@@ -1489,7 +1513,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="continue past doctor ERROR findings",
+        help=(
+            "continue past doctor ERROR findings; also allow --local-ui on a "
+            "non-loopback host or with FP_TRUST_PROXY_HEADERS=true (a "
+            "process-environment FP_ADMIN_API_KEY is still refused)"
+        ),
     )
     parser.add_argument(
         "--force-env",
@@ -1501,7 +1529,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "clear FP_ADMIN_API_KEY in .env (with a backup) so the loopback UI "
-            "opens without a key; /admin keeps its key when one is set"
+            "opens without a key; refuses a process-environment FP_ADMIN_API_KEY "
+            "and, without --force, a non-loopback host or trusted proxy headers"
         ),
     )
     opencode_group = parser.add_mutually_exclusive_group()

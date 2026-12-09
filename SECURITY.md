@@ -77,11 +77,11 @@ as a documentation nit.
   rejecting forwarding headers. Keep the key as the network boundary; do not
   add a loopback bypass, because a same-host reverse proxy can rewrite `Host`
   and hide the real peer. To clear a key you no longer want, run
-  `uv run freeproxy-up --local-ui`; it backs up `.env` first, does not clear a
-  key exported in the process environment, and refuses without `--force` when
-  `FP_HOST` is not loopback or `FP_TRUST_PROXY_HEADERS=true`. Clearing the key
-  on a proxied or non-loopback host is unsafe; restart the gateway to apply the
-  change.
+  `uv run freeproxy-up --local-ui`; it backs up `.env` first, refuses when a key
+  is exported in the process environment, and refuses without `--force` when
+  `FP_HOST` or `--base-url` is not loopback or
+  `FP_TRUST_PROXY_HEADERS=true`. Clearing the key on a proxied or non-loopback
+  host is unsafe; restart the gateway to apply the change.
 - For a TLS proxy in front of `/ui`, set `FP_ADMIN_API_KEY` and, if the proxy is
   not a loopback peer, `FP_TRUST_PROXY_HEADERS=true`. Enable the flag only when
   the proxy removes client `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP`;

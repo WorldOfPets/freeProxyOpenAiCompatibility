@@ -144,10 +144,10 @@ captcha_required`/`waf_challenge`/`auth_required`, используйте
 `FP_ADMIN_API_KEY` пуст, локальный UI на `127.0.0.1` открывается без ключа, а
 `/admin/*` остаётся доступен только с loopback. Очистить уже заданный admin key
 в `.env` (с бэкапом) можно через `--local-ui`; изменение применяется после
-перезапуска запущенного gateway. Команда не очищает ключ, заданный в окружении
-процесса, и без `--force` отказывается работать на не-loopback `FP_HOST` или при
-`FP_TRUST_PROXY_HEADERS=true`: за reverse proxy admin key нужно оставить. Для
-удалённого UI и `/admin` задайте его явно. OpenCode по умолчанию не запускается
+перезапуска запущенного gateway. Команда отказывается работать, если ключ задан
+в окружении процесса, и без `--force` — на не-loopback `FP_HOST`/`--base-url` или
+при `FP_TRUST_PROXY_HEADERS=true`: за reverse proxy admin key нужно оставить.
+Для удалённого UI и `/admin` задайте его явно. OpenCode по умолчанию не запускается
 (`--opencode` включает
 его). Полезные флаги: `--dry-run`, `--yes` (без вопроса об установке CA),
 `--no-start`, `--force-env`, `--local-ui`. Для ручного запуска задайте в `.env`
