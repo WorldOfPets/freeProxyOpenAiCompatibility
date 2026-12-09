@@ -32,7 +32,14 @@
 
   function setText(node, text) {
     if (node) {
-      node.textContent = text === undefined || text === null ? "" : String(text);
+      const value = text === undefined || text === null ? "" : String(text);
+      node.textContent = value;
+      if (
+        node.classList.contains("profile-control__status") ||
+        node.classList.contains("gateway-switch__status")
+      ) {
+        node.title = value;
+      }
     }
   }
 

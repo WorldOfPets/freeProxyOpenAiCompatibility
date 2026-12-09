@@ -1847,6 +1847,57 @@ label {
   }
 }
 
+/* Desktop keeps the limits control and the pause switch on one row. Both
+   status slots are fixed one-liners; the title carries the full message. */
+@media (min-width: 721px) {
+  .profile-control__status {
+    flex: 0 0 9em;
+    inline-size: 9em;
+    max-inline-size: 9em;
+    min-block-size: 1.5em;
+    max-block-size: 1.5em;
+  }
+
+  .status-strip__controls {
+    flex-wrap: nowrap;
+  }
+
+  .profile-control {
+    flex: 0 0 auto;
+  }
+
+  /* The hint gives up width first and wraps inside the switch column, so the
+     switch stays beside the limits control instead of starting a new row. */
+  .gateway-switch {
+    flex: 1 1 0;
+    min-inline-size: 0;
+  }
+
+  .gateway-switch__status {
+    flex: 0 0 9em;
+    inline-size: 9em;
+    min-block-size: 1.5em;
+    max-block-size: 1.5em;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+
+/* Keep the pending badge from reserving a full badge row on tablet/mobile. */
+@media (max-width: 1023px) {
+  .profile-control [data-rate-limit-pending-badge] {
+    inline-size: 6px;
+    block-size: 6px;
+    min-inline-size: 0;
+    max-inline-size: 6px;
+    padding: 0;
+    gap: 0;
+    overflow: hidden;
+    font-size: 0;
+    line-height: 0;
+  }
+}
+
 .chipbar {
   display: flex;
   align-items: center;

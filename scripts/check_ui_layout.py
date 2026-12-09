@@ -101,6 +101,7 @@ RATE_RECTS = {
     "status": ".profile-control__status",
     "switch": ".gateway-switch",
     "facts": ".status-strip__facts",
+    "main": ".status-strip__main",
 }
 
 PROVIDER_RECTS = {
@@ -313,7 +314,7 @@ def check_gateway_pause(page: Any, base: str, report: Report) -> None:
     )
 
 
-def check_rate_limit(page: Any, base: str, report: Report) -> None:
+def check_rate_limit(page: Any, base: str, report: Report, *, width: int) -> None:
     page.goto(f"{base}/ui", wait_until="load")
     page.wait_for_selector("[data-rate-limit]")
     wait_fonts(page)
@@ -343,9 +344,28 @@ def check_rate_limit(page: Any, base: str, report: Report) -> None:
     report.stable(
         "rate limit surrounding layout",
         states,
-        ("control", "status", "switch", "facts"),
+        ("control", "status", "switch", "facts", "main"),
         axes=("y", "height"),
     )
+    print(
+        "  info status strip main height: "
+        + ", ".join(f"{name}={state['main']['height']:.1f}" for name, state in states.items())
+    )
+
+    if width >= 768:
+        for name, state in states.items():
+            if abs(state["control"]["y"] - state["switch"]["y"]) > 1.5:
+                report.fail(
+                    f"desktop controls row: profile and switch differ in y during {name} "
+                    f"({state['control']['y']:.2f} vs {state['switch']['y']:.2f})"
+                )
+    if width >= 1440:
+        for name, state in states.items():
+            if state["main"]["height"] > 110:
+                report.fail(
+                    f"desktop status strip is too tall during {name}: "
+                    f"{state['main']['height']:.2f}px > 110px"
+                )
 
     # Restore the original profile so later viewports start from the same state.
     bucket.clear()
@@ -555,7 +575,7 @@ def run_viewport(
         print(f"[{width}px/{scheme}]")
         check_theme(page, base, report)
         check_gateway_pause(page, base, report)
-        check_rate_limit(page, base, report)
+        check_rate_limit(page, base, report, width=width)
         # Keep the reset-breaker column test deterministic: the synthetic
         # breaker may have cooled down while the earlier viewports ran.
         runtime = app.state.runtimes.get("deepseek")
