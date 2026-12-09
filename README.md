@@ -103,6 +103,7 @@ OpenCode / OpenAI SDK / curl
 
 Краткая версия. Полный справочник по установке, ручному запуску и всем режимам:
 [docs/installation.md](docs/installation.md).
+Новичку проще пошагово, с нуля: [docs/getting-started.md](docs/getting-started.md).
 
 ### Требования
 
