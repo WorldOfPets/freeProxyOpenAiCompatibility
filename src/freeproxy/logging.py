@@ -57,6 +57,31 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def _escape_control_chars(value: Any) -> str:
+    """Render a log extra so it can never start a new stdout line.
+
+    Text output is line-oriented: a value with ``\\r``, ``\\n``, ``\\t`` or any
+    other control character must stay on the line that owns the field. Printable
+    Unicode (Cyrillic, CJK, ...) is left untouched.
+    """
+    parts: list[str] = []
+    for char in str(value):
+        code = ord(char)
+        if char == "\n":
+            parts.append("\\n")
+        elif char == "\r":
+            parts.append("\\r")
+        elif char == "\t":
+            parts.append("\\t")
+        elif code < 0x20 or 0x7F <= code <= 0x9F:
+            parts.append(f"\\x{code:02x}")
+        elif code in (0x2028, 0x2029):
+            parts.append(f"\\u{code:04x}")
+        else:
+            parts.append(char)
+    return "".join(parts)
+
+
 class TextFormatter(logging.Formatter):
     def __init__(self) -> None:
         super().__init__("%(asctime)s %(levelname)s %(name)s %(message)s", "%Y-%m-%dT%H:%M:%S")
@@ -67,7 +92,7 @@ class TextFormatter(logging.Formatter):
         for field in _EXTRA_FIELDS:
             value = getattr(record, field, None)
             if value is not None:
-                extras.append(f"{field}={value}")
+                extras.append(f"{field}={_escape_control_chars(value)}")
         return f"{base} {' '.join(extras)}".rstrip()
 
 

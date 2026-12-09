@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 from pathlib import Path
 from typing import Annotated, Any
@@ -13,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..auth.paths import AuthPaths
 from ..auth_throttle import throttle_peer
-from ..config import RateLimitProfile
+from ..config import PROVIDER_ID_PATTERN, RateLimitProfile
 from ..errors import ProviderNotFound
 from ..services import admin_ops
 from . import payloads
@@ -48,6 +49,12 @@ router = APIRouter(
 )
 
 audit_logger = logging.getLogger("freeproxy.audit")
+_provider_id_pattern = re.compile(PROVIDER_ID_PATTERN)
+
+
+def _safe_provider_id(value: str) -> str:
+    """Return a provider id that is safe for an audit field, or ``"invalid"``."""
+    return value if _provider_id_pattern.fullmatch(value) else "invalid"
 
 
 def _audit(
@@ -71,7 +78,7 @@ def _audit(
     if state:
         extra["state"] = state
     if provider:
-        extra["provider"] = provider
+        extra["provider"] = _safe_provider_id(provider)
     if rate_limit_profile:
         extra["rate_limit_profile"] = rate_limit_profile
     audit_logger.info(event, extra=extra)
@@ -416,6 +423,15 @@ async def api_reset_provider(
     provider_id: str,
     _session: Annotated[UISession, Depends(require_csrf)],
 ) -> dict[str, Any]:
+    if _provider_id_pattern.fullmatch(provider_id) is None:
+        # The path segment is attacker-controlled; reject it before any runtime
+        # lookup or audit field and never echo the raw value.
+        _audit(request, "ui.provider_reset", status="failure", provider="invalid")
+        raise UIError(
+            "Провайдер не найден.",
+            status_code=404,
+            code="provider_not_found",
+        )
     try:
         result = admin_ops.reset_provider(request.app.state, provider_id)
     except ProviderNotFound:

@@ -82,6 +82,9 @@ UI не нужно включать отдельным флагом и он не
   `ui.rate_limit`, `ui.provider_reset`, `ui.auth_export`, `ui.gateway_pause` в
   `freeproxy.audit`: только `event`, `status`, `state`, `actor="ui"`,
   profile/provider и `request_id`, без ключей, токенов, prompt и IP.
+  Некорректный `provider_id` в reset отклоняется до сброса и пишется в audit
+  как `provider=invalid`, а управляющие символы в audit-полях экранируются в
+  текстовом логе.
 - CSRF-токен не является секретом, но и он, и session ID не пишутся в логи.
 
 ## Заголовки безопасности

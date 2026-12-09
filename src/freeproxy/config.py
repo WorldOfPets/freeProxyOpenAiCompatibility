@@ -115,6 +115,9 @@ _RESERVED_HEADERS = {
     "transfer-encoding",
     "connection",
 }
+# Shared with the UI router: a provider id from a URL path is validated against
+# this exact pattern before it can reach a runtime lookup or an audit field.
+PROVIDER_ID_PATTERN = r"^[a-z][a-z0-9_-]{1,31}$"
 _ALIAS_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:/@+#-]{1,200}$")
 _FOLDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -199,7 +202,7 @@ class ProviderConfig(BaseModel):
     # malformed entry may embed userinfo) and raw api_key values.
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    id: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,31}$")
+    id: str = Field(pattern=PROVIDER_ID_PATTERN)
     name: str = Field(min_length=1, max_length=80)
     base_url: str
     api_key: SecretStr = SecretStr("")

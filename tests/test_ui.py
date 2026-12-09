@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.resources
+import io
 import json
 import logging
 import re
@@ -18,10 +19,11 @@ from starlette.responses import HTMLResponse
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig
-from freeproxy.logging import LogBuffer, LogBufferHandler
+from freeproxy.logging import LogBuffer, LogBufferHandler, TextFormatter
 from freeproxy.main import create_app
 from freeproxy.services import admin_ops
 from freeproxy.ui import rendering
+from freeproxy.ui.router import _safe_provider_id
 from freeproxy.ui.security import CSP_POLICY, UISessionCapacityError, UISessionStore
 
 from .conftest import gateway, make_config, make_provider, make_settings
@@ -375,6 +377,53 @@ async def test_provider_reset_and_unknown_provider() -> None:
         )
         assert missing.status_code == 404
         assert missing.json()["error"]["code"] == "provider_not_found"
+
+
+def test_audit_provider_fallback_rejects_control_characters() -> None:
+    assert _safe_provider_id("glm") == "glm"
+    assert _safe_provider_id("glm\nforged") == "invalid"
+
+
+@pytest.mark.asyncio
+async def test_provider_reset_rejects_control_chars_without_forging_log_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    calls: list[str] = []
+
+    def fake_reset(_state: Any, provider_id: str) -> dict[str, Any]:
+        calls.append(provider_id)
+        return {"ok": True}
+
+    monkeypatch.setattr(admin_ops, "reset_provider", fake_reset)
+
+    captured = io.StringIO()
+    text_handler = logging.StreamHandler(captured)
+    text_handler.setFormatter(TextFormatter())
+    audit = logging.getLogger("freeproxy.audit")
+    audit.addHandler(text_handler)
+    try:
+        async with gateway(make_settings(), make_config(), handler) as (_app, client):
+            csrf = await _login(client)
+            # Drop the login audit events so the assertion sees only the reset.
+            captured.seek(0)
+            captured.truncate(0)
+            response = await client.post(
+                "/ui/api/providers/glm%0Aforged/reset",
+                headers={"X-CSRF-Token": csrf},
+            )
+    finally:
+        audit.removeHandler(text_handler)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "provider_not_found"
+    assert calls == []
+    output = captured.getvalue()
+    assert output.count("\n") == 1
+    assert "provider=invalid" in output
+    assert "forged" not in output
 
 
 @pytest.mark.asyncio
