@@ -187,6 +187,12 @@ async def require_admin(request: Request) -> None:
         throttle.clear(peer)
         return
 
+    if not settings.local_ui:
+        raise AdminAuthorizationError(
+            "Admin endpoints are disabled without FP_ADMIN_API_KEY; set it, or set "
+            "FP_LOCAL_UI=1 for loopback-only access"
+        )
+
     violation = loopback_admin_violation(request)
     if violation is not None:
         raise AdminAuthorizationError(violation)

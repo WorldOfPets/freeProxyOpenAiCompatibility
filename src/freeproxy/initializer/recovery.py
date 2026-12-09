@@ -104,8 +104,8 @@ def detect_installation(
     admin_value = (env_value(values, "FP_ADMIN_API_KEY") or "").strip()
     if admin_value and is_placeholder_key(admin_value):
         issues.append(
-            "FP_ADMIN_API_KEY содержит публичную заглушку; замените её "
-            "через `freeproxy-up --force-env`"
+            "FP_ADMIN_API_KEY содержит публичную заглушку; `freeproxy-up --force-env` "
+            "сгенерирует новый ключ и сохранит бэкап `.env`"
         )
     if not providers:
         issues.append("нет авторизованного провайдера")

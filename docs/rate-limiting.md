@@ -284,7 +284,8 @@ concurrency и размер выхода. Если нужен TPM, его луч
 
 ## Сброс
 
-Админ-эндпоинты (нужен `FP_ADMIN_API_KEY` или loopback):
+Админ-эндпоинты (нужен `FP_ADMIN_API_KEY`; без него — `403`, пока не включён
+`FP_LOCAL_UI=1`, а тогда только loopback):
 
 ```bash
 curl -X POST http://127.0.0.1:8080/admin/providers/glm/reset \

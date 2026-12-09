@@ -221,13 +221,26 @@ def clear_session_cookie(response: Response, *, secure: bool = False) -> None:
 
 
 async def require_ui_access(request: Request) -> None:
-    """Reject non-loopback access when no admin key is configured."""
+    """Reject UI access unless an admin key or explicit local mode allows it.
+
+    Without ``FP_ADMIN_API_KEY`` the UI is closed by default. ``FP_LOCAL_UI=1``
+    opts into the loopback-only mode, where the peer address, ``Host`` header
+    and forwarding markers decide. An admin key always wins and uses the login
+    form instead.
+    """
     settings = request.app.state.settings
     if settings.admin_key:
         return
+    if not settings.local_ui:
+        raise UIError(
+            "UI выключен: задайте FP_ADMIN_API_KEY или включите FP_LOCAL_UI=1 "
+            "для loopback-only доступа.",
+            status_code=403,
+            code="ui_forbidden",
+        )
     if loopback_admin_violation(request) is not None:
         raise UIError(
-            "UI доступен только с loopback-адреса, пока не задан FP_ADMIN_API_KEY.",
+            "UI доступен только с loopback-адреса и с loopback Host, пока включён FP_LOCAL_UI=1.",
             status_code=403,
             code="ui_forbidden",
         )

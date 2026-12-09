@@ -231,7 +231,8 @@ uv run freeproxy-status
 curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 ```
 
-Без `FP_ADMIN_API_KEY` GET-запрос к админке разрешён только с loopback.
+Без `FP_ADMIN_API_KEY` админка отвечает `403`, если не включён
+`FP_LOCAL_UI=1`; с ним GET-запрос разрешён только с loopback.
 Полная матрица трафика, безопасность и рекомендуемая инфраструктура:
 [egress-proxy.md](egress-proxy.md).
 
@@ -586,7 +587,9 @@ uv run freeproxy
 uv run freeproxy-up --force-env
 ```
 
-Команда сохранит backup старого `.env` и сгенерирует новые ключи. Если
+Команда сохранит backup старого `.env` и сгенерирует новые клиентский и admin
+ключи. Публичная заглушка тоже заменяется новым ключом. Уже заданный admin key
+очищается отдельным флагом `--local-ui` (тоже с backup). Если
 placeholder экспортирован в process environment (`export FP_API_KEYS=...`),
 сначала удалите или замените переменную: `--force-env` правит только `.env`.
 `--force-env` также выставляет `FP_ALLOW_ANONYMOUS=false`; для анонимного
@@ -596,8 +599,9 @@ loopback-режима исправьте `.env` вручную. Для анон�
 
 ### `403 admin_forbidden`
 
-`FP_ADMIN_API_KEY` задан, а `X-Admin-Key` неверный. Либо ключ не задан, но
-запрос пришёл не с loopback. Для локальной проверки используйте
+`FP_ADMIN_API_KEY` задан, а `X-Admin-Key` неверный. Либо ключ не задан: тогда
+`/admin/*` закрыт полностью, пока не включён `FP_LOCAL_UI=1`, а с ним запрос
+разрешён только с loopback. Для локальной проверки используйте
 `http://127.0.0.1:8080`, а не имя машины/внешний IP.
 
 ## 404
@@ -979,7 +983,8 @@ curl -X POST http://127.0.0.1:8080/admin/limits/reset \
   -H "X-Admin-Key: <admin-key>"
 ```
 
-Если `FP_ADMIN_API_KEY` не задан, локальный POST дополнительно требует
-`X-FreeProxy-Admin: true` (защита от CSRF); лучше просто задать admin key.
+Если `FP_ADMIN_API_KEY` не задан, `/admin/*` закрыт полностью; при
+`FP_LOCAL_UI=1` локальный POST дополнительно требует
+`X-FreeProxy-Admin: true` (защита от CSRF). Лучше просто задать admin key.
 
 Перезапуск шлюза сбрасывает все in-memory лимиты и breaker'ы.

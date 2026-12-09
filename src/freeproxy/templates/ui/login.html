@@ -23,6 +23,25 @@
   </p>
 
   {% if admin_key_required %}
+  <div class="callout callout--info" role="note">
+    <span class="callout__icon">{{ icon("info", 18) }}</span>
+    <p>
+      По умолчанию установка создаёт admin key. Для одномашинного loopback-режима
+      на <code>127.0.0.1</code> выполните
+      <code>uv run freeproxy-up --local-ui</code>: команда очистит
+      <code>FP_ADMIN_API_KEY</code> в <code>.env</code>, запишет
+      <code>FP_LOCAL_UI=1</code> (с бэкапом файла), после чего
+      перезапустите gateway. Можно и вручную: очистить ключ и добавить <code>FP_LOCAL_UI=1</code>.
+      Команда откажется работать, если ключ задан в окружении процесса, и без
+      <code>--force</code> не станет очищать ключ, если <code>FP_HOST</code> или
+      хост из <code>--base-url</code> не loopback, либо при
+      <code>FP_TRUST_PROXY_HEADERS=true</code>. Один и тот же хост reverse proxy
+      не определяется: он может подставить loopback <code>Host</code> и открыть
+      <code>/admin</code>. На общем или проксируемом хосте оставьте ключ.
+      <code>/admin</code> остаётся защищённым, пока ключ задан.
+    </p>
+  </div>
+
   <noscript>
     <div class="callout callout--info" role="note">
       <span class="callout__icon">{{ icon("info", 18) }}</span>

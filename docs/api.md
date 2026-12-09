@@ -47,9 +47,12 @@ X-API-Key: <key>
 ```
 
 Админка (`/admin/*`) дополнительно требует `X-Admin-Key` (или Bearer) при
-заданном `FP_ADMIN_API_KEY`. Без admin-ключа она доступна только с loopback;
-запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
-сам пришёл с loopback. За reverse proxy всегда задавайте `FP_ADMIN_API_KEY`.
+заданном `FP_ADMIN_API_KEY`. Без admin-ключа она отвечает `403`, пока не
+включён `FP_LOCAL_UI=1`; в этом режиме она доступна только с loopback.
+Запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
+сам пришёл с loopback. Один и тот же хост reverse proxy не определяется,
+поэтому за любым прокси или на общем хосте всегда задавайте
+`FP_ADMIN_API_KEY`.
 
 ## `POST /v1/chat/completions`
 
@@ -465,8 +468,8 @@ Playwright-контекст native Qwen/Arena. `egress_browser: true` требу
 может перейти к следующему target. Подробности:
 [egress-proxy.md](egress-proxy.md#allowlist-назначений).
 
-Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) дополнительно требуют
-`X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым
+Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) в режиме `FP_LOCAL_UI=1`
+дополнительно требуют `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым
 cross-site POST с loopback. GET-запросы админки доступны только с loopback и
 только при loopback `Host`.
 

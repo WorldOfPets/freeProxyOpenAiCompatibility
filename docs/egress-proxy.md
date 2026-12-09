@@ -281,7 +281,8 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
    curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
    ```
 
-   Без `FP_ADMIN_API_KEY` GET-запрос к админке разрешён только с loopback.
+   Без `FP_ADMIN_API_KEY` админка отвечает `403`, пока не включён
+   `FP_LOCAL_UI=1`; с ним GET-запрос разрешён только с loopback.
    `freeproxy-doctor` проверяет конфигурацию, но не заменяет сетевую проверку
    доступности прокси. `freeproxy-check` отправляет реальный chat в шлюз,
    поэтому его результат уже учитывает пул.

@@ -409,7 +409,14 @@ curl -sS -H "Authorization: Bearer $FP_KEY" -H "Content-Type: application/json" 
 `data: {...}` и заканчивается `data: [DONE]`.
 
 Тот же запрос можно повторить в UI: `http://127.0.0.1:8080/ui` → **Playground**.
-Если задан `FP_ADMIN_API_KEY`, UI попросит его.
+По умолчанию установка создаёт admin key, и UI попросит его. Режим без ключа
+включается только явно: `uv run freeproxy-up --local-ui` очищает ключ в `.env` с
+бэкапом и записывает `FP_LOCAL_UI=1`. Команда откажется работать, если ключ
+задан в окружении процесса, и без `--force` не станет очищать ключ, если
+`FP_HOST` в `.env` или в окружении процесса либо хост из `--base-url` не
+loopback, либо при `FP_TRUST_PROXY_HEADERS=true`. Один и тот же хост reverse
+proxy не определяется, поэтому на общем хосте оставьте ключ; запущенный gateway
+надо перезапустить.
 
 ![Тестовый чат в локальном Playground: запрос ушёл через шлюз, ответила Qwen, в ответе видно провайдера и usage](images/getting-started/test-chat.png)
 

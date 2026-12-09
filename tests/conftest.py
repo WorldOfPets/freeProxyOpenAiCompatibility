@@ -154,6 +154,9 @@ def make_settings(**overrides: Any) -> Settings:
         "api_keys": "test-key-0123456789abcdef",
         "allow_anonymous": False,
         "admin_api_key": "admin-key-0123456789abcdef",
+        # Keep existing keyless-loopback UI tests focused on their scenario;
+        # the production default (False) is pinned separately.
+        "local_ui": True,
         "client_rpm": 1000,
         "client_daily_requests": 10_000,
         "anonymous_daily_requests": 10_000,

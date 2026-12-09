@@ -5,12 +5,13 @@
 
 | Переменная | По умолчанию | Описание |
 |---|---|---|
-| `FP_HOST` | `127.0.0.1` | адрес прослушивания |
+| `FP_HOST` | `127.0.0.1` | адрес прослушивания; пустое или whitespace-значение отклоняется, потому что uvicorn трактует его как все интерфейсы |
 | `FP_PORT` | `8080` | порт |
 | `FP_SERVER_LIMIT_CONCURRENCY` | `128` | лимит соединений uvicorn |
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
 | `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
-| `FP_ADMIN_API_KEY` | пусто | ключ для `/admin/*`; без него админка только с loopback |
+| `FP_ADMIN_API_KEY` | пусто | ключ для `/ui` и `/admin/*`; `freeproxy-up` генерирует его по умолчанию. Пустое значение закрывает UI и админку (`403`), пока не включён `FP_LOCAL_UI` |
+| `FP_LOCAL_UI` | `false` | разрешить `/ui` и `/admin/*` без admin key только с loopback; включать вручную на одной машине, reverse proxy на том же хосте не определяется |
 | `FP_TRUST_PROXY_HEADERS` | `false` | доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` от reverse proxy; включать только для доверенного прокси, очищающего клиентские заголовки |
 | `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`; см. [rate-limiting.md](rate-limiting.md) |
 | `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |

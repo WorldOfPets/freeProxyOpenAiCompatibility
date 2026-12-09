@@ -138,18 +138,29 @@ captcha_required`/`waf_challenge`/`auth_required`, используйте
 
 ### Ключ и запуск
 
-Запустите `uv run freeproxy-up`. Одна команда создаёт `.env` с client/admin
-ключами, запускает doctor, при необходимости ставит CA Минцифры для GigaChat и
-запускает gateway. OpenCode по умолчанию не запускается (`--opencode` включает
+Запустите `uv run freeproxy-up`. Одна команда создаёт `.env` с клиентским и
+admin ключами, запускает doctor, при необходимости ставит CA Минцифры для
+GigaChat и запускает gateway. По умолчанию UI и `/admin/*` защищены admin
+ключом. Режим без ключа включается только явно: `--local-ui` очищает
+`FP_ADMIN_API_KEY` в `.env` (с бэкапом), записывает `FP_LOCAL_UI=1` и
+применяется после перезапуска запущенного gateway. Команда отказывается
+работать, если ключ задан в окружении процесса, и без `--force` — если
+`FP_HOST` или хост из `--base-url` не loopback, либо при
+`FP_TRUST_PROXY_HEADERS=true`. Один и тот же хост reverse proxy не
+определяется: он может подставить loopback `Host` и открыть `/admin` без
+ключа, поэтому на общем или проксируемом хосте admin key обязателен.
+OpenCode по умолчанию не запускается (`--opencode` включает
 его). Полезные флаги: `--dry-run`, `--yes` (без вопроса об установке CA),
-`--no-start`, `--force-env`. Для ручного запуска задайте в `.env` длинный
-`FP_API_KEYS` и
+`--no-start`, `--force-env`, `--local-ui`. Для ручного запуска задайте в `.env`
+длинный `FP_API_KEYS` и
 `FP_ALLOW_ANONYMOUS=false` (полный список — в
 [docs/configuration.md](docs/configuration.md)).
 
 В шаблоне `FP_API_KEYS` намеренно пуст: `freeproxy-up` и `freeproxy-init`
-сгенерируют ключ сами, а прямой запуск с пустым или публичным ключом завершится
-ошибкой. Автоматический GLM captcha solver по умолчанию выключен, считается
+сгенерируют клиентский и admin ключи сами, а прямой запуск с пустым или
+публичным ключом завершится ошибкой. Без admin ключа UI выключен, пока не
+включён `FP_LOCAL_UI=1`; без ключа `/admin/*` тоже недоступен. Автоматический
+GLM captcha solver по умолчанию выключен, считается
 legacy и может нарушать ToS; включайте его только явно
 (`FP_GLM_CAPTCHA_SOLVER=1`) и на свой риск. Полные предупреждения и ручной
 запуск: [docs/installation.md](docs/installation.md).
@@ -164,7 +175,7 @@ uv run python scripts/smoke.py --api-key <ваш-ключ>
 ```
 
 Swagger: `http://127.0.0.1:8080/docs`. UI: `http://127.0.0.1:8080/ui`
-(admin key или loopback; [docs/ui.md](docs/ui.md)).
+(admin key или `FP_LOCAL_UI=1`; [docs/ui.md](docs/ui.md)).
 
 ### Клиент
 
