@@ -612,6 +612,8 @@ def main() -> int:
         http_transport=httpx.MockTransport(_upstream),
         start_discovery=False,
         egress_pool=_egress_pool(),
+        # Keep the Yandex source snapshot isolated from the repository .env.
+        yandex_env={},
     )
     report = Report()
 

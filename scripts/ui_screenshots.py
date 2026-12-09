@@ -22,9 +22,11 @@ import asyncio
 import binascii
 import json
 import logging
+import re
 import shutil
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -40,9 +42,11 @@ from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProviderConfig, ProxyConfig, Settings
 from freeproxy.egress import EgressProxyMode, ProxyEndpoint, ProxyPool, parse_proxy_urls
 from freeproxy.main import create_app
+from freeproxy.ui import payloads as ui_payloads
 
 ADMIN_KEY = "screenshot-admin-key"
 CLIENT_KEY = "screenshot-client-key"
+AUTH_STORE_LABEL = "tokens.json"
 
 ANSWER = (
     "Circuit breaker — это защитный механизм: после серии ошибок он временно "
@@ -298,6 +302,26 @@ def _auth_paths(root: Path) -> AuthPaths:
     return paths
 
 
+def _pin_auth_store_label(store: Path) -> None:
+    """Keep the /ui/auth store label stable without a fixed on-disk path.
+
+    The real store lives in a per-run temporary directory, so its absolute
+    path changes between runs. Only the rendered label is pinned; every
+    filesystem read and write still uses *store*.
+    """
+    original = ui_payloads.safe_path
+
+    def display(value: str | Path) -> str:
+        try:
+            if Path(value) == store:
+                return AUTH_STORE_LABEL
+        except (TypeError, ValueError):
+            pass
+        return original(value)
+
+    ui_payloads.safe_path = display
+
+
 def _add_log(
     buffer: Any,
     message: str,
@@ -439,6 +463,31 @@ def _prime_app(app: Any, base_url: str) -> None:
     buffer = getattr(app.state, "log_buffer", None)
     if buffer is not None:
         _seed_logs(buffer)
+
+
+def _check_auth_store_label(base_url: str) -> None:
+    """Fail fast if /ui/auth stops rendering the pinned auth store label."""
+    with httpx.Client(
+        base_url=base_url, timeout=30, trust_env=False, follow_redirects=True
+    ) as client:
+        login_page = client.get("/ui/login")
+        login_page.raise_for_status()
+        match = re.search(r'name="csrf_token" value="([^"]+)"', login_page.text)
+        if match is None:
+            raise SystemExit("/ui/login did not expose a CSRF token")
+        login = client.post(
+            "/ui/login",
+            data={"admin_key": ADMIN_KEY, "csrf_token": match.group(1)},
+        )
+        login.raise_for_status()
+        auth_page = client.get("/ui/auth")
+        auth_page.raise_for_status()
+
+    label = f'<code class="auth-store__path">{AUTH_STORE_LABEL}</code>'
+    if label not in auth_page.text:
+        raise SystemExit(
+            f"/ui/auth did not render the pinned auth store label {AUTH_STORE_LABEL!r}"
+        )
 
 
 def _optimize_png(path: Path) -> None:
@@ -631,26 +680,35 @@ def main() -> int:
         http_transport=httpx.MockTransport(_upstream),
         start_discovery=False,
         egress_pool=egress_pool,
+        # Keep the Yandex source snapshot isolated from the repository .env.
+        yandex_env={},
     )
 
-    # A stable auth root keeps the path shown on /ui/auth identical between
-    # documentation runs, so screenshot diffs stay about layout only.
-    auth_root = Path(tempfile.gettempdir()) / "freeproxy-ui-screenshots-auth"
-    shutil.rmtree(auth_root, ignore_errors=True)
-    paths = _auth_paths(auth_root.resolve())
-
-    server, thread = _start_server(app, port)
+    # Each run gets its own auth root, so parallel runs cannot collide.
+    auth_root = Path(tempfile.mkdtemp(prefix="freeproxy-ui-screenshots-")).resolve()
     try:
-        # ``create_app`` wires the default loader during lifespan; replace it
-        # only after startup so screenshots never touch the real auth store.
-        app.state.auth_paths_loader = lambda: paths
-        _prime_app(app, base_url)
-        print(f"UI: {base_url}/ui")
-        code = _run_browser(base_url, output)
+        paths = _auth_paths(auth_root)
+        _pin_auth_store_label(paths.store)
+
+        server, thread = _start_server(app, port)
+        try:
+            # ``create_app`` wires the default loader during lifespan; replace it
+            # only after startup so screenshots never touch the real auth store.
+            app.state.auth_paths_loader = lambda: paths
+            _prime_app(app, base_url)
+            _check_auth_store_label(base_url)
+            print(f"UI: {base_url}/ui")
+            code = _run_browser(base_url, output)
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
     finally:
-        server.should_exit = True
-        thread.join(timeout=10)
         shutil.rmtree(auth_root, ignore_errors=True)
+        if auth_root.exists():
+            print(
+                f"warning: could not remove temporary auth root: {auth_root}",
+                file=sys.stderr,
+            )
 
     if code:
         return code
