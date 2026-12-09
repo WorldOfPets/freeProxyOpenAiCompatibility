@@ -69,6 +69,21 @@ def test_text_formatter_keeps_audit_fields():
     assert "action=browser_login" in text
 
 
+def test_text_formatter_escapes_control_characters_in_extras():
+    record = _record()
+    record.provider = "glm\nINFO forged-line event=ui.provider_reset status=failure actor=ui"
+    text = TextFormatter().format(record)
+    assert "\n" not in text
+    assert "provider=glm\\nINFO forged-line event=ui.provider_reset" in text
+
+    record.provider = "glm\r\tforged\x00"
+    text = TextFormatter().format(record)
+    assert "\r" not in text
+    assert "\t" not in text
+    assert "\x00" not in text
+    assert "provider=glm\\r\\tforged\\x00" in text
+
+
 def test_all_audit_fields_are_registered():
     required = {
         "event",
