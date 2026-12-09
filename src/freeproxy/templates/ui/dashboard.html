@@ -45,6 +45,7 @@
           {% endfor %}
         </fieldset>
         <span class="badge badge--warn" data-rate-limit-pending-badge data-rate-limit-hero-pending
+              title="concurrency ждёт завершения активных запросов"
               {% if not overview.rate_limit.pending %}hidden{% endif %}>concurrency ждёт</span>
         <span class="profile-control__status" data-rate-limit-status role="status"></span>
         <span class="visually-hidden" data-rate-limit-profile-badge data-rate-limit-hero-profile aria-hidden="true">{{ overview.rate_limit.profile }}</span>

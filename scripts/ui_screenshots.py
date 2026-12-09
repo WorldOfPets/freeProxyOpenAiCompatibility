@@ -22,6 +22,7 @@ import asyncio
 import binascii
 import json
 import logging
+import shutil
 import socket
 import struct
 import tempfile
@@ -632,21 +633,24 @@ def main() -> int:
         egress_pool=egress_pool,
     )
 
-    with tempfile.TemporaryDirectory(prefix="freeproxy-ui-screenshots-") as temp:
-        # AuthPaths refuses symlinked roots; /var is a symlink on macOS.
-        paths = _auth_paths(Path(temp).resolve())
+    # A stable auth root keeps the path shown on /ui/auth identical between
+    # documentation runs, so screenshot diffs stay about layout only.
+    auth_root = Path(tempfile.gettempdir()) / "freeproxy-ui-screenshots-auth"
+    shutil.rmtree(auth_root, ignore_errors=True)
+    paths = _auth_paths(auth_root.resolve())
 
-        server, thread = _start_server(app, port)
-        try:
-            # ``create_app`` wires the default loader during lifespan; replace it
-            # only after startup so screenshots never touch the real auth store.
-            app.state.auth_paths_loader = lambda: paths
-            _prime_app(app, base_url)
-            print(f"UI: {base_url}/ui")
-            code = _run_browser(base_url, output)
-        finally:
-            server.should_exit = True
-            thread.join(timeout=10)
+    server, thread = _start_server(app, port)
+    try:
+        # ``create_app`` wires the default loader during lifespan; replace it
+        # only after startup so screenshots never touch the real auth store.
+        app.state.auth_paths_loader = lambda: paths
+        _prime_app(app, base_url)
+        print(f"UI: {base_url}/ui")
+        code = _run_browser(base_url, output)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        shutil.rmtree(auth_root, ignore_errors=True)
 
     if code:
         return code
