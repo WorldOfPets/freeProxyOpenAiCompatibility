@@ -412,8 +412,9 @@ curl -sS -H "Authorization: Bearer $FP_KEY" -H "Content-Type: application/json" 
 Если `FP_ADMIN_API_KEY` пуст, локальный UI откроется без ключа; если задан,
 UI попросит его. Очистить ключ в `.env` с бэкапом можно командой
 `uv run freeproxy-up --local-ui`; она откажется работать, если ключ задан в
-окружении процесса, и без `--force` не станет очищать ключ на не-loopback
-`FP_HOST`/`--base-url` или за reverse proxy; запущенный gateway надо перезапустить.
+окружении процесса, и без `--force` не станет очищать ключ, если `FP_HOST` или
+хост из `--base-url` не loopback, либо за reverse proxy; запущенный gateway надо
+перезапустить.
 
 ![Тестовый чат в локальном Playground: запрос ушёл через шлюз, ответила Qwen, в ответе видно провайдера и usage](images/getting-started/test-chat.png)
 

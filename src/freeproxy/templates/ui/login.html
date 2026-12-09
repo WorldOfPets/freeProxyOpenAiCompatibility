@@ -31,8 +31,9 @@
       <code>uv run freeproxy-up --local-ui</code> и перезапустите gateway: UI на
       <code>127.0.0.1</code> откроется без ключа. Команда откажется работать,
       если ключ задан в окружении процесса, и без <code>--force</code> не станет
-      очищать ключ на не-loopback хосте или за reverse proxy — там оставьте
-      ключ. <code>/admin</code> остаётся защищённым, пока ключ задан.
+      очищать ключ, если <code>FP_HOST</code> или хост из <code>--base-url</code>
+      не loopback, либо за reverse proxy — там оставьте ключ.
+      <code>/admin</code> остаётся защищённым, пока ключ задан.
     </p>
   </div>
 

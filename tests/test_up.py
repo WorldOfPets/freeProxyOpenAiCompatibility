@@ -777,6 +777,51 @@ def test_local_ui_refuses_a_non_loopback_base_url(
     assert not list(tmp_path.glob(".env.bak-*"))
 
 
+def test_local_ui_refuses_a_non_loopback_fp_host_with_a_loopback_base_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=0.0.0.0\nFP_API_KEYS={KEY}\n"
+        f"FP_ALLOW_ANONYMOUS=false\nFP_ADMIN_API_KEY={ADMIN_KEY}\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+
+    code = up.main(["--local-ui", "--base-url", "http://127.0.0.1:8080", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "FP_HOST=0.0.0.0" in error
+    assert "not a loopback address" in error
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_local_ui_refuses_a_process_fp_host_with_a_loopback_base_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    before = env_file.read_bytes()
+    monkeypatch.setenv("FP_HOST", "0.0.0.0")
+
+    code = up.main(["--local-ui", "--base-url", "http://127.0.0.1:8080", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "FP_HOST=0.0.0.0" in error
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
 def test_local_ui_refuses_a_private_lan_base_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

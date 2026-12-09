@@ -388,11 +388,12 @@ def _non_local_reason(host: str, trust_proxy: bool, *, source: str = "FP_HOST") 
 def _local_ui_precheck(cwd: Path, *, force: bool, base_url: str | None = None) -> None:
     """Refuse to clear admin auth where it is still the network boundary.
 
-    ``--local-ui`` is only safe on a gateway that binds to loopback and does
-    not trust proxy headers. A process-environment admin key also wins over
-    ``.env``, so clearing the file would not actually remove the login prompt.
-    The checks run before ``ensure_env`` writes anything, and a symlinked
-    ``.env`` is never read: ``ensure_env`` refuses it or replaces the link.
+    ``--local-ui`` is only safe when the persisted ``FP_HOST`` and every
+    ``--base-url`` host resolve to loopback and proxy headers are not trusted.
+    A process-environment admin key also wins over ``.env``, so clearing the
+    file would not actually remove the login prompt. The checks run before
+    ``ensure_env`` writes anything, and a symlinked ``.env`` is never read:
+    ``ensure_env`` refuses it or replaces the link.
     """
     process_env = dict(os.environ)
     process_admin = (env_value(process_env, "FP_ADMIN_API_KEY") or "").strip()
@@ -407,23 +408,31 @@ def _local_ui_precheck(cwd: Path, *, force: bool, base_url: str | None = None) -
     path = cwd / ".env"
     file_values = {} if path.is_symlink() else _read_dotenv(path)
     raw = {**file_values, **process_env}
+
+    reasons: list[str] = []
+    if env_flag(raw, "FP_TRUST_PROXY_HEADERS"):
+        reasons.append("FP_TRUST_PROXY_HEADERS=true is set")
+    persisted_host = (env_value(raw, "FP_HOST") or "").strip() or DEFAULT_HOST
+    persisted_reason = _non_local_reason(persisted_host, False, source="FP_HOST")
+    if persisted_reason:
+        reasons.append(persisted_reason)
     if base_url:
-        host = urlsplit(base_url).hostname or ""
-        source = "--base-url host"
-    else:
-        host = (env_value(raw, "FP_HOST") or "").strip() or DEFAULT_HOST
-        source = "FP_HOST"
-    reason = _non_local_reason(host, env_flag(raw, "FP_TRUST_PROXY_HEADERS"), source=source)
-    if reason is None:
+        base_host = urlsplit(base_url).hostname or ""
+        base_reason = _non_local_reason(base_host, False, source="--base-url host")
+        if base_reason:
+            reasons.append(base_reason)
+    if not reasons:
         return
 
+    reason = "; ".join(reasons)
     message = (
         f"--local-ui would clear admin auth while the gateway can serve beyond "
         f"localhost ({reason})."
     )
     hint = (
         "A same-host reverse proxy can rewrite Host to loopback and reach "
-        "/admin without a key. Keep FP_ADMIN_API_KEY on a proxied or "
+        "/admin without a key. Clearing the key affects later `freeproxy` runs "
+        "that read the same .env. Keep FP_ADMIN_API_KEY on a proxied or "
         "non-loopback host; re-run with `--force` only if you accept that risk."
     )
     if not force:

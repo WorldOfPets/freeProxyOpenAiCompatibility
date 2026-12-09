@@ -123,8 +123,9 @@ CA-бандл GigaChat без вопроса), `--force-env` (пересозда
 флаг `--local-ui` очищает уже заданный `FP_ADMIN_API_KEY` в существующем
 `.env` (с бэкапом), сохраняя остальные настройки; на новом `.env` он просто
 создаёт файл без admin key. Он отказывается работать, если ключ задан в
-окружении процесса, а без `--force` — на не-loopback `FP_HOST`/`--base-url` или
-при `FP_TRUST_PROXY_HEADERS=true`: за reverse proxy admin key нужно оставить.
+окружении процесса, а без `--force` — если `FP_HOST` или хост из `--base-url`
+не loopback, либо при `FP_TRUST_PROXY_HEADERS=true`: за reverse proxy admin key
+нужно оставить.
 Если gateway уже запущен, перезапустите его, чтобы он перечитал `.env`.
 
 Если в существующем `.env` включён `FP_ALLOW_ANONYMOUS=true`, а `FP_API_KEYS`

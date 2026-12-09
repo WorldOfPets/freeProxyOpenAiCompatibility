@@ -79,7 +79,7 @@ as a documentation nit.
   and hide the real peer. To clear a key you no longer want, run
   `uv run freeproxy-up --local-ui`; it backs up `.env` first, refuses when a key
   is exported in the process environment, and refuses without `--force` when
-  `FP_HOST` or `--base-url` is not loopback or
+  either `FP_HOST` or the `--base-url` host is not loopback or
   `FP_TRUST_PROXY_HEADERS=true`. Clearing the key on a proxied or non-loopback
   host is unsafe; restart the gateway to apply the change.
 - For a TLS proxy in front of `/ui`, set `FP_ADMIN_API_KEY` and, if the proxy is
