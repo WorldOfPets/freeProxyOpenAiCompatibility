@@ -521,6 +521,8 @@ body[data-page="login"] .topbar__side .mode {
   align-items: center;
   justify-content: center;
   gap: 6px;
+  /* Longest label is "Светлая" (47px): 47 + icon 16 + gap 6 + padding 16. */
+  min-inline-size: 88px;
   min-height: 32px;
   padding: 0 8px;
   border: 1px solid var(--border);
@@ -561,7 +563,9 @@ html[data-theme="light"] .theme-toggle__icon--light {
   display: none;
 }
 
-@media (min-width: 561px) {
+/* Labels need room for the longest word. Touch devices keep the compact
+   icon-only toggle even on wide screens, where min-height is 44px. */
+@media (min-width: 561px) and (pointer: fine) {
   html[data-theme="system"] .theme-toggle__label--system,
   html[data-theme="dark"] .theme-toggle__label--dark,
   html[data-theme="light"] .theme-toggle__label--light {
@@ -577,6 +581,7 @@ button {
 }
 
 .button {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -661,14 +666,52 @@ button {
   cursor: not-allowed;
 }
 
-.button[aria-busy="true"]::after {
+/* The busy spinner is painted over the button instead of being appended to its
+   flex row. In-flow it widened the button by 10px plus the 6px gap, which moved
+   the button, its label and every neighbour on click.
+
+   Regular buttons lead with an icon: the spinner takes the icon's place just
+   left of the label, so the label, the button box and the row keep their exact
+   metrics. Only the spinner itself is absolutely positioned.
+   `calc(100% + 9px)` = gap 6px + half of the 15-18px icon + 5px for the arc. */
+.button[aria-busy="true"]:has(> .icon:first-child + span) > .icon {
+  visibility: hidden;
+}
+
+.button[aria-busy="true"]:has(> .icon:first-child + span) > span {
+  position: relative;
+}
+
+.button[aria-busy="true"]:has(> .icon:first-child + span) > span::after {
   content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: calc(100% + 9px);
   width: 10px;
   height: 10px;
+  margin-block: auto;
   border: 2px solid currentColor;
   border-right-color: transparent;
   border-radius: var(--radius-round);
   animation: spin 0.7s linear infinite;
+}
+
+/* Icon-less button: the centred spinner replaces the label instead. */
+.button[aria-busy="true"]:not(:has(> .icon:first-child + span))::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 10px;
+  height: 10px;
+  margin: auto;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: var(--radius-round);
+  animation: spin 0.7s linear infinite;
+}
+
+.button[aria-busy="true"]:not(:has(> .icon:first-child + span)) > * {
+  visibility: hidden;
 }
 
 .badge {
@@ -1192,6 +1235,9 @@ label {
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
+  /* The status line is a full-width flex item; keep the control from growing
+     past the available column when that line is long. */
+  min-inline-size: 0;
   margin-left: 0;
 }
 
@@ -1204,8 +1250,23 @@ label {
 }
 
 .profile-control__status {
+  flex: 1 0 100%;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: 1.5em;
+  overflow: hidden;
   color: var(--muted);
   font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The pending badge toggles with [hidden]. Keep its box in the flow but out of
+   the accessibility tree so the segmented control and the status after it stay
+   in the same place before, during and after a profile change. */
+.profile-control [data-rate-limit-pending-badge][hidden] {
+  display: inline-flex !important;
+  visibility: hidden;
 }
 
 .profile-seg {
@@ -1282,8 +1343,16 @@ label {
 }
 
 .gateway-switch__status {
+  /* Two lines for progress and error text. A long server error is clipped at
+     the reserved height instead of pushing the hints and facts down. */
+  flex: 0 0 12em;
+  inline-size: 12em;
+  overflow: hidden;
+  min-block-size: 3em;
+  max-block-size: 3em;
   color: var(--muted);
   font-size: 12px;
+  line-height: 1.5;
 }
 
 .gateway-switch__status--bad {
@@ -1761,6 +1830,74 @@ label {
   font-size: 12px;
 }
 
+/* Below this width the chips already wrap, so the hint would take another row
+   and push the table. Keep a reserved, invisible line in place. 720px covers
+   the 600px case where the visible hint wraps under the chips. */
+@media (max-width: 720px) {
+  .filterbar__hint,
+  .filterbar__hint[hidden] {
+    display: block !important;
+    flex-basis: 100%;
+    min-block-size: 1.5em;
+    margin: 0;
+  }
+
+  .filterbar__hint[hidden] {
+    visibility: hidden;
+  }
+}
+
+/* Desktop keeps the limits control and the pause switch on one row. Both
+   status slots are fixed one-liners; the title carries the full message. */
+@media (min-width: 721px) {
+  .profile-control__status {
+    flex: 0 0 9em;
+    inline-size: 9em;
+    max-inline-size: 9em;
+    min-block-size: 1.5em;
+    max-block-size: 1.5em;
+  }
+
+  .status-strip__controls {
+    flex-wrap: nowrap;
+  }
+
+  .profile-control {
+    flex: 0 0 auto;
+  }
+
+  /* The hint gives up width first and wraps inside the switch column, so the
+     switch stays beside the limits control instead of starting a new row. */
+  .gateway-switch {
+    flex: 1 1 0;
+    min-inline-size: 0;
+  }
+
+  .gateway-switch__status {
+    flex: 0 0 9em;
+    inline-size: 9em;
+    min-block-size: 1.5em;
+    max-block-size: 1.5em;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+
+/* Keep the pending badge from reserving a full badge row on tablet/mobile. */
+@media (max-width: 1023px) {
+  .profile-control [data-rate-limit-pending-badge] {
+    inline-size: 6px;
+    block-size: 6px;
+    min-inline-size: 0;
+    max-inline-size: 6px;
+    padding: 0;
+    gap: 0;
+    overflow: hidden;
+    font-size: 0;
+    line-height: 0;
+  }
+}
+
 .chipbar {
   display: flex;
   align-items: center;
@@ -1796,10 +1933,12 @@ label {
 }
 
 .chip__count {
+  min-inline-size: 13px;
   color: inherit;
   font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  text-align: end;
 }
 
 .chip--code {
@@ -1819,6 +1958,11 @@ label {
 .table--providers h2 {
   margin: 0;
   font-size: 15px;
+}
+
+/* Keep the reset-breaker column fixed when filtering hides the only open row. */
+.table--providers th:last-child {
+  width: 230px;
 }
 
 .provider-name {
@@ -1909,7 +2053,19 @@ progress.meter--bad::-moz-progress-bar {
 
 .row-actions {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  /* A button and the "—" placeholder share the first row, so the cell keeps the
+     same height and the table keeps the same column width in both states. */
+  grid-template-rows: minmax(30px, auto) auto;
   gap: var(--space-1);
+  min-inline-size: 13rem;
+}
+
+.row-actions .button,
+.row-actions__empty {
+  grid-area: 1 / 1;
+  align-self: center;
+  justify-self: start;
 }
 
 .row-actions .button {
@@ -1917,9 +2073,16 @@ progress.meter--bad::-moz-progress-bar {
 }
 
 .row-actions__status {
-  min-height: 1em;
+  grid-area: 2 / 1;
+  /* Reserve the whole line: an empty role=status is 1em tall, the busy label is
+     line-height tall, and that 6px grew the cell, re-centring the button row and
+     nudging the reset button up by 3px on click. */
+  min-height: 1.5em;
+  overflow: hidden;
   color: var(--ok);
   font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .empty-filter {
@@ -2126,9 +2289,15 @@ progress.meter--bad::-moz-progress-bar {
 }
 
 .auth-export-status {
-  min-height: 1.5em;
+  /* Two lines for up to five exported provider paths; the table starts below
+     the same height whether the status is empty, short or long. */
+  display: block;
+  min-block-size: 3em;
+  max-block-size: 3em;
+  overflow: hidden;
   margin: 0 0 8px;
   font-size: 12px;
+  line-height: 1.5;
 }
 
 .auth-provider {
@@ -2204,12 +2373,14 @@ progress.meter--bad::-moz-progress-bar {
 }
 
 .log-count {
+  min-inline-size: 88px;
   margin-left: auto;
   align-self: center;
   color: var(--muted);
   font-family: var(--font-mono);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+  text-align: end;
   white-space: nowrap;
 }
 
@@ -3239,6 +3410,29 @@ progress.meter--bad::-moz-progress-bar {
     padding: 0;
   }
 
+  /* The full "concurrency ждёт" badge does not fit next to the segmented
+     control, so it becomes a compact dot pinned to the control's top-right
+     corner. It takes no row in either state, keeping the pause switch in place,
+     and the title keeps the meaning available on hover. */
+  .profile-control {
+    position: relative;
+  }
+
+  .profile-control [data-rate-limit-pending-badge] {
+    position: absolute;
+    inset-block-start: 4px;
+    inset-inline-end: 0;
+    inline-size: 6px;
+    block-size: 6px;
+    min-inline-size: 0;
+    max-inline-size: 6px;
+    padding: 0;
+    gap: 0;
+    overflow: hidden;
+    font-size: 0;
+    line-height: 0;
+  }
+
   .logout-form__label {
     display: none;
   }
@@ -3306,6 +3500,11 @@ progress.meter--bad::-moz-progress-bar {
     height: 44px;
   }
 
+  /* The touch button is 44px; the placeholder row must match it or the action
+     cell shrinks by 14px when a reset button turns into "—". */
+  .row-actions {
+    grid-template-rows: minmax(44px, auto) auto;
+  }
   .command .copy-button {
     width: 44px;
     height: 44px;
