@@ -8,15 +8,15 @@
     <h1>Конфиг OpenCode</h1>
     <p class="lead">
       Готовый <code>opencode.jsonc</code> для OpenAI-совместимого провайдера.
-      Base URL: <code>{{ config.base_url }}</code>. Клиентский ключ в файл не включается.
+      Клиентский ключ в файл не включается.
     </p>
   </div>
   <div class="page-head__actions" data-requires-js>
     <button type="button" class="button button--secondary" data-opencode-copy>
-      {{ icon("copy", 17) }}<span>Скопировать</span>
+      {{ icon("copy", 16) }}<span>Скопировать</span>
     </button>
     <button type="button" class="button" data-opencode-download>
-      {{ icon("download", 17) }}<span>Скачать {{ config.filename }}</span>
+      {{ icon("download", 16) }}<span>Скачать {{ config.filename }}</span>
     </button>
   </div>
 </div>
@@ -26,7 +26,6 @@
   <section class="card code-card" aria-labelledby="config-title">
     <div class="code-toolbar">
       <div class="code-toolbar__file">
-        <span class="code-dots" aria-hidden="true"><span></span><span></span><span></span></span>
         <span class="code-toolbar__name">{{ config.filename }}</span>
         <span class="badge badge--tag">JSONC</span>
       </div>
@@ -73,7 +72,6 @@
       </div>
       <p class="field__hint">
         Файл <code>{{ config.filename }}</code> положите в корень проекта OpenCode.
-        Альтернатива — скачать кнопкой выше.
       </p>
     </section>
 
@@ -96,7 +94,8 @@
         </li>
         <li>
           <span class="steps__num">2</span>
-          <div><strong>Экспортируйте ключ</strong>
+          <div>
+            <strong>Задайте ключ в окружении</strong>
             <div class="command"><code>FREEPROXY_API_KEY=…</code></div>
             {% if config.anonymous_mode %}
             <p class="field__hint">Для анонимного режима подойдёт любое непустое значение.</p>

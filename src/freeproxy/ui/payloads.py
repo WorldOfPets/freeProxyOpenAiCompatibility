@@ -297,6 +297,7 @@ async def overview_payload(state: Any) -> dict[str, Any]:
         "environment": settings.environment,
         "uptime_seconds": round(time.time() - state.started_at, 2),
         "default_alias": settings.default_alias,
+        "gateway_paused": bool(getattr(state, "gateway_paused", False)),
         "rate_limit": {
             "profile": state.client_policy.profile.value,
             "desired": settings.rate_limit_profile.value,

@@ -12,7 +12,7 @@
     </p>
   </div>
   <div class="page-head__actions">
-    <a class="button button--secondary" href="/ui/models">{{ icon("layers", 17) }}<span>Модели</span></a>
+    <a class="button button--secondary" href="/ui/models">{{ icon("layers", 16) }}<span>Модели</span></a>
   </div>
 </div>
 
@@ -32,7 +32,6 @@
         <h2 class="card__title">Запрос</h2>
         <p class="card__hint">Prompt и параметры не логируются.</p>
       </div>
-      <span class="badge badge--tag">SSE</span>
     </div>
 
     <div class="field">
@@ -70,13 +69,13 @@
 
     <div class="composer__actions">
       <button type="submit" class="button button--lg">
-        {{ icon("play", 17) }}<span>Отправить</span>
+        {{ icon("play", 16) }}<span>Отправить</span>
       </button>
       <button type="button" class="button button--danger button--lg" data-test-chat-stop hidden>
-        {{ icon("stop", 17) }}<span>Стоп</span>
+        {{ icon("stop", 16) }}<span>Стоп</span>
       </button>
     </div>
-    <p class="field__hint" data-test-chat-status role="status">Готов к запросу</p>
+    <p class="visually-hidden" data-test-chat-status>Готов к запросу</p>
   </form>
 
   <section class="card output-card" aria-labelledby="output-title">
@@ -85,34 +84,34 @@
         <h2 class="card__title" id="output-title">Ответ</h2>
         <p class="card__hint">Поток обновляется по мере поступления delta-событий.</p>
       </div>
-      <span class="badge badge--plain" data-test-chat-status-badge>ожидание</span>
+      <span class="badge badge--plain" data-test-chat-status-badge role="status">ожидание</span>
     </div>
 
     <div class="stream-meta" data-test-chat-meta>
       <span class="badge badge--tag" data-chat-provider hidden></span>
       <span class="badge badge--tag" data-chat-model hidden></span>
-      <span class="badge badge--plain" data-chat-finish hidden></span>
+      <span class="visually-hidden" data-chat-finish aria-hidden="true" hidden></span>
       <span class="stream-meta__request" data-chat-request hidden></span>
     </div>
 
-    <div class="token-stats" data-test-chat-usage hidden>
-      <div class="token">
-        <span>prompt</span>
-        <strong data-chat-prompt>—</strong>
+    <dl class="usage" data-test-chat-usage hidden>
+      <div>
+        <dt>prompt</dt>
+        <dd data-chat-prompt>—</dd>
       </div>
-      <div class="token">
-        <span>completion</span>
-        <strong data-chat-completion>—</strong>
+      <div>
+        <dt>completion</dt>
+        <dd data-chat-completion>—</dd>
       </div>
-      <div class="token">
-        <span>total</span>
-        <strong data-chat-total>—</strong>
+      <div>
+        <dt>total</dt>
+        <dd data-chat-total>—</dd>
       </div>
-    </div>
+    </dl>
 
     <div class="stream-wrap">
       <div class="stream-placeholder" data-chat-placeholder>
-        <span class="stream-placeholder__icon">{{ icon("terminal", 24) }}</span>
+        <span class="stream-placeholder__icon">{{ icon("terminal", 20) }}</span>
         <strong>Ответ появится здесь</strong>
         <span>Выберите модель, введите промпт и отправьте запрос.</span>
       </div>
@@ -128,7 +127,7 @@
     <details class="reasoning" data-chat-reasoning-box hidden>
       <summary>
         <span class="reasoning__chevron" aria-hidden="true"></span>
-        <span>Reasoning</span>
+        <span>Рассуждение</span>
         <span class="badge badge--plain" data-chat-reasoning-count>0 символов</span>
       </summary>
       <pre class="reasoning__text" data-test-chat-reasoning></pre>

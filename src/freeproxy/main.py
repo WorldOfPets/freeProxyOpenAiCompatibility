@@ -37,7 +37,7 @@ from .egress import EgressProxyMode, ProxyPool
 from .errors import ConfigurationError, ProxyError, VerificationRequired
 from .logging import configure_logging
 from .metrics import Metrics
-from .middleware import RequestContextMiddleware
+from .middleware import GatewayPauseMiddleware, RequestContextMiddleware
 from .native.arena import create_arena_app
 from .native.deepseek import create_deepseek_app
 from .native.giga import create_giga_app, resolve_giga_verify
@@ -484,7 +484,14 @@ def create_app(
     app.state.log_buffer = log_buffer
     app.state.ui_sessions = UISessionStore()
     app.state.admin_auth_throttle = AuthThrottle()
+    # Process-local operator pause, default off and reset on restart.
+    app.state.gateway_paused = False
 
+    # Gateway pause sits between RequestContext and the router: it runs after
+    # request IDs/security headers/access logging are installed, but before
+    # auth and any provider work. Registration order is reversed at runtime,
+    # so it is added before RequestContext (and BodyLimit is added after both).
+    app.add_middleware(GatewayPauseMiddleware)
     app.add_middleware(
         RequestContextMiddleware,
         profile_ref=lambda: (

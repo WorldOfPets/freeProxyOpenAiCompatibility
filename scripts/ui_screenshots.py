@@ -124,6 +124,27 @@ def _config() -> ProxyConfig:
             concurrency=1,
             enabled=False,
         ),
+        ProviderConfig(
+            id="yandex",
+            name="YandexGPT",
+            base_url="http://yandex.test/v1",
+            api_key="",
+            auth_mode="api-key",
+            auth_required=True,
+            folder_id="",
+            model_template="gpt://{folder}/{model}",
+            rewrite_response_model=True,
+            discover_models=False,
+            prefix="yandex",
+            enabled=False,
+            models=["yandexgpt-5.1"],
+            default_model="yandexgpt-5.1",
+            health_url="http://yandex.test/health",
+            max_rpm=10,
+            max_requests_per_day=400,
+            max_concurrency=2,
+            timeout_seconds=20,
+        ),
     ]
     return ProxyConfig(
         providers=providers,
@@ -404,7 +425,7 @@ def _login(page: Any, base_url: str) -> None:
     page.fill("#admin-key", ADMIN_KEY)
     page.click("button[type=submit]")
     page.wait_for_url(f"{base_url}/ui")
-    page.wait_for_selector(".hero")
+    page.wait_for_selector(".status-strip")
 
 
 def _open(page: Any, base_url: str, path: str, selector: str) -> None:
@@ -465,13 +486,13 @@ def _run_browser(base_url: str, output: Path) -> int:
             _capture(page, output, "login", "desktop")
             _login(page, base_url)
 
-            _open(page, base_url, "/ui", ".hero")
+            _open(page, base_url, "/ui", ".status-strip")
             _capture(page, output, "dashboard", "desktop")
-            _open(page, base_url, "/ui/providers", ".provider-grid")
+            _open(page, base_url, "/ui/providers", ".provider-table")
             _capture(page, output, "providers", "desktop")
-            _open(page, base_url, "/ui/models", ".alias-grid")
+            _open(page, base_url, "/ui/models", ".alias-list")
             _capture(page, output, "models", "desktop")
-            _open(page, base_url, "/ui/auth", ".auth-grid")
+            _open(page, base_url, "/ui/auth", ".auth-table")
             _capture(page, output, "auth", "desktop")
             _open(page, base_url, "/ui/logs", ".logs-wrap")
             _capture(page, output, "logs", "desktop")
@@ -494,13 +515,13 @@ def _run_browser(base_url: str, output: Path) -> int:
             _capture(page, output, "login", "mobile")
             _login(page, base_url)
 
-            _open(page, base_url, "/ui", ".hero")
+            _open(page, base_url, "/ui", ".status-strip")
             _capture(page, output, "dashboard", "mobile")
-            _open(page, base_url, "/ui/providers", ".provider-grid")
+            _open(page, base_url, "/ui/providers", ".provider-table")
             _capture(page, output, "providers", "mobile")
-            _open(page, base_url, "/ui/models", ".alias-grid")
+            _open(page, base_url, "/ui/models", ".alias-list")
             _capture(page, output, "models", "mobile")
-            _open(page, base_url, "/ui/auth", ".auth-grid")
+            _open(page, base_url, "/ui/auth", ".auth-table")
             _capture(page, output, "auth", "mobile")
             _open(page, base_url, "/ui/logs", ".logs-wrap")
             _capture(page, output, "logs", "mobile")
