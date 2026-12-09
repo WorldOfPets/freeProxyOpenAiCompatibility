@@ -2,12 +2,13 @@
 
 ## Почему один процесс
 
-Четыре основных upstream-протокола работают внутри одного FastAPI-сервиса:
+Пять основных upstream-протоколов работают внутри одного FastAPI-сервиса:
 
 - GLM: подпись, legacy Aliyun captcha/device-token pool (opt-in), WAF-ошибки, SSE;
 - Qwen: встроенный Playwright-page для WAF-защищённых запросов, SSE;
 - DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim;
-- GigaChat: OAuth-токен, валидация `2xx` и проброс валидных OpenAI JSON/SSE.
+- GigaChat: OAuth-токен, валидация `2xx` и проброс валидных OpenAI JSON/SSE;
+- YandexGPT: официальный OpenAI HTTP, `Api-Key`, model template, JSON/SSE.
 
 Дополнительно в форке есть экспериментальный браузерный провайдер Arena.ai:
 в общих конфигах он выключен (`enabled: false`) и включается только локальным
@@ -68,7 +69,7 @@ Qwen и Arena проксируют весь Playwright-контекст, пот�
 | `config.py` | pydantic-settings, `${ENV}`-подстановка, валидация провайдеров |
 | `api/dependencies.py` | аутентификация, admin-доступ, клиентские лимиты |
 | `rate_limit.py` | sliding window, UTC-квоты, композитный клиентский лимитер |
-| `services/routing.py` | alias'ы, namespace'ы, bare-модели, список моделей |
+| `services/routing.py` | алиасы, namespace'ы, bare-модели, список моделей |
 | `services/proxy.py` | валидация, retry/fallback, SSE, слоты, ошибки |
 | `providers/base.py` | breaker, RPM/квота/concurrency, health, discovery |
 | `providers/http.py` | auth-заголовки, `/models`, `/health`, URL'ы |
@@ -205,9 +206,9 @@ JSON: используются `${ENV_VAR}` / `${ENV_VAR:-default}`. При от
 - Discovery в фоне дергает `/models` (TTL — `FP_MODEL_DISCOVERY_TTL_SECONDS`);
   после успешного ответа `/v1/models` показывает только найденные модели.
   Статические `models` остаются fallback'ом, пока discovery ни разу не удался.
-- Для маршрутизации и валидации alias'ов `known_models` — объединение
+- Для маршрутизации и валидации алиасов `known_models` — объединение
   статических и найденных ID.
-- `/v1/models` показывает alias'ы и namespaced ID. Bare-модели принимаются, но
+- `/v1/models` показывает алиасы и namespaced ID. Bare-модели принимаются, но
   не перечисляются, чтобы не было коллизий.
 - `FP_STRICT_MODELS=true` запрещает неизвестные bare-модели (полезно, чтобы
   опечатка не уходила в upstream).

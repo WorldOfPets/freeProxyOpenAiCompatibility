@@ -11,8 +11,11 @@ from freeproxy.auth import cli as auth_cli
 from freeproxy.auth.exporters import export_all, export_provider
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import AuthStoreError, TokenStore, decode_jwt_expiry
+from freeproxy.config import ProxyConfig
 
-from .conftest import gateway, make_config, make_settings
+from .conftest import gateway, make_config, make_provider, make_settings
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _jwt(payload: dict) -> str:
@@ -49,6 +52,93 @@ def test_token_store_status_redacts_tokens(tmp_path):
     assert status["expired"] is False
     assert token not in json.dumps(status)
     assert status["token_length"] == len(token)
+
+
+def test_yandex_status_requires_api_key_and_folder_and_redacts_values(tmp_path):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": "folder-1"})
+    status = store.status()["yandex"]
+    assert status["configured"] is True
+    assert status["expires_at"] is None
+    assert status["expired"] is False
+    assert status["has_api_key"] is True
+    assert status["has_folder_id"] is True
+    serialized = json.dumps(status)
+    assert "test-yandex-key" not in serialized
+    assert "folder-1" not in serialized
+
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": ""})
+    partial = store.status()["yandex"]
+    assert partial["configured"] is False
+    assert partial["has_api_key"] is True
+    assert partial["has_folder_id"] is False
+
+    store.upsert("yandex", {"api_key": "replace-with-a-yandex-key", "folder_id": "folder-1"})
+    placeholder = store.status()["yandex"]
+    assert placeholder["configured"] is False
+    assert placeholder["has_api_key"] is False
+    assert placeholder["has_folder_id"] is True
+
+
+def _yandex_status_registry(tmp_path: Path) -> Path:
+    data = json.loads((ROOT / "config" / "providers.json").read_text(encoding="utf-8"))
+    for provider in data["providers"]:
+        if provider.get("id") == "yandex":
+            provider["api_key"] = "config-yandex-key"
+            provider["folder_id"] = "config-folder"
+            provider["enabled"] = True
+    path = tmp_path / "providers.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_auth_status_prints_yandex_presence_without_values(tmp_path, capsys):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": "folder-1"})
+    base_env = {"FP_PROVIDERS_FILE": str(ROOT / "config" / "providers.json")}
+
+    auth_cli._print_status(store, paths, env=base_env)
+    store_output = capsys.readouterr().out
+    assert "yandex" in store_output
+    assert "api_key=yes, folder=yes" in store_output
+    assert "source=store" in store_output
+    assert "test-yandex-key" not in store_output
+    assert "folder-1" not in store_output
+
+    empty_store = TokenStore(paths.store)
+    # remove the yandex entry to make the next checks env/config-only
+    empty_store.upsert("yandex", {"api_key": "", "folder_id": ""})
+    env_values = {
+        **base_env,
+        "YANDEX_API_KEY": "env-yandex-key",
+        "YANDEX_FOLDER_ID": "env-folder",
+    }
+    auth_cli._print_status(store, paths, env=env_values)
+    env_output = capsys.readouterr().out
+    assert "source=env" in env_output
+    assert "env-yandex-key" not in env_output
+    assert "env-folder" not in env_output
+
+    config_path = _yandex_status_registry(tmp_path)
+    auth_cli._print_status(
+        store,
+        paths,
+        env={"FP_PROVIDERS_FILE": str(config_path)},
+    )
+    config_output = capsys.readouterr().out
+    assert "source=config" in config_output
+    assert "config-yandex-key" not in config_output
+    assert "config-folder" not in config_output
+
+
+def test_auth_paths_include_manual_yandex_provider(tmp_path):
+    paths = _paths(tmp_path)
+    assert "yandex" in AuthPaths.providers()
+    assert paths.browser_profile("yandex") == paths.browser_dir / "yandex"
+    assert paths.export_dir_for("yandex") == paths.export_dir / "yandex"
+    assert paths.repo_for("yandex") == paths.export_dir
 
 
 def test_token_store_load_rejects_non_utf8(tmp_path):
@@ -133,6 +223,77 @@ async def test_admin_auth_status_redacts_token(tmp_path, monkeypatch):
         assert response.status_code == 200
         assert response.json()["providers"]["deepseek"]["configured"] is True
         assert "super-secret-token" not in response.text
+
+
+def _yandex_provider():
+    return make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        api_key="config-yandex-key",
+        auth_mode="api-key",
+        folder_id="config-folder",
+        model_template="gpt://{folder}/{model}",
+        discover_models=False,
+        rewrite_response_model=True,
+        health_url="https://yandex.test/v1/models",
+    )
+
+
+@pytest.mark.asyncio
+async def test_admin_auth_status_uses_store_env_and_config_for_yandex(tmp_path, monkeypatch):
+    async def handler(request):
+        raise AssertionError(f"unexpected upstream call: {request.url}")
+
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("yandex", {"api_key": "store-yandex-key", "folder_id": "store-folder"})
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(store.path))
+    monkeypatch.setenv("FP_PROVIDERS_FILE", str(ROOT / "config" / "providers.json"))
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.get(
+            "/admin/auth",
+            headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
+        )
+        body = response.json()["providers"]["yandex"]
+        assert body["configured"] is True
+        assert body["source"] == "store"
+        assert "store-yandex-key" not in response.text
+        assert "store-folder" not in response.text
+
+    monkeypatch.setenv("YANDEX_API_KEY", "env-yandex-key")
+    monkeypatch.setenv("YANDEX_FOLDER_ID", "env-folder")
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.get(
+            "/admin/auth",
+            headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
+        )
+        body = response.json()["providers"]["yandex"]
+        assert body["configured"] is True
+        assert body["source"] == "env"
+        assert "env-yandex-key" not in response.text
+        assert "env-folder" not in response.text
+
+    monkeypatch.delenv("YANDEX_API_KEY", raising=False)
+    monkeypatch.delenv("YANDEX_FOLDER_ID", raising=False)
+    store.upsert("yandex", {"api_key": "", "folder_id": ""})
+    base = make_config()
+    config = ProxyConfig(
+        providers=[*base.providers, _yandex_provider()],
+        aliases=base.aliases,
+    )
+    async with gateway(make_settings(), config, handler) as (_app, client):
+        response = await client.get(
+            "/admin/auth",
+            headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
+        )
+        body = response.json()["providers"]["yandex"]
+        assert body["configured"] is True
+        assert body["source"] == "config"
+        assert "config-yandex-key" not in response.text
+        assert "config-folder" not in response.text
 
 
 @pytest.mark.asyncio

@@ -3,12 +3,7 @@
 {% block title %}Ошибка {{ status_code }} — FreeProxyAPI{% endblock %}
 {% block content %}
 <section class="error-card" aria-labelledby="error-title">
-  <span class="status-orb status-orb--bad error-card__icon" aria-hidden="true">
-    {% if status_code == 404 %}{{ icon("search", 26) }}
-    {% elif status_code in (401, 403) %}{{ icon("lock", 26) }}
-    {% else %}{{ icon("alert", 26) }}{% endif %}
-  </span>
-  <p class="eyebrow">Ошибка {{ status_code }}</p>
+  <p class="error-code">{{ status_code }}</p>
   <h1 id="error-title">
     {% if status_code == 404 %}Страница не найдена
     {% elif status_code == 403 %}Доступ запрещён
@@ -23,8 +18,7 @@
   </p>
   <p class="muted">Код: <code>{{ code }}</code></p>
   <div class="error-card__actions">
-    <a class="button" href="/ui">{{ icon("arrow-right", 17) }}<span>На главную</span></a>
-    {% if authenticated %}<a class="button button--secondary" href="/ui/logs">Открыть логи</a>{% endif %}
+    <a class="button" href="/ui">{{ icon("arrow-right", 16) }}<span>На главную</span></a>
   </div>
 </section>
 {% endblock %}

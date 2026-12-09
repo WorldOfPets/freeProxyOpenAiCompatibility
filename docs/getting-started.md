@@ -208,10 +208,11 @@ curl.exe -H "Authorization: Bearer $env:FP_KEY" http://127.0.0.1:8080/v1/models
 `/readyz` перечисляет все включённые провайдеры; `ok` показывает, какие
 здоровы. Список моделей начинается с alias'ов, затем идут модели всех
 включённых провайдеров, даже если токен ещё не настроен. Пример `/health`:
-`{"status":"ok","service":"FreeProxyAPI","version":"0.1.0","environment":"local","uptime_seconds":1.19,"providers":6}`.
-`/health` считает все настроенные провайдеры, включая выключенные arena и
-pollinations, поэтому там `providers:6`; `/readyz` перечисляет только
-включённых и их здоровье, поэтому там 4.
+`{"status":"ok","service":"FreeProxyAPI","version":"0.1.0","environment":"local","uptime_seconds":1.19,"providers":7}`.
+`/health` считает всех провайдеров из реестра, включая выключенные по умолчанию
+yandex, arena и pollinations, поэтому там `providers:7`; `/readyz` перечисляет
+только включённых и их здоровье, поэтому по умолчанию там 4 (Yandex
+добавится, когда настроите его ключ).
 
 ```json
 {"id":"auto","object":"model","created":0,"owned_by":"freeproxy","provider":"auto","routing":["glm/glm-5.3-flash","qwen/qwen3.7-max","deepseek/deepseek-chat"]}

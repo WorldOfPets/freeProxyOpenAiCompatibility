@@ -32,6 +32,7 @@ class EnvState:
     port: int
     giga_configured: bool
     allow_anonymous: bool = False
+    admin_key_placeholder: bool = False
 
     def summary(self) -> str:
         if self.has_client_key:
@@ -40,7 +41,10 @@ class EnvState:
             key_state = "анонимный режим (FP_ALLOW_ANONYMOUS=true, ключ не требуется)"
         else:
             key_state = "клиентский ключ НЕ задан"
-        admin_state = "admin-ключ задан" if self.has_admin_key else "admin-ключ не задан"
+        if self.admin_key_placeholder:
+            admin_state = "admin-ключ — публичная заглушка"
+        else:
+            admin_state = "admin-ключ задан" if self.has_admin_key else "admin-ключ не задан"
         giga_state = "GigaChat настроен" if self.giga_configured else "GigaChat не настроен"
         return (
             f"{self.path.name}: {key_state}, {admin_state}; "
@@ -91,16 +95,19 @@ def inspect_env(
     merged = {**env_file, **values} if env_file is not None else values
     key = _first_key(merged)
     host, port = _host_port(merged)
+    admin = (env_value(merged, "FP_ADMIN_API_KEY") or "").strip()
+    admin_placeholder = bool(admin) and is_placeholder_key(admin)
     return EnvState(
         path=path,
         exists=path.is_file(),
         has_client_key=bool(key),
         client_key_length=len(key),
-        has_admin_key=bool((env_value(merged, "FP_ADMIN_API_KEY") or "").strip()),
+        has_admin_key=bool(admin) and not admin_placeholder,
         host=host,
         port=port,
         giga_configured=giga_configured(values, env_file),
         allow_anonymous=env_flag(merged, "FP_ALLOW_ANONYMOUS"),
+        admin_key_placeholder=admin_placeholder,
     )
 
 

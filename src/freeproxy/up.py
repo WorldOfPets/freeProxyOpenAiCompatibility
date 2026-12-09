@@ -56,6 +56,7 @@ from .config import (
     is_placeholder_key,
     load_proxy_config,
     parse_env_bool,
+    resolve_auth_store_path,
     resolve_giga_env,
 )
 from .doctor import ERROR, Finding, render, run_checks
@@ -925,6 +926,26 @@ def _tail(path: Path, lines: int = LOG_TAIL_LINES) -> str:
         return ""
 
 
+def _redact_secret_values(text: str, values: Mapping[str, str]) -> str:
+    """Remove current env secret values from a pre-existing gateway log tail.
+
+    Gateway logs should already be secret-free, but the file is opened in append
+    mode and may contain lines from an older .env or an older config error.
+    """
+    secrets: set[str] = set()
+    for name, value in values.items():
+        upper = name.upper()
+        if not any(marker in upper for marker in ("KEY", "TOKEN", "SECRET", "PASSWORD", "COOKIE")):
+            continue
+        for item in value.split(","):
+            item = item.strip()
+            if len(item) >= 8:
+                secrets.add(item)
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "<redacted>")
+    return text
+
+
 def check_models(client: httpx.Client, origin: str, key: str) -> None:
     """Verify ``/v1/models`` with the configured client key (or anonymously)."""
     headers = {"Authorization": f"Bearer {key}"} if key else None
@@ -964,7 +985,11 @@ def _provider_count(cwd: Path, raw: Mapping[str, str]) -> int | None:
     if not providers_file.is_absolute():
         providers_file = cwd / providers_file
     try:
-        config = load_proxy_config(providers_file, env=raw)
+        config = load_proxy_config(
+            providers_file,
+            env=raw,
+            auth_store=resolve_auth_store_path(raw),
+        )
     except (ConfigurationError, OSError, UnicodeError):
         return None
     return sum(1 for provider in config.providers if provider.enabled)
@@ -1054,6 +1079,8 @@ def _render_plan(
         f"  environment  {env_plan.path} ({env_plan.action})",
         "  doctor       would run read-only checks and print findings",
     ]
+    if args.force_env:
+        lines.append("  auth         would regenerate keys and set FP_ALLOW_ANONYMOUS=false")
     if ca_pending:
         lines.append("  CA           would install the GigaChat CA bundle")
     else:
@@ -1237,7 +1264,7 @@ def _run(args: argparse.Namespace) -> UpResult:
             if not _wait_for_health(client, origin, args.timeout):
                 _stop_spawned(spawned, pid_path())
                 spawned = None
-                tail = _tail(gateway_log)
+                tail = _redact_secret_values(_tail(gateway_log), raw)
                 print(f"--- {gateway_log} (last lines) ---", file=sys.stderr)
                 if tail:
                     print(tail, file=sys.stderr)

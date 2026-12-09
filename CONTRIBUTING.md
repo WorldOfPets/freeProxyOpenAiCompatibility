@@ -20,11 +20,16 @@ uv sync
 uv run playwright install chromium
 ```
 
+Full install/run reference: [docs/installation.md](docs/installation.md).
+Environment variables and `config/providers.json`:
+[docs/configuration.md](docs/configuration.md).
+
 ## Checks before opening a PR
 
 ```bash
 uv run ruff check .
 uv run ruff format --check .
+uv run python scripts/check_docs_links.py
 uv run pytest -q
 uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=65
 ```
@@ -69,16 +74,26 @@ public issue.
 
 ```text
 src/freeproxy/
-├── api/          # chat, models, health, admin routes and dependencies
-├── services/     # routing, proxy and streaming
-├── providers/    # HTTP adapter, breaker, limits, health
-├── native/       # GLM, Qwen, DeepSeek in-process providers
-├── auth/         # Playwright capture, token store, native export
-├── config.py     # pydantic-settings + providers.json
-├── rate_limit.py # sliding window, daily quota, client limiter
-└── middleware.py # request id, security headers, access log
-tests/            # pytest + mock upstream transports
-config/providers.json  # the only provider registry
+├── main.py              # create_app, lifespan, exception handlers
+├── config.py            # pydantic-settings + providers.json
+├── rate_limit.py        # sliding window, daily quota, client limiter
+├── middleware.py        # request id, security headers, access log
+├── metrics.py
+├── providers/           # HTTP-адаптер и runtime провайдера
+├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
+├── verification/        # HITL captcha/WAF/auth broker, CLI and profile handoff
+├── services/            # routing + proxy/streaming + shared admin operations
+├── auth/                # Playwright capture, token store, encrypted profile export/import
+├── ui/                  # /ui router, session/CSRF/CSP, payloads, SSE test chat
+├── templates/ui/        # Jinja2 pages (русский интерфейс)
+├── static/ui/           # локальные app.css/app.js без CDN
+└── api/                 # chat, models, health, admin
+tests/                   # pytest + mock upstream transport
+scripts/                 # smoke, check_upstreams, run_upstreams, check_docs_links
+config/                  # реестр провайдеров
+examples/opencode.jsonc  # готовый provider для OpenCode V2
+examples/opencode.demo.jsonc  # демо-конфиг без ключа (Pollinations)
+examples/opencode-multi-agent.jsonc  # primary + субагенты на разных моделях
 ```
 
 ## Streaming and rate-limit invariants
@@ -100,6 +115,72 @@ config/providers.json  # the only provider registry
 3. Update `README.md` and `docs/providers.md` (plus `docs/api.md` when the
    public surface changes).
 4. Keep the OpenAI-compatible request/response and SSE shapes unchanged.
+
+## Original projects
+
+FreeProxyAPI grew from three proxy servers for web chats. Their protocols were
+ported into `src/freeproxy/native/`, but the original projects remain a useful
+reference and are updated when the web APIs change:
+
+| Provider | Original proxy | License |
+|---|---|---|
+| DeepSeek Web | [ForgetMeAI/FreeDeepseekAPI](https://github.com/ForgetMeAI/FreeDeepseekAPI) | MIT |
+| Qwen Chat | [y13sint/FreeQwenApi](https://github.com/y13sint/FreeQwenApi) | not specified |
+| GLM / Z.AI | [izaart95-jpg/GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) | MIT |
+
+They no longer need to run alongside FreeProxyAPI: all three providers work
+inside one process. The GLM captcha code was ported from
+[GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) with the MIT
+attribution preserved in
+[`src/freeproxy/native/glm_captcha/LICENSE.glm-free-api`](src/freeproxy/native/glm_captcha/LICENSE.glm-free-api).
+The package is kept for compatibility, but the legacy solver is off by default
+(`FP_GLM_CAPTCHA_SOLVER=false`).
+
+## GitHub Wiki
+
+Docs from `docs/` are published automatically to the
+[GitHub Wiki](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/wiki)
+by [`.github/workflows/wiki.yml`](.github/workflows/wiki.yml) on pushes to
+`master` (and manually via `workflow_dispatch`).
+
+- `docs/*.md` is the source of truth; wiki pages are generated and must not be
+  edited by hand.
+- `Home.md` and `_Sidebar.md` are generated automatically.
+- Links between docs become wiki links; links to repository files become
+  absolute GitHub URLs.
+- Pages removed from `docs/` are removed from the wiki; manually created pages
+  are left alone.
+- Enable **Settings → Actions → General → Workflow permissions → Read and write
+  permissions** once, otherwise `GITHUB_TOKEN` cannot push the wiki. The first
+  wiki page must be created through the web UI (it already exists).
+
+Local check:
+
+```bash
+git clone https://github.com/WorldOfPets/freeProxyOpenAiCompatibility.wiki.git /tmp/wiki
+python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
+  --repo-url https://github.com/WorldOfPets/freeProxyOpenAiCompatibility
+```
+
+## ECC (skills / agents / plugins)
+
+The project uses the approach and materials from
+[affaan-m/ECC](https://github.com/affaan-m/ecc) (MIT):
+
+- `.opencode/skills/` contains adapted ECC skills: `fastapi-patterns`,
+  `python-patterns`, `api-design`, `security-review`, `error-handling`,
+  `verification-loop`.
+- `.opencode/agents/` contains read-only ECC subagents: `fastapi-reviewer`,
+  `python-reviewer`, `security-reviewer`. Their frontmatter is converted to
+  OpenCode V2, the model is inherited from the parent, and edit/shell access is
+  restricted.
+- `AGENTS.md` contains the project rules for agents.
+- The full ECC OpenCode plugin is not vendored: it pulls a Node/TypeScript
+  runtime and hooks that the Python service does not need. If you need full
+  ECC, install it from the upstream repository and do not duplicate the skills.
+
+Attribution and license: [.opencode/README.md](.opencode/README.md),
+`.opencode/ECC-LICENSE`.
 
 ## Pull request checklist
 

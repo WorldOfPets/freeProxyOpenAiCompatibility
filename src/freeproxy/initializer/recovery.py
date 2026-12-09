@@ -16,6 +16,7 @@ from pathlib import Path
 
 import httpx
 
+from ..config import env_value, is_placeholder_key
 from .clients import client_choices
 from .envfile import EnvState, inspect_env
 from .launch import gateway_origin
@@ -100,6 +101,12 @@ def detect_installation(
     issues: list[str] = []
     if not env_state.has_client_key:
         issues.append("в .env нет клиентского ключа (FP_API_KEYS)")
+    admin_value = (env_value(values, "FP_ADMIN_API_KEY") or "").strip()
+    if admin_value and is_placeholder_key(admin_value):
+        issues.append(
+            "FP_ADMIN_API_KEY содержит публичную заглушку; замените её "
+            "через `freeproxy-up --force-env`"
+        )
     if not providers:
         issues.append("нет авторизованного провайдера")
     gateway_healthy = _gateway_healthy(gateway_origin(values), include_network=include_network)

@@ -8,24 +8,26 @@ import pytest
 from freeproxy.auth import capture
 from freeproxy.auth.capture import SPECS, ProviderSpec
 from freeproxy.auth.cli import _login_providers
+from freeproxy.auth.manual import MANUAL_LOGIN_SPECS
 from freeproxy.auth.paths import AuthPaths
 
 
 def test_login_all_includes_every_store_provider():
-    assert _login_providers("all") == ("deepseek", "qwen", "glm", "arena")
+    assert _login_providers("all") == ("deepseek", "qwen", "glm", "arena", "yandex")
     assert _login_providers("arena") == ("arena",)
 
 
 def test_login_all_matches_store_and_specs():
     providers = _login_providers("all")
     assert providers == AuthPaths.providers()
-    assert set(providers) == set(SPECS)
+    assert set(providers) == set(SPECS) | set(MANUAL_LOGIN_SPECS)
 
 
 def test_login_all_skips_arena_in_headless_mode():
     providers = _login_providers("all", headless=True)
-    assert providers == ("deepseek", "qwen", "glm")
+    assert providers == ("deepseek", "qwen", "glm", "yandex")
     assert "arena" not in providers
+    assert "yandex" in providers
 
 
 def test_single_arena_login_is_not_skipped_in_headless_mode():

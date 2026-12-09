@@ -35,6 +35,9 @@ Go. Всё изменяемое состояние остаётся в дома�
 | Linux | `$XDG_DATA_HOME/freeproxy` (`~/.local/share/freeproxy`) | `FP_HOME` |
 | Любая | каталог запуска (режим разработки) | `FP_HOME` |
 
+На Windows ничего не записывается в `Program Files` и не требуется UAC:
+данные и окружение остаются в `%LOCALAPPDATA%\FreeProxyAPI`.
+
 Внутри `FP_HOME`:
 
 ```text

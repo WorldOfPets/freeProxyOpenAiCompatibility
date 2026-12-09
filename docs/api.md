@@ -9,7 +9,16 @@ Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`. Локальный HTML-ин
 ## Авторизация
 
 Клиент передаёт один из ключей `FP_API_KEYS` (каждый ключ — минимум 16
-символов):
+символов). Публичные placeholder-значения запрещены: ключ не должен
+начинаться (без учёта регистра) с `replace-with`, `replace_with`, `replaceme`,
+`changeme`, `change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-` или
+`sk-placeholder-`. Проверка префиксная: например, `sk-your-...` отклоняется, а
+`sk-live-...` проходит. `FP_ADMIN_API_KEY`, если задан, подчиняется тем же
+правилам. `Settings` и шлюз проверяют это при загрузке: при найденной заглушке
+старт завершается ошибкой `FP_API_KEYS contains a public placeholder` без
+вывода значения ключа. `freeproxy-up --force-env` пересоздаёт `.env` с backup,
+но не исправляет placeholder в process environment; для явного анонимного
+loopback оставьте `FP_API_KEYS` пустым и задайте `FP_ALLOW_ANONYMOUS=true`:
 
 ```http
 Authorization: Bearer <key>
@@ -181,7 +190,7 @@ X-Accel-Buffering: no
 ```
 
 `X-FreeProxy-Fallback: true` означает, что ответ пришёл не от первого
-кандидата alias'а. Заголовки `X-FreeProxy-Fallback` и `X-FreeProxy-Provider`
+кандидата алиаса. Заголовки `X-FreeProxy-Fallback` и `X-FreeProxy-Provider`
 считаются по фактическому списку target'ов после фильтрации: например, при
 непустом `tools` Arena исключается, а `arena-ai` начинается с Qwen. Если provider
 вернул `404 model_not_found` (например, Arena не нашла модель в каталоге),
@@ -284,9 +293,9 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:8080/v1/models
 upstream'а; статический список из конфига используется, пока discovery не удался.
 Alias'ы и маршрутизация при этом продолжают принимать настроенные ID.
 
-Посмотреть alias'ы, провайдеров и тот же список моделей без запуска клиента:
+Посмотреть алиасы, провайдеров и тот же список моделей без запуска клиента:
 `uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`);
-подробнее — [README](../README.md#модели-и-aliasы). Вывод `--json` у CLI-команд
+подробнее — [README](../README.md#модели-и-алиасы). Вывод `--json` у CLI-команд
 ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. На не-UTF консоли обычный
 вывод продолжает работать: символы, которые не может закодировать её кодовая
 страница, заменяются на `?` в stdout и на `\uXXXX` в stderr, а JSON остаётся
@@ -306,7 +315,8 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
   "version": "0.1.0",
   "environment": "local",
   "uptime_seconds": 42.1,
-  "providers": 3
+  "providers": 3,
+  "paused": false
 }
 ```
 
@@ -328,7 +338,38 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 ```
 
 Публичный `/readyz` не раскрывает коды/латентность/режим upstream'ов.
-Детали доступны в `/admin/status`.
+Детали доступны в `/admin/status`. При включённой паузе `/readyz` сразу
+отвечает `503` со `status: paused` и `Cache-Control: no-store`, намеренно без
+карты `providers`, и не опрашивает провайдеров.
+
+### Пауза шлюза
+
+Оператор может поставить шлюз на паузу из UI (`POST /ui/api/gateway-pause`).
+Endpoint требует UI-сессию и CSRF-заголовок: в режиме admin-ключа нужен вход,
+в loopback-режиме достаточно сессии, которую выдаёт `/ui`, но CSRF всё равно
+проверяется. Флаг живёт в памяти процесса: по умолчанию выключен, сбрасывается
+при перезапуске и не разделяется между несколькими worker'ами или процессами.
+Пока пауза включена, новые клиентские запросы ко всем клиентским путям
+(`/v1`, `/v1/*`, `/chat/completions`, `/responses`, `/models`) получают `503`:
+
+```json
+{
+  "error": {
+    "message": "Gateway is paused by the operator",
+    "type": "service_unavailable_error",
+    "code": "gateway_paused",
+    "param": null
+  }
+}
+```
+
+Заголовки `Retry-After: 30` и `Cache-Control: no-store`. Похожие, но не
+клиентские пути (`/v10`, `/v1alpha`) не блокируются. Блокируются только новые
+запросы; стримы, начатые до паузы, не обрываются. `/ui`, `/ui/*`, `/health`,
+`/admin/*` и `/docs` продолжают работать, `/health` отвечает `200` с
+`"paused": true`, а `/readyz` отвечает `503` с телом
+`{"status": "paused", "paused": true, ...}`, `Cache-Control: no-store` и без
+карты `providers`; upstream'ы при этом не опрашиваются.
 
 ## Админка
 
@@ -431,6 +472,7 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 503 | `provider_unavailable` | все кандидаты недоступны/в cooldown |
 | 503 | `provider_busy` | не дождались слота concurrency |
 | 503 | `gateway_busy` | не дождались общего слота |
+| 503 | `gateway_paused` | оператор поставил шлюз на паузу; новые клиентские запросы отклоняются |
 | 500 | `internal_error` | непредвиденная ошибка (детали только в логе) |
 
 `408 request_timeout` возвращается только при таймауте чтения тела запроса;

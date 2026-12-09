@@ -1,5 +1,9 @@
 # Новые провайдеры: исследование доступности в России
 
+> **Дата:** 2026-12-07 · **Обновлено:** 2026-12-07
+> **Статус:** заморожено (историческое исследование)
+> **Решение:** GigaChat и YandexGPT реализованы, Arena — experimental; остальные кандидаты — `not planned`.
+
 Дата проверки: 2026-12-07. Связано с issue #10 и трекером #2.
 
 ## Задача
@@ -14,7 +18,7 @@
 | Кандидат | Доступ из РФ | API | Решение |
 |---|---|---|---|
 | GigaChat | Да | Официальный, OpenAI-совместимый | Реализован (#4) |
-| YandexGPT | Да | Официальный, Chat Completions + Responses | Новый issue #129 |
+| YandexGPT | Да | Официальный, Chat Completions + Responses | Реализован HTTP (#129) |
 | Cloudflare Workers AI | Ограниченно | Официальный, OpenAI-совместимый | Not planned до стабильного доступа |
 | OpenRouter free | Нет | Официальный, OpenAI-совместимый | Not planned |
 | Hugging Face Inference | Нестабильно | Router, chat-only | Not planned |
@@ -29,8 +33,9 @@
 - OpenAI-совместимые Chat Completions и Responses API; base URL из консоли
   AI Studio (`https://llm.api.cloud.yandex.net/v1`, в примерах —
   `YANDEX_AI_ENDPOINT + "/v1"`).
-- Auth: API-ключ (`Authorization: Api-Key <key>`), folder ID через
-  `project`/`OpenAI-Project` или `x-folder-id`; IAM-токен тоже поддерживается.
+- Auth: API-ключ (`Authorization: Api-Key <key>`), folder ID через заголовки
+  `OpenAI-Project`/`x-project` (в примерах также встречается `x-folder-id`
+  или `project`); IAM-токен тоже поддерживается.
 - Модели: `gpt://<folder_id>/<model>`; примеры — `yandexgpt-5.1`,
   `yandexgpt-5`, `aliceai-llm`, `aliceai-llm-flash`. Актуальный список — в
   консоли; YandexGPT Lite 5 отключён 15.11.2026.
@@ -49,16 +54,15 @@
 - Лимиты зависят от модели и аккаунта: sync concurrency 10, квоты токенов в
   минуту; сверх квоты — 429. Нужны консервативные `max_rpm` и
   `max_concurrency`.
-- Схема `Api-Key` не совпадает с текущими `auth_mode: bearer`/`x-api-key`;
-  нужен новый auth mode или native adapter.
+- `auth_mode: api-key` добавлен в HTTP-слой; native adapter для `Api-Key`
+  больше не нужен.
 - Model URI требует folder ID; gateway подставляет его из env, клиент видит
   `yandex/<model>`.
 
 ### Интеграция
 
-- HTTP-провайдер `yandex` (namespace `yandex/...`) поверх
-  OpenAI-совместимого endpoint; native adapter — если HTTP-слой не сможет
-  поддержать `Api-Key` + model URI.
+- Реализован HTTP-провайдер `yandex` (namespace `yandex/...`) поверх
+  OpenAI-совместимого endpoint; native adapter не требуется.
 - Env: `YANDEX_API_KEY`, `YANDEX_FOLDER_ID`; в `config/providers.json` только
   `${ENV}`-подстановки.
 - Тесты: `httpx.MockTransport` — auth header, model URI, SSE, tools,
@@ -117,4 +121,4 @@ OpenAI-совместимый endpoint и free tier 10 000 Neurons/день бе
 - OpenRouter limits: <https://openrouter.ai/docs/api-reference/limits>
 - Hugging Face Inference Providers: <https://huggingface.co/docs/inference-providers>
 - DuckDuckGo AI Chat / Pollinations / Arena: #15, #14 и
-  `docs/providers/demo-research.md`, `docs/providers/arena-research.md`.
+  `docs/research/demo-research.md`, `docs/research/arena-research.md`.

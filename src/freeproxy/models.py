@@ -32,6 +32,7 @@ from .config import (
     ProviderConfig,
     Settings,
     load_proxy_config,
+    validation_errors,
 )
 
 DEFAULT_HOST = "127.0.0.1"
@@ -77,7 +78,8 @@ def _load_settings(root: Path) -> tuple[Settings | None, str | None]:
     try:
         settings = Settings(_env_file=str(env_file) if env_file.is_file() else None)
     except ValidationError as exc:
-        first = exc.errors()[0] if exc.errors() else {}
+        errors = validation_errors(exc)
+        first = errors[0] if errors else {}
         location = ".".join(str(part) for part in first.get("loc", ()))
         message = str(first.get("msg", "invalid value")).removeprefix("Value error, ")
         detail = f"{location}: {message}" if location else message
@@ -164,7 +166,11 @@ def collect(
 
     providers_file = _resolve_path(root, settings.providers_file)
     try:
-        config = load_proxy_config(providers_file, env=raw)
+        config = load_proxy_config(
+            providers_file,
+            env=raw,
+            auth_store=settings.auth_store_path,
+        )
     except ConfigurationError as exc:
         raise ModelsError(f"config: {exc}") from None
     except (OSError, UnicodeError) as exc:

@@ -9,6 +9,7 @@ Node.js и Go в runtime не нужны.
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
+| YandexGPT (Yandex AI Studio) | прямой HTTP, OpenAI-compatible | — | `YANDEX_API_KEY`, `YANDEX_FOLDER_ID`; выключен по умолчанию |
 | Arena.ai (эксперим.) | браузер Playwright + cookies | — | `freeproxy-auth login arena`; выключен по умолчанию, локальный opt-in, нарушает ToS |
 | Pollinations Classic | обычный HTTP-провайдер, OpenAI-compatible | — | **только opt-in**: `FP_DEMO_PROVIDER=true`, без ключа; локальный лимит 60/мин, 1000/день |
 
@@ -37,9 +38,9 @@ GigaChat и `freeproxy-verify` остаются прямыми; при отсу�
 провайдер не переключается на direct. Настройка, режимы и ограничения:
 [egress-proxy.md](egress-proxy.md).
 
-## Модели и alias'ы
+## Модели и алиасы
 
-Список моделей, префиксов и alias'ов без догадок:
+Список моделей, префиксов и алиасов без догадок:
 
 ```bash
 uv run freeproxy-models              # локальный конфиг + /v1/models шлюза
@@ -51,8 +52,17 @@ uv run freeproxy-models --aliases
 
 Команда не печатает значения ключей. Если шлюз недоступен, она показывает
 локальный конфиг и примечание. Exit code: `0` — успех, `1` — ошибка
-настроек/`config/providers.json`, `2` — неверные аргументы. Подробнее:
-[README](../README.md#модели-и-aliasы).
+настроек/`config/providers.json`, `2` — неверные аргументы. `--json` отдаёт
+`aliases`, `providers` (`id`, `prefix`, `enabled`, `models`, `default_model`),
+`advertised`, `source` (`gateway`/`local`) и `default_alias`.
+
+Список моделей обновляется из upstream'ов в фоне (`/models`), TTL задаётся
+`FP_MODEL_DISCOVERY_TTL_SECONDS`. После успешного discovery `/v1/models`
+показывает только модели upstream'а; если он недоступен, используются
+статически прописанные модели из конфига. Для Qwen список аккаунта появляется
+только после первого чата, который запускает браузер: до этого `/v1/models`
+отдаёт статический список. Подробнее:
+[README](../README.md#модели-и-алиасы).
 
 ## GLM / Z.AI
 
@@ -437,6 +447,34 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
 - Vision/файлы не конвертируются: тело уходит как есть, поэтому поддержка
   зависит от модели и формата запроса.
 
+## YandexGPT (Yandex AI Studio)
+
+Официальный OpenAI-совместимый HTTP-провайдер `yandex`. Работает без
+native-адаптера, браузера и OAuth:
+
+- `auth_mode: "api-key"` → `Authorization: Api-Key <key>`; ключ и folder ID
+  предпочтительно сохранять через `freeproxy-auth login yandex` (или
+  `login all`) в token store. `auth_required: true` не даёт включённому
+  провайдеру остаться без значений; при неполных кредах `auto_enable` оставляет
+  его disabled;
+- folder ID задаётся через `folder_id` и заголовки `OpenAI-Project` /
+  `x-project` в `extra_headers`;
+- клиент видит `yandex/<model>`, наверх уходит
+  `gpt://<folder_id>/<model>` (`model_template`);
+- используется `max_completion_tokens`, `max_tokens` переносится;
+- `discover_models: false`: `/v1/models` отдаёт статический список без
+  folder ID;
+- `rewrite_response_model: true`: upstream model URI заменяется на публичный
+  ID в JSON/SSE/error body;
+- `supports_vision: false`: запросы с изображениями в Yandex не уходят,
+  explicit `yandex/...` + image даёт `400 unsupported_image_input`;
+- провайдер **выключен по умолчанию** и не входит в алиасы; `auto_enable`
+  включает его при старте, если креды есть в token store или
+  `YANDEX_*`/локальном реестре. Env/config важнее token store.
+
+Полный гайд: [providers/yandexgpt.md](providers/yandexgpt.md).
+Исследование: [research/new-providers-research.md](research/new-providers-research.md#yandexgpt-yandex-ai-studio).
+
 ## Pollinations Classic (демо-провайдер)
 
 Опциональный провайдер **без авторизации** для проверки установки: 60 запросов
@@ -482,7 +520,11 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 Endpoint upstream: `POST https://text.pollinations.ai/openai`, каталог моделей —
 `GET https://text.pollinations.ai/models`. Модель по умолчанию — `openai-fast`;
-`tools` и принудительный `max_tokens` для демо отключены.
+`tools` и принудительный `max_tokens` для демо отключены. Модель
+`pollinations/openai-fast` доступна напрямую и **не входит** в алиас `auto`.
+Перед отправкой в Pollinations шлюз убирает `tools` и обрезает длинные
+системные промпты/историю демо-запроса, чтобы не получать `413` от публичного
+API с лимитом 16 000 символов.
 
 Ошибки: `402` (и `429`) приходят клиенту с сохранённым `Retry-After` и
 OpenAI-совместимым телом; `401` upstream не даёт утечки заголовков клиента и
@@ -491,7 +533,7 @@ OpenAI-совместимым телом; `401` upstream не даёт утеч�
 `/admin/status` содержит `"demo": true`.
 
 Исследование кандидатов (DuckDuckGo AI Chat, AI Horde и другие):
-[demo-research.md](providers/demo-research.md).
+[demo-research.md](research/demo-research.md).
 
 ## Исследованные кандидаты
 
@@ -513,7 +555,7 @@ ToS запрещают автоматизированный доступ. В э�
 
 - [providers/arena-experimental.md](providers/arena-experimental.md) — запуск,
   ограничения и предупреждение о ToS.
-- [providers/arena-research.md](providers/arena-research.md) — исследование,
+- [research/arena-research.md](research/arena-research.md) — исследование,
   ссылки и обоснование решения для upstream.
 
 ## Конфигурация
@@ -553,9 +595,34 @@ ToS запрещают автоматизированный доступ. В э�
 - `demo`: `true` только у демо-провайдера (Pollinations); такие провайдеры не
   считаются нативными и включаются только явным opt-in.
 - `verification`: `true` разрешает HITL-сессию при captcha/WAF/auth-ошибке.
-  Включено для `glm`, `qwen`, `deepseek`, `arena`; для `giga`/`pollinations` —
-  `false`. Даже с `false` GigaChat возвращает actionable `env_config`-ошибку.
-  Подробно: [verification.md](verification.md).
+  Включено для `glm`, `qwen`, `deepseek`, `arena`; для
+  `giga`/`yandex`/`pollinations` — `false`. Даже с `false` GigaChat
+  возвращает actionable `env_config`-ошибку. Подробно:
+  [verification.md](verification.md).
+- `auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Api-Key <key>`) или
+  `none`.
+- `auto_enable`: `true` только у Yandex; при старте включает провайдера, если
+  token store (или env/config) содержит API-ключ и folder ID. Неполные
+  credentials оставляют провайдера disabled. Явный `"enabled": false` в JSON
+  или local config важнее `auto_enable`; `"enabled": true` без credentials
+  тоже не активирует его.
+- `folder_id`: ID каталога/проекта для `model_template`; не выводится в
+  статусе, логах и ответах. Обязателен, если включённый провайдер использует
+  `{folder}` в шаблоне.
+- `model_template`: шаблон upstream-модели, по умолчанию `"{model}"`.
+  Поддерживаются только `{model}` (ровно один раз) и `{folder}`;
+  подстановка идёт без `str.format`, поэтому имя модели не интерпретируется
+  как форматная строка. Пробелы и control-символы запрещены. Если есть
+  `{folder}`, `discover_models` должен быть `false`, а
+  `rewrite_response_model` — `true`, иначе загрузка конфига падает.
+- `max_tokens_field`: `max_tokens` (по умолчанию) или
+  `max_completion_tokens`; второй вариант переносит клиентский `max_tokens`.
+- `discover_models`: `true` по умолчанию; `false` отключает фоновый
+  `GET /models` и оставляет статический список (Yandex).
+- `supports_vision`: `true` по умолчанию; `false` исключает провайдера из
+  запросов с image-частями.
+- `rewrite_response_model`: `true` заменяет upstream model URI на публичный
+  ID в JSON, SSE и error body (Yandex, чтобы не утекал folder ID).
 
 ## Как шлюз общается с провайдерами
 
@@ -603,18 +670,20 @@ OAuth-креденшелы из окружения (`GIGA_*`) и не испол
 }
 ```
 
-`auth_mode`: `bearer`, `x-api-key` или `none`. Секреты храните через
+`auth_mode`: `bearer`, `x-api-key`, `api-key` или `none`. Секреты храните через
 `${ENV_VAR}` / `${ENV_VAR:-default}`, не в JSON.
 
 ## Research
 
-- [Новые провайдеры: доступность в России](providers/new-providers-research.md) —
+- [Новые провайдеры: доступность в России](research/new-providers-research.md) —
   YandexGPT, Cloudflare Workers AI, OpenRouter, Hugging Face, DuckDuckGo,
   Pollinations и Arena: решения и причины.
-- [arena.ai](providers/arena-research.md) — upstream `not planned`; в этом форке
+- [YandexGPT (Yandex AI Studio)](providers/yandexgpt.md) — HTTP-провайдер:
+  ключ/folder ID, model URI, `max_completion_tokens`, tools, лимиты и ошибки.
+- [arena.ai](research/arena-research.md) — upstream `not planned`; в этом форке
   реализован экспериментальный opt-in (`native: "arena"`), но ToS по-прежнему
   запрещают автоматизацию и прокси-доступ третьих лиц.
-- [Pollinations Classic](providers/demo-research.md) — сравнение демо-провайдеров
+- [Pollinations Classic](research/demo-research.md) — сравнение демо-провайдеров
   без авторизации.
 
 ## Проверка
@@ -628,5 +697,6 @@ curl -H "Authorization: Bearer <ключ>" http://127.0.0.1:8080/v1/models
 
 `check_upstreams.py` проверяет веб-провайдеры по token store, Arena — по
 cookies `arena-auth-prod-v1` или числовым чанкам `arena-auth-prod-v1.0`,
-`.1`, ...; GigaChat — по наличию `GIGA_*` креденшелов, а внешние — по health
-URL. Ключи и токены не печатаются.
+`.1`, ...; GigaChat — по наличию `GIGA_*` креденшелов, Yandex — по
+`GET /models` с `Api-Key` и project-заголовками, а остальные внешние — по
+health URL. Ключи и токены не печатаются.
