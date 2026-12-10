@@ -213,7 +213,7 @@ class Wizard:
         self.console.stage(1, TOTAL_STAGES, STAGE_TITLES[0])
         self.console.progress(1, TOTAL_STAGES)
         try:
-            parse_port(env_value(merged_env(self.cwd), "FP_PORT"))
+            effective_port = parse_port(env_value(merged_env(self.cwd), "FP_PORT"))
         except ValueError as exc:
             self.console.error(
                 f"некорректный FP_PORT: {exc}.",
@@ -253,14 +253,14 @@ class Wizard:
         self.console.stage(2, TOTAL_STAGES, STAGE_TITLES[1])
         self.console.progress(2, TOTAL_STAGES)
         if self.dry_run:
-            plan = ensure_environment(self.cwd, dry_run=True)
+            plan = ensure_environment(self.cwd, port=effective_port, dry_run=True)
             self.console.info(f"[dry-run] .env: {plan.path} ({plan.action}); ключи не печатаются.")
         else:
             self.console.line(
                 "Создаю или проверяю .env (ключи генерируются безопасно, не печатаются)..."
             )
             try:
-                plan = ensure_environment(self.cwd)
+                plan = ensure_environment(self.cwd, port=effective_port)
             except Exception as exc:  # UpError and friends
                 return self._fail(exc)
             process_env, env_file = self._env_sources()

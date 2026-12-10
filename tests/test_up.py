@@ -2109,6 +2109,108 @@ def test_force_env_port_flag_overrides_invalid_process_port(
     assert "would-overwrite" in capsys.readouterr().out
 
 
+def test_force_env_uses_valid_process_port_over_invalid_dotenv_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT=abc\nFP_API_KEYS={KEY}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FP_PORT", "9090")
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--force-env", "--no-opencode"])
+
+    assert code == 0
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_PORT"] == "9090"
+    backups = list(tmp_path.glob(".env.bak-*"))
+    assert len(backups) == 1
+    assert "FP_PORT=abc" in backups[0].read_text(encoding="utf-8")
+    assert f"FP_API_KEYS={KEY}" in backups[0].read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("dotenv_port", ["abc", "8080"])
+@pytest.mark.parametrize("process_port", [None, "abc"])
+def test_base_url_overrides_invalid_port_sources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dotenv_port: str,
+    process_port: str | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT={dotenv_port}\nFP_API_KEYS={KEY}\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    if process_port is not None:
+        monkeypatch.setenv("FP_PORT", process_port)
+
+    code = up.main(["--base-url", "http://127.0.0.1:9090", "--dry-run", "--no-opencode"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    captured = capsys.readouterr()
+    assert "http://127.0.0.1:9090" in captured.out
+    assert "FP_PORT" not in captured.err
+
+
+def test_port_flag_overrides_base_url_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+
+    code = up.main(
+        [
+            "--base-url",
+            "http://127.0.0.1:9090",
+            "--port",
+            "9091",
+            "--dry-run",
+            "--no-opencode",
+        ]
+    )
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "http://127.0.0.1:9091" in output
+    assert "http://127.0.0.1:9090" not in output
+
+
+@pytest.mark.parametrize("raw_port", ["+1", "1_000", "0x50", "80 80"])
+def test_parse_port_rejects_non_canonical_digits(raw_port: str) -> None:
+    with pytest.raises(ValueError, match="1 and 65535"):
+        up.parse_port(raw_port)
+
+
+def test_parse_port_accepts_blank_and_canonical_digits() -> None:
+    assert up.parse_port(None) == 8080
+    assert up.parse_port("  ") == 8080
+    assert up.parse_port("8080") == 8080
+    assert up.parse_port("00008080") == 8080
+    assert up.parse_port("1") == 1
+    assert up.parse_port("65535") == 65535
+
+
+def test_parse_port_rejects_overlong_digit_string() -> None:
+    with pytest.raises(ValueError, match="1 and 65535"):
+        up.parse_port("9" * 5000)
+
+
 def test_check_port_only_probes_local_hosts() -> None:
     assert up._check_port("127.0.0.1") is True
     assert up._check_port("[::1]") is True
@@ -2569,6 +2671,15 @@ def test_base_url_with_credentials_is_usage_error(
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as info:
         up.main(["--base-url", "http://user:pass@127.0.0.1:8080"])
+    assert info.value.code == 2
+
+
+def test_base_url_with_zero_port_is_usage_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as info:
+        up.main(["--base-url", "http://127.0.0.1:0"])
     assert info.value.code == 2
 
 

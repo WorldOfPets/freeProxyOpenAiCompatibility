@@ -150,9 +150,11 @@ def normalise_origin(value: str) -> str:
     if parts.path not in {"", "/"}:
         raise ValueError("base URL must contain only a host and optional port, no path")
     try:
-        _ = parts.port
+        url_port = parts.port
     except ValueError:
         raise ValueError("base URL has an invalid port") from None
+    if url_port is not None and not 1 <= url_port <= 65535:
+        raise ValueError("base URL port must be between 1 and 65535")
     host = parts.hostname
     if not host or any(ch.isspace() for ch in host):
         raise ValueError("base URL must contain a valid host")
@@ -550,6 +552,11 @@ def ensure_env(
 ) -> EnvPlan:
     """Create or keep ``cwd/.env``; never overwrite without ``force_env``.
 
+    *port* is the effective port already resolved by the caller (``--port``,
+    ``--base-url``, process environment or ``.env``). It is validated before
+    any key generation, backup or write. When omitted, the port stored in the
+    existing ``.env`` is validated instead.
+
     ``.env`` must be a regular file. A symlink (dangling or valid) is refused
     unless ``force_env`` is set; with ``force_env`` the link itself is backed up
     and replaced by a fresh regular file without reading or writing its target.
@@ -571,8 +578,9 @@ def ensure_env(
     except ValueError as exc:
         raise UpError(
             str(exc),
-            "Set FP_PORT to an integer between 1 and 65535 in .env, or pass "
-            "`--port <port>`; the file was not modified.",
+            "Set FP_PORT to an integer between 1 and 65535 in .env or the "
+            "process environment, or pass `--port <port>`; the file was not "
+            "modified.",
         ) from None
 
     if exists and not force_env:
@@ -1226,26 +1234,68 @@ def _can_launch_opencode() -> bool:
 # Plan / run
 
 
-def _resolve_target(args: argparse.Namespace, raw: Mapping[str, str]) -> tuple[str, str, int]:
+def _origin_port(origin: str) -> int:
+    """Port encoded in ``--base-url`` (scheme default when omitted)."""
+    parts = urlsplit(origin)
+    port = parts.port
+    if port is None:
+        return 443 if parts.scheme == "https" else 80
+    return port
+
+
+def _effective_port_override(
+    args: argparse.Namespace, process_env: Mapping[str, str]
+) -> int | None:
+    """Port that overrides ``.env`` before any file write.
+
+    ``None`` means there is no CLI/process override, so ``ensure_env`` must
+    validate the port stored in ``.env``. The priority matches the runtime:
+    ``--port``, then ``--base-url``, then a process-environment ``FP_PORT``
+    (a blank process value means the default, as it does in pydantic-settings).
+    """
+    if args.port is not None:
+        return args.port
+    if args.base_url:
+        return _origin_port(args.base_url)
+    raw_port = env_value(process_env, "FP_PORT")
+    if raw_port is None:
+        return None
+    return parse_port(raw_port)
+
+
+def _effective_port(args: argparse.Namespace, raw: Mapping[str, str]) -> int:
+    """Resolve the port used by the health probe and the spawned gateway."""
+    if args.port is not None:
+        return args.port
+    if args.base_url:
+        return _origin_port(args.base_url)
+    return parse_port(env_value(raw, "FP_PORT"))
+
+
+def _origin_with_port(origin: str, port: int) -> str:
+    parts = urlsplit(origin)
+    host = parts.hostname or DEFAULT_HOST
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}:{port}"
+
+
+def _resolve_target(
+    args: argparse.Namespace, raw: Mapping[str, str], port: int
+) -> tuple[str, str, int]:
     """Return (origin, host, port) after applying CLI overrides."""
     if args.base_url:
-        origin = args.base_url
-        parts = urlsplit(origin)
+        parts = urlsplit(args.base_url)
         host = parts.hostname or DEFAULT_HOST
-        port = parts.port or (443 if parts.scheme == "https" else 80)
-        return origin, host, port
+        url_port = parts.port
+        if url_port is None:
+            url_port = 443 if parts.scheme == "https" else 80
+        if port == url_port:
+            return args.base_url, host, port
+        # ``--port`` wins over the port embedded in ``--base-url``; keep the
+        # base URL's scheme/host so the probe and spawned gateway stay aligned.
+        return _origin_with_port(args.base_url, port), host, port
     host = (env_value(raw, "FP_HOST") or "").strip() or DEFAULT_HOST
-    if args.port is not None:
-        port = args.port
-    else:
-        try:
-            port = parse_port(env_value(raw, "FP_PORT"))
-        except ValueError as exc:
-            raise UpError(
-                str(exc),
-                "Set FP_PORT to an integer between 1 and 65535 in .env or the "
-                "process environment, or pass `--port <port>`.",
-            ) from None
     return _gateway_origin(host, port), host, port
 
 
@@ -1302,22 +1352,22 @@ def _render_plan(
 def _run(args: argparse.Namespace) -> UpResult:
     cwd = paths.working_dir()
     process_env = dict(os.environ)
-    if args.port is None:
-        # A process-env FP_PORT wins over .env in the child gateway. Validate it
-        # before ensure_env can repair/overwrite/backup the file.
-        try:
-            parse_port(env_value(process_env, "FP_PORT"))
-        except ValueError as exc:
-            raise UpError(
-                str(exc),
-                "Unset or fix FP_PORT in the process environment, or pass "
-                "`--port <port>`; .env was not modified.",
-            ) from None
+    try:
+        # A CLI/base-URL/process-env port wins over .env in the child gateway.
+        # Validate the effective override before ensure_env can repair,
+        # overwrite or back up the file.
+        port_override = _effective_port_override(args, process_env)
+    except ValueError as exc:
+        raise UpError(
+            str(exc),
+            "Unset or fix FP_PORT in the process environment, pass "
+            "`--port <port>`, or check `--base-url`; .env was not modified.",
+        ) from None
     if args.local_ui:
         _local_ui_precheck(cwd, force=args.force, base_url=args.base_url)
     env_plan = ensure_env(
         cwd,
-        port=args.port,
+        port=port_override,
         force_env=args.force_env,
         dry_run=args.dry_run,
     )
@@ -1375,7 +1425,15 @@ def _run(args: argparse.Namespace) -> UpResult:
                 "re-run. Installing the GigaChat CA bundle would not fix the "
                 "gateway while this process value is set.",
             )
-    origin, host, port = _resolve_target(args, raw)
+    try:
+        effective_port = _effective_port(args, raw)
+    except ValueError as exc:
+        raise UpError(
+            str(exc),
+            "Set FP_PORT to an integer between 1 and 65535 in .env or the "
+            "process environment, or pass `--port <port>`.",
+        ) from None
+    origin, host, port = _resolve_target(args, raw, effective_port)
     anonymous = env_flag(raw, "FP_ALLOW_ANONYMOUS")
 
     if args.dry_run:

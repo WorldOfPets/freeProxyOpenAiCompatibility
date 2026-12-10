@@ -298,9 +298,12 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 умолчанию, приоритет источников и `config/providers.json`:
 [docs/configuration.md](docs/configuration.md).
 
-`FP_PORT` должен быть целым `1..65535`: `freeproxy-up`/`freeproxy-init` работают
-fail-closed и сообщают ошибку до записи `.env`, бэкапа и запуска (включая
-`--force-env`). `freeproxy-status`, `freeproxy-check` и `freeproxy-down` могут
+`FP_PORT` должен состоять из десятичных цифр и быть в диапазоне `1..65535`
+(знаки и `_` отклоняются). Эффективный порт выбирается по приоритету `--port` →
+порт из `--base-url` → `FP_PORT` в process environment → `FP_PORT` в `.env` →
+`8080`. `freeproxy-up`/`freeproxy-init` работают fail-closed и сообщают ошибку до
+записи `.env`, бэкапа и запуска (включая `--force-env`). `freeproxy-status`,
+`freeproxy-check` и `freeproxy-down` могут
 показать/использовать default `8080` для read-only/display/probe или остановки,
 но шлюз с таким `.env` не стартует.
 
