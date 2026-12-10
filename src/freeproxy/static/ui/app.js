@@ -397,10 +397,28 @@
       return;
     }
     const status = qs("[data-rate-limit-status]");
+    const statusText = qs("[data-rate-limit-status-text]");
+    const statusDetail = qs("[data-rate-limit-status-detail]");
     const warning = qs("[data-rate-limit-warning]");
     const pendingBadge = qs("[data-rate-limit-pending-badge]");
     let active = (inputs.find((input) => input.checked) || inputs[0]).value;
     let busy = false;
+
+    // The desktop status slot is a fixed 9em one-liner so the pause switch does
+    // not move (issue #143). Keep the short label short; the full sentence is
+    // announced through the hidden live region and replaces the label below
+    // 721px. The tooltip lives on the aria-hidden label rather than on the
+    // role="status" region, so it never becomes the region's accessible name.
+    function setStatus(short, full, tone) {
+      setText(statusText, short);
+      setText(statusDetail, full);
+      if (statusText) {
+        statusText.title = full;
+      }
+      if (status) {
+        status.classList.toggle("profile-control__status--bad", tone === "bad");
+      }
+    }
 
     function syncWarning() {
       setHidden(warning, active !== "max");
@@ -422,7 +440,7 @@
       inputs.forEach((item) => {
         item.disabled = true;
       });
-      setText(status, "Применяем профиль…");
+      setStatus("Применяем…", "Применяем профиль…");
       syncWarning();
       try {
         const data = await api("/ui/api/rate-limit", {
@@ -436,10 +454,10 @@
         setText(qs("[data-rate-limit-profile-badge]"), data.profile);
         setText(qs("[data-rate-limit-hero-profile]"), data.profile);
         if (partial) {
-          setText(status, "Лимиты применены, но concurrency ждёт завершения активных запросов.");
+          setStatus("Частично", "Лимиты применены, но concurrency ждёт завершения активных запросов.");
           showToast("Профиль применён частично: concurrency ждёт завершения запросов", "warn");
         } else {
-          setText(status, `Профиль ${data.profile} применён.`);
+          setStatus(`Готово: ${data.profile}`, `Профиль ${data.profile} применён.`);
           showToast(`Профиль ${data.profile} применён`);
         }
       } catch (error) {
@@ -449,7 +467,7 @@
         }
         active = previous;
         syncWarning();
-        setText(status, "Не удалось применить профиль.");
+        setStatus("Ошибка", "Не удалось применить профиль.", "bad");
         showToast(errorMessage(error), "bad");
       } finally {
         busy = false;
