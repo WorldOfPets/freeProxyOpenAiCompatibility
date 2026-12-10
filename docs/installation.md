@@ -81,7 +81,7 @@ API / расширенная диагностика) — удобно, чтоб�
 `freeproxy-up --force-env`.
 
 Диагностика через `freeproxy-init --check` описана в
-[troubleshooting.md](troubleshooting.md#команды-диагностики).
+[diagnostics.md](troubleshooting/diagnostics.md).
 
 ## Одна команда `freeproxy-up`
 
@@ -284,12 +284,27 @@ uv run python scripts/check_upstreams.py
 uv run freeproxy
 ```
 
-`scripts/run_upstreams.py` оставлен только как совместимый алиас и просто
-запускает `freeproxy`.
+`uv run freeproxy --help` и `--version` печатают справку или версию и
+завершаются, не запуская uvicorn и не создавая приложение. То же работает через
+`uv run python -m freeproxy --help`. Неизвестный аргумент или некорректный
+`--port` завершаются с кодом `2`.
+
+`--host HOST` и `--port PORT` (1..65535) переопределяют адрес привязки только
+для текущего процесса и имеют приоритет над `FP_HOST`/`FP_PORT`; остальная
+конфигурация по-прежнему читается из окружения и `.env`. Например,
+`uv run freeproxy --host 127.0.0.1 --port 8090` не меняет `.env`, а следующий
+запуск без флагов снова использует `FP_HOST`/`FP_PORT`.
+
+`scripts/run_upstreams.py` — deprecated-алиас: bridge-портов
+`3001`/`3264`/`9655` больше нет, скрипт просто запускает `freeproxy`. Его
+`--help` ничего не запускает, неизвестные аргументы отклоняются с кодом `2`.
 
 Для демо-проверки без ключа и без ручного ввода команд есть отдельные
-демо-лаунчеры (см. [providers.md](providers.md#pollinations-classic-демо-провайдер));
-обычный запуск оставляет демо-провайдера выключенным.
+демо-лаунчеры (см. [providers/pollinations.md](providers/pollinations.md#pollinations-classic-демо-провайдер)).
+У `freeproxy-demo` есть `--help` и `--version`: они безопасны, завершаются до
+поиска checkout, чтения `.env` и перезаписи `opencode.jsonc`; неизвестные
+аргументы отклоняются с кодом `2`. Обычный `uv run freeproxy` оставляет
+демо-провайдера выключенным.
 
 ### 4. Проверка
 

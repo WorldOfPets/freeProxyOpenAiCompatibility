@@ -131,8 +131,9 @@ SOCKS5. Если в регионе нет здорового endpoint'а (или
    Arena — cookies `arena-auth-prod-v1.*`.
    GigaChat — исключение: он не использует store, а получает OAuth-токен по
    `GIGA_AUTH_KEY` / `GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` (TTL 30 минут).
-6. `scripts/run_upstreams.py` оставлен как совместимый алиас и просто запускает
-   `freeproxy`; отдельных bridge-процессов больше нет.
+6. `scripts/run_upstreams.py` — deprecated-алиас: bridge-процессов и портов
+   `3001`/`3264`/`9655` больше нет, скрипт просто запускает `freeproxy`.
+   `--help` ничего не запускает, неизвестные аргументы отклоняются с кодом `2`.
 
 Сам шлюз не открывает браузер и не хранит пароли; он только читает статус
 через `/admin/auth`. Для captcha/WAF/истёкшей авторизации есть HITL-поток:
