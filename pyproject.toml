@@ -32,7 +32,7 @@ dev = [
 ]
 
 [project.scripts]
-freeproxy = "freeproxy.main:main"
+freeproxy = "freeproxy.main:cli"
 freeproxy-auth = "freeproxy.auth.cli:main"
 freeproxy-verify = "freeproxy.verification.cli:main"
 freeproxy-setup = "freeproxy.setup.cli:main"
@@ -45,7 +45,7 @@ freeproxy-ca = "freeproxy.ca:main"
 freeproxy-up = "freeproxy.up:main"
 freeproxy-down = "freeproxy.down:main"
 freeproxy-logs = "freeproxy.logs:main"
-freeproxy-demo = "freeproxy.demo:main"
+freeproxy-demo = "freeproxy.demo:cli"
 freeproxy-init = "freeproxy.initializer.cli:main"
 freeproxy-help = "freeproxy.help:main"
 

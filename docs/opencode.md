@@ -316,7 +316,7 @@ Arena и tool calling не деградирует на последнем кан
   `chat_reuse` заголовок `x-agent-session` становится ключом диалога (хэшируется
   с identity клиента); для агентов рекомендуется передавать стабильный
   `X-Agent-Session` и возвращать assistant-ответ предыдущего хода. Подробно:
-  [providers.md#sticky-chat](providers.md#sticky-chat).
+  [providers/sticky-chat.md](providers/sticky-chat.md).
 
 ## 8. Лимиты и 429
 

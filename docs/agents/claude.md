@@ -13,7 +13,7 @@ Claude Code говорит на Anthropic Messages API (`POST /v1/messages`), а
 Claude Code  ──Anthropic Messages──▶  LiteLLM  ──OpenAI──▶  FreeProxyAPI
 ```
 
-## Конфиг
+## Настройка Claude Code
 
 Нужны Node.js 22+ и npm для Claude Code; для LiteLLM — `uv` и Python 3.12.
 
@@ -81,7 +81,7 @@ DISABLE_AUTOUPDATER=1
 `ANTHROPIC_SMALL_FAST_MODEL` в 2.1.337 ещё работает, но в документации Claude
 Code помечено как устаревшее.
 
-## Проверка
+## Проверка Claude Code
 
 ```bash
 claude -p "Reply with exactly: claude-ok" --output-format text
@@ -90,26 +90,3 @@ claude -p "Reply with exactly: claude-ok" --output-format text
 Ожидаемый ответ: `claude-ok`. Streaming проверен отдельно: в `stream-json`
 видны `message_start`, `content_block_delta` с `text_delta`, `message_delta` и
 `message_stop`.
-
-## Лимиты и особенности
-
-- **Tool use.** DeepSeek DSML теперь разбирается в `tool_calls` (#89), поэтому
-  tool use должен работать; свежей живой проверки с Claude Code после
-  исправления не было.
-- Qwen и GLM на момент проверки не были авторизованы; их поведение с мостом не
-  проверено.
-- Windows: инструмент Bash требует Git Bash; Read и Write работают без него.
-- Claude Code отправляет собственный системный промпт и много инструментов,
-  поэтому запросы крупные. Учитывайте `FP_MAX_BODY_BYTES` и
-  `FP_MAX_OUTPUT_TOKENS`.
-- Anthropic-специфичные возможности (thinking, кэширование промптов, server
-  tools) мост может отбрасывать или эмулировать.
-
-## Ошибки
-
-- **`400 'max_tokens' exceeds the gateway limit`** — задайте
-  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` не больше `FP_MAX_OUTPUT_TOKENS`.
-- **`400 Invalid model name passed in model=...`** — `ANTHROPIC_MODEL` или
-  `ANTHROPIC_DEFAULT_HAIKU_MODEL` не совпадает с `model_name` из `bridge.yaml`.
-- **`401 invalid_api_key`** — перепутаны ключи: Claude Code должен получать
-  `master_key` моста, а мост в `FREEPROXY_API_KEY` — ключ шлюза.

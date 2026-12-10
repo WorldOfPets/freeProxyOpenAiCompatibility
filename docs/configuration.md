@@ -93,6 +93,12 @@
    CA-бандла»; пустые `GIGA_VERIFY_SSL`, `GIGA_TIMEOUT_SECONDS` или `GIGA_MODEL`
    это ошибка конфигурации, в которой названо имя переменной.
 
+Для `FP_HOST`/`FP_PORT` CLI важнее env: `freeproxy --host HOST --port PORT`
+переопределяет их только для текущего процесса и ничего не пишет в `.env`.
+`--help`/`--version` завершаются без запуска шлюза, а
+`uv run python -m freeproxy --help` эквивалентен `uv run freeproxy --help`.
+Подробнее: [installation.md](installation.md).
+
 Пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` теперь даёт значение по
 умолчанию `120`, а не ошибку валидации. Ошибкой остаются только нечисловые
 значения и значения вне диапазона.
@@ -105,7 +111,7 @@ upstream-ключей. GigaChat — официальный API, поэтому �
 `GIGA_*` из окружения (см. выше). YandexGPT — официальный API Yandex AI Studio:
 включённому провайдеру нужны `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`; env/config
 важнее token store. Поля `auto_enable`, `folder_id`, `model_template` и лимиты
-описаны в [providers.md](providers.md#yandexgpt-yandex-ai-studio).
+описаны в [providers/yandexgpt.md](providers/yandexgpt.md).
 
 ## `config/providers.json`
 

@@ -214,7 +214,7 @@ dirty/оборванный ход, смена модели, `tools` или syste
 также расхождение истории снова требуют полного prompt'а и нового чата.
 
 Перед включением `chat_reuse` прогоните
-[probe](providers.md#sticky-chat) на своём аккаунте. Для DeepSeek и Qwen нужны
+[probe](providers/sticky-chat.md) на своём аккаунте. Для DeepSeek и Qwen нужны
 `reuse_ok=true` и `context_ok=true`; для Qwen production-путь подтверждает
 `strategy=delta`, потому что upstream `t2t` может принять chat, не подмешивая
 историю. Для GLM нужен extended-вариант (`strategy=extended`) с

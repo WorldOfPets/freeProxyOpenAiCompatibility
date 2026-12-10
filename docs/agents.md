@@ -204,9 +204,24 @@ Stateless-подмножество Responses API: `input` (строка/items), 
   native-провайдера, агенту рекомендуется передавать стабильный
   `X-Agent-Session` и возвращать assistant-ответ предыдущего хода; без
   заголовка ключ выводится из первого user-сообщения (короче 8 символов —
-  stateless). См. [providers.md#sticky-chat](providers.md#sticky-chat).
+  stateless). См. [providers/sticky-chat.md](providers/sticky-chat.md).
 - Windows-пути (`%APPDATA%`, `%USERPROFILE%`) не поддержаны в Phase 1;
   используйте `--path`.
+
+### Отличия по агентам
+
+| Агент | Что проверено | Особенности и ограничения |
+| --- | --- | --- |
+| OpenCode | чат, streaming, алиасы | Tool calls вживую не проверялись: если модель ломает JSON tool calls, начните с `coding`. OpenCode V1 не тестировался, используйте формат V2. |
+| Codex CLI | один `exec`-промпт 0.80.0 | TUI и показ reasoning не проверялись, Codex может кэшировать или показывать reasoning иначе; function calling покрыт тестами, но живой проверки tool calls конкретной версией не было. |
+| Continue | Continue CLI 1.5.47, headless | Расширение VS Code/JetBrains, edit/apply и цикл инструментов не проверялись. Переменную должен унаследовать процесс расширения: IDE из GUI может не видеть `export` из терминала, перезапустите её из shell с этой переменной. |
+| Cline | вручную в UI | Агентное использование инструментов вживую не проверялось. Ключ хранится в настройках Cline: очистка данных расширения его удаляет, экспорт настроек может раскрыть. |
+| Roo Code | вручную в UI | Агентное использование инструментов вживую не проверялось. Секреты лежат в secret storage VS Code: экспорт/импорт или синхронизация профиля переносят их на другую машину. |
+| Cursor | несовместим, 3.32.10 | Нет **Override OpenAI Base URL**, настройки моделей не принимают произвольный OpenAI-эндпоинт; Cursor Agent CLI (`cursor-agent`, сборка `2026.11.22`) говорит на проприетарном API Cursor, а не на Chat Completions. Vision и reasoning недоступны. Старые сборки с base URL override не проверялись. |
+| Claude Code | чат и streaming через LiteLLM 1.112.2 | DeepSeek DSML после #89 разбирается в `tool_calls`, поэтому tool use должен работать; свежей живой проверки не было. Qwen и GLM не были авторизованы, их поведение с мостом не проверено. На Windows Bash требует Git Bash, Read и Write работают без него. Claude Code отправляет свой системный промпт и много инструментов, поэтому запросы крупные: учитывайте `FP_MAX_BODY_BYTES` и `FP_MAX_OUTPUT_TOKENS`. Anthropic thinking, кэш промптов и server tools мост может отбрасывать или эмулировать. |
+
+Названия пунктов GUI в Cline и Roo меняются между релизами; значения из
+разделов настройки остаются прежними.
 
 ## Безопасность
 
@@ -225,10 +240,12 @@ Stateless-подмножество Responses API: `input` (строка/items), 
 
 - **401 `invalid_api_key`** — агент не видит `FREEPROXY_API_KEY` или значения
   нет в `FP_API_KEYS`. Проверьте имя переменной и `env`/`env_key`/`apiKey`, не
-  печатая значение.
+  печатая значение (`test -n "$FREEPROXY_API_KEY" && echo set`); поле ключа
+  может быть пустым, содержать токен провайдера вместо клиентского ключа или
+  лишние пробелы по краям.
 - **404 `model_not_found`** — выбранный ключ не определён в `models`, в
-  base URL нет `/v1` или прямой `modelID` указан с ошибкой. Сверьтесь с
-  `/v1/models`.
+  base URL нет `/v1` (или он уже включает `/chat/completions`) либо прямой
+  `modelID` указан с ошибкой. Сверьтесь с `/v1/models`.
 - **429 `rate_limit_exceeded`** — смотрите `Retry-After` и `X-RateLimit-*`.
   Циклы агента умножают запросы; клиентская concurrency по умолчанию — 2.
 - **503 `provider_unavailable`** — все кандидаты алиаса недоступны или в
@@ -236,3 +253,18 @@ Stateless-подмножество Responses API: `input` (строка/items), 
 - **Streaming останавливается** — ищите терминальное событие
   `stream_interrupted`, затем повторите. Резервный маршрут возможен только до
   первого байта.
+
+### Ошибки конкретных агентов
+
+| Агент | Ошибка | Что делать |
+| --- | --- | --- |
+| Claude Code | `400 'max_tokens' exceeds the gateway limit` | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` не больше `FP_MAX_OUTPUT_TOKENS`. |
+| Claude Code | `400 Invalid model name passed in model=...` | `ANTHROPIC_MODEL` и `ANTHROPIC_DEFAULT_HAIKU_MODEL` должны совпадать с `model_name` в `bridge.yaml`. |
+| Claude Code | `401 invalid_api_key` | Перепутаны ключи: Claude Code получает `master_key` моста, а мост в `FREEPROXY_API_KEY` — ключ шлюза. |
+| Codex | `unsupported_store` / `unsupported_previous_response_id` | Клиент использует серверное состояние: передавайте историю в `input` и `store: false`. |
+| Codex | `wire_api` не поддерживается | Перегенерируйте конфиг: `freeproxy-setup --agent codex --force`. |
+| Continue | существующий конфиг не обновился | YAML-мержа нет: используйте `--force` после backup или добавьте сгенерированный блок вручную. |
+| OpenCode | субагент работает не на своей модели | В блоке субагента нет `model`; без него OpenCode наследует модель родительской сессии. |
+| Cursor | `POST /v1/auth/exchange_user_api_key` → 404 | `cursor-agent` вызвал проприетарный endpoint вместо Chat Completions. |
+| Cursor | `Warning: The provided API key is invalid.` | CLI ожидает ключ Cursor, а не ключ шлюза. |
+| Cursor | нет поля `Override OpenAI Base URL` | В 3.32.10 настройку применить нельзя; используйте OpenCode, Codex, Continue, Cline или Roo. |

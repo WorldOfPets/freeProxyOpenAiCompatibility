@@ -39,6 +39,7 @@ COMMANDS: tuple[Command, ...] = (
     Command(
         "freeproxy",
         "Запустить OpenAI-совместимый шлюз (uvicorn).",
+        module="freeproxy.main",
         usage="uv run freeproxy",
     ),
     Command(

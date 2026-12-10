@@ -4,7 +4,7 @@
 `auto`, `fast`, `coding`, `reasoning`, `vision`). Общие требования, ключ, модели
 и ошибки — в [гайде](../agents.md).
 
-## Конфиг
+## Настройка OpenCode
 
 CLI пишет `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запасной путь —
 `~/.config/opencode/opencode.jsonc`):
@@ -80,7 +80,7 @@ uv run freeproxy-setup --agent opencode
 `/models`. Плагин, выбирающий провайдера по имени агента/задачи, в пример не
 входит (issue #6).
 
-## Проверка
+## Проверка OpenCode
 
 ```bash
 opencode run --model freeproxy/reasoning \
@@ -89,21 +89,3 @@ opencode run --model freeproxy/reasoning \
 
 Ожидаемый вывод содержит `opencode-ok`; та же команда проверяет и
 мульти-агентную схему после копирования примера.
-
-## Лимиты и особенности
-
-- Проверены чат, streaming и алиасы. Tool calls в живую проверку OpenCode не
-  входили; если модель ломает JSON tool calls, начните с `coding`.
-- `reasoning_content` появляется только когда модель апстрима его возвращает и
-  в записи модели задан `compatibility.reasoningField`.
-- OpenCode V1 с этим провайдером не тестировался; используйте формат V2.
-
-## Ошибки
-
-- **401 `invalid_api_key`** — в окружении OpenCode нет `FREEPROXY_API_KEY` или
-  значения нет в `FP_API_KEYS`. Проверьте, не печатая значение:
-  `test -n "$FREEPROXY_API_KEY" && echo set`.
-- **404 `model_not_found`** — ключ не определён в `models`, в
-  `settings.baseURL` нет `/v1` или прямой `modelID` указан с ошибкой.
-- **Субагент работает не на своей модели** — в его блоке нет `model`; без него
-  OpenCode наследует модель родительской сессии.
