@@ -7,12 +7,28 @@ starts the single FastAPI service.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import subprocess
 import sys
+from collections.abc import Sequence
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    return argparse.ArgumentParser(
+        prog="run_upstreams.py",
+        description=(
+            "Deprecated alias: the GLM/Qwen/DeepSeek bridges are now native. It accepts "
+            "only --help and otherwise starts the single FreeProxyAPI process; any "
+            "other argument is rejected with exit code 2."
+        ),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    # Unknown arguments (and anything else argparse rejects) exit with code 2;
+    # --help exits 0 before any subprocess is started.
+    build_parser().parse_args(argv)
     print(
         "All providers are native; starting the single FreeProxyAPI process.\n"
         "Pinned bridge commands are no longer required."

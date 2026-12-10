@@ -87,6 +87,9 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
       при `FP_GLM_CAPTCHA_SOLVER=1`, fallback на пул device-токенов, SSE-парсер,
       шим для tool calls).
 - [x] Удалена конфигурация upstream-шлюза и посвящённая ей документация.
+- [x] `scripts/run_upstreams.py` оставлен deprecated-алиасом: bridge-портов
+      больше нет, `--help` не запускает gateway, неизвестные аргументы
+      отклоняются с кодом `2`.
 - [x] Native SSE проходит через gateway без полной буферизации:
       `StreamingASGITransport` отдаёт ответ после `http.response.start`, а
       disconnect клиента отменяет задачу native-приложения.

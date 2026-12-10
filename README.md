@@ -154,7 +154,10 @@ OpenCode по умолчанию не запускается (`--opencode` вк�
 `--no-start`, `--force-env`, `--local-ui`. Для ручного запуска задайте в `.env`
 длинный `FP_API_KEYS` и
 `FP_ALLOW_ANONYMOUS=false` (полный список — в
-[docs/configuration.md](docs/configuration.md)).
+[docs/configuration.md](docs/configuration.md)). Сам шлюз запускается
+`uv run freeproxy`: `--help` и `--version` ничего не запускают, а
+`--host`/`--port` меняют адрес привязки только для текущего процесса и имеют
+приоритет над `FP_HOST`/`FP_PORT`.
 
 В шаблоне `FP_API_KEYS` намеренно пуст: `freeproxy-up` и `freeproxy-init`
 сгенерируют клиентский и admin ключи сами, а прямой запуск с пустым или

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,6 +20,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import __version__
 from .api import admin, chat, health, models, responses
 from .api.body_limit import BodyLimitMiddleware, connection_close_headers
 from .auth.paths import AuthPaths
@@ -173,6 +175,18 @@ def create_app(
     yandex_env: Mapping[str, str] | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
+    # Defense in depth: an already-constructed Settings may have been mutated
+    # (e.g. model_copy) without re-running the model validator. Never trust it
+    # to keep the anonymous/loopback invariant.
+    if (
+        settings.allow_anonymous
+        and not settings.api_key_list
+        and not is_loopback_host(settings.host)
+    ):
+        raise ConfigurationError(
+            "FP_ALLOW_ANONYMOUS=true requires FP_HOST to be a loopback address "
+            "(127.0.0.1, ::1 or localhost). Use FP_API_KEYS for a network-accessible host."
+        )
     proxy_config = proxy_config or load_proxy_config(
         settings.providers_file,
         auth_store=settings.auth_store_path,
@@ -836,16 +850,35 @@ def _validation_error_summary(exc: ValidationError) -> str:
     return ("; ".join(parts) or "invalid settings")[:1500]
 
 
-def main() -> None:
-    make_output_robust()
+def _build_settings(*, host: str | None = None, port: int | None = None) -> Settings:
+    """Load ``Settings`` and turn configuration errors into a clean exit.
+
+    CLI overrides are passed through ``Settings(**overrides)`` so Pydantic runs
+    its ``model_validator`` again. ``model_copy`` would skip it and let
+    ``--host 0.0.0.0`` bypass the anonymous/loopback guard.
+    """
+    overrides: dict[str, Any] = {}
+    if host is not None:
+        overrides["host"] = host
+    if port is not None:
+        overrides["port"] = port
     try:
-        settings = Settings()
+        return Settings(**overrides)
     except ValidationError as exc:
         raise SystemExit(f"Configuration error: {_validation_error_summary(exc)}") from None
     except ConfigurationError as exc:
         raise SystemExit(f"Configuration error: {exc}") from None
+
+
+def _serve(settings: Settings) -> None:
+    # Pass an already-bound factory so the settings that reached uvicorn's bind
+    # address are the same ones the app is built with. A string target would be
+    # re-imported and would call Settings() again, dropping CLI overrides.
+    def _app_factory() -> FastAPI:
+        return create_app(settings=settings)
+
     uvicorn.run(
-        "freeproxy.main:create_app",
+        _app_factory,
         factory=True,
         host=settings.host,
         port=settings.port,
@@ -858,5 +891,73 @@ def main() -> None:
     )
 
 
+def _port(value: str) -> int:
+    """argparse type: accept only TCP ports 1..65535."""
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid port {value!r}: expected an integer") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"invalid port {port}: expected 1..65535")
+    return port
+
+
+def _host(value: str) -> str:
+    """argparse type: reject a blank bind host (uvicorn would bind all)."""
+    host = value.strip()
+    if not host:
+        raise argparse.ArgumentTypeError("host must not be empty or whitespace")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        raise argparse.ArgumentTypeError("host must not contain whitespace or control characters")
+    return host
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="freeproxy",
+        description=(
+            "Start the FreeProxyAPI OpenAI-compatible gateway with uvicorn. "
+            "Configuration comes from the environment and .env; --host/--port "
+            "override the bind address for this process only."
+        ),
+    )
+    parser.add_argument(
+        "--host",
+        type=_host,
+        metavar="HOST",
+        help="bind host (default: FP_HOST or 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=_port,
+        metavar="PORT",
+        help="bind port 1..65535 (default: FP_PORT or 8080)",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"freeproxy {__version__}",
+    )
+    return parser
+
+
+def cli(argv: Sequence[str] | None = None) -> None:
+    """Console entry point: parse argv, then start the gateway.
+
+    ``--help``/``--version`` exit inside argparse before any settings, logging
+    or uvicorn side effect runs.
+    """
+    make_output_robust()
+    args = build_parser().parse_args(argv)
+    settings = _build_settings(host=args.host, port=args.port)
+    _serve(settings)
+
+
+def main() -> None:
+    """Legacy entry point kept for callers/tests that invoke it directly."""
+    make_output_robust()
+    _serve(_build_settings())
+
+
 if __name__ == "__main__":
-    main()
+    cli()
