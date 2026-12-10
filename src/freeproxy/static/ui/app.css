@@ -1270,6 +1270,10 @@ label {
   white-space: nowrap;
 }
 
+.profile-control__status--bad {
+  color: var(--bad);
+}
+
 /* The pending badge toggles with [hidden]. Keep its box in the flow but out of
    the accessibility tree so the segmented control and the status after it stay
    in the same place before, during and after a profile change. */
@@ -1866,8 +1870,40 @@ label {
   }
 }
 
+/* Below 721px the rate-limit status gets its own full-width row, so there is
+   no fixed slot to protect and no hover on touch: show the full sentence from
+   the live region instead of the short label. The longest sentence wraps to
+   two lines at 360px, so the row reserves two lines and keeps the same height
+   in idle, busy and result states. The detail span keeps its visually-hidden
+   class for desktop, where only the label is shown; only its visual hiding is
+   undone here (position needs !important to beat it). */
+@media (max-width: 720px) {
+  .profile-control__status {
+    min-block-size: 3em;
+    max-block-size: 3em;
+  }
+
+  .profile-control__status [data-rate-limit-status-text] {
+    display: none;
+  }
+
+  .profile-control__status [data-rate-limit-status-detail] {
+    display: block;
+    position: static !important;
+    width: auto;
+    height: auto;
+    margin: 0;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+  }
+}
+
 /* Desktop keeps the limits control and the pause switch on one row. Both
-   status slots are fixed one-liners; the title carries the full message. */
+   status slots are fixed one-liners: the rate-limit slot only ever holds a
+   short label whose title carries the full sentence; the hidden live region
+   holds the same sentence for screen readers. The ellipsis stays as a
+   fallback, not as the normal rendering. */
 @media (min-width: 721px) {
   .profile-control__status {
     flex: 0 0 9em;

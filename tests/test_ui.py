@@ -1064,6 +1064,43 @@ async def test_dashboard_keeps_status_strip_notices_when_paused() -> None:
         assert 'id="attention-title"' not in page.text
 
 
+def test_dashboard_rate_limit_status_keeps_short_label_and_full_message() -> None:
+    """The fixed desktop slot holds a short label; the sentence stays available."""
+    package = importlib.resources.files("freeproxy")
+    dashboard = (package / "templates" / "ui" / "dashboard.html").read_text(encoding="utf-8")
+    script = (package / "static" / "ui" / "app.js").read_text(encoding="utf-8")
+
+    # One status region holds the aria-hidden short label and the full sentence
+    # for the live region. Without aria-hidden the region would announce
+    # "Готово: balancedПрофиль balanced применён." as one string.
+    assert (
+        '<span class="profile-control__status" data-rate-limit-status role="status">'
+        '<span data-rate-limit-status-text aria-hidden="true"></span>'
+        '<span class="visually-hidden" data-rate-limit-status-detail></span>'
+        "</span>"
+    ) in dashboard
+    # The tooltip sits on the aria-hidden label, not on role="status": a title
+    # on the region would become its accessible name and duplicate the text.
+    assert "setText(statusDetail, full)" in script
+    assert "statusText.title = full" in script
+    assert "status.title = full" not in script
+    # Every call site must pass a non-empty full sentence, so the tooltip and
+    # the live region never fall back to the short label or to nothing.
+    calls = [
+        call
+        for call in re.findall(r"setStatus\(([^)]*)\)", script)
+        if call.strip() != "short, full, tone"
+    ]
+    assert len(calls) == 4
+    for call in calls:
+        args = re.match(
+            r'\s*(?:`[^`]*`|"[^"]*")\s*,\s*(?:`([^`]*)`|"([^"]*)")',
+            call,
+        )
+        assert args is not None, call
+        assert (args.group(1) or args.group(2) or "").strip(), call
+
+
 def test_theme_bootstrap_precedes_stylesheet_and_css_supports_explicit_themes() -> None:
     package = importlib.resources.files("freeproxy")
     base = (package / "templates" / "ui" / "base.html").read_text(encoding="utf-8")
