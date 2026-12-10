@@ -81,7 +81,7 @@ API / расширенная диагностика) — удобно, чтоб�
 `freeproxy-up --force-env`.
 
 Диагностика через `freeproxy-init --check` описана в
-[troubleshooting.md](troubleshooting.md#команды-диагностики).
+[diagnostics.md](troubleshooting/diagnostics.md).
 
 ## Одна команда `freeproxy-up`
 
@@ -300,7 +300,7 @@ uv run freeproxy
 `--help` ничего не запускает, неизвестные аргументы отклоняются с кодом `2`.
 
 Для демо-проверки без ключа и без ручного ввода команд есть отдельные
-демо-лаунчеры (см. [providers.md](providers.md#pollinations-classic-демо-провайдер)).
+демо-лаунчеры (см. [providers/pollinations.md](providers/pollinations.md#pollinations-classic-демо-провайдер)).
 У `freeproxy-demo` есть `--help` и `--version`: они безопасны, завершаются до
 поиска checkout, чтения `.env` и перезаписи `opencode.jsonc`; неизвестные
 аргументы отклоняются с кодом `2`. Обычный `uv run freeproxy` оставляет

@@ -108,7 +108,7 @@ upstream-ключей. GigaChat — официальный API, поэтому �
 `GIGA_*` из окружения (см. выше). YandexGPT — официальный API Yandex AI Studio:
 включённому провайдеру нужны `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`; env/config
 важнее token store. Поля `auto_enable`, `folder_id`, `model_template` и лимиты
-описаны в [providers.md](providers.md#yandexgpt-yandex-ai-studio).
+описаны в [providers/yandexgpt.md](providers/yandexgpt.md).
 
 ## `config/providers.json`
 

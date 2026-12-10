@@ -289,9 +289,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - `uv run freeproxy-down` и `uv run freeproxy-logs` — остановка и логи.
 
 Типовые ошибки, коды выхода и подробности команд:
-[docs/troubleshooting.md](docs/troubleshooting.md). Egress-прокси остаётся
-экспериментальным и требует ручной проверки:
-[docs/egress-proxy.md](docs/egress-proxy.md).
+[docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Конфигурация
 
@@ -383,12 +381,10 @@ uv run pytest --cov=freeproxy --cov-report=term-missing
 - [docs/glossary.md](docs/glossary.md) — единые термины: шлюз, провайдер, алиас, апстрим.
 - [docs/auth.md](docs/auth.md) — вход в браузере, захват токенов/cookies и экспорт.
 - [docs/verification.md](docs/verification.md) — human-in-the-loop captcha/WAF/auth.
-- [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2.
-- [docs/opencode-demo-desktop.md](docs/opencode-demo-desktop.md) — демо OpenCode без входа и ключа.
+- [docs/opencode.md](docs/opencode.md) — подключение к OpenCode V2; демо без входа и ключа — [docs/opencode-demo-desktop.md](docs/opencode-demo-desktop.md).
 - [docs/agents.md](docs/agents.md) — `freeproxy-setup` для Codex, Continue и других агентов.
-- [docs/providers.md](docs/providers.md) — запуск и настройка провайдеров.
-- [docs/research/arena-research.md](docs/research/arena-research.md) — исследование и оценка риска Arena.ai.
-- [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena.
+- [docs/providers.md](docs/providers.md) — запуск и настройка провайдеров; детали по большинству провайдеров — в `docs/providers/`.
+- [docs/providers/arena-experimental.md](docs/providers/arena-experimental.md) — экспериментальный браузерный провайдер Arena; риск и обоснование — [docs/research/arena-research.md](docs/research/arena-research.md).
 - [docs/gigachat.md](docs/gigachat.md) — подключение GigaChat: доступ, CA, `.env`, проверка.
 - [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md) — YandexGPT: ключ/folder ID, model URI, `max_completion_tokens`, tools, лимиты.
 - [docs/rate-limiting.md](docs/rate-limiting.md) — лимиты, заголовки, тюнинг.
@@ -396,7 +392,7 @@ uv run pytest --cov=freeproxy --cov-report=term-missing
 - [docs/ui.md](docs/ui.md) — локальный `/ui`: доступ, сессии/CSRF/CSP, API, SSE, логи.
 - [docs/architecture.md](docs/architecture.md) — устройство и поток запроса.
 - [docs/egress-proxy.md](docs/egress-proxy.md) — opt-in egress-прокси пул.
-- [docs/troubleshooting.md](docs/troubleshooting.md) — диагностика.
+- [docs/troubleshooting.md](docs/troubleshooting.md) — диагностика; разборы по темам — в `docs/troubleshooting/`.
 
 ## Лицензия
 

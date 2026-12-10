@@ -11,7 +11,7 @@ Node.js и Go в runtime не нужны.
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
 | YandexGPT (Yandex AI Studio) | прямой HTTP, OpenAI-compatible | — | `YANDEX_API_KEY`, `YANDEX_FOLDER_ID`; выключен по умолчанию |
 | Arena.ai (эксперим.) | браузер Playwright + cookies | — | `freeproxy-auth login arena`; выключен по умолчанию, локальный opt-in, нарушает ToS |
-| Pollinations Classic | обычный HTTP-провайдер, OpenAI-compatible | — | **только opt-in**: `FP_DEMO_PROVIDER=true`, без ключа; локальный лимит 60/мин, 1000/день |
+| Pollinations Classic | обычный HTTP-провайдер, OpenAI-compatible | — | **opt-in**: `FP_DEMO_PROVIDER=true`, без ключа; локальный лимит 60/мин, 1000/день |
 
 ## Быстрый старт
 
@@ -112,168 +112,26 @@ uv run freeproxy-models --aliases
 
 ## GLM / Z.AI
 
-`src/freeproxy/native/glm.py`:
+Нативный провайдер (`native/glm.py`) ходит напрямую в `chat.z.ai`: HMAC-подпись,
+device-token pool и legacy Aliyun captcha. Автоматический solver выключен по
+умолчанию: `FP_GLM_CAPTCHA_SOLVER=1` — явный операторский opt-in. Без него GLM с
+настроенным токеном при `FP_VERIFICATION_MODE != off` отвечает нативно
+`503 captcha_failed`, а через шлюз тем же `503 captcha_required`
+(`error.verification.action=env_config`); `tokens.sqlite` нужен только
+legacy-пути.
 
-- читает `ZAI_TOKEN` из `secrets/tokens.json` и `user_id` из JWT;
-- подписывает запрос HMAC-SHA256 с salt key;
-- по умолчанию **не** получает `captcha_verify_param`: автоматический solver
-  выключен, и запрос завершается `503 captcha_failed` (см. ниже). Только при
-  явном `FP_GLM_CAPTCHA_SOLVER=1` legacy solver:
-  - берёт токен из `tokens.sqlite`, если задан `FP_GLM_TOKENS_DB` (значение из
-    `.env` применяется к работающему gateway и имеет приоритет) или файл найден
-    в `../GLM-Free-API/tokens.sqlite` / `secrets/glm-tokens.sqlite`;
-  - иначе генерирует device-token и проходит Aliyun `InitCaptchaV3` →
-    `VerifyCaptchaV3` через портированные скрипты в
-    `src/freeproxy/native/glm_captcha/`;
-- вызывает `POST https://chat.z.ai/api/v2/chat/completions`;
-- разбирает edit-based SSE (`content`, `delta_content`, `edit_content`,
-  `<details>` → reasoning);
-- удаляет одноразовый chat после ответа.
-
-### Captcha и risk-отказ
-
-Автоматический solver **выключен по умолчанию**. `AGENTS.md` запрещает обходить
-captcha без человека, а рабочего HITL-пути, который выдаёт
-`captcha_verify_param`, нет. При настроенном GLM-токене и
-`FP_VERIFICATION_MODE != off` без флага GLM отвечает `503` с
-`error.code=captcha_failed`, `verification_reason=captcha` и
-`verification_action=env_config`: включить legacy solver можно только явным
-операторским исключением `FP_GLM_CAPTCHA_SOLVER=1`. Через gateway та же ошибка
-выглядит как `503 captcha_required` с `error.verification.action=env_config`.
-Без GLM-токена native отвечает `provider_not_configured`
-(`auth`/`browser_login`), а в `mode=off` gateway отдаёт обычный
-`provider_unavailable`/fallback. Non-parkable сигнал с следующим target может
-уйти в alias fallback, и ошибка GLM будет не видна клиенту.
-Режим `FP_VERIFICATION_MODE` управляет HITL отдельно и solver не включает.
-
-Включение solver может нарушать условия upstream и привести к ограничению
-аккаунта. Используйте только собственный Aliyun-аккаунт, не берите и не
-передавайте чужие credentials. `tokens.sqlite` содержит живые токены аккаунта:
-храните его вне репозитория, ограничьте доступ и ротируйте токены после любого
-подозрения на утечку.
-
-При включённом legacy solver для обоих путей (пул токенов и встроенный
-генератор) нужны креденшелы Aliyun captcha SDK. Они читаются только из
-окружения и никогда не хранятся в репозитории:
-
-```dotenv
-FP_GLM_CAPTCHA_SOLVER=1
-FP_ALIYUN_CAPTCHA_ACCESS_KEY=...
-FP_ALIYUN_CAPTCHA_SECRET_KEY=...
-```
-
-Без них GLM отвечает `503` с `error.verification_reason=captcha` и
-`verification_action=env_config`: исправьте `.env` и перезапустите шлюз.
-`FP_VERIFICATION_MODE=off` оставляет legacy-поведение без HITL-сессий.
-
-Встроенный генератор воспроизводит reverse-engineered pipeline, но Aliyun может
-ответить `F001` (risk policy) на синтетическую/чужую device-сессию. Это не
-ошибка подписи. Синтетический fixture из `replay_template.py` — только
-best-effort fallback: его device-bound поля синтетические, поэтому Aliyun
-вправе отклонить их. Production-развёртывание должно иметь непустой пул
-`tokens.sqlite`; отсутствие пула не считается гарантированно рабочим путём.
-При `F001`/risk шлюз может предложить ручной проход через
-`freeproxy-verify` (action `browser_captcha`) или ожидание. Надёжный путь —
-один раз собрать пул device-токенов на том же аккаунте/IP:
-
-```bash
-# legacy-коллектор GLM-Free-API
-cd ../GLM-Free-API
-go run ./cmd/token-collector
-```
-
-Затем укажите путь к базе:
-
-```dotenv
-FP_GLM_TOKENS_DB=D:/proxies/GLM-Free-API/tokens.sqlite
-```
-
-Go-код в runtime не используется: Python читает таблицу `tokens` и удаляет
-израсходованную строку.
-
-`tokens.sqlite`, а также JSON для
-`freeproxy.native.glm_captcha.device_token_gen --mint` содержат секреты.
-Храните их вне репозитория, не коммитьте и не прикладывайте к issue/PR.
-Синтетический fixture в репозитории не заменяет локальный operator-owned
-capture при проверке реального Aliyun-прохождения.
-
-### Модели
-
-`glm-5.3-flash`, `glm-5.3`, `glm-5.2`, `GLM-5.1`, `GLM-5-Turbo`,
-`GLM-5v-Turbo`, `glm-4.7`. Неизвестное имя передаётся upstream как есть.
+Устройство адаптера, captcha/risk-отказ, переменные solver'а и модели:
+[providers/glm.md](providers/glm.md).
 
 ## Qwen Chat
 
-`src/freeproxy/native/qwen.py` держит один Playwright-page на процесс:
+Нативный провайдер (`native/qwen.py`) держит один Playwright-page на процесс и
+выполняет запросы из реальной страницы `chat.qwen.ai`: Qwen WAF не пропускает
+обычный HTTP. Нужны Chrome/Chromium и `freeproxy-auth login qwen`; при
+WAF-challenge помогает `freeproxy-verify --provider qwen`.
 
-- страница `https://chat.qwen.ai/` загружается с cookies и `localStorage.token`
-  из auth-store;
-- `POST /api/v2/chats/new` и `POST /api/v2/chat/completions?chat_id=...`
-  выполняются через `page.evaluate` — Qwen WAF (Baxia) не пропускает обычный
-  HTTP и Node-streaming;
-- `baxia_headers` из auth-store добавляются к запросу;
-- SSE читается внутри страницы и передаётся в Python через exposed function,
-  поэтому ответ стримится в реальном времени;
-- запросы сериализуются; в конфиге `max_concurrency: 1`.
-
-Токен Qwen короткоживущий. Провайдер читает актуальный `localStorage.token`
-перед запросом; если сессия истекла — `401`, повторите
-`uv run freeproxy-auth login qwen`.
-
-Если Qwen показывает Access Verification внутри сервиса, запустите его с
-`FP_QWEN_HEADLESS=false`, пройдите проверку в открывшемся окне и повторите
-запрос; либо используйте профиль, авторизованный `freeproxy-auth`. WAF-challenge
-(`_____tmd_____`, `punish`, Cloudflare-подобные ответы) теперь классифицируется
-как `upstream_waf_blocked` и может создать HITL-сессию
-(`reason=waf`, `action=browser_captcha`): `uv run freeproxy-verify --provider qwen`
-освободит профиль Qwen и даст пройти проверку вручную.
-
-### Модели
-
-Пока браузерная страница Qwen не запущена, `/v1/models` отдаёт статический
-список ниже. После первого чата (страница «прогрета») провайдер читает список
-моделей аккаунта из `GET /api/v2/models` и кэширует его на
-`FP_MODEL_DISCOVERY_TTL_SECONDS` секунд (по умолчанию 300).
-Неудачное обновление сохраняет предыдущий список и повторяется примерно через
-30 секунд; если дискавери не удался ни разу, используется статический список.
-Сам листинг браузер не запускает — `/v1/models` никогда не стартует Playwright.
-Шлюз подхватывает обновлённый список фоновым discovery
-(`FP_MODEL_DISCOVERY_TTL_SECONDS`), после чего `/v1/models` показывает только
-модели аккаунта; статический список остаётся fallback'ом до успешного
-discovery.
-
-Явно запрошенная модель, которой нет ни в статическом списке, ни в списке
-аккаунта, передаётся upstream как есть и проверяется уже после старта браузера.
-Если её нет в списке моделей аккаунта, возвращается `404 model_not_found` с
-именем модели в сообщении — без молчаливой подмены на `DEFAULT_MODEL`. Если
-discovery недоступен, запрос всё равно уходит upstream (best effort), и
-окончательное решение принимает Qwen.
-
-На холодном старте, пока список аккаунта ещё не получен, явно запрошенная
-account-only модель сохраняется и не заменяется дефолтной; алиасы при этом
-разрешаются как обычно, а пустое/отсутствующее имя даёт `DEFAULT_MODEL`.
-
-Источник истины — список моделей аккаунта из discovery; он же наполняет
-`/v1/models` после первого успешного обновления. Статический fallback (только
-до discovery, для холодного старта): `qwen3.8-max`, `qwen3.7-max`,
-`qwen3.7-plus`.
-
-Созданный на сервере чат удаляется при штатном завершении, ошибке, таймауте и
-обрыве соединения клиентом. Удаление ограничено по времени (bounded cleanup),
-чтобы зависшая страница не блокировала освобождение слота; если создать чат не
-удалось, удалять нечего. Если ответ create-chat потерян по first-response
-таймауту, `chat_id` неизвестен и удаление невозможно; если DELETE вернул
-non-2xx/сетевую ошибку, чат может остаться. Оба случая — best-effort: они
-логируются, но не подменяют исходную ошибку запроса.
-
-Qwen присылает phase-scoped `status=finished` для `thinking_summary` и других
-не-answer фаз; провайдер не завершает на них весь стрим и продолжает ждать
-answer. Inline-ошибки в 200-кадре (`Unauthorized`, `Not_Found`, WAF, rate limit)
-маппятся в 401/404/503/429, а пустой SSE без content/reasoning/finish даёт
-`502 Qwen empty upstream response`. Если после summary-finish upstream держит
-соединение открытым и молчит, действует обычный idle timeout (до
-`timeout_seconds` провайдера); это ограничение upstream, а не отдельный
-десятиминутный дедлайн.
+Транспорт, discovery моделей и cleanup чата:
+[providers/qwen.md](providers/qwen.md).
 
 ## DeepSeek Web
 
@@ -293,293 +151,36 @@ answer. Inline-ошибки в 200-кадре (`Unauthorized`, `Not_Found`, WAF,
 
 ## GigaChat (Sber)
 
-`src/freeproxy/native/giga.py` — единственный провайдер с официальным
-OpenAI-совместимым API. Валидный OpenAI JSON/SSE пересылается без изменений;
-помимо OAuth-токена адаптер валидирует `2xx` (non-SSE, HTML/пустое тело,
-inline-конверты ошибок) и маппит их в ошибки. Браузерный вход не нужен:
-креденшелы задаются в окружении.
+Нативный провайдер (`native/giga.py`) с официальным OpenAI-совместимым API:
+OAuth по кредам `GIGA_*`, российский CA bundle, `tools` транслируются в legacy
+`functions`. Настройка доступа и CA: [gigachat.md](gigachat.md).
 
-Подробный гайд: [gigachat.md](gigachat.md).
-
-### OAuth
-
-- `POST https://ngw.devices.sberbank.ru:9443/api/v2/oauth` (переопределяется
-  `GIGA_TOKEN_URL`), заголовок `RqUID` — новый UUID на каждый запрос.
-- Авторизация: `Authorization: Bearer <GIGA_AUTH_KEY>` (ключ из консоли
-  GigaChat) **или** `Authorization: Basic base64(<GIGA_CLIENT_ID>:<GIGA_CLIENT_SECRET>)`.
-- Тело: `scope=<GIGA_SCOPE>` (`GIGACHAT_API_PERS`, `GIGACHAT_API_B2B` или
-  `GIGACHAT_API_CORP`).
-- Токен живёт ~30 минут (`expires_at` приходит в миллисекундах epoch). Адаптер
-  обновляет его за 60 секунд до истечения, а после `401` от chat endpoint —
-  один раз принудительно обновляет и повторяет запрос. Обновления
-  сериализованы, поэтому параллельные запросы делят один токен.
-
-### Chat
-
-- `POST https://api.giga.chat/v1/chat/completions` (`GIGA_BASE_URL` +
-  `/chat/completions`). Запросы без tool-полей пересылаются как есть; `tools`
-  и `tool_calls` транслируются в legacy `functions` (см. ниже).
-  `reasoning_content` и usage не переписываются.
-- `stream: true` — валидный SSE проходит без изменений, кроме чанков с legacy
-  `function_call`, которые переводятся в OpenAI `tool_calls`; не-SSE `2xx` или
-  `204` отклоняется до старта потока, SSE без `data:` завершается OpenAI-shaped
-  error event и `[DONE]`, как и сетевая ошибка в середине потока.
-- Модели: `GigaChat-3-Ultra`, `GigaChat-3-Pro`, `GigaChat-3-Lightning`,
-  `GigaChat-2-Max`, `GigaChat-2-Pro`, `GigaChat-2`. Неизвестное имя уходит
-  upstream как есть; `/v1/models` отдаёт этот статический список (discovery
-  возвращает его же).
-
-### Tools → legacy functions
-
-OpenAI-совместимый endpoint GigaChat **не** понимает `tools`: в ответ приходит
-XML-текст с `finish_reason="stop"`, а не `tool_calls`. Legacy-поля `functions` и
-`function_call` работают и структурированы, поэтому адаптер переводит их в обе
-стороны.
-
-Запрос:
-
-- непустой `tools` разворачивается в `functions` (`name`, `description`,
-  `parameters`), `tools` удаляется;
-- невалидные tool-записи (не объект, нет `function.name`) отбрасываются; если
-  после фильтрации функций не осталось, `tools` и `functions` удаляются —
-  пустой массив `functions` наверх не уходит (GigaChat его не принимает);
-  пустой `tools: []` ведёт себя так же;
-- `tool_choice` → `function_call`: `"auto"`/`"none"` без изменений,
-  `{"type":"function","function":{"name":X}}` → `{"name":X}`,
-  `"required"` → `{"name":X}` при единственной функции, иначе `"auto"` +
-  warning (в legacy API нет режима «обязательно»);
-- assistant `tool_calls` → legacy `function_call`: `arguments` парсится из
-  JSON-строки в объект, `tool_call_id` запоминается для связи с результатом;
-- пустой `tool_calls: []` считается отсутствующим: поле удаляется, `content`
-  сохраняется как есть, `function_call` не добавляется;
-- `role:"tool"` → `role:"function"`; `name` восстанавливается по
-  `tool_call_id` из предыдущего assistant-сообщения, `tool_call_id` удаляется;
-  если имя не найдено — warning, сообщение уходит без `name`;
-- GigaChat требует, чтобы `content` у `role:"function"` был валидным JSON
-  (`422 INVALID_PARAMS: invalid function result` иначе): не-JSON текст
-  оборачивается в JSON-строку (`"# code_test"`), уже валидный JSON
-  (`{"temp": 5}`) уходит как есть, `null` → `""`, dict/list сериализуются,
-  `content` никогда не удаляется;
-- legacy `function`-сообщения получают такой же JSON-`content`; остальные роли
-  не меняются; запросы без `tools`/`tool_choice`/tool-сообщений уходят
-  байт-в-байт как есть.
-
-Ответ:
-
-- `message.function_call` → `message.tool_calls` (`id`, `type:"function"`,
-  `name`, `arguments` как JSON-строка), `finish_reason:"tool_calls"`;
-  `function_call` и `functions_state_id` удаляются;
-- `function_call` без `name` не транслируется: возвращается
-  `502 upstream_error` («GigaChat returned a function_call without a name»),
-  потому что OpenAI-клиент не может использовать legacy-форму;
-- в SSE чанк с `delta.function_call` → `delta.tool_calls` (`index: 0`) с тем же
-  `finish_reason:"tool_calls"`; остальные чанки, `[DONE]` и SSE-рамки
-  сохраняются, не-JSON `data:` строки проходят без изменений. Если `name` нет,
-  заголовки потока уже отправлены, поэтому чанк остаётся legacy-формой с
-  warning в лог (502 в этот момент вернуть нельзя).
-
-Ограничения трансляции:
-
-- legacy API принимает **один** вызов на assistant-сообщение: при нескольких
-  отправляется первый, остальные отбрасываются с warning;
-- `"required"` приближается через `{"name":X}`/`"auto"`, а не отдельным
-  режимом;
-- GigaChat отдаёт function_call одним чанком; фрагментированные стриминговые
-  `tool_calls` не поддерживаются;
-- `functions_state_id` не пробрасывается клиенту — он нужен только upstream;
-- `arguments`, который не парсится как JSON, передаётся строкой как есть
-  (warning в лог).
-
-### Потоки и лимиты
-
-- Физлицам (`GIGACHAT_API_PERS`) GigaChat разрешает **1 одновременный поток**,
-  поэтому в конфиге `max_concurrency: 1`, а лишние запросы ждут в очереди
-  (`queue_timeout_seconds: 120`).
-- Юрлицам и ИП (`GIGACHAT_API_B2B` / `GIGACHAT_API_CORP`) по умолчанию доступно
-  10 потоков — `max_concurrency` можно поднять в `config/providers.json`.
-- `max_rpm: 30` — клиентский предохранитель; фактические квоты GigaChat
-  определяются тарифом (токены и потоки).
-
-### TLS и CA bundle
-
-GigaChat использует цепочку российского УЦ, которой нет в публичных trust
-store. Скачайте Russian Trusted Root CA и Sub CA, соберите один PEM (сначала
-root, затем sub) и укажите путь:
-
-```dotenv
-GIGA_CA_BUNDLE=/path/to/russian-trusted-ca-bundle.pem
-```
-
-Быстрый путь через UX-команды:
-
-```bash
-uv run freeproxy-ca install
-uv run freeproxy-ca check --json
-export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
-```
-
-`install` скачивает root и sub CA с `gu-st.ru`, валидирует каждый PEM через
-`ssl.create_default_context`, пишет файлы атомарно с правами `600` и печатает
-готовую строку `GIGA_CA_BUNDLE=...`. Без `--force` существующие файлы не
-перезаписываются; с `--force` рядом остаётся бэкап `.bak-YYYYmmdd-HHMMSS`.
-`freeproxy-up` делает это автоматически, если GigaChat-креды заданы, а bundle
-отсутствует или не загружается; при `GIGA_VERIFY_SSL=false` установка
-пропускается.
-
-`GIGA_VERIFY_SSL=false` отключает проверку сертификата (адаптер пишет
-предупреждение), но это небезопасно и не рекомендуется. Файл CA держите вне
-репозитория.
-
-Если `GIGA_CA_BUNDLE` указывает на отсутствующий или нечитаемый файл, шлюз
-всё равно стартует: GigaChat `/health` отдаёт `503` с detail, chat отвечает
-`503 provider_not_configured`, а OAuth-запросы не отправляются. TLS-проверка
-при этом **не** отключается молча. `GIGA_VERIFY_SSL=false` — явный opt-out:
-он снимает требование к CA bundle, пишет предупреждение в лог и оставляет
-соединение без проверки сертификата (только для локальной отладки).
-
-`GIGA_MODEL` переопределяет `default_model` native-провайдера, если указанная
-модель есть в его списке (`config/providers.json` → `models`). Неизвестное имя
-не применяется: остаётся прежняя модель, а в лог пишется warning со списком
-доступных моделей.
-
-### Переменные окружения
-
-| Переменная | По умолчанию | Описание |
-|---|---|---|
-| `GIGA_AUTH_KEY` | пусто | authorization key из консоли GigaChat |
-| `GIGA_CLIENT_ID` | пусто | client id (альтернатива ключу) |
-| `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
-| `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope |
-| `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию; применяется, только если есть в `models` провайдера |
-| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-compatible base URL |
-| `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
-| `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими CA |
-| `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS |
-| `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента |
-
-Эти переменные **не используют префикс `FP_`**; написания `FP_GIGA_*`
-принимаются как псевдонимы.
-
-Приоритет: переменная процесса важнее `.env`; внутри одного источника
-каноническое `GIGA_*` важнее `FP_GIGA_*`. Пустое значение в `.env` означает
-«не задано» и не скрывает псевдоним, а пустое значение в окружении процесса это
-явное пустое значение и оно важнее `.env`. Пустой `GIGA_TIMEOUT_SECONDS=` в
-`.env` даёт значение по умолчанию `120`.
-
-Исключение: команды `freeproxy-ca` (`check`, `install`, `remove`) исторически
-читают `GIGA_CA_BUNDLE` сначала из `.env`, и это значение важнее переменной
-процесса. Остальные команды используют обычный порядок.
-
-### Ошибки
-
-- `401`/`403` после обновления токена → `upstream_auth_error` с исходным
-  статусом; проверьте ключ, пару client id/secret и scope. Для GigaChat это
-  `verification_reason=auth`, `verification_action=env_config`; HITL-сессия не
-  создаётся, потому что браузерного профиля нет.
-- `429` от OAuth/chat → `upstream_rate_limited` с `Retry-After`, без
-  verification-полей.
-- `5xx` от OAuth → `upstream_unavailable`, от chat → `upstream_error`; это
-  обычные ошибки fallback/breaker, не `auth_required`.
-- `5xx` → `502 upstream_error`; сетевые ошибки и таймауты → `503
-  upstream_unavailable`.
-- Без креденшелов chat отвечает `503 provider_not_configured`, health — `503`.
-
-### Ограничения
-
-- Официальный API платный и квотируется аккаунтом; `max_rpm`/суточная квота в
-  `providers.json` — только локальный предохранитель.
-- Требуется CA bundle (см. выше); без него TLS-проверка падает.
-- Список моделей статический: адаптер не запрашивает каталог у upstream.
-- Vision/файлы не конвертируются: тело уходит как есть, поэтому поддержка
-  зависит от модели и формата запроса.
+OAuth, трансляция tools, потоки и лимиты, TLS и переменные адаптера:
+[providers/gigachat-adapter.md](providers/gigachat-adapter.md).
 
 ## YandexGPT (Yandex AI Studio)
 
-Официальный OpenAI-совместимый HTTP-провайдер `yandex`. Работает без
-native-адаптера, браузера и OAuth:
-
-- `auth_mode: "api-key"` → `Authorization: Api-Key <key>`; ключ и folder ID
-  предпочтительно сохранять через `freeproxy-auth login yandex` (или
-  `login all`) в token store. `auth_required: true` не даёт включённому
-  провайдеру остаться без значений; при неполных кредах `auto_enable` оставляет
-  его disabled;
-- folder ID задаётся через `folder_id` и заголовки `OpenAI-Project` /
-  `x-project` в `extra_headers`;
-- клиент видит `yandex/<model>`, наверх уходит
-  `gpt://<folder_id>/<model>` (`model_template`);
-- используется `max_completion_tokens`, `max_tokens` переносится;
-- `discover_models: false`: `/v1/models` отдаёт статический список без
-  folder ID;
-- `rewrite_response_model: true`: upstream model URI заменяется на публичный
-  ID в JSON/SSE/error body;
-- `supports_vision: false`: запросы с изображениями в Yandex не уходят,
-  explicit `yandex/...` + image даёт `400 unsupported_image_input`;
-- провайдер **выключен по умолчанию** и не входит в алиасы; `auto_enable`
-  включает его при старте, если креды есть в token store или
-  `YANDEX_*`/локальном реестре. Env/config важнее token store.
+Официальный OpenAI-совместимый HTTP-провайдер `yandex`, без native-адаптера и
+браузера: `auth_mode: "api-key"` отправляет `Authorization: Api-Key`, folder ID
+уходит в `gpt://<folder_id>/<model>` (`model_template`), используется
+`max_completion_tokens`, `supports_vision: false`, `discover_models: false`.
+Ключ и folder ID храните через `freeproxy-auth login yandex` (или `login all`).
+Провайдер выключен по умолчанию: `auto_enable` включает его при старте, когда
+креды есть в token store или `YANDEX_*`; env/config важнее token store.
 
 Полный гайд: [providers/yandexgpt.md](providers/yandexgpt.md).
 Исследование: [research/new-providers-research.md](research/new-providers-research.md#yandexgpt-yandex-ai-studio).
 
 ## Pollinations Classic (демо-провайдер)
 
-Опциональный провайдер **без авторизации** для проверки установки: 60 запросов
-в минуту, 1000 запросов в сутки на уровне провайдера и один одновременный
-запрос. Демо-лаунчеры для своего процесса принудительно ставят квоту
-анонимного клиента пять (`FP_ANONYMOUS_DAILY_REQUESTS=5`), очищают
-`FP_API_KEYS` и CORS и включают `FP_DEMO_ONLY=1`, поэтому реальные
-GLM/Qwen/DeepSeek/GigaChat в этом процессе отключены, а любое значение
-`FP_DEMO_PROVIDER`, кроме `1`/`true`/`yes`/`on`/`t`/`y`, заставляет лаунчер
-отказаться от запуска. Порт (`FP_PORT`) и файл реестра (`FP_PROVIDERS_FILE`)
-лаунчер намеренно не переопределяет: значения из `.env` дочерний шлюз
-использует как обычно. При обычном запуске без явной настройки анонимная квота
-остаётся `1000`. В реестре провайдер сохранён с `"enabled": false`, поэтому обычный
-запуск шлюза его не использует.
+Опциональный провайдер без авторизации для проверки установки: включается
+явным `FP_DEMO_PROVIDER=true` или демо-лаунчерами, которые сами ставят
+`FP_DEMO_ONLY=1`; модель `pollinations/openai-fast`, лимиты 60/мин, 1000/день и
+один одновременный запрос на уровне провайдера. Промпты уходят третьей стороне:
+не передавайте через него секреты, ключи и персональные данные.
 
-> [!WARNING]
-> Это публичный best-effort сервис без SLA. Промпты уходят третьей стороне и
-> могут логироваться или кэшироваться. **Не передавайте через него секреты,
-> пароли, ключи и персональные данные** и не используйте как основной провайдер.
-> ToS/privacy: https://pollinations.ai/terms и https://pollinations.ai/privacy.
-
-Включение — явный opt-in в `.env`:
-
-```dotenv
-FP_DEMO_PROVIDER=true
-```
-
-`FP_DEMO_ONLY=1` оставляет включённым только демо-провайдера; демо-лаунчеры
-ставят его автоматически.
-
-После перезапуска шлюза модель доступна как `pollinations/openai-fast`:
-
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer <клиентский ключ>" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"pollinations/openai-fast","messages":[{"role":"user","content":"ping"}]}'
-```
-
-Ключ в заголовке выше — **клиентский ключ шлюза** (`FP_API_KEYS`); на upstream
-он не пересылается. Настроек upstream-секретов нет: `api_key` пуст,
-`auth_mode: none`, `auth_required: false`.
-
-Endpoint upstream: `POST https://text.pollinations.ai/openai`, каталог моделей —
-`GET https://text.pollinations.ai/models`. Модель по умолчанию — `openai-fast`;
-`tools` и принудительный `max_tokens` для демо отключены. Модель
-`pollinations/openai-fast` доступна напрямую и **не входит** в алиас `auto`.
-Перед отправкой в Pollinations шлюз убирает `tools` и обрезает длинные
-системные промпты/историю демо-запроса, чтобы не получать `413` от публичного
-API с лимитом 16 000 символов.
-
-Ошибки: `402` (и `429`) приходят клиенту с сохранённым `Retry-After` и
-OpenAI-совместимым телом; `401` upstream не даёт утечки заголовков клиента и
-обрабатывается как недоступность провайдера с fallback. При включении демо
-`freeproxy-doctor` показывает отдельное предупреждение, а статус провайдера в
-`/admin/status` содержит `"demo": true`.
-
-Исследование кандидатов (DuckDuckGo AI Chat, AI Horde и другие):
-[demo-research.md](research/demo-research.md).
+Включение, демо-лаунчеры, ошибки и исследование кандидатов:
+[providers/pollinations.md](providers/pollinations.md).
 
 ## Исследованные кандидаты
 
