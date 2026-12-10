@@ -87,6 +87,29 @@ def _sse(events: list[dict[str, Any]]) -> bytes:
     return body + b"data: [DONE]\n\n"
 
 
+def _raw_stream(*events: dict[str, Any]) -> bytes:
+    """SSE without an implicit [DONE]; the web client may end on a status."""
+    return b"".join(
+        b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n\n" for event in events
+    )
+
+
+def _reply_stream(
+    message_id: str | None,
+    content: str,
+    terminal_event: dict[str, Any] | None = None,
+) -> bytes:
+    response: dict[str, Any] = {
+        "fragments": [{"type": "RESPONSE", "content": content}],
+    }
+    if message_id is not None:
+        response["message_id"] = message_id
+    events: list[dict[str, Any]] = [{"v": {"response": response}}]
+    if terminal_event is not None:
+        events.append(terminal_event)
+    return _raw_stream(*events)
+
+
 def _handler(
     seen: list[httpx.Request],
     *,
@@ -617,6 +640,113 @@ async def test_native_route_returns_502_for_truncated_nonstream_turn(tmp_path):
     assert response.status_code == 502
     assert response.json()["error"]["code"] == "stream_incomplete"
     assert "choices" not in response.json()
+
+
+@pytest.mark.parametrize(
+    "terminal_event",
+    [
+        pytest.param({"p": "response/status", "v": "FINISHED"}, id="path-finished"),
+        pytest.param({"v": {"response": {"status": "FINISHED"}}}, id="response-finished"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_terminal_status_finishes_stream_and_commits(tmp_path, terminal_event):
+    store = _store(tmp_path)
+    seen: list[httpx.Request] = []
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    service = DeepSeekService(
+        store,
+        transport=httpx.MockTransport(
+            _handler(seen, answers=[_reply_stream("m1", "hello", terminal_event)])
+        ),
+        chat_sessions=registry,
+    )
+
+    payload = _payload(SYSTEM, _user("hi"))
+    completion = await service.open_stream(payload, chat_key=CHAT_KEY)
+    chunks = [chunk async for chunk in service.stream_chat(payload, completion)]
+    body = b"".join(chunks)
+
+    assert b"stream_incomplete" not in body
+    assert b'"finish_reason": "stop"' in body
+    assert body.endswith(b"data: [DONE]\n\n")
+    snapshot = await registry.snapshot()
+    assert snapshot["entries"] == 1
+    assert snapshot["entries_detail"][0]["dirty"] is False
+
+    next_payload = _payload(SYSTEM, _user("hi"), _assistant("hello"), _user("next"))
+    plan = await _plan(registry, next_payload, _epoch(store))
+    assert plan.reuse is True
+    assert plan.chat_id == "session-1"
+    assert plan.parent_message_id == "m1"
+
+
+@pytest.mark.asyncio
+async def test_nonterminal_status_still_reports_incomplete(tmp_path):
+    store = _store(tmp_path)
+    seen: list[httpx.Request] = []
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    generating = _reply_stream(
+        "m2",
+        "partial",
+        {"p": "response/status", "v": "GENERATING"},
+    )
+    service = DeepSeekService(
+        store,
+        transport=httpx.MockTransport(_handler(seen, answers=[_answer("m1", "hello"), generating])),
+        chat_sessions=registry,
+    )
+
+    await service.chat(_payload(SYSTEM, _user("hi")), chat_key=CHAT_KEY)
+    second_payload = _payload(SYSTEM, _user("hi"), _assistant("hello"), _user("next"))
+    completion = await service.open_stream(second_payload, chat_key=CHAT_KEY)
+    chunks = [chunk async for chunk in service.stream_chat(second_payload, completion)]
+    body = b"".join(chunks)
+
+    assert b'"stream_incomplete"' in body
+    assert completion.turn_committed is False
+    assert completion.turn_dirty is True
+    snapshot = await registry.snapshot()
+    assert snapshot["entries_detail"][0]["dirty"] is True
+    assert snapshot["entries_detail"][0]["covered_count"] == 2
+    assert len(_creates(seen)) == 1
+
+
+@pytest.mark.asyncio
+async def test_nonstream_terminal_status_returns_success(tmp_path):
+    store = _store(tmp_path)
+    seen: list[httpx.Request] = []
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    service = DeepSeekService(
+        store,
+        transport=httpx.MockTransport(
+            _handler(
+                seen,
+                answers=[
+                    _reply_stream(
+                        "m1",
+                        "hello",
+                        {"v": {"response": {"status": "FINISHED"}}},
+                    )
+                ],
+            )
+        ),
+        chat_sessions=registry,
+    )
+
+    payload = _payload(SYSTEM, _user("hi"))
+    response = await service.chat(payload, chat_key=CHAT_KEY)
+
+    assert response["choices"][0]["message"]["content"] == "hello"
+    assert response["choices"][0]["finish_reason"] == "stop"
+    assert len(_creates(seen)) == 1
+    assert _deletes(seen) == []
+    snapshot = await registry.snapshot()
+    assert snapshot["entries"] == 1
+    assert snapshot["entries_detail"][0]["dirty"] is False
+
+    next_payload = _payload(SYSTEM, _user("hi"), _assistant("hello"), _user("next"))
+    assert (await _plan(registry, next_payload, _epoch(store))).reuse is True
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])

@@ -44,6 +44,10 @@ SESSION_DELETE_PATH = "/api/v0/chat_session/delete"
 SESSION_DELETE_TIMEOUT_SECONDS = 3.0
 MAX_PROMPT_CHARS = 80_000
 TOOL_CALL_FORMAT = '{"tool_call":{"name":"<function_name>","arguments":{...}}}'
+# The web client signals completion through response status instead of a
+# finish_reason/[DONE] frame. Only these values terminate a turn; in-progress
+# statuses such as GENERATING/RUNNING/THINKING must not.
+TERMINAL_STATUSES = frozenset({"FINISHED", "INCOMPLETE", "COMPLETE", "COMPLETED"})
 
 
 def _model_config(*, thinking: bool = False, search: bool = False) -> dict[str, Any]:
@@ -420,6 +424,11 @@ class DeepSeekStreamParser:
         self._emitted_content = ""
         self._emitted_reasoning = ""
 
+    def _set_status(self, value: str) -> None:
+        self.status = value
+        if value.strip().upper() in TERMINAL_STATUSES:
+            self.saw_finish = True
+
     def _rebuild(self) -> None:
         self.content = "".join(
             str(fragment.get("content") or "")
@@ -485,7 +494,7 @@ class DeepSeekStreamParser:
                 self.finish_reason = str(response["finish_reason"])
                 self.saw_finish = True
             if isinstance(response.get("status"), str):
-                self.status = response["status"]
+                self._set_status(response["status"])
 
         if self.last_path == "response" and isinstance(value, list):
             for operation in value:
@@ -517,7 +526,7 @@ class DeepSeekStreamParser:
             self.finish_reason = str(value)
             self.saw_finish = True
         elif self.last_path == "response/status" and isinstance(value, str):
-            self.status = value
+            self._set_status(value)
 
     def delta(self) -> tuple[str, str]:
         content = self.content
