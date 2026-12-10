@@ -34,7 +34,8 @@ def test_registry_matches_pyproject_scripts() -> None:
 
     for command in COMMANDS:
         module, _, entry = scripts[command.name].partition(":")
-        assert entry == "main"
+        expected_entry = "cli" if command.name in {"freeproxy", "freeproxy-demo"} else "main"
+        assert entry == expected_entry
         if command.name == "freeproxy":
             # The server entry point is described, never imported by the registry.
             assert command.module is None

@@ -13,11 +13,12 @@ import argparse
 import os
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from types import MappingProxyType
 
+from . import __version__
 from .cli_io import make_output_robust
 from .config import _load_env, env_flag, env_value
 from .errors import ConfigurationError
@@ -199,17 +200,23 @@ def _print_notice() -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     """Describe the launcher for ``freeproxy-help`` without starting anything."""
-    return argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         prog="freeproxy-demo",
         description=(
             "Start FreeProxyAPI in demo mode: loopback only, anonymous clients, "
             "5 requests per UTC day, only the demo provider."
         ),
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"freeproxy-demo {__version__}",
+    )
+    return parser
 
 
-def main() -> int:
-    """Start the demo gateway and return its exit code (or 1/130 on failure)."""
+def _run() -> int:
+    """Prepare the checkout and start the demo gateway; return an exit code."""
     make_output_robust()
     root: Path | None = None
     try:
@@ -260,5 +267,20 @@ def main() -> int:
         return 1
 
 
+def main() -> int:
+    """Legacy entry point kept for callers/tests that invoke it directly."""
+    return _run()
+
+
+def cli(argv: Sequence[str] | None = None) -> None:
+    """Console entry point: parse argv, then run the demo launcher.
+
+    ``--help``/``--version`` exit inside argparse before the checkout lookup,
+    config install or child process can run.
+    """
+    build_parser().parse_args(argv)
+    raise SystemExit(_run())
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    cli()

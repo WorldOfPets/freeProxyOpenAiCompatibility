@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,6 +20,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import __version__
 from .api import admin, chat, health, models, responses
 from .api.body_limit import BodyLimitMiddleware, connection_close_headers
 from .auth.paths import AuthPaths
@@ -836,16 +838,25 @@ def _validation_error_summary(exc: ValidationError) -> str:
     return ("; ".join(parts) or "invalid settings")[:1500]
 
 
-def main() -> None:
-    make_output_robust()
+def _build_settings() -> Settings:
+    """Load ``Settings`` and turn configuration errors into a clean exit."""
     try:
-        settings = Settings()
+        return Settings()
     except ValidationError as exc:
         raise SystemExit(f"Configuration error: {_validation_error_summary(exc)}") from None
     except ConfigurationError as exc:
         raise SystemExit(f"Configuration error: {exc}") from None
+
+
+def _serve(settings: Settings) -> None:
+    # Pass an already-bound factory so the settings that reached uvicorn's bind
+    # address are the same ones the app is built with. A string target would be
+    # re-imported and would call Settings() again, dropping CLI overrides.
+    def _app_factory() -> FastAPI:
+        return create_app(settings=settings)
+
     uvicorn.run(
-        "freeproxy.main:create_app",
+        _app_factory,
         factory=True,
         host=settings.host,
         port=settings.port,
@@ -858,5 +869,78 @@ def main() -> None:
     )
 
 
+def _port(value: str) -> int:
+    """argparse type: accept only TCP ports 1..65535."""
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid port {value!r}: expected an integer") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"invalid port {port}: expected 1..65535")
+    return port
+
+
+def _host(value: str) -> str:
+    """argparse type: reject a blank bind host (uvicorn would bind all)."""
+    host = value.strip()
+    if not host:
+        raise argparse.ArgumentTypeError("host must not be empty or whitespace")
+    return host
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="freeproxy",
+        description=(
+            "Start the FreeProxyAPI OpenAI-compatible gateway with uvicorn. "
+            "Configuration comes from the environment and .env; --host/--port "
+            "override the bind address for this process only."
+        ),
+    )
+    parser.add_argument(
+        "--host",
+        type=_host,
+        metavar="HOST",
+        help="bind host (default: FP_HOST or 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=_port,
+        metavar="PORT",
+        help="bind port 1..65535 (default: FP_PORT or 8080)",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"freeproxy {__version__}",
+    )
+    return parser
+
+
+def cli(argv: Sequence[str] | None = None) -> None:
+    """Console entry point: parse argv, then start the gateway.
+
+    ``--help``/``--version`` exit inside argparse before any settings, logging
+    or uvicorn side effect runs.
+    """
+    make_output_robust()
+    args = build_parser().parse_args(argv)
+    settings = _build_settings()
+    overrides: dict[str, Any] = {}
+    if args.host is not None:
+        overrides["host"] = args.host
+    if args.port is not None:
+        overrides["port"] = args.port
+    if overrides:
+        settings = settings.model_copy(update=overrides)
+    _serve(settings)
+
+
+def main() -> None:
+    """Legacy entry point kept for callers/tests that invoke it directly."""
+    make_output_robust()
+    _serve(_build_settings())
+
+
 if __name__ == "__main__":
-    main()
+    cli()
