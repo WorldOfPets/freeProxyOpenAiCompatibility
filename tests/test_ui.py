@@ -986,6 +986,84 @@ def test_dashboard_ships_gateway_pause_hooks() -> None:
     assert "/readyz" in dashboard
 
 
+STRIP_SECTION = re.compile(r'<section[^>]*class="status-strip[^"]*"[^>]*>(.*?)</section>', re.S)
+NOTICE_LIST = re.compile(r'<ul[^>]*class="notice-list[^"]*"')
+
+
+def _status_strip(html: str) -> tuple[str, str]:
+    """Return (whole status strip, its inner markup) from rendered dashboard HTML."""
+    match = STRIP_SECTION.search(html)
+    assert match is not None, "dashboard has no status strip"
+    return match.group(0), match.group(1)
+
+
+# Mirrors the consecutive-failure threshold in providers/base.py so raising it
+# there fails this helper instead of silently leaving the breaker closed.
+BREAKER_FAILURE_THRESHOLD = 3
+
+
+def _warn_state(app: Any) -> None:
+    """Open the GLM breaker so a breaker notice renders in the status strip."""
+    for _ in range(BREAKER_FAILURE_THRESHOLD):
+        app.state.runtimes["glm"].record_failure(status_code=503)
+    assert app.state.runtimes["glm"].breaker.status()["open"] is True
+
+
+@pytest.mark.asyncio
+async def test_dashboard_keeps_a_single_notice_layer_inside_the_status_strip() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        _warn_state(app)
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        strip, inner = _status_strip(page.text)
+        tag = strip.split(">", 1)[0]
+
+        assert "status-strip--warn" in tag
+        # One notice layer only, and it lives inside the status strip rather
+        # than in a separate "Требует внимания" card.
+        assert len(NOTICE_LIST.findall(page.text)) == 1
+        assert len(NOTICE_LIST.findall(inner)) == 1
+        open_breakers = sum(
+            1 for runtime in app.state.runtimes.values() if runtime.breaker.status()["open"]
+        )
+        assert open_breakers == 1
+        assert f"Breaker открыт: {open_breakers}" in inner
+        assert "Требует внимания" not in page.text
+        assert 'id="attention-title"' not in page.text
+
+
+@pytest.mark.asyncio
+async def test_dashboard_keeps_status_strip_notices_when_paused() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        _warn_state(app)
+        csrf = await _loopback_csrf(client)
+        paused = await client.post(
+            "/ui/api/gateway-pause",
+            json={"paused": True},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert paused.status_code == 200
+        assert paused.json() == {"paused": True}
+
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        strip, inner = _status_strip(page.text)
+        tag = strip.split(">", 1)[0]
+
+        assert "status-strip--warn" in tag
+        assert "status-strip--paused" in tag
+        assert len(NOTICE_LIST.findall(page.text)) == 1
+        assert len(NOTICE_LIST.findall(inner)) == 1
+        assert "Требует внимания" not in page.text
+        assert 'id="attention-title"' not in page.text
+
+
 def test_theme_bootstrap_precedes_stylesheet_and_css_supports_explicit_themes() -> None:
     package = importlib.resources.files("freeproxy")
     base = (package / "templates" / "ui" / "base.html").read_text(encoding="utf-8")
