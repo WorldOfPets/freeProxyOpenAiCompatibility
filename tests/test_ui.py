@@ -1090,6 +1090,121 @@ async def test_dashboard_sticky_chat_renders_entries_and_active_leases() -> None
     assert "<dd>выключен</dd>" not in page.text
 
 
+STRIP_SECTION = re.compile(r'<section[^>]*class="status-strip[^"]*"[^>]*>(.*?)</section>', re.S)
+NOTICE_LIST = re.compile(r'<ul[^>]*class="notice-list[^"]*"')
+
+
+def _status_strip(html: str) -> tuple[str, str]:
+    """Return (whole status strip, its inner markup) from rendered dashboard HTML."""
+    match = STRIP_SECTION.search(html)
+    assert match is not None, "dashboard has no status strip"
+    return match.group(0), match.group(1)
+
+
+# Mirrors the consecutive-failure threshold in providers/base.py so raising it
+# there fails this helper instead of silently leaving the breaker closed.
+BREAKER_FAILURE_THRESHOLD = 3
+
+
+def _warn_state(app: Any) -> None:
+    """Open the GLM breaker so a breaker notice renders in the status strip."""
+    for _ in range(BREAKER_FAILURE_THRESHOLD):
+        app.state.runtimes["glm"].record_failure(status_code=503)
+    assert app.state.runtimes["glm"].breaker.status()["open"] is True
+
+
+@pytest.mark.asyncio
+async def test_dashboard_keeps_a_single_notice_layer_inside_the_status_strip() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        _warn_state(app)
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        strip, inner = _status_strip(page.text)
+        tag = strip.split(">", 1)[0]
+
+        assert "status-strip--warn" in tag
+        # One notice layer only, and it lives inside the status strip rather
+        # than in a separate "Требует внимания" card.
+        assert len(NOTICE_LIST.findall(page.text)) == 1
+        assert len(NOTICE_LIST.findall(inner)) == 1
+        open_breakers = sum(
+            1 for runtime in app.state.runtimes.values() if runtime.breaker.status()["open"]
+        )
+        assert open_breakers == 1
+        assert f"Breaker открыт: {open_breakers}" in inner
+        assert "Требует внимания" not in page.text
+        assert 'id="attention-title"' not in page.text
+
+
+@pytest.mark.asyncio
+async def test_dashboard_keeps_status_strip_notices_when_paused() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        _warn_state(app)
+        csrf = await _loopback_csrf(client)
+        paused = await client.post(
+            "/ui/api/gateway-pause",
+            json={"paused": True},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert paused.status_code == 200
+        assert paused.json() == {"paused": True}
+
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        strip, inner = _status_strip(page.text)
+        tag = strip.split(">", 1)[0]
+
+        assert "status-strip--warn" in tag
+        assert "status-strip--paused" in tag
+        assert len(NOTICE_LIST.findall(page.text)) == 1
+        assert len(NOTICE_LIST.findall(inner)) == 1
+        assert "Требует внимания" not in page.text
+        assert 'id="attention-title"' not in page.text
+
+
+def test_dashboard_rate_limit_status_keeps_short_label_and_full_message() -> None:
+    """The fixed desktop slot holds a short label; the sentence stays available."""
+    package = importlib.resources.files("freeproxy")
+    dashboard = (package / "templates" / "ui" / "dashboard.html").read_text(encoding="utf-8")
+    script = (package / "static" / "ui" / "app.js").read_text(encoding="utf-8")
+
+    # One status region holds the aria-hidden short label and the full sentence
+    # for the live region. Without aria-hidden the region would announce
+    # "Готово: balancedПрофиль balanced применён." as one string.
+    assert (
+        '<span class="profile-control__status" data-rate-limit-status role="status">'
+        '<span data-rate-limit-status-text aria-hidden="true"></span>'
+        '<span class="visually-hidden" data-rate-limit-status-detail></span>'
+        "</span>"
+    ) in dashboard
+    # The tooltip sits on the aria-hidden label, not on role="status": a title
+    # on the region would become its accessible name and duplicate the text.
+    assert "setText(statusDetail, full)" in script
+    assert "statusText.title = full" in script
+    assert "status.title = full" not in script
+    # Every call site must pass a non-empty full sentence, so the tooltip and
+    # the live region never fall back to the short label or to nothing.
+    calls = [
+        call
+        for call in re.findall(r"setStatus\(([^)]*)\)", script)
+        if call.strip() != "short, full, tone"
+    ]
+    assert len(calls) == 4
+    for call in calls:
+        args = re.match(
+            r'\s*(?:`[^`]*`|"[^"]*")\s*,\s*(?:`([^`]*)`|"([^"]*)")',
+            call,
+        )
+        assert args is not None, call
+        assert (args.group(1) or args.group(2) or "").strip(), call
+
+
 def test_theme_bootstrap_precedes_stylesheet_and_css_supports_explicit_themes() -> None:
     package = importlib.resources.files("freeproxy")
     base = (package / "templates" / "ui" / "base.html").read_text(encoding="utf-8")

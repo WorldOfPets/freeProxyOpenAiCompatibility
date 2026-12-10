@@ -7,13 +7,15 @@ before, during and after:
 
 - theme system -> dark -> light in light and dark OS colour schemes;
 - gateway pause on/off;
-- rate-limit profile switch and the pending concurrency badge;
+- rate-limit profile switch and the pending concurrency badge, including the
+  visible status text width against its slot;
 - provider filter and reset-breaker action;
 - auth export status;
 - logs refresh counter.
 
 Viewports: 360, 600, 768 and 1440 px. It exits non-zero when a measured
-control or column moves horizontally (or a reserved status line changes height).
+control or column moves horizontally, a reserved status line changes height,
+or the visible rate-limit status text no longer fits its slot.
 
 Usage:
 
@@ -184,6 +186,39 @@ def measure(page: Any, rects: dict[str, str]) -> dict[str, Any]:
     return page.evaluate(RECT_JS, rects)
 
 
+def status_text_metrics(page: Any) -> dict[str, Any]:
+    """Width, line count and clipping of the visible rate-limit status text.
+
+    Desktop shows a short label inside a 9em one-liner; below 721px the full
+    sentence replaces it and may wrap, so ``clipped`` compares the rendered box
+    with the slot instead of comparing raw text width with the slot width.
+    """
+    return page.evaluate(
+        """() => {
+          const short = document.querySelector('[data-rate-limit-status-text]');
+          const detail = document.querySelector('[data-rate-limit-status-detail]');
+          const slot = document.querySelector('[data-rate-limit-status]');
+          const visible = short && short.getClientRects().length ? short : detail;
+          if (!visible || !slot) {
+            return { width: -1, lines: 0, clipped: false };
+          }
+          const range = document.createRange();
+          range.selectNodeContents(visible);
+          const box = visible.getBoundingClientRect();
+          const bounds = slot.getBoundingClientRect();
+          return {
+            width: range.getBoundingClientRect().width,
+            lines: range.getClientRects().length,
+            clipped:
+              box.width > bounds.width + 1 ||
+              box.height > bounds.height + 1 ||
+              visible.scrollWidth > visible.clientWidth + 1 ||
+              visible.scrollHeight > visible.clientHeight + 1,
+          };
+        }"""
+    )
+
+
 def wait_pending(page: Any, bucket: list[Any], *, label: str) -> Any:
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -323,10 +358,26 @@ def check_rate_limit(page: Any, base: str, report: Report, *, width: int) -> Non
     target = "safe" if current != "safe" else "max"
     bucket: list[Any] = []
     page.route("**/ui/api/rate-limit", lambda route: bucket.append(route))
-    states: dict[str, dict[str, Any]] = {"before": measure(page, RATE_RECTS)}
+    states: dict[str, dict[str, Any]] = {}
+    widths: dict[str, dict[str, Any]] = {}
+    meta: dict[str, dict[str, str | None]] = {}
+
+    def capture(name: str) -> None:
+        states[name] = measure(page, RATE_RECTS)
+        widths[name] = status_text_metrics(page)
+        meta[name] = page.eval_on_selector(
+            "[data-rate-limit-status]",
+            """(el) => ({
+              text: el.querySelector('[data-rate-limit-status-text]')?.textContent ?? '',
+              detail: el.querySelector('[data-rate-limit-status-detail]')?.textContent ?? '',
+              title: el.querySelector('[data-rate-limit-status-text]')?.getAttribute('title'),
+            })""",
+        )
+
+    capture("before")
     page.locator(f'input[name="rate-limit-profile"][value="{target}"]').check(force=True)
     route = wait_pending(page, bucket, label="rate limit")
-    states["during"] = measure(page, RATE_RECTS)
+    capture("during")
     fulfill_json(
         route,
         {
@@ -339,7 +390,46 @@ def check_rate_limit(page: Any, base: str, report: Report, *, width: int) -> Non
     page.wait_for_function(
         "() => !document.querySelector('[data-rate-limit-pending-badge]')?.hidden"
     )
-    states["after"] = measure(page, RATE_RECTS)
+    capture("after")
+
+    # Restore the original profile so later viewports start from the same state.
+    bucket.clear()
+    page.locator(f'input[name="rate-limit-profile"][value="{current}"]').check(force=True)
+    route = wait_pending(page, bucket, label="rate limit restore")
+    fulfill_json(
+        route,
+        {
+            "profile": current,
+            "client_limits": {},
+            "status": "ok",
+            "restart_required": [],
+        },
+    )
+    page.wait_for_function(
+        "(text) => document.querySelector('[data-rate-limit-status-text]')?.textContent === text",
+        arg=f"Готово: {current}",
+    )
+    capture("success")
+
+    # Error path: the shortest label must still carry the failure through the
+    # tooltip and the hidden live region, and the controls must not move.
+    bucket.clear()
+    page.locator(f'input[name="rate-limit-profile"][value="{target}"]').check(force=True)
+    route = wait_pending(page, bucket, label="rate limit error")
+    route.fulfill(
+        status=500,
+        content_type="application/json",
+        body=json.dumps(
+            {"error": {"message": "Профиль недоступен, попробуйте позже."}},
+            ensure_ascii=False,
+        ),
+    )
+    page.wait_for_function(
+        "() => document.querySelector('[data-rate-limit-status-text]')?.textContent === 'Ошибка'"
+    )
+    capture("error")
+    page.unroute("**/ui/api/rate-limit")
+
     report.stable("rate limit badge", states, ("seg", "pending", "label"))
     report.stable(
         "rate limit surrounding layout",
@@ -367,23 +457,39 @@ def check_rate_limit(page: Any, base: str, report: Report, *, width: int) -> Non
                     f"{state['main']['height']:.2f}px > 110px"
                 )
 
-    # Restore the original profile so later viewports start from the same state.
-    bucket.clear()
-    page.locator(f'input[name="rate-limit-profile"][value="{current}"]').check(force=True)
-    route = wait_pending(page, bucket, label="rate limit restore")
-    fulfill_json(
-        route,
-        {
-            "profile": current,
-            "client_limits": {},
-            "status": "ok",
-            "restart_required": [],
-        },
+    report.stable(
+        "rate limit controls",
+        states,
+        ("seg", "pending", "label", "switch"),
+        axes=("x", "y", "width"),
     )
-    page.wait_for_function(
-        "() => document.querySelector('[data-rate-limit-status]')?.textContent?.includes('применён')"
+    # Below 721px the control itself is as wide as its longest row (the status
+    # gets its own full-width line), so only its position must stay put.
+    report.stable("rate limit control position", states, ("control",), axes=("x", "y"))
+    for name, metrics in widths.items():
+        slot = states[name]["status"]
+        if metrics["width"] < 0:
+            report.fail(f"rate limit status: visible text is missing during {name}")
+        elif metrics["clipped"]:
+            report.fail(
+                f"rate limit status is clipped during {name}: "
+                f"text {metrics['width']:.1f}px over {metrics['lines']} line(s) "
+                f"in a {slot['width']:.1f}x{slot['height']:.1f} slot"
+            )
+    print(
+        "  info rate limit status label width: "
+        + ", ".join(f"{name}={value['width']:.1f}" for name, value in widths.items())
+        + f" (slot {states['before']['status']['width']:.1f}"
+        + f"x{states['before']['status']['height']:.1f})"
     )
-    page.unroute("**/ui/api/rate-limit")
+
+    # The full sentence must stay reachable in every non-empty state.
+    for name, info in meta.items():
+        if name == "before":
+            if info["text"] or info["detail"] or info["title"]:
+                report.fail(f"rate limit idle status is not empty: {info!r}")
+        elif not info["detail"] or info["title"] != info["detail"]:
+            report.fail(f"rate limit status during {name} lost the full message: {info!r}")
 
 
 def check_providers(page: Any, base: str, report: Report, *, stacked: bool) -> None:

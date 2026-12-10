@@ -70,11 +70,20 @@
   --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", "SF Mono", Menlo,
     Consolas, monospace;
 
+  /* Type scale. Keep every font-size on one of these steps. */
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 15px;
+  --text-lg: 16px;
+  --text-xl: 18px;
+  --text-2xl: 24px;
+
   --bg: #f2f3f5;
   --surface: #ffffff;
   --surface-2: #f7f8fa;
-  --text: #14181d;
-  --text-2: #3d4653;
+  --ink: #14181d;
+  --ink-2: #3d4653;
   --muted: #5b6675;
   --border: #d8dce2;
   --border-strong: #b9c0c9;
@@ -87,7 +96,7 @@
   --ok: #157347;
   --warn: #8a5a00;
   --bad: #b42318;
-  --info: var(--text-2);
+  --info: var(--ink-2);
 
   --shadow-overlay: 0 8px 24px -12px rgb(0 0 0 / 0.35);
 
@@ -114,8 +123,8 @@
   --bg: #0f1216;
   --surface: #161a1f;
   --surface-2: #1c2127;
-  --text: #e6e9ee;
-  --text-2: #b8c0ca;
+  --ink: #e6e9ee;
+  --ink-2: #b8c0ca;
   --muted: #8d97a3;
   --border: #2a3038;
   --border-strong: #3c444e;
@@ -128,7 +137,7 @@
   --ok: #57c98d;
   --warn: #e8b45a;
   --bad: #ff8f86;
-  --info: var(--text-2);
+  --info: var(--ink-2);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -138,8 +147,8 @@
     --bg: #0f1216;
     --surface: #161a1f;
     --surface-2: #1c2127;
-    --text: #e6e9ee;
-    --text-2: #b8c0ca;
+    --ink: #e6e9ee;
+    --ink-2: #b8c0ca;
     --muted: #8d97a3;
     --border: #2a3038;
     --border-strong: #3c444e;
@@ -152,7 +161,7 @@
     --ok: #57c98d;
     --warn: #e8b45a;
     --bad: #ff8f86;
-    --info: var(--text-2);
+    --info: var(--ink-2);
   }
 }
 
@@ -171,8 +180,8 @@ body {
   margin: 0;
   min-height: 100vh;
   background: var(--bg);
-  color: var(--text);
-  font: 15px/1.5 var(--font-sans);
+  color: var(--ink);
+  font: var(--text-md)/1.5 var(--font-sans);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -201,15 +210,15 @@ h3 {
 }
 
 h1 {
-  font-size: 24px;
+  font-size: var(--text-2xl);
 }
 
 h2 {
-  font-size: 18px;
+  font-size: var(--text-xl);
 }
 
 h3 {
-  font-size: 15px;
+  font-size: var(--text-md);
 }
 
 p {
@@ -244,8 +253,8 @@ code {
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--surface-2);
-  color: var(--text-2);
-  font-size: 13px;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
   overflow-wrap: anywhere;
 }
 
@@ -263,8 +272,8 @@ kbd {
   border-bottom-width: 2px;
   border-radius: var(--radius-control);
   background: var(--surface);
-  color: var(--text-2);
-  font-size: 11px;
+  color: var(--ink-2);
+  font-size: var(--text-2xs);
 }
 
 strong {
@@ -323,7 +332,7 @@ strong {
   margin: 0 0 var(--space-1);
   color: var(--muted);
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -385,13 +394,13 @@ strong {
   align-items: center;
   gap: var(--space-2);
   min-height: 40px;
-  color: var(--text);
+  color: var(--ink);
   text-decoration: none;
   white-space: nowrap;
 }
 
 .brand:hover {
-  color: var(--text);
+  color: var(--ink);
 }
 
 .brand__mark {
@@ -405,7 +414,7 @@ strong {
 }
 
 .brand__name {
-  font-size: 15px;
+  font-size: var(--text-md);
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -421,7 +430,7 @@ strong {
   background: var(--surface-2);
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-weight: 600;
 }
 
@@ -445,7 +454,7 @@ strong {
   padding: 5px 8px;
   border-radius: var(--radius-control);
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 500;
   text-decoration: none;
   white-space: nowrap;
@@ -453,7 +462,7 @@ strong {
 
 .nav__link:hover {
   background: var(--surface-2);
-  color: var(--text);
+  color: var(--ink);
 }
 
 .nav__link[aria-current="page"] {
@@ -473,7 +482,7 @@ strong {
   align-items: center;
   gap: 6px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   white-space: nowrap;
 }
 
@@ -495,13 +504,13 @@ body[data-page="login"] .topbar__side .mode {
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--surface);
-  color: var(--text-2);
+  color: var(--ink-2);
   cursor: pointer;
 }
 
 .nav-toggle:hover {
   background: var(--surface-2);
-  color: var(--text);
+  color: var(--ink);
 }
 
 .nav-toggle__close {
@@ -528,9 +537,9 @@ body[data-page="login"] .topbar__side .mode {
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--surface);
-  color: var(--text-2);
+  color: var(--ink-2);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -539,7 +548,7 @@ body[data-page="login"] .topbar__side .mode {
 .theme-toggle:hover {
   border-color: var(--border-strong);
   background: var(--surface-2);
-  color: var(--text);
+  color: var(--ink);
 }
 
 .theme-toggle__icon {
@@ -592,7 +601,7 @@ button {
   border-radius: var(--radius-control);
   background: var(--accent);
   color: var(--accent-ink);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 600;
   line-height: 1.2;
   text-align: center;
@@ -613,7 +622,7 @@ button {
 .button--secondary {
   border-color: var(--border-strong);
   background: var(--surface);
-  color: var(--text);
+  color: var(--ink);
 }
 
 .button--secondary:hover {
@@ -630,7 +639,7 @@ button {
 
 .button--ghost:hover {
   background: var(--surface-2);
-  color: var(--text);
+  color: var(--ink);
 }
 
 .button--danger {
@@ -647,13 +656,13 @@ button {
 .button--sm {
   min-height: 28px;
   padding: 3px 8px;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .button--lg {
   min-height: 40px;
   padding: 8px 16px;
-  font-size: 15px;
+  font-size: var(--text-md);
 }
 
 .button--block {
@@ -719,8 +728,8 @@ button {
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  color: var(--text-2);
-  font-size: 12px;
+  color: var(--ink-2);
+  font-size: var(--text-xs);
   font-weight: 500;
   line-height: 1.4;
   vertical-align: middle;
@@ -766,7 +775,7 @@ button {
   border-radius: var(--radius-control);
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
 }
 
 .badge--tag::before {
@@ -786,9 +795,9 @@ textarea {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-control);
   background: var(--surface);
-  color: var(--text);
+  color: var(--ink);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 
 textarea {
@@ -806,7 +815,7 @@ textarea::placeholder {
 input:hover,
 select:hover,
 textarea:hover {
-  border-color: var(--text-2);
+  border-color: var(--ink-2);
 }
 
 input:focus,
@@ -830,7 +839,7 @@ input[type="search"] {
 label {
   display: block;
   margin: 0;
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 600;
 }
 
@@ -842,7 +851,7 @@ label {
 .field__hint {
   margin: 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 400;
   line-height: 1.5;
 }
@@ -883,7 +892,7 @@ label {
 .page-head__note {
   max-width: 60ch;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.4;
 }
 
@@ -891,20 +900,20 @@ label {
   max-width: 72ch;
   margin: 0;
   color: var(--muted);
-  font-size: 15px;
+  font-size: var(--text-md);
 }
 
 .page-sub {
   margin: -8px 0 16px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 
 .action-status {
   min-height: 1.5em;
   margin: -8px 0 12px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .section {
@@ -927,7 +936,7 @@ label {
 }
 
 .section-head .muted {
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .card {
@@ -935,10 +944,6 @@ label {
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
   background: var(--surface);
-}
-
-.card--attn {
-  border-left: 3px solid var(--warn);
 }
 
 .card__head {
@@ -951,14 +956,14 @@ label {
 
 .card__title {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--text-xl);
 }
 
 .card__hint {
   max-width: 72ch;
   margin: 4px 0 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.5;
 }
 
@@ -977,7 +982,7 @@ label {
 .table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 
 .table th {
@@ -986,7 +991,7 @@ label {
   background: var(--surface-2);
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-weight: 600;
   letter-spacing: 0.04em;
   text-align: left;
@@ -1017,7 +1022,7 @@ label {
 
 .facts dt {
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .facts dd {
@@ -1038,7 +1043,7 @@ label {
 
 .facts--ruled dt {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -1059,7 +1064,7 @@ label {
 .register__row dt {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -1071,7 +1076,7 @@ label {
 
 .register__note {
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 /* ---------- Login and error ---------- */
@@ -1113,12 +1118,12 @@ label {
 
 .login-card h1 {
   margin-bottom: var(--space-2);
-  font-size: 24px;
+  font-size: var(--text-2xl);
 }
 
 .login-card__lead {
-  color: var(--text-2);
-  font-size: 15px;
+  color: var(--ink-2);
+  font-size: var(--text-md);
 }
 
 .login-form {
@@ -1134,7 +1139,7 @@ label {
   padding-top: 16px;
   border-top: 1px solid var(--border);
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.5;
 }
 
@@ -1160,19 +1165,19 @@ label {
   margin: 0 0 8px;
   color: var(--bad);
   font-family: var(--font-mono);
-  font-size: 24px;
+  font-size: var(--text-2xl);
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
 
 .error-card h1 {
   margin: 0 0 8px;
-  font-size: 18px;
+  font-size: var(--text-xl);
 }
 
 .error-card__message {
   margin: 0 0 8px;
-  color: var(--text-2);
+  color: var(--ink-2);
 }
 
 .error-card__actions {
@@ -1211,8 +1216,12 @@ label {
   margin-left: auto;
 }
 
+/* Accent for the warn/paused strip. Drawn as an inset shadow so it consumes
+   no layout width: a 3px left border shrank the content box by 2px and wrapped
+   the status heading at 390px. The base 1px border stays untouched. */
+.status-strip--warn,
 .status-strip--paused {
-  border-left: 3px solid var(--warn);
+  box-shadow: inset 3px 0 0 var(--warn);
 }
 
 .status-strip--paused .status-strip__state {
@@ -1221,13 +1230,13 @@ label {
 
 .status-strip__state {
   margin: 0;
-  font-size: 18px;
+  font-size: var(--text-xl);
 }
 
 .status-strip__version {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .profile-control {
@@ -1244,7 +1253,7 @@ label {
 .profile-control__label {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -1256,9 +1265,13 @@ label {
   min-block-size: 1.5em;
   overflow: hidden;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.profile-control__status--bad {
+  color: var(--bad);
 }
 
 /* The pending badge toggles with [hidden]. Keep its box in the flow but out of
@@ -1305,7 +1318,7 @@ label {
   background: var(--surface);
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 600;
 }
 
@@ -1315,7 +1328,7 @@ label {
 
 .profile-seg__item:hover .profile-seg__label {
   background: var(--surface-2);
-  color: var(--text);
+  color: var(--ink);
 }
 
 .profile-seg__item input:checked + .profile-seg__label {
@@ -1351,7 +1364,7 @@ label {
   min-block-size: 3em;
   max-block-size: 3em;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.5;
 }
 
@@ -1362,7 +1375,7 @@ label {
 .gateway-switch__hint {
   flex-basis: 100%;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.4;
 }
 
@@ -1392,7 +1405,7 @@ label {
   margin-bottom: 2px;
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -1400,7 +1413,7 @@ label {
 .status-strip__facts dd {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
@@ -1418,7 +1431,7 @@ label {
   margin-bottom: 2px;
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -1426,7 +1439,7 @@ label {
 .status-strip__limits dd {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
@@ -1445,6 +1458,10 @@ label {
   padding: 0;
   list-style: none;
   border-top: 1px solid var(--border);
+}
+
+.status-strip > .notice-list {
+  margin-top: var(--space-3);
 }
 
 .notice {
@@ -1470,13 +1487,13 @@ label {
 
 .notice__body strong {
   display: block;
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 
 .notice__body p {
   margin: 2px 0 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .notice__link {
@@ -1484,7 +1501,7 @@ label {
   align-items: center;
   gap: var(--space-1);
   margin-top: 2px;
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 600;
   text-decoration: none;
   white-space: nowrap;
@@ -1502,8 +1519,8 @@ label {
   border-left-width: 3px;
   border-radius: var(--radius-panel);
   background: var(--surface);
-  color: var(--text);
-  font-size: 13px;
+  color: var(--ink);
+  font-size: var(--text-sm);
   line-height: 1.5;
 }
 
@@ -1562,8 +1579,8 @@ label {
   border-left: 3px solid var(--warn);
   border-radius: var(--radius-panel);
   background: var(--surface);
-  color: var(--text);
-  font-size: 12px;
+  color: var(--ink);
+  font-size: var(--text-xs);
 }
 
 /* ---------- Providers ---------- */
@@ -1592,11 +1609,11 @@ label {
   min-width: 0;
   flex: 1;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .egress-strip__body strong {
-  color: var(--text);
+  color: var(--ink);
 }
 
 /* Read-only egress detail card (egress phase 2), adapted to the console theme. */
@@ -1618,7 +1635,7 @@ label {
 
 .egress-card__heading h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--text-md);
 }
 
 .egress-card__summary {
@@ -1627,7 +1644,7 @@ label {
   gap: var(--space-2);
   margin: 4px 0 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .egress-card__summary code,
@@ -1658,7 +1675,7 @@ label {
   border-radius: var(--radius-panel);
   background: var(--surface-2);
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .egress-card__grid {
@@ -1677,14 +1694,14 @@ label {
   gap: var(--space-2);
   margin: 0 0 var(--space-2);
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
 
 .egress-section__count {
-  color: var(--text);
+  color: var(--ink);
   font-family: var(--font-mono);
 }
 
@@ -1723,7 +1740,7 @@ label {
 .egress-endpoint__url {
   overflow-wrap: anywhere;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .egress-badge--muted {
@@ -1737,26 +1754,26 @@ label {
   margin: 6px 0 0;
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
 }
 
 .egress-endpoint__error {
   margin: 6px 0 0;
   overflow: hidden;
   color: var(--bad);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .egress-policy__name {
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 600;
 }
 
 .egress-policy__top code {
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--text-2xs);
 }
 
 .egress-policy__facts {
@@ -1764,7 +1781,7 @@ label {
   grid-template-columns: max-content minmax(0, 1fr);
   gap: 3px 10px;
   margin: var(--space-2) 0 0;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .egress-policy__facts dt {
@@ -1788,7 +1805,7 @@ label {
 .egress-empty {
   margin: 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .egress-hints {
@@ -1804,7 +1821,7 @@ label {
   align-items: flex-start;
   gap: var(--space-2);
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .egress-hint--bad {
@@ -1833,7 +1850,7 @@ label {
 .filterbar__hint {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 /* Below this width the chips already wrap, so the hint would take another row
@@ -1853,8 +1870,40 @@ label {
   }
 }
 
+/* Below 721px the rate-limit status gets its own full-width row, so there is
+   no fixed slot to protect and no hover on touch: show the full sentence from
+   the live region instead of the short label. The longest sentence wraps to
+   two lines at 360px, so the row reserves two lines and keeps the same height
+   in idle, busy and result states. The detail span keeps its visually-hidden
+   class for desktop, where only the label is shown; only its visual hiding is
+   undone here (position needs !important to beat it). */
+@media (max-width: 720px) {
+  .profile-control__status {
+    min-block-size: 3em;
+    max-block-size: 3em;
+  }
+
+  .profile-control__status [data-rate-limit-status-text] {
+    display: none;
+  }
+
+  .profile-control__status [data-rate-limit-status-detail] {
+    display: block;
+    position: static !important;
+    width: auto;
+    height: auto;
+    margin: 0;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+  }
+}
+
 /* Desktop keeps the limits control and the pause switch on one row. Both
-   status slots are fixed one-liners; the title carries the full message. */
+   status slots are fixed one-liners: the rate-limit slot only ever holds a
+   short label whose title carries the full sentence; the hidden live region
+   holds the same sentence for screen readers. The ellipsis stays as a
+   fallback, not as the normal rendering. */
 @media (min-width: 721px) {
   .profile-control__status {
     flex: 0 0 9em;
@@ -1899,6 +1948,8 @@ label {
     padding: 0;
     gap: 0;
     overflow: hidden;
+    /* Hiding mechanism, not a type step: the label is clipped to a 6x6 dot,
+       so any font size would smear it. Do not tokenise this to --text-*. */
     font-size: 0;
     line-height: 0;
   }
@@ -1920,9 +1971,9 @@ label {
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--surface);
-  color: var(--text-2);
+  color: var(--ink-2);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 500;
   cursor: pointer;
 }
@@ -1942,7 +1993,7 @@ label {
   min-inline-size: 13px;
   color: inherit;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
   text-align: end;
 }
@@ -1951,9 +2002,9 @@ label {
   min-height: 26px;
   padding: 2px 6px;
   cursor: default;
-  color: var(--text-2);
+  color: var(--ink-2);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .chipbar--static .chip:hover {
@@ -1963,7 +2014,7 @@ label {
 
 .table--providers h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--text-md);
 }
 
 /* Keep the reset-breaker column fixed when filtering hides the only open row. */
@@ -1981,7 +2032,7 @@ label {
 .provider-id {
   margin: 2px 0 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .provider-tags {
@@ -2007,14 +2058,14 @@ label {
   gap: var(--space-1);
   flex-wrap: wrap;
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
 }
 
 .mini__sub {
   display: block;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.4;
 }
 
@@ -2086,7 +2137,7 @@ progress.meter--bad::-moz-progress-bar {
   min-height: 1.5em;
   overflow: hidden;
   color: var(--ok);
-  font-size: 12px;
+  font-size: var(--text-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2101,7 +2152,7 @@ progress.meter--bad::-moz-progress-bar {
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-panel);
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 
 .empty-state {
@@ -2117,8 +2168,8 @@ progress.meter--bad::-moz-progress-bar {
 
 .empty-state h2 {
   margin: 2px 0 0;
-  color: var(--text);
-  font-size: 18px;
+  color: var(--ink);
+  font-size: var(--text-xl);
 }
 
 .empty-state p {
@@ -2136,11 +2187,11 @@ progress.meter--bad::-moz-progress-bar {
 }
 
 .empty-state--compact strong {
-  color: var(--text);
+  color: var(--ink);
 }
 
 .empty-state--compact span {
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 /* ---------- Models ---------- */
@@ -2157,7 +2208,7 @@ progress.meter--bad::-moz-progress-bar {
 .searchbar .muted {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .search {
@@ -2210,7 +2261,7 @@ progress.meter--bad::-moz-progress-bar {
 }
 
 .alias-row__name > code {
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 600;
 }
 
@@ -2226,8 +2277,8 @@ progress.meter--bad::-moz-progress-bar {
   padding: 0 4px;
   border-color: var(--border);
   background: var(--surface-2);
-  color: var(--text-2);
-  font-size: 12px;
+  color: var(--ink-2);
+  font-size: var(--text-xs);
 }
 
 .chain__arrow {
@@ -2252,7 +2303,7 @@ progress.meter--bad::-moz-progress-bar {
 .copy-button:hover {
   border-color: var(--border-strong);
   background: var(--surface-2);
-  color: var(--text);
+  color: var(--ink);
 }
 
 .id-cell {
@@ -2267,7 +2318,7 @@ progress.meter--bad::-moz-progress-bar {
   gap: var(--space-4);
   flex-wrap: wrap;
   margin: 8px 0 0;
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 
 .inline-links a {
@@ -2284,7 +2335,7 @@ progress.meter--bad::-moz-progress-bar {
   display: grid;
   gap: var(--space-1);
   margin: -8px 0 4px;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .auth-store__path,
@@ -2302,7 +2353,7 @@ progress.meter--bad::-moz-progress-bar {
   max-block-size: 3em;
   overflow: hidden;
   margin: 0 0 8px;
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.5;
 }
 
@@ -2314,7 +2365,7 @@ progress.meter--bad::-moz-progress-bar {
 }
 
 .auth-provider code {
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 600;
 }
 
@@ -2327,7 +2378,7 @@ progress.meter--bad::-moz-progress-bar {
 .giga-note {
   padding-left: 24px;
   border-left: 1px solid var(--border);
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 
 .giga-note p {
@@ -2357,7 +2408,7 @@ progress.meter--bad::-moz-progress-bar {
 .toolbar-field label {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -2384,7 +2435,7 @@ progress.meter--bad::-moz-progress-bar {
   align-self: center;
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
   text-align: end;
   white-space: nowrap;
@@ -2443,8 +2494,8 @@ progress.meter--bad::-moz-progress-bar {
 }
 
 .switch__label {
-  color: var(--text-2);
-  font-size: 12px;
+  color: var(--ink-2);
+  font-size: var(--text-xs);
   font-weight: 600;
 }
 
@@ -2454,7 +2505,7 @@ progress.meter--bad::-moz-progress-bar {
   gap: 6px;
   min-height: 24px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   white-space: nowrap;
 }
 
@@ -2486,7 +2537,7 @@ progress.meter--bad::-moz-progress-bar {
   width: 52px;
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -2495,7 +2546,7 @@ progress.meter--bad::-moz-progress-bar {
   width: 80px;
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -2513,7 +2564,7 @@ progress.meter--bad::-moz-progress-bar {
   border: 0;
   background: none;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .log-cell {
@@ -2523,7 +2574,7 @@ progress.meter--bad::-moz-progress-bar {
 
 .log-message {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -2601,7 +2652,7 @@ progress.meter--bad::-moz-progress-bar {
 .stream-meta__request {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   overflow-wrap: anywhere;
 }
 
@@ -2625,7 +2676,7 @@ progress.meter--bad::-moz-progress-bar {
 .usage dt {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
@@ -2633,7 +2684,7 @@ progress.meter--bad::-moz-progress-bar {
 .usage dd {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
 }
 
@@ -2650,7 +2701,7 @@ progress.meter--bad::-moz-progress-bar {
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
   background: var(--surface-2);
-  font-size: 15px;
+  font-size: var(--text-md);
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -2670,12 +2721,12 @@ progress.meter--bad::-moz-progress-bar {
 }
 
 .stream-placeholder strong {
-  color: var(--text-2);
-  font-size: 13px;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
 }
 
 .stream-placeholder span:last-child {
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .stream-placeholder__icon {
@@ -2696,8 +2747,8 @@ progress.meter--bad::-moz-progress-bar {
   align-items: center;
   gap: var(--space-2);
   min-height: 24px;
-  color: var(--text-2);
-  font-size: 12px;
+  color: var(--ink-2);
+  font-size: var(--text-xs);
   font-weight: 600;
   cursor: pointer;
   list-style: none;
@@ -2729,7 +2780,7 @@ progress.meter--bad::-moz-progress-bar {
   overflow: auto;
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -2782,12 +2833,12 @@ progress.meter--bad::-moz-progress-bar {
 
 .code-toolbar__name {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--text-xs);
   font-weight: 600;
 }
 
 .code-toolbar__hint {
-  font-size: 12px;
+  font-size: var(--text-xs);
   white-space: nowrap;
 }
 
@@ -2798,7 +2849,7 @@ progress.meter--bad::-moz-progress-bar {
   overflow: auto;
   background: var(--surface-2);
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: var(--text-sm);
   line-height: 1.6;
   tab-size: 2;
   white-space: pre;
@@ -2808,7 +2859,7 @@ progress.meter--bad::-moz-progress-bar {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--text-2);
+  color: var(--ink-2);
   font-size: inherit;
 }
 
@@ -2843,7 +2894,7 @@ progress.meter--bad::-moz-progress-bar {
 .keyline__label {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -2864,8 +2915,8 @@ progress.meter--bad::-moz-progress-bar {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--text-2);
-  font-size: 12px;
+  color: var(--ink-2);
+  font-size: var(--text-xs);
   overflow-wrap: anywhere;
 }
 
@@ -2898,18 +2949,18 @@ progress.meter--bad::-moz-progress-bar {
   border-radius: var(--radius-control);
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-2xs);
 }
 
 .steps strong {
   display: block;
-  font-size: 13px;
+  font-size: var(--text-sm);
 }
 
 .steps p {
   margin: 2px 0 4px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .steps .command {
@@ -2934,7 +2985,7 @@ progress.meter--bad::-moz-progress-bar {
   margin: 0 auto;
   padding: 0 var(--space-5) var(--space-5);
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 .footer__links {
@@ -2977,8 +3028,8 @@ progress.meter--bad::-moz-progress-bar {
   border-radius: var(--radius-overlay);
   background: var(--surface);
   box-shadow: var(--shadow-overlay);
-  color: var(--text);
-  font-size: 13px;
+  color: var(--ink);
+  font-size: var(--text-sm);
   line-height: 1.5;
   pointer-events: auto;
   animation: toast-in 0.18s ease-out;
@@ -3078,7 +3129,7 @@ progress.meter--bad::-moz-progress-bar {
     margin-bottom: 2px;
     color: var(--muted);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: var(--text-2xs);
     font-weight: 600;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -3265,7 +3316,7 @@ progress.meter--bad::-moz-progress-bar {
     margin-bottom: 2px;
     color: var(--muted);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: var(--text-2xs);
     font-weight: 600;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -3435,6 +3486,8 @@ progress.meter--bad::-moz-progress-bar {
     padding: 0;
     gap: 0;
     overflow: hidden;
+    /* Hiding mechanism, not a type step: the label is clipped to a 6x6 dot,
+       so any font size would smear it. Do not tokenise this to --text-*. */
     font-size: 0;
     line-height: 0;
   }
@@ -3543,13 +3596,13 @@ progress.meter--bad::-moz-progress-bar {
   input,
   select,
   textarea {
-    font-size: 16px;
+    font-size: var(--text-lg);
   }
 
   .toolbar-field input,
   .toolbar-field select {
     min-height: 44px;
-    font-size: 16px;
+    font-size: var(--text-lg);
   }
 }
 
