@@ -903,7 +903,7 @@ credentials может печататься в region-секции для диа
   ошибка. При `FP_PROXY_MODE=off` проверка не блокирует запуск.
 
 Типовые ошибки и их разбор — в
-[troubleshooting.md](troubleshooting.md#egress-прокси).
+[troubleshooting/egress.md](troubleshooting/egress.md).
 
 ## Ограничения
 
