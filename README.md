@@ -278,7 +278,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ## Диагностика
 
 - `uv run freeproxy-init --check` — read-only проверка окружения; `--chat`
-  добавляет сквозной запрос.
+  добавляет явный сквозной запрос, а `--yes` в мастере установки автоматический
+  chat-запрос не отправляет (он идёт только при готовом `/readyz`).
 - `uv run freeproxy-doctor` — проверки `.env`, ключей, auth store, CA,
   Playwright, провайдеров, egress и шлюза; `--json`, `--no-network`.
 - `uv run freeproxy-status` — что реально запущено; `--json`, `--no-network`,
