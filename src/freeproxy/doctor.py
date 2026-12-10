@@ -1349,6 +1349,32 @@ def _restricted_proxy_ip(value: ipaddress.IPv4Address | ipaddress.IPv6Address) -
     )
 
 
+def _provider_has_viable_egress_endpoint(
+    provider: Any,
+    endpoints: list[ProxyEndpoint],
+    regions: dict[str, str],
+) -> bool:
+    """Return True only when the pool can actually carry this provider's chat.
+
+    Browser egress (Qwen/Arena) needs an HTTP(S) endpoint; HTTP transports also
+    accept SOCKS5. A provider-bound region must contain at least one such
+    endpoint. The caller already reports missing URLs/regions as ERROR, so this
+    helper only gates the non-blocking auth-direct WARNING.
+    """
+    candidates = endpoints
+    if provider.egress_region is not None:
+        candidates = [
+            endpoint
+            for endpoint in endpoints
+            if regions.get(endpoint.safe_url) == provider.egress_region
+        ]
+    if not candidates:
+        return False
+    if provider.native in {"qwen", "arena"} and provider.egress_browser:
+        return any(endpoint.is_http for endpoint in candidates)
+    return True
+
+
 def _egress_findings(
     ctx: _Context,
     *,
@@ -1505,9 +1531,11 @@ def _egress_findings(
     else:
         regions_raw = env_value(ctx.raw, "FP_PROXY_REGIONS") or ""
     regions: dict[str, str] = {}
+    regions_ok = True
     try:
         regions = parse_proxy_regions(regions_raw, endpoints or [])
     except ValueError as exc:
+        regions_ok = False
         # The helper names only the entry index or canonical safe_url; the raw
         # JSON and any credentials never reach the finding.
         findings.append(
@@ -1674,6 +1702,37 @@ def _egress_findings(
                 'all mode. Set "egress_browser": true to proxy the browser.',
             )
         )
+
+    if mode is not EgressProxyMode.OFF:
+        auth_direct = [
+            provider
+            for provider in enabled_opted_in
+            if (
+                (provider.native in {"qwen", "arena"} and provider.egress_browser)
+                or (provider.native in {"glm", "deepseek"} and provider.egress_proxy)
+            )
+            and _provider_has_viable_egress_endpoint(provider, endpoints or [], regions)
+            and regions_ok
+        ]
+        if auth_direct:
+            names = ", ".join(provider.id for provider in auth_direct)
+            findings.append(
+                Finding(
+                    WARN,
+                    "egress",
+                    f"{names}: auth and verification stay direct even though egress is "
+                    "enabled; when freeproxy-auth/freeproxy-verify launch the browser "
+                    "themselves they pass --no-proxy-server (--cdp-url attaches to an "
+                    "external Chrome instead), so login/verification and proxied traffic "
+                    "may leave from different IPs and can trigger WAF/Cloudflare challenges.",
+                    "If direct login works, remove egress (egress_proxy/egress_browser) "
+                    "for this provider in config/providers.json. If login must go through "
+                    "the proxy, start Chrome manually with --proxy-server and use "
+                    "`uv run freeproxy-auth login <provider> --cdp-url <url>`; "
+                    "freeproxy-verify has no such flag, and automatic auth egress is "
+                    "not implemented. See docs/egress-proxy.md.",
+                )
+            )
 
     if mode is not EgressProxyMode.OFF:
         for provider in config.providers:

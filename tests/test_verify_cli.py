@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import stat
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -125,6 +126,33 @@ def fake_capture(monkeypatch):
     return calls
 
 
+def _write_verify_egress_config(tmp_path: Path, *, provider: str = "qwen") -> Path:
+    model = f"{provider}-model"
+    config = {
+        "version": 1,
+        "providers": [
+            {
+                "id": provider,
+                "name": f"{provider} native",
+                "base_url": f"http://{provider}.native",
+                "auth_mode": "none",
+                "auth_required": False,
+                "native": provider,
+                "prefix": provider,
+                "enabled": True,
+                "models": [model],
+                "default_model": model,
+                "egress_proxy": True,
+                "egress_browser": True,
+            }
+        ],
+        "aliases": {"auto": [f"{provider}/{model}"]},
+    }
+    path = tmp_path / "providers.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
 def run(argv: list[str]) -> int:
     with pytest.raises(SystemExit) as info:
         cli.main(argv)
@@ -184,6 +212,105 @@ def test_no_open_skips_browser_and_completes_with_yes(fake_admin, fake_capture, 
     assert run(["--session", "ver_1", "--no-open", "--yes"]) == 0
     assert fake_capture == []
     assert ("complete", "ver_1") in fake_admin.instances[0].calls
+
+
+def test_verify_warns_when_egress_skips_auth_browser(
+    fake_admin, fake_capture, fake_paths, monkeypatch, capsys, tmp_path
+):
+    FakeAdminClient.sessions = [_session(provider="qwen")]
+    config_path = _write_verify_egress_config(tmp_path)
+    monkeypatch.setattr(
+        cli,
+        "_dotenv_config",
+        lambda: {
+            "FP_PROXY_MODE": "egress",
+            "FP_PROVIDERS_FILE": str(config_path),
+            "FP_PROXY_URLS": "http://auth-user:auth-pass@proxy.example:8080",
+        },
+    )
+
+    assert run(["--session", "ver_1", "--yes"]) == 0
+    assert fake_capture == ["qwen"]
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "stays direct" in captured.err
+    assert "auth-user" not in output
+    assert "auth-pass" not in output
+    assert "proxy.example" not in output
+
+
+def test_verify_no_open_skips_egress_warning(
+    fake_admin, fake_capture, fake_paths, monkeypatch, capsys, tmp_path
+):
+    FakeAdminClient.sessions = [_session(provider="qwen")]
+    config_path = _write_verify_egress_config(tmp_path)
+    monkeypatch.setattr(
+        cli,
+        "_dotenv_config",
+        lambda: {
+            "FP_PROXY_MODE": "egress",
+            "FP_PROVIDERS_FILE": str(config_path),
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+
+    assert run(["--session", "ver_1", "--no-open", "--yes"]) == 0
+    assert fake_capture == []
+    assert "stays direct" not in capsys.readouterr().err
+
+
+def test_verify_dry_run_skips_egress_warning(
+    fake_admin, fake_capture, fake_paths, monkeypatch, capsys, tmp_path
+):
+    FakeAdminClient.sessions = [_session(provider="qwen")]
+    config_path = _write_verify_egress_config(tmp_path)
+    monkeypatch.setattr(
+        cli,
+        "_dotenv_config",
+        lambda: {
+            "FP_PROXY_MODE": "egress",
+            "FP_PROVIDERS_FILE": str(config_path),
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+
+    assert run(["--session", "ver_1", "--dry-run"]) == 0
+    assert fake_capture == []
+    assert "stays direct" not in capsys.readouterr().err
+
+
+def test_verify_skips_egress_warning_when_notice_fails(
+    fake_admin, fake_capture, fake_paths, monkeypatch
+):
+    FakeAdminClient.sessions = [_session(provider="qwen")]
+
+    def broken(*args: object, **kwargs: object) -> str:
+        raise RuntimeError("notice failed")
+
+    monkeypatch.setattr(cli, "auth_direct_notice", broken)
+
+    assert run(["--session", "ver_1", "--yes"]) == 0
+    assert fake_capture == ["qwen"]
+    assert ("complete", "ver_1") in fake_admin.instances[0].calls
+
+
+def test_verify_skips_egress_warning_when_pool_off(
+    fake_admin, fake_capture, fake_paths, monkeypatch, capsys, tmp_path
+):
+    FakeAdminClient.sessions = [_session(provider="qwen")]
+    config_path = _write_verify_egress_config(tmp_path)
+    monkeypatch.setattr(
+        cli,
+        "_dotenv_config",
+        lambda: {
+            "FP_PROXY_MODE": "off",
+            "FP_PROVIDERS_FILE": str(config_path),
+        },
+    )
+
+    assert run(["--session", "ver_1", "--yes"]) == 0
+    assert fake_capture == ["qwen"]
+    assert "stays direct" not in capsys.readouterr().err
 
 
 def test_capture_failure_cancels_session(fake_admin, fake_paths, monkeypatch):

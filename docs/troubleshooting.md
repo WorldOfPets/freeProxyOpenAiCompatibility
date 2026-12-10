@@ -326,6 +326,37 @@ fallback нет: если в регионе нет здорового прокс
 `FP_PROXY_URLS`: stale/неизвестный ключ или невалидный тег нужно убрать, даже
 если пул выключен.
 
+### Egress включён, но Qwen/Arena login/verification идут напрямую
+
+Это **by design**, а не поломка: `freeproxy-auth` и `freeproxy-verify` —
+отдельные CLI-процессы и не используют управляемый пул. Когда CLI сам
+запускает Chrome/Playwright, он передаёт `--no-proxy-server`; флаг `--cdp-url`
+у `freeproxy-auth login` — ручное подключение к внешнему Chrome.
+`egress_browser` управляет только gateway-браузером Qwen/Arena, поэтому пул не
+покрывает вход и ручную проверку.
+
+Как проверить фактическое состояние:
+
+- `uv run freeproxy-status --json`: в `egress_proxy.provider_policies[]`
+  у каждого opted-in провайдера есть `"auth": "direct"`;
+- `/ui/providers`: в read-only карточке «Детали egress» строка `Auth` =
+  `direct`, плюс hint про auth/verification;
+- `uv run freeproxy-doctor`: WARNING «auth and verification stay direct» при
+  активном пуле;
+- `/admin/providers`: поля `egress_proxy`/`egress_browser` показывают
+  фактическую конфигурацию запущенного шлюза (отдельного `auth`-поля там нет).
+
+Что делать:
+
+- если прямой IP работает — уберите `egress_proxy`/`egress_browser` у
+  Qwen/Arena (или поставьте `FP_PROXY_MODE=off`) и перезапустите шлюз: auth и
+  chat будут direct;
+- если login нужен именно через прокси — автоматического auth egress нет:
+  запустите Chrome вручную с `--proxy-server` и подключитесь через
+  `freeproxy-auth login <provider> --cdp-url`; у `freeproxy-verify` такого
+  флага нет;
+- если после смены IP появился WAF/Cloudflare, см. следующий раздел.
+
 ### Qwen/Arena egress не работает
 
 Проверьте `egress_browser` в записи провайдера:

@@ -62,7 +62,11 @@ endpoints для HTTP-транспортов. Browser egress шлюза в phase
 исключает SOCKS5, а `playwright_proxy` на SOCKS5 явно падает. Через пул идут
 только запросы,
 разрешённые режимом `off|egress|all`; login, captcha, OAuth и верификация
-всегда остаются прямыми.
+не используют управляемый пул. `freeproxy-auth` и `freeproxy-verify` —
+отдельные CLI-процессы, которые не видят пул: при самостоятельном запуске
+браузера они передают `--no-proxy-server`, а
+`freeproxy-auth login <provider> --cdp-url` — ручное подключение к внешнему
+Chrome. `egress_browser` применяется только к gateway-браузеру Qwen/Arena.
 Для native Qwen/Arena HTTP- и browser-egress разделены: `egress_proxy`
 управляет HTTP control/catalog, а `egress_browser` — Playwright-контекстом.
 Без `egress_browser` браузер запускается с `--no-proxy-server`, поэтому

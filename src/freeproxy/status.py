@@ -471,6 +471,9 @@ def _egress_payload(
                 ),
                 "region": provider.egress_region,
                 "browser": provider.egress_browser,
+                # These CLIs use ``--no-proxy-server`` when they start their own
+                # browser; ``--cdp-url`` attaches to an external Chrome instead.
+                "auth": "direct",
             }
             for provider in config.providers
             if provider.egress_proxy
@@ -915,7 +918,7 @@ def render(data: dict[str, Any], *, color: bool = False) -> str:
         )
         browser = "browser" if policy["browser"] else "no browser"
         region = f"; region {policy['region']}" if policy.get("region") else ""
-        lines.append(f"  Policy     {policy['id']}: {allow}; {browser}{region}")
+        lines.append(f"  Policy     {policy['id']}: {allow}; {browser}; auth direct{region}")
     if egress["error"]:
         lines.append(f"  ERROR      {egress['error']}")
 

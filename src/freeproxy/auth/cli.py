@@ -22,6 +22,7 @@ from .cleanup import (
     render_outcome,
     render_plan,
 )
+from .egress_notice import auth_direct_notice
 from .exporters import export_all
 from .manual import MANUAL_LOGIN_SPECS, manual_login
 from .paths import AuthPaths, auth_env
@@ -431,6 +432,10 @@ async def _run_login(args: argparse.Namespace, paths: AuthPaths, store: TokenSto
         )
     failures = 0
     for provider in providers:
+        cdp_url = (args.cdp_url or "").strip() or None
+        notice = auth_direct_notice(provider, auth_env()) if cdp_url is None else None
+        if notice:
+            print(f"[{provider}] WARNING: {notice}", file=sys.stderr)
         try:
             await _login_one(
                 provider,
@@ -439,7 +444,7 @@ async def _run_login(args: argparse.Namespace, paths: AuthPaths, store: TokenSto
                 args.headless,
                 export_files=not args.no_export,
                 require_confirmation=not args.no_confirm,
-                cdp_url=args.cdp_url,
+                cdp_url=cdp_url,
                 allow_skip=args.provider == "all",
             )
         except AuthCaptureError as exc:

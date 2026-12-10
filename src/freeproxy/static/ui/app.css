@@ -1636,6 +1636,12 @@ label {
   font-family: var(--font-mono);
 }
 
+/* Keep short CLI flags and paths intact inside wrapping hint lines. */
+.egress-hint code {
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+
 .egress-card__stat {
   display: inline-flex;
   gap: 4px;

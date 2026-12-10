@@ -12,12 +12,20 @@
     {% set counters.healthy = counters.healthy + 1 %}
   {% endif %}
 {% endfor %}
-{% set egress_stats = namespace(providers=0, browser=0, socks=0) %}
+{% set egress_stats = namespace(providers=0, auth_direct=0, browser=0, socks=0) %}
 {% for provider in providers %}
   {% if provider.egress_proxy %}
     {% set egress_stats.providers = egress_stats.providers + 1 %}
-    {% if provider.enabled and provider.egress_browser %}
-      {% set egress_stats.browser = egress_stats.browser + 1 %}
+    {% if provider.enabled %}
+      {% set provider_native = provider.native or provider.id %}
+      {% if provider_native in ("glm", "deepseek") and provider.egress_proxy %}
+        {% set egress_stats.auth_direct = egress_stats.auth_direct + 1 %}
+      {% elif provider_native in ("qwen", "arena") and provider.egress_browser %}
+        {% set egress_stats.auth_direct = egress_stats.auth_direct + 1 %}
+      {% endif %}
+      {% if provider.egress_browser %}
+        {% set egress_stats.browser = egress_stats.browser + 1 %}
+      {% endif %}
     {% endif %}
   {% endif %}
 {% endfor %}
@@ -135,6 +143,8 @@
             <dt>Browser</dt>
             <dd>{% if provider.egress_browser %}через пул{% else %}direct{% endif %}</dd>
             {% endif %}
+            <dt>Auth</dt>
+            <dd title="Auth/verification не используют пул; при самостоятельном запуске браузера CLI передаёт --no-proxy-server, --cdp-url — ручной внешний Chrome">{{ provider.egress_auth }}</dd>
             <dt>Region</dt>
             <dd>
               {% if provider.egress_region %}
@@ -172,6 +182,12 @@
     <li class="egress-hint">
       {{ icon("alert", 15) }}
       <span>SOCKS5 используется только для HTTP-транспортов; browser работает только через HTTP(S).</span>
+    </li>
+    {% endif %}
+    {% if egress_stats.auth_direct %}
+    <li class="egress-hint">
+      {{ icon("alert", 15) }}
+      <span>Auth/verification (<code>freeproxy-auth</code>, <code>freeproxy-verify</code>) идут вне egress: login IP может отличаться от chat через прокси и провоцировать WAF/Cloudflare.</span>
     </li>
     {% endif %}
     {% if egress.healthy_count == 0 %}

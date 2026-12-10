@@ -32,10 +32,13 @@ HTTP-транспортов. Browser-egress интеграция шлюза (Pla
 [«Регионы»](#регионы).
 
 Интерактивный вход (`freeproxy-auth`), проверка (`freeproxy-verify`), OAuth
-token endpoint GigaChat, Aliyun captcha SDK и установка CA **всегда идут
-напрямую**. Gateway-браузер Qwen/Arena использует прокси только при
-`egress_browser=true`: Playwright не умеет выбирать прокси на отдельный запрос,
-поэтому это осознанный риск доверенного прокси, а не «auth всегда direct».
+token endpoint GigaChat, Aliyun captcha SDK и установка CA **не используют
+управляемый пул**. Когда auth/verification CLI сами запускают браузер, они
+передают `--no-proxy-server`; `freeproxy-auth login <provider> --cdp-url` —
+исключение: он подключается к уже запущенному внешнему Chrome. Gateway-браузер
+Qwen/Arena использует прокси только при `egress_browser=true`: Playwright не
+умеет выбирать прокси на отдельный запрос, поэтому это осознанный риск
+доверенного прокси.
 Если все прокси недоступны, запросы выбранного провайдера завершаются ошибкой,
 а не уходят напрямую: это fail closed.
 
@@ -57,6 +60,35 @@ browser-opt-in — с `--no-proxy-server`. Поэтому случайная п�
 > `egress_browser`. Если вы использовали egress для Qwen/Arena, добавьте
 > `"egress_browser": true` к их записям; иначе браузер начнёт ходить напрямую,
 > а HTTP control/catalog останется в выбранном режиме пула.
+
+## Auth/verification: что покрывает egress
+
+> [!IMPORTANT]
+> `freeproxy-auth` и `freeproxy-verify` — отдельные CLI-процессы и не
+> используют управляемый пул. Когда CLI сам запускает Chrome/Playwright, он
+> передаёт `--no-proxy-server`. Флаг `--cdp-url` у `freeproxy-auth login` —
+> ручное подключение к внешнему Chrome; `egress_browser` управляет только
+> gateway-браузером Qwen/Arena.
+
+**Если прямой IP работает**, отключите egress у провайдера (или
+`FP_PROXY_MODE=off`) — auth и chat будут direct.
+
+**Если login нужен через прокси**, автоматического режима нет: запустите
+Chrome с прокси и CDP, затем подключитесь:
+
+```bash
+chrome --proxy-server=http://proxy.example:3128 --remote-debugging-port=9222
+uv run freeproxy-auth login <provider> --cdp-url http://127.0.0.1:9222
+```
+
+У `freeproxy-verify` флага `--cdp-url` нет. Подробнее:
+[auth.md](auth.md#уже-запущенный-chrome).
+
+**Если включён `egress_browser=true`, а login direct**, возможен IP-mismatch:
+сессия/cookies привязаны к прямому IP, а chat выходит с IP прокси, что
+провоцирует WAF/Cloudflare. Для GLM/DeepSeek с `egress_proxy=true` login тоже
+direct (если не используется ручной `--cdp-url`), поэтому IP-mismatch возможен
+и у них.
 
 ## Зачем и когда использовать
 
@@ -104,7 +136,10 @@ Egress-прокси нужен, когда upstream важно видеть др
   любом случае идёт напрямую). Шлюз отказывается стартовать при нарушении.
 - **«Auth не через прокси» — это про CLI, OAuth и captcha.** `freeproxy-auth`,
   `freeproxy-verify`, Aliyun captcha SDK, OAuth token endpoint GigaChat и
-  установка CA всегда идут напрямую. Gateway-браузер Qwen/Arena идёт через пул
+  установка CA не используют управляемый пул. Когда auth/verification CLI
+  сами запускают браузер, они передают `--no-proxy-server`;
+  `freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome и
+  является ручным исключением. Gateway-браузер Qwen/Arena идёт через пул
   только при `egress_browser=true`, включая in-page WAF/Cloudflare-челлендж и
   localStorage-токен. Это осознанный риск доверенного прокси; если такая
   модель не подходит, оставьте `egress_browser=false` (браузер будет direct)
@@ -300,8 +335,12 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 | Arena catalog HTTP при `egress_proxy: true` | напрямую | напрямую | через пул |
 | HTTP-запрос на хост вне `egress_allow_hosts` | напрямую | fail closed (`403`) | fail closed (`403`) |
 | GigaChat: OAuth token endpoint | напрямую | напрямую | напрямую |
-| `freeproxy-auth`, `freeproxy-verify`, captcha, login, CA | напрямую | напрямую | напрямую |
+| `freeproxy-auth`, `freeproxy-verify`, captcha, login, CA | вне пула | вне пула | вне пула |
 
+- `freeproxy-auth`/`freeproxy-verify` не используют управляемый пул: свой
+  браузер CLI запускает с `--no-proxy-server`, а
+  `freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome;
+  у `freeproxy-verify` такого флага нет.
 - `off` — значение по умолчанию. Пул не создаётся, даже если
   `FP_PROXY_URLS` заполнен; `egress_proxy`, `egress_browser` и
   `egress_region` провайдеров не проверяются и не применяются. Синтаксис
@@ -810,7 +849,7 @@ credentials и URL с userinfo не выводятся.
 
 `freeproxy-status` печатает секцию `Egress proxy` с mode, количеством
 валидных URL, списком opted-in провайдеров, их политикой
-(`provider_policies`: `id`, `allow_hosts`, `region`, `browser`), картой
+(`provider_policies`: `id`, `allow_hosts`, `region`, `browser`, `auth`), картой
 `regions` (`safe_url -> region`) и ошибкой конфигурации. URL прокси с
 credentials/userinfo не выводятся; `safe_url` (`scheme://host:port`) без
 credentials может печататься в region-секции для диагностики. Хосты allowlist
@@ -833,6 +872,11 @@ credentials может печататься в region-секции для диа
   пуле — WARNING: browser traffic stays direct, chat Qwen не использует egress,
   Arena проксирует только catalog HTTP в `all`; подсказка добавить
   `"egress_browser": true`;
+- enabled native Qwen/Arena с `egress_browser=true` или GLM/DeepSeek с
+  `egress_proxy=true` при активном пуле — WARNING: auth/verification остаются
+  прямыми, login IP может отличаться от проксируемого chat; hint предлагает
+  убрать egress или использовать ручной
+  `freeproxy-auth login <provider> --cdp-url`;
 - enabled `giga` + `egress_proxy: true` при `GIGA_VERIFY_SSL=false` — только
   при активном пуле; disabled giga не даёт ERROR;
 - generic-провайдер с `egress_allow_hosts`: покрывает ли список `base_url`

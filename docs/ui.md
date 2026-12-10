@@ -260,11 +260,16 @@ Firefox 121+ и Safari 15.4+, а более старые движки показ
 - opted-in провайдеры: для native Qwen/Arena — HTTP `control/catalog`
   (служебный трафик, не chat; chat идёт в browser-контексте отдельно) и
   Browser `через пул`/`direct`; для остальных провайдеров — HTTP `через пул`
-  без строки Browser. Также регион и allowlist; усечённый список хостов
-  раскрывается в `title`;
+  без строки Browser. Также регион, allowlist и `Auth = direct`
+  (`freeproxy-auth`/`freeproxy-verify` не используют пул: свой браузер CLI
+  запускает с `--no-proxy-server`, а флаг `--cdp-url` у `freeproxy-auth login` —
+  внешний Chrome); усечённый список хостов раскрывается в `title`;
 - предупреждения о browser egress (cookies/localStorage/WAF через прокси),
-  SOCKS5 только для HTTP-транспортов, fail closed без здоровых endpoints и
-  напоминание, что карточка ничего не меняет.
+  Auth/verification вне пула (свой браузер CLI запускает с
+  `--no-proxy-server`, флаг `--cdp-url` у `freeproxy-auth login` — внешний
+  Chrome; login IP может отличаться от chat через прокси), SOCKS5 только для
+  HTTP-транспортов, fail closed без здоровых endpoints и напоминание, что
+  карточка ничего не меняет.
 
 Форм и кнопок редактирования egress в UI нет: источник истины — `.env` и
 `config/providers.json`. Карточка рендерится сервером, JS не требуется;
@@ -373,7 +378,11 @@ playground отправляет запрос и показывает реаль�
 `region`, `healthy`, `latency_ms`, `failures`, `cooldown_remaining` и
 `last_error`. `safe_url` — только `scheme://host:port` без userinfo;
 `last_error` санитизируется пулом (URL с credentials редактируются), поэтому
-payload можно показывать оператору без дополнительной очистки.
+payload можно показывать оператору без дополнительной очистки. У каждого
+провайдера в `providers` есть `egress_auth: "direct"`: auth/verification не
+используют пул; при самостоятельном запуске браузера CLI передаёт
+`--no-proxy-server`, а `freeproxy-auth login <provider> --cdp-url` подключается
+к внешнему Chrome.
 
 ## SSE-тест чата
 
