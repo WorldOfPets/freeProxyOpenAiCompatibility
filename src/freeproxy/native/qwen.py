@@ -7,9 +7,10 @@ import logging
 import math
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Collection
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 from fastapi import FastAPI, Request
@@ -17,8 +18,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
+from ..chat_sessions import ChatPlan
 from .common import (
     NativeError,
+    format_delta_prompt,
     format_prompt,
     looks_like_tool_markup,
     native_error_body,
@@ -31,6 +34,9 @@ from .common import (
 from .common import (
     is_proxy_error as _is_proxy_error,
 )
+
+if TYPE_CHECKING:
+    from ..chat_sessions import ChatSessionRegistry
 
 logger = logging.getLogger("freeproxy.native.qwen")
 
@@ -350,6 +356,10 @@ class QwenStreamParser:
         self.content = ""
         self.reasoning = ""
         self.response_id: str | None = None
+        # Continuation metadata from ``response.created``; kept for sticky
+        # chats/probes. ``response_id`` is the parent id for the next turn.
+        self.chat_id: str | None = None
+        self.parent_id: str | None = None
         self.finish_reason: str | None = None
         self.usage: dict[str, Any] | None = None
         self.error: NativeError | None = None
@@ -358,6 +368,9 @@ class QwenStreamParser:
         # empty-stream guard; a phase-scoped ``thinking_summary`` finish does
         # not make an otherwise empty completion successful.
         self.saw_finish = False
+        # Explicit upstream terminator. ``saw_finish`` and this flag decide
+        # whether a sticky turn may be committed as complete.
+        self.saw_done = False
 
     def _inline_error(self, data: dict[str, Any]) -> NativeError | None:
         """Map a top-level or nested Qwen error envelope.
@@ -445,8 +458,13 @@ class QwenStreamParser:
                 return "", ""
 
         created = data.get("response.created")
-        if isinstance(created, dict) and created.get("response_id"):
-            self.response_id = str(created["response_id"])
+        if isinstance(created, dict):
+            if created.get("response_id"):
+                self.response_id = str(created["response_id"])
+            if created.get("chat_id"):
+                self.chat_id = str(created["chat_id"])
+            if created.get("parent_id"):
+                self.parent_id = str(created["parent_id"])
 
         content_delta = ""
         reasoning_delta = ""
@@ -492,6 +510,21 @@ class QwenStreamParser:
         return "stop"
 
 
+@dataclass(slots=True)
+class _StickyTurn:
+    """Sticky-chat state bound to one upstream completion.
+
+    ``plan`` is the registry decision that produced this request, so the
+    completion can be committed (or invalidated) without re-reading the store.
+    """
+
+    plan: ChatPlan
+    chat_key: str
+    auth_epoch: str
+    payload: dict[str, Any]
+    model: str
+
+
 class QwenCompletion(Protocol):
     parser: QwenStreamParser
 
@@ -502,7 +535,14 @@ class QwenCompletion(Protocol):
 
 class QwenTransport(Protocol):
     async def open_completion(
-        self, prompt: str, model: str, tools: list[dict[str, Any]]
+        self,
+        prompt: str,
+        model: str,
+        tools: list[dict[str, Any]],
+        *,
+        chat_id: str | None = None,
+        parent_id: str | None = None,
+        delete_on_close: bool = True,
     ) -> QwenCompletion: ...
 
     async def aclose(self) -> None: ...
@@ -520,6 +560,8 @@ class QwenBrowserCompletion:
         *,
         model: str = DEFAULT_MODEL,
         idle_seconds: float = DEFAULT_STREAM_IDLE_SECONDS,
+        delete_on_close: bool = True,
+        prompt: str = "",
     ) -> None:
         self.transport = transport
         self.task = task
@@ -528,9 +570,17 @@ class QwenBrowserCompletion:
         self.chat_id = chat_id
         self.parser = parser
         self.model = model
+        # The exact prompt sent upstream; usage estimates must not re-format a
+        # delta turn as if it had been a full prompt.
+        self.prompt = prompt
         # Applied per event, not to the whole stream: a long completion that
         # keeps emitting chunks is fine, a silent one is not.
         self.idle_seconds = max(idle_seconds, 0.001)
+        self.delete_on_close = delete_on_close
+        # Sticky-chat state; assigned by the service after the plan is applied.
+        self.sticky: _StickyTurn | None = None
+        self.turn_committed = False
+        self.turn_dirty = False
         self._closed = False
 
     async def _abort_stalled(self) -> None:
@@ -634,6 +684,7 @@ class QwenBrowserCompletion:
             if not isinstance(line, str):
                 continue
             if line == "[DONE]":
+                self.parser.saw_done = True
                 break
             try:
                 data = json.loads(line)
@@ -661,7 +712,12 @@ class QwenBrowserCompletion:
         # Always hand the request back, even after the idle/abort path freed the
         # slot: ``finish_request`` deletes the server-side chat and only releases
         # a lock it still owns, so this is safe and idempotent after abort.
-        await self.transport.finish_request(self.request_id, self.chat_id)
+        # The ``delete`` keyword is only passed on the sticky path so existing
+        # transport implementations keep the historical call shape.
+        if self.delete_on_close:
+            await self.transport.finish_request(self.request_id, self.chat_id)
+        else:
+            await self.transport.finish_request(self.request_id, self.chat_id, delete=False)
 
 
 class QwenBrowserTransport:
@@ -1370,14 +1426,41 @@ class QwenBrowserTransport:
             logger.debug("Qwen chat cleanup returned HTTP %s", code)
         return code
 
+    async def delete_chat(self, chat_id: str) -> None:
+        """Best-effort deletion of a chat created outside an active request."""
+        if not chat_id:
+            return
+        await self._ensure_started()
+        auth = await self._bounded_cleanup(self._auth_async(), "auth store")
+        token = await self._bounded_cleanup(self._token(), "token lookup")
+        if not token:
+            return
+        headers = self._headers(str(token), auth if isinstance(auth, dict) else {})
+        await self._bounded_cleanup(self._delete_chat(chat_id, headers), "chat delete")
+
     async def open_completion(
-        self, prompt: str, model: str, tools: list[dict[str, Any]]
+        self,
+        prompt: str,
+        model: str,
+        tools: list[dict[str, Any]],
+        *,
+        chat_id: str | None = None,
+        parent_id: str | None = None,
+        delete_on_close: bool = True,
     ) -> QwenCompletion:
+        """Open a Qwen completion, optionally continuing an existing chat.
+
+        ``chat_id``/``parent_id`` reuse a server-side chat (no create call) and
+        ``delete_on_close=False`` keeps it after the stream ends. Only a chat
+        created by this call is tracked for proxy-failure cleanup, so a reused
+        chat is never deleted by this transport's error paths.
+        """
         await self._ensure_started()
         await self._request_lock.acquire()
         committed = False
         request_id: str | None = None
-        chat_id: str | None = None
+        chat_id = chat_id or None
+        reused = chat_id is not None
         headers: dict[str, str] = {}
         try:
             if self._verification_paused:
@@ -1416,12 +1499,14 @@ class QwenBrowserTransport:
                     await self._invalidate_browser_after_proxy_failure("browser request failed")
                 raise
             headers = self._headers(token, auth)
-            chat_id = await self._create_chat(model, headers, "OpenAI request")
-            # Remember the server-side chat before any step that can fail:
-            # proxy invalidation must delete it while the page still exists.
-            self._active_chat_id = chat_id
-            self._active_headers = dict(headers)
-            payload = build_chat_payload(prompt, model, chat_id)
+            if not reused:
+                chat_id = await self._create_chat(model, headers, "OpenAI request")
+                # Remember only a chat created here: proxy invalidation must
+                # never delete a chat that a sticky session reused.
+                self._active_chat_id = chat_id
+                self._active_headers = dict(headers)
+            assert chat_id is not None
+            payload = build_chat_payload(prompt, model, chat_id, parent_id=parent_id)
             request_id = uuid.uuid4().hex
             page = self._page
             assert page is not None
@@ -1508,6 +1593,8 @@ class QwenBrowserTransport:
                 QwenStreamParser(model),
                 model=model,
                 idle_seconds=self._timeout_seconds,
+                delete_on_close=delete_on_close,
+                prompt=prompt,
             )
             committed = True
             return completion
@@ -1599,22 +1686,25 @@ class QwenBrowserTransport:
         """
         try:
             return await asyncio.wait_for(awaitable, timeout=self._cleanup_timeout_seconds)
-        except Exception:
-            logger.debug("Qwen cleanup step '%s' failed", label, exc_info=True)
+        except Exception as exc:
+            # Never log the exception text or a traceback: Playwright errors can
+            # embed the request URL (and therefore the upstream chat id).
+            logger.debug("Qwen cleanup step '%s' failed (%s)", label, type(exc).__name__)
             return None
 
-    async def finish_request(self, request_id: str, chat_id: str) -> None:
+    async def finish_request(self, request_id: str, chat_id: str, *, delete: bool = True) -> None:
         owned = self._active_id == request_id
         try:
             if owned:
                 self._queue = None
                 self._active_id = None
             await self._drop_response_handle(request_id)
-            auth = await self._bounded_cleanup(self._auth_async(), "auth store")
-            token = await self._bounded_cleanup(self._token(), "token lookup")
-            if token and chat_id:
-                headers = self._headers(str(token), auth if isinstance(auth, dict) else {})
-                await self._bounded_cleanup(self._delete_chat(chat_id, headers), "chat delete")
+            if delete:
+                auth = await self._bounded_cleanup(self._auth_async(), "auth store")
+                token = await self._bounded_cleanup(self._token(), "token lookup")
+                if token and chat_id:
+                    headers = self._headers(str(token), auth if isinstance(auth, dict) else {})
+                    await self._bounded_cleanup(self._delete_chat(chat_id, headers), "chat delete")
         finally:
             if owned or self._active_chat_id == chat_id:
                 self._active_chat_id = None
@@ -1687,9 +1777,13 @@ class QwenService:
         transport: QwenTransport,
         *,
         model_ttl_seconds: float = MODEL_CACHE_TTL_SECONDS,
+        chat_sessions: ChatSessionRegistry | None = None,
+        provider_id: str = "qwen",
     ) -> None:
         self.store_path = Path(store_path)
         self.transport = transport
+        self.chat_sessions = chat_sessions
+        self.provider_id = provider_id
         ttl = float(model_ttl_seconds)
         self.model_ttl_seconds = ttl if math.isfinite(ttl) and ttl > 0 else MODEL_CACHE_TTL_SECONDS
         self._models: list[str] | None = None
@@ -1798,55 +1892,283 @@ class QwenService:
             strict=True,
         )
 
-    async def open_stream(self, payload: dict[str, Any]) -> QwenCompletion:
-        model = self._model(payload)
-        prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
-        return await self.transport.open_completion(prompt, model, tools)
+    def _auth(self) -> dict[str, Any]:
+        try:
+            return TokenStore(self.store_path).provider("qwen") or {}
+        except AuthStoreError as exc:
+            raise NativeError(
+                503,
+                f"Qwen auth store is unreadable: {exc}",
+                "provider_not_configured",
+                verification_reason="auth",
+                verification_action="browser_login",
+            ) from exc
 
-    async def _read(self, payload: dict[str, Any]) -> tuple[str, QwenStreamParser]:
+    async def _auth_async(self) -> dict[str, Any]:
+        """Read auth once for a sticky plan off the event loop."""
+        return await asyncio.to_thread(self._auth)
+
+    async def _prepare_turn(
+        self,
+        payload: dict[str, Any],
+        chat_key: str | None,
+    ) -> tuple[str, str, _StickyTurn | None]:
+        """Resolve auth, the sticky plan and the prompt for one request.
+
+        Sticky chat is wired here but must stay disabled in ``providers.json``
+        until ``scripts/probe_chat_reuse.py --provider qwen`` reports
+        ``context_ok=true``: the Qwen ``t2t`` backend may accept ``chat_id``/
+        ``parent_id`` without mixing the previous turns into the model context.
+        """
         model = self._model(payload)
-        prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
+        plan = ChatPlan(reuse=False)
+        turn: _StickyTurn | None = None
+        if chat_key and self.chat_sessions is not None:
+            auth = await self._auth_async()
+            auth_epoch = str(auth.get("auth_epoch") or "legacy")
+            messages = payload.get("messages")
+            if isinstance(messages, list):
+                try:
+                    plan = await self.chat_sessions.plan(
+                        provider_id=self.provider_id,
+                        conversation_key=chat_key,
+                        payload=payload,
+                        model=model,
+                        auth_epoch=auth_epoch,
+                    )
+                except Exception:  # noqa: BLE001 - sticky chat must never fail a request
+                    logger.warning("Qwen chat-session plan failed; starting a new upstream chat")
+                    plan = ChatPlan(reuse=False)
+            turn = _StickyTurn(
+                plan=plan,
+                chat_key=chat_key,
+                auth_epoch=auth_epoch,
+                payload=payload,
+                model=model,
+            )
+        return self._prompt(payload, plan), model, turn
+
+    @staticmethod
+    def _prompt(payload: dict[str, Any], plan: ChatPlan) -> str:
+        messages = payload.get("messages")
+        if plan.reuse and plan.delta_start is not None and isinstance(messages, list):
+            return format_delta_prompt(messages, plan.delta_start, max_chars=MAX_PROMPT_CHARS)
+        return format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
+
+    async def _open_completion(
+        self,
+        prompt: str,
+        model: str,
+        tools: list[dict[str, Any]],
+        turn: _StickyTurn | None,
+    ) -> QwenCompletion:
+        if turn is None:
+            # Keep the historical call shape for stateless transports.
+            return await self.transport.open_completion(prompt, model, tools)
+        plan = turn.plan
+        try:
+            completion = await self.transport.open_completion(
+                prompt,
+                model,
+                tools,
+                chat_id=plan.chat_id,
+                parent_id=plan.parent_message_id,
+                delete_on_close=not plan.reuse,
+            )
+        except BaseException:
+            if plan.reuse:
+                # The reused chat may now be in an unknown state; the next
+                # request must rebuild context with a full prompt.
+                await self._mark_dirty_key(turn.chat_key)
+            raise
+        completion.sticky = turn
+        completion.prompt = prompt
+        return completion
+
+    @staticmethod
+    def _reply_message(
+        content: str,
+        tool_calls: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        reply_message: dict[str, Any] = {
+            "role": "assistant",
+            "content": content or None,
+        }
+        if tool_calls:
+            reply_message["tool_calls"] = tool_calls
+        return reply_message
+
+    async def _commit_turn(
+        self,
+        completion: QwenCompletion,
+        *,
+        reply_message: Mapping[str, Any],
+    ) -> bool:
+        """Persist a completed sticky turn; never break the delivered answer."""
+        turn = getattr(completion, "sticky", None)
+        if turn is None or self.chat_sessions is None:
+            return False
+        if getattr(completion, "turn_committed", False):
+            return True
+        parser = completion.parser
+        try:
+            await self.chat_sessions.commit(
+                provider_id=self.provider_id,
+                conversation_key=turn.chat_key,
+                payload=turn.payload,
+                model=turn.model,
+                auth_epoch=turn.auth_epoch,
+                chat_id=completion.chat_id,
+                parent_message_id=parser.response_id,
+                reply_message=reply_message,
+            )
+        except Exception:  # noqa: BLE001 - persistence must not fail a served turn
+            logger.warning(
+                "could not persist Qwen chat session; the next turn will start a new chat"
+            )
+            await self._mark_dirty_turn(completion)
+            return False
+        if not parser.response_id:
+            # Qwen cannot reliably continue a chat without the upstream response
+            # id; keep the record but force a fresh chat next turn.
+            await self._mark_dirty_turn(completion)
+        else:
+            # A committed chat must outlive its stream.
+            completion.delete_on_close = False
+        completion.turn_committed = True
+        return True
+
+    async def _mark_dirty_key(self, chat_key: str) -> None:
+        """Best-effort invalidation by conversation key."""
+        if self.chat_sessions is None:
+            return
+        try:
+            await self.chat_sessions.mark_dirty(self.provider_id, chat_key)
+        except Exception:  # noqa: BLE001 - invalidation must not fail the request
+            logger.warning("could not mark Qwen chat session dirty; the record may stay reusable")
+
+    async def _mark_dirty_turn(self, completion: QwenCompletion) -> None:
+        """Invalidate the sticky chat after a failed/aborted turn (best effort)."""
+        turn = getattr(completion, "sticky", None)
+        if turn is None or self.chat_sessions is None:
+            return
+        if getattr(completion, "turn_committed", False) or getattr(completion, "turn_dirty", False):
+            return
+        await self._mark_dirty_key(turn.chat_key)
+        completion.turn_dirty = True
+
+    async def open_stream(
+        self,
+        payload: dict[str, Any],
+        *,
+        chat_key: str | None = None,
+    ) -> QwenCompletion:
+        prompt, model, turn = await self._prepare_turn(payload, chat_key)
         tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
-        completion = await self.transport.open_completion(prompt, model, tools)
+        return await self._open_completion(prompt, model, tools, turn)
+
+    async def _read(
+        self,
+        payload: dict[str, Any],
+        *,
+        chat_key: str | None = None,
+    ) -> tuple[str, QwenCompletion]:
+        prompt, model, turn = await self._prepare_turn(payload, chat_key)
+        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        completion = await self._open_completion(prompt, model, tools, turn)
         try:
             async for _content, _reasoning in completion.deltas():
                 pass
             completion.parser.check_empty()
-        finally:
+        except BaseException:
+            await self._mark_dirty_turn(completion)
             await completion.aclose()
-        return prompt, completion.parser
+            raise
+        return prompt, completion
 
-    async def chat(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def chat(
+        self,
+        payload: dict[str, Any],
+        *,
+        chat_key: str | None = None,
+    ) -> dict[str, Any]:
         model = self._model(payload)
-        prompt, parser = await self._read(payload)
+        prompt, completion = await self._read(payload, chat_key=chat_key)
+        parser = completion.parser
         tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
-        tool_calls = None
-        content = parser.content
-        finish_reason = parser.finalize()
-        if tools:
-            parsed = parse_tool_call(content)
-            tool_calls = parsed[1] if parsed else None
-            if tool_calls:
-                content = ""
-                finish_reason = "tool_calls"
-            elif looks_like_tool_markup(content):
+        try:
+            if not (parser.saw_finish or getattr(parser, "saw_done", False)):
+                # Mirror the streaming path: a clean EOF after content but
+                # without a terminal frame is a truncated upstream turn, never
+                # a normal completion. Partial content is not committed.
+                await self._mark_dirty_turn(completion)
                 raise NativeError(
                     502,
-                    "Qwen returned malformed tool-call markup",
-                    "malformed_tool_call",
+                    "Qwen stream ended before a terminal frame",
+                    "stream_incomplete",
                 )
-        response = openai_response(
-            model, content, parser.reasoning, tool_calls, finish_reason, prompt
-        )
-        self._schedule_models_refresh()
-        return response
+            tool_calls = None
+            content = parser.content
+            finish_reason = parser.finalize()
+            if tools:
+                parsed = parse_tool_call(content)
+                tool_calls = parsed[1] if parsed else None
+                if tool_calls:
+                    content = ""
+                    finish_reason = "tool_calls"
+                elif looks_like_tool_markup(content):
+                    raise NativeError(
+                        502,
+                        "Qwen returned malformed tool-call markup",
+                        "malformed_tool_call",
+                    )
+            await self._commit_turn(
+                completion,
+                reply_message=self._reply_message(content, tool_calls),
+            )
+            response = openai_response(
+                model, content, parser.reasoning, tool_calls, finish_reason, prompt
+            )
+            self._schedule_models_refresh()
+            return response
+        except BaseException:
+            await self._mark_dirty_turn(completion)
+            raise
+        finally:
+            # The commit above sets delete_on_close=False for a reusable chat,
+            # so this close never removes it; a failed new chat is removed.
+            await completion.aclose()
 
     async def stream_chat(
         self, payload: dict[str, Any], completion: QwenCompletion
     ) -> AsyncIterator[bytes]:
+        """Stream the completion and finalize the sticky turn.
+
+        A successful turn is committed in :meth:`_stream_chat_body` before the
+        final ``[DONE]``. The body closes the upstream completion after that
+        commit; this wrapper repeats the ``mark_dirty``/``aclose`` cleanup for
+        cancellation and unexpected errors.
+        """
+        try:
+            async for chunk in self._stream_chat_body(payload, completion):
+                yield chunk
+        except BaseException:
+            await self._mark_dirty_turn(completion)
+            raise
+        else:
+            # Committed turns no-op; error events and failed persistence leave
+            # the chat dirty so the next request sends a full prompt.
+            await self._mark_dirty_turn(completion)
+        finally:
+            await completion.aclose()
+
+    async def _stream_chat_body(
+        self, payload: dict[str, Any], completion: QwenCompletion
+    ) -> AsyncIterator[bytes]:
         model = self._model(payload)
-        prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
+        prompt = getattr(completion, "prompt", "") or format_prompt(
+            payload, max_chars=MAX_PROMPT_CHARS
+        )
         tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
         parser = completion.parser
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -1871,11 +2193,23 @@ class QwenService:
             failure = exc
         except httpx.HTTPError as exc:
             failure = native_network_error("Qwen", exc)
-        finally:
-            await completion.aclose()
 
         if failure is not None:
+            await self._mark_dirty_turn(completion)
+            await completion.aclose()
             yield openai_error_event(failure.message, failure.code)
+            yield b"data: [DONE]\n\n"
+            return
+
+        if not (parser.saw_finish or getattr(parser, "saw_done", False)):
+            # A clean EOF without a terminal frame is a truncated turn: never
+            # report a normal finish or commit it as reusable.
+            await self._mark_dirty_turn(completion)
+            await completion.aclose()
+            yield openai_error_event(
+                "Qwen stream ended before a terminal frame",
+                "stream_incomplete",
+            )
             yield b"data: [DONE]\n\n"
             return
 
@@ -1891,12 +2225,24 @@ class QwenService:
             else:
                 content = "".join(buffered)
                 if looks_like_tool_markup(content):
+                    await self._mark_dirty_turn(completion)
+                    await completion.aclose()
                     yield openai_error_event(
                         "Qwen returned malformed tool-call markup",
                         "malformed_tool_call",
                     )
                     yield b"data: [DONE]\n\n"
                     return
+
+        await self._commit_turn(
+            completion,
+            reply_message=self._reply_message(content, tool_calls),
+        )
+        # Commit first: it may disable deletion for a new chat. Then release the
+        # upstream slot before the final OpenAI chunks are delivered.
+        await completion.aclose()
+
+        if tools:
             for start in range(0, len(content), 120):
                 yield openai_chunk(
                     response_id, created, model, {"content": content[start : start + 120]}
@@ -1937,6 +2283,8 @@ def create_qwen_app(
     model_ttl_seconds: float = MODEL_CACHE_TTL_SECONDS,
     proxy_provider: Callable[[], tuple[int, dict[str, str]] | None] | None = None,
     proxy_failure: Callable[[int, str], None] | None = None,
+    chat_sessions: ChatSessionRegistry | None = None,
+    provider_id: str = "qwen",
 ) -> FastAPI:
     paths = AuthPaths.from_env()
     resolved_store = Path(store_path or paths.store)
@@ -1950,7 +2298,13 @@ def create_qwen_app(
             proxy_provider=proxy_provider,
             proxy_failure=proxy_failure,
         )
-    service = QwenService(resolved_store, transport, model_ttl_seconds=model_ttl_seconds)
+    service = QwenService(
+        resolved_store,
+        transport,
+        model_ttl_seconds=model_ttl_seconds,
+        chat_sessions=chat_sessions,
+        provider_id=provider_id,
+    )
     app = FastAPI()
 
     async def close() -> None:
@@ -1960,6 +2314,9 @@ def create_qwen_app(
     app.state.service = service
     app.state.close = close
     app.state.profile_controller = transport
+    # Sticky chat stays opt-in through the provider's ``chat_reuse`` flag; the
+    # registry is wired here so a gateway-supplied key enables plan/commit.
+    app.state.chat_sessions = chat_sessions
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -2009,6 +2366,9 @@ def create_qwen_app(
                     }
                 },
             )
+        # Internal sticky-chat correlation. It is set by the gateway only for
+        # chat_reuse providers and is never forwarded upstream.
+        chat_key = request.headers.get("x-freeproxy-chat-key") or None
         try:
             if not await asyncio.to_thread(service.configured):
                 raise NativeError(
@@ -2019,13 +2379,13 @@ def create_qwen_app(
                     verification_action="browser_login",
                 )
             if payload.get("stream") is True:
-                completion = await service.open_stream(payload)
+                completion = await service.open_stream(payload, chat_key=chat_key)
                 return StreamingResponse(
                     service.stream_chat(payload, completion),
                     media_type="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
                 )
-            return await service.chat(payload)
+            return await service.chat(payload, chat_key=chat_key)
         except NativeError as exc:
             headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
             return JSONResponse(

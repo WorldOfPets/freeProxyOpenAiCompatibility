@@ -12,8 +12,9 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 from fastapi import FastAPI, Request
@@ -21,9 +22,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
+from ..chat_sessions import ChatPlan
 from .common import (
     NativeError,
     clean_inline_message,
+    format_delta_prompt,
     format_prompt,
     iter_sse_lines,
     looks_like_tool_markup,
@@ -37,6 +40,9 @@ from .common import (
     retry_after_seconds,
 )
 from .glm_captcha.solver import CaptchaError, GlmCaptchaSolver
+
+if TYPE_CHECKING:
+    from ..chat_sessions import ChatSessionRegistry
 
 logger = logging.getLogger("freeproxy.native.glm")
 
@@ -158,6 +164,9 @@ class GlmStreamParser:
         self.content = ""
         self.reasoning = ""
         self.finish_reason: str | None = None
+        # Server-side completion id when the stream exposes one; used by the
+        # sticky-chat probe as the parent of the next turn.
+        self.message_id: str | None = None
         self.error: NativeError | None = None
         self.retry_after = retry_after
         self.finished = False
@@ -191,6 +200,11 @@ class GlmStreamParser:
 
         data = event.get("data")
         if isinstance(data, dict):
+            for key in ("id", "message_id"):
+                value = data.get(key)
+                if isinstance(value, str) and value:
+                    self.message_id = value
+                    break
             if data.get("phase") == "done":
                 self.finished = True
                 self.saw_finish = True
@@ -489,6 +503,14 @@ def _error_from_body(body: bytes, *, retry_after: int | None = None) -> NativeEr
 
 
 class GlmCompletion:
+    """An already-opened upstream SSE response and its parser.
+
+    Owns the server-side chat created for this completion and deletes it once
+    on :meth:`aclose` unless ``delete_on_close`` was disabled for a sticky chat.
+    ``turn_id`` is the client-generated completion id sent upstream; the sticky
+    store records it as the parent of the next turn.
+    """
+
     def __init__(
         self,
         client: httpx.AsyncClient,
@@ -496,13 +518,31 @@ class GlmCompletion:
         parser: GlmStreamParser,
         chat_id: str,
         headers: dict[str, str],
+        *,
+        delete_on_close: bool = True,
+        turn_id: str | None = None,
     ) -> None:
         self.client = client
         self.response = response
         self.parser = parser
         self.chat_id = chat_id
         self.headers = headers
+        self.delete_on_close = delete_on_close
+        self.turn_id = turn_id
+        # Sticky-chat state; assigned by the service after the plan is applied.
+        self.sticky: _StickyTurn | None = None
+        self.turn_committed = False
+        self.turn_dirty = False
         self._closed = False
+        self._response_closed = False
+
+    async def close_response(self) -> None:
+        """Close the upstream SSE response without deleting the chat yet."""
+        if self._response_closed:
+            return
+        self._response_closed = True
+        with contextlib.suppress(Exception):
+            await self.response.aclose()
 
     async def deltas(self) -> AsyncIterator[tuple[str, str]]:
         async for line in iter_sse_lines(self.response):
@@ -523,22 +563,33 @@ class GlmCompletion:
         if self._closed:
             return
         self._closed = True
-        with contextlib.suppress(Exception):
-            await self.response.aclose()
-        if self.chat_id:
-            with contextlib.suppress(Exception):
-                await self.client.delete(
-                    BASE_URL + f"/api/v1/chats/{self.chat_id}",
-                    headers=self.headers,
-                    timeout=10,
-                )
-        with contextlib.suppress(Exception):
-            await self.client.aclose()
+        try:
+            await self.close_response()
+        finally:
+            try:
+                if self.chat_id and self.delete_on_close:
+                    with contextlib.suppress(Exception):
+                        await self.client.delete(
+                            BASE_URL + f"/api/v1/chats/{self.chat_id}",
+                            headers=self.headers,
+                            timeout=10,
+                        )
+            finally:
+                with contextlib.suppress(Exception):
+                    await self.client.aclose()
 
 
 class GlmTransport(Protocol):
     async def open_completion(
-        self, prompt: str, model: str, tools: list[dict[str, Any]]
+        self,
+        prompt: str,
+        model: str,
+        tools: list[dict[str, Any]],
+        *,
+        chat_id: str | None = None,
+        auth: dict[str, Any] | None = None,
+        delete_on_close: bool = True,
+        extra_body: dict[str, Any] | None = None,
     ) -> GlmCompletion: ...
 
     async def aclose(self) -> None: ...
@@ -609,12 +660,40 @@ class GlmHttpTransport:
         }
 
     async def open_completion(
-        self, prompt: str, model: str, tools: list[dict[str, Any]]
+        self,
+        prompt: str,
+        model: str,
+        tools: list[dict[str, Any]],
+        *,
+        chat_id: str | None = None,
+        auth: dict[str, Any] | None = None,
+        delete_on_close: bool = True,
+        extra_body: dict[str, Any] | None = None,
     ) -> GlmCompletion:
+        """Open a GLM completion, optionally continuing an existing chat.
+
+        ``auth`` may carry the token store entry to avoid a second store read;
+        ``chat_id`` continues a server-side chat instead of generating a fresh
+        id, and ``delete_on_close=False`` keeps it for the sticky-chat store.
+        ``extra_body`` merges provider-specific continuation fields (message
+        ids, a reduced ``messages`` list) used by the diagnostic probe.
+        """
         # Validate the auth store before the solver gate: a token that exists but
         # lacks a user id is an auth problem even though proactive captcha solving
         # is disabled and every request will still fail closed.
-        token, user_id = await self._auth_async()
+        if isinstance(auth, dict) and auth:
+            token = str(auth.get("token") or auth.get("zai_token") or "")
+            user_id = str(auth.get("user_id") or "") or (decode_jwt_user(token) if token else "")
+            if not token or not user_id:
+                raise NativeError(
+                    401,
+                    "GLM token has no user id; run `uv run freeproxy-auth login glm`.",
+                    "upstream_auth_error",
+                    verification_reason="auth",
+                    verification_action="browser_login",
+                )
+        else:
+            token, user_id = await self._auth_async()
         if self.captcha_solver is None:
             raise NativeError(
                 503,
@@ -638,16 +717,23 @@ class GlmHttpTransport:
             ) from exc
         signature, query = generate_signature(prompt, token, user_id)
         headers = self._headers(token, signature)
-        chat_id = str(uuid.uuid4())
+        session_chat_id = chat_id or str(uuid.uuid4())
         body = {
             "model": model,
-            "chat_id": chat_id,
+            "chat_id": session_chat_id,
             "messages": [{"role": "user", "content": prompt}],
             "signature_prompt": prompt,
             "stream": True,
             "captcha_verify_param": captcha_param,
             "features": {"enable_thinking": True, "image_generation": False},
         }
+        if extra_body:
+            body.update(extra_body)
+            # The tracked chat must stay the one we were asked to continue.
+            body["chat_id"] = session_chat_id
+        # The client-generated completion id is the parent of the next turn.
+        raw_turn_id = body.get("id")
+        turn_id = raw_turn_id if isinstance(raw_turn_id, str) and raw_turn_id else None
         client = httpx.AsyncClient(
             transport=self.transport,
             timeout=httpx.Timeout(self.timeout_seconds, connect=30.0),
@@ -703,22 +789,72 @@ class GlmHttpTransport:
                 client,
                 response,
                 GlmStreamParser(retry_after=retry_after_seconds(response)),
-                chat_id,
+                session_chat_id,
                 headers,
+                delete_on_close=delete_on_close,
+                turn_id=turn_id,
             )
         except BaseException:
             await client.aclose()
             raise
+
+    async def delete_chat(self, chat_id: str) -> None:
+        """Best-effort deletion of a sticky chat owned by this transport."""
+        if not chat_id:
+            return
+        token, user_id = await self._auth_async()
+        signature, _query = generate_signature("", token, user_id)
+        headers = self._headers(token, signature)
+        client = httpx.AsyncClient(
+            transport=self.transport,
+            timeout=httpx.Timeout(10.0, connect=10.0),
+            trust_env=False,
+        )
+        try:
+            with contextlib.suppress(Exception):
+                await client.delete(
+                    BASE_URL + f"/api/v1/chats/{chat_id}",
+                    headers=headers,
+                    timeout=10,
+                )
+        finally:
+            await client.aclose()
 
     async def aclose(self) -> None:
         if self.captcha_solver is not None:
             await self.captcha_solver.aclose()
 
 
+@dataclass(slots=True)
+class _StickyTurn:
+    """Sticky-chat state bound to one upstream completion.
+
+    ``plan`` is the registry decision that produced this request, so the
+    completion can be committed (or invalidated) without re-reading the store.
+    """
+
+    plan: ChatPlan
+    chat_key: str
+    auth_epoch: str
+    payload: dict[str, Any]
+    model: str
+
+
 class GlmService:
-    def __init__(self, store_path: Path, transport: GlmTransport) -> None:
+    def __init__(
+        self,
+        store_path: Path,
+        transport: GlmTransport,
+        *,
+        chat_sessions: ChatSessionRegistry | None = None,
+        provider_id: str = "glm",
+    ) -> None:
         self.store_path = Path(store_path)
         self.transport = transport
+        self.chat_sessions = chat_sessions
+        # Registry key; an embedder can run a second GLM account/alias with an
+        # isolated sticky-chat namespace (``glm2``) without touching main.py.
+        self.provider_id = provider_id
 
     def configured(self) -> bool:
         try:
@@ -727,53 +863,282 @@ class GlmService:
             return False
         return bool(data.get("token") or data.get("zai_token"))
 
+    def _auth(self) -> dict[str, Any]:
+        try:
+            data = TokenStore(self.store_path).provider("glm")
+        except AuthStoreError as exc:
+            raise NativeError(
+                503,
+                f"GLM auth store is unreadable: {exc}",
+                "provider_not_configured",
+                verification_reason="auth",
+                verification_action="browser_login",
+            ) from exc
+        return data or {}
+
+    async def _auth_async(self) -> dict[str, Any]:
+        """Read the auth store off the event loop (it does blocking file I/O)."""
+        return await asyncio.to_thread(self._auth)
+
     def _model(self, payload: dict[str, Any]) -> str:
         return normalize_model(str(payload.get("model") or DEFAULT_MODEL))
 
-    async def open_stream(self, payload: dict[str, Any]) -> GlmCompletion:
-        model = self._model(payload)
-        prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
-        return await self.transport.open_completion(prompt, model, tools)
+    async def _prepare_turn(
+        self,
+        payload: dict[str, Any],
+        chat_key: str | None,
+    ) -> tuple[ChatPlan, str, dict[str, Any], _StickyTurn | None]:
+        """Resolve auth, the sticky plan and the effective model for one request.
 
-    async def _read(self, payload: dict[str, Any]) -> tuple[str, GlmStreamParser]:
+        The token store is read exactly once here; ``open_completion`` receives
+        the resolved auth so a sticky plan and the upstream request can never
+        disagree about the credentials/epoch.
+        """
         model = self._model(payload)
-        prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
+        auth = await self._auth_async()
+        plan = ChatPlan(reuse=False)
+        turn: _StickyTurn | None = None
+        if chat_key and self.chat_sessions is not None:
+            # Stores written before the auth-epoch change have no epoch; they
+            # must keep working until the next login replaces it.
+            auth_epoch = str(auth.get("auth_epoch") or "legacy")
+            messages = payload.get("messages")
+            if isinstance(messages, list):
+                try:
+                    plan = await self.chat_sessions.plan(
+                        provider_id=self.provider_id,
+                        conversation_key=chat_key,
+                        payload=payload,
+                        model=model,
+                        auth_epoch=auth_epoch,
+                    )
+                except Exception:  # noqa: BLE001 - sticky chat must never fail a request
+                    logger.warning("GLM chat-session plan failed; starting a new upstream chat")
+                    plan = ChatPlan(reuse=False)
+            turn = _StickyTurn(
+                plan=plan,
+                chat_key=chat_key,
+                auth_epoch=auth_epoch,
+                payload=payload,
+                model=model,
+            )
+        return plan, model, auth, turn
+
+    @staticmethod
+    def _prompt(payload: dict[str, Any], plan: ChatPlan) -> str:
+        messages = payload.get("messages")
+        if plan.reuse and plan.delta_start is not None and isinstance(messages, list):
+            return format_delta_prompt(messages, plan.delta_start)
+        return format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
+
+    async def _open_turn(
+        self,
+        prompt: str,
+        model: str,
+        tools: list[dict[str, Any]],
+        plan: ChatPlan,
+        auth: dict[str, Any],
+        turn: _StickyTurn | None,
+    ) -> GlmCompletion:
+        """Open one completion, applying the sticky plan when present.
+
+        Every sticky turn gets fresh ``id``/``current_user_message_id`` values
+        (the browser client's continuation fields) and, when continuing, the
+        previous turn id as ``current_user_message_parent_id``.
+        """
+        extra_body: dict[str, Any] | None = None
+        turn_id: str | None = None
+        if turn is not None:
+            turn_id = str(uuid.uuid4())
+            extra_body = {
+                "id": turn_id,
+                "current_user_message_id": str(uuid.uuid4()),
+            }
+            if plan.parent_message_id:
+                extra_body["current_user_message_parent_id"] = plan.parent_message_id
+        try:
+            completion = await self.transport.open_completion(
+                prompt,
+                model,
+                tools,
+                chat_id=plan.chat_id,
+                auth=auth,
+                delete_on_close=not plan.reuse,
+                extra_body=extra_body,
+            )
+        except BaseException:
+            if turn is not None and turn.plan.reuse:
+                # The old record points at a chat we could not even open; force
+                # a fresh chat next time instead of retrying the same broken id.
+                await self._mark_dirty_key(turn)
+            raise
+        # The service owns the turn id used as the next parent.
+        completion.turn_id = turn_id
+        completion.sticky = turn
+        return completion
+
+    @staticmethod
+    def _assistant_reply(content: str, tool_calls: list[dict[str, Any]] | None) -> dict[str, Any]:
+        """The exact upstream answer the next client request must echo back."""
+        reply: dict[str, Any] = {"role": "assistant", "content": content or None}
+        if tool_calls:
+            reply["tool_calls"] = tool_calls
+        return reply
+
+    async def _commit_turn(
+        self,
+        completion: GlmCompletion,
+        reply_message: dict[str, Any],
+    ) -> bool:
+        """Persist a completed sticky turn; never break the delivered answer."""
+        turn = getattr(completion, "sticky", None)
+        if turn is None or self.chat_sessions is None:
+            return False
+        if getattr(completion, "turn_committed", False):
+            return True
+        parent_message_id = getattr(completion, "turn_id", None)
+        try:
+            await self.chat_sessions.commit(
+                provider_id=self.provider_id,
+                conversation_key=turn.chat_key,
+                payload=turn.payload,
+                model=turn.model,
+                auth_epoch=turn.auth_epoch,
+                chat_id=completion.chat_id,
+                parent_message_id=parent_message_id,
+                reply_message=reply_message,
+            )
+        except Exception:  # noqa: BLE001 - persistence must not fail a served turn
+            logger.warning(
+                "could not persist GLM chat session; the next turn will start a new chat"
+            )
+            await self._mark_dirty_turn(completion)
+            return False
+        if not parent_message_id:
+            # Without the client-generated completion id GLM cannot reliably
+            # continue the chat; keep the record but force a fresh chat next.
+            await self._mark_dirty_turn(completion)
+        else:
+            # A committed chat must outlive its SSE response.
+            completion.delete_on_close = False
+        completion.turn_committed = True
+        return True
+
+    async def _mark_dirty_key(self, turn: _StickyTurn) -> None:
+        """Best-effort invalidation by conversation key."""
+        if self.chat_sessions is None:
+            return
+        try:
+            await self.chat_sessions.mark_dirty(self.provider_id, turn.chat_key)
+        except Exception:  # noqa: BLE001 - invalidation must not fail the request
+            logger.warning("could not mark GLM chat session dirty; the record may stay reusable")
+
+    async def _mark_dirty_turn(self, completion: GlmCompletion) -> None:
+        """Invalidate the sticky chat after a failed/aborted turn (best effort)."""
+        turn = getattr(completion, "sticky", None)
+        if turn is None or self.chat_sessions is None:
+            return
+        if getattr(completion, "turn_committed", False) or getattr(completion, "turn_dirty", False):
+            return
+        await self._mark_dirty_key(turn)
+        completion.turn_dirty = True
+
+    async def open_stream(
+        self,
+        payload: dict[str, Any],
+        *,
+        chat_key: str | None = None,
+    ) -> GlmCompletion:
+        plan, model, auth, turn = await self._prepare_turn(payload, chat_key)
         tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
-        completion = await self.transport.open_completion(prompt, model, tools)
+        return await self._open_turn(self._prompt(payload, plan), model, tools, plan, auth, turn)
+
+    async def chat(
+        self,
+        payload: dict[str, Any],
+        *,
+        chat_key: str | None = None,
+    ) -> dict[str, Any]:
+        plan, model, auth, turn = await self._prepare_turn(payload, chat_key)
+        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        prompt = self._prompt(payload, plan)
+        completion = await self._open_turn(prompt, model, tools, plan, auth, turn)
         try:
             async for _content, _reasoning in completion.deltas():
                 pass
-        finally:
-            await completion.aclose()
-        return prompt, completion.parser
-
-    async def chat(self, payload: dict[str, Any]) -> dict[str, Any]:
-        model = self._model(payload)
-        prompt, parser = await self._read(payload)
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
-        tool_calls = None
-        content = parser.content
-        finish_reason = parser.finalize()
-        if tools:
-            parsed = parse_tool_call(content)
-            tool_calls = parsed[1] if parsed else None
-            if tool_calls:
-                content = ""
-                finish_reason = "tool_calls"
-            elif looks_like_tool_markup(content):
+            parser = completion.parser
+            if not parser.saw_finish:
+                # Mirror the streaming path: a clean EOF after content but
+                # without a finish/[DONE] frame is a truncated upstream turn,
+                # never a normal completion. Partial content is not committed.
+                await self._mark_dirty_turn(completion)
                 raise NativeError(
                     502,
-                    "GLM returned malformed tool-call markup",
-                    "malformed_tool_call",
+                    "GLM stream ended before a terminal frame",
+                    "stream_incomplete",
                 )
-        return openai_response(model, content, parser.reasoning, tool_calls, finish_reason, prompt)
+            tool_calls: list[dict[str, Any]] | None = None
+            content = parser.content
+            finish_reason = parser.finalize()
+            if tools:
+                parsed = parse_tool_call(content)
+                tool_calls = parsed[1] if parsed else None
+                if tool_calls:
+                    content = ""
+                    finish_reason = "tool_calls"
+                elif looks_like_tool_markup(content):
+                    raise NativeError(
+                        502,
+                        "GLM returned malformed tool-call markup",
+                        "malformed_tool_call",
+                    )
+            # Commit before closing the completion: a successful non-streaming
+            # turn must outlive the upstream chat.
+            if turn is not None:
+                await self._commit_turn(
+                    completion,
+                    self._assistant_reply(content, tool_calls),
+                )
+            return openai_response(
+                model, content, parser.reasoning, tool_calls, finish_reason, prompt
+            )
+        except BaseException:
+            await self._mark_dirty_turn(completion)
+            raise
+        finally:
+            await completion.aclose()
 
     async def stream_chat(
         self, payload: dict[str, Any], completion: GlmCompletion
     ) -> AsyncIterator[bytes]:
+        """Stream the completion and finalize the sticky turn.
+
+        A successful turn is committed in :meth:`_stream_chat_body` before the
+        final ``[DONE]`` so a gateway that closes the native response right
+        after the terminator cannot cancel the commit and mark a served turn
+        dirty. The best-effort chat deletion (and HTTP client shutdown) runs in
+        this wrapper's ``finally`` so final chunks are not delayed by it.
+        """
+        try:
+            async for chunk in self._stream_chat_body(payload, completion):
+                yield chunk
+        except BaseException:
+            await self._mark_dirty_turn(completion)
+            raise
+        else:
+            # Committed turns no-op; error events and failed persistence leave
+            # the chat dirty so the next request sends a full prompt.
+            await self._mark_dirty_turn(completion)
+        finally:
+            await completion.aclose()
+
+    async def _stream_chat_body(
+        self, payload: dict[str, Any], completion: GlmCompletion
+    ) -> AsyncIterator[bytes]:
         model = self._model(payload)
-        prompt = format_prompt(payload, max_chars=MAX_PROMPT_CHARS)
+        turn = getattr(completion, "sticky", None)
+        plan = turn.plan if turn is not None else ChatPlan(reuse=False)
+        prompt = self._prompt(payload, plan)
         tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
         parser = completion.parser
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -798,10 +1163,21 @@ class GlmService:
         except httpx.HTTPError as exc:
             failure = native_network_error("GLM", exc)
         finally:
-            await completion.aclose()
+            await completion.close_response()
 
         if failure is not None:
             yield openai_error_event(failure.message, failure.code)
+            yield b"data: [DONE]\n\n"
+            return
+
+        # A clean EOF without a terminal frame is a truncated turn: never
+        # report a normal finish or commit it, and force a full prompt next.
+        if not parser.saw_finish:
+            await self._mark_dirty_turn(completion)
+            yield openai_error_event(
+                "GLM stream ended before a terminal frame",
+                "stream_incomplete",
+            )
             yield b"data: [DONE]\n\n"
             return
 
@@ -817,6 +1193,8 @@ class GlmService:
             else:
                 content = "".join(buffered)
                 if looks_like_tool_markup(content):
+                    # Malformed markup is never committed as a reusable turn.
+                    await self._mark_dirty_turn(completion)
                     yield openai_error_event(
                         "GLM returned malformed tool-call markup",
                         "malformed_tool_call",
@@ -847,6 +1225,13 @@ class GlmService:
                 + max(0, (len(content) + len(parser.reasoning)) // 4),
             },
         )
+        # Commit before [DONE]: once the terminator is sent the gateway may
+        # close this response and cancel the generator before the tail code.
+        if turn is not None:
+            await self._commit_turn(
+                completion,
+                self._assistant_reply(content, tool_calls),
+            )
         yield b"data: [DONE]\n\n"
 
 
@@ -861,6 +1246,8 @@ def create_glm_app(
     captcha_solver_enabled: bool = False,
     http_transport: httpx.AsyncBaseTransport | None = None,
     timeout_seconds: float = 600.0,
+    chat_sessions: ChatSessionRegistry | None = None,
+    provider_id: str = "glm",
 ) -> FastAPI:
     """Build the native GLM ASGI app.
 
@@ -868,6 +1255,9 @@ def create_glm_app(
     ``captcha_solver_enabled=True``: pass both to opt in explicitly. Embedders
     that passed only ``captcha_solver`` must also set the flag (normally via
     ``FP_GLM_CAPTCHA_SOLVER=1``) or the call raises ``ValueError``.
+
+    ``provider_id`` is the sticky-chat registry key (default ``glm``); the
+    upstream auth store still uses the ``glm`` credentials.
     """
     paths = AuthPaths.from_env()
     resolved_store = Path(store_path or paths.store)
@@ -894,12 +1284,18 @@ def create_glm_app(
             transport=http_transport,
             timeout_seconds=timeout_seconds,
         )
-    service = GlmService(resolved_store, transport)
+    service = GlmService(
+        resolved_store,
+        transport,
+        chat_sessions=chat_sessions,
+        provider_id=provider_id,
+    )
     solver_available = captcha_solver is not None or (
         getattr(transport, "captcha_solver", None) is not None
     )
     app = FastAPI()
     app.state.close = transport.aclose
+    app.state.chat_sessions = chat_sessions
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -964,14 +1360,17 @@ def create_glm_app(
                     verification_reason="auth",
                     verification_action="browser_login",
                 )
+            # Internal sticky-chat correlation. It is set by the gateway only
+            # for chat_reuse providers and is never forwarded upstream.
+            chat_key = request.headers.get("x-freeproxy-chat-key") or None
             if payload.get("stream") is True:
-                completion = await service.open_stream(payload)
+                completion = await service.open_stream(payload, chat_key=chat_key)
                 return StreamingResponse(
                     service.stream_chat(payload, completion),
                     media_type="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
                 )
-            return await service.chat(payload)
+            return await service.chat(payload, chat_key=chat_key)
         except NativeError as exc:
             headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
             return JSONResponse(

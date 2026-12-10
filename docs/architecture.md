@@ -96,6 +96,7 @@ SOCKS5. Если в регионе нет здорового endpoint'а (или
 | `rate_limit.py` | sliding window, UTC-квоты, композитный клиентский лимитер |
 | `services/routing.py` | алиасы, namespace'ы, bare-модели, список моделей |
 | `services/proxy.py` | валидация, retry/fallback, SSE, слоты, ошибки |
+| `chat_sessions.py` | sticky-chat ключи, канонизация истории, registry/leases, JSON-хранилище |
 | `providers/base.py` | breaker, RPM/квота/concurrency, health, discovery |
 | `providers/http.py` | auth-заголовки, `/models`, `/health`, URL'ы |
 | `egress.py` | opt-in пул HTTP(S)/SOCKS5-прокси для HTTP: health-check, sticky, region/scheme-фильтр, cooldown, fail closed |
@@ -193,6 +194,72 @@ Health/discovery используют свои per-request таймауты. З�
 Fallback возможен только **до** `http.response.start` (заголовков ответа), а не
 до первого байта тела. После старта клиент уже получил HTTP 200 и терминальное
 событие `error`; повторять запрос через алиас нельзя.
+
+## Sticky chat (opt-in)
+
+`"chat_reuse": true` у native-провайдера `deepseek`, `qwen` или `glm` включает
+один upstream-чат на пару `(provider, conversation_key)`. По умолчанию флаг
+выключен; для остальных провайдеров значение `true` — ошибка конфигурации.
+`chat_sessions.py` выводит ключ диалога так: явный
+`X-FreeProxy-Session`/`x-agent-session` приоритетен (очищается и хэшируется с
+identity клиента), иначе используется SHA-256 от identity клиента и первого
+user-сообщения **без** модели/алиаса. Если первое сообщение короче 8 символов
+без явного заголовка, ключ пуст: запрос stateless, lease и внутренний
+`X-FreeProxy-Chat-Key` не создаются. Anonymous-клиенты sticky chat не
+используют, потому что их identity — IP, общий за NAT/proxy.
+
+История канонизируется без волатильных полей (`reasoning_content`, `refusal` и
+т.п.); `covered_hash` и `reply_hash` хранятся с солью. `commit` сохраняет hash
+assistant-ответа хода, а следующий `plan` требует, чтобы клиент вернул ровно это
+assistant-сообщение (echo). Без echo или при несовпадении hash шлюз не
+переиспользует чат: создаётся новый и отправляется полный prompt. Это защита от
+смешивания двух диалогов с одинаковым первым сообщением. Дельта разрешена,
+только если после echo идут user/tool-сообщения; новый system/developer или
+лишний assistant означает полный prompt.
+
+DeepSeek, Qwen и GLM выполняют `plan` перед запросом и `commit` после успешного
+хода:
+
+- DeepSeek продолжает чат через `chat_session_id`/`parent_message_id`, Qwen —
+  через `chat_id`/`parent_id` (`response.created.response_id`), GLM — через
+  `chat_id` и браузерные `id`/`current_user_message_id`/
+  `current_user_message_parent_id` (предыдущий `id`, не `parser.message_id`);
+- streaming-ход коммитится **до** `[DONE]`, чтобы закрытие ответа не отменило
+  commit; non-streaming — после терминального кадра, а без него запрос
+  завершается `502 stream_incomplete` и не коммитится;
+- ошибка/обрыв/отмена, `stream_incomplete`, неудачное открытие
+  переиспользуемого чата, ошибка сохранения или отсутствие id продолжения
+  помечают запись dirty (best effort); следующий ход снова шлёт полный prompt;
+- новый чат также требуется после смены auth epoch (только реальный
+  `freeproxy-auth login`; ручная `freeproxy-verify` epoch не меняет), модели,
+  `tools`, system/developer-prompt, при расхождении истории, dirty и для
+  legacy-записи без `reply_hash`.
+
+Записи `(provider, conversation_key)` лежат в `secrets/chat_sessions.json`
+(`FP_CHAT_SESSIONS_FILE`) и пишутся атомарно с `0600` через тот же механизм
+advisory cross-process lock, что и token store; в файле upstream chat/message
+id, метаданные записи и salted-хэши, без prompt'ов и текстов ответов.
+Хранилище больше 8 MiB при чтении игнорируется, число записей ограничено
+`FP_CHAT_SESSION_MAX_ENTRIES`, самые старые вытесняются без активных lease.
+Без `chat_reuse` файл не создаётся.
+Замена записи, eviction и reset **не удаляют** старый upstream-чат: чистить его
+нужно вручную или средствами провайдера.
+
+Шлюз берёт lease диалога до `runtime.acquire()` и держит его на весь target,
+включая retry и streaming до disconnect; в `hybrid`-режиме lease удерживается и
+на время HITL-ожидания. `ProxyStreamingResponse` освобождает его в `finally`.
+Если диалог занят и есть следующий alias-target, запрос уходит туда; если занят
+последний — клиент получает `429 chat_busy` с `Retry-After` не больше 30 секунд.
+Busy не считается provider failure: health, breaker и метрики не штрафуются.
+
+Перед включением `chat_reuse` нужен реальный
+[probe](providers.md#sticky-chat) на своём аккаунте: для DeepSeek и Qwen —
+`reuse_ok=true` и `context_ok=true` (для production-delta у Qwen ещё
+`strategy=delta`), для GLM — extended-вариант с `strategy=extended`,
+`reuse_ok=true` и `context_ok=true`. Upstream `t2t` у Qwen может принять chat,
+не подмешивая историю; GLM без `FP_GLM_CAPTCHA_SOLVER=1` остаётся fail-closed и
+captcha не обходит. Без `chat_reuse` или без внутреннего ключа поведение
+провайдеров прежнее.
 
 ## Лимиты и cooldown
 

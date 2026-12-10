@@ -1381,7 +1381,7 @@ label {
 
 .status-strip__facts {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-3) var(--space-5);
   margin: var(--space-3) 0 0;
   padding-top: var(--space-3);

@@ -283,6 +283,58 @@ def format_prompt(payload: dict[str, Any], *, max_chars: int = MAX_PROMPT_CHARS)
     return full
 
 
+def format_delta_prompt(
+    messages: list[dict[str, Any]],
+    start: int,
+    *,
+    max_chars: int = MAX_PROMPT_CHARS,
+) -> str:
+    """Format only the new turn of a continued chat, without system/tools.
+
+    ``start`` is the absolute index returned by ``ChatSessionRegistry.plan``.
+    The whole history is still scanned for assistant ``tool_calls`` so a tool
+    result in the delta can name the function it answers. System/developer
+    messages are skipped: their content is already part of the upstream chat
+    and re-sending it would inject a second system prompt.
+    """
+    conversation: list[str] = []
+    tool_names: dict[str, str] = {}
+    history = [message for message in messages if isinstance(message, dict)]
+    for message in history:
+        if message.get("role") == "assistant" and isinstance(message.get("tool_calls"), list):
+            for tool_call in message["tool_calls"]:
+                function = tool_call.get("function") if isinstance(tool_call, dict) else None
+                if isinstance(function, dict) and tool_call.get("id"):
+                    tool_names[str(tool_call["id"])] = str(function.get("name") or "")
+
+    start = max(0, min(int(start), len(history)))
+    for message in history[start:]:
+        role = message.get("role")
+        text = content_text(message.get("content"))
+        if role == "user":
+            if text:
+                conversation.append(f"User: {text}")
+        elif role == "assistant":
+            if text:
+                conversation.append(f"Assistant: {text}")
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tool_call in tool_calls:
+                    if isinstance(tool_call, dict):
+                        conversation.append(f"Assistant: {tool_call_text(tool_call)}")
+        elif role in {"tool", "function"}:
+            name = message.get("name") or tool_names.get(str(message.get("tool_call_id") or ""), "")
+            label = f"[Tool Result: {name}]" if name else "[Tool Result]"
+            conversation.append(f"{label}\n{text}")
+
+    full = "\n\n".join(conversation).strip()
+    if len(full) > max_chars:
+        head = full[:4_000]
+        tail = full[-(max_chars - 4_100) :]
+        full = head + "\n...[context compacted]...\n" + tail
+    return full
+
+
 def _find_json_object(text: str) -> dict[str, Any] | None:
     starts = [index for index, char in enumerate(text) if char == "{"]
     for start in starts[:32]:

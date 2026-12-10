@@ -128,7 +128,8 @@ uv run freeproxy-models --aliases
 - вызывает `POST https://chat.z.ai/api/v2/chat/completions`;
 - разбирает edit-based SSE (`content`, `delta_content`, `edit_content`,
   `<details>` → reasoning);
-- удаляет одноразовый chat после ответа.
+- без `chat_reuse` удаляет одноразовый chat после ответа; при активном
+  sticky-turn успешный commit оставляет его для продолжения диалога.
 
 ### Captcha и risk-отказ
 
@@ -258,13 +259,15 @@ account-only модель сохраняется и не заменяется д
 до discovery, для холодного старта): `qwen3.8-max`, `qwen3.7-max`,
 `qwen3.7-plus`.
 
-Созданный на сервере чат удаляется при штатном завершении, ошибке, таймауте и
-обрыве соединения клиентом. Удаление ограничено по времени (bounded cleanup),
-чтобы зависшая страница не блокировала освобождение слота; если создать чат не
-удалось, удалять нечего. Если ответ create-chat потерян по first-response
-таймауту, `chat_id` неизвестен и удаление невозможно; если DELETE вернул
-non-2xx/сетевую ошибку, чат может остаться. Оба случая — best-effort: они
-логируются, но не подменяют исходную ошибку запроса.
+Без `chat_reuse` созданный на сервере чат удаляется при штатном завершении,
+ошибке, таймауте и обрыве соединения клиентом. При активном sticky-turn
+успешный ход коммитится и чат сохраняется; новый чат, не дошедший до commit,
+удаляется как обычно, а переиспользованный чат транспорт не удаляет. Удаление
+ограничено по времени (bounded cleanup), чтобы зависшая страница не блокировала
+освобождение слота; если создать чат не удалось, удалять нечего. Если ответ
+create-chat потерян по first-response таймауту, `chat_id` неизвестен и удаление
+невозможно; если DELETE вернул non-2xx/сетевую ошибку, чат может остаться. Оба
+случая — best-effort: они логируются, но не подменяют исходную ошибку запроса.
 
 Qwen присылает phase-scoped `status=finished` для `thinking_summary` и других
 не-answer фаз; провайдер не завершает на них весь стрим и продолжает ждать
@@ -645,6 +648,13 @@ ToS запрещают автоматизированный доступ. В э�
   `giga`/`yandex`/`pollinations` — `false`. Даже с `false` GigaChat
   возвращает actionable `env_config`-ошибку. Подробно:
   [verification.md](verification.md).
+- `chat_reuse`: opt-in, по умолчанию `false`. Разрешён только для `native`
+  `deepseek`, `qwen` и `glm`; для `arena`, `giga`, Yandex и обычных
+  HTTP-провайдеров значение `true` — ошибка конфигурации. Один upstream-чат
+  закрепляется за парой `(provider, conversation_key)`; lease диалога,
+  assistant echo и условия нового чата описаны в
+  [Sticky chat](#sticky-chat). Перед включением прогоните probe на своём
+  аккаунте: реальные upstream-аккаунты в тестах не проверяются.
 - `auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Api-Key <key>`) или
   `none`.
 - `auto_enable`: `true` только у Yandex; при старте включает провайдера, если
@@ -693,6 +703,169 @@ health/discovery передают собственный per-request тайма�
 Клиентский `Authorization`/`X-API-Key` **никогда** не пересылается провайдеру.
 Веб-адаптеры сами читают токены из `secrets/tokens.json`; GigaChat берёт
 OAuth-креденшелы из окружения (`GIGA_*`) и не использует token store.
+
+## Sticky chat
+
+Sticky chat — opt-in: `"chat_reuse": true` у native-провайдера `deepseek`,
+`qwen` или `glm`. По умолчанию `false`. Один upstream-чат закрепляется за парой
+`(provider, conversation_key)` и переиспользуется только после успешного хода;
+без флага, без ключа или без assistant echo переиспользования нет: запрос
+уходит с полной историей в `messages`.
+
+### Ключ диалога
+
+Conversation key вычисляется перед запросом к провайдеру:
+
+- явный `X-FreeProxy-Session` или `x-agent-session` приоритетен. Значение
+  очищается до ASCII `[A-Za-z0-9._:-]`, обрезается до 128 символов и хэшируется
+  вместе с identity клиента, поэтому одинаковый заголовок у двух клиентов не
+  смешивает их диалоги. Эти заголовки, а также внутренние
+  `X-FreeProxy-Chat-Key` и `X-FreeProxy-Request-ID`, зарезервированы: задать их
+  через `extra_headers` провайдера нельзя — шлюз выставляет их сам;
+- без заголовка ключ — SHA-256 от identity клиента и первого user-сообщения,
+  **без** запрошенной модели/алиаса. Смена алиаса сохраняет чат, только если
+  новый алиас ведёт к той же upstream-модели; смена модели (`model`, в том числе
+  другой алиас с другой моделью) — новый чат с полным prompt;
+- если первое user-сообщение короче 8 символов после `strip()`, ключ пуст:
+  запрос остаётся stateless, lease не берётся, `X-FreeProxy-Chat-Key` не
+  отправляется. Короткие «hi»/«ok» не являются стабильным якорем;
+- anonymous-клиенты (`FP_ALLOW_ANONYMOUS=true`, без API key, identity по IP)
+  sticky chat не используют: за NAT/proxy один IP может обслуживать разных
+  людей, и общий upstream-чат смешал бы их контекст.
+
+Для агентов рекомендуется передавать стабильный `X-Agent-Session` на весь
+диалог: fallback по первому сообщению зависит от того, что клиент каждый раз
+присылает ту же историю.
+
+### Assistant echo
+
+Клиент обязан вернуть в следующем запросе assistant-ответ предыдущего хода
+(`role: "assistant"`, `content` и/или `tool_calls`). При commit шлюз сохраняет
+salted `reply_hash`; при plan он требует, чтобы сообщение сразу после уже
+покрытой истории совпадало с этим hash. Без echo (клиент прислал только новое
+user-сообщение) или при несовпадении шлюз начинает новый чат и отправляет
+полный prompt. Это защищает от смешивания диалогов, у которых совпал первый
+якорь.
+
+`reasoning_content`, `refusal` и прочие волатильные поля в hash не входят;
+`None` content эквивалентен `""`; аргументы `tool_calls` канонизируются, поэтому
+порядок ключей JSON не важен. Записи старого формата без `reply_hash` не
+переиспользуются.
+
+### Провайдеры
+
+- **DeepSeek.** Первый ход создаёт `chat_session_id`, продолжение отправляет
+  `chat_session_id` + `parent_message_id` (id ответа upstream) и delta-prompt.
+  Перед включением обязательно прогнать probe и получить `reuse_ok=true` и
+  `context_ok=true`; реальный аккаунт в CI не проверяется.
+- **Qwen.** Продолжение использует `chat_id` + `parent_id` из
+  `response.created.response_id` и delta-prompt. Включать только после probe с
+  `reuse_ok=true` и `context_ok=true`: upstream `t2t` может принять chat, не
+  подмешивая историю в контекст модели. Production отправляет delta, поэтому
+  подтверждением считается `strategy=delta`; `strategy=full` означает, что
+  контекст держится только при полной истории, и delta-путь не проверен.
+- **GLM.** Продолжение использует `chat_id` и браузерные поля `id`,
+  `current_user_message_id`, `current_user_message_parent_id` (предыдущий `id`,
+  не `parser.message_id`). Включать только если extended-вариант probe
+  (`strategy=extended`) дал `reuse_ok=true` и `context_ok=true`; `minimal` —
+  дифференциальная проверка, production-путь она не подтверждает. Без
+  `FP_GLM_CAPTCHA_SOLVER=1` GLM остаётся fail-closed, captcha не обходится.
+
+### Жизненный цикл
+
+- `plan` перед запросом выбирает delta только при совпадении провайдера,
+  `auth_epoch`, модели, fingerprint `tools`, покрытой истории и assistant echo.
+  Иначе отправляется полный prompt и создаётся новый upstream-чат.
+- После успешного терминального кадра native-провайдер делает `commit`:
+  сохраняет `chat_id`, id продолжения, покрытую историю и `reply_hash`.
+  Streaming-ход коммитится **до** `[DONE]`, чтобы закрытие ответа не отменило
+  commit.
+- Ошибка, обрыв, отмена, `stream_incomplete` (clean EOF без терминального
+  кадра; для non-streaming native-провайдер отвечает `502 stream_incomplete`
+  вместо OpenAI JSON), неудачное открытие переиспользуемого чата, ошибка
+  сохранения или отсутствие id продолжения помечают запись `dirty` (best
+  effort). Следующий ход идёт с полным prompt; сама запись и upstream-чат при
+  этом не удаляются.
+- Новый чат также требуется после смены модели, `tools` или
+  system/developer-prompt, при расхождении истории, непустом `dirty` и для
+  legacy-записи без `reply_hash`. `auth_epoch` меняет только реальный
+  `freeproxy-auth login`; ручной `freeproxy-verify` epoch не меняет.
+
+### Хранилище и lease
+
+Записи лежат в `secrets/chat_sessions.json` (или `FP_CHAT_SESSIONS_FILE`) и
+пишутся атомарно с правами `0600` через тот же механизм advisory
+cross-process lock, что и token store. Проверяется эффективный путь хранилища —
+явный `FP_CHAT_SESSIONS_FILE` или выведенный `chat_sessions.json` рядом с token
+store: он не может совпадать с token store, `.env`, реестром провайдеров или
+`FP_GLM_TOKENS_DB`, иначе шлюз отказывает на старте, чтобы не перезаписать
+credentials. Сравнение регистронезависимое (для существующих файлов — по inode,
+для отсутствующих — casefold), поэтому на case-sensitive FS пути, отличающиеся
+только регистром, тоже отклоняются. В файле хранятся
+upstream chat/message id, метаданные записи и salted-хэши истории и ответа;
+prompt'ы и тексты ответов не сохраняются. Файл больше 8 MiB при чтении игнорируется (стартует пустым),
+число записей ограничено `FP_CHAT_SESSION_MAX_ENTRIES`, самые старые
+вытесняются, активные lease не трогаются. Без `chat_reuse` файл не создаётся;
+первая запись появляется только после успешного commit. Замена записи,
+eviction и reset **не удаляют** старые upstream-чаты — чистите их вручную или
+средствами провайдера.
+
+Шлюз берёт lease диалога до провайдерского слота и держит его на весь target:
+включая retry и streaming (до disconnect); в `hybrid`-режиме — также на время
+HITL-ожидания. Если диалог занят и в алиасе есть следующий target, запрос уходит
+на него; если занят последний — клиент получает `429 chat_busy` с `Retry-After`
+не больше 30 секунд. Busy не считается ошибкой upstream и не влияет на
+health/breaker/метрики провайдера.
+
+### Изоляция и общий store
+
+Sticky chat не является границей изоляции тенантов:
+
+- один API key — один trust domain: conversation key включает identity клиента
+  (хэш ключа), поэтому все агенты с одним ключом делят namespace диалогов;
+- для shared-key/multi-agent развёртываний передавайте уникальный
+  `X-Agent-Session` на агента и диалог. Fallback по первому сообщению — это
+  удобство, не изоляция: он не различает агентов с одинаковым началом истории;
+- `chat_sessions.json` — общий LRU на процесс: множество уникальных сессий
+  одного клиента может вытеснить записи других. При eviction/replace/reset
+  старые upstream-чаты не удаляются;
+- для изоляции используйте отдельный API key на агента или loopback/
+  single-user сценарий;
+- `freeproxy-auth clear` удаляет credentials, но не `chat_sessions.json`. Для
+  полного сброса остановите шлюз и удалите файл вручную (`secrets/`, `0600`,
+  либо `FP_CHAT_SESSIONS_FILE`).
+
+### Probe
+
+```bash
+uv run python scripts/probe_chat_reuse.py --provider all
+uv run python scripts/probe_chat_reuse.py --provider deepseek --confirm --cleanup
+```
+
+Скрипт без `--confirm` ничего не отправляет. С `--confirm` он тратит реальную
+квоту upstream, делает два хода («ALPHA» → «какое слово?») и печатает JSON
+только с `provider`, `reuse_ok`, `context_ok`, `strategy`, `fields_required`,
+`error_code`, `notes`; промпты, токены, cookies, chat ID и ответы не выводятся,
+а `notes` содержит только факты (например, `create_calls=2`). `reuse_ok`
+означает, что провайдер действительно продолжил тот же чат, и проверяется по
+фактическому апстриму, а не по аргументам probe: у DeepSeek за оба хода должно
+быть ровно одно `POST /api/v0/chat_session/create` и одинаковый
+`chat_session_id` в телах completion; у Qwen и GLM второй ход должен вернуть тот
+же непустой `chat_id`. Пустой `chat_id` даёт `reuse_ok=false`, ошибка до второго
+хода — `null`. `context_ok` означает, что модель вспомнила `ALPHA` на втором
+ходе, то есть история действительно попала в контекст.
+
+`strategy` показывает, какой вариант продолжения проверялся: `delta` (у
+DeepSeek — единственный; у Qwen — контекст сохранился на delta-prompt), `full`
+(Qwen повторил полную историю в том же чате), `minimal`/`extended` (GLM
+проверил минимальное тело и production-вариант с браузерными полями), `none` —
+контекст не сохранился.
+`--cleanup` удаляет тестовые чаты best-effort, не маскируя результат probe.
+Captcha/WAF/auth не обходятся: при таком сигнале probe возвращает
+`verification_required` или `captcha_failed`. Для Qwen остановите шлюз перед
+probe: persistent Chrome-профиль может быть занят запущенным gateway. GLM без
+`FP_GLM_CAPTCHA_SOLVER=1` не решает captcha; это operator opt-in, а не
+поддерживаемый default.
 
 ## Добавить свой OpenAI-совместимый провайдер
 
@@ -746,3 +919,6 @@ cookies `arena-auth-prod-v1` или числовым чанкам `arena-auth-pr
 `.1`, ...; GigaChat — по наличию `GIGA_*` креденшелов, Yandex — по
 `GET /models` с `Api-Key` и project-заголовками, а остальные внешние — по
 health URL. Ключи и токены не печатаются.
+
+Sticky-chat probe не входит в pytest/CI и не должен запускаться без явного
+`--confirm`: команды и условия включения — в [Sticky chat](#sticky-chat).

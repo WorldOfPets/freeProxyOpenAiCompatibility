@@ -156,17 +156,71 @@ X-FreeProxy-Provider: qwen
 провайдера — `404 model_not_found`. Если модель уже namespaced
 (`glm/...`) и заголовок указывает другого провайдера — `400`.
 
-### Сессия
+### Сессия и sticky chat
 
-Шлюз по-прежнему вычисляет стабильный `x-agent-session` для совместимости:
+Шлюз принимает `X-FreeProxy-Session` или `x-agent-session`. Явное значение
+приоритетно, очищается до ASCII `[A-Za-z0-9._:-]`, обрезается до 128 символов и
+хэшируется вместе с identity клиента; одинаковый заголовок у двух клиентов не
+смешивает их сессии. Без заголовка шлюз по-прежнему вычисляет стабильный
+`fp-<hash>` из клиента, запрошенной модели и первого user-сообщения.
 
-- явный `X-FreeProxy-Session` или `x-agent-session` клиента имеет приоритет, но
-  хэшируется вместе с identity клиента;
-- иначе стабильный `fp-<hash>` строится из клиента, запрошенной модели и первого
-  сообщения пользователя.
+По умолчанию native-провайдеры stateless: создают upstream-сессию на каждый
+запрос, заголовок не пересылают upstream, а история идёт в `messages`.
 
-Нативные провайдеры создают stateless-сессию на каждый запрос и этот заголовок
-игнорируют; история передаётся через `messages`.
+При `"chat_reuse": true` у native-провайдера (`deepseek`, `qwen`, `glm`) шлюз
+дополнительно выводит conversation key и закрепляет за ним один upstream-чат:
+
+- явный `X-FreeProxy-Session`/`x-agent-session` приоритетен; иначе ключ —
+  SHA-256 от identity клиента и первого user-сообщения, **без** модели/алиаса.
+  Смена алиаса сохраняет чат, только если новый алиас ведёт к той же
+  upstream-модели; смена модели (`model`, в том числе другой алиас с другой
+  моделью) требует новый чат с полным prompt;
+- первое user-сообщение короче 8 символов без явного заголовка делает запрос
+  stateless (sticky не включается);
+- anonymous-клиенты (`FP_ALLOW_ANONYMOUS=true`, без API key, identity по IP)
+  sticky chat не используют: за NAT/proxy один IP может обслуживать разных
+  людей. Для них `X-FreeProxy-Chat-Key` не отправляется;
+- клиент обязан вернуть assistant-ответ предыдущего хода. Шлюз сверяет
+  salted `reply_hash`; без echo или при несовпадении начинает новый чат с полным
+  prompt. Это защита от смешивания диалогов с одинаковым первым сообщением.
+
+Один диалог сериализуется lease на весь target, включая retry и streaming. Если
+диалог занят и в алиасе есть следующий target, запрос уходит на него; если
+занят последний — клиент получает `429 chat_busy` с `Retry-After` не больше
+30 секунд. Busy не считается ошибкой upstream и не влияет на
+health/breaker/метрики. Внутренний `X-FreeProxy-Chat-Key` живёт только между
+шлюзом и native-приложением и никогда не форвардится upstream или клиенту.
+
+Sticky chat не изолирует тенантов: один API key — один trust domain, все агенты
+с ним делят namespace диалогов. Для shared-key/multi-agent передавайте
+уникальный `X-Agent-Session` на агента и диалог; fallback по первому сообщению —
+удобство, не изоляция. `chat_sessions.json` — общий LRU на процесс, уникальные
+сессии одного клиента могут вытеснить записи других; старые upstream-чаты при
+eviction/replace/reset не удаляются. Для изоляции используйте отдельный API key
+на агента или loopback/single-user; `freeproxy-auth clear` store не удаляет
+(`secrets/`, `0600`, вручную).
+
+У DeepSeek, Qwen и GLM флаг меняет жизненный цикл upstream-чата: первый ход
+создаёт chat и отправляет полный prompt, следующий — продолжает его
+delta-prompt'ом с `parent_message_id` (Qwen: `parent_id` из
+`response.created.response_id`; GLM: браузерные `id`/`current_user_message_id` и
+предыдущий `id` в `current_user_message_parent_id`). Успешный streaming-ход
+коммитится до `[DONE]`, а ошибка/обрыв/отмена/`stream_incomplete` помечают
+запись dirty. Non-streaming-запрос с clean EOF без терминального кадра не
+возвращает OpenAI JSON: native-провайдер отвечает `502` с кодом
+`stream_incomplete`, а ход не коммитится. Смена auth epoch (только новый
+`freeproxy-auth login`; ручная `freeproxy-verify` epoch не меняет),
+dirty/оборванный ход, смена модели, `tools` или system/developer-prompt, а
+также расхождение истории снова требуют полного prompt'а и нового чата.
+
+Перед включением `chat_reuse` прогоните
+[probe](providers.md#sticky-chat) на своём аккаунте. Для DeepSeek и Qwen нужны
+`reuse_ok=true` и `context_ok=true`; для Qwen production-путь подтверждает
+`strategy=delta`, потому что upstream `t2t` может принять chat, не подмешивая
+историю. Для GLM нужен extended-вариант (`strategy=extended`) с
+`reuse_ok=true` и `context_ok=true`; без `FP_GLM_CAPTCHA_SOLVER=1` GLM остаётся
+fail-closed и captcha не обходит. По умолчанию (`chat_reuse: false`) поведение
+всех провайдеров прежнее.
 
 ### Заголовки ответа
 
@@ -557,6 +611,7 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 413 | `payload_too_large` | тело больше `FP_MAX_BODY_BYTES` |
 | 422 | `validation_error` | ошибка FastAPI-валидации служебных endpoint'ов |
 | 429 | `rate_limit_exceeded` | клиентский/провайдерский лимит |
+| 429 | `chat_busy` | диалог `(provider, conversation_key)` занят другим запросом; `Retry-After` до 30 с, busy не считается ошибкой upstream |
 | 502 | `upstream_error` | upstream вернул не-JSON/сломанный ответ |
 | 503 | `verification_required` | нужна ручная captcha/WAF/auth-проверка (`code`: `captcha_required`, `waf_challenge`, `auth_required`) |
 | 503 | `provider_unavailable` | все кандидаты недоступны/в cooldown |

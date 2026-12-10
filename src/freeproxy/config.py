@@ -44,6 +44,14 @@ from .errors import ConfigurationError
 logger = logging.getLogger("freeproxy.config")
 
 DEFAULT_AUTH_STORE_PATH = Path("secrets/tokens.json")
+# Fixed config/credential paths that must never be reused as the sticky-chat
+# store: the gateway rewrites that file, so a collision could corrupt or expose
+# credentials and the provider registry.
+_RESERVED_CHAT_SESSIONS_PATHS: tuple[Path, ...] = (
+    Path(".env"),
+    Path("config/providers.json"),
+    Path("config/providers.local.json"),
+)
 DEFAULT_GIGA_SCOPE = "GIGACHAT_API_PERS"
 DEFAULT_GIGA_MODEL = "GigaChat-3-Ultra"
 DEFAULT_GIGA_BASE_URL = "https://api.giga.chat/v1"
@@ -114,10 +122,17 @@ _RESERVED_HEADERS = {
     "x-api-key",
     "transfer-encoding",
     "connection",
+    # Gateway-internal correlation and sticky-chat headers. An operator-provided
+    # ``extra_headers`` value must never impersonate them on an upstream request.
+    "x-freeproxy-chat-key",
+    "x-freeproxy-request-id",
+    "x-freeproxy-session",
+    "x-agent-session",
 }
 # Shared with the UI router: a provider id from a URL path is validated against
 # this exact pattern before it can reach a runtime lookup or an audit field.
 PROVIDER_ID_PATTERN = r"^[a-z][a-z0-9_-]{1,31}$"
+_STICKY_CHAT_NATIVE = frozenset({"deepseek", "qwen", "glm"})
 _ALIAS_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:/@+#-]{1,200}$")
 _FOLDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -249,6 +264,11 @@ class ProviderConfig(BaseModel):
         exclude=True,
     )
     session_header: bool = False
+    # Opt-in sticky upstream chat: one native chat per (provider,
+    # conversation_key) is continued across requests instead of being created
+    # and deleted per request. Only the native deepseek/qwen/glm transports can
+    # continue a chat; the default keeps the stateless behaviour.
+    chat_reuse: bool = False
     supports_tools: bool = True
     inject_max_tokens: bool = True
     auth_required: bool = True
@@ -497,6 +517,16 @@ class ProviderConfig(BaseModel):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _validate_chat_reuse(self) -> ProviderConfig:
+        if self.chat_reuse and self.native not in _STICKY_CHAT_NATIVE:
+            raise ValueError(
+                f"provider '{self.id}': chat_reuse is only supported for native "
+                "deepseek, qwen and glm providers; Arena, GigaChat and Yandex "
+                "cannot continue a web chat"
+            )
+        return self
+
     @property
     def route_prefix(self) -> str:
         return self.prefix or self.id
@@ -624,6 +654,24 @@ def _dotenv_source_values(source: PydanticBaseSettingsSource) -> dict[str, str]:
     return values
 
 
+def _paths_collide(first: Path, second: Path) -> bool:
+    """True when two configured paths may name the same file.
+
+    Existing paths are compared by inode, which follows symlinks and resolves
+    a case-only difference on a case-insensitive filesystem (macOS APFS).
+    Missing paths fall back to a conservative case-insensitive string compare,
+    because ``Path.resolve`` preserves case. Rejecting paths that differ only
+    by case on a case-sensitive filesystem is safe for a store the gateway
+    rewrites.
+    """
+    first_resolved = first.expanduser().resolve()
+    second_resolved = second.expanduser().resolve()
+    try:
+        return os.path.samefile(first_resolved, second_resolved)
+    except OSError:
+        return str(first_resolved).casefold() == str(second_resolved).casefold()
+
+
 class _BlankGigaFilterSource(PydanticBaseSettingsSource):
     """Hide blank GigaChat values from the dotenv source.
 
@@ -716,6 +764,11 @@ class Settings(BaseSettings):
         default=DEFAULT_AUTH_STORE_PATH,
         validation_alias=AliasChoices(*AUTH_STORE_ENV_NAMES),
     )
+    # Optional sticky-chat store override. Unset means
+    # ``auth_store_path.parent / "chat_sessions.json"``.
+    chat_sessions_file: Path | None = None
+    chat_lock_timeout_seconds: float = Field(default=60.0, gt=0, le=600)
+    chat_session_max_entries: int = Field(default=256, ge=1, le=10_000)
     qwen_headless: bool = True
     arena_headless: bool = True
     aliyun_captcha_access_key: SecretStr = SecretStr("")
@@ -856,6 +909,16 @@ class Settings(BaseSettings):
         # Pydantic turns "" into a relative Path object (`.`) rather than
         # failing, which would silently point the solver at the CWD. Treat
         # unset/blank values as "not configured" instead.
+        if isinstance(value, str):
+            stripped = value.strip()
+            return Path(stripped) if stripped else None
+        return value
+
+    @field_validator("chat_sessions_file", mode="before")
+    @classmethod
+    def _blank_chat_sessions_file(cls, value: object) -> object:
+        # A blank FP_CHAT_SESSIONS_FILE means "derive it from auth_store_path",
+        # never ``Path('.')``.
         if isinstance(value, str):
             stripped = value.strip()
             return Path(stripped) if stripped else None
@@ -1083,6 +1146,43 @@ class Settings(BaseSettings):
                 "FP_VERIFICATION_HOLD_SECONDS must be less than FP_VERIFICATION_TTL_SECONDS"
             )
         return self
+
+    @model_validator(mode="after")
+    def _validate_chat_sessions_file(self) -> Settings:
+        """Refuse an effective sticky-chat store that overwrites credentials.
+
+        ``chat_sessions_path`` may be an explicit ``FP_CHAT_SESSIONS_FILE`` or
+        derived from ``auth_store_path``; both are checked, so a token store
+        named ``chat_sessions.json`` cannot be overwritten on commit. Existing
+        paths are compared by inode and missing paths case-insensitively,
+        because macOS APFS is case-insensitive while ``Path.resolve`` preserves
+        case.
+        """
+        candidates: list[Path] = [
+            self.auth_store_path,
+            self.providers_file,
+            *_RESERVED_CHAT_SESSIONS_PATHS,
+        ]
+        if self.glm_tokens_db is not None:
+            candidates.append(self.glm_tokens_db)
+        target = self.chat_sessions_path
+        if any(_paths_collide(target, candidate) for candidate in candidates):
+            # Never echo the path itself: it may be an operator's private location.
+            raise ValueError(
+                "effective chat_sessions_path (FP_CHAT_SESSIONS_FILE or the "
+                "derived default) must not point at or collide with auth_store_path, "
+                "providers_file, .env, the provider registry (config/providers.json "
+                "or config/providers.local.json) or glm_tokens_db; choose a "
+                "separate path"
+            )
+        return self
+
+    @property
+    def chat_sessions_path(self) -> Path:
+        """Sticky-chat store path, next to the token store by default."""
+        if self.chat_sessions_file is not None:
+            return self.chat_sessions_file
+        return self.auth_store_path.parent / "chat_sessions.json"
 
     @property
     def api_key_list(self) -> list[str]:

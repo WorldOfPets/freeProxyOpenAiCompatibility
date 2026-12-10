@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -85,6 +86,11 @@ def _cross_process_lock(path: Path) -> Iterator[None]:
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
         handle.close()
+
+
+# The same advisory lock protects the token store and the chat session store.
+# Exposing it under a public name keeps both writers on one implementation.
+cross_process_lock = _cross_process_lock
 
 
 def has_arena_cookie_list(cookies: Any) -> bool:
@@ -192,7 +198,21 @@ class TokenStore:
         value = self.load()["providers"].get(provider)
         return value if isinstance(value, dict) else None
 
-    def upsert(self, provider: str, values: dict[str, Any]) -> dict[str, Any]:
+    def upsert(
+        self,
+        provider: str,
+        values: dict[str, Any],
+        *,
+        rotate_auth_epoch: bool = True,
+    ) -> dict[str, Any]:
+        """Merge provider credentials into the store.
+
+        ``rotate_auth_epoch=True`` is the login/refresh path: every call starts
+        a new auth epoch so sticky upstream chats bound to the previous
+        credentials are abandoned. Manual verification (``freeproxy-verify``)
+        passes ``False`` so solving a captcha/WAF keeps the epoch, and a legacy
+        store without an epoch stays without one.
+        """
         if provider not in _PROVIDERS:
             raise AuthStoreError(f"Unknown provider: {provider}")
         with _cross_process_lock(self.path):
@@ -200,6 +220,11 @@ class TokenStore:
             provider_data = dict(data["providers"].get(provider) or {})
             provider_data.update(values)
             provider_data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if rotate_auth_epoch:
+                # Every login/credential refresh starts a new auth epoch so
+                # sticky upstream chats bound to the previous credentials are
+                # abandoned.
+                provider_data["auth_epoch"] = uuid.uuid4().hex
             token = str(provider_data.get("token") or "")
             if token:
                 expiry = decode_jwt_expiry(token)

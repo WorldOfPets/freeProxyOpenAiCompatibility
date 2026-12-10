@@ -41,6 +41,11 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
 - Проброс `tools`, `tool_calls` и reasoning-полей без потери структуры.
   Vision-части пока не загружаются нативными провайдерами и заменяются на
   `[image]` (см. `docs/native-port.md`).
+- Opt-in sticky chat (`"chat_reuse": true` у native DeepSeek/Qwen/GLM): один
+  upstream-чат на диалог, lease на весь ход (включая streaming) и
+  `429 chat_busy` при конфликте; клиент обязан вернуть assistant-ответ
+  предыдущего хода. По умолчанию выключен, перед включением нужен реальный
+  probe: [docs/providers.md#sticky-chat](docs/providers.md#sticky-chat).
 - Единый `GET /v1/models` с пространствами имён `glm/...`, `qwen/...`,
   `deepseek/...`, `giga/...`, `yandex/...`, `arena/...`.
 - Алиасы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между

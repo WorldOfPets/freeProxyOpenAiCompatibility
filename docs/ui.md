@@ -185,6 +185,13 @@ UI вызывает `POST /ui/api/gateway-pause` с JSON `{"paused": true|false}
 при ошибке он возвращается в прежнее положение и показывает inline-ошибку и
 toast.
 
+### Sticky chat
+
+Если хотя бы у одного native-провайдера включён `chat_reuse`, статус-строка
+dashboard показывает sticky-chat записи (`entries / max_entries`) и число
+активных lease'ов. Без `chat_reuse` выводится «выключен»; список записей,
+conversation key, upstream chat ID, salt и путь хранилища в UI не попадают.
+
 ## Оформление и темы
 
 Интерфейс построен как «линованный регистр»: значения живут в строках с

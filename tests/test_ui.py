@@ -8,6 +8,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -22,7 +23,7 @@ from freeproxy.config import ProxyConfig
 from freeproxy.logging import LogBuffer, LogBufferHandler, TextFormatter
 from freeproxy.main import create_app
 from freeproxy.services import admin_ops
-from freeproxy.ui import rendering
+from freeproxy.ui import payloads, rendering
 from freeproxy.ui.router import _safe_provider_id
 from freeproxy.ui.security import CSP_POLICY, UISessionCapacityError, UISessionStore
 
@@ -51,6 +52,30 @@ def _session_from_set_cookie(value: str) -> str:
     match = re.search(rf"{SESSION_COOKIE}=([^;]+)", value)
     assert match is not None
     return match.group(1)
+
+
+class _FakeChatSessions:
+    """Minimal ChatSessionRegistry stand-in for read-only dashboard tests."""
+
+    def __init__(self, **stats: Any) -> None:
+        # Sensitive store internals: the overview must drop every one of them.
+        self._stats = {
+            "path": "/tmp/chat_sessions.json",
+            "chat_id": "upstream-chat-sentinel",
+            "conversation_key": "fp-conversation-sentinel",
+            "covered_hash": "covered-hash-sentinel",
+            "salt": "salt-sentinel",
+            **stats,
+        }
+
+    async def load(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    async def stats(self) -> dict[str, Any]:
+        return dict(self._stats)
 
 
 async def _login(client: httpx.AsyncClient, admin_key: str = ADMIN_KEY) -> str:
@@ -984,6 +1009,85 @@ def test_dashboard_ships_gateway_pause_hooks() -> None:
     assert "Пауза шлюза" in dashboard
     assert "Клиентские API" in dashboard
     assert "/readyz" in dashboard
+
+
+@pytest.mark.asyncio
+async def test_chat_sessions_summary_defaults_without_registry() -> None:
+    summary = await payloads._chat_sessions_summary(SimpleNamespace(runtimes={}))  # noqa: SLF001
+
+    assert summary == {
+        "enabled_providers": [],
+        "entries": 0,
+        "active_leases": 0,
+        "max_entries": 0,
+        "loaded": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_overview_reports_sticky_chat_counts_without_identifiers() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    registry = _FakeChatSessions(entries=3, active_leases=1, max_entries=256, loaded=True)
+    async with gateway(
+        make_settings(admin_api_key=""), make_config(), handler, chat_sessions=registry
+    ) as (app, client):
+        glm = app.state.runtimes["glm"]
+        glm.config = glm.config.model_copy(update={"chat_reuse": True})
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/overview")
+
+    assert response.status_code == 200
+    assert response.json()["chat_sessions"] == {
+        "enabled_providers": ["glm"],
+        "entries": 3,
+        "active_leases": 1,
+        "max_entries": 256,
+        "loaded": True,
+    }
+    for sentinel in (
+        "/tmp/chat_sessions.json",
+        "upstream-chat-sentinel",
+        "fp-conversation-sentinel",
+        "covered-hash-sentinel",
+        "salt-sentinel",
+    ):
+        assert sentinel not in response.text
+
+
+@pytest.mark.asyncio
+async def test_dashboard_sticky_chat_is_disabled_without_chat_reuse() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+
+    assert page.status_code == 200
+    assert "Sticky chat" in page.text
+    assert "<dd>выключен</dd>" in page.text
+
+
+@pytest.mark.asyncio
+async def test_dashboard_sticky_chat_renders_entries_and_active_leases() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    registry = _FakeChatSessions(entries=4, active_leases=2, max_entries=64, loaded=True)
+    async with gateway(
+        make_settings(admin_api_key=""), make_config(), handler, chat_sessions=registry
+    ) as (app, client):
+        qwen = app.state.runtimes["qwen"]
+        qwen.config = qwen.config.model_copy(update={"chat_reuse": True})
+        page = await client.get("/ui")
+
+    assert page.status_code == 200
+    assert "Sticky chat" in page.text
+    visible = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", page.text))
+    assert "4 / 64" in visible
+    assert "2 активн." in visible
+    assert "<dd>выключен</dd>" not in page.text
 
 
 def test_theme_bootstrap_precedes_stylesheet_and_css_supports_explicit_themes() -> None:

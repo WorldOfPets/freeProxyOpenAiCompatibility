@@ -34,6 +34,9 @@
 | `FP_DEMO_PROVIDER` | `false` | включает демо-провайдера Pollinations (без ключа; локальный лимит 60/мин, 1000/день) |
 | `FP_DEMO_ONLY` | `false` | отключает всех не-демо провайдеров; требует включённого демо-провайдера (демо-лаунчеры ставят `1`) |
 | `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище захваченных токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
+| `FP_CHAT_SESSIONS_FILE` | рядом с token store | JSON-хранилище sticky-chat записей (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); пишется атомарно с `0600` под cross-process lock, файл больше 8 MiB игнорируется; пустое значение означает путь по умолчанию, сам файл появляется только после первого commit; проверяется эффективный путь — явный или выведенный из `FP_AUTH_STORE_PATH` — и сравнение регистронезависимое: он не может совпадать с token store, `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json` или `FP_GLM_TOKENS_DB` |
+| `FP_CHAT_LOCK_TIMEOUT_SECONDS` | `60` | сколько ждать lease диалога `(provider, conversation_key)`; при занятом последнем target — `429 chat_busy` с `Retry-After` не больше 30 с, при следующем target busy уходит в fallback |
+| `FP_CHAT_SESSION_MAX_ENTRIES` | `256` | максимум sticky-chat записей; самые старые вытесняются, активные lease не трогаются, upstream-чаты при вытеснении не удаляются |
 | `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
 | `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
 | `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |

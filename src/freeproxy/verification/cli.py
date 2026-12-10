@@ -347,6 +347,7 @@ async def _capture_after_confirmation(
         paths,
         confirm=None if yes else confirm,
         headless=False,
+        rotate_auth_epoch=False,
     )
 
 
