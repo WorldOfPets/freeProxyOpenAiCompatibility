@@ -114,6 +114,7 @@ async def test_login_page_hints_how_to_open_localhost_without_admin_key() -> Non
         page = await client.get("/ui")
 
         assert page.status_code == 200
+        assert 'class="page page--login"' in page.text
         assert 'action="/ui/login"' in page.text
         assert "Ключ администратора" in page.text
         assert "FP_ADMIN_API_KEY" in page.text
