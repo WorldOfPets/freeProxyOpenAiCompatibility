@@ -278,6 +278,7 @@ def cli(argv: Sequence[str] | None = None) -> None:
     ``--help``/``--version`` exit inside argparse before the checkout lookup,
     config install or child process can run.
     """
+    make_output_robust()
     build_parser().parse_args(argv)
     raise SystemExit(_run())
 

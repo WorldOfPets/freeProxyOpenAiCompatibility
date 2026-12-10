@@ -36,12 +36,8 @@ def test_registry_matches_pyproject_scripts() -> None:
         module, _, entry = scripts[command.name].partition(":")
         expected_entry = "cli" if command.name in {"freeproxy", "freeproxy-demo"} else "main"
         assert entry == expected_entry
-        if command.name == "freeproxy":
-            # The server entry point is described, never imported by the registry.
-            assert command.module is None
-        else:
-            assert command.module == module
-            assert command.builder == "build_parser"
+        assert command.module == module
+        assert command.builder == "build_parser"
 
 
 def test_main_lists_every_command(capsys: pytest.CaptureFixture[str]) -> None:
@@ -65,8 +61,10 @@ def test_main_describes_server_without_starting_it(capsys: pytest.CaptureFixture
     assert help_module.main(["freeproxy"]) == 0
     captured = capsys.readouterr()
 
-    assert "uv run freeproxy" in captured.out
-    assert COMMANDS_BY_NAME["freeproxy"].summary in captured.out
+    assert "usage: freeproxy" in captured.out
+    assert "--host" in captured.out
+    assert "--port" in captured.out
+    assert "--version" in captured.out
     assert captured.err == ""
 
 
@@ -165,4 +163,4 @@ def test_parsers_are_publicly_constructible(command: Command) -> None:
     module = importlib.import_module(command.module)
     parser = getattr(module, command.builder)()
     assert isinstance(parser, argparse.ArgumentParser)
-    assert parser.prog.startswith("freeproxy-")
+    assert parser.prog == "freeproxy" or parser.prog.startswith("freeproxy-")

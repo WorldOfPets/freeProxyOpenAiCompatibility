@@ -175,6 +175,18 @@ def create_app(
     yandex_env: Mapping[str, str] | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
+    # Defense in depth: an already-constructed Settings may have been mutated
+    # (e.g. model_copy) without re-running the model validator. Never trust it
+    # to keep the anonymous/loopback invariant.
+    if (
+        settings.allow_anonymous
+        and not settings.api_key_list
+        and not is_loopback_host(settings.host)
+    ):
+        raise ConfigurationError(
+            "FP_ALLOW_ANONYMOUS=true requires FP_HOST to be a loopback address "
+            "(127.0.0.1, ::1 or localhost). Use FP_API_KEYS for a network-accessible host."
+        )
     proxy_config = proxy_config or load_proxy_config(
         settings.providers_file,
         auth_store=settings.auth_store_path,
@@ -838,10 +850,20 @@ def _validation_error_summary(exc: ValidationError) -> str:
     return ("; ".join(parts) or "invalid settings")[:1500]
 
 
-def _build_settings() -> Settings:
-    """Load ``Settings`` and turn configuration errors into a clean exit."""
+def _build_settings(*, host: str | None = None, port: int | None = None) -> Settings:
+    """Load ``Settings`` and turn configuration errors into a clean exit.
+
+    CLI overrides are passed through ``Settings(**overrides)`` so Pydantic runs
+    its ``model_validator`` again. ``model_copy`` would skip it and let
+    ``--host 0.0.0.0`` bypass the anonymous/loopback guard.
+    """
+    overrides: dict[str, Any] = {}
+    if host is not None:
+        overrides["host"] = host
+    if port is not None:
+        overrides["port"] = port
     try:
-        return Settings()
+        return Settings(**overrides)
     except ValidationError as exc:
         raise SystemExit(f"Configuration error: {_validation_error_summary(exc)}") from None
     except ConfigurationError as exc:
@@ -885,6 +907,8 @@ def _host(value: str) -> str:
     host = value.strip()
     if not host:
         raise argparse.ArgumentTypeError("host must not be empty or whitespace")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        raise argparse.ArgumentTypeError("host must not contain whitespace or control characters")
     return host
 
 
@@ -925,14 +949,7 @@ def cli(argv: Sequence[str] | None = None) -> None:
     """
     make_output_robust()
     args = build_parser().parse_args(argv)
-    settings = _build_settings()
-    overrides: dict[str, Any] = {}
-    if args.host is not None:
-        overrides["host"] = args.host
-    if args.port is not None:
-        overrides["port"] = args.port
-    if overrides:
-        settings = settings.model_copy(update=overrides)
+    settings = _build_settings(host=args.host, port=args.port)
     _serve(settings)
 
 

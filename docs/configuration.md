@@ -90,6 +90,12 @@
    CA-бандла»; пустые `GIGA_VERIFY_SSL`, `GIGA_TIMEOUT_SECONDS` или `GIGA_MODEL`
    это ошибка конфигурации, в которой названо имя переменной.
 
+Для `FP_HOST`/`FP_PORT` CLI важнее env: `freeproxy --host HOST --port PORT`
+переопределяет их только для текущего процесса и ничего не пишет в `.env`.
+`--help`/`--version` завершаются без запуска шлюза, а
+`uv run python -m freeproxy --help` эквивалентен `uv run freeproxy --help`.
+Подробнее: [installation.md](installation.md).
+
 Пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` теперь даёт значение по
 умолчанию `120`, а не ошибку валидации. Ошибкой остаются только нечисловые
 значения и значения вне диапазона.
