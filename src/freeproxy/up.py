@@ -1111,6 +1111,18 @@ def _render_plan(
 
 def _run(args: argparse.Namespace) -> UpResult:
     cwd = paths.working_dir()
+    process_env = dict(os.environ)
+    if args.port is None:
+        # A process-env FP_PORT wins over .env in the child gateway. Validate it
+        # before ensure_env can repair/overwrite/backup the file.
+        try:
+            parse_port(env_value(process_env, "FP_PORT"))
+        except ValueError as exc:
+            raise UpError(
+                str(exc),
+                "Unset or fix FP_PORT in the process environment, or pass "
+                "`--port <port>`; .env was not modified.",
+            ) from None
     env_plan = ensure_env(
         cwd,
         port=args.port,
@@ -1120,7 +1132,6 @@ def _run(args: argparse.Namespace) -> UpResult:
     _print_env(env_plan)
 
     env_file = _read_dotenv(cwd / ".env")
-    process_env = dict(os.environ)
     raw = {**env_file, **process_env}
     try:
         ca_pending = ca_needed(process_env, env_file)

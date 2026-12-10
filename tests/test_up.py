@@ -1436,6 +1436,51 @@ def test_force_env_rejects_invalid_port_before_writing(
     assert "Traceback" not in error
 
 
+@pytest.mark.parametrize("raw_port", ["abc", "0", "70000"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_force_env_rejects_invalid_port_in_process_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raw_port: str,
+    dry_run: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_bytes()
+    monkeypatch.setenv("FP_PORT", raw_port)
+
+    argv = ["--force-env", "--no-opencode"]
+    if dry_run:
+        argv.append("--dry-run")
+    code = up.main(argv)
+
+    assert code == 1
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    error = capsys.readouterr().err
+    assert "FP_PORT" in error
+    assert "process environment" in error
+    assert "Traceback" not in error
+
+
+def test_force_env_port_flag_overrides_invalid_process_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_bytes()
+    monkeypatch.setenv("FP_PORT", "abc")
+
+    code = up.main(["--force-env", "--dry-run", "--no-opencode", "--port", "9090"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert "would-overwrite" in capsys.readouterr().out
+
+
 def test_check_port_only_probes_local_hosts() -> None:
     assert up._check_port("127.0.0.1") is True
     assert up._check_port("[::1]") is True

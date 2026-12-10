@@ -1076,6 +1076,21 @@ def test_detect_installation_reports_placeholder_admin(
     assert "публичная заглушка" in "\n".join(state.summary_lines())
 
 
+def test_detect_installation_reports_invalid_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        recovery, "configured_providers", lambda cwd, raw, env_file=None: ["deepseek"]
+    )
+    monkeypatch.setattr(recovery, "client_choices", lambda: [])
+    state = recovery.detect_installation(
+        tmp_path,
+        {"FP_API_KEYS": "a" * 40, "FP_PORT": "abc"},
+        include_network=False,
+    )
+    assert any("FP_PORT" in issue for issue in state.issues)
+
+
 def test_detect_installation_empty_env_file_keeps_sources_separate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

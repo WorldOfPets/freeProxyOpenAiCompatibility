@@ -213,8 +213,9 @@ Get-NetTCPConnection -LocalPort 8080
 `FP_PORT` содержит `0`, значение больше `65535` или не число. `freeproxy-up` и
 `freeproxy-init` теперь fail-closed: ошибка появляется до записи `.env`, бэкапа
 и запуска, включая `--force-env`. Исправьте `.env`/окружение или передайте
-`--port <1..65535>`. `freeproxy-status` и `freeproxy-down` для read-only/остановки
-могут показать/использовать default `8080`, но шлюз с таким `.env` не стартует.
+`--port <1..65535>`. `freeproxy-status`, `freeproxy-check` (display/probe) и
+`freeproxy-down` (best-effort stop) могут показать/использовать default `8080`,
+но шлюз с таким `.env` не стартует.
 
 ## Токены провайдеров
 
