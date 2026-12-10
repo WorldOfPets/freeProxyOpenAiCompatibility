@@ -2,12 +2,13 @@
 
 ## Почему один процесс
 
-Четыре основных upstream-протокола работают внутри одного FastAPI-сервиса:
+Пять основных upstream-протоколов работают внутри одного FastAPI-сервиса:
 
 - GLM: подпись, legacy Aliyun captcha/device-token pool (opt-in), WAF-ошибки, SSE;
 - Qwen: встроенный Playwright-page для WAF-защищённых запросов, SSE;
 - DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim;
-- GigaChat: OAuth-токен, валидация `2xx` и проброс валидных OpenAI JSON/SSE.
+- GigaChat: OAuth-токен, валидация `2xx` и проброс валидных OpenAI JSON/SSE;
+- YandexGPT: официальный OpenAI HTTP, `Api-Key`, model template, JSON/SSE.
 
 Дополнительно в форке есть экспериментальный браузерный провайдер Arena.ai:
 в общих конфигах он выключен (`enabled: false`) и включается только локальным
@@ -54,12 +55,37 @@ POST /v1/chat/completions   (или /v1/responses)
 
 Сетевой транспорт провайдера может быть `ProxyPoolTransport`
 (`src/freeproxy/egress.py`), если у провайдера включён `egress_proxy` и пул
-`FP_PROXY_*` активен. Через пул идут только запросы, разрешённые режимом
-`off|egress|all`; login, captcha, OAuth и верификация всегда остаются прямыми.
-Qwen и Arena проксируют весь Playwright-контекст, потому что Playwright не
-умеет выбирать прокси на отдельный запрос. При отсутствии здоровых прокси
-транспорт fail closed и не делает direct-fallback. Детали:
-[egress-proxy.md](egress-proxy.md).
+`FP_PROXY_*` активен. Пул принимает HTTP(S) и SOCKS5 (`socks5`/`socks5h`)
+endpoints для HTTP-транспортов. Browser egress шлюза в phase 2 сознательно
+использует только HTTP(S): Playwright умеет SOCKSv5, но browser SOCKS5 не
+реализован (trusted-proxy/cookies policy), поэтому `select(browser_only=True)`
+исключает SOCKS5, а `playwright_proxy` на SOCKS5 явно падает. Через пул идут
+только запросы,
+разрешённые режимом `off|egress|all`; login, captcha, OAuth и верификация
+не используют управляемый пул. `freeproxy-auth` и `freeproxy-verify` —
+отдельные CLI-процессы, которые не видят пул: при самостоятельном запуске
+браузера они передают `--no-proxy-server`, а
+`freeproxy-auth login <provider> --cdp-url` — ручное подключение к внешнему
+Chrome. `egress_browser` применяется только к gateway-браузеру Qwen/Arena.
+Для native Qwen/Arena HTTP- и browser-egress разделены: `egress_proxy`
+управляет HTTP control/catalog, а `egress_browser` — Playwright-контекстом.
+Без `egress_browser` браузер запускается с `--no-proxy-server`, поэтому
+cookies/localStorage не пересекают прокси. Playwright не умеет выбирать прокси
+на отдельный запрос, поэтому при включённом `egress_browser` проксируется весь
+контекст. При отсутствии здоровых прокси транспорт fail closed и не делает
+direct-fallback. Если у провайдера задан `egress_allow_hosts`,
+`ProxyPoolTransport` проверяет `request.url.host` **до** выбора прокси и до
+попытки соединения: запрещённый хост даёт `EgressDestinationDenied`
+(`403 egress_destination_denied`), не меняет health/cooldown прокси и не
+штрафует breaker. Native-провайдеры маппят эту ошибку в свой 403 через
+`native/common.py`, чтобы gateway не принял policy deny за auth/WAF-сигнал.
+`egress_region` добавляет второй фильтр: `ProxyPool.select` получает
+`(provider_id, region)`, оставляет только endpoints с этой меткой и хранит
+sticky per `(provider_id, region, browser_only)`; HTTP-транспорт и Playwright-селектор
+могут выбрать разные endpoints в mixed-пуле, потому что browser исключает
+SOCKS5. Если в регионе нет здорового endpoint'а (или нет HTTP(S) для browser),
+транспорт fail closed без кросс-регионального fallback. Регион — операторская
+метка, не GeoIP. Детали: [egress-proxy.md](egress-proxy.md).
 
 ## Компоненты
 
@@ -68,11 +94,11 @@ Qwen и Arena проксируют весь Playwright-контекст, пот�
 | `config.py` | pydantic-settings, `${ENV}`-подстановка, валидация провайдеров |
 | `api/dependencies.py` | аутентификация, admin-доступ, клиентские лимиты |
 | `rate_limit.py` | sliding window, UTC-квоты, композитный клиентский лимитер |
-| `services/routing.py` | alias'ы, namespace'ы, bare-модели, список моделей |
+| `services/routing.py` | алиасы, namespace'ы, bare-модели, список моделей |
 | `services/proxy.py` | валидация, retry/fallback, SSE, слоты, ошибки |
 | `providers/base.py` | breaker, RPM/квота/concurrency, health, discovery |
 | `providers/http.py` | auth-заголовки, `/models`, `/health`, URL'ы |
-| `egress.py` | opt-in пул HTTP(S)-прокси: health-check, sticky, cooldown, fail closed |
+| `egress.py` | opt-in пул HTTP(S)/SOCKS5-прокси для HTTP: health-check, sticky, region/scheme-фильтр, cooldown, fail closed |
 | `native/transport.py` | `StreamingASGITransport`: ответ на `http.response.start`, потоковая передача тела с back-pressure |
 | `native/deepseek.py` | DeepSeek: сессия, completion, SSE, tools, OpenAI JSON/SSE |
 | `native/pow.py` | DeepSeek PoW: WASM через `wasmtime`, `X-DS-PoW-Response` |
@@ -205,9 +231,9 @@ JSON: используются `${ENV_VAR}` / `${ENV_VAR:-default}`. При от
 - Discovery в фоне дергает `/models` (TTL — `FP_MODEL_DISCOVERY_TTL_SECONDS`);
   после успешного ответа `/v1/models` показывает только найденные модели.
   Статические `models` остаются fallback'ом, пока discovery ни разу не удался.
-- Для маршрутизации и валидации alias'ов `known_models` — объединение
+- Для маршрутизации и валидации алиасов `known_models` — объединение
   статических и найденных ID.
-- `/v1/models` показывает alias'ы и namespaced ID. Bare-модели принимаются, но
+- `/v1/models` показывает алиасы и namespaced ID. Bare-модели принимаются, но
   не перечисляются, чтобы не было коллизий.
 - `FP_STRICT_MODELS=true` запрещает неизвестные bare-модели (полезно, чтобы
   опечатка не уходила в upstream).

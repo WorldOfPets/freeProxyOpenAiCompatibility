@@ -7,16 +7,19 @@ import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from ..config import Settings, is_safe_model_id
+from ..config import ProviderConfig, Settings, is_safe_model_id
+from ..egress import host_matches_allowlist
 from ..errors import (
     MODEL_NOT_FOUND_HINT,
     PROVIDER_NOT_FOUND_HINT,
+    EgressDestinationDenied,
     GatewayBusy,
     InvalidRequest,
     ProviderBusy,
@@ -35,6 +38,9 @@ from ..verification.detector import VerificationSignal, classify_error
 from ..verification.instructions import instruction_for
 from ..verification.models import VerificationAction, VerificationReason
 from .routing import ModelRouter, ModelTarget
+
+if TYPE_CHECKING:
+    from ..egress import ProxyPool
 
 logger = logging.getLogger("freeproxy.proxy")
 stream_logger = logging.getLogger("freeproxy.stream")
@@ -56,6 +62,7 @@ _INLINE_ERROR_STATUS = {
     "upstream_auth_error": 401,
     "captcha_failed": 403,
     "captcha_required": 403,
+    "egress_destination_denied": 403,
     "forbidden": 403,
     "permission_error": 403,
     "upstream_waf_blocked": 403,
@@ -118,9 +125,13 @@ def _inline_error_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _inline_error_status(error: dict[str, Any]) -> int:
+def _inline_error_code(error: dict[str, Any]) -> str | None:
     key = str(error.get("code") or error.get("type") or "").strip().lower()
-    return _INLINE_ERROR_STATUS.get(key, 502)
+    return key or None
+
+
+def _inline_error_status(error: dict[str, Any]) -> int:
+    return _INLINE_ERROR_STATUS.get(_inline_error_code(error) or "", 502)
 
 
 def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
@@ -135,28 +146,28 @@ def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
     return obj.get("type") == "response.completed"
 
 
-def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None]:
-    """Return ``(has_data, is_terminal, error_status)`` for one SSE line."""
+def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None, str | None]:
+    """Return ``(has_data, is_terminal, error_status, error_code)`` for one SSE line."""
     stripped = line.strip()
     if not stripped.startswith(b"data:"):
-        return False, False, None
+        return False, False, None, None
     data = stripped[len(b"data:") :].strip()
     if not data:
-        return False, False, None
+        return False, False, None, None
     if data == b"[DONE]":
-        return False, True, None
+        return False, True, None, None
     try:
         obj = json.loads(data)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-        return False, False, None
+        return False, False, None, None
     if not isinstance(obj, dict):
-        return False, False, None
+        return False, False, None, None
     error = obj.get("error")
     if isinstance(error, dict) and error:
-        return True, False, _inline_error_status(error)
+        return True, False, _inline_error_status(error), _inline_error_code(error)
     if error and not isinstance(error, dict):
-        return True, False, 502
-    return True, _stream_terminal_frame(obj), None
+        return True, False, 502, None
+    return True, _stream_terminal_frame(obj), None, None
 
 
 class ProxyStreamingResponse(StreamingResponse):
@@ -245,6 +256,260 @@ def _extract_text(content: Any, limit: int = 4000) -> str:
             total += len(taken)
         return "".join(parts)[:limit]
     return ""
+
+
+_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+# A real chat has far fewer messages/parts; the cap bounds the routing scan
+# without silently missing an image in a long conversation. If the budget is
+# exhausted, the detector fails closed (reports an image) so a provider that
+# cannot handle images is never selected.
+_IMAGE_SCAN_MAX_NODES = 20_000
+_REWRITE_MAX_DEPTH = 32
+_REWRITE_MAX_NODES = 20_000
+
+
+def payload_has_image(payload: dict[str, Any]) -> bool:
+    """Return True when any message carries an image part.
+
+    Every message and every content part is inspected under a shared node
+    budget. Exhausting the budget returns True (fail closed): skipping a
+    vision-capable provider is safer than sending image input to a text-only
+    upstream.
+    """
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return False
+    nodes = _IMAGE_SCAN_MAX_NODES
+    for message in messages:
+        if nodes <= 0:
+            return True
+        nodes -= 1
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if nodes <= 0:
+                return True
+            nodes -= 1
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if isinstance(part_type, str) and part_type in _IMAGE_PART_TYPES:
+                return True
+            if "image_url" in part:
+                return True
+    return False
+
+
+def _rewrite_model_in_value(
+    value: Any,
+    upstream_model: str,
+    public_model: str,
+    *,
+    folder_id: str = "",
+    api_key: str = "",
+    depth: int = 0,
+    budget: list[int] | None = None,
+) -> Any:
+    """Replace the upstream model string and folder ID inside a bounded JSON value.
+
+    Both keys and values are rewritten. Very deep or very large payloads are
+    returned partly unchanged once the budget is exhausted; the response is
+    never corrupted. A key collision keeps the already-public key and skips the
+    transformed key instead of silently overwriting data.
+    """
+    if budget is None:
+        budget = [_REWRITE_MAX_NODES]
+    if budget[0] <= 0 or depth > _REWRITE_MAX_DEPTH:
+        return value
+    budget[0] -= 1
+    if isinstance(value, str):
+        if upstream_model:
+            value = value.replace(upstream_model, public_model)
+        if folder_id:
+            value = value.replace(folder_id, "[folder]")
+            # A truncated/malformed URI can lose the exact model suffix but
+            # still expose the scheme and folder. Keep only the redacted marker.
+            value = value.replace("gpt://", "[upstream]/")
+        if api_key:
+            value = value.replace(api_key, "[api-key]")
+        return value
+    if isinstance(value, list):
+        return [
+            _rewrite_model_in_value(
+                item,
+                upstream_model,
+                public_model,
+                folder_id=folder_id,
+                api_key=api_key,
+                depth=depth + 1,
+                budget=budget,
+            )
+            for item in value
+        ]
+    if isinstance(value, dict):
+        rewritten: dict[Any, Any] = {}
+        public_keys: set[Any] = set()
+        for key, item in value.items():
+            new_key = _rewrite_model_in_value(
+                key,
+                upstream_model,
+                public_model,
+                folder_id=folder_id,
+                api_key=api_key,
+                depth=depth + 1,
+                budget=budget,
+            )
+            if new_key in rewritten:
+                if new_key == key:
+                    # The original public key wins over an earlier rewritten
+                    # upstream key with the same name.
+                    rewritten[new_key] = _rewrite_model_in_value(
+                        item,
+                        upstream_model,
+                        public_model,
+                        folder_id=folder_id,
+                        api_key=api_key,
+                        depth=depth + 1,
+                        budget=budget,
+                    )
+                    public_keys.add(new_key)
+                elif new_key in public_keys:
+                    logger.warning("response rewrite key collision; keeping the public key")
+                else:
+                    logger.warning(
+                        "response rewrite key collision; keeping the first rewritten key"
+                    )
+                continue
+            rewritten[new_key] = _rewrite_model_in_value(
+                item,
+                upstream_model,
+                public_model,
+                folder_id=folder_id,
+                api_key=api_key,
+                depth=depth + 1,
+                budget=budget,
+            )
+            if new_key == key:
+                public_keys.add(new_key)
+        return rewritten
+    return value
+
+
+def _holdback_length(buffer: bytes, patterns: list[bytes]) -> int:
+    """Longest suffix of ``buffer`` that is a prefix of any pattern."""
+    keep = 0
+    for pattern in patterns:
+        for length in range(min(len(pattern) - 1, len(buffer)), keep, -1):
+            if pattern.startswith(buffer[-length:]):
+                keep = length
+                break
+    return keep
+
+
+async def _replace_stream_patterns(
+    source: AsyncIterator[bytes],
+    replacements: list[tuple[bytes, bytes]],
+) -> AsyncIterator[bytes]:
+    """Stream-replace several byte patterns, including split matches."""
+    patterns = [old for old, _ in replacements if old]
+    if not patterns:
+        async for chunk in source:
+            yield chunk
+        return
+    buffer = b""
+    async for chunk in source:
+        buffer += chunk
+        output = bytearray()
+        while True:
+            best_index = -1
+            best_old = b""
+            best_new = b""
+            for old, new in replacements:
+                if not old:
+                    continue
+                index = buffer.find(old)
+                if index < 0:
+                    continue
+                if (
+                    best_index < 0
+                    or index < best_index
+                    or (index == best_index and len(old) > len(best_old))
+                ):
+                    best_index, best_old, best_new = index, old, new
+            if best_index < 0:
+                break
+            deferred = False
+            if best_old:
+                remainder = buffer[best_index:]
+                for old, _new in replacements:
+                    if (
+                        len(old) > len(best_old)
+                        and old.startswith(best_old)
+                        and best_index + len(old) > len(buffer)
+                        and old.startswith(remainder)
+                    ):
+                        # A shorter prefix may be the start of a model URI that
+                        # is split across chunks. Defer only when the entire
+                        # remainder is still a prefix of the longer pattern;
+                        # otherwise replace the short pattern now.
+                        deferred = True
+                        break
+            if deferred:
+                break
+            output += buffer[:best_index] + best_new
+            buffer = buffer[best_index + len(best_old) :]
+        keep = _holdback_length(buffer, patterns)
+        if keep:
+            output += buffer[:-keep]
+            buffer = buffer[-keep:]
+        else:
+            output += buffer
+            buffer = b""
+        if output:
+            yield bytes(output)
+    for old, new in replacements:
+        if old:
+            buffer = buffer.replace(old, new)
+    if buffer:
+        yield buffer
+
+
+async def _rewrite_stream_model(
+    source: AsyncIterator[bytes],
+    upstream_model: str,
+    public_model: str,
+    folder_id: str = "",
+    api_key: str = "",
+) -> AsyncIterator[bytes]:
+    """Replace the upstream model string, folder ID and API key in a stream.
+
+    Applied after ``_stream_body`` so SSE framing, ``[DONE]`` and terminal
+    detection are unchanged. Model strings are ASCII; exact folder/key values
+    are byte patterns too. JSON may escape slashes
+    (``gpt:\\/\\/folder\\/model``), so that form is replaced as well.
+    """
+    replacements: list[tuple[bytes, bytes]] = []
+    if upstream_model:
+        old = upstream_model.encode("utf-8")
+        replacements.append((old, public_model.encode("utf-8")))
+        escaped_old = upstream_model.replace("/", "\\/").encode("utf-8")
+        if escaped_old != old:
+            replacements.append((escaped_old, public_model.encode("utf-8")))
+    if folder_id:
+        replacements.append((folder_id.encode("utf-8"), b"[folder]"))
+        replacements.append((b"gpt://", b"[upstream]/"))
+        replacements.append((b"gpt:\\/\\/", b"[upstream]/"))
+    if api_key:
+        replacements.append((api_key.encode("utf-8"), b"[api-key]"))
+    if not replacements:
+        async for chunk in source:
+            yield chunk
+        return
+    async for chunk in _replace_stream_patterns(source, replacements):
+        yield chunk
 
 
 def derive_session_id(
@@ -355,7 +620,7 @@ def validate_chat_payload(payload: Any, settings: Settings) -> None:
         model = model.strip()
         payload["model"] = model
         if not is_safe_model_id(model):
-            raise InvalidRequest("'model' must be a safe ASCII model ID")
+            raise InvalidRequest("'model' must be a safe ASCII model ID without '://'")
 
     stream = payload.get("stream", False)
     if not isinstance(stream, bool):
@@ -388,12 +653,17 @@ class ProxyService:
         *,
         global_max_concurrency: int | None = None,
         verification: VerificationBroker | None = None,
+        egress_pool: ProxyPool | None = None,
     ) -> None:
         self.settings = settings
         self.router = router
         self.runtimes = runtimes
         self.metrics = metrics
         self.verification = verification
+        # Used only to reject a denied chat destination before a provider slot
+        # and its rate limits are consumed. The proxy transport remains the
+        # authoritative enforcement point.
+        self._egress_pool = egress_pool
         self._global_semaphore = asyncio.Semaphore(
             global_max_concurrency or settings.global_max_concurrency
         )
@@ -404,6 +674,34 @@ class ProxyService:
         # Requests currently parked in a HITL verification hold, per client.
         # The holds keep request bodies in memory, so they are capped.
         self._parked_by_client: dict[str, int] = {}
+
+    def _apply_max_tokens(self, payload: dict[str, Any], config: ProviderConfig) -> None:
+        """Convert the token field and apply the gateway default when allowed.
+
+        Field conversion follows ``max_tokens_field`` even when
+        ``inject_max_tokens`` is false; the flag only controls substituting
+        ``default_max_tokens``. Providers such as Yandex AI Studio only accept
+        ``max_completion_tokens``. An explicit client value in that field is
+        never overwritten; a lone ``max_tokens`` is moved over.
+        """
+        field = config.max_tokens_field
+        if field == "max_completion_tokens":
+            if "max_tokens" in payload:
+                if (
+                    payload.get("max_completion_tokens") is None
+                    and payload.get("max_tokens") is not None
+                ):
+                    payload["max_completion_tokens"] = payload["max_tokens"]
+                payload.pop("max_tokens", None)
+            if config.inject_max_tokens and payload.get("max_completion_tokens") is None:
+                payload["max_completion_tokens"] = self.settings.default_max_tokens
+            return
+        if (
+            config.inject_max_tokens
+            and "max_tokens" not in payload
+            and "max_completion_tokens" not in payload
+        ):
+            payload["max_tokens"] = self.settings.default_max_tokens
 
     @property
     def global_max_concurrency(self) -> int:
@@ -480,6 +778,30 @@ class ProxyService:
             self.metrics.record_client_rate_limit()
             raise
 
+    def _egress_denied_host(self, runtime: ProviderRuntime) -> str | None:
+        """Return the chat host when policy forbids proxying it, else ``None``.
+
+        Checked before the provider slot is acquired so a policy denial does
+        not consume provider rate limits or count as an upstream attempt.
+        Native providers contact their real hosts inside the native app, so
+        there the proxy transport raises the denial and the native error is
+        handled after the response.
+        """
+        pool = self._egress_pool
+        config = runtime.config
+        if (
+            pool is None
+            or not pool.enabled
+            or config.native is not None
+            or not config.egress_proxy
+            or config.egress_allow_hosts is None
+        ):
+            return None
+        host = urlsplit(config.chat_url).hostname
+        if host is None or host_matches_allowlist(host, config.egress_allow_hosts):
+            return None
+        return host
+
     async def chat(
         self,
         request: Request,
@@ -555,6 +877,17 @@ class ProxyService:
                     "No tool-capable provider is available for this request",
                     provider="gateway",
                 )
+        if payload_has_image(payload):
+            targets = [
+                target
+                for target in targets
+                if self.runtimes[target.provider_id].config.supports_vision
+            ]
+            if not targets:
+                raise InvalidRequest(
+                    "No image-capable provider is available for this request",
+                    code="unsupported_image_input",
+                )
         session_id = derive_session_id(identity_id, payload, request.headers, requested_model)
         request.state.rate_limit_profile = self.settings.rate_limit_profile.value
 
@@ -564,18 +897,16 @@ class ProxyService:
         retry_afters: list[int] = []
         had_rate_limit = False
         had_other_failure = False
+        had_policy_denial = False
+        denied_provider: str | None = None
+        denied_host: str | None = None
         try:
             for target_index, target in enumerate(targets):
                 runtime = self.runtimes[target.provider_id]
                 request.state.provider_rate_limit_profile = runtime.limit_policy.profile.value
                 upstream_payload = dict(payload)
-                upstream_payload["model"] = target.model
-                if (
-                    runtime.config.inject_max_tokens
-                    and "max_tokens" not in upstream_payload
-                    and "max_completion_tokens" not in upstream_payload
-                ):
-                    upstream_payload["max_tokens"] = self.settings.default_max_tokens
+                upstream_payload["model"] = runtime.config.upstream_model(target.model)
+                self._apply_max_tokens(upstream_payload, runtime.config)
                 if runtime.config.demo:
                     upstream_payload = trim_demo_payload(upstream_payload)
 
@@ -603,6 +934,23 @@ class ProxyService:
                 request.state.provider = target.provider_id
                 request.state.model = target.model
                 request.state.route = target.route_label
+
+                denied = self._egress_denied_host(runtime)
+                if denied is not None:
+                    # Policy, not provider health: no slot, no rate-limit
+                    # consumption, no breaker/metrics penalty. A later alias
+                    # target may still serve the request.
+                    had_policy_denial = True
+                    denied_provider = target.provider_id
+                    denied_host = denied
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": 403,
+                            "kind": "egress_destination_denied",
+                        }
+                    )
+                    continue
 
                 for attempt in range(runtime.config.max_retries + 1):
                     slot: ProviderSlot | None = None
@@ -638,6 +986,21 @@ class ProxyService:
                         started = time.perf_counter()
                         try:
                             upstream = await runtime.http.client.send(upstream_request, stream=True)
+                        except EgressDestinationDenied as exc:
+                            # The pre-check above normally catches this; keep the
+                            # transport denial authoritative and treat it as a
+                            # policy result, never as a provider failure.
+                            had_policy_denial = True
+                            denied_provider = target.provider_id
+                            denied_host = denied_host or exc.host
+                            failures.append(
+                                {
+                                    "provider": target.provider_id,
+                                    "status": 403,
+                                    "kind": "egress_destination_denied",
+                                }
+                            )
+                            break
                         except httpx.TimeoutException:
                             had_other_failure = True
                             runtime.record_failure(status_code=None, detail="timeout")
@@ -701,6 +1064,25 @@ class ProxyService:
                         assert failure is not None
                         status_code = failure.status_code
                         raw = failure.raw
+                        if (
+                            runtime.config.native is not None
+                            and status_code == 403
+                            and _error_code_from_body(raw) == "egress_destination_denied"
+                        ):
+                            # Native providers surface the transport allowlist
+                            # denial as a 403 JSON envelope. It is a policy
+                            # result, not an auth/WAF failure: no verification
+                            # session, breaker or metrics penalty.
+                            had_policy_denial = True
+                            denied_provider = target.provider_id
+                            failures.append(
+                                {
+                                    "provider": target.provider_id,
+                                    "status": 403,
+                                    "kind": "egress_destination_denied",
+                                }
+                            )
+                            break
                         retry_after = ProviderHTTP.retry_after_seconds(upstream)
                         signal = self._verification_signal(runtime, status_code, raw)
                         if signal is not None:
@@ -738,6 +1120,12 @@ class ProxyService:
                                 global_owned = True
                             if verification_retry_state.get("rate_limited"):
                                 had_rate_limit = True
+                            elif verification_retry_state.get("egress_denied"):
+                                had_policy_denial = True
+                                denied_provider = target.provider_id
+                                denied_host = (
+                                    verification_retry_state.get("egress_host") or denied_host
+                                )
                             else:
                                 had_other_failure = True
                             break
@@ -801,7 +1189,15 @@ class ProxyService:
                 f"{item['provider']}={item.get('status') or item.get('kind')}"
                 for item in failures[:4]
             )
-            if had_rate_limit and not had_other_failure:
+            if had_policy_denial and not had_other_failure and not had_rate_limit:
+                destination = f" for provider '{denied_provider}'" if denied_provider else ""
+                host = f" (host '{denied_host}')" if denied_host else ""
+                raise EgressDestinationDenied(
+                    f"Egress proxy allowlist denied every alias target{destination}{host}",
+                    provider=denied_provider,
+                    host=denied_host,
+                )
+            if had_rate_limit and not had_other_failure and not had_policy_denial:
                 raise RateLimitExceeded(
                     f"All candidate providers are rate limited ({summary})",
                     retry_after=max(1, min(retry_afters or [5])),
@@ -1077,6 +1473,25 @@ class ProxyService:
                 started = time.perf_counter()
                 try:
                     upstream = await runtime.http.client.send(upstream_request, stream=True)
+                except EgressDestinationDenied as exc:
+                    # Policy denial on the post-verification retry: no provider
+                    # health or metrics penalty, no second session. Let the
+                    # caller continue with the next alias target.
+                    retry_state["egress_denied"] = True
+                    retry_state["egress_host"] = exc.host
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": 403,
+                            "kind": "egress_destination_denied",
+                        }
+                    )
+                    slot.release()
+                    slot = None
+                    self._release_global()
+                    global_owned = False
+                    runtime.clear_verification()
+                    return None, None, False
                 except httpx.TimeoutException:
                     runtime.record_failure(status_code=None, detail="timeout")
                     self.metrics.record_error(target.provider_id)
@@ -1139,6 +1554,30 @@ class ProxyService:
                 assert failure is not None
                 status_code = failure.status_code
                 raw = failure.raw
+                if (
+                    runtime.config.native is not None
+                    and status_code == 403
+                    and _error_code_from_body(raw) == "egress_destination_denied"
+                ):
+                    # A native allowlist denial after a HITL retry is still a
+                    # policy result: no breaker/metrics penalty, no second
+                    # session, no verification error for the client.
+                    retry_state["egress_denied"] = True
+                    failures.append(
+                        {
+                            "provider": target.provider_id,
+                            "status": 403,
+                            "kind": "egress_destination_denied",
+                        }
+                    )
+                    runtime.clear_verification()
+                    if slot is not None:
+                        slot.release()
+                        slot = None
+                    if global_owned:
+                        self._release_global()
+                        global_owned = False
+                    return None, None, False
                 retry_after = ProviderHTTP.retry_after_seconds(upstream)
                 repeated = self._verification_signal(runtime, status_code, raw)
                 if repeated is not None:
@@ -1256,6 +1695,13 @@ class ProxyService:
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
     ) -> tuple[Response, bool]:
         """Build a JSON/SSE response; the bool is True when slots transferred."""
+        rewrite_model = (
+            runtime.config.upstream_model(target.model)
+            if runtime.config.rewrite_response_model
+            else ""
+        )
+        folder_id = runtime.config.folder_id
+        api_key = runtime.config.api_key.get_secret_value().strip()
         if stream:
             if not _is_sse_content_type(upstream.headers.get("content-type", "")):
                 # A nominal 2xx that is not an SSE stream must not be committed:
@@ -1284,8 +1730,16 @@ class ProxyService:
                 self.settings.max_upstream_bytes,
             )
             content: AsyncIterator[bytes] = generator
+            if rewrite_model or folder_id or api_key:
+                content = _rewrite_stream_model(
+                    content,
+                    rewrite_model,
+                    target.model,
+                    folder_id,
+                    api_key,
+                )
             if transform_stream is not None:
-                content = transform_stream(generator)
+                content = transform_stream(content)
             return (
                 ProxyStreamingResponse(
                     content,
@@ -1341,6 +1795,14 @@ class ProxyService:
         self._record_usage(target.provider_id, response_payload)
         if transform_response is not None:
             response_payload = transform_response(response_payload)
+        if rewrite_model or folder_id or api_key:
+            response_payload = _rewrite_model_in_value(
+                response_payload,
+                rewrite_model,
+                target.model,
+                folder_id=folder_id,
+                api_key=api_key,
+            )
         return (
             JSONResponse(
                 content=response_payload,
@@ -1413,15 +1875,17 @@ class ProxyService:
         saw_data = False
         saw_terminal = False
         saw_error_status: int | None = None
+        saw_error_code: str | None = None
         buffer = b""
 
         def consume(line: bytes) -> None:
-            nonlocal saw_data, saw_terminal, saw_error_status
-            has_data, is_terminal, error_status = _scan_sse_line(line)
+            nonlocal saw_data, saw_terminal, saw_error_status, saw_error_code
+            has_data, is_terminal, error_status, error_code = _scan_sse_line(line)
             saw_data = saw_data or has_data
             saw_terminal = saw_terminal or is_terminal
             if error_status is not None:
                 saw_error_status = error_status
+                saw_error_code = error_code or saw_error_code
 
         try:
             async for chunk in upstream.aiter_bytes():
@@ -1455,6 +1919,21 @@ class ProxyService:
                 # stream the client already saw as an error. Use the frame's
                 # code so client/request errors do not open the provider
                 # breaker.
+                if saw_error_code == "egress_destination_denied":
+                    # Local egress policy result surfaced by a native/upstream
+                    # stream: do not punish provider health or metrics.
+                    error_payload = {
+                        "error": {
+                            "message": "Upstream stream was blocked by the egress "
+                            "destination allowlist",
+                            "type": "permission_error",
+                            "code": "egress_destination_denied",
+                            "param": None,
+                            "provider": target.provider_id,
+                        }
+                    }
+                    yield (b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n")
+                    return
                 runtime.record_failure(status_code=saw_error_status, detail="stream_error")
                 self.metrics.record_error(target.provider_id)
                 error_payload = {
@@ -1629,6 +2108,22 @@ class ProxyService:
             if runtime is not None and runtime.config.demo:
                 hint += " Or disable the demo provider."
             error.setdefault("hint", hint)
+        runtime = self.runtimes.get(target.provider_id)
+        api_key = runtime.config.api_key.get_secret_value().strip() if runtime is not None else ""
+        if runtime is not None and (
+            runtime.config.rewrite_response_model or runtime.config.folder_id or api_key
+        ):
+            content = _rewrite_model_in_value(
+                content,
+                (
+                    runtime.config.upstream_model(target.model)
+                    if runtime.config.rewrite_response_model
+                    else ""
+                ),
+                target.model,
+                folder_id=runtime.config.folder_id,
+                api_key=api_key,
+            )
         headers = self._response_headers(target, request_id, limits, target_index, stream=False)
         headers["X-FreeProxy-Upstream-Status"] = str(status_code)
         if retry_after is not None:

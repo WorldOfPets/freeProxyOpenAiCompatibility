@@ -15,25 +15,48 @@ context is different: when a provider opts in, the whole Playwright browser
 uses the proxy, because Playwright cannot select a proxy per request.  That is
 an accepted risk for a trusted proxy.  The module is intentionally independent
 of the provider and API layers so that integration can be added separately.
+
+A provider may also restrict *where* the pool may send traffic with an
+``egress_allow_hosts`` allowlist.  The check happens in
+:class:`ProxyPoolTransport` before a proxy is selected: a denied destination
+fails with :class:`EgressDestinationDenied`, never falls back to a direct
+connection and never changes proxy health.  A missing allowlist (``None``)
+keeps the historical "any destination" behaviour; an empty allowlist is
+rejected by the provider config because it is ambiguous.
+
+Finally, endpoints can carry an operator-declared region tag (for example
+``eu`` or ``college``) configured through ``FP_PROXY_REGIONS``.  A provider
+with ``egress_region`` may only use endpoints with exactly that tag; a region
+without a healthy endpoint fails closed, and sticky selection is scoped per
+``(provider_id, region, browser_only)``.  Regions are labels, not GeoIP data.
+
+The pool accepts HTTP(S) and SOCKS5 (``socks5``/``socks5h``) endpoints for HTTP
+transports.  Browser egress in phase 2 intentionally uses only HTTP(S):
+Playwright itself supports SOCKSv5, but the gateway does not implement SOCKS5
+for browser traffic (trusted-proxy/cookies policy).  ``select`` with
+``browser_only=True`` therefore never returns a SOCKS5 endpoint and
+:attr:`ProxyEndpoint.playwright_proxy` rejects SOCKS5 explicitly.
 """
 
 from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import re
 import socket
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
+import idna
 
-from .errors import ConfigurationError
+from .errors import ConfigurationError, EgressDestinationDenied
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -51,13 +74,15 @@ HealthProbe = Callable[["ProxyEndpoint"], Awaitable[float]]
 TransportFactory = Callable[["ProxyEndpoint", bool | str], httpx.AsyncBaseTransport]
 
 _PROXY_URL_SEPARATOR = ","
-_PROXY_SCHEMES = {"http", "https"}
+_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
+_SOCKS_SCHEMES = frozenset({"socks5", "socks5h"})
+_PLAYWRIGHT_SCHEMES = frozenset({"http", "https"})
 _MAX_REASON_LENGTH = 200
 # Passive failure reasons can embed a proxy URL with userinfo. Redact it even
 # though callers are supposed to pass only safe text. The greedy match consumes
 # everything up to the last ``@`` so an unescaped ``@`` inside the password
-# cannot leak its tail.
-_URL_USERINFO_RE = re.compile(r"(https?://)[^\s]*@", re.IGNORECASE)
+# cannot leak its tail. SOCKS5 userinfo is redacted the same way.
+_URL_USERINFO_RE = re.compile(r"((?:https?|socks5h?)://)[^\s]*@", re.IGNORECASE)
 # Transport failures that can surface while the response body is being read or
 # closed, after headers have already arrived.
 _BODY_FAILURE_EXCEPTIONS = (
@@ -127,6 +152,175 @@ def _is_restricted_host(host: str) -> bool:
     return address is not None and _is_restricted_ip(address)
 
 
+_MAX_HOST_PATTERN_LENGTH = 253
+_WILDCARD_PREFIX = "*."
+_DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _idna_encode(host: str) -> str | None:
+    """Encode a DNS name to its ASCII form, or ``None`` when it is invalid."""
+    try:
+        host.encode("ascii")
+    except UnicodeEncodeError:
+        try:
+            return idna.encode(host, uts46=True).decode("ascii")
+        except idna.IDNAError:
+            return None
+    return host.lower()
+
+
+def _normalize_dns_pattern(host: str) -> str:
+    """Validate and normalise an exact or wildcard DNS host pattern."""
+    candidate = host.rstrip(".")
+    if not candidate:
+        raise ValueError("entry has an empty host")
+    encoded = _idna_encode(candidate)
+    if encoded is None:
+        raise ValueError("entry is not a valid internationalized domain name")
+    labels = encoded.split(".")
+    if any(not label or not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError("entry is not a valid DNS host name")
+    return encoded
+
+
+def normalize_host_pattern(value: str) -> str:
+    """Return the canonical form of one egress allowlist entry.
+
+    Accepted forms:
+
+    * an exact DNS host (``chat.example.com``), case-insensitive, with an
+      optional trailing dot and IDNA/Unicode labels;
+    * a leading wildcard (``*.example.com``) that matches subdomains only and
+      never the apex ``example.com``;
+    * an exact IPv4 or IPv6 literal.  IPv6 may be written with or without
+      brackets; the canonical form drops the brackets and compresses the
+      address (``2001:db8::1``).
+
+    Ports, schemes, paths, queries, fragments, userinfo, embedded whitespace or
+    control characters and non-leading wildcards are rejected.  Errors name
+    only the entry index or reason, never the raw value: a malformed entry can
+    contain userinfo that must not reach logs or diagnostics.
+    """
+    if not isinstance(value, str):
+        raise ValueError("entry must be a string")
+    text = value.strip()
+    if not text:
+        raise ValueError("entry must not be empty")
+    if len(text) > _MAX_HOST_PATTERN_LENGTH:
+        raise ValueError("entry is too long")
+    if any(
+        character.isspace() or ord(character) < 0x20 or ord(character) == 0x7F for character in text
+    ):
+        raise ValueError("entry must not contain whitespace or control characters")
+    if "://" in text or any(character in text for character in "/?#@\\"):
+        raise ValueError("entry must be a bare host without a scheme, credentials, path or query")
+
+    wildcard = text.startswith(_WILDCARD_PREFIX)
+    remainder = text[len(_WILDCARD_PREFIX) :] if wildcard else text
+    if "*" in remainder:
+        raise ValueError("wildcards are only allowed as a leading '*.' label")
+    if wildcard and not remainder:
+        raise ValueError("wildcard entry requires a domain after '*.'")
+
+    bracketed = remainder.startswith("[")
+    if bracketed:
+        if not remainder.endswith("]"):
+            raise ValueError("IPv6 literals must be bracketed like [2001:db8::1]")
+        remainder = remainder[1:-1]
+        if not remainder:
+            raise ValueError("entry must not be empty")
+    elif remainder.endswith("]"):
+        raise ValueError("entry must be a bare host")
+    if "%" in remainder:
+        raise ValueError("entry must not contain an IPv6 scope id")
+
+    try:
+        address = ipaddress.ip_address(remainder)
+    except ValueError:
+        address = None
+    if address is not None:
+        if wildcard:
+            raise ValueError("wildcards are only allowed for DNS names")
+        if bracketed and address.version == 4:
+            raise ValueError("brackets are only allowed for IPv6 literals")
+        return address.compressed
+    if bracketed:
+        raise ValueError("brackets are only allowed for IPv6 literals")
+    if ":" in remainder:
+        raise ValueError("entry must not include a port")
+
+    host = _normalize_dns_pattern(remainder)
+    return f"{_WILDCARD_PREFIX}{host}" if wildcard else host
+
+
+def _normalize_request_host(host: str) -> str | None:
+    """Canonical form of a URL host for allowlist matching.
+
+    The URL host is untrusted input (it ultimately comes from provider config
+    and the URL parser), so it is validated as strictly as an allowlist entry:
+    exactly one trailing dot is removed, brackets are accepted only as one
+    matching IPv6 pair, IPv6 scope ids are rejected, and DNS labels must pass
+    the same label validation as patterns.  Unusual hosts resolve to ``None``
+    and therefore never match a wildcard.
+    """
+    if not isinstance(host, str):
+        return None
+    text = host.strip()
+    if not text:
+        return None
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    elif text.startswith("[") or text.endswith("]"):
+        return None
+    # Exactly one root-label dot, not every trailing dot: ``example.com..`` is
+    # malformed and must not collapse into ``example.com``.
+    if text.endswith("."):
+        text = text[:-1]
+    if not text or "%" in text:
+        # A scope id (``fe80::1%en0``) identifies a local interface and has no
+        # meaning for an egress destination.
+        return None
+    encoded = _idna_encode(text)
+    if encoded is None:
+        return None
+    try:
+        return ipaddress.ip_address(encoded).compressed
+    except ValueError:
+        pass
+    labels = encoded.split(".")
+    if any(not label or not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        return None
+    return encoded
+
+
+def host_matches_allowlist(host: str, patterns: Sequence[str] | None) -> bool:
+    """Return True when *host* is covered by the allowlist.
+
+    ``None`` means "no allowlist": every destination is allowed.  An empty
+    sequence allows nothing; provider config rejects ``[]`` because "allow
+    everything" must be expressed with ``null``/omission.
+    """
+    if patterns is None:
+        return True
+    candidate = _normalize_request_host(host)
+    if candidate is None:
+        return False
+    for pattern in patterns:
+        try:
+            normalized = normalize_host_pattern(pattern)
+        except (TypeError, ValueError):
+            # Invalid entries are configuration errors elsewhere; matching must
+            # stay total so one bad item cannot crash a request.
+            continue
+        if normalized.startswith(_WILDCARD_PREFIX):
+            suffix = normalized[len(_WILDCARD_PREFIX) :]
+            if candidate != suffix and candidate.endswith(f".{suffix}"):
+                return True
+        elif candidate == normalized:
+            return True
+    return False
+
+
 def _safe_reason(exc: BaseException) -> str:
     """Return a log-safe failure reason without exception text.
 
@@ -161,14 +355,16 @@ def _sanitize_reason(reason: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ProxyEndpoint:
-    """One validated HTTP(S) proxy endpoint.
+    """One validated HTTP(S)/SOCKS5 proxy endpoint.
 
     ``safe_url`` and the representation never contain credentials.  The
     credential-bearing ``httpx_proxy`` is only meant to be handed to httpx;
-    ``playwright_proxy`` is prepared for the browser integration phase.
+    ``playwright_proxy`` is prepared for the browser integration phase and
+    rejects SOCKS5 explicitly because the gateway's browser egress
+    intentionally supports only HTTP(S) in phase 2.
     """
 
-    scheme: Literal["http", "https"]
+    scheme: Literal["http", "https", "socks5", "socks5h"]
     host: str
     port: int
     username: str | None = None
@@ -176,11 +372,16 @@ class ProxyEndpoint:
 
     def __post_init__(self) -> None:
         if self.scheme not in _PROXY_SCHEMES:
-            raise ValueError("proxy scheme must be http or https")
+            raise ValueError("proxy scheme must be http, https, socks5 or socks5h")
         if not self.host:
             raise ValueError("proxy host is required")
         if not 1 <= self.port <= 65535:
             raise ValueError("proxy port must be between 1 and 65535")
+
+    @property
+    def is_http(self) -> bool:
+        """True for HTTP(S) proxies that Playwright can use."""
+        return self.scheme in _PLAYWRIGHT_SCHEMES
 
     @property
     def safe_url(self) -> str:
@@ -203,7 +404,14 @@ class ProxyEndpoint:
 
         ``None`` would tell Playwright to skip the proxy entirely, so even
         unauthenticated endpoints must be passed as ``{"server": ...}``.
+        Browser egress intentionally supports only HTTP(S) in phase 2.
+        Playwright itself supports SOCKSv5, but the gateway does not implement
+        SOCKS5 for browser traffic (trusted-proxy/cookies policy).  Asking for
+        a SOCKS5 mapping is a programming error and must not silently leak
+        credentials into a browser configuration.
         """
+        if not self.is_http:
+            raise ValueError("Browser egress supports only HTTP(S) proxies")
         proxy = {"server": self.safe_url}
         if self.username is not None or self.password is not None:
             proxy["username"] = self.username or ""
@@ -222,8 +430,9 @@ def _parse_proxy_entry(
     *,
     position: int,
     allow_private: bool,
+    label: str = "proxy entry",
 ) -> ProxyEndpoint:
-    prefix = f"proxy entry {position}"
+    prefix = f"{label} {position}"
     try:
         parts = urlsplit(value)
     except ValueError:
@@ -231,7 +440,7 @@ def _parse_proxy_entry(
 
     scheme = parts.scheme.lower()
     if scheme not in _PROXY_SCHEMES:
-        raise ValueError(f"{prefix}: unsupported scheme; expected http or https")
+        raise ValueError(f"{prefix}: unsupported scheme; expected http, https, socks5 or socks5h")
     if parts.query or parts.fragment:
         raise ValueError(f"{prefix}: query and fragment are not allowed")
     if parts.path not in {"", "/"}:
@@ -252,7 +461,12 @@ def _parse_proxy_entry(
     except ValueError:
         raise ValueError(f"{prefix}: invalid port") from None
     if port is None:
-        port = 443 if scheme == "https" else 80
+        if scheme == "https":
+            port = 443
+        elif scheme in _SOCKS_SCHEMES:
+            port = 1080
+        else:
+            port = 80
     if not 1 <= port <= 65535:
         raise ValueError(f"{prefix}: invalid port")
 
@@ -279,11 +493,14 @@ def _parse_proxy_entry(
 def parse_proxy_urls(raw: str, *, allow_private: bool = True) -> list[ProxyEndpoint]:
     """Parse comma/newline-separated proxy URLs.
 
-    Empty input yields no endpoints.  Every entry must be an absolute HTTP(S)
-    proxy URL with an empty path (or ``/``) and no query or fragment.  With
-    ``allow_private=False`` literal non-global addresses (loopback/private/
-    CGNAT/link-local/reserved/multicast/unspecified) and ``localhost`` are
-    rejected.  Hostnames are resolved later by :meth:`ProxyPool.start`.
+    Empty input yields no endpoints.  Every entry must be an absolute
+    ``http``, ``https``, ``socks5`` or ``socks5h`` proxy URL with an empty path
+    (or ``/``) and no query or fragment.  Default ports are 80/443/1080/1080
+    respectively.  SOCKS5 is used for HTTP transports only; browser egress in
+    phase 2 intentionally rejects it.  With ``allow_private=False`` literal
+    non-global addresses (loopback/private/CGNAT/link-local/reserved/
+    multicast/unspecified) and ``localhost`` are rejected.  Hostnames are
+    resolved later by :meth:`ProxyPool.start`.
 
     Errors name only the entry index and the reason: they never echo the URL
     or its credentials.
@@ -314,12 +531,129 @@ def parse_proxy_urls(raw: str, *, allow_private: bool = True) -> list[ProxyEndpo
     return endpoints
 
 
+_REGION_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def normalize_region_tag(value: object) -> str:
+    """Validate and normalise an operator-declared region tag.
+
+    Regions are free-form labels chosen by the operator (``eu``, ``us``,
+    ``college``, ``warp``), not GeoIP data.  They are lowercased and must match
+    ``^[a-z0-9][a-z0-9_-]{0,31}$``.  Error messages never echo the raw value.
+    """
+    if not isinstance(value, str):
+        raise ValueError("region must be a string")
+    region = value.strip().lower()
+    if not region:
+        raise ValueError("region must not be blank")
+    if not _REGION_TAG_RE.fullmatch(region):
+        raise ValueError("region must match ^[a-z0-9][a-z0-9_-]{0,31}$")
+    return region
+
+
+def _unique_region_pairs(pairs: Sequence[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            # json.loads otherwise keeps the last value silently. The message
+            # is generic: the raw key may contain userinfo.
+            raise ValueError("proxy regions must be a JSON object with unique keys")
+        result[key] = value
+    return result
+
+
+def decode_proxy_regions_json(text: str) -> dict[str, object]:
+    """Decode ``FP_PROXY_REGIONS`` JSON and reject exact duplicate keys.
+
+    The raw string is never echoed: it can contain proxy URLs with userinfo.
+    Canonical duplicates (``http://p`` vs ``http://p:80``) are detected later
+    by :func:`parse_proxy_regions` and produce a conflict error.
+    """
+    try:
+        decoded = json.loads(text, object_pairs_hook=_unique_region_pairs)
+    except (json.JSONDecodeError, RecursionError):
+        raise ValueError(
+            "proxy regions must be a JSON object mapping proxy safe_url to region"
+        ) from None
+    if not isinstance(decoded, dict):
+        raise ValueError("proxy regions must be a JSON object")
+    return decoded
+
+
+def parse_proxy_regions(
+    raw: str | Mapping[str, str] | None,
+    endpoints: Sequence[ProxyEndpoint],
+) -> dict[str, str]:
+    """Parse ``FP_PROXY_REGIONS`` into canonical ``safe_url -> region``.
+
+    ``None``, an empty string, ``{}`` or a blank string mean "no regions".
+    A string must be a JSON object.  Every key must be a credential-free HTTP
+    proxy URL that exists in *endpoints*; it is canonicalised to
+    :attr:`ProxyEndpoint.safe_url`, so default ports are normalised and two
+    endpoints that share a ``safe_url`` (different credentials) receive the
+    same region.  Unknown keys, credentials in keys and invalid tags are
+    errors.  Messages name only the entry index or canonical ``safe_url`` and
+    never echo the raw JSON or credentials.
+    """
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        source: Mapping[object, object] = decode_proxy_regions_json(text)
+    elif isinstance(raw, Mapping):
+        source = raw
+    else:
+        raise ValueError("proxy regions must be a JSON object or mapping")
+    if not source:
+        return {}
+
+    known = {endpoint.safe_url for endpoint in endpoints}
+    regions: dict[str, str] = {}
+    for index, (key, value) in enumerate(source.items(), start=1):
+        if not isinstance(key, str):
+            raise ValueError(f"proxy regions entry {index}: key must be a string")
+        try:
+            endpoint = _parse_proxy_entry(
+                key,
+                position=index,
+                allow_private=True,
+                label="proxy regions entry",
+            )
+        except ValueError as exc:
+            # The parser names only the entry and reason, never the raw URL.
+            raise ValueError(str(exc)) from None
+        if endpoint.username is not None or endpoint.password is not None:
+            raise ValueError(
+                f"proxy regions entry {index}: proxy keys must not contain credentials"
+            )
+        safe_url = endpoint.safe_url
+        if safe_url not in known:
+            raise ValueError(
+                f"proxy regions entry {index}: unknown proxy '{safe_url}' "
+                "(not present in FP_PROXY_URLS)"
+            )
+        try:
+            region = normalize_region_tag(value)
+        except ValueError as exc:
+            raise ValueError(f"proxy regions entry {index}: {exc}") from None
+        existing = regions.get(safe_url)
+        if existing is not None and existing != region:
+            raise ValueError(
+                f"proxy regions entry {index}: proxy '{safe_url}' has conflicting regions"
+            )
+        regions[safe_url] = region
+    return regions
+
+
 @dataclass(slots=True)
 class ProxyState:
     """Mutable health state of one endpoint inside the pool."""
 
     index: int
     endpoint: ProxyEndpoint
+    region: str | None = None
     healthy: bool | None = None
     failures: int = 0
     latency_ms: float | None = None
@@ -342,6 +676,7 @@ class ProxyPool:
         endpoints: Sequence[ProxyEndpoint],
         *,
         mode: EgressProxyMode = EgressProxyMode.EGRESS,
+        regions: Mapping[str, str] | None = None,
         health_url: str = DEFAULT_PROXY_HEALTH_URL,
         health_interval_seconds: float = 60.0,
         health_timeout_seconds: float = 5.0,
@@ -364,8 +699,14 @@ class ProxyPool:
         if cooldown_seconds <= 0:
             raise ValueError("cooldown_seconds must be positive")
 
+        self._regions = parse_proxy_regions(regions, endpoints)
         self._states = [
-            ProxyState(index=index, endpoint=endpoint) for index, endpoint in enumerate(endpoints)
+            ProxyState(
+                index=index,
+                endpoint=endpoint,
+                region=self._regions.get(endpoint.safe_url),
+            )
+            for index, endpoint in enumerate(endpoints)
         ]
         self._mode = EgressProxyMode(mode)
         self._health_url = health_url
@@ -379,7 +720,10 @@ class ProxyPool:
         self._transport_factory = transport_factory or self._default_transport_factory
         self._health_probe = health_probe or self._default_health_probe
         self._transports: dict[tuple[int, bool | str], httpx.AsyncBaseTransport] = {}
-        self._sticky: dict[str, int] = {}
+        # Sticky selection is scoped per (provider, region, browser_only).
+        # HTTP and browser traffic normally share an endpoint, but browser
+        # selection can never stick to a SOCKS5 endpoint.
+        self._sticky: dict[tuple[str, str, bool], int] = {}
         self._cursor = 0
         self._health_task: asyncio.Task[None] | None = None
         self._started = False
@@ -401,6 +745,7 @@ class ProxyPool:
         return cls(
             endpoints,
             mode=settings.proxy_mode,
+            regions=parse_proxy_regions(settings.proxy_regions, endpoints),
             health_url=settings.proxy_health_url,
             health_interval_seconds=settings.proxy_health_interval_seconds,
             health_timeout_seconds=settings.proxy_health_timeout_seconds,
@@ -417,6 +762,36 @@ class ProxyPool:
     @property
     def mode(self) -> EgressProxyMode:
         return self._mode
+
+    @property
+    def regions(self) -> dict[str, str]:
+        """Canonical ``safe_url -> region`` mapping (a copy)."""
+        return dict(self._regions)
+
+    def has_region(self, region: str) -> bool:
+        """True when at least one endpoint carries this region tag."""
+        try:
+            tag = normalize_region_tag(region)
+        except ValueError:
+            return False
+        return any(state.region == tag for state in self._states)
+
+    def has_http_endpoint(self, region: str | None = None) -> bool:
+        """True when an HTTP(S) endpoint can serve browser egress.
+
+        SOCKS5 endpoints are valid for HTTP transports but cannot be used by
+        Playwright.  With ``region`` set, only endpoints assigned to exactly
+        that region count; an invalid tag has no HTTP endpoint.
+        """
+        if region is not None:
+            try:
+                region = normalize_region_tag(region)
+            except ValueError:
+                return False
+        return any(
+            state.endpoint.is_http and (region is None or state.region == region)
+            for state in self._states
+        )
 
     async def start(self) -> None:
         """Validate addresses, run the first probe round and start the loop."""
@@ -473,20 +848,42 @@ class ProxyPool:
         self,
         provider_id: str,
         exclude: set[int] | None = None,
+        region: str | None = None,
+        browser_only: bool = False,
     ) -> ProxyState | None:
-        """Pick a healthy proxy, keeping the previous choice per provider."""
+        """Pick a healthy proxy, keeping the previous choice per provider/region.
+
+        With ``region`` set, only endpoints carrying exactly that tag are
+        considered.  With ``browser_only``, SOCKS5 endpoints are excluded
+        because the gateway's browser egress intentionally supports only
+        HTTP(S) in phase 2 (Playwright itself supports SOCKSv5, but browser
+        SOCKS5 is not implemented).  There is no cross-region or cross-scheme
+        fallback: an empty or unhealthy selection returns ``None`` so the
+        caller fails closed.
+        """
         if self._closed or not self.enabled:
             return None
+        if region is not None:
+            try:
+                region = normalize_region_tag(region)
+            except ValueError:
+                # An invalid tag cannot match any endpoint; fail closed.
+                return None
         excluded = exclude or set()
         now = self._clock()
         available = {
-            state.index for state in self._states if self._is_available(state, now, excluded)
+            state.index
+            for state in self._states
+            if (region is None or state.region == region)
+            and (not browser_only or state.endpoint.is_http)
+            and self._is_available(state, now, excluded)
         }
         if not available:
             return None
 
         count = len(self._states)
-        sticky = self._sticky.get(provider_id)
+        sticky_key = (provider_id, region or "", browser_only)
+        sticky = self._sticky.get(sticky_key)
         if sticky is not None and sticky in available and self._states[sticky].failures == 0:
             self._activate(self._states[sticky], now)
             return self._states[sticky]
@@ -506,7 +903,7 @@ class ProxyPool:
         for offset in range(count):
             state = self._states[(start + offset) % count]
             if state.index in choices:
-                self._sticky[provider_id] = state.index
+                self._sticky[sticky_key] = state.index
                 self._activate(state, now)
                 return state
         return None
@@ -557,6 +954,8 @@ class ProxyPool:
             {
                 "index": state.index,
                 "safe_url": state.endpoint.safe_url,
+                "scheme": state.endpoint.scheme,
+                "region": state.region,
                 "healthy": state.healthy,
                 "latency_ms": state.latency_ms,
                 "failures": state.failures,
@@ -571,15 +970,26 @@ class ProxyPool:
         provider_id: str,
         *,
         verify: bool | str = True,
+        allow_hosts: Sequence[str] | None = None,
+        region: str | None = None,
     ) -> ProxyPoolTransport | None:
         """Return a transport bound to this pool, or ``None`` when disabled.
 
         ``verify`` is forwarded to the proxy transport factory.  It is needed
         because httpx ignores a custom transport's client-level ``verify``.
+        ``allow_hosts`` restricts this provider's destinations; ``None`` keeps
+        the historical "any destination" behaviour.  ``region`` restricts the
+        endpoints to exactly that operator tag.
         """
         if not self.enabled:
             return None
-        return ProxyPoolTransport(self, provider_id, verify=verify)
+        return ProxyPoolTransport(
+            self,
+            provider_id,
+            verify=verify,
+            allow_hosts=allow_hosts,
+            region=region,
+        )
 
     def _default_transport_factory(
         self, endpoint: ProxyEndpoint, verify: bool | str
@@ -762,7 +1172,14 @@ class _ProxyBodyStream(httpx.AsyncByteStream):
 
 
 class ProxyPoolTransport(httpx.AsyncBaseTransport):
-    """httpx transport that routes requests through the pool with failover."""
+    """httpx transport that routes requests through the pool with failover.
+
+    When ``allow_hosts`` is set, the destination host is checked before any
+    proxy is selected.  A denied destination is a configuration policy, not a
+    proxy failure: the transport raises :class:`EgressDestinationDenied`
+    immediately, without selecting a proxy, retrying, opening a cooldown or
+    falling back to a direct connection.
+    """
 
     def __init__(
         self,
@@ -770,26 +1187,44 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
         provider_id: str,
         *,
         verify: bool | str = True,
+        allow_hosts: Sequence[str] | None = None,
+        region: str | None = None,
     ) -> None:
         self._pool = pool
         self._provider_id = provider_id
         self._verify = verify
+        self._region = region
+        self._allow_hosts: tuple[str, ...] | None = (
+            tuple(normalize_host_pattern(pattern) for pattern in allow_hosts)
+            if allow_hosts is not None
+            else None
+        )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self._allow_hosts is not None:
+            host = _normalize_request_host(request.url.host)
+            if host is None or not host_matches_allowlist(host, self._allow_hosts):
+                display_host = host or "<unknown>"
+                raise EgressDestinationDenied(
+                    f"Egress destination '{display_host}' is not allowed by the provider allowlist",
+                    host=host,
+                )
+
         tried: set[int] = set()
         replayable = _request_is_replayable(request)
 
         for _ in range(self._pool._max_attempts):
-            state = self._pool.select(self._provider_id, exclude=tried)
+            state = self._pool.select(self._provider_id, exclude=tried, region=self._region)
             if state is None:
                 break
             tried.add(state.index)
             started = time.perf_counter()
             try:
                 proxy_transport = self._pool._get_transport(state.index, self._verify)
-            except (httpx.InvalidURL, ValueError) as exc:
-                # A malformed proxy URL or CA configuration is a proxy-side
-                # failure: mark it, move on (or fail closed) instead of a 500.
+            except (httpx.InvalidURL, ImportError, ValueError) as exc:
+                # A malformed proxy URL, a missing SOCKS5 dependency or a CA
+                # configuration error is a proxy-side failure: mark it, move
+                # on (or fail closed) instead of a 500.
                 self._pool.mark_failure(state.index, _safe_reason(exc))
                 continue
             try:
@@ -813,10 +1248,12 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
                 # proxy unhealthy is safe; replaying the request is not.
                 self._pool.mark_failure(state.index, _safe_reason(exc))
                 raise
-            if response.status_code == 407:
-                # An HTTP proxy rejected its credentials. This is a proxy
+            if response.status_code == 407 and state.endpoint.is_http:
+                # An HTTP(S) proxy rejected its credentials. This is a proxy
                 # failure, not an upstream response: close it and fail over
-                # when the body can be sent again.
+                # when the body can be sent again. A 407 that arrives through a
+                # SOCKS5 tunnel is the upstream's own response: return it and
+                # do not punish the SOCKS endpoint.
                 await response.aclose()
                 self._pool.mark_failure(state.index, "HTTP 407")
                 if not replayable:

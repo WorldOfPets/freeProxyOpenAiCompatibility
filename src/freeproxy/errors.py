@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import httpx
 from fastapi.responses import JSONResponse
 
 from .verification.instructions import error_code_for, hint_for, reason_label
@@ -21,6 +22,10 @@ PROVIDER_UNAVAILABLE_HINT = (
     "the provider may be in cooldown."
 )
 RATE_LIMIT_HINT = "Retry shortly; reduce concurrency."
+EGRESS_ALLOWLIST_HINT = (
+    "Add the destination host to the provider's egress_allow_hosts in "
+    "config/providers.json, or set egress_allow_hosts to null to allow every host."
+)
 
 
 class ProxyError(Exception):
@@ -120,6 +125,19 @@ class PayloadTooLarge(ProxyError):
             f"Request body exceeds the {limit} byte limit",
             status_code=413,
             code="payload_too_large",
+            error_type="invalid_request_error",
+            hint=PAYLOAD_TOO_LARGE_HINT,
+        )
+
+
+class TooManyChunks(ProxyError):
+    """Body-limit failure for chunked requests with too many fragments."""
+
+    def __init__(self, limit: int = 10_000) -> None:
+        super().__init__(
+            f"Request body uses more than {limit} chunks",
+            status_code=413,
+            code="request_too_many_chunks",
             error_type="invalid_request_error",
             hint=PAYLOAD_TOO_LARGE_HINT,
         )
@@ -234,6 +252,20 @@ class GatewayBusy(ProxyError):
         )
 
 
+class GatewayPaused(ProxyError):
+    """The operator paused the gateway for new client API requests."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Gateway is paused by the operator",
+            status_code=503,
+            code="gateway_paused",
+            error_type="service_unavailable_error",
+            retry_after=30,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
 class UpstreamError(ProxyError):
     def __init__(
         self,
@@ -323,6 +355,32 @@ class VerificationConflict(ProxyError):
             error_type="invalid_request_error",
             hint="Check GET /admin/verifications/{id} and retry the action.",
         )
+
+
+class EgressDestinationDenied(ProxyError, httpx.ProxyError):
+    """The provider allowlist forbids routing this destination through egress.
+
+    It doubles as an ``httpx.ProxyError`` (and therefore an
+    ``httpx.HTTPError``) so it propagates through httpx clients unchanged and
+    native providers can map it to their own error envelope.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str | None = None,
+        host: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=403,
+            code="egress_destination_denied",
+            error_type="permission_error",
+            provider=provider,
+            hint=EGRESS_ALLOWLIST_HINT,
+        )
+        self.host = host
 
 
 class ConfigurationError(RuntimeError):

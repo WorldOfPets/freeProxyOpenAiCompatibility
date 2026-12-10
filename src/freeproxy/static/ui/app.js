@@ -32,7 +32,14 @@
 
   function setText(node, text) {
     if (node) {
-      node.textContent = text === undefined || text === null ? "" : String(text);
+      const value = text === undefined || text === null ? "" : String(text);
+      node.textContent = value;
+      if (
+        node.classList.contains("profile-control__status") ||
+        node.classList.contains("gateway-switch__status")
+      ) {
+        node.title = value;
+      }
     }
   }
 
@@ -409,6 +416,9 @@
       const previous = active;
       active = next;
       busy = true;
+      const restoreFocus = inputs.includes(document.activeElement)
+        ? document.activeElement
+        : null;
       inputs.forEach((item) => {
         item.disabled = true;
       });
@@ -446,6 +456,9 @@
         inputs.forEach((item) => {
           item.disabled = false;
         });
+        if (restoreFocus) {
+          restoreFocus.focus();
+        }
       }
     }
 
@@ -453,6 +466,81 @@
       input.addEventListener("change", () => {
         void change(input);
       });
+    });
+  }
+
+  // --- gateway pause -----------------------------------------------------
+
+  function setupGatewayPause() {
+    const root = qs("[data-gateway-pause]");
+    if (!root) {
+      return;
+    }
+    const input = qs("[data-gateway-pause-input]", root);
+    const status = qs("[data-gateway-pause-status]", root);
+    if (!input || !status) {
+      return;
+    }
+    const strip = root.closest(".status-strip");
+    const stateText = qs("[data-gateway-state]");
+    const stateDot = qs("[data-gateway-state-dot]");
+    let busy = false;
+
+    function renderState(paused) {
+      if (strip) {
+        strip.classList.toggle("status-strip--paused", paused);
+      }
+      if (stateText) {
+        setText(
+          stateText,
+          paused ? "Шлюз на паузе" : stateText.dataset.defaultLabel || "Шлюз работает",
+        );
+      }
+      if (stateDot) {
+        stateDot.className = paused
+          ? "state-dot state-dot--warn"
+          : stateDot.dataset.defaultClass || "state-dot state-dot--ok";
+      }
+    }
+
+    async function apply(paused) {
+      if (busy) {
+        return;
+      }
+      busy = true;
+      const restoreFocus = document.activeElement === input;
+      input.disabled = true;
+      root.setAttribute("aria-busy", "true");
+      status.classList.remove("gateway-switch__status--bad");
+      setText(status, paused ? "Ставим на паузу…" : "Снимаем с паузы…");
+      try {
+        const data = await api("/ui/api/gateway-pause", {
+          method: "POST",
+          json: { paused },
+        });
+        const actual = Boolean(data?.paused);
+        input.checked = actual;
+        root.dataset.paused = String(actual);
+        renderState(actual);
+        setText(status, actual ? "Пауза включена." : "Пауза снята.");
+        showToast(actual ? "Шлюз поставлен на паузу" : "Пауза шлюза снята");
+      } catch (error) {
+        input.checked = !paused;
+        setText(status, `Не удалось изменить паузу: ${errorMessage(error)}`);
+        status.classList.add("gateway-switch__status--bad");
+        showToast(`Пауза шлюза: ${errorMessage(error)}`, "bad");
+      } finally {
+        busy = false;
+        input.disabled = false;
+        root.removeAttribute("aria-busy");
+        if (restoreFocus) {
+          input.focus();
+        }
+      }
+    }
+
+    input.addEventListener("change", () => {
+      void apply(input.checked);
     });
   }
 
@@ -476,10 +564,13 @@
       });
       setHidden(empty, visible !== 0);
       if (hint) {
-        hint.textContent =
-          activeFilter === "all"
-            ? `Показаны все ${cards.length} провайдеров`
-            : `Показано ${visible} из ${cards.length}`;
+        if (activeFilter === "all") {
+          hint.textContent = "";
+          hint.hidden = true;
+        } else {
+          hint.hidden = false;
+          hint.textContent = `Показано ${visible} из ${cards.length}`;
+        }
       }
     }
 
@@ -563,6 +654,15 @@
         state = "degraded";
       }
       card.dataset.state = state;
+
+      const resetButton = qs("[data-provider-reset]", card);
+      if (resetButton) {
+        resetButton.hidden = state === "disabled" || !provider.breaker?.open;
+        const empty = qs(".row-actions__empty", card);
+        if (empty) {
+          empty.hidden = !resetButton.hidden;
+        }
+      }
 
       const stateBadge = qs("[data-provider-state-badge]", card);
       if (stateBadge) {
@@ -715,9 +815,7 @@
         }
       });
       if (count) {
-        count.textContent = query
-          ? `Найдено ${visible} из ${total}`
-          : `Показаны все ${total} записей`;
+        count.textContent = `Показано ${visible} из ${total}`;
       }
       setHidden(empty, visible !== 0);
     }
@@ -747,6 +845,12 @@
     }
     const status = qs("[data-auth-export-status]");
     button.addEventListener("click", async () => {
+      const confirmed = window.confirm(
+        "Экспортировать auth-файлы? Копии не содержат значений токенов.",
+      );
+      if (!confirmed) {
+        return;
+      }
       setBusy(button, true);
       setText(status, "Экспортируем auth-файлы…");
       try {
@@ -845,6 +949,7 @@
     const follow = qs("[data-log-follow]");
     const live = qs("[data-log-live]");
     const liveText = qs("[data-log-live-text]");
+    const count = qs("[data-log-count]");
     const errorBox = qs("[data-log-error]");
     const errorText = qs("[data-log-error-text]");
     let after = Number(body.getAttribute("data-log-after") || "0");
@@ -866,6 +971,12 @@
       setText(liveText, text);
     }
 
+    function updateCount() {
+      if (count) {
+        count.textContent = `${body.querySelectorAll("tr.log-row").length} в снимке`;
+      }
+    }
+
     function emptyRow(text) {
       body.querySelector("[data-log-empty]")?.remove();
       const row = create("tr");
@@ -873,13 +984,11 @@
       const cell = create("td");
       cell.colSpan = 5;
       const box = create("div", "empty-state empty-state--compact");
-      box.append(
-        create("strong", "", text),
-        create("span", "", "Серверный буфер при этом не изменяется."),
-      );
+      box.append(create("strong", "", text));
       cell.append(box);
       row.append(cell);
       body.append(row);
+      updateCount();
     }
 
     function updateLiveFromFollow() {
@@ -926,6 +1035,7 @@
         } else if (!body.querySelector("tr.log-row")) {
           emptyRow("Новых записей нет");
         }
+        updateCount();
         after = Number(data.next_after ?? after);
         body.setAttribute("data-log-after", String(after));
         updateLiveFromFollow();
@@ -1433,6 +1543,7 @@
     setupCopyButtons();
     setupAuthForms();
     setupRateLimit();
+    setupGatewayPause();
     setupProviders();
     setupModels();
     setupAuthExport();

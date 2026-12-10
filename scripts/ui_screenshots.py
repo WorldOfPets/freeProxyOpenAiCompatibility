@@ -22,8 +22,11 @@ import asyncio
 import binascii
 import json
 import logging
+import re
+import shutil
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -37,10 +40,13 @@ import uvicorn
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProviderConfig, ProxyConfig, Settings
+from freeproxy.egress import EgressProxyMode, ProxyEndpoint, ProxyPool, parse_proxy_urls
 from freeproxy.main import create_app
+from freeproxy.ui import payloads as ui_payloads
 
 ADMIN_KEY = "screenshot-admin-key"
 CLIENT_KEY = "screenshot-client-key"
+AUTH_STORE_LABEL = "tokens.json"
 
 ANSWER = (
     "Circuit breaker — это защитный механизм: после серии ошибок он временно "
@@ -70,21 +76,54 @@ def _provider(
     concurrency: int,
     daily: int = 0,
     enabled: bool = True,
+    secure: bool = False,
+    egress_proxy: bool = False,
+    egress_allow_hosts: list[str] | None = None,
+    egress_region: str | None = None,
 ) -> ProviderConfig:
+    scheme = "https" if secure else "http"
     return ProviderConfig(
         id=provider_id,
         name=name,
-        base_url=f"http://{provider_id}.test/v1",
+        base_url=f"{scheme}://{provider_id}.test/v1",
         api_key="screenshot-upstream-key",
         prefix=provider_id,
         enabled=enabled,
         models=models,
         default_model=default_model,
-        health_url=f"http://{provider_id}.test/health",
+        health_url=f"{scheme}://{provider_id}.test/health",
         max_rpm=max_rpm,
         max_requests_per_day=daily,
         max_concurrency=concurrency,
         timeout_seconds=20,
+        egress_proxy=egress_proxy,
+        egress_allow_hosts=egress_allow_hosts,
+        egress_region=egress_region,
+    )
+
+
+async def _egress_health_probe(endpoint: ProxyEndpoint) -> float:
+    """Keep the screenshot app offline with plausible per-endpoint latencies."""
+    return (42.0, 27.0, 18.0)[endpoint.index]
+
+
+def _egress_transport(_endpoint: ProxyEndpoint, _verify: bool | str) -> httpx.AsyncBaseTransport:
+    """Serve pool traffic through the same in-process upstream stub."""
+    return httpx.MockTransport(_upstream)
+
+
+def _egress_pool() -> ProxyPool:
+    return ProxyPool(
+        parse_proxy_urls("http://8.8.8.8:8080,https://1.1.1.1:8443,socks5://9.9.9.9:1080"),
+        mode=EgressProxyMode.EGRESS,
+        regions={
+            "http://8.8.8.8:8080": "eu",
+            "https://1.1.1.1:8443": "us",
+        },
+        health_interval_seconds=3600,
+        health_timeout_seconds=1,
+        transport_factory=_egress_transport,
+        health_probe=_egress_health_probe,
     )
 
 
@@ -97,6 +136,10 @@ def _config() -> ProxyConfig:
             default_model="glm-4.7",
             max_rpm=120,
             concurrency=4,
+            secure=True,
+            egress_proxy=True,
+            egress_allow_hosts=["glm.test", "*.glm.test"],
+            egress_region="eu",
         ),
         _provider(
             "qwen",
@@ -105,6 +148,9 @@ def _config() -> ProxyConfig:
             default_model="qwen3.7-max",
             max_rpm=60,
             concurrency=2,
+            secure=True,
+            egress_proxy=True,
+            egress_region="us",
         ),
         _provider(
             "deepseek",
@@ -114,6 +160,8 @@ def _config() -> ProxyConfig:
             max_rpm=30,
             concurrency=2,
             daily=2_000,
+            secure=True,
+            egress_proxy=True,
         ),
         _provider(
             "arena",
@@ -123,6 +171,27 @@ def _config() -> ProxyConfig:
             max_rpm=20,
             concurrency=1,
             enabled=False,
+        ),
+        ProviderConfig(
+            id="yandex",
+            name="YandexGPT",
+            base_url="http://yandex.test/v1",
+            api_key="",
+            auth_mode="api-key",
+            auth_required=True,
+            folder_id="",
+            model_template="gpt://{folder}/{model}",
+            rewrite_response_model=True,
+            discover_models=False,
+            prefix="yandex",
+            enabled=False,
+            models=["yandexgpt-5.1"],
+            default_model="yandexgpt-5.1",
+            health_url="http://yandex.test/health",
+            max_rpm=10,
+            max_requests_per_day=400,
+            max_concurrency=2,
+            timeout_seconds=20,
         ),
     ]
     return ProxyConfig(
@@ -231,6 +300,26 @@ def _auth_paths(root: Path) -> AuthPaths:
     for provider in ("glm", "qwen"):
         (paths.browser_dir / provider).mkdir(parents=True, exist_ok=True)
     return paths
+
+
+def _pin_auth_store_label(store: Path) -> None:
+    """Keep the /ui/auth store label stable without a fixed on-disk path.
+
+    The real store lives in a per-run temporary directory, so its absolute
+    path changes between runs. Only the rendered label is pinned; every
+    filesystem read and write still uses *store*.
+    """
+    original = ui_payloads.safe_path
+
+    def display(value: str | Path) -> str:
+        try:
+            if Path(value) == store:
+                return AUTH_STORE_LABEL
+        except (TypeError, ValueError):
+            pass
+        return original(value)
+
+    ui_payloads.safe_path = display
 
 
 def _add_log(
@@ -349,6 +438,16 @@ def _prime_app(app: Any, base_url: str) -> None:
             )
             response.raise_for_status()
 
+    pool = getattr(app.state, "egress_pool", None)
+    if pool is not None:
+        # Show one healthy HTTP endpoint, one cooling-down HTTPS endpoint and
+        # one healthy SOCKS5 endpoint in the read-only egress card.
+        pool.mark_success(0, 42.5)
+        pool.mark_success(1, 27.0)
+        pool.mark_failure(1, "connect timeout")
+        pool.mark_failure(1, "connect timeout")
+        pool.mark_success(2, 18.4)
+
     runtime = app.state.runtimes["deepseek"]
     for _ in range(3):
         runtime.record_failure(status_code=503)
@@ -364,6 +463,31 @@ def _prime_app(app: Any, base_url: str) -> None:
     buffer = getattr(app.state, "log_buffer", None)
     if buffer is not None:
         _seed_logs(buffer)
+
+
+def _check_auth_store_label(base_url: str) -> None:
+    """Fail fast if /ui/auth stops rendering the pinned auth store label."""
+    with httpx.Client(
+        base_url=base_url, timeout=30, trust_env=False, follow_redirects=True
+    ) as client:
+        login_page = client.get("/ui/login")
+        login_page.raise_for_status()
+        match = re.search(r'name="csrf_token" value="([^"]+)"', login_page.text)
+        if match is None:
+            raise SystemExit("/ui/login did not expose a CSRF token")
+        login = client.post(
+            "/ui/login",
+            data={"admin_key": ADMIN_KEY, "csrf_token": match.group(1)},
+        )
+        login.raise_for_status()
+        auth_page = client.get("/ui/auth")
+        auth_page.raise_for_status()
+
+    label = f'<code class="auth-store__path">{AUTH_STORE_LABEL}</code>'
+    if label not in auth_page.text:
+        raise SystemExit(
+            f"/ui/auth did not render the pinned auth store label {AUTH_STORE_LABEL!r}"
+        )
 
 
 def _optimize_png(path: Path) -> None:
@@ -404,7 +528,7 @@ def _login(page: Any, base_url: str) -> None:
     page.fill("#admin-key", ADMIN_KEY)
     page.click("button[type=submit]")
     page.wait_for_url(f"{base_url}/ui")
-    page.wait_for_selector(".hero")
+    page.wait_for_selector(".status-strip")
 
 
 def _open(page: Any, base_url: str, path: str, selector: str) -> None:
@@ -465,13 +589,13 @@ def _run_browser(base_url: str, output: Path) -> int:
             _capture(page, output, "login", "desktop")
             _login(page, base_url)
 
-            _open(page, base_url, "/ui", ".hero")
+            _open(page, base_url, "/ui", ".status-strip")
             _capture(page, output, "dashboard", "desktop")
-            _open(page, base_url, "/ui/providers", ".provider-grid")
+            _open(page, base_url, "/ui/providers", ".provider-table")
             _capture(page, output, "providers", "desktop")
-            _open(page, base_url, "/ui/models", ".alias-grid")
+            _open(page, base_url, "/ui/models", ".alias-list")
             _capture(page, output, "models", "desktop")
-            _open(page, base_url, "/ui/auth", ".auth-grid")
+            _open(page, base_url, "/ui/auth", ".auth-table")
             _capture(page, output, "auth", "desktop")
             _open(page, base_url, "/ui/logs", ".logs-wrap")
             _capture(page, output, "logs", "desktop")
@@ -494,13 +618,18 @@ def _run_browser(base_url: str, output: Path) -> int:
             _capture(page, output, "login", "mobile")
             _login(page, base_url)
 
-            _open(page, base_url, "/ui", ".hero")
+            _open(page, base_url, "/ui", ".status-strip")
             _capture(page, output, "dashboard", "mobile")
-            _open(page, base_url, "/ui/providers", ".provider-grid")
+            _open(page, base_url, "/ui/providers", ".provider-table")
+            # The enabled egress card is taller than the standard 390x844
+            # viewport; capture the whole read-only card for the docs.
+            page.set_viewport_size({"width": 390, "height": 1400})
+            page.wait_for_timeout(100)
             _capture(page, output, "providers", "mobile")
-            _open(page, base_url, "/ui/models", ".alias-grid")
+            page.set_viewport_size({"width": 390, "height": 844})
+            _open(page, base_url, "/ui/models", ".alias-list")
             _capture(page, output, "models", "mobile")
-            _open(page, base_url, "/ui/auth", ".auth-grid")
+            _open(page, base_url, "/ui/auth", ".auth-table")
             _capture(page, output, "auth", "mobile")
             _open(page, base_url, "/ui/logs", ".logs-wrap")
             _capture(page, output, "logs", "mobile")
@@ -544,16 +673,22 @@ def main() -> int:
     base_url = f"http://127.0.0.1:{port}"
     # Bind a free port but advertise the normal local URL in generated configs,
     # so repeated screenshot runs produce stable images.
+    egress_pool = _egress_pool()
     app = create_app(
         _settings(),
         _config(),
         http_transport=httpx.MockTransport(_upstream),
         start_discovery=False,
+        egress_pool=egress_pool,
+        # Keep the Yandex source snapshot isolated from the repository .env.
+        yandex_env={},
     )
 
-    with tempfile.TemporaryDirectory(prefix="freeproxy-ui-screenshots-") as temp:
-        # AuthPaths refuses symlinked roots; /var is a symlink on macOS.
-        paths = _auth_paths(Path(temp).resolve())
+    # Each run gets its own auth root, so parallel runs cannot collide.
+    auth_root = Path(tempfile.mkdtemp(prefix="freeproxy-ui-screenshots-")).resolve()
+    try:
+        paths = _auth_paths(auth_root)
+        _pin_auth_store_label(paths.store)
 
         server, thread = _start_server(app, port)
         try:
@@ -561,11 +696,19 @@ def main() -> int:
             # only after startup so screenshots never touch the real auth store.
             app.state.auth_paths_loader = lambda: paths
             _prime_app(app, base_url)
+            _check_auth_store_label(base_url)
             print(f"UI: {base_url}/ui")
             code = _run_browser(base_url, output)
         finally:
             server.should_exit = True
             thread.join(timeout=10)
+    finally:
+        shutil.rmtree(auth_root, ignore_errors=True)
+        if auth_root.exists():
+            print(
+                f"warning: could not remove temporary auth root: {auth_root}",
+                file=sys.stderr,
+            )
 
     if code:
         return code

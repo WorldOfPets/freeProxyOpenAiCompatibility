@@ -14,7 +14,11 @@ Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`. Локальный HTML-ин
 `changeme`, `change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-` или
 `sk-placeholder-`. Проверка префиксная: например, `sk-your-...` отклоняется, а
 `sk-live-...` проходит. `FP_ADMIN_API_KEY`, если задан, подчиняется тем же
-правилам:
+правилам. `Settings` и шлюз проверяют это при загрузке: при найденной заглушке
+старт завершается ошибкой `FP_API_KEYS contains a public placeholder` без
+вывода значения ключа. `freeproxy-up --force-env` пересоздаёт `.env` с backup,
+но не исправляет placeholder в process environment; для явного анонимного
+loopback оставьте `FP_API_KEYS` пустым и задайте `FP_ALLOW_ANONYMOUS=true`:
 
 ```http
 Authorization: Bearer <key>
@@ -43,9 +47,12 @@ X-API-Key: <key>
 ```
 
 Админка (`/admin/*`) дополнительно требует `X-Admin-Key` (или Bearer) при
-заданном `FP_ADMIN_API_KEY`. Без admin-ключа она доступна только с loopback;
-запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
-сам пришёл с loopback. За reverse proxy всегда задавайте `FP_ADMIN_API_KEY`.
+заданном `FP_ADMIN_API_KEY`. Без admin-ключа она отвечает `403`, пока не
+включён `FP_LOCAL_UI=1`; в этом режиме она доступна только с loopback.
+Запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
+сам пришёл с loopback. Один и тот же хост reverse proxy не определяется,
+поэтому за любым прокси или на общем хосте всегда задавайте
+`FP_ADMIN_API_KEY`.
 
 ## `POST /v1/chat/completions`
 
@@ -186,7 +193,7 @@ X-Accel-Buffering: no
 ```
 
 `X-FreeProxy-Fallback: true` означает, что ответ пришёл не от первого
-кандидата alias'а. Заголовки `X-FreeProxy-Fallback` и `X-FreeProxy-Provider`
+кандидата алиаса. Заголовки `X-FreeProxy-Fallback` и `X-FreeProxy-Provider`
 считаются по фактическому списку target'ов после фильтрации: например, при
 непустом `tools` Arena исключается, а `arena-ai` начинается с Qwen. Если provider
 вернул `404 model_not_found` (например, Arena не нашла модель в каталоге),
@@ -289,9 +296,9 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:8080/v1/models
 upstream'а; статический список из конфига используется, пока discovery не удался.
 Alias'ы и маршрутизация при этом продолжают принимать настроенные ID.
 
-Посмотреть alias'ы, провайдеров и тот же список моделей без запуска клиента:
+Посмотреть алиасы, провайдеров и тот же список моделей без запуска клиента:
 `uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`);
-подробнее — [README](../README.md#модели-и-aliasы). Вывод `--json` у CLI-команд
+подробнее — [README](../README.md#модели-и-алиасы). Вывод `--json` у CLI-команд
 ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. На не-UTF консоли обычный
 вывод продолжает работать: символы, которые не может закодировать её кодовая
 страница, заменяются на `?` в stdout и на `\uXXXX` в stderr, а JSON остаётся
@@ -311,7 +318,8 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
   "version": "0.1.0",
   "environment": "local",
   "uptime_seconds": 42.1,
-  "providers": 3
+  "providers": 3,
+  "paused": false
 }
 ```
 
@@ -333,7 +341,38 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 ```
 
 Публичный `/readyz` не раскрывает коды/латентность/режим upstream'ов.
-Детали доступны в `/admin/status`.
+Детали доступны в `/admin/status`. При включённой паузе `/readyz` сразу
+отвечает `503` со `status: paused` и `Cache-Control: no-store`, намеренно без
+карты `providers`, и не опрашивает провайдеров.
+
+### Пауза шлюза
+
+Оператор может поставить шлюз на паузу из UI (`POST /ui/api/gateway-pause`).
+Endpoint требует UI-сессию и CSRF-заголовок: в режиме admin-ключа нужен вход,
+в loopback-режиме достаточно сессии, которую выдаёт `/ui`, но CSRF всё равно
+проверяется. Флаг живёт в памяти процесса: по умолчанию выключен, сбрасывается
+при перезапуске и не разделяется между несколькими worker'ами или процессами.
+Пока пауза включена, новые клиентские запросы ко всем клиентским путям
+(`/v1`, `/v1/*`, `/chat/completions`, `/responses`, `/models`) получают `503`:
+
+```json
+{
+  "error": {
+    "message": "Gateway is paused by the operator",
+    "type": "service_unavailable_error",
+    "code": "gateway_paused",
+    "param": null
+  }
+}
+```
+
+Заголовки `Retry-After: 30` и `Cache-Control: no-store`. Похожие, но не
+клиентские пути (`/v10`, `/v1alpha`) не блокируются. Блокируются только новые
+запросы; стримы, начатые до паузы, не обрываются. `/ui`, `/ui/*`, `/health`,
+`/admin/*` и `/docs` продолжают работать, `/health` отвечает `200` с
+`"paused": true`, а `/readyz` отвечает `503` с телом
+`{"status": "paused", "paused": true, ...}`, `Cache-Control: no-store` и без
+карты `providers`; upstream'ы при этом не опрашиваются.
 
 ## Админка
 
@@ -366,6 +405,8 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
     {
       "index": 0,
       "safe_url": "http://proxy.example:8080",
+      "scheme": "http",
+      "region": "eu",
       "healthy": true,
       "latency_ms": 42.5,
       "failures": 0,
@@ -376,15 +417,64 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 }
 ```
 
-`mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo;
-`username`, `password` и credential-bearing `httpx_proxy` в ответ не
-попадают. Без активного пула возвращается `enabled=false`,
+`mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo и может
+начинаться с `http://`, `https://`, `socks5://` или `socks5h://`; `scheme`
+дублирует её явно. `username`, `password` и credential-bearing `httpx_proxy` в
+ответ не попадают. `region` — операторская метка endpoint'а из
+`FP_PROXY_REGIONS` или `null`. SOCKS5 используется только для HTTP-транспортов;
+browser egress требует HTTP(S). Без активного пула возвращается `enabled=false`,
 `mode` из настроек и пустой `endpoints`. `last_error` — короткая безопасная
-причина сбоя, без URL и traceback. Полное описание режимов, переменных и
-диагностики: [egress-proxy.md](egress-proxy.md).
+причина сбоя, без URL и traceback.
 
-Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) дополнительно требуют
-`X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым
+HTTP admin endpoints отдают `egress_proxy` только с полями `enabled`, `mode` и
+`endpoints`; `configured`, `providers`, `provider_policies`, `regions` и
+`error` в HTTP-ответ не входят. Их собирает только CLI `freeproxy-status`
+локально из `.env` и `config/providers.json`: см.
+[«Egress-политика в CLI»](#egress-политика-в-cli).
+Полное описание режимов, регионов, переменных и диагностики:
+[egress-proxy.md](egress-proxy.md).
+
+В массиве `providers` (в `GET /admin/status` и `GET /admin/providers`) у
+каждого провайдера есть поля egress-политики:
+
+```json
+{
+  "egress_proxy": true,
+  "egress_browser": false,
+  "egress_allow_hosts": ["chat.example.com", "*.example.com"],
+  "egress_region": "eu"
+}
+```
+
+`egress_proxy` — HTTP-трафик провайдера через пул; `egress_browser` — только
+Playwright-контекст native Qwen/Arena. `egress_browser: true` требует
+`egress_proxy: true` и допустим только для `native: qwen`/`native: arena`;
+при `egress_browser: false` браузер идёт напрямую (`--no-proxy-server`).
+`egress_allow_hosts` — нормализованный allowlist назначений или `null`
+(разрешены все хосты). Пустой список в конфигурации запрещён; allowlist
+несовместим с `egress_browser: true`. `egress_region` — операторская метка
+региона или `null`; провайдер с регионом использует только endpoints с этой
+меткой (без кросс-регионального fallback). Запрос на хост вне allowlist
+завершается ошибкой:
+
+```json
+{
+  "error": {
+    "message": "Egress destination 'denied.example' is not allowed by the provider allowlist",
+    "type": "permission_error",
+    "code": "egress_destination_denied",
+    "param": null,
+    "hint": "Add the destination host to the provider's egress_allow_hosts in config/providers.json, or set egress_allow_hosts to null to allow every host."
+  }
+}
+```
+
+Прямого fallback при этом нет, прокси не выбирается и не штрафуется, а alias
+может перейти к следующему target. Подробности:
+[egress-proxy.md](egress-proxy.md#allowlist-назначений).
+
+Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) в режиме `FP_LOCAL_UI=1`
+дополнительно требуют `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым
 cross-site POST с loopback. GET-запросы админки доступны только с loopback и
 только при loopback `Host`.
 
@@ -394,6 +484,42 @@ cross-site POST с loopback. GET-запросы админки доступны 
 curl http://127.0.0.1:8080/admin/status \
   -H "X-Admin-Key: <admin-key>"
 ```
+
+## Egress-политика в CLI
+
+`freeproxy-status --json` собирает объект `egress_proxy` локально из `.env` и
+`config/providers.json` и отдаёт расширенный набор полей:
+
+- `mode` — `off`, `egress` или `all`;
+- `configured` — число валидных proxy URL;
+- `providers` — id opted-in провайдеров;
+- `provider_policies` — по элементу на opted-in провайдера: `id`,
+  `allow_hosts`, `region`, `browser`, `auth`;
+- `regions` — карта `safe_url -> region`;
+- `error` — безопасная ошибка конфигурации или `null`.
+
+`provider_policies` и `regions` есть только в CLI-выводе `freeproxy-status`;
+HTTP admin endpoints их не отдают. `freeproxy-check` использует общие
+настройки, но egress-объект не печатает.
+
+`provider_policies[]`:
+
+```json
+{
+  "id": "glm",
+  "allow_hosts": null,
+  "region": "eu",
+  "browser": false,
+  "auth": "direct"
+}
+```
+
+`auth` всегда равен `"direct"`: `freeproxy-auth` и `freeproxy-verify` —
+отдельные CLI-процессы, которые не используют управляемый пул. При
+самостоятельном запуске браузера они передают `--no-proxy-server`;
+`freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome и
+является ручным исключением. `browser` относится только к gateway-браузеру
+Qwen/Arena и `egress_browser`.
 
 ## Ошибки
 
@@ -436,6 +562,7 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 503 | `provider_unavailable` | все кандидаты недоступны/в cooldown |
 | 503 | `provider_busy` | не дождались слота concurrency |
 | 503 | `gateway_busy` | не дождались общего слота |
+| 503 | `gateway_paused` | оператор поставил шлюз на паузу; новые клиентские запросы отклоняются |
 | 500 | `internal_error` | непредвиденная ошибка (детали только в логе) |
 
 `408 request_timeout` возвращается только при таймауте чтения тела запроса;

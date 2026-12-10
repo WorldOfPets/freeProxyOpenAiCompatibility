@@ -15,6 +15,7 @@ from freeproxy.config import ProviderConfig, ProxyConfig, Settings
 from freeproxy.main import create_app
 
 Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
+_DEFAULT_YANDEX_ENV = object()
 
 
 @pytest.fixture(autouse=True)
@@ -26,7 +27,7 @@ def _clear_giga_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     variables stay available because some tests rely on them.
     """
     for name in list(os.environ):
-        if name.upper().startswith(("GIGA_", "FP_GIGA_")):
+        if name.upper().startswith(("GIGA_", "FP_GIGA_", "YANDEX_", "FP_YANDEX_")):
             monkeypatch.delenv(name, raising=False)
     for name in ("FP_HOME", "FP_STATE_DIR"):
         monkeypatch.delenv(name, raising=False)
@@ -49,9 +50,18 @@ def make_provider(
     max_retries: int = 0,
     session_header: bool = False,
     supports_tools: bool = True,
+    supports_vision: bool = True,
+    auth_required: bool = True,
     demo: bool = False,
     rate_limit_profile: str | None = None,
     verification: bool = False,
+    folder_id: str = "",
+    model_template: str = "{model}",
+    max_tokens_field: str = "max_tokens",
+    inject_max_tokens: bool = True,
+    discover_models: bool = True,
+    rewrite_response_model: bool = False,
+    extra_headers: dict[str, str] | None = None,
 ) -> ProviderConfig:
     return ProviderConfig(
         id=provider_id,
@@ -70,9 +80,18 @@ def make_provider(
         max_retries=max_retries,
         session_header=session_header,
         supports_tools=supports_tools,
+        supports_vision=supports_vision,
+        auth_required=auth_required,
         demo=demo,
         rate_limit_profile=rate_limit_profile,
         verification=verification,
+        folder_id=folder_id,
+        model_template=model_template,
+        max_tokens_field=max_tokens_field,
+        inject_max_tokens=inject_max_tokens,
+        discover_models=discover_models,
+        rewrite_response_model=rewrite_response_model,
+        extra_headers=extra_headers or {},
     )
 
 
@@ -135,6 +154,9 @@ def make_settings(**overrides: Any) -> Settings:
         "api_keys": "test-key-0123456789abcdef",
         "allow_anonymous": False,
         "admin_api_key": "admin-key-0123456789abcdef",
+        # Keep existing keyless-loopback UI tests focused on their scenario;
+        # the production default (False) is pinned separately.
+        "local_ui": True,
         "client_rpm": 1000,
         "client_daily_requests": 10_000,
         "anonymous_daily_requests": 10_000,
@@ -222,8 +244,11 @@ async def gateway(
     start_discovery: bool = False,
     native_http_transports: dict[str, httpx.AsyncBaseTransport] | None = None,
     native_transports: dict[str, Any] | None = None,
+    yandex_env: dict[str, str] | None | object = _DEFAULT_YANDEX_ENV,
 ) -> AsyncIterator[tuple[Any, httpx.AsyncClient]]:
     transport = httpx.MockTransport(handler)
+    if yandex_env is _DEFAULT_YANDEX_ENV:
+        yandex_env = dict(os.environ)
     app = create_app(
         settings,
         config,
@@ -231,6 +256,7 @@ async def gateway(
         native_http_transports=native_http_transports,
         native_transports=native_transports,
         start_discovery=start_discovery,
+        yandex_env=yandex_env,
     )
     async with (
         LifespanManager(app),

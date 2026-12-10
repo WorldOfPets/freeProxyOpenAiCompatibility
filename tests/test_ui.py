@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.resources
+import io
 import json
 import logging
 import re
@@ -17,13 +18,15 @@ from starlette.responses import HTMLResponse
 
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore
-from freeproxy.logging import LogBuffer, LogBufferHandler
+from freeproxy.config import ProxyConfig
+from freeproxy.logging import LogBuffer, LogBufferHandler, TextFormatter
 from freeproxy.main import create_app
 from freeproxy.services import admin_ops
 from freeproxy.ui import rendering
+from freeproxy.ui.router import _safe_provider_id
 from freeproxy.ui.security import CSP_POLICY, UISessionCapacityError, UISessionStore
 
-from .conftest import gateway, make_config, make_settings
+from .conftest import gateway, make_config, make_provider, make_settings
 
 ADMIN_KEY = "admin-key-0123456789abcdef"
 CLIENT_KEY = "test-key-0123456789abcdef"
@@ -100,6 +103,42 @@ async def test_admin_key_mode_requires_login_and_does_not_echo_key() -> None:
         assert dashboard.status_code == 200
         assert "Обзор" in dashboard.text
         assert csrf in dashboard.text
+
+
+@pytest.mark.asyncio
+async def test_login_page_hints_how_to_open_localhost_without_admin_key() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+
+        assert page.status_code == 200
+        assert 'action="/ui/login"' in page.text
+        assert "Ключ администратора" in page.text
+        assert "FP_ADMIN_API_KEY" in page.text
+        assert "uv run freeproxy-up --local-ui" in page.text
+        assert "127.0.0.1" in page.text
+        assert "окружении процесса" in page.text
+        assert "reverse proxy" in page.text
+        assert "перезапустите gateway" in page.text
+        # A hint only: no loopback bypass button, form or query flag.
+        assert "local=1" not in page.text
+        assert 'name="local"' not in page.text
+
+
+@pytest.mark.asyncio
+async def test_loopback_ui_has_no_login_hint_or_bypass() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+
+        assert page.status_code == 200
+        assert "uv run freeproxy-up --local-ui" not in page.text
+        assert "local=1" not in page.text
+        assert 'name="local"' not in page.text
 
 
 @pytest.mark.asyncio
@@ -190,6 +229,59 @@ async def test_loopback_mode_bootstraps_without_key_and_rejects_forwarding() -> 
         assert forwarded_header.status_code == 403
         foreign_host = await client.get("/ui", headers={"Host": "evil.example"})
         assert foreign_host.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_keyless_ui_and_admin_are_closed_without_local_ui() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(admin_api_key="", local_ui=False)
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        ui_page = await client.get("/ui")
+        assert ui_page.status_code == 403
+        assert "ui_forbidden" in ui_page.text
+
+        static = await client.get("/ui/static/app.css")
+        assert static.status_code == 403
+
+        denied = await client.get("/admin/status")
+        assert denied.status_code == 403
+        # Even the header that unlocks local mutations in local mode is refused.
+        denied_mutation = await client.get("/admin/status", headers={"X-FreeProxy-Admin": "true"})
+        assert denied_mutation.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_key_mode_still_requires_credentials_from_loopback() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        denied = await client.get("/admin/status")
+        assert denied.status_code == 403
+        wrong = await client.get("/admin/status", headers={"X-Admin-Key": "wrong-key"})
+        assert wrong.status_code == 403
+
+        # The login page must stay reachable so the key can actually be entered,
+        # but a pre-auth session must not be treated as authenticated.
+        login = await client.get("/ui")
+        assert login.status_code == 200
+        assert 'action="/ui/login"' in login.text
+        session = (await client.get("/ui/api/session")).json()
+        assert session["authenticated"] is False
+        assert session["admin_key_required"] is True
+        assert (await client.get("/ui/api/overview")).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_local_ui_does_not_bypass_a_configured_admin_key() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(local_ui=True), make_config(), handler) as (_app, client):
+        assert (await client.get("/ui")).status_code == 200
+        assert (await client.get("/admin/status")).status_code == 403
 
 
 @pytest.mark.asyncio
@@ -376,6 +468,53 @@ async def test_provider_reset_and_unknown_provider() -> None:
         assert missing.json()["error"]["code"] == "provider_not_found"
 
 
+def test_audit_provider_fallback_rejects_control_characters() -> None:
+    assert _safe_provider_id("glm") == "glm"
+    assert _safe_provider_id("glm\nforged") == "invalid"
+
+
+@pytest.mark.asyncio
+async def test_provider_reset_rejects_control_chars_without_forging_log_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    calls: list[str] = []
+
+    def fake_reset(_state: Any, provider_id: str) -> dict[str, Any]:
+        calls.append(provider_id)
+        return {"ok": True}
+
+    monkeypatch.setattr(admin_ops, "reset_provider", fake_reset)
+
+    captured = io.StringIO()
+    text_handler = logging.StreamHandler(captured)
+    text_handler.setFormatter(TextFormatter())
+    audit = logging.getLogger("freeproxy.audit")
+    audit.addHandler(text_handler)
+    try:
+        async with gateway(make_settings(), make_config(), handler) as (_app, client):
+            csrf = await _login(client)
+            # Drop the login audit events so the assertion sees only the reset.
+            captured.seek(0)
+            captured.truncate(0)
+            response = await client.post(
+                "/ui/api/providers/glm%0Aforged/reset",
+                headers={"X-CSRF-Token": csrf},
+            )
+    finally:
+        audit.removeHandler(text_handler)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "provider_not_found"
+    assert calls == []
+    output = captured.getvalue()
+    assert output.count("\n") == 1
+    assert "provider=invalid" in output
+    assert "forged" not in output
+
+
 @pytest.mark.asyncio
 async def test_auth_status_and_export_are_sanitized(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -436,6 +575,192 @@ async def test_auth_status_and_export_are_sanitized(
         }
         assert str(tmp_path) not in exported.text
         assert token not in exported.text
+
+
+@pytest.mark.asyncio
+async def test_yandex_auth_page_and_models_are_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+    TokenStore(paths.store).upsert(
+        "yandex",
+        {"api_key": "test-yandex-key", "folder_id": "folder-1"},
+    )
+    base = make_config()
+    yandex = make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        api_key="test-yandex-key",
+        auth_mode="api-key",
+        folder_id="folder-1",
+        model_template="gpt://{folder}/{model}",
+        discover_models=False,
+        rewrite_response_model=True,
+        health_url="https://yandex.test/v1/models",
+    )
+    config = ProxyConfig(providers=[*base.providers, yandex], aliases=base.aliases)
+
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth_page = await client.get("/ui/auth")
+        assert auth_page.status_code == 200
+        assert "API key" in auth_page.text
+        assert "Folder ID" in auth_page.text
+        assert "test-yandex-key" not in auth_page.text
+        assert "folder-1" not in auth_page.text
+
+        auth = (await client.get("/ui/api/auth")).json()
+        yandex_auth = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert yandex_auth["configured"] is True
+        assert yandex_auth["has_api_key"] is True
+        assert yandex_auth["has_folder_id"] is True
+        assert yandex_auth["profile_present"] is False
+        assert yandex_auth["source"] == "store"
+        assert "test-yandex-key" not in json.dumps(auth)
+        assert "folder-1" not in json.dumps(auth)
+
+        models = (await client.get("/ui/api/models")).json()
+        assert "yandex/yandexgpt-5.1" in {item["id"] for item in models["models"]}
+
+
+@pytest.mark.asyncio
+async def test_yandex_auth_env_only_is_visible_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.setenv("YANDEX_API_KEY", "env-yandex-key")
+    monkeypatch.setenv("YANDEX_FOLDER_ID", "env-folder")
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth = (await client.get("/ui/api/auth")).json()
+        yandex_auth = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert yandex_auth["configured"] is True
+        assert yandex_auth["has_api_key"] is True
+        assert yandex_auth["has_folder_id"] is True
+        assert yandex_auth["source"] == "env"
+        serialized = json.dumps(auth)
+        assert "env-yandex-key" not in serialized
+        assert "env-folder" not in serialized
+
+        page = await client.get("/ui/auth")
+        assert page.status_code == 200
+        assert "API key" in page.text
+        assert "Folder ID" in page.text
+        assert "Источник" in page.text
+        assert "<code>env</code>" in page.text
+        assert "env-yandex-key" not in page.text
+        assert "env-folder" not in page.text
+
+
+@pytest.mark.asyncio
+async def test_yandex_auth_from_dotenv_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        "YANDEX_API_KEY=dotenv-yandex-key\nYANDEX_FOLDER_ID=dotenv-folder\n",
+        encoding="utf-8",
+    )
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+
+    async with gateway(
+        make_settings(admin_api_key=""),
+        make_config(),
+        handler,
+        yandex_env=None,
+    ) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth = (await client.get("/ui/api/auth")).json()
+        ui_yandex = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert ui_yandex["configured"] is True
+        assert ui_yandex["source"] == "env"
+
+        admin = await client.get("/admin/auth")
+        assert admin.status_code == 200
+        admin_yandex = admin.json()["providers"]["yandex"]
+        assert admin_yandex["configured"] is True
+        assert admin_yandex["source"] == "env"
+
+        for response in (auth, admin.json()):
+            serialized = json.dumps(response)
+            assert "dotenv-yandex-key" not in serialized
+            assert "dotenv-folder" not in serialized
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    paths = AuthPaths(
+        store=tmp_path / "tokens.json",
+        browser_dir=tmp_path / "browser",
+        deepseek_repo=tmp_path / "deepseek-repo",
+        qwen_repo=tmp_path / "qwen-repo",
+        glm_repo=tmp_path / "glm-repo",
+    )
+    base = make_config()
+    yandex = make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        api_key="config-yandex-key",
+        auth_mode="api-key",
+        folder_id="config-folder",
+        model_template="gpt://{folder}/{model}",
+        discover_models=False,
+        rewrite_response_model=True,
+        health_url="https://yandex.test/v1/models",
+    )
+    config = ProxyConfig(providers=[*base.providers, yandex], aliases=base.aliases)
+
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (app, client):
+        app.state.auth_paths_loader = lambda: paths
+        await _loopback_csrf(client)
+
+        auth = (await client.get("/ui/api/auth")).json()
+        yandex_auth = next(item for item in auth["providers"] if item["provider"] == "yandex")
+        assert yandex_auth["configured"] is True
+        assert yandex_auth["source"] == "config"
+        serialized = json.dumps(auth)
+        assert "config-yandex-key" not in serialized
+        assert "config-folder" not in serialized
 
 
 @pytest.mark.asyncio
@@ -606,6 +931,61 @@ def test_packaged_templates_and_static_assets() -> None:
     assert "fp-ui-theme" in theme_init.read_text(encoding="utf-8")
 
 
+def test_ui_fonts_are_self_hosted_and_licensed() -> None:
+    package = importlib.resources.files("freeproxy")
+    ui = package / "static" / "ui"
+    fonts = ui / "fonts"
+    css = (ui / "app.css").read_text(encoding="utf-8")
+
+    assert "@font-face" in css
+    assert "IBM Plex Sans" in css
+    assert "IBM Plex Mono" in css
+    assert "fonts.googleapis.com" not in css
+    assert "fonts.gstatic.com" not in css
+    assert "@import" not in css
+
+    for name in (
+        "IBMPlexSans-Variable-cyrillic.woff2",
+        "IBMPlexSans-Variable-latin.woff2",
+        "IBMPlexMono-Regular-cyrillic.woff2",
+        "IBMPlexMono-Regular-latin.woff2",
+        "IBMPlexMono-Medium-cyrillic.woff2",
+        "IBMPlexMono-Medium-latin.woff2",
+    ):
+        data = (fonts / name).read_bytes()
+        assert data[:4] == b"wOF2", name
+        assert len(data) > 4_000, name
+
+    license_text = (fonts / "LICENSE-IBMPlex.txt").read_text(encoding="utf-8")
+    assert "SIL OPEN FONT LICENSE" in license_text
+    assert "IBM Corp." in license_text
+
+
+@pytest.mark.asyncio
+async def test_ui_font_asset_is_served_locally() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (
+        _app,
+        client,
+    ):
+        response = await client.get("/ui/static/fonts/IBMPlexSans-Variable-cyrillic.woff2")
+    assert response.status_code == 200
+    assert response.content[:4] == b"wOF2"
+
+
+def test_dashboard_ships_gateway_pause_hooks() -> None:
+    package = importlib.resources.files("freeproxy")
+    dashboard = (package / "templates" / "ui" / "dashboard.html").read_text(encoding="utf-8")
+    assert "data-gateway-pause" in dashboard
+    assert "data-gateway-pause-input" in dashboard
+    assert "data-gateway-pause-status" in dashboard
+    assert "Пауза шлюза" in dashboard
+    assert "Клиентские API" in dashboard
+    assert "/readyz" in dashboard
+
+
 def test_theme_bootstrap_precedes_stylesheet_and_css_supports_explicit_themes() -> None:
     package = importlib.resources.files("freeproxy")
     base = (package / "templates" / "ui" / "base.html").read_text(encoding="utf-8")
@@ -718,7 +1098,9 @@ async def test_logs_api_filters_and_after() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+    async with gateway(
+        make_settings(admin_api_key="", log_level="ERROR"), make_config(), handler
+    ) as (app, client):
         await _loopback_csrf(client)
         buffer = app.state.log_buffer
         assert buffer is not None

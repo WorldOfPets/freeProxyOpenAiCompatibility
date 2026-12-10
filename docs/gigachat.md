@@ -173,7 +173,10 @@ uv run freeproxy-up
 
 Полезные режимы: `--dry-run` (только план), `--no-start` (настроить, но не
 запускать шлюз), `--yes` (без вопросов), `--force-env` (пересоздать `.env` с
-бэкапом), `--opencode` (запустить OpenCode). OpenCode по умолчанию **не**
+бэкапом), `--local-ui` (очистить admin key в `.env` с бэкапом, записать
+`FP_LOCAL_UI=1` для localhost-UI; без `--force` откажется на не-loopback
+хосте), `--opencode` (запустить
+OpenCode). OpenCode по умолчанию **не**
 запускается, а в не-TTY терминале не стартует даже с `--opencode`. Остановка —
 `uv run freeproxy-down`, логи — `uv run freeproxy-logs`.
 `.env` должен быть обычным файлом: симлинк (висячий или рабочий) отклоняется
@@ -434,11 +437,13 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
    настройки нового ключа или отключения провайдера в
    `config/providers.json`.
 5. **Остальные провайдеры** очищаются так же:
-   `uv run freeproxy-auth clear --provider glm|qwen|deepseek|arena`, а
+   `uv run freeproxy-auth clear --provider glm|qwen|deepseek|arena|yandex`, а
    `--provider all` удаляет токены/cookies, браузерные профили и экспорты всех
-   четырёх store-провайдеров (`glm`, `qwen`, `deepseek`, `arena`) и `GIGA_*`
-   из `.env`. GigaChat не хранится в token store, поэтому `all` удаляет его
-   только из `.env`.
+   пяти store-провайдеров (`glm`, `qwen`, `deepseek`, `arena`, `yandex`) и
+   `GIGA_*` из `.env`. У Yandex нет браузерного профиля/экспортов, но есть
+   token-only запись `api_key`/`folder_id`; `YANDEX_*` в `.env` имеют приоритет
+   и вручную не удаляются. GigaChat не хранится в token store, поэтому `all`
+   удаляет его только из `.env`.
 
 `FP_GLM_TOKENS_DB` (пул harvested device-токенов GLM) — отдельный файл, команда
 его не удаляет. Если он больше не нужен, удалите его вручную.

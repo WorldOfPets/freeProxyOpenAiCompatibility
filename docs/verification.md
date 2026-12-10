@@ -49,9 +49,10 @@ FP_VERIFICATION_FALLBACK_ON_TIMEOUT=false
 | `FP_VERIFICATION_FALLBACK_ON_TIMEOUT` | `false` | bool | после hold-timeout продолжить alias fallback, оставив сессию открытой |
 
 В `config/providers.json` у провайдера есть флаг `"verification": true`.
-Он включён для `glm`, `qwen`, `deepseek`, `arena` и выключен для `giga` и
-`pollinations`. GigaChat обрабатывается отдельно: у него нет браузерного
-профиля, поэтому возвращается actionable-ошибка `env_config` без сессии.
+Он включён для `glm`, `qwen`, `deepseek`, `arena` и выключен для `giga`,
+`yandex` и `pollinations`. GigaChat обрабатывается отдельно: у него нет браузерного
+профиля, поэтому возвращается actionable-ошибка `env_config` без сессии. Yandex
+тоже без browser-профиля: его API-ключ вводится вручную, HITL-сессия не нужна.
 
 ## Поток
 
@@ -256,8 +257,9 @@ fallback, и ошибка GLM может быть не видна клиенту
 ## Admin API
 
 Все endpoints защищены `require_admin`; при заданном `FP_ADMIN_API_KEY`
-нужен `X-Admin-Key` (или Bearer), иначе только loopback + для POST
-`X-FreeProxy-Admin: true`.
+нужен `X-Admin-Key` (или Bearer). Без ключа они отвечают `403`, пока не
+включён `FP_LOCAL_UI=1`; в этом режиме доступен только loopback и для POST
+нужен `X-FreeProxy-Admin: true`.
 
 | Метод | Путь | Назначение |
 |---|---|---|
@@ -320,12 +322,21 @@ Audit пишется в общий structured log через logger `freeproxy.a
   режим. `prepare` только освобождает профиль, `complete` подтверждает ручное
   завершение (для `auth` дополнительно проверяется store); для captcha/WAF
   объективной проверки нет, истина — следующий upstream-запрос.
-- **Egress-прокси и HITL.** `freeproxy-auth` и `freeproxy-verify` всегда
-  открывают браузер напрямую (`--no-proxy-server`). Если у Qwen/Arena включён
-  `egress_proxy`, их gateway-браузер работает через пул, а проверка — напрямую:
-  возможен конфликт IP-сессии и повторный WAF/Cloudflare. При проблемах
-  временно уберите `egress_proxy` у провайдера и перезапустите шлюз. Подробно:
-  [egress-proxy.md](egress-proxy.md).
+- **Egress-прокси и HITL.** `freeproxy-auth` и `freeproxy-verify` — отдельные
+  CLI-процессы и не используют управляемый пул. Когда CLI сам запускает
+  браузер, он передаёт `--no-proxy-server`;
+  `freeproxy-auth login <provider> --cdp-url` — ручное подключение к внешнему
+  Chrome (его можно запустить с `--proxy-server`), а у `freeproxy-verify`
+  такого флага нет. `egress_browser` относится только к gateway-браузеру
+  Qwen/Arena. Если у Qwen/Arena включён `egress_browser: true`, их chat идёт
+  через пул, а login/verification по умолчанию — с прямого IP: возможен
+  конфликт IP-сессии и повторный WAF/Cloudflare. Если прямой IP работает,
+  уберите egress у провайдера (или поставьте `FP_PROXY_MODE=off`) и
+  перезапустите шлюз. Если login нужен именно через прокси, автоматического
+  режима нет: запустите Chrome вручную с `--proxy-server` и подключитесь через
+  `freeproxy-auth login <provider> --cdp-url`; `freeproxy-verify` такого флага
+  не имеет. Подробно:
+  [egress-proxy.md](egress-proxy.md#authverification-что-покрывает-egress).
 - `prepare`/`complete`/`cancel` — admin-only. Путь профиля возвращается только
   в admin-ответе и никогда — в клиентской ошибке. CLI принимает `store_path` и
   `profile_dir` из admin-ответа только если они строго вложены в настроенные
@@ -386,7 +397,8 @@ Audit пишется в общий structured log через logger `freeproxy.a
   раньше. Увеличьте таймаут клиента или используйте `async`.
 - **Один процесс.** Сессии и single-flight живут в памяти. Несколько
   uvicorn-воркеров увидят разные сессии и смогут открыть два профиля.
-- **Reverse proxy.** Убедитесь, что `FP_ADMIN_API_KEY` задан, а прокси не
+- **Reverse proxy.** Убедитесь, что `FP_ADMIN_API_KEY` задан (без него UI и
+  `/admin/*` закрыты, а `FP_LOCAL_UI` на прокси небезопасен), а прокси не
   режет `X-FreeProxy-Verification*`.
 - **Перезапуск.** Незавершённые сессии теряются; клиент повторит запрос и
   получит новую сессию.

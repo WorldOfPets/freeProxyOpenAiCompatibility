@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from pathlib import Path
 
 import httpx
@@ -56,11 +57,15 @@ def _write_providers(
     root: Path,
     *,
     enabled: bool = True,
-    native: str = "deepseek",
+    native: str | None = "deepseek",
     provider_id: str | None = None,
+    base_url: str | None = None,
     egress_proxy: bool = False,
+    egress_browser: bool = False,
+    egress_allow_hosts: list[str] | None = None,
+    egress_region: str | None = None,
 ) -> Path:
-    provider_id = provider_id or native
+    provider_id = provider_id or native or "generic"
     model = f"{provider_id}-chat"
     config = {
         "version": 1,
@@ -68,7 +73,7 @@ def _write_providers(
             {
                 "id": provider_id,
                 "name": f"{provider_id} native",
-                "base_url": f"http://{provider_id}.native",
+                "base_url": base_url or f"http://{provider_id}.native",
                 "auth_mode": "none",
                 "auth_required": False,
                 "native": native,
@@ -77,6 +82,9 @@ def _write_providers(
                 "models": [model],
                 "default_model": model,
                 "egress_proxy": egress_proxy,
+                "egress_browser": egress_browser,
+                "egress_allow_hosts": egress_allow_hosts,
+                "egress_region": egress_region,
             }
         ],
         "aliases": {"auto": [f"{provider_id}/{model}"]},
@@ -288,6 +296,77 @@ def test_placeholder_key_with_remote_bind_mentions_exposure(tmp_path: Path) -> N
     errors = [item for item in findings if item.level == ERROR and item.check == "client-auth"]
     assert errors
     assert "beyond loopback" in errors[0].message
+
+
+def test_blank_fp_host_is_an_env_error(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_HOST": ""})
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "env"
+        and "FP_HOST is empty or whitespace" in item.message
+    ]
+    assert errors
+    assert "uvicorn treats as all interfaces" in errors[0].message
+    assert not any(
+        item.level == OK and item.check == "env" and "Gateway bind" in item.message
+        for item in findings
+    )
+
+
+def test_placeholder_admin_key_is_error_and_hint_says_regenerated(tmp_path: Path) -> None:
+    _setup(tmp_path, admin_key="replace-with-a-long-random-admin-key-0123456789")
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "client-auth"
+        and "FP_ADMIN_API_KEY" in item.message
+    ]
+    assert errors
+    hint = errors[0].hint or ""
+    assert "generated random key" in hint
+    assert "--force-env" in hint
+
+
+def test_missing_admin_key_mentions_local_ui_opt_in(tmp_path: Path) -> None:
+    _setup(tmp_path, admin_key="")
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "client-auth"
+        and "FP_ADMIN_API_KEY is not set" in item.message
+    ]
+    assert warnings
+    assert "disabled" in warnings[0].message
+    assert "FP_LOCAL_UI=true" in (warnings[0].hint or "")
+
+
+def test_local_ui_without_admin_key_is_a_warning(tmp_path: Path) -> None:
+    _setup(tmp_path, admin_key="", extra={"FP_LOCAL_UI": "true"})
+    findings = _run(tmp_path)
+    warnings = [
+        item for item in findings if item.level == WARN and "FP_LOCAL_UI is enabled" in item.message
+    ]
+    assert warnings
+    assert "same-host reverse proxy" in (warnings[0].hint or "")
+
+
+def test_short_admin_key_is_error_with_clear_hint(tmp_path: Path) -> None:
+    _setup(tmp_path, admin_key="short-key")
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and "shorter than 16 characters" in item.message
+    ]
+    assert errors
+    assert "--local-ui" in (errors[0].hint or "")
 
 
 def test_placeholder_key_with_anonymous_is_error(tmp_path: Path) -> None:
@@ -1525,6 +1604,391 @@ def test_egress_opt_in_with_mode_off_warns_ignored(tmp_path: Path) -> None:
     assert "ignored" in warnings[0].message
 
 
+@pytest.mark.parametrize("native", ["qwen", "arena"])
+def test_egress_browser_direct_warns_for_browser_natives(tmp_path: Path, native: str) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=native,
+        egress_proxy=True,
+        egress_browser=False,
+    )
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+    browser_warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_browser" in item.message
+    ]
+
+    assert not errors
+    assert browser_warnings
+    assert "browser traffic stays direct" in browser_warnings[0].message
+    assert native in browser_warnings[0].message
+    assert 'Set "egress_browser": true' in browser_warnings[0].hint
+
+
+@pytest.mark.parametrize("native", ["qwen", "arena"])
+def test_egress_browser_opt_in_has_no_direct_warning(tmp_path: Path, native: str) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=native,
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    errors = [item for item in findings if item.level == ERROR and item.check == "egress"]
+    browser_warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_browser" in item.message
+    ]
+
+    assert not errors
+    assert not browser_warnings
+
+
+@pytest.mark.parametrize("native", ["qwen", "arena"])
+def test_egress_auth_direct_warns_for_browser_egress(tmp_path: Path, native: str) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=native,
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert warnings
+    assert native in warnings[0].message
+    assert "freeproxy-auth" in (warnings[0].hint or "")
+    assert "freeproxy-verify has no such flag" in (warnings[0].hint or "")
+    assert "egress_auth" not in warnings[0].message
+    assert "egress_auth" not in (warnings[0].hint or "")
+
+
+@pytest.mark.parametrize("native", ["glm", "deepseek"])
+def test_egress_auth_direct_warns_for_http_natives(tmp_path: Path, native: str) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(tmp_path, native=native, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert warnings
+    assert native in warnings[0].message
+
+
+@pytest.mark.parametrize(
+    ("native", "egress_browser"),
+    [("qwen", True), ("glm", False)],
+)
+def test_egress_auth_direct_warns_in_all_mode(
+    tmp_path: Path, native: str, egress_browser: bool
+) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "all",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=native,
+        egress_proxy=True,
+        egress_browser=egress_browser,
+    )
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert warnings
+    assert native in warnings[0].message
+
+
+def test_egress_auth_direct_warning_uses_custom_provider_id(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="qwen",
+        provider_id="qwen-main",
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert warnings
+    assert "qwen-main" in warnings[0].message
+
+
+@pytest.mark.parametrize("native", ["glm", "deepseek"])
+def test_egress_auth_direct_warning_absent_for_disabled_http_native(
+    tmp_path: Path, native: str
+) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(tmp_path, native=native, enabled=False, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    auth_warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert not auth_warnings
+
+
+def test_egress_auth_direct_warning_absent_without_proxy_urls(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_PROXY_MODE": "egress"})
+    _write_providers(tmp_path, native="qwen", egress_proxy=True, egress_browser=True)
+
+    findings = _run(tmp_path)
+    auth_warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert not auth_warnings
+    assert any(
+        item.level == ERROR and item.check == "egress" and "FP_PROXY_URLS is empty" in item.message
+        for item in findings
+    )
+
+
+def test_egress_auth_direct_warning_absent_for_socks_only_qwen_browser(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "socks5://proxy.example:1080",
+        },
+    )
+    _write_providers(tmp_path, native="qwen", egress_proxy=True, egress_browser=True)
+
+    findings = _run(tmp_path)
+    auth_warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert not auth_warnings
+    assert any(
+        item.level == ERROR and item.check == "egress" and "no http(s) proxy" in item.message
+        for item in findings
+    )
+
+
+def test_egress_auth_direct_warning_present_for_socks_only_glm(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "socks5://proxy.example:1080",
+        },
+    )
+    _write_providers(tmp_path, native="glm", egress_proxy=True)
+
+    findings = _run(tmp_path)
+    auth_warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert auth_warnings
+    assert "glm" in auth_warnings[0].message
+
+
+def test_egress_auth_direct_warning_absent_for_region_mismatch(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "us"}',
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="qwen",
+        egress_proxy=True,
+        egress_browser=True,
+        egress_region="eu",
+    )
+
+    findings = _run(tmp_path)
+    auth_warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert not auth_warnings
+    assert any(
+        item.level == ERROR and item.check == "egress" and "requires egress region" in item.message
+        for item in findings
+    )
+
+
+def test_egress_auth_direct_warning_absent_for_invalid_regions(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": "{not-json",
+        },
+    )
+    _write_providers(tmp_path, native="glm", egress_proxy=True)
+
+    findings = _run(tmp_path)
+    auth_warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert not auth_warnings
+    assert any(
+        item.level == ERROR
+        and item.check == "egress"
+        and "FP_PROXY_REGIONS is invalid" in item.message
+        for item in findings
+    )
+
+
+def test_egress_auth_direct_warning_absent_when_pool_off(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "off",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(tmp_path, native="qwen", egress_proxy=True, egress_browser=True)
+
+    findings = _run(tmp_path)
+    auth_warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+
+    assert not auth_warnings
+
+
+def test_egress_auth_direct_warning_skips_qwen_without_browser_egress(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(tmp_path, native="qwen", egress_proxy=True, egress_browser=False)
+
+    findings = _run(tmp_path)
+    auth_warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "auth and verification stay direct" in item.message
+    ]
+    browser_warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_browser" in item.message
+    ]
+
+    assert not auth_warnings
+    assert browser_warnings
+
+
 def test_egress_private_url_with_mode_off_is_not_error(tmp_path: Path) -> None:
     _setup(
         tmp_path,
@@ -1605,3 +2069,658 @@ def test_egress_output_never_contains_proxy_credentials(
     assert secret_pass not in output
     assert "proxy.example" not in output
     assert "1 valid proxy URL" in output
+
+
+def test_egress_allowlist_missing_generic_host_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=None,
+        base_url="https://glm.test/v1",
+        egress_proxy=True,
+        egress_allow_hosts=["other.test"],
+    )
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "egress_allow_hosts" in item.message
+    ]
+
+    assert errors
+    assert "base_url" in errors[0].message
+    assert "glm.test" in errors[0].message
+    assert "fail closed" in errors[0].message
+    assert "config/providers.json" in (errors[0].hint or "")
+    assert "null" in (errors[0].hint or "")
+
+
+def test_egress_allowlist_covering_generic_hosts_has_no_finding(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "all",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=None,
+        base_url="https://glm.test/v1",
+        egress_proxy=True,
+        egress_allow_hosts=["glm.test"],
+    )
+
+    findings = _run(tmp_path)
+    allowlist_findings = [
+        item for item in findings if item.check == "egress" and "egress_allow_hosts" in item.message
+    ]
+
+    assert allowlist_findings == []
+
+
+def test_egress_allowlist_missing_control_host_warns_in_egress_mode(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=None,
+        base_url="https://glm.test/v1",
+        egress_proxy=True,
+        egress_allow_hosts=["other.test"],
+    )
+
+    findings = _run(tmp_path)
+    control_findings = [
+        item
+        for item in findings
+        if item.check == "egress"
+        and "egress_allow_hosts" in item.message
+        and "models_url" in item.message
+    ]
+
+    assert control_findings
+    assert control_findings[0].level == WARN
+    assert "all mode" in (control_findings[0].hint or "")
+
+
+def test_egress_allowlist_native_provider_warns_unverifiable(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="deepseek",
+        egress_proxy=True,
+        egress_allow_hosts=["chat.deepseek.com"],
+    )
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_allow_hosts" in item.message
+    ]
+
+    assert warnings
+    assert "native provider" in warnings[0].message
+    assert "real upstream host" in warnings[0].message
+
+
+@pytest.mark.parametrize(
+    ("mode", "needle"),
+    [
+        ("egress", "no effect"),
+        ("all", "only to catalog HTTP"),
+    ],
+)
+def test_egress_allowlist_arena_warns_about_partial_coverage(
+    tmp_path: Path,
+    mode: str,
+    needle: str,
+) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": mode,
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="arena",
+        egress_proxy=True,
+        egress_allow_hosts=["arena.ai"],
+    )
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN
+        and item.check == "egress"
+        and "egress_allow_hosts" in item.message
+        and "Arena" in item.message
+    ]
+
+    assert warnings
+    assert needle in warnings[0].message
+    assert "ACL" in (warnings[0].hint or "")
+
+
+def test_egress_regions_unknown_key_is_error_without_secrets(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://other.example:8080": "eu"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "FP_PROXY_REGIONS" in item.message
+    ]
+
+    assert errors
+    assert "unknown proxy" in errors[0].message
+    assert "credentials" not in errors[0].message
+
+
+def test_egress_regions_reject_credentials_in_key(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://alice:topsecret@proxy.example:8080": "eu"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "FP_PROXY_REGIONS" in item.message
+    ]
+
+    assert errors
+    assert "credentials" in errors[0].message
+    assert "topsecret" not in errors[0].message
+    assert "alice" not in errors[0].message
+
+
+def test_egress_regions_invalid_tag_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "eu west"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "FP_PROXY_REGIONS" in item.message
+    ]
+
+    assert errors
+    assert "proxy regions entry 1" in errors[0].message
+
+
+def test_egress_regions_valid_mapping_has_no_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "EU"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True, egress_region="eu")
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "region" in item.message.lower()
+    ]
+    assert any(
+        item.level == OK and item.check == "egress" and "FP_PROXY_REGIONS" in item.message
+        for item in findings
+    )
+
+
+def test_egress_provider_region_without_endpoint_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "us"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True, egress_region="eu")
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "requires egress region 'eu'" in item.message
+    ]
+
+    assert errors
+    assert "cross-region" in (errors[0].hint or "")
+
+
+def test_egress_provider_region_with_mode_off_is_not_error(tmp_path: Path) -> None:
+    _setup(tmp_path, extra={"FP_PROXY_MODE": "off"})
+    _write_providers(tmp_path, egress_proxy=True, egress_region="eu")
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "requires egress region" in item.message
+    ]
+
+
+def test_egress_disabled_provider_missing_region_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "us"}',
+        },
+    )
+    _write_providers(
+        tmp_path,
+        enabled=False,
+        egress_proxy=True,
+        egress_region="eu",
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "requires egress region" in item.message
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "needle"),
+    [
+        ("egress", "no effect"),
+        ("all", "only to Arena catalog HTTP"),
+    ],
+)
+def test_egress_region_arena_without_browser_warns(
+    tmp_path: Path,
+    mode: str,
+    needle: str,
+) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": mode,
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "eu"}',
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="arena",
+        egress_proxy=True,
+        egress_browser=False,
+        egress_region="eu",
+    )
+
+    findings = _run(tmp_path)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_region" in item.message
+    ]
+
+    assert warnings
+    assert needle in warnings[0].message
+    assert "egress_browser=true" in (warnings[0].hint or "")
+
+
+def test_egress_region_arena_with_browser_has_no_region_warning(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "all",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "eu"}',
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="arena",
+        egress_proxy=True,
+        egress_browser=True,
+        egress_region="eu",
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "egress_region" in item.message
+    ]
+
+
+def test_egress_browser_with_socks_only_pool_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "socks5://socks.proxy:1080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="qwen",
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "no http(s) proxy" in item.message
+    ]
+
+    assert errors
+    assert "intentionally supports only HTTP(S)" in (errors[0].hint or "")
+    assert "SOCKSv5" in (errors[0].hint or "")
+
+
+def test_egress_browser_with_mixed_pool_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "socks5://socks.proxy:1080,http://http.proxy:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="qwen",
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item for item in findings if item.level == ERROR and "no http(s) proxy" in item.message
+    ]
+
+
+def test_egress_socks_without_browser_egress_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "socks5://socks.proxy:1080",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True)
+
+    findings = _run(tmp_path)
+    assert not [
+        item for item in findings if item.level == ERROR and "no http(s) proxy" in item.message
+    ]
+
+
+def test_egress_browser_socks_only_with_mode_off_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "off",
+            "FP_PROXY_URLS": "socks5://socks.proxy:1080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native="qwen",
+        egress_proxy=True,
+        egress_browser=True,
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item for item in findings if item.level == ERROR and "no http(s) proxy" in item.message
+    ]
+
+
+def _egress_ctx(tmp_path: Path, *, raw: dict[str, str], providers_path: Path) -> doctor._Context:
+    return doctor._Context(
+        cwd=tmp_path,
+        raw={**raw, "FP_PROVIDERS_FILE": str(providers_path)},
+        env_file=None,
+        settings=None,
+    )
+
+
+def test_egress_dns_private_resolution_is_error(tmp_path: Path, monkeypatch) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = _egress_ctx(
+        tmp_path,
+        raw={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+        providers_path=providers_path,
+    )
+
+    def fake_getaddrinfo(host, port, *, type=None):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", fake_getaddrinfo)
+
+    findings = doctor._egress_findings(ctx, include_network=True)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "resolves to a private" in item.message
+    ]
+
+    assert errors
+    assert "proxy.example" in errors[0].message
+    assert "127.0.0.1" in errors[0].message
+
+
+def test_egress_dns_private_resolution_allowed_when_opted_in(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = _egress_ctx(
+        tmp_path,
+        raw={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_ALLOW_PRIVATE": "true",
+        },
+        providers_path=providers_path,
+    )
+
+    def forbidden_getaddrinfo(*args, **kwargs):
+        raise AssertionError("DNS must not be checked when private addresses are allowed")
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", forbidden_getaddrinfo)
+
+    findings = doctor._egress_findings(ctx, include_network=True)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "resolves to a private" in item.message
+    ]
+
+
+def test_egress_dns_resolution_failure_is_warning(tmp_path: Path, monkeypatch) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = _egress_ctx(
+        tmp_path,
+        raw={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+        providers_path=providers_path,
+    )
+
+    def failing_getaddrinfo(*args, **kwargs):
+        raise socket.gaierror("name resolution failed")
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", failing_getaddrinfo)
+
+    findings = doctor._egress_findings(ctx, include_network=True)
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "egress" and "could not be resolved" in item.message
+    ]
+
+    assert warnings
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "resolves to a private" in item.message
+    ]
+
+
+def test_egress_dns_check_is_skipped_without_network(tmp_path: Path, monkeypatch) -> None:
+    providers_path = _write_providers(tmp_path, egress_proxy=True)
+    ctx = _egress_ctx(
+        tmp_path,
+        raw={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+        providers_path=providers_path,
+    )
+
+    def forbidden_getaddrinfo(*args, **kwargs):
+        raise AssertionError("--no-network must not resolve proxy hosts")
+
+    monkeypatch.setattr(doctor.socket, "getaddrinfo", forbidden_getaddrinfo)
+
+    findings = doctor._egress_findings(ctx)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR
+        and item.check == "egress"
+        and "could not be resolved" in item.message
+    ]
+
+
+def test_egress_disabled_generic_http_upstream_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        enabled=False,
+        native=None,
+        base_url="http://glm.test/v1",
+        egress_proxy=True,
+    )
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "not HTTPS" in item.message
+    ]
+
+
+def test_egress_enabled_generic_http_upstream_is_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        native=None,
+        base_url="http://glm.test/v1",
+        egress_proxy=True,
+    )
+
+    findings = _run(tmp_path)
+    errors = [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "not HTTPS" in item.message
+    ]
+
+    assert errors
+
+
+def test_egress_disabled_giga_tls_check_is_not_error(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "GIGA_VERIFY_SSL": "false",
+        },
+    )
+    _write_providers(tmp_path, enabled=False, native="giga", egress_proxy=True)
+
+    findings = _run(tmp_path)
+    assert not [
+        item
+        for item in findings
+        if item.level == ERROR and item.check == "egress" and "GIGA_VERIFY_SSL" in item.message
+    ]

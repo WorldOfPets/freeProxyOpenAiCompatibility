@@ -133,7 +133,7 @@ Next steps
 Windows:  freeproxy-up.cmd
 Linux:    ./freeproxy-up
 
-Both launchers create .env with client/admin keys (values are not printed),
+Both launchers create .env with a client key (values are not printed),
 run the doctor, optionally install the GigaChat CA bundle and start the
 gateway in the background.  Use freeproxy-auth to log in to the web providers.
 The core archive needs Chromium for Qwen: run install-browser.cmd (Windows) or

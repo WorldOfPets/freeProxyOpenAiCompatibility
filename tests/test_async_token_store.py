@@ -240,7 +240,9 @@ async def test_admin_auth_offloads_store_status(tmp_path, monkeypatch):
         )
 
     assert response.status_code == 200
-    assert response.json()["providers"] == {"qwen": {"configured": True}}
+    providers = response.json()["providers"]
+    assert providers["qwen"] == {"configured": True}
+    assert providers["yandex"]["configured"] is False
     assert response.json()["store"].endswith("tokens.json")
     assert len(paths_seen) == 1
     assert paths_seen[0] != main_thread

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 from urllib.parse import urlsplit
@@ -29,6 +29,7 @@ from .config import (
     ProxyConfig,
     Settings,
     is_loopback_host,
+    load_env_values,
     load_proxy_config,
     validation_errors,
 )
@@ -36,7 +37,7 @@ from .egress import EgressProxyMode, ProxyPool
 from .errors import ConfigurationError, ProxyError, VerificationRequired
 from .logging import configure_logging
 from .metrics import Metrics
-from .middleware import RequestContextMiddleware
+from .middleware import GatewayPauseMiddleware, RequestContextMiddleware
 from .native.arena import create_arena_app
 from .native.deepseek import create_deepseek_app
 from .native.giga import create_giga_app, resolve_giga_verify
@@ -66,9 +67,14 @@ async def _discover_loop(
     timeout_seconds: float,
 ) -> None:
     while True:
-        # Disabled providers (including the opt-in demo) must not be contacted
-        # for model discovery. Their config is still kept for status output.
-        enabled = [runtime for runtime in runtimes.values() if runtime.config.enabled]
+        # Disabled providers (including the opt-in demo) and static registries
+        # must not be contacted for model discovery. Their config is still kept
+        # for status output.
+        enabled = [
+            runtime
+            for runtime in runtimes.values()
+            if runtime.config.enabled and runtime.config.discover_models
+        ]
         await asyncio.gather(
             *(runtime.refresh_models(timeout_seconds) for runtime in enabled),
             return_exceptions=True,
@@ -113,17 +119,21 @@ def _giga_provider_config(provider: ProviderConfig, settings: Settings) -> Provi
 
 
 def _browser_proxy_provider(
-    pool: ProxyPool, provider_id: str
+    pool: ProxyPool,
+    provider_id: str,
+    region: str | None = None,
 ) -> Callable[[], tuple[int, dict[str, str]] | None]:
     """Bind the egress pool to a Playwright ``proxy=`` selector.
 
     The returned callable yields ``(index, playwright_proxy)`` or ``None``
     when no healthy proxy is available; the browser transport fails closed in
-    that case.  Only the index is ever logged.
+    that case.  Only the index is ever logged.  ``region`` scopes the selection
+    exactly like the HTTP transport, so one provider/region keeps one sticky
+    endpoint for both paths.
     """
 
     def select() -> tuple[int, dict[str, str]] | None:
-        state = pool.select(provider_id)
+        state = pool.select(provider_id, region=region, browser_only=True)
         if state is None:
             return None
         return state.index, state.endpoint.playwright_proxy
@@ -160,9 +170,13 @@ def create_app(
     native_transports: dict[str, Any] | None = None,
     start_discovery: bool = True,
     egress_pool: ProxyPool | None = None,
+    yandex_env: Mapping[str, str] | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
-    proxy_config = proxy_config or load_proxy_config(settings.providers_file)
+    proxy_config = proxy_config or load_proxy_config(
+        settings.providers_file,
+        auth_store=settings.auth_store_path,
+    )
     if settings.default_alias not in proxy_config.aliases:
         available = ", ".join(sorted(proxy_config.aliases)) or "none"
         raise ConfigurationError(
@@ -175,6 +189,12 @@ def create_app(
             "UI and admin API are reachable over HTTP on non-loopback host %s; "
             "use a TLS reverse proxy",
             settings.host,
+        )
+    if settings.local_ui and not settings.admin_key:
+        logger.warning(
+            "FP_LOCAL_UI is enabled without FP_ADMIN_API_KEY: /ui and /admin/* are "
+            "open to loopback callers. A same-host reverse proxy is NOT detected, "
+            "so keep FP_ADMIN_API_KEY on a shared or proxied host."
         )
 
     @asynccontextmanager
@@ -200,11 +220,41 @@ def create_app(
                 control_client: httpx.AsyncClient | None = None
                 profile_controller = None
                 proxy_opt_in = pool is not None and pool.enabled and provider.egress_proxy
-                if proxy_opt_in and provider.native is None:
+                if (
+                    proxy_opt_in
+                    and provider.enabled
+                    and provider.egress_region is not None
+                    and not pool.has_region(provider.egress_region)
+                ):
+                    raise ConfigurationError(
+                        f"Provider '{provider.id}' requires egress region "
+                        f"'{provider.egress_region}', but no configured proxy has that "
+                        "region; set FP_PROXY_REGIONS or remove egress_region."
+                    )
+                if (
+                    proxy_opt_in
+                    and provider.enabled
+                    and provider.egress_browser
+                    and not pool.has_http_endpoint(provider.egress_region)
+                ):
+                    region_hint = (
+                        f" in region '{provider.egress_region}'"
+                        if provider.egress_region is not None
+                        else ""
+                    )
+                    raise ConfigurationError(
+                        f"Provider '{provider.id}' enables browser egress{region_hint}, "
+                        "but the egress pool has no http(s) proxy. Browser egress in "
+                        "phase 2 intentionally supports only HTTP(S): Playwright itself "
+                        "supports SOCKSv5, but SOCKS5 is not implemented for browser "
+                        "traffic. Add an http:// or https:// proxy or disable "
+                        "egress_browser."
+                    )
+                if proxy_opt_in and provider.enabled and provider.native is None:
                     _require_https_egress_urls(provider)
                 proxy_verify: bool | str = True
                 if provider.native == "giga":
-                    if proxy_opt_in:
+                    if proxy_opt_in and provider.enabled:
                         if not settings.giga_verify_ssl:
                             raise ConfigurationError(
                                 "GigaChat egress proxying requires TLS verification; "
@@ -223,12 +273,23 @@ def create_app(
                         settings.giga_verify_ssl, settings.giga_ca_bundle
                     )
                 proxy_transport = (
-                    pool.transport(provider.id, verify=proxy_verify) if proxy_opt_in else None
+                    pool.transport(
+                        provider.id,
+                        verify=proxy_verify,
+                        allow_hosts=provider.egress_allow_hosts,
+                        region=provider.egress_region,
+                    )
+                    if proxy_opt_in
+                    else None
                 )
                 browser_proxy_provider = None
                 browser_proxy_failure = None
-                if proxy_opt_in and pool is not None:
-                    browser_proxy_provider = _browser_proxy_provider(pool, provider.id)
+                if proxy_opt_in and provider.egress_browser:
+                    browser_proxy_provider = _browser_proxy_provider(
+                        pool,
+                        provider.id,
+                        provider.egress_region,
+                    )
                     browser_proxy_failure = pool.mark_failure
                 if provider.native is not None:
                     # Test transports double as the direct token path for
@@ -401,6 +462,7 @@ def create_app(
                 metrics,
                 global_max_concurrency=client_policy.global_max_concurrency,
                 verification=verification,
+                egress_pool=pool,
             )
 
             app.state.settings = settings
@@ -413,6 +475,9 @@ def create_app(
             app.state.proxy = proxy
             app.state.verification_broker = verification
             app.state.auth_paths_loader = AuthPaths.from_env
+            # Stable merged .env + process snapshot for UI/status source
+            # labels. Tests may inject yandex_env to stay isolated.
+            app.state.yandex_env = dict(yandex_env) if yandex_env is not None else load_env_values()
             app.state.started_at = time.time()
 
             if start_discovery:
@@ -471,7 +536,14 @@ def create_app(
     app.state.log_buffer = log_buffer
     app.state.ui_sessions = UISessionStore()
     app.state.admin_auth_throttle = AuthThrottle()
+    # Process-local operator pause, default off and reset on restart.
+    app.state.gateway_paused = False
 
+    # Gateway pause sits between RequestContext and the router: it runs after
+    # request IDs/security headers/access logging are installed, but before
+    # auth and any provider work. Registration order is reversed at runtime,
+    # so it is added before RequestContext (and BodyLimit is added after both).
+    app.add_middleware(GatewayPauseMiddleware)
     app.add_middleware(
         RequestContextMiddleware,
         profile_ref=lambda: (

@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from freeproxy import status, up
+from freeproxy.auth.yandex_state import yandex_auth_state
 from tests.test_doctor import TEST_CA_PEM
 
 from ._platform import requires_posix
@@ -20,7 +21,7 @@ GIGA_SECRET = "fake-giga-auth-secret-value"
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
-        if name.startswith(("FP_", "GIGA_")):
+        if name.startswith(("FP_", "GIGA_", "YANDEX_")):
             monkeypatch.delenv(name, raising=False)
 
 
@@ -36,6 +37,9 @@ def _write_providers(
     *,
     enabled: bool = True,
     egress_proxy: bool = False,
+    egress_browser: bool = False,
+    egress_allow_hosts: list[str] | None = None,
+    egress_region: str | None = None,
 ) -> Path:
     config = {
         "version": 1,
@@ -52,6 +56,9 @@ def _write_providers(
                 "models": ["deepseek-chat"],
                 "default_model": "deepseek-chat",
                 "egress_proxy": egress_proxy,
+                "egress_browser": False,
+                "egress_allow_hosts": egress_allow_hosts,
+                "egress_region": egress_region,
             },
             {
                 "id": "qwen",
@@ -65,6 +72,7 @@ def _write_providers(
                 "models": ["qwen3-max", "qwen3-plus"],
                 "default_model": "qwen3-max",
                 "egress_proxy": egress_proxy,
+                "egress_browser": egress_browser,
             },
         ],
         "aliases": {"auto": ["deepseek/deepseek-chat", "qwen/qwen3-max"]},
@@ -340,6 +348,83 @@ def test_auth_store_and_gigachat_states_without_secrets(
         assert KEY not in output
         assert ADMIN not in output
         assert "cookie-secret-value" not in output
+
+
+def test_yandex_status_from_store_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup(tmp_path)
+    key = "test-yandex-key"
+    folder = "folder-1"
+    _write_store(
+        tmp_path,
+        entries={"yandex": {"api_key": key, "folder_id": folder}},
+    )
+
+    store_data = status.collect(cwd=tmp_path, include_network=False)
+    store_yandex = store_data["auth"]["providers"]["yandex"]
+    assert store_yandex["configured"] is True
+    assert store_yandex["has_api_key"] is True
+    assert store_yandex["has_folder_id"] is True
+    assert store_yandex["source"] == "store"
+
+    monkeypatch.setenv("YANDEX_API_KEY", "env-yandex-key")
+    monkeypatch.setenv("YANDEX_FOLDER_ID", "env-folder")
+    env_data = status.collect(cwd=tmp_path, include_network=False)
+    env_yandex = env_data["auth"]["providers"]["yandex"]
+    assert env_yandex["configured"] is True
+    assert env_yandex["source"] == "env"
+
+    for data in (store_data, env_data):
+        human = status.render(data)
+        machine = json.dumps(data)
+        for output in (human, machine):
+            assert "test-yandex-key" not in output
+            assert "env-yandex-key" not in output
+            assert "folder-1" not in output
+            assert "env-folder" not in output
+    rendered = status.render(env_data)
+    assert "yandex" in rendered
+    assert "api_key=yes" in rendered
+    assert "folder=yes" in rendered
+    assert "source=env" in rendered
+
+
+def test_yandex_auth_state_source_priority() -> None:
+    store = yandex_auth_state(
+        store_api_key="store-key",
+        store_folder_id="store-folder",
+    )
+    assert store["configured"] is True
+    assert store["source"] == "store"
+
+    env = yandex_auth_state(
+        env_api_key="env-key",
+        env_folder_id="env-folder",
+        config_api_key="config-key",
+        config_folder_id="config-folder",
+        store_api_key="store-key",
+        store_folder_id="store-folder",
+    )
+    assert env["configured"] is True
+    assert env["source"] == "env"
+
+    config = yandex_auth_state(
+        config_api_key="config-key",
+        config_folder_id="config-folder",
+    )
+    assert config["configured"] is True
+    assert config["source"] == "config"
+
+    partial = yandex_auth_state(store_api_key="store-key")
+    assert partial["configured"] is False
+    assert partial["has_api_key"] is True
+    assert partial["has_folder_id"] is False
+
+    placeholder = yandex_auth_state(
+        env_api_key="replace-with-a-yandex-key",
+        env_folder_id="folder-1",
+    )
+    assert placeholder["configured"] is False
+    assert placeholder["has_api_key"] is False
 
 
 def test_gigachat_fp_aliases_are_recognized(
@@ -836,6 +921,8 @@ def test_egress_proxy_defaults_to_off(tmp_path: Path) -> None:
         "mode": "off",
         "configured": 0,
         "providers": [],
+        "provider_policies": [],
+        "regions": {},
         "error": None,
     }
     human = status.render(data)
@@ -855,7 +942,7 @@ def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
             ),
         },
     )
-    _write_providers(tmp_path, egress_proxy=True)
+    _write_providers(tmp_path, egress_proxy=True, egress_browser=True)
 
     data = status.collect(cwd=tmp_path, include_network=False)
 
@@ -863,6 +950,23 @@ def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
         "mode": "egress",
         "configured": 2,
         "providers": ["deepseek", "qwen"],
+        "provider_policies": [
+            {
+                "id": "deepseek",
+                "allow_hosts": None,
+                "region": None,
+                "browser": False,
+                "auth": "direct",
+            },
+            {
+                "id": "qwen",
+                "allow_hosts": None,
+                "region": None,
+                "browser": True,
+                "auth": "direct",
+            },
+        ],
+        "regions": {},
         "error": None,
     }
     human = status.render(data)
@@ -874,6 +978,106 @@ def test_egress_proxy_reports_mode_count_and_opt_in(tmp_path: Path) -> None:
         assert "proxy-two.example" not in output
     assert "Egress proxy" in human
     assert "deepseek, qwen" in human
+
+
+def test_egress_provider_policies_mark_auth_direct_without_secrets(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy-user:proxy-pass@proxy-one.example:8080",
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True, egress_browser=True)
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+    policies = data["egress_proxy"]["provider_policies"]
+
+    assert policies
+    assert all(policy["auth"] == "direct" for policy in policies)
+    assert all(
+        set(policy) == {"id", "allow_hosts", "region", "browser", "auth"} for policy in policies
+    )
+    human = status.render(data)
+    machine = json.dumps(data)
+    for output in (human, machine):
+        assert "proxy-user" not in output
+        assert "proxy-pass" not in output
+        assert "proxy-one.example" not in output
+    assert "auth direct" in human
+
+
+def test_egress_proxy_reports_destination_allowlist(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+    _write_providers(
+        tmp_path,
+        egress_proxy=True,
+        egress_allow_hosts=["Chat.DeepSeek.com.", "*.deepseek.com"],
+    )
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+
+    assert data["egress_proxy"]["provider_policies"] == [
+        {
+            "id": "deepseek",
+            "allow_hosts": ["chat.deepseek.com", "*.deepseek.com"],
+            "region": None,
+            "browser": False,
+            "auth": "direct",
+        },
+        {
+            "id": "qwen",
+            "allow_hosts": None,
+            "region": None,
+            "browser": False,
+            "auth": "direct",
+        },
+    ]
+    human = status.render(data)
+    assert "chat.deepseek.com" in human
+    assert "*.deepseek.com" in human
+
+
+def test_egress_proxy_reports_regions_and_provider_region(tmp_path: Path) -> None:
+    _setup(
+        tmp_path,
+        extra={
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "EU"}',
+        },
+    )
+    _write_providers(tmp_path, egress_proxy=True, egress_region="eu")
+
+    data = status.collect(cwd=tmp_path, include_network=False)
+
+    assert data["egress_proxy"]["regions"] == {"http://proxy.example:8080": "eu"}
+    assert data["egress_proxy"]["provider_policies"] == [
+        {
+            "id": "deepseek",
+            "allow_hosts": None,
+            "region": "eu",
+            "browser": False,
+            "auth": "direct",
+        },
+        {
+            "id": "qwen",
+            "allow_hosts": None,
+            "region": None,
+            "browser": False,
+            "auth": "direct",
+        },
+    ]
+    human = status.render(data)
+    assert "http://proxy.example:8080 -> eu" in human
+    assert "region eu" in human
+    assert "proxy-pass" not in human
 
 
 def test_egress_proxy_invalid_url_reports_error_without_secrets(tmp_path: Path) -> None:
@@ -985,3 +1189,18 @@ def test_egress_raw_fallback_private_flag_still_defaults_to_false() -> None:
     assert payload["configured"] == 1
     assert payload["error"] is not None
     assert "private or local" in payload["error"]
+
+
+def test_egress_raw_fallback_parses_proxy_regions() -> None:
+    payload = status._egress_payload(
+        None,
+        None,
+        {
+            "FP_PROXY_MODE": "egress",
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+            "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "EU"}',
+        },
+    )
+
+    assert payload["regions"] == {"http://proxy.example:8080": "eu"}
+    assert payload["error"] is None

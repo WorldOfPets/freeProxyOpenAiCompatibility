@@ -9,7 +9,9 @@ from typing import Any
 import httpx
 import pytest
 
-from .conftest import gateway, make_config, make_settings, sse_response
+from freeproxy.config import ProxyConfig
+
+from .conftest import gateway, make_config, make_provider, make_settings, sse_response
 
 CSRF_META = re.compile(r'name="csrf-token" content="([^"]+)"')
 
@@ -79,6 +81,49 @@ async def test_test_chat_streams_meta_delta_and_done() -> None:
     assert isinstance(meta["request_id"], str) and meta["request_id"]
     assert "".join(data["content"] for name, data in events if name == "delta") == "Hello"
     assert events[-1][1] == {"finish_reason": "stop"}
+
+
+@pytest.mark.asyncio
+async def test_test_chat_routes_yandex_model() -> None:
+    seen: dict[str, Any] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"ok": True})
+        seen.update(json.loads(request.content))
+        return sse_response()
+
+    base = make_config()
+    yandex = make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        api_key="test-yandex-key",
+        auth_mode="api-key",
+        folder_id="folder-1",
+        model_template="gpt://{folder}/{model}",
+        discover_models=False,
+        rewrite_response_model=True,
+        health_url="https://yandex.test/v1/models",
+    )
+    config = ProxyConfig(providers=[*base.providers, yandex], aliases=base.aliases)
+
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (_app, client):
+        csrf = await _csrf(client)
+        response = await client.post(
+            "/ui/api/test-chat",
+            json={"model": "yandex/yandexgpt-5.1", "prompt": "hi"},
+            headers={"X-CSRF-Token": csrf},
+        )
+
+    events = parse_events(response.text)
+    meta = events[0][1]
+    assert meta["provider"] == "yandex"
+    assert meta["model"] == "yandexgpt-5.1"
+    assert seen["model"] == "gpt://folder-1/yandexgpt-5.1"
+    assert "client-key" not in response.text
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,7 @@ from dotenv import dotenv_values
 from pydantic import ValidationError
 
 from .auth.store import AuthStoreError, TokenStore
+from .auth.yandex_state import yandex_auth_state
 from .cli_io import json_dumps, make_output_robust
 from .config import (
     ConfigurationError,
@@ -35,12 +36,17 @@ from .config import (
     resolve_giga_env,
     validation_errors,
 )
-from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_urls
+from .egress import (
+    EgressProxyMode,
+    ProxyEndpoint,
+    parse_proxy_regions,
+    parse_proxy_urls,
+)
 from .ports import parse_port
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
-TOKEN_PROVIDERS = ("glm", "qwen", "deepseek", "arena")
+TOKEN_PROVIDERS = ("glm", "qwen", "deepseek", "arena", "yandex")
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
 
@@ -384,7 +390,16 @@ def _local_config(
         )
         default_alias = env_value(raw, "FP_DEFAULT_ALIAS") or "auto"
     try:
-        return load_proxy_config(providers_file, env=raw), providers_file, default_alias, None
+        return (
+            load_proxy_config(
+                providers_file,
+                env=raw,
+                auth_store=settings.auth_store_path if settings is not None else None,
+            ),
+            providers_file,
+            default_alias,
+            None,
+        )
     except ConfigurationError as exc:
         return None, providers_file, default_alias, str(exc)
     except (OSError, UnicodeError) as exc:
@@ -407,6 +422,7 @@ def _egress_payload(
         mode = settings.proxy_mode
         urls = settings.proxy_urls.get_secret_value()
         allow_private = settings.proxy_allow_private
+        regions_raw: str | dict[str, str] = settings.proxy_regions
     else:
         # Raw fallback when Settings failed: pydantic-settings matches these
         # names case-insensitively, so the raw view must too.
@@ -418,14 +434,17 @@ def _egress_payload(
             error = "FP_PROXY_MODE must be one of: off, egress, all"
         urls = env_value(raw, "FP_PROXY_URLS") or ""
         allow_private = env_flag(raw, "FP_PROXY_ALLOW_PRIVATE")
+        regions_raw = env_value(raw, "FP_PROXY_REGIONS") or ""
 
     endpoints: list[ProxyEndpoint] = []
+    endpoints_ok = False
     try:
         endpoints = parse_proxy_urls(urls, allow_private=True)
     except ValueError as exc:
         # parse_proxy_urls never includes the URL or its userinfo in errors.
         error = str(exc) if error is None else f"{error}; {exc}"
     else:
+        endpoints_ok = True
         if mode is not EgressProxyMode.OFF and not allow_private:
             # The pool enforces this policy at startup; status must not claim a
             # configured pool without surfacing the pending failure.
@@ -434,8 +453,37 @@ def _egress_payload(
             except ValueError as exc:
                 error = str(exc) if error is None else f"{error}; {exc}"
 
+    regions: dict[str, str] = {}
+    if endpoints_ok:
+        try:
+            regions = parse_proxy_regions(regions_raw, endpoints)
+        except ValueError as exc:
+            # The helper names only the entry index or canonical safe_url.
+            error = str(exc) if error is None else f"{error}; {exc}"
+
     providers = (
         [provider.id for provider in config.providers if provider.egress_proxy]
+        if config is not None
+        else []
+    )
+    provider_policies = (
+        [
+            {
+                "id": provider.id,
+                "allow_hosts": (
+                    list(provider.egress_allow_hosts)
+                    if provider.egress_allow_hosts is not None
+                    else None
+                ),
+                "region": provider.egress_region,
+                "browser": provider.egress_browser,
+                # These CLIs use ``--no-proxy-server`` when they start their own
+                # browser; ``--cdp-url`` attaches to an external Chrome instead.
+                "auth": "direct",
+            }
+            for provider in config.providers
+            if provider.egress_proxy
+        ]
         if config is not None
         else []
     )
@@ -443,6 +491,8 @@ def _egress_payload(
         "mode": mode.value,
         "configured": len(endpoints),
         "providers": providers,
+        "provider_policies": provider_policies,
+        "regions": regions,
         "error": error,
     }
 
@@ -551,6 +601,7 @@ def _aliases_payload(config: ProxyConfig | None) -> list[dict[str, Any]]:
 def _auth_payload(
     cwd: Path,
     settings: Settings | None,
+    config: ProxyConfig | None,
     process_env: dict[str, str],
     file_values: dict[str, str],
 ) -> dict[str, Any]:
@@ -563,6 +614,7 @@ def _auth_payload(
     store = TokenStore(_resolve_path(cwd, store_path))
     providers: dict[str, dict[str, Any]] = {}
     error: str | None = None
+    raw_providers: dict[str, Any] = {}
 
     if store.path.is_file():
         try:
@@ -585,6 +637,8 @@ def _auth_payload(
                         "token_length": len(zai_token),
                     }
         for provider in TOKEN_PROVIDERS:
+            if provider == "yandex":
+                continue
             state = status.get(provider) or {}
             providers[provider] = {
                 "configured": bool(state.get("configured")),
@@ -594,12 +648,29 @@ def _auth_payload(
             }
     else:
         for provider in TOKEN_PROVIDERS:
+            if provider == "yandex":
+                continue
             providers[provider] = {
                 "configured": False,
                 "token_length": 0,
                 "expired": False,
                 "has_cookies": False,
             }
+
+    yandex_config = config.provider_map.get("yandex") if config is not None else None
+    store_yandex = raw_providers.get("yandex")
+    store_yandex = store_yandex if isinstance(store_yandex, dict) else {}
+    merged = {**file_values, **process_env}
+    providers["yandex"] = yandex_auth_state(
+        env_api_key=env_value(merged, "YANDEX_API_KEY"),
+        env_folder_id=env_value(merged, "YANDEX_FOLDER_ID"),
+        config_api_key=(
+            yandex_config.api_key.get_secret_value() if yandex_config is not None else ""
+        ),
+        config_folder_id=yandex_config.folder_id if yandex_config is not None else "",
+        store_api_key=store_yandex.get("api_key"),
+        store_folder_id=store_yandex.get("folder_id"),
+    )
 
     return {
         "store": str(store.path),
@@ -693,7 +764,7 @@ def collect(
         "aliases": _aliases_payload(config),
         "default_alias": default_alias,
         "limits": limits,
-        "auth": _auth_payload(root, settings, process_env, file_values),
+        "auth": _auth_payload(root, settings, config, process_env, file_values),
         "config": {
             "providers_file": str(providers_file),
             "error": config_error,
@@ -843,6 +914,17 @@ def render(data: dict[str, Any], *, color: bool = False) -> str:
     lines.append(f"  Mode       {egress['mode']}")
     lines.append(f"  Configured {egress['configured']}")
     lines.append(f"  Providers  {', '.join(egress['providers']) or 'none'}")
+    for safe_url, region in egress.get("regions", {}).items():
+        lines.append(f"  Region     {safe_url} -> {region}")
+    for policy in egress.get("provider_policies", []):
+        allow = (
+            ", ".join(policy["allow_hosts"])
+            if policy["allow_hosts"] is not None
+            else "all destinations"
+        )
+        browser = "browser" if policy["browser"] else "no browser"
+        region = f"; region {policy['region']}" if policy.get("region") else ""
+        lines.append(f"  Policy     {policy['id']}: {allow}; {browser}; auth direct{region}")
     if egress["error"]:
         lines.append(f"  ERROR      {egress['error']}")
 
@@ -869,6 +951,19 @@ def render(data: dict[str, Any], *, color: bool = False) -> str:
         lines.append(f"  unreadable: {auth['error']}")
     for provider in TOKEN_PROVIDERS:
         state = auth["providers"][provider]
+        if provider == "yandex":
+            if state["configured"]:
+                lines.append(
+                    f"  {provider:<9} api_key=yes, folder=yes, "
+                    f"source={state.get('source') or 'unknown'}"
+                )
+            else:
+                lines.append(
+                    f"  {provider:<9} api_key={'yes' if state.get('has_api_key') else 'no'}, "
+                    f"folder={'yes' if state.get('has_folder_id') else 'no'}, "
+                    f"source={state.get('source') or 'none'}"
+                )
+            continue
         if not state["configured"]:
             lines.append(f"  {provider:<9} not configured")
             continue

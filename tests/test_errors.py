@@ -21,6 +21,7 @@ from freeproxy.errors import (
     ProviderUnavailable,
     ProxyError,
     RateLimitExceeded,
+    TooManyChunks,
 )
 
 from .conftest import completion, gateway, make_config, make_settings
@@ -80,6 +81,16 @@ def test_payload_too_large_keeps_message_and_adds_hint():
     error = _error(PayloadTooLarge(1024))
 
     assert error["message"] == "Request body exceeds the 1024 byte limit"
+    assert error["hint"] == PAYLOAD_TOO_LARGE_HINT
+
+
+def test_too_many_chunks_is_a_body_limit_error():
+    exc = TooManyChunks()
+    error = _error(exc)
+
+    assert exc.status_code == 413
+    assert error["code"] == "request_too_many_chunks"
+    assert "10000" in error["message"]
     assert error["hint"] == PAYLOAD_TOO_LARGE_HINT
 
 

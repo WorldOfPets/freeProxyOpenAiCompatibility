@@ -5,28 +5,42 @@
 <section class="login-card" aria-labelledby="login-title">
   <div class="login-card__head">
     <span class="login-card__mark" aria-hidden="true">
-      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
         <path d="M12 3 4.5 7.2v9.6L12 21l7.5-4.2V7.2L12 3Z" stroke="currentColor" stroke-width="1.6"
               stroke-linejoin="round"/>
         <path d="M8.5 12h7M12 8.5v7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
       </svg>
     </span>
-    <span class="badge badge--ok badge--plain">
-      {{ icon("shield", 13) }}{% if admin_key_required %} Защищённый доступ{% else %} Локальный доступ{% endif %}
+    <span class="mode">
+      <span class="state-dot state-dot--ok" aria-hidden="true"></span>
+      {% if admin_key_required %}Защищённый доступ{% else %}Локальный доступ{% endif %}
     </span>
   </div>
 
   <h1 id="login-title">Вход в консоль</h1>
   <p class="login-card__lead">
-    FreeProxyAPI — локальный шлюз к веб-чатам GLM, Qwen, DeepSeek, GigaChat и Arena.
-    Введите административный ключ, чтобы открыть состояние, лимиты и логи.
+    Введите административный ключ из <code>FP_ADMIN_API_KEY</code>.
   </p>
 
   {% if admin_key_required %}
-  <p class="login-card__hint">
-    Ключ задаётся переменной <code>FP_ADMIN_API_KEY</code> и проверяется только на сервере.
-    Браузер его не сохраняет.
-  </p>
+  <div class="callout callout--info" role="note">
+    <span class="callout__icon">{{ icon("info", 18) }}</span>
+    <p>
+      По умолчанию установка создаёт admin key. Для одномашинного loopback-режима
+      на <code>127.0.0.1</code> выполните
+      <code>uv run freeproxy-up --local-ui</code>: команда очистит
+      <code>FP_ADMIN_API_KEY</code> в <code>.env</code>, запишет
+      <code>FP_LOCAL_UI=1</code> (с бэкапом файла), после чего
+      перезапустите gateway. Можно и вручную: очистить ключ и добавить <code>FP_LOCAL_UI=1</code>.
+      Команда откажется работать, если ключ задан в окружении процесса, и без
+      <code>--force</code> не станет очищать ключ, если <code>FP_HOST</code> или
+      хост из <code>--base-url</code> не loopback, либо при
+      <code>FP_TRUST_PROXY_HEADERS=true</code>. Один и тот же хост reverse proxy
+      не определяется: он может подставить loopback <code>Host</code> и открыть
+      <code>/admin</code>. На общем или проксируемом хосте оставьте ключ.
+      <code>/admin</code> остаётся защищённым, пока ключ задан.
+    </p>
+  </div>
 
   <noscript>
     <div class="callout callout--info" role="note">
@@ -55,7 +69,7 @@
       <input id="admin-key" name="admin_key" type="password" autocomplete="off"
              spellcheck="false" required aria-describedby="admin-key-note">
       <p class="field__hint" id="admin-key-note">
-        Не более 5 неудачных попыток в минуту. При успехе серверная сессия создаётся заново.
+        Не более 5 неудачных попыток в минуту.
       </p>
     </div>
     <button type="submit" class="button button--lg button--block">
@@ -64,10 +78,9 @@
   </form>
 
   <div class="login-card__security">
-    {{ icon("shield", 17) }}
+    {{ icon("shield", 16) }}
     <p>
-      Введённый ключ проверяется на сервере и не сохраняется в браузере или логах.
-      Сам <code>FP_ADMIN_API_KEY</code> задаётся в переменных окружения, а не в памяти UI.
+      Ключ проверяется на сервере и не сохраняется в браузере или логах.
       Cookie сессии — <code>HttpOnly</code> и <code>SameSite=Lax</code>.
     </p>
   </div>

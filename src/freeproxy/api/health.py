@@ -36,12 +36,25 @@ async def health(request: Request) -> dict[str, Any]:
         "environment": state.settings.environment,
         "uptime_seconds": round(time.time() - state.started_at, 2),
         "providers": len(state.runtimes),
+        "paused": bool(getattr(state, "gateway_paused", False)),
     }
 
 
 @router.get("/readyz", tags=["Operations"], summary="Readiness probe for upstreams")
 async def readyz(request: Request) -> JSONResponse:
     state = request.app.state
+    if bool(getattr(state, "gateway_paused", False)):
+        # Do not probe upstreams while the operator paused client traffic.
+        # No providers map: there is nothing to report until resumed.
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "paused",
+                "paused": True,
+                "rate_limit_profile": state.client_policy.profile.value,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
     runtimes = [runtime for runtime in state.runtimes.values() if runtime.config.enabled]
     results = await asyncio.gather(
         *(runtime.check_health() for runtime in runtimes),

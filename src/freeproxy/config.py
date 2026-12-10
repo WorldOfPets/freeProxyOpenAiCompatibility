@@ -8,8 +8,8 @@ import re
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
-from urllib.parse import urlsplit
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
 from pydantic import (
@@ -25,11 +25,20 @@ from pydantic import (
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
+    NoDecode,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
 
-from .egress import DEFAULT_PROXY_HEALTH_URL, EgressProxyMode, parse_proxy_urls
+from .egress import (
+    DEFAULT_PROXY_HEALTH_URL,
+    EgressProxyMode,
+    decode_proxy_regions_json,
+    normalize_host_pattern,
+    normalize_region_tag,
+    parse_proxy_regions,
+    parse_proxy_urls,
+)
 from .errors import ConfigurationError
 
 logger = logging.getLogger("freeproxy.config")
@@ -106,8 +115,12 @@ _RESERVED_HEADERS = {
     "transfer-encoding",
     "connection",
 }
+# Shared with the UI router: a provider id from a URL path is validated against
+# this exact pattern before it can reach a runtime lookup or an audit field.
+PROVIDER_ID_PATTERN = r"^[a-z][a-z0-9_-]{1,31}$"
 _ALIAS_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:/@+#-]{1,200}$")
+_FOLDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HEADER_NAME_PATTERN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
 _TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -148,7 +161,10 @@ def resolve_auth_store_path(
 
 
 def is_safe_model_id(value: str) -> bool:
-    return bool(MODEL_ID_PATTERN.fullmatch(value))
+    # Model IDs may contain '/' and ':' for namespaces and variants, but a
+    # folder-scoped URI such as ``gpt://<folder>/<model>`` is an upstream
+    # detail and must never appear in public models, aliases or requests.
+    return bool(MODEL_ID_PATTERN.fullmatch(value)) and "://" not in value
 
 
 def is_placeholder_key(value: str) -> bool:
@@ -182,15 +198,39 @@ def is_loopback_host(value: str) -> bool:
 class ProviderConfig(BaseModel):
     """Configuration of one upstream OpenAI-compatible proxy."""
 
-    model_config = ConfigDict(extra="forbid")
+    # Validation errors can otherwise echo egress allowlist entries (a
+    # malformed entry may embed userinfo) and raw api_key values.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    id: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,31}$")
+    id: str = Field(pattern=PROVIDER_ID_PATTERN)
     name: str = Field(min_length=1, max_length=80)
     base_url: str
     api_key: SecretStr = SecretStr("")
-    auth_mode: Literal["bearer", "x-api-key", "none"] = "bearer"
+    auth_mode: Literal["bearer", "x-api-key", "api-key", "none"] = "bearer"
+    # Yandex AI Studio-style folder/project ID. It is substituted into
+    # ``model_template`` and is never logged or exposed to clients.
+    folder_id: str = Field(
+        default="",
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]*$",
+        repr=False,
+        exclude=True,
+    )
+    # Upstream model URI template, e.g. ``gpt://{folder}/{model}``. Only the
+    # ``{model}`` and ``{folder}`` placeholders are supported; ``{model}`` must
+    # appear exactly once. Plain providers keep the identity template.
+    model_template: str = Field(default="{model}", min_length=1, max_length=300)
+    max_tokens_field: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
+    discover_models: bool = True
+    supports_vision: bool = True
+    # Replace the upstream model string (which may contain a folder ID) with
+    # the public model ID in JSON, SSE and error bodies.
+    rewrite_response_model: bool = False
     prefix: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,31}$")
     enabled: bool = True
+    # When true, load_proxy_config enables this provider if the manual-login
+    # token store already holds the required credentials (Yandex).
+    auto_enable: bool = False
     models: list[str] = Field(default_factory=list)
     default_model: str = Field(min_length=1, max_length=200)
     models_path: str = "/models"
@@ -203,7 +243,11 @@ class ProviderConfig(BaseModel):
     queue_timeout_seconds: float = Field(default=8.0, gt=0, le=120)
     timeout_seconds: float = Field(default=300.0, gt=0, le=1800)
     max_retries: int = Field(default=0, ge=0, le=3)
-    extra_headers: dict[str, str] = Field(default_factory=dict)
+    extra_headers: dict[str, str] = Field(
+        default_factory=dict,
+        repr=False,
+        exclude=True,
+    )
     session_header: bool = False
     supports_tools: bool = True
     inject_max_tokens: bool = True
@@ -218,6 +262,22 @@ class ProviderConfig(BaseModel):
     # Opt-in to the managed egress proxy pool. Auth, captcha, login and
     # verification traffic never uses the pool even when this is true.
     egress_proxy: bool = False
+    # Opt-in to routing the Qwen/Arena Playwright context through the same
+    # pool. It requires ``egress_proxy`` and only applies to browser natives:
+    # with ``false`` the browser stays direct (``--no-proxy-server``) even when
+    # HTTP control/catalog traffic uses the pool.
+    egress_browser: bool = False
+    # Optional destination allowlist for the egress pool. ``None`` (omitted or
+    # null) allows every destination; a non-empty list denies everything else
+    # by default. An empty list is ambiguous and rejected. It requires
+    # ``egress_proxy`` and is rejected together with ``egress_browser`` because
+    # the gateway cannot inspect browser traffic to enforce it.
+    egress_allow_hosts: list[str] | None = None
+    # Operator-declared region tag for the egress pool (for example ``eu``).
+    # Only endpoints assigned to exactly this region are used; there is no
+    # cross-region fallback. It requires ``egress_proxy`` and applies to HTTP
+    # and browser egress alike.
+    egress_region: str | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -245,7 +305,11 @@ class ProviderConfig(BaseModel):
             raise ValueError("health_url must not contain credentials")
         if parts.query or parts.fragment:
             raise ValueError("health_url must not contain a query or fragment")
-        return value
+        # ``${YANDEX_BASE_URL}/models`` keeps a trailing slash from the env
+        # value; collapse duplicate path separators so health checks do not
+        # request ``/v1//models``.
+        path = re.sub(r"/{2,}", "/", parts.path)
+        return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
     @field_validator("models_path", "chat_path")
     @classmethod
@@ -260,7 +324,7 @@ class ProviderConfig(BaseModel):
     def _validate_default_model(cls, value: str) -> str:
         value = value.strip()
         if not is_safe_model_id(value):
-            raise ValueError("default_model must be a safe ASCII model ID")
+            raise ValueError("default_model must be a safe ASCII model ID without '://'")
         return value
 
     @field_validator("models")
@@ -271,7 +335,9 @@ class ProviderConfig(BaseModel):
         for model in value:
             model = model.strip()
             if not is_safe_model_id(model):
-                raise ValueError("model IDs must be safe ASCII identifiers, 1..200 characters")
+                raise ValueError(
+                    "model IDs must be safe ASCII identifiers without '://', 1..200 characters"
+                )
             if model not in seen:
                 cleaned.append(model)
                 seen.add(model)
@@ -296,6 +362,76 @@ class ProviderConfig(BaseModel):
             cleaned[name] = header_value
         return cleaned
 
+    @field_validator("egress_allow_hosts")
+    @classmethod
+    def _validate_egress_allow_hosts(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError(
+                "egress_allow_hosts must not be empty; omit it or set it to null "
+                "to allow every destination"
+            )
+        cleaned: list[str] = []
+        for index, item in enumerate(value, start=1):
+            try:
+                pattern = normalize_host_pattern(item)
+            except ValueError as exc:
+                raise ValueError(f"egress_allow_hosts entry {index}: {exc}") from None
+            if pattern not in cleaned:
+                cleaned.append(pattern)
+        return cleaned
+
+    @field_validator("egress_region")
+    @classmethod
+    def _validate_egress_region(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_region_tag(value)
+        except ValueError as exc:
+            raise ValueError(f"egress_region: {exc}") from None
+
+    @field_validator("model_template")
+    @classmethod
+    def _validate_model_template(cls, value: str) -> str:
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError("model_template must not contain whitespace or control characters")
+        if not value:
+            raise ValueError("model_template must not be empty")
+        if value.count("{model}") != 1:
+            raise ValueError("model_template must contain exactly one '{model}' placeholder")
+        remainder = value.replace("{model}", "").replace("{folder}", "")
+        if "{" in remainder or "}" in remainder:
+            raise ValueError(
+                "model_template supports only the '{model}' and '{folder}' placeholders"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_folder(self) -> ProviderConfig:
+        uses_folder = "{folder}" in self.model_template
+        uses_upstream_uri = "gpt://" in self.model_template
+        if uses_folder or uses_upstream_uri:
+            if not self.rewrite_response_model:
+                raise ValueError(
+                    f"provider '{self.id}': rewrite_response_model must be true when "
+                    "model_template uses '{folder}' or a gpt:// URI so responses do "
+                    "not expose the folder ID"
+                )
+            if self.discover_models:
+                raise ValueError(
+                    f"provider '{self.id}': discover_models must be false when "
+                    "model_template uses '{folder}' or a gpt:// URI because "
+                    "discovered model IDs would contain the folder ID"
+                )
+            if self.enabled and uses_folder and not self.folder_id:
+                raise ValueError(
+                    f"provider '{self.id}': folder_id is required when model_template "
+                    "uses the '{folder}' placeholder"
+                )
+        return self
+
     @model_validator(mode="after")
     def _validate_secrets(self) -> ProviderConfig:
         key = self.api_key.get_secret_value()
@@ -305,6 +441,46 @@ class ProviderConfig(BaseModel):
             raise ValueError(f"provider '{self.id}': api_key contains a newline")
         if self.enabled and self.auth_mode != "none" and self.auth_required and not key.strip():
             raise ValueError(f"provider '{self.id}': auth_required is true but api_key is empty")
+        if self.egress_browser and not self.egress_proxy:
+            raise ValueError(
+                f"provider '{self.id}': egress_browser=true requires egress_proxy=true"
+            )
+        if self.egress_browser and self.native not in {"qwen", "arena"}:
+            raise ValueError(
+                f"provider '{self.id}': egress_browser is only supported for "
+                "native qwen or arena providers"
+            )
+        if self.egress_allow_hosts is not None and not self.egress_proxy:
+            raise ValueError(f"provider '{self.id}': egress_allow_hosts requires egress_proxy=true")
+        if self.egress_region is not None and not self.egress_proxy:
+            raise ValueError(f"provider '{self.id}': egress_region requires egress_proxy=true")
+        if self.egress_region is not None and self.native == "qwen" and not self.egress_browser:
+            raise ValueError(
+                f"provider '{self.id}': egress_region has no effect for native qwen "
+                "without egress_browser=true because Qwen chat is browser-only; set "
+                "egress_browser=true or remove egress_region"
+            )
+        if self.egress_allow_hosts is not None and self.egress_browser:
+            raise ValueError(
+                f"provider '{self.id}': egress_allow_hosts cannot be enforced together "
+                "with egress_browser=true because the gateway cannot inspect browser "
+                "traffic; set egress_browser=false or enforce a destination ACL on the "
+                "proxy itself"
+            )
+        if self.egress_allow_hosts is not None and self.native == "qwen":
+            raise ValueError(
+                f"provider '{self.id}': egress_allow_hosts is not supported for native "
+                "qwen because its chat is browser-only and the gateway cannot enforce "
+                "the allowlist; remove egress_allow_hosts or enforce a destination ACL "
+                "on the proxy itself"
+            )
+        if (
+            self.enabled
+            and self.auth_mode != "none"
+            and self.auth_required
+            and is_placeholder_key(key)
+        ):
+            raise ValueError(f"provider '{self.id}': api_key is a public placeholder")
         if self.health_url:
             base = urlsplit(self.base_url)
             health = urlsplit(self.health_url)
@@ -337,11 +513,24 @@ class ProviderConfig(BaseModel):
     def health_check_url(self) -> str:
         return self.health_url or f"{self.base_url}/health"
 
+    def upstream_model(self, model: str) -> str:
+        """Render the upstream model URI for a public model ID.
+
+        Uses plain ``str.replace`` instead of ``str.format`` so an operator's
+        template can never interpret model names as format expressions.
+        """
+        model = model.strip()
+        if "{folder}" in self.model_template and not self.folder_id:
+            raise ValueError(f"provider '{self.id}': folder_id is required to build the model URI")
+        return self.model_template.replace("{folder}", self.folder_id).replace("{model}", model)
+
 
 class ProxyConfig(BaseModel):
     """Validated provider registry and routing aliases."""
 
-    model_config = ConfigDict(extra="forbid")
+    # Nested provider errors must not echo the original registry, which can
+    # contain malformed allowlist entries with userinfo or provider keys.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     version: int = 1
     providers: list[ProviderConfig]
@@ -387,7 +576,7 @@ class ProxyConfig(BaseModel):
                 if not separator:
                     model = provider_map[provider_id].default_model
                 if not is_safe_model_id(model):
-                    raise ValueError(f"alias '{alias}' has an invalid model")
+                    raise ValueError(f"alias '{alias}' has an invalid model (no '://')")
         return self
 
     @property
@@ -517,6 +706,10 @@ class Settings(BaseSettings):
     allow_anonymous: bool = False
     admin_api_key: SecretStr = SecretStr("")
     trust_proxy_headers: bool = False
+    # Opt-in keyless loopback mode for /ui and /admin/*. Off by default: without
+    # an admin key both surfaces stay closed, because a same-host reverse proxy
+    # can present loopback peer/Host and bypass the loopback checks.
+    local_ui: bool = False
 
     providers_file: Path = Path("config/providers.json")
     auth_store_path: Path = Field(
@@ -622,6 +815,10 @@ class Settings(BaseSettings):
     # never logged. The private-address policy is enforced by ProxyPool.start()
     # so a disabled pool stays valid while configured.
     proxy_urls: SecretStr = SecretStr("")
+    # JSON object mapping each proxy safe_url to an operator-declared region.
+    # NoDecode keeps pydantic-settings from JSON-decoding the raw env value, so
+    # an empty FP_PROXY_REGIONS= means "no regions" instead of a parse error.
+    proxy_regions: Annotated[dict[str, str], NoDecode] = Field(default_factory=dict)
     proxy_mode: EgressProxyMode = EgressProxyMode.OFF
     proxy_allow_private: bool = False
     proxy_health_url: str = DEFAULT_PROXY_HEALTH_URL
@@ -749,6 +946,32 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("host", mode="before")
+    @classmethod
+    def _validate_host(cls, value: object) -> object:
+        """Reject a blank bind host.
+
+        pydantic would accept ``""`` and uvicorn treats an empty host as "bind
+        every interface", which silently defeats every loopback check. A
+        process-environment ``FP_HOST=""`` also wins over ``.env``, so validate
+        the final value here rather than in one CLI path.
+        """
+        if value is None:
+            return value
+        if isinstance(value, (bytes, bytearray)):
+            # Decode before the blank check: pydantic would otherwise coerce
+            # b"" to "" and bind every interface.
+            value = bytes(value).decode("utf-8", "replace")
+        if isinstance(value, str):
+            host = value.strip()
+            if not host:
+                raise ValueError(
+                    "FP_HOST must not be empty or whitespace; use 127.0.0.1 for a "
+                    "loopback-only instance"
+                )
+            return host
+        return value
+
     @field_validator("proxy_health_url")
     @classmethod
     def _validate_proxy_health_url(cls, value: str) -> str:
@@ -770,6 +993,28 @@ class Settings(BaseSettings):
             raise ValueError("default_alias must match ^[a-z][a-z0-9_-]{0,31}$")
         return value
 
+    @field_validator("proxy_regions", mode="before")
+    @classmethod
+    def _decode_proxy_regions(cls, value: object) -> object:
+        """Decode ``FP_PROXY_REGIONS`` without echoing its raw value.
+
+        ``NoDecode`` disables pydantic-settings' JSON decoding, so this
+        validator receives the raw string and can treat an empty value as "no
+        regions".  A mapping (programmatic ``Settings(...)``) passes through.
+        """
+        if value is None:
+            return {}
+        if isinstance(value, Mapping):
+            return dict(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return {}
+            # Rejects exact duplicate JSON keys; the helper never echoes raw
+            # input because proxy URLs may contain userinfo.
+            return decode_proxy_regions_json(text)
+        raise ValueError("FP_PROXY_REGIONS must be a JSON object")
+
     @model_validator(mode="after")
     def _validate_egress_proxy(self) -> Settings:
         try:
@@ -779,6 +1024,12 @@ class Settings(BaseSettings):
             )
         except ValueError as exc:
             raise ValueError(f"invalid FP_PROXY_URLS: {exc}") from None
+        try:
+            # Canonicalise safe_url keys and lowercase tags so every downstream
+            # consumer (pool, status, UI) sees the same mapping.
+            self.proxy_regions = parse_proxy_regions(self.proxy_regions, endpoints)
+        except ValueError as exc:
+            raise ValueError(f"invalid FP_PROXY_REGIONS: {exc}") from None
         if self.proxy_mode is not EgressProxyMode.OFF and not endpoints:
             raise ValueError(
                 f"FP_PROXY_MODE={self.proxy_mode.value} requires at least one proxy URL "
@@ -867,6 +1118,11 @@ def _load_env(env_file: Path | None = None) -> dict[str, str]:
     return values
 
 
+def load_env_values(env_file: Path | None = None) -> dict[str, str]:
+    """Public wrapper around the ``.env`` + process-environment merge."""
+    return _load_env(env_file)
+
+
 def env_value(env: Mapping[str, str], name: str) -> str | None:
     """Case-insensitive lookup matching pydantic-settings; last entry wins."""
     wanted = name.upper()
@@ -948,6 +1204,128 @@ def _provider_flag(value: object) -> bool:
     return bool(value)
 
 
+def _raw_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _valid_api_key_value(value: str) -> bool:
+    return (
+        bool(value)
+        and "${" not in value
+        and not any(ch in value for ch in "\r\n")
+        and not is_placeholder_key(value)
+    )
+
+
+def _valid_folder_value(value: str) -> bool:
+    return bool(_FOLDER_ID_PATTERN.fullmatch(value))
+
+
+def _valid_base_url_value(value: str) -> bool:
+    if not value:
+        return False
+    parts = urlsplit(value)
+    return (
+        parts.scheme in {"http", "https"}
+        and bool(parts.netloc)
+        and not parts.username
+        and not parts.password
+        and not parts.query
+        and not parts.fragment
+    )
+
+
+def _header_value(headers: object, name: str) -> str:
+    if not isinstance(headers, dict):
+        return ""
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == name.lower():
+            return _raw_text(value)
+    return ""
+
+
+def _apply_auth_store_overlay(providers: list[Any], auth_store: Path | None) -> None:
+    """Fill/enable ``auto_enable`` providers from the manual-login store.
+
+    Env/config values win. Missing, unreadable or incomplete store data leaves
+    the provider disabled instead of failing the whole registry. Only the
+    provider ID and exception type are logged.
+    """
+    store = None
+    if auth_store is not None:
+        try:
+            from .auth.store import TokenStore
+
+            store = TokenStore(auth_store)
+        except Exception as exc:  # noqa: BLE001 - config must never break on auth
+            logger.warning(
+                "auth store overlay unavailable (%s); auto_enable providers stay disabled",
+                type(exc).__name__,
+            )
+
+    for provider in providers:
+        if not isinstance(provider, dict):
+            continue
+        if "auto_enable" not in provider:
+            continue
+        if not _provider_flag(provider.get("auto_enable", False)):
+            # auto_enable:false opts out of store-based enabling. Without an
+            # explicit enabled flag the provider stays disabled.
+            provider.setdefault("enabled", False)
+            continue
+        provider_id = provider.get("id")
+        if not isinstance(provider_id, str) or not provider_id:
+            continue
+        explicit_disabled = "enabled" in provider and not _provider_flag(provider["enabled"])
+
+        stored: dict[str, Any] | None = None
+        if store is not None:
+            try:
+                stored = store.provider(provider_id)
+            except Exception as exc:  # noqa: BLE001 - log no values
+                logger.warning(
+                    "cannot read auth store entry for provider '%s' (%s); "
+                    "keeping it disabled unless env/config has credentials",
+                    provider_id,
+                    type(exc).__name__,
+                )
+
+        api_key = _raw_text(provider.get("api_key"))
+        if not _valid_api_key_value(api_key):
+            stored_key = _raw_text(stored.get("api_key")) if isinstance(stored, dict) else ""
+            if _valid_api_key_value(stored_key):
+                api_key = stored_key
+                provider["api_key"] = stored_key
+
+        folder_id = _raw_text(provider.get("folder_id"))
+        if not _valid_folder_value(folder_id):
+            stored_folder = _raw_text(stored.get("folder_id")) if isinstance(stored, dict) else ""
+            if _valid_folder_value(stored_folder):
+                folder_id = stored_folder
+                provider["folder_id"] = stored_folder
+
+        base_url = _raw_text(provider.get("base_url"))
+        stored_base_url = _raw_text(stored.get("base_url")) if isinstance(stored, dict) else ""
+        if not _valid_base_url_value(base_url) and _valid_base_url_value(stored_base_url):
+            provider["base_url"] = stored_base_url
+
+        if _valid_folder_value(folder_id):
+            extra_headers = provider.get("extra_headers")
+            if not isinstance(extra_headers, dict):
+                extra_headers = {}
+                provider["extra_headers"] = extra_headers
+            if not _header_value(extra_headers, "OpenAI-Project"):
+                extra_headers["OpenAI-Project"] = folder_id
+            if not _header_value(extra_headers, "x-project"):
+                extra_headers["x-project"] = folder_id
+
+        provider["enabled"] = bool(
+            not explicit_disabled
+            and _valid_api_key_value(api_key)
+            and _valid_folder_value(folder_id)
+        )
+
+
 def _expand_env(value: str, env: Mapping[str, str], missing: set[str]) -> str:
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
@@ -977,6 +1355,7 @@ def load_proxy_config(
     path: Path | str,
     *,
     env: Mapping[str, str] | None = None,
+    auth_store: Path | None = None,
 ) -> ProxyConfig:
     config_path = Path(path)
     env_values = dict(env) if env is not None else _load_env()
@@ -1007,6 +1386,12 @@ def load_proxy_config(
             f"Missing environment variables referenced by providers config: {names}. "
             "Set them in the environment or in .env."
         )
+
+    # Manual-login providers (Yandex) stay disabled until the auth store has an
+    # API key and folder ID. The overlay runs before demo switches so a
+    # FP_DEMO_ONLY process can still disable them last.
+    if isinstance(data, dict) and isinstance(data.get("providers"), list):
+        _apply_auth_store_overlay(data["providers"], auth_store)
 
     # Demo providers are never enabled by accident: the registry ships them
     # disabled and only an explicit opt-in flips them on. A custom registry

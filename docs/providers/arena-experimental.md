@@ -8,7 +8,7 @@
 > браузерную сессию и внутренний evaluation API, поэтому может нарушать ToS и
 > привести к блокировке аккаунта. Используйте только локально, на свой риск и
 > не включайте в публичный сервис. Risk register:
-> [arena-research.md#оценка-риска-для-аккаунтов](arena-research.md#оценка-риска-для-аккаунтов).
+> [arena-research.md#оценка-риска-для-аккаунтов](../research/arena-research.md#оценка-риска-для-аккаунтов).
 
 ## Что это
 
@@ -139,7 +139,7 @@ checker проверяет cookies (точное имя `arena-auth-prod-v1` и�
 
 - **ToS и аккаунт.** Автоматизированный доступ запрещён условиями Arena;
   возможна блокировка аккаунта. Остаточный риск — высокий, подробнее:
-  [оценка риска](arena-research.md#оценка-риска-для-аккаунтов).
+  [оценка риска](../research/arena-research.md#оценка-риска-для-аккаунтов).
 - **Headless и Cloudflare.** В `.env.example` `FP_ARENA_HEADLESS=false`; если
   переменная не задана, настройки используют `true`. В headless-режиме
   Cloudflare может отдавать `Just a moment...`, а `grecaptcha` —
@@ -185,7 +185,7 @@ checker проверяет cookies (точное имя `arena-auth-prod-v1` и�
   стрим молчал 90 секунд.
 - Пустой/HTML-ответ `200` — SSE-событие `error`; «Arena stream failed» —
   вероятно, изменился формат потока. Проверьте
-  `docs/providers/arena-research.md` и исходники мостов.
+  `docs/research/arena-research.md` и исходники мостов.
 
 ## Отключение и очистка
 

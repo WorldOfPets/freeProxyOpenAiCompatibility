@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
@@ -8,11 +9,15 @@ from pathlib import Path
 import pytest
 
 from freeproxy.auth import cli as auth_cli
+from freeproxy.auth.egress_notice import auth_direct_notice
 from freeproxy.auth.exporters import export_all, export_provider
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import AuthStoreError, TokenStore, decode_jwt_expiry
+from freeproxy.config import ProxyConfig
 
-from .conftest import gateway, make_config, make_settings
+from .conftest import gateway, make_config, make_provider, make_settings
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _jwt(payload: dict) -> str:
@@ -33,6 +38,337 @@ def _paths(tmp_path: Path) -> AuthPaths:
     )
 
 
+def _write_egress_provider(
+    root: Path,
+    *,
+    provider: str = "qwen",
+    provider_id: str | None = None,
+    egress_proxy: bool = True,
+    egress_browser: bool = True,
+    egress_region: str | None = None,
+    enabled: bool = True,
+) -> Path:
+    provider_id = provider_id or provider
+    model = f"{provider_id}-model"
+    config = {
+        "version": 1,
+        "providers": [
+            {
+                "id": provider_id,
+                "name": f"{provider_id} native",
+                "base_url": f"http://{provider_id}.native",
+                "auth_mode": "none",
+                "auth_required": False,
+                "native": provider,
+                "prefix": provider_id,
+                "enabled": enabled,
+                "models": [model],
+                "default_model": model,
+                "egress_proxy": egress_proxy,
+                "egress_browser": egress_browser,
+                "egress_region": egress_region,
+            }
+        ],
+        "aliases": {"auto": [f"{provider_id}/{model}"]},
+    }
+    path = root / "providers.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def test_auth_direct_notice_only_when_egress_covers_chat(tmp_path: Path) -> None:
+    qwen = _write_egress_provider(tmp_path)
+    secrets = {"FP_PROXY_URLS": "http://auth-user:auth-pass@proxy.example:8080"}
+    env = {"FP_PROXY_MODE": "egress", "FP_PROVIDERS_FILE": str(qwen), **secrets}
+
+    notice = auth_direct_notice("qwen", env)
+    assert notice is not None
+    assert "stays direct" in notice
+    assert "auth-user" not in notice
+    assert "auth-pass" not in notice
+    assert "proxy.example" not in notice
+
+    assert auth_direct_notice("qwen", {**env, "FP_PROXY_MODE": "off"}) is None
+    assert auth_direct_notice("qwen", {**env, "FP_PROXY_MODE": "all"}) is not None
+    assert auth_direct_notice("arena", env) is None
+
+    glm = _write_egress_provider(tmp_path, provider="glm", egress_browser=False)
+    assert auth_direct_notice("glm", {**env, "FP_PROVIDERS_FILE": str(glm)}) is not None
+    qwen_http_only = _write_egress_provider(tmp_path, egress_browser=False)
+    assert auth_direct_notice("qwen", {**env, "FP_PROVIDERS_FILE": str(qwen_http_only)}) is None
+    qwen_disabled = _write_egress_provider(tmp_path, enabled=False)
+    assert auth_direct_notice("qwen", {**env, "FP_PROVIDERS_FILE": str(qwen_disabled)}) is None
+    glm_disabled = _write_egress_provider(
+        tmp_path, provider="glm", egress_browser=False, enabled=False
+    )
+    assert auth_direct_notice("glm", {**env, "FP_PROVIDERS_FILE": str(glm_disabled)}) is None
+
+
+def test_auth_direct_notice_matches_custom_provider_id(tmp_path: Path) -> None:
+    config_path = _write_egress_provider(tmp_path, provider_id="qwen-main")
+    env = {
+        "FP_PROXY_MODE": "egress",
+        "FP_PROVIDERS_FILE": str(config_path),
+        "FP_PROXY_URLS": "http://proxy.example:8080",
+    }
+
+    assert auth_direct_notice("qwen", env) is not None
+
+
+def test_auth_direct_notice_requires_a_valid_proxy_url(tmp_path: Path) -> None:
+    config_path = _write_egress_provider(tmp_path)
+    env = {
+        "FP_PROXY_MODE": "egress",
+        "FP_PROVIDERS_FILE": str(config_path),
+        "FP_PROXY_URLS": "",
+    }
+    assert auth_direct_notice("qwen", env) is None
+    assert auth_direct_notice("qwen", {**env, "FP_PROXY_URLS": "not-a-proxy"}) is None
+
+
+def test_auth_direct_notice_respects_scheme_and_region(tmp_path: Path) -> None:
+    qwen = _write_egress_provider(tmp_path)
+    socks_env = {
+        "FP_PROXY_MODE": "egress",
+        "FP_PROVIDERS_FILE": str(qwen),
+        "FP_PROXY_URLS": "socks5://proxy.example:1080",
+    }
+    assert auth_direct_notice("qwen", socks_env) is None
+
+    glm = _write_egress_provider(tmp_path, provider="glm", egress_browser=False, egress_region="eu")
+    assert auth_direct_notice("glm", {**socks_env, "FP_PROVIDERS_FILE": str(glm)}) is None
+    assert (
+        auth_direct_notice(
+            "glm",
+            {
+                **socks_env,
+                "FP_PROVIDERS_FILE": str(glm),
+                "FP_PROXY_REGIONS": '{"socks5://proxy.example:1080": "eu"}',
+            },
+        )
+        is not None
+    )
+
+    qwen_region = _write_egress_provider(tmp_path, egress_region="eu")
+    region_env = {
+        "FP_PROXY_MODE": "egress",
+        "FP_PROVIDERS_FILE": str(qwen_region),
+        "FP_PROXY_URLS": "http://proxy.example:8080",
+        "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "us"}',
+    }
+    assert auth_direct_notice("qwen", region_env) is None
+    assert (
+        auth_direct_notice(
+            "qwen",
+            {
+                **region_env,
+                "FP_PROXY_REGIONS": '{"http://proxy.example:8080": "eu"}',
+            },
+        )
+        is not None
+    )
+
+
+def test_auth_direct_notice_skips_unreadable_config(tmp_path: Path) -> None:
+    env = {
+        "FP_PROXY_MODE": "egress",
+        "FP_PROVIDERS_FILE": str(tmp_path / "missing.json"),
+        "FP_PROXY_URLS": "http://proxy.example:8080",
+    }
+    assert auth_direct_notice("qwen", env) is None
+
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not-json", encoding="utf-8")
+    assert auth_direct_notice("qwen", {**env, "FP_PROVIDERS_FILE": str(broken)}) is None
+
+    missing_env = tmp_path / "missing-env.json"
+    missing_env.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": [
+                    {
+                        "id": "qwen",
+                        "name": "qwen",
+                        "base_url": "${MISSING_PROVIDER_URL}",
+                        "auth_mode": "none",
+                        "auth_required": False,
+                        "native": "qwen",
+                        "prefix": "qwen",
+                        "enabled": True,
+                        "models": ["qwen-model"],
+                        "default_model": "qwen-model",
+                        "egress_proxy": True,
+                        "egress_browser": True,
+                    }
+                ],
+                "aliases": {"auto": ["qwen/qwen-model"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert auth_direct_notice("qwen", {**env, "FP_PROVIDERS_FILE": str(missing_env)}) is None
+
+
+@pytest.mark.asyncio
+async def test_login_warns_when_egress_skips_auth_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = _write_egress_provider(tmp_path)
+    monkeypatch.setattr(
+        auth_cli,
+        "auth_env",
+        lambda: {
+            "FP_PROXY_MODE": "egress",
+            "FP_PROVIDERS_FILE": str(config_path),
+            "FP_PROXY_URLS": "http://auth-user:auth-pass@proxy.example:8080",
+        },
+    )
+
+    async def fake_login_one(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(auth_cli, "_login_one", fake_login_one)
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    args = argparse.Namespace(
+        provider="qwen",
+        headless=False,
+        cdp_url=None,
+        no_export=True,
+        no_confirm=True,
+    )
+
+    code = await auth_cli._run_login(args, paths, store)
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert code == 0
+    assert "WARNING" in captured.err
+    assert "stays direct" in captured.err
+    assert "auth-user" not in output
+    assert "auth-pass" not in output
+    assert "proxy.example" not in output
+
+
+@pytest.mark.asyncio
+async def test_login_skips_egress_warning_with_cdp_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = _write_egress_provider(tmp_path)
+    monkeypatch.setattr(
+        auth_cli,
+        "auth_env",
+        lambda: {
+            "FP_PROXY_MODE": "egress",
+            "FP_PROVIDERS_FILE": str(config_path),
+            "FP_PROXY_URLS": "http://auth-user:auth-pass@proxy.example:8080",
+        },
+    )
+
+    async def fake_login_one(*args: object, **kwargs: object) -> None:
+        seen.append(kwargs.get("cdp_url"))
+
+    seen: list[object] = []
+    monkeypatch.setattr(auth_cli, "_login_one", fake_login_one)
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    args = argparse.Namespace(
+        provider="qwen",
+        headless=False,
+        cdp_url="http://127.0.0.1:9222",
+        no_export=True,
+        no_confirm=True,
+    )
+
+    code = await auth_cli._run_login(args, paths, store)
+
+    assert code == 0
+    assert seen == ["http://127.0.0.1:9222"]
+    assert "stays direct" not in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_login_warns_with_blank_cdp_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = _write_egress_provider(tmp_path)
+    monkeypatch.setattr(
+        auth_cli,
+        "auth_env",
+        lambda: {
+            "FP_PROXY_MODE": "egress",
+            "FP_PROVIDERS_FILE": str(config_path),
+            "FP_PROXY_URLS": "http://proxy.example:8080",
+        },
+    )
+
+    async def fake_login_one(*args: object, **kwargs: object) -> None:
+        seen.append(kwargs.get("cdp_url"))
+
+    seen: list[object] = []
+    monkeypatch.setattr(auth_cli, "_login_one", fake_login_one)
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    args = argparse.Namespace(
+        provider="qwen",
+        headless=False,
+        cdp_url="   ",
+        no_export=True,
+        no_confirm=True,
+    )
+
+    code = await auth_cli._run_login(args, paths, store)
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert seen == [None]
+    assert "stays direct" in captured.err
+    assert "proxy.example" not in captured.out + captured.err
+
+
+@pytest.mark.asyncio
+async def test_login_skips_egress_warning_when_pool_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = _write_egress_provider(tmp_path)
+    monkeypatch.setattr(
+        auth_cli,
+        "auth_env",
+        lambda: {
+            "FP_PROXY_MODE": "off",
+            "FP_PROVIDERS_FILE": str(config_path),
+        },
+    )
+
+    async def fake_login_one(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(auth_cli, "_login_one", fake_login_one)
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    args = argparse.Namespace(
+        provider="qwen",
+        headless=False,
+        cdp_url=None,
+        no_export=True,
+        no_confirm=True,
+    )
+
+    code = await auth_cli._run_login(args, paths, store)
+
+    assert code == 0
+    assert "WARNING" not in capsys.readouterr().err
+
+
 def test_jwt_expiry_decode():
     token = _jwt({"exp": 2_000_000_000})
     assert decode_jwt_expiry(token) == 2_000_000_000
@@ -49,6 +385,93 @@ def test_token_store_status_redacts_tokens(tmp_path):
     assert status["expired"] is False
     assert token not in json.dumps(status)
     assert status["token_length"] == len(token)
+
+
+def test_yandex_status_requires_api_key_and_folder_and_redacts_values(tmp_path):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": "folder-1"})
+    status = store.status()["yandex"]
+    assert status["configured"] is True
+    assert status["expires_at"] is None
+    assert status["expired"] is False
+    assert status["has_api_key"] is True
+    assert status["has_folder_id"] is True
+    serialized = json.dumps(status)
+    assert "test-yandex-key" not in serialized
+    assert "folder-1" not in serialized
+
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": ""})
+    partial = store.status()["yandex"]
+    assert partial["configured"] is False
+    assert partial["has_api_key"] is True
+    assert partial["has_folder_id"] is False
+
+    store.upsert("yandex", {"api_key": "replace-with-a-yandex-key", "folder_id": "folder-1"})
+    placeholder = store.status()["yandex"]
+    assert placeholder["configured"] is False
+    assert placeholder["has_api_key"] is False
+    assert placeholder["has_folder_id"] is True
+
+
+def _yandex_status_registry(tmp_path: Path) -> Path:
+    data = json.loads((ROOT / "config" / "providers.json").read_text(encoding="utf-8"))
+    for provider in data["providers"]:
+        if provider.get("id") == "yandex":
+            provider["api_key"] = "config-yandex-key"
+            provider["folder_id"] = "config-folder"
+            provider["enabled"] = True
+    path = tmp_path / "providers.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_auth_status_prints_yandex_presence_without_values(tmp_path, capsys):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert("yandex", {"api_key": "test-yandex-key", "folder_id": "folder-1"})
+    base_env = {"FP_PROVIDERS_FILE": str(ROOT / "config" / "providers.json")}
+
+    auth_cli._print_status(store, paths, env=base_env)
+    store_output = capsys.readouterr().out
+    assert "yandex" in store_output
+    assert "api_key=yes, folder=yes" in store_output
+    assert "source=store" in store_output
+    assert "test-yandex-key" not in store_output
+    assert "folder-1" not in store_output
+
+    empty_store = TokenStore(paths.store)
+    # remove the yandex entry to make the next checks env/config-only
+    empty_store.upsert("yandex", {"api_key": "", "folder_id": ""})
+    env_values = {
+        **base_env,
+        "YANDEX_API_KEY": "env-yandex-key",
+        "YANDEX_FOLDER_ID": "env-folder",
+    }
+    auth_cli._print_status(store, paths, env=env_values)
+    env_output = capsys.readouterr().out
+    assert "source=env" in env_output
+    assert "env-yandex-key" not in env_output
+    assert "env-folder" not in env_output
+
+    config_path = _yandex_status_registry(tmp_path)
+    auth_cli._print_status(
+        store,
+        paths,
+        env={"FP_PROVIDERS_FILE": str(config_path)},
+    )
+    config_output = capsys.readouterr().out
+    assert "source=config" in config_output
+    assert "config-yandex-key" not in config_output
+    assert "config-folder" not in config_output
+
+
+def test_auth_paths_include_manual_yandex_provider(tmp_path):
+    paths = _paths(tmp_path)
+    assert "yandex" in AuthPaths.providers()
+    assert paths.browser_profile("yandex") == paths.browser_dir / "yandex"
+    assert paths.export_dir_for("yandex") == paths.export_dir / "yandex"
+    assert paths.repo_for("yandex") == paths.export_dir
 
 
 def test_token_store_load_rejects_non_utf8(tmp_path):
@@ -133,6 +556,77 @@ async def test_admin_auth_status_redacts_token(tmp_path, monkeypatch):
         assert response.status_code == 200
         assert response.json()["providers"]["deepseek"]["configured"] is True
         assert "super-secret-token" not in response.text
+
+
+def _yandex_provider():
+    return make_provider(
+        "yandex",
+        base_url="https://yandex.test/v1",
+        prefix="yandex",
+        models=["yandexgpt-5.1"],
+        default_model="yandexgpt-5.1",
+        api_key="config-yandex-key",
+        auth_mode="api-key",
+        folder_id="config-folder",
+        model_template="gpt://{folder}/{model}",
+        discover_models=False,
+        rewrite_response_model=True,
+        health_url="https://yandex.test/v1/models",
+    )
+
+
+@pytest.mark.asyncio
+async def test_admin_auth_status_uses_store_env_and_config_for_yandex(tmp_path, monkeypatch):
+    async def handler(request):
+        raise AssertionError(f"unexpected upstream call: {request.url}")
+
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("yandex", {"api_key": "store-yandex-key", "folder_id": "store-folder"})
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(store.path))
+    monkeypatch.setenv("FP_PROVIDERS_FILE", str(ROOT / "config" / "providers.json"))
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.get(
+            "/admin/auth",
+            headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
+        )
+        body = response.json()["providers"]["yandex"]
+        assert body["configured"] is True
+        assert body["source"] == "store"
+        assert "store-yandex-key" not in response.text
+        assert "store-folder" not in response.text
+
+    monkeypatch.setenv("YANDEX_API_KEY", "env-yandex-key")
+    monkeypatch.setenv("YANDEX_FOLDER_ID", "env-folder")
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.get(
+            "/admin/auth",
+            headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
+        )
+        body = response.json()["providers"]["yandex"]
+        assert body["configured"] is True
+        assert body["source"] == "env"
+        assert "env-yandex-key" not in response.text
+        assert "env-folder" not in response.text
+
+    monkeypatch.delenv("YANDEX_API_KEY", raising=False)
+    monkeypatch.delenv("YANDEX_FOLDER_ID", raising=False)
+    store.upsert("yandex", {"api_key": "", "folder_id": ""})
+    base = make_config()
+    config = ProxyConfig(
+        providers=[*base.providers, _yandex_provider()],
+        aliases=base.aliases,
+    )
+    async with gateway(make_settings(), config, handler) as (_app, client):
+        response = await client.get(
+            "/admin/auth",
+            headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
+        )
+        body = response.json()["providers"]["yandex"]
+        assert body["configured"] is True
+        assert body["source"] == "config"
+        assert "config-yandex-key" not in response.text
+        assert "config-folder" not in response.text
 
 
 @pytest.mark.asyncio

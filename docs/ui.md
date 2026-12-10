@@ -3,8 +3,8 @@
 FreeProxyAPI содержит встроенный локальный UI для управления шлюзом без
 запоминания `curl`-команд. Он не заменяет `/v1` и `/admin`: это HTML-оболочка
 над теми же сервисами, с отдельной серверной сессией, CSRF-защитой и строгим
-CSP. Никакие CDN, npm-сборка и внешние шрифты не используются — все ассеты
-лежат в пакете `freeproxy`.
+CSP. Никакие CDN, npm-сборка и Google Fonts не используются — все ассеты,
+включая self-hosted IBM Plex, лежат в пакете `freeproxy`.
 
 ## Запуск
 
@@ -12,6 +12,11 @@ CSP. Никакие CDN, npm-сборка и внешние шрифты не и
 uv run freeproxy
 # UI:      http://127.0.0.1:8080/ui
 # Swagger: http://127.0.0.1:8080/docs
+
+uv run freeproxy-up --local-ui
+# очистить FP_ADMIN_API_KEY в .env (с бэкапом) и записать FP_LOCAL_UI=1,
+# чтобы localhost-UI не просил ключ; уже запущенный gateway перезапустите,
+# чтобы он перечитал .env
 ```
 
 UI не нужно включать отдельным флагом и он не попадает в OpenAPI, чтобы не
@@ -19,7 +24,8 @@ UI не нужно включать отдельным флагом и он не
 
 ## Доступ
 
-Возможны два режима — они повторяют правила `/admin/*`:
+По умолчанию установка создаёт admin key, и `GET /ui` показывает форму входа.
+Режимов два — они повторяют правила `/admin/*`:
 
 1. **`FP_ADMIN_API_KEY` задан.** `GET /ui` показывает форму входа. Ключ
    проверяется через `secrets.compare_digest`; при успехе серверный session ID
@@ -31,13 +37,26 @@ UI не нужно включать отдельным флагом и он не
    без этого флага forwarding-заголовки для throttle не используются. Тот же
    throttle применяется к `/admin/*` (5 неверных `X-Admin-Key` → `429`,
    scope `admin`); успешный ключ очищает счётчик.
-2. **`FP_ADMIN_API_KEY` пуст.** UI доступен только с loopback
-   (`127.0.0.1`, `::1`, `localhost`). Запросы с `Forwarded`,
+2. **`FP_ADMIN_API_KEY` пуст и `FP_LOCAL_UI=1`.** UI и `/admin/*` доступны
+   только с loopback (`127.0.0.1`, `::1`, `localhost`). Запросы с `Forwarded`,
    `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`,
    `X-Client-IP` или не-loopback `Host` отклоняются с `403`;
    `X-Forwarded-Proto` не запрещён, но игнорируется (схема берётся из самого
-   запроса). Для удалённого доступа задайте admin key и поставьте TLS reverse
-   proxy.
+   запроса).
+3. **`FP_ADMIN_API_KEY` пуст и `FP_LOCAL_UI` выключен.** UI и `/admin/*`
+   отвечают `403`: без ключа эти поверхности закрыты, даже с loopback.
+
+Ключ без режима `local` остаётся сетевым барьером. Включить keyless-режим для
+одной машины можно командой `uv run freeproxy-up --local-ui`: она очищает
+`FP_ADMIN_API_KEY` в `.env` (с бэкапом), записывает `FP_LOCAL_UI=1`, и
+изменение применяется после перезапуска gateway. Команда отказывается
+работать, если `FP_ADMIN_API_KEY` задан в окружении процесса, и без `--force`
+— если `FP_HOST` в `.env` или в окружении процесса либо хост из `--base-url`
+не loopback, либо при `FP_TRUST_PROXY_HEADERS=true`. Значение `FP_LOCAL_UI` в
+окружении процесса перекрывает `.env`, поэтому команда также откажется
+работать, если там явно задан `false`/`0`/`no`/`off`. Один и тот же хост reverse
+proxy не определяется и может подставить loopback `Host`, поэтому на общем или
+проксируемом хосте admin key обязателен. На форме входа та же подсказка.
 
 Все страницы `/ui/*` и все `/ui/api/*`, кроме `/ui/static/*`, используют
 серверную сессию. `/ui/static/*` отдаётся без сессии (только CSS/JS пакета),
@@ -79,9 +98,12 @@ UI не нужно включать отдельным флагом и он не
   превышение — `413 payload_too_large`, таймаут — `408 request_timeout`.
   Проверка размера выполняется до добавления чанка в буфер.
 - UI пишет audit-события `ui.login` (success/failure/blocked), `ui.logout`,
-  `ui.rate_limit`, `ui.provider_reset`, `ui.auth_export` в
-  `freeproxy.audit`: только `event`, `status`, `actor="ui"`, profile/provider и
-  `request_id`, без ключей, токенов, prompt и IP.
+  `ui.rate_limit`, `ui.provider_reset`, `ui.auth_export`, `ui.gateway_pause` в
+  `freeproxy.audit`: только `event`, `status`, `state`, `actor="ui"`,
+  profile/provider и `request_id`, без ключей, токенов, prompt и IP.
+  Некорректный `provider_id` в reset отклоняется до сброса и пишется в audit
+  как `provider=invalid`, а управляющие символы в audit-полях экранируются в
+  текстовом логе.
 - CSRF-токен не является секретом, но и он, и session ID не пишутся в логи.
 
 ## Заголовки безопасности
@@ -113,10 +135,10 @@ HTML-шаблоны используют Jinja autoescape; динамическ�
 
 | Путь | Назначение |
 |---|---|
-| `/ui` | dashboard: состояние, профиль лимитов, метрики, сводка auth |
+| `/ui` | dashboard: статус-строка, пауза шлюза, сводка, предупреждения, лимиты |
 | `/ui/login` | форма admin key (в loopback-режиме редиректит на `/ui`) |
 | `/ui/logout` | `POST` + CSRF, завершение сессии |
-| `/ui/providers` | health, breaker, RPM/квоты/concurrency, сброс провайдера |
+| `/ui/providers` | health, breaker, RPM/квоты/concurrency, сброс провайдера, read-only egress-карточка |
 | `/ui/models` | алиасы, fallback-цепочки, доступные модели |
 | `/ui/auth` | auth-статус, GigaChat credentials, экспорт auth-файлов |
 | `/ui/logs` | ring buffer логов с фильтрами и polling |
@@ -131,13 +153,127 @@ JavaScript; JS добавляет inline-ошибки и удобство. Дл�
 `admin_key_required` (по умолчанию из `FP_ADMIN_API_KEY`), чтобы скрыть или
 переименовать бейдж локального доступа и кнопку выхода в loopback-режиме.
 
-Мобильная вёрстка адаптивная, шрифты системные. Тема по умолчанию —
-`system`: оформление следует `prefers-color-scheme`. В шапке (включая страницу
-входа) есть ручной переключатель `system → dark → light`; выбор хранится в
-`localStorage["fp-ui-theme"]`, а `theme-init.js` подключается до CSS, чтобы
-не было вспышки неверной темы. Без JS остаётся системная тема. Максимальная
-ширина контента — 1240 px, на мобильном навигация сворачивается в меню,
-таблицы превращаются в карточки или прокручиваются локально.
+### Чувствительные действия
+
+- «Сбросить breaker и счётчики» показывается только для включённого
+  провайдера с открытым breaker. Действие очищает breaker, RPM и суточный
+  счётчик; модели, авторизацию и конфигурацию не меняет.
+- «Экспортировать auth-файлы» — вторичная кнопка. Перед `POST` UI просит
+  подтверждение; экспорт создаёт копии auth-файлов и не печатает значения
+  токенов.
+
+### Пауза шлюза
+
+В статус-строке dashboard есть переключатель «Пауза шлюза». Это не остановка
+процесса: новые клиентские запросы (`/v1`, `/v1/*`, `/chat/completions`,
+`/responses`, `/models`) получают `503`. UI-страницы, `/health`, `/admin`,
+логи и переключение темы работают; Playground/test chat ходит через
+`/v1/chat/completions` и получает `503` как клиент. Состояние показывается как
+«Шлюз работает» / «Шлюз на паузе»; при паузе статус-строка использует
+предупреждающий цвет, а подпись под switch напоминает про `503` для клиентских
+API и `/readyz`.
+
+UI вызывает `POST /ui/api/gateway-pause` с JSON `{"paused": true|false}`
+(strict boolean) и CSRF-заголовком; ответ — `{"paused": bool}`. Backend ставит
+флаг только в памяти процесса, поэтому после перезапуска шлюз снова работает
+(несколько worker'ов флаг не разделяют). Блокируются новые запросы ко всем
+клиентским алиасам: `/v1`, `/models`, `/chat/completions`, `/responses` и их
+подпути (`503 gateway_paused`, `Retry-After: 30`, `Cache-Control: no-store`);
+текущие стримы не обрываются. `/ui`, `/health`, `/admin/*` и `/docs` остаются
+доступны, `/health` отдаёт `paused: true`, а `/readyz` — `503` со статусом
+`paused`. Пока запрос выполняется, switch disabled и показывает `aria-busy`;
+при ошибке он возвращается в прежнее положение и показывает inline-ошибку и
+toast.
+
+## Оформление и темы
+
+Интерфейс построен как «линованный регистр»: значения живут в строках с
+тонкими правилами, а не в плитках. Нет градиентов, стеклянных панелей, мягких
+теней на контенте и пастельных pill-бейджей. Цвет — это состояние: нейтральная
+основа, один акцент для действия, фокуса и выбранной навигации, плюс точки
+`ok` / `warn` / `bad`.
+
+Токены определены в `src/freeproxy/static/ui/app.css`:
+
+| Токен | Светлая | Тёмная | Роль |
+|---|---|---|---|
+| `--bg` | `#f2f3f5` | `#0f1216` | фон страницы |
+| `--surface` | `#ffffff` | `#161a1f` | строки, панели |
+| `--surface-2` | `#f7f8fa` | `#1c2127` | шапка таблиц, код |
+| `--text` / `--text-2` / `--muted` | `#14181d` / `#3d4653` / `#5b6675` | `#e6e9ee` / `#b8c0ca` / `#8d97a3` | основной, вторичный, подсказки |
+| `--border` / `--border-strong` | `#d8dce2` / `#b9c0c9` | `#2a3038` / `#3c444e` | правила и края полей |
+| `--accent` / `--accent-ink` / `--accent-weak` | `#1f5fbf` / `#ffffff` / `#e8effb` | `#7aa7ff` / `#10151b` / `#1b2534` | действие, фокус, выбор |
+| `--ok` / `--warn` / `--bad` | `#157347` / `#8a5a00` / `#b42318` | `#57c98d` / `#e8b45a` / `#ff8f86` | состояния |
+
+Типографика — self-hosted **IBM Plex Sans** (variable 400–600) для прозы и
+**IBM Plex Mono** (400/500) для id, алиасов, счётчиков, лимитов, команд и
+времени. Файлы лежат в `src/freeproxy/static/ui/fonts/`, подключаются через
+`@font-face` с `font-display: swap` и `unicode-range` для кириллицы и латиницы;
+CSP `font-src 'self'` не меняется. Лицензия SIL OFL 1.1 — в
+`fonts/LICENSE-IBMPlex.txt`; внешних `@import`, CDN и Google Fonts нет.
+Sans variable предзагружается двумя subset-файлами через
+`<link rel="preload" as="font" crossorigin>` — это разрешено текущим CSP
+`font-src 'self'`.
+Размеры: 11 px для микро-подписей и mono-заголовков таблиц, 12 px для
+подсказок, 13 px для ячеек и значений, 15 px для текста, 18 px для заголовков
+панелей, 24 px для `h1`. Идентификаторы и числовые колонки дополнительно
+используют `font-variant-numeric: tabular-nums`. Глиф `∞` отсутствует в
+поставляемых subset-файлах IBM Plex и берётся из системного mono-fallback.
+Единственное исключение из «цвет = состояние» — подсветка JSON в OpenCode:
+`--info` / `--ok` / `--warn` там обозначают типы токенов, а не health.
+
+Структурные токены: `--space-1` … `--space-7` = 4 / 8 / 12 / 16 / 24 / 32 /
+48 px и `--radius-control` / `--radius-panel` / `--radius-overlay` /
+`--radius-round` = 4 / 6 / 8 px / 50%. Они используются в сетке страницы,
+шапке, карточках, таблицах, статус-строке, формах и оверлеях. Токены
+`--text-*` и `--shadow-overlay` уже были; единственная тень применяется к
+тостам, контент разделяется рамкой и шагом фона. Ширина контейнера — 1200 px,
+боковые поля `--space-5` на десктопе и `--space-4` на мобильном. Профиль
+лимитов (`safe` / `balanced` / `max`) переключается компактным
+segmented-контролем в статус-строке дашборда; рядом видны
+pending-concurrency, статус применения и действующие лимиты.
+
+Тема по умолчанию — `system`: оформление следует `prefers-color-scheme`.
+Переключатель в шапке (включая страницу входа) проходит три положения
+`system → dark → light`; выбор хранится в `localStorage["fp-ui-theme"]`, а
+`theme-init.js` подключается до CSS, чтобы не было вспышки неверной темы.
+Без JS остаётся системная тема. На ширине до 1000 px навигация сворачивается
+в меню, провайдеры до 1024 px становятся карточками, остальные таблицы до
+760 px — стопкой с подписями; широкие таблицы прокручиваются внутри
+контейнера и не создают горизонтальную прокрутку страницы.
+`:focus-visible` виден на ссылках, кнопках, полях, чипах и radio-профилях, а
+`prefers-reduced-motion` отключает анимации и плавную прокрутку.
+Busy-спиннер кнопок построен на `:has()`; его поддерживают Chromium 105+,
+Firefox 121+ и Safari 15.4+, а более старые движки показывают кнопку без
+спиннера, сохраняя базовые стили `aria-busy`.
+
+Над списком провайдеров выводится **read-only карточка «Egress-прокси»**:
+
+- режим пула (`off|egress|all`), число здоровых/cooldown/непроверенных
+  endpoints и badge «активен»/«выключен»;
+- при выключенном пуле — пояснение, что запросы идут напрямую, и где
+  настраивается egress (`FP_PROXY_MODE` в `.env`,
+  `egress_proxy`/`egress_browser` в `config/providers.json`);
+- endpoints: `safe_url` (без userinfo), схема, регион, health-статус, latency,
+  failures, остаток cooldown и последняя санитизированная ошибка (усечена,
+  полный текст — в `title`);
+- opted-in провайдеры: для native Qwen/Arena — HTTP `control/catalog`
+  (служебный трафик, не chat; chat идёт в browser-контексте отдельно) и
+  Browser `через пул`/`direct`; для остальных провайдеров — HTTP `через пул`
+  без строки Browser. Также регион, allowlist и `Auth = direct`
+  (`freeproxy-auth`/`freeproxy-verify` не используют пул: свой браузер CLI
+  запускает с `--no-proxy-server`, а флаг `--cdp-url` у `freeproxy-auth login` —
+  внешний Chrome); усечённый список хостов раскрывается в `title`;
+- предупреждения о browser egress (cookies/localStorage/WAF через прокси),
+  Auth/verification вне пула (свой браузер CLI запускает с
+  `--no-proxy-server`, флаг `--cdp-url` у `freeproxy-auth login` — внешний
+  Chrome; login IP может отличаться от chat через прокси), SOCKS5 только для
+  HTTP-транспортов, fail closed без здоровых endpoints и напоминание, что
+  карточка ничего не меняет.
+
+Форм и кнопок редактирования egress в UI нет: источник истины — `.env` и
+`config/providers.json`. Карточка рендерится сервером, JS не требуется;
+статусы передаются текстом, а не только цветом.
 
 ## Скриншоты
 
@@ -159,7 +295,30 @@ uv run python scripts/ui_screenshots.py
 
 Скрипт поднимает приложение на свободном loopback-порту, снимает desktop
 1440×900 (все страницы в светлой теме и dashboard в тёмной), mobile 390×844
-для всех страниц и сохраняет 17 PNG в `docs/images/ui/`.
+для всех страниц, кроме `/ui/providers` (390×1400, чтобы read-only
+egress-карточка помещалась целиком), и сохраняет 17 PNG в `docs/images/ui/`.
+
+## Проверка стабильности вёрстки
+
+Отдельный скрипт измеряет геометрию элементов до, во время и после смены
+состояний и падает с ненулевым кодом, если контролы или колонки сдвинулись
+по горизонтали, а зарезервированные строки статуса изменили высоту:
+
+```bash
+uv run playwright install chromium  # один раз
+uv run python scripts/check_ui_layout.py
+```
+
+Проверяются тема (system → dark → light в светлой и тёмной схеме ОС), пауза
+шлюза, смена профиля лимитов и pending-бейдж, фильтр провайдеров, сброс
+breaker, статус экспорта auth-файлов и счётчик логов. Прогон идёт на 360, 600,
+768 и 1440 px. Скрипт использует тот же stub-провайдер, что и генератор
+скриншотов, и не читает `.env` и реальные auth-файлы. Для быстрой локальной
+проверки можно ограничить набор: `--viewport 1440 --scheme light`.
+
+Это ручная проверка: она не входит в CI и требует установленного Chromium для
+Playwright. Без браузера скрипт печатает команду установки и завершается с
+кодом 1. Запускайте её локально перед изменениями вёрстки.
 
 ## JSON API
 
@@ -187,14 +346,15 @@ Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/
 | Метод | Путь | Назначение |
 |---|---|---|
 | `GET` | `/ui/api/session` | `authenticated`, `admin_key_required`, `csrf_token`, `expires_at`; требуется сессия, pre-auth создаёт страница входа |
-| `GET` | `/ui/api/overview` | service/version/environment/uptime, alias, лимиты, сводка провайдеров/auth/verification, metrics |
-| `GET` | `/ui/api/providers` | санитизированный список провайдеров |
+| `GET` | `/ui/api/overview` | service/version/environment/uptime, alias, limits, `gateway_paused`, сводка провайдеров/auth/verification, metrics |
+| `GET` | `/ui/api/providers` | санитизированный список провайдеров и сводка egress |
 | `POST` | `/ui/api/providers/{id}/reset` | сброс breaker/RPM/суточной квоты |
 | `GET` | `/ui/api/models` | alias'ы, `available_models()`, `default_alias`, `strict_models` |
 | `GET` | `/ui/api/auth` | статус auth store, профили, GigaChat, безопасный путь store |
 | `POST` | `/ui/api/auth/export` | экспорт auth-файлов; возвращает только basename |
 | `GET` | `/ui/api/logs` | `after`, `limit` (1..200), `level`, `provider` |
 | `POST` | `/ui/api/rate-limit` | `{"profile": "safe|balanced|max"}`; `202` при pending concurrency |
+| `POST` | `/ui/api/gateway-pause` | `{"paused": true\|false}`; ответ `{"paused": bool}`; пауза клиентов, не процесса |
 | `POST` | `/ui/api/test-chat` | SSE-тест чата |
 | `GET` | `/ui/api/opencode-config` | готовый `opencode.jsonc` |
 
@@ -202,7 +362,27 @@ Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/
 cookies; `base_url` проходит через `safe_url` (userinfo удаляется). Auth API
 не отдаёт абсолютный путь store: под CWD путь относительный, под домашним
 каталогом — `~/...`, иначе basename. GigaChat показывает только
-`SET|INCOMPLETE|MISSING` и наличие CA bundle, без значений.
+`SET|INCOMPLETE|MISSING` и наличие CA bundle, без значений. Для Yandex auth API
+отдаёт только `has_api_key`/`has_folder_id`, `profile_present: false` и
+`source` (`env`/`config`/`store`); значения `api_key`/`folder_id` не выводятся.
+
+`GET /ui/api/models` показывает все enabled-модели, включая `yandex/...`, если
+провайдер включён через token store или `YANDEX_*`/`auto_enable`. `/readyz`,
+включая `503` из-за роли `ai.models.viewer`, не фильтрует этот список:
+playground отправляет запрос и показывает реальную ошибку upstream.
+
+Ответ `/ui/api/providers` также содержит объект `egress`: `enabled`, `mode`,
+`endpoints_count` (сохранён для обратной совместимости), `healthy_count`,
+`cooldown_count`, `unchecked_count`, `regions` (`safe_url -> region`) и
+`endpoints`. Элемент `endpoints` содержит `index`, `safe_url`, `scheme`,
+`region`, `healthy`, `latency_ms`, `failures`, `cooldown_remaining` и
+`last_error`. `safe_url` — только `scheme://host:port` без userinfo;
+`last_error` санитизируется пулом (URL с credentials редактируются), поэтому
+payload можно показывать оператору без дополнительной очистки. У каждого
+провайдера в `providers` есть `egress_auth: "direct"`: auth/verification не
+используют пул; при самостоятельном запуске браузера CLI передаёт
+`--no-proxy-server`, а `freeproxy-auth login <provider> --cdp-url` подключается
+к внешнему Chrome.
 
 ## SSE-тест чата
 
@@ -296,6 +476,13 @@ quoted-значения с пробелами (`{"token": "short secret"}`), `se
 Access log самого polling-запроса `GET /ui/api/logs` не записывается в ring
 buffer, чтобы 2-секундный polling не вытеснял полезные записи. В stdout
 access log при этом остаётся.
+
+В UI счётчик `N в снимке` считается по уже отрисованным `.log-row` и
+обновляется после начальной загрузки, polling, смены фильтра и «Очистить вид».
+Провайдер фильтруется одним точным значением; placeholder показывает
+`например, glm`. На мобильном строка лога двухстрочная: `seq · время ·
+уровень`, затем логгер и сообщение без per-row подписей. Список ограничен по
+высоте и прокручивается внутри, поэтому 500 строк не растягивают страницу.
 
 ## OpenCode-конфиг
 

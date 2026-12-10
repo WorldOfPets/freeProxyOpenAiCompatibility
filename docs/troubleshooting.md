@@ -27,6 +27,188 @@ credentials и пути.
 его PID и лог лежат в `~/.local/state/freeproxy`; `uv run freeproxy-logs`
 показывает хвост, `uv run freeproxy-down` останавливает процесс.
 
+## Команды диагностики
+
+### `freeproxy-init --check`
+
+Если что-то не работает, сначала проще всего прогнать мастер в режиме
+проверки: он объединяет проверки окружения и, если ключ в порядке, read-only
+пробы `health`/`readyz`/`models`; реальный запрос в чат не отправляется,
+временные файлы не создаются.
+
+```bash
+uv run freeproxy-init --check
+# при необходимости добавить сквозной запрос в чат:
+uv run freeproxy-init --check --chat
+```
+
+Публичный ключ-заглушка (`replace-with-...`, `sk-your-...` и т.п.) считается
+отсутствующим: `--check` завершается с кодом `1`, первичная настройка
+`freeproxy-init` и `freeproxy-up` заменяют его с бэкапом до запуска шлюза.
+В recovery-режиме уже установленного окружения `freeproxy-init` только
+показывает issue; `.env` исправляет `freeproxy-up --force-env`. Доктор считает
+публичный ключ блокирующей ошибкой, в том числе при
+`FP_ALLOW_ANONYMOUS=true`, потому что шлюз не стартует. Подробно:
+[`FP_API_KEYS contains a public placeholder`](#fp_api_keys-contains-a-public-placeholder)
+и [api.md](api.md#авторизация).
+
+### `freeproxy-doctor`: что проверяет
+
+```bash
+uv run freeproxy-doctor          # человекочитаемые проверки и подсказки
+uv run freeproxy-doctor --json   # машиночитаемый вывод
+uv run freeproxy-doctor --no-network
+```
+
+Доктор проверяет расположение и права `.env`, загрузку `Settings`, клиентские
+и admin-ключи (только длины), токены в auth store, GigaChat CA bundle,
+Playwright/Chromium, `config/providers.json`, egress-пул (`FP_PROXY_MODE` /
+`FP_PROXY_URLS`: пустой или невалидный URL, private/loopback без
+`FP_PROXY_ALLOW_PRIVATE`, отсутствие opt-in, несовместимость giga с
+`GIGA_VERIFY_SSL=false`) и запущенный шлюз (`/health`, `/readyz`,
+`/v1/models`). Exit code `0` — нет ERROR, `1` — есть хотя бы одна ERROR.
+Секреты в вывод не попадают. `FP_HOST` — это голое имя хоста или IP
+без схемы и порта; IPv6 можно писать как `::1` или `[::1]`.
+
+### `freeproxy-status`
+
+`freeproxy-status` показывает, что реально запущено сейчас: адрес шлюза,
+`/health`, `/readyz`, здоровье провайдеров и breaker/RPM из
+`/admin/providers` (или количество моделей из `/v1/models`), а также
+провайдеров из конфига, алиасы, egress-пул, auth store и лимиты. Секция
+`Egress proxy` показывает mode, количество валидных URL, провайдеров с
+`egress_proxy=true`, политику и region-map. URL с credentials/userinfo не
+печатается; `safe_url` (`scheme://host:port`) без credentials может
+отображаться в region-секции для диагностики.
+
+```bash
+uv run freeproxy-status            # человекочитаемый отчёт
+uv run freeproxy-status --json     # машиночитаемый вывод
+uv run freeproxy-status --no-network
+uv run freeproxy-status --strict   # exit 1 при settings error или down/not ready
+```
+
+`--strict` также возвращает `1`, если не загрузились `Settings` или не включён
+ни один провайдер. Без
+`--strict` exit code всегда `0`. Вывод содержит только длины токенов,
+флаги SET/MISSING, пути и HTTP-статусы, без значений секретов. Адрес можно
+переопределить через `--base-url http://host:port`; credentials, путь,
+query и fragment в нём отклоняются. Ошибки чтения `.env` или
+`config/providers.json` (права доступа, не-UTF-8) выводятся как ERROR-секции
+`settings` / `config` и не прерывают остальные проверки.
+
+### `freeproxy-check`
+
+`freeproxy-status` показывает состояние, но не отправляет запрос.
+`freeproxy-check` проходит весь путь клиента: `/health` → `/readyz` →
+`/v1/models` → реальный `POST /v1/chat/completions` (по умолчанию через alias
+`auto`). Каждая строка `OK`/`FAIL`/`SKIP` сопровождается подсказкой с
+конкретной командой исправления.
+
+```bash
+uv run freeproxy-check              # health, readyz, models + короткий чат
+uv run freeproxy-check --no-chat    # без обращения к провайдеру
+uv run freeproxy-check --json       # машиночитаемый вывод
+uv run freeproxy-check --model auto --timeout 10
+```
+
+Ключ берётся из `FP_API_KEYS` в `.env`; его можно передать через `--api-key`
+или через переменную, заданную в `--api-key-env` (по умолчанию
+`FREEPROXY_API_KEY`). Адрес берётся из `FP_HOST`/`FP_PORT` или `--base-url`.
+Секреты не печатаются: только наличие ключа и HTTP-статусы. Exit code `0` —
+все проверки прошли, `1` — есть `FAIL`. Если провайдеры ещё не авторизованы,
+`/readyz` вернёт `503`, и команда подскажет `freeproxy-auth login ...`. Когда
+гейтвей ответил ошибкой, в отчёт попадают его собственные `message` и `hint`
+(например, `glm=503, qwen=401`), поэтому не нужно отдельно читать лог.
+
+### CA bundle для GigaChat
+
+GigaChat отдаёт TLS с цепочкой Russian Trusted Root/Sub CA, которой нет в
+стандартном trust store Python. Скачайте и проверьте bundle одной командой:
+
+```bash
+uv run freeproxy-ca install                 # secrets/certs или каталог GIGA_CA_BUNDLE
+uv run freeproxy-ca install --dir secrets/certs --force
+uv run freeproxy-ca check                   # проверить существующий bundle
+uv run freeproxy-ca check --json
+uv run freeproxy-ca remove --dry-run        # показать, что будет удалено
+uv run freeproxy-ca remove --yes            # удалить bundle
+uv run freeproxy-ca remove --all --yes      # ещё root/sub в том же каталоге
+```
+
+`remove` берёт `--path`, затем `GIGA_CA_BUNDLE` из `.env`, затем из
+окружения, иначе `secrets/certs/giga-ca-bundle.pem`. Без `--yes` она
+спрашивает `y/N`; каталоги, `.env`, token store и auth-файлы не удаляются,
+отсутствующие файлы отмечаются как `not found` с кодом `0`. `--all` удаляет
+только три известных CA-файла, не каталог.
+
+`check` и `install` разрешают `GIGA_CA_BUNDLE` так же: сначала `.env` в
+текущем каталоге (относительный путь считается от него), затем окружение,
+иначе `secrets/certs`. Явные `--path`/`--dir` всегда важнее `.env`.
+
+Это историческое исключение только для `freeproxy-ca`: путь из `.env` здесь
+важнее переменной процесса. `freeproxy-up`, `freeproxy-status` и doctor
+используют обычный порядок, где переменная процесса важнее `.env`.
+
+`install` скачивает оба сертификата, валидирует их через `ssl`, атомарно
+пишет `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem` и
+`giga-ca-bundle.pem` с правами `600` и в конце печатает строку
+`GIGA_CA_BUNDLE=<путь>`. Существующие файлы не перезаписываются без
+`--force`; с ним рядом остаётся бэкап `.bak-YYYYmmdd-HHMMSS`. Симлинк в
+целевом пути (висячий или рабочий) считается существующим: без `--force`
+`install` отказывается, с `--force` сохраняет саму ссылку как `.bak-*`, не
+читает и не пишет её цель, а на месте ссылки появляется обычный файл `600`.
+Занятое висячее имя `.bak-*` пропускается в пользу `-1`, `-2`, .... `check`
+возвращает `0` для загружаемого bundle и `1` иначе; `--json` отдаёт
+`{ok, path, size, error?}`. Если `gu-st.ru` не проходит проверку сертификата
+(сайт отдаёт ту самую цепочку), загрузка один раз повторяется без проверки с
+явным предупреждением; остальные запросы и сам шлюз проверку не отключают.
+Exit code: `0` — успех, `1` — ошибка, `2` — неверные аргументы.
+
+### Остановка и логи
+
+```bash
+uv run freeproxy-down              # остановить gateway, запущенный freeproxy-up
+uv run freeproxy-down --dry-run
+uv run freeproxy-logs              # последние 100 строк
+uv run freeproxy-logs -n 200
+uv run freeproxy-logs --follow
+```
+
+`freeproxy-down` читает PID-файл из каталога состояния
+(`$XDG_STATE_HOME/freeproxy` или `~/.local/state/freeproxy` на Linux,
+`%LOCALAPPDATA%\FreeProxyAPI\state` на Windows, `$FP_HOME/state` в portable
+сборке), проверяет командную строку процесса через `/proc/<pid>/cmdline` или
+`Win32_Process`, что это действительно freeproxy, и только затем завершает его
+(SIGTERM, при необходимости SIGKILL; на Windows — мягкий `taskkill`, затем
+`taskkill /F` только если процесс не завершился).
+Чужие процессы не трогаются. `--force` без PID-файла ищет слушателя порта:
+сначала проверяет, что `/health` отвечает payload'ом FreeProxyAPI, затем
+находит PID через `/proc/net/tcp` и fd-ссылки (Linux) или `netstat -ano`
+(Windows) и повторяет проверку командной строки перед завершением; если порт
+занят чужим сервисом, сигнал не отправляется. `freeproxy-logs` читает
+`gateway.log` оттуда же; `--path` задаёт другой файл.
+
+Exit codes:
+
+| Команда | Код | Значение |
+|---|---|---|
+| `freeproxy-down` | `0` | остановлено; или шлюз не запущен / stale PID-файл удалён |
+| | `1` | сигнал отклонён, процесс не завершился или нужен ручной stop |
+| | `2` | неверные аргументы (argparse) |
+| `freeproxy-logs` | `0` | хвост показан; `--follow` завершён по Ctrl+C |
+| | `1` | файла нет или его нельзя прочитать |
+| | `2` | неверные аргументы (argparse) |
+
+`--follow` повторяет поведение `tail -f`: при переименовании и создании нового
+файла переоткрывает его с начала, при обрезании на месте (`copytruncate` или
+`> gateway.log`) возвращается к смещению 0 и читает заново; неполная строка
+показывается только после прихода `\n`.
+
+`freeproxy-down` и `freeproxy-logs` работают на Linux и Windows: на Linux
+используется `/proc`, на Windows — `netstat -ano` и Win32 API.
+`freeproxy-down --json` печатает `{running, pid, action, stopped, error?}`.
+
 ## Прокси из окружения игнорируется
 
 Внутренние HTTP-клиенты провайдеров, auth/captcha и браузеры запускаются с
@@ -49,17 +231,18 @@ uv run freeproxy-status
 curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 ```
 
-Без `FP_ADMIN_API_KEY` GET-запрос к админке разрешён только с loopback.
+Без `FP_ADMIN_API_KEY` админка отвечает `403`, если не включён
+`FP_LOCAL_UI=1`; с ним GET-запрос разрешён только с loopback.
 Полная матрица трафика, безопасность и рекомендуемая инфраструктура:
 [egress-proxy.md](egress-proxy.md).
 
 ### `proxy_unavailable` / все прокси unhealthy
 
-Qwen/Arena возвращают внутренний `proxy_unavailable`, когда пул не может
-выбрать здоровый endpoint. На уровне alias клиент часто видит
-`503 provider_unavailable` (если нет другого кандидата). В `/admin/providers`
-смотрите `egress_proxy.endpoints`: `healthy`, `failures`, `cooldown_remaining`,
-`last_error`.
+Qwen/Arena с `egress_browser=true` возвращают внутренний `proxy_unavailable`,
+когда пул не может выбрать здоровый endpoint. На уровне alias клиент часто
+видит `503 provider_unavailable` (если нет другого кандидата). В
+`/admin/providers` смотрите `egress_proxy.endpoints`: `healthy`, `failures`,
+`cooldown_remaining`, `last_error`.
 
 Что проверить:
 
@@ -71,8 +254,158 @@ Qwen/Arena возвращают внутренний `proxy_unavailable`, ког
 - `cooldown_remaining`: подождите или исправьте причину и перезапустите шлюз.
 
 Direct-fallback для opted-in провайдера нет. Чтобы временно вернуть прямое
-соединение, поставьте `FP_PROXY_MODE=off` (или уберите `egress_proxy` у
-провайдера) и перезапустите шлюз.
+соединение, поставьте `FP_PROXY_MODE=off` (или уберите `egress_proxy` и
+`egress_browser` у провайдера) и перезапустите шлюз.
+
+### `egress_destination_denied` / allowlist не пускает upstream
+
+Провайдер с `egress_proxy=true` и непустым `egress_allow_hosts` работает в
+режиме default deny: через пул разрешены только перечисленные хосты. Ответ
+`403` с `"type": "permission_error"` и `"code": "egress_destination_denied"`
+означает, что gateway заблокировал назначение **до** выбора прокси. Direct
+fallback и штраф прокси при этом не выполняются.
+
+В сообщении указан нормализованный хост. Что сделать:
+
+- добавьте этот хост в `egress_allow_hosts` нужного провайдера в
+  `config/providers.json` (для поддоменов можно `*.example.com`; apex
+  `example.com` wildcard не покрывает);
+- либо поставьте `"egress_allow_hosts": null`/уберите поле, если все
+  назначения допустимы;
+- проверьте `uv run freeproxy-doctor`: для generic-провайдера он сверяет
+  `base_url`/models/health с allowlist, для native выдаёт WARNING, потому что
+  реальные хосты скрыты внутри native-приложения;
+- помните, что `[]` — ошибка конфигурации; «разрешить всё» — только
+  `null`/отсутствие поля;
+- `egress_allow_hosts` нельзя совмещать с `egress_browser: true`. Для
+  browser-трафика Qwen/Arena настройте destination ACL на самом прокси и
+  уберите allowlist из записи провайдера;
+- для `native: qwen` allowlist запрещён полностью: chat выполняется только в
+  браузере, HTTP chat-трафика через пул нет. Шлюз не стартует с этой
+  комбинацией; используйте ACL прокси;
+- для `native: arena` allowlist действует только на catalog HTTP в
+  `FP_PROXY_MODE=all`. В `egress` он не ограничивает ничего (catalog и
+  браузер direct), а browser chat всегда идёт напрямую — для него нужен ACL
+  прокси. `freeproxy-doctor` предупреждает об обеих ситуациях.
+
+Если alias состоит из нескольких targets, запрет одного target может
+завершиться успехом следующего. Итоговый `403 egress_destination_denied`
+означает, что все targets либо запрещены, либо недоступны; смешанные ошибки
+дают `503 provider_unavailable`. Пул при этом здоров: в
+`/admin/providers` смотрите `egress_proxy.endpoints` и `egress_allow_hosts`,
+а не `last_error`.
+
+### `egress_region` / нет прокси в регионе
+
+Провайдер с `egress_region` использует только endpoints, которым в
+`FP_PROXY_REGIONS` назначен **точно этот** тег. Endpoints без региона и
+endpoints других регионов не подходят. Кросс-регионального fallback и direct
+fallback нет: если в регионе нет здорового прокси, клиент обычно получает
+`503 provider_unavailable`.
+
+Что проверить:
+
+- ключ в `FP_PROXY_REGIONS` — это `safe_url` без credentials, path, query и
+  fragment (`http://proxy.example:3128`, а не `proxy.example` и не URL с
+  логином/паролем); default-порты нормализуются;
+- тег провайдера и тег в `FP_PROXY_REGIONS` совпадают после lowercase/strip;
+  `eu` и `us` — разные регионы, опечатка (`EU `, `europe`) не матчится;
+- все endpoint'ы региона реально присутствуют в `FP_PROXY_URLS`; unknown key —
+  ошибка старта, а не молчаливое игнорирование;
+- если шлюз не стартует с `requires egress region`, добавьте тег хотя бы
+  одному прокси или уберите `egress_region` у провайдера;
+- `freeproxy-doctor` показывает ERROR для unknown key, invalid tag и
+  отсутствующего у пула региона; `freeproxy-status` печатает карту `regions`
+  и регион в `provider_policies`;
+- регион — операторская метка, не GeoIP: шлюз не проверяет фактическую страну
+  прокси. Ошибочная метка приведёт к fail closed, а не к «умному» выбору.
+
+При `FP_PROXY_MODE=off` `egress_region` провайдера не проверяется и не
+применяется: это не ошибка, действует общий warning про игнорируемый egress.
+Сам `FP_PROXY_REGIONS` при этом всё равно валидируется на старте, как и
+`FP_PROXY_URLS`: stale/неизвестный ключ или невалидный тег нужно убрать, даже
+если пул выключен.
+
+### Egress включён, но Qwen/Arena login/verification идут напрямую
+
+Это **by design**, а не поломка: `freeproxy-auth` и `freeproxy-verify` —
+отдельные CLI-процессы и не используют управляемый пул. Когда CLI сам
+запускает Chrome/Playwright, он передаёт `--no-proxy-server`; флаг `--cdp-url`
+у `freeproxy-auth login` — ручное подключение к внешнему Chrome.
+`egress_browser` управляет только gateway-браузером Qwen/Arena, поэтому пул не
+покрывает вход и ручную проверку.
+
+Как проверить фактическое состояние:
+
+- `uv run freeproxy-status --json`: в `egress_proxy.provider_policies[]`
+  у каждого opted-in провайдера есть `"auth": "direct"`;
+- `/ui/providers`: в read-only карточке «Детали egress» строка `Auth` =
+  `direct`, плюс hint про auth/verification;
+- `uv run freeproxy-doctor`: WARNING «auth and verification stay direct» при
+  активном пуле;
+- `/admin/providers`: поля `egress_proxy`/`egress_browser` показывают
+  фактическую конфигурацию запущенного шлюза (отдельного `auth`-поля там нет).
+
+Что делать:
+
+- если прямой IP работает — уберите `egress_proxy`/`egress_browser` у
+  Qwen/Arena (или поставьте `FP_PROXY_MODE=off`) и перезапустите шлюз: auth и
+  chat будут direct;
+- если login нужен именно через прокси — автоматического auth egress нет:
+  запустите Chrome вручную с `--proxy-server` и подключитесь через
+  `freeproxy-auth login <provider> --cdp-url`; у `freeproxy-verify` такого
+  флага нет;
+- если после смены IP появился WAF/Cloudflare, см. следующий раздел.
+
+### Qwen/Arena egress не работает
+
+Проверьте `egress_browser` в записи провайдера:
+
+- `"egress_proxy": true` без `"egress_browser": true` не проксирует браузер
+  Qwen/Arena. Браузер стартует с `--no-proxy-server`, поэтому chat Qwen и
+  browser-сессия Arena идут с прямого IP; у Arena через пул может идти только
+  catalog HTTP в режиме `all` (возможен split IP).
+- `"egress_browser": true` требует `"egress_proxy": true` и разрешён только
+  для `native: qwen`/`native: arena`. Иначе шлюз не стартует с ошибкой
+  конфигурации.
+- `freeproxy-doctor` показывает WARNING для Qwen/Arena с `egress_proxy=true` и
+  `egress_browser=false` при активном пуле.
+- **Qwen + `egress_region`:** регион требует `egress_browser=true`, иначе шлюз
+  не стартует с ошибкой конфигурации. Без browser egress регион нечему
+  применять: Qwen chat полностью browser-only.
+- **Arena + `egress_region` без browser egress:** в `FP_PROXY_MODE=egress`
+  регион не действует (catalog и браузер direct), в `all` — только catalog
+  HTTP; chat идёт напрямую. Doctor выдаёт WARNING с hint про
+  `egress_browser=true` или ACL прокси. С browser egress регион применяется к
+  браузеру и warning не нужен.
+- `/admin/providers` возвращает `egress_proxy`, `egress_browser` и
+  `egress_region` у каждого провайдера — удобно проверить фактическую
+  конфигурацию запущенного шлюза.
+
+### SOCKS5: browser не стартует / auth / DNS
+
+- `socks5://` и `socks5h://` поддерживаются только для HTTP-транспортов. Если
+  у провайдера включён `egress_browser=true`, в пуле и в регионе провайдера
+  должен быть хотя бы один `http://`/`https://` endpoint. Socks-only пул даёт
+  `ConfigurationError` на старте и ERROR в `freeproxy-doctor`; это
+  ожидаемое поведение, а не баг.
+- Mixed pool допустим: HTTP-транспорт может идти через SOCKS5, browser — через
+  HTTP(S). У них отдельный sticky scope, поэтому разные endpoints/IP — норма.
+- Auth задаётся в URL: `socks5://user:password@proxy.example:1080`. Неверные
+  credentials обычно дают connection/proxy error и failover/fail closed;
+  проверьте `last_error` в `/admin/providers` и doctor. Пароль не должен
+  попадать в логи — используйте percent-encoding для спецсимволов.
+- `socks5` и `socks5h` в текущем httpx/httpcore передают доменное имя
+  SOCKS5-прокси: DNS разрешается на стороне прокси для обоих вариантов.
+  Если нужен локальный DNS, текущая реализация этого не обещает.
+- `407` через SOCKS5 — это ответ **upstream** внутри уже установленного
+  туннеля, а не ошибка auth SOCKS5-прокси. Шлюз возвращает его вызывающему и
+  не штрафует SOCKS endpoint. Ошибка SOCKS-auth приходит как
+  connection/proxy error, а не как `407`.
+- Browser SOCKS5 в phase 2 сознательно не реализован: Playwright умеет
+  SOCKSv5, но browser-egress интеграция шлюза использует только HTTP(S)
+  (trusted-proxy/cookies policy). Не включайте `egress_browser=true` с
+  socks-only пулом; HTTP-транспорты при этом SOCKS5 поддерживают.
 
 ### `FP_PROXY_MODE=... requires at least one proxy URL`
 
@@ -86,8 +419,12 @@ Direct-fallback для opted-in провайдера нет. Чтобы врем
 При `FP_PROXY_ALLOW_PRIVATE=false` запрещены literal non-global адреса
 (loopback/private/CGNAT/link-local/reserved/multicast/unspecified), `localhost`
 и DNS-ответы с приватными адресами. При старте пула шлюз не запустится;
-doctor пишет `FP_PROXY_URLS contains a private or local proxy address`. При
-`FP_PROXY_MODE=off` эта проверка не блокирует запуск: пул не создаётся.
+doctor пишет `FP_PROXY_URLS contains a private or local proxy address` для
+literal-адресов и `resolves to a private or local address` после DNS-проверки
+hostname endpoints (как при startup). Если DNS не разрешается, doctor даёт
+WARNING: startup сам пометит endpoint failed. С `--no-network` DNS-проверка
+пропускается. При `FP_PROXY_MODE=off` эта проверка не блокирует запуск: пул не
+создаётся.
 
 Для локального WARP/сайдкара это ожидаемо: включите
 `FP_PROXY_ALLOW_PRIVATE=true` только если прокси действительно доверенный и
@@ -95,39 +432,40 @@ doctor пишет `FP_PROXY_URLS contains a private or local proxy address`. П�
 
 ### `407 Proxy Authentication Required`
 
-Прокси отклонил логин/пароль. Проверьте:
+Сначала определите, откуда пришёл `407`:
 
-- credentials в `FP_PROXY_URLS` и их percent-encoding (`@` → `%40`,
-  `:` → `%3A`);
-- не истекла ли учётная запись прокси и не включён ли allowlist по IP шлюза;
-- не перепутаны ли HTTP- и HTTPS-прокси.
+- **HTTP(S)-прокси** отклонил логин/пароль. Проверьте credentials в
+  `FP_PROXY_URLS` и их percent-encoding (`@` → `%40`, `:` → `%3A`), срок
+  действия учётной записи и allowlist по IP шлюза. Пул закрывает такой ответ,
+  помечает endpoint через `mark_failure("HTTP 407")` и, если тело запроса
+  replayable, пробует следующий прокси; не-replayable запрос завершается fail
+  closed без direct-fallback. Для HTTPS-target `407` на `CONNECT` приходит как
+  `httpx.ProxyError` и тоже помечает endpoint unhealthy. Если origin вернул
+  `407` внутри уже установленного HTTPS-туннеля, пул тоже считает это proxy
+  failure: origin-`407` и proxy-`407` нельзя надёжно различить после
+  `CONNECT`, а fail closed безопаснее, чем принять сомнительный ответ.
+- **SOCKS5 handshake/auth failure** — это не HTTP `407`, а
+  `httpx.ProxyError`/connection error. Он обрабатывается общим
+  failover/fail-closed путём и не создаёт origin-ответ `407`.
+- **`407` через SOCKS5-туннель** — это ответ **upstream** внутри уже
+  установленного туннеля. Шлюз возвращает его клиенту, не закрывает ответ, не
+  штрафует SOCKS endpoint и не делает failover. Не меняйте
+  `FP_PROXY_ALLOW_PRIVATE` и не считайте такой `407` ошибкой auth SOCKS5.
 
-`407` нормализован в пассивную ошибку прокси: для HTTP-target пул закрывает
-ответ, помечает endpoint через `mark_failure("HTTP 407")` и, если тело запроса
-replayable, пробует следующий прокси; не-replayable запрос завершается fail
-closed без direct-fallback. Для HTTPS-target `407` на `CONNECT` приходит как
-`httpx.ProxyError` и тоже помечает endpoint unhealthy. Пассивные
-read/write/timeout (кроме connect) и `RemoteProtocolError` также учитываются,
-но сам запрос не повторяется: upstream мог его получить.
-
-**Любой `407` через пул трактуется как ошибка самого прокси (proxy auth).**
-Если origin вернул `407` внутри уже установленного HTTPS-туннеля, пул тоже
-посчитает это proxy failure. Это осознанное решение: origin-`407` и
-proxy-`407` нельзя надёжно различить после `CONNECT`, а fail closed
-безопаснее, чем принять сомнительный ответ. Такой endpoint уйдёт в
-`failures`/cooldown, а в `last_error` будет `HTTP 407`.
-
-Ошибка чтения/закрытия тела уже полученного ответа (обрыв или таймаут после
+Пассивные read/write/timeout (кроме connect) и `RemoteProtocolError` также
+учитываются, но сам запрос не повторяется: upstream мог его получить. Ошибка
+чтения/закрытия тела уже полученного ответа (обрыв или таймаут после
 заголовков, включая SSE) также помечает endpoint unhealthy, но запрос не
 повторяется.
 
 ### `invalid FP_PROXY_URLS`
 
-Каждый entry должен быть абсолютным `http://` или `https://` URL без path
-(пустой path и `/` допустимы), query и fragment; порт — `1..65535`;
-credentials не должны содержать управляющих символов. Сообщение называет
-только номер entry и причину, без самого URL и пароля. Проверьте
-запятые/переводы строк и схему (SOCKS5 не поддерживается).
+Каждый entry должен быть абсолютным `http://`, `https://`, `socks5://` или
+`socks5h://` URL без path (пустой path и `/` допустимы), query и fragment;
+порт — `1..65535`; credentials не должны содержать управляющих символов.
+Default-порты: 80/443/1080/1080. Сообщение называет только номер entry и
+причину, без самого URL и пароля. Проверьте запятые/переводы строк и схему
+(`socks4` не поддерживается; для browser egress нужен http(s)).
 
 ### Qwen/Arena: WAF после смены IP
 
@@ -138,9 +476,9 @@ chat отвечает challenge/`403`/`503 upstream_waf_blocked`. HITL-пров�
   прокси снова получит challenge;
 - cookies/сессия могут быть привязаны к IP, возможен конфликт IP-сессии.
 
-При проблемах временно уберите `egress_proxy` у Qwen/Arena, перезапустите
-шлюз и пройдите проверку в обычном режиме. Не повторяйте запросы в цикле:
-это продлевает WAF-блокировку.
+При проблемах временно уберите `egress_browser` (или оба egress-флага) у
+Qwen/Arena, перезапустите шлюз и пройдите проверку в обычном режиме. Не
+повторяйте запросы в цикле: это продлевает WAF-блокировку.
 
 ### Почему нельзя использовать публичные прокси
 
@@ -276,7 +614,11 @@ uv run freeproxy
 
 В старом `.env` осталось публичное значение (`replace-with-...`, `changeme`,
 `your-...`, `sk-your-...` и т.п.) или оно было вставлено из прежней
-документации/примера. `Settings` и шлюз не принимают такие ключи.
+документации/примера. `Settings` и шлюз не принимают такие ключи и при загрузке
+возвращают `FP_API_KEYS contains a public placeholder` без значения ключа.
+`freeproxy-doctor` считает это блокирующей ошибкой (exit 1), в том числе при
+`FP_ALLOW_ANONYMOUS=true`, потому что шлюз не стартует. Полный список
+запрещённых префиксов — в [api.md](api.md#авторизация).
 `freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init` делает это
 при первичной настройке, а в recovery-режиме только показывает issue.
 Замените ключи или пересоздайте `.env`:
@@ -285,7 +627,9 @@ uv run freeproxy
 uv run freeproxy-up --force-env
 ```
 
-Команда сохранит backup старого `.env` и сгенерирует новые ключи. Если
+Команда сохранит backup старого `.env` и сгенерирует новые клиентский и admin
+ключи. Публичная заглушка тоже заменяется новым ключом. Уже заданный admin key
+очищается отдельным флагом `--local-ui` (тоже с backup). Если
 placeholder экспортирован в process environment (`export FP_API_KEYS=...`),
 сначала удалите или замените переменную: `--force-env` правит только `.env`.
 `--force-env` также выставляет `FP_ALLOW_ANONYMOUS=false`; для анонимного
@@ -295,8 +639,9 @@ loopback-режима исправьте `.env` вручную. Для анон�
 
 ### `403 admin_forbidden`
 
-`FP_ADMIN_API_KEY` задан, а `X-Admin-Key` неверный. Либо ключ не задан, но
-запрос пришёл не с loopback. Для локальной проверки используйте
+`FP_ADMIN_API_KEY` задан, а `X-Admin-Key` неверный. Либо ключ не задан: тогда
+`/admin/*` закрыт полностью, пока не включён `FP_LOCAL_UI=1`, а с ним запрос
+разрешён только с loopback. Для локальной проверки используйте
 `http://127.0.0.1:8080`, а не имя машины/внешний IP.
 
 ## 404
@@ -333,7 +678,7 @@ curl -i -H "Authorization: Bearer <key>" \
   уменьшите параллелизм.
 - `provider:*` — upstream-квота/`max_rpm`; подождите, выберите другую модель
   или уменьшите `max_rpm`, чтобы не злить upstream.
-- `providers` — все кандидаты alias'а упёрлись в лимиты. Выберите конкретную
+- `providers` — все кандидаты алиаса упёрлись в лимиты. Выберите конкретную
   модель другого провайдера.
 
 ## 503 / 502
@@ -678,7 +1023,8 @@ curl -X POST http://127.0.0.1:8080/admin/limits/reset \
   -H "X-Admin-Key: <admin-key>"
 ```
 
-Если `FP_ADMIN_API_KEY` не задан, локальный POST дополнительно требует
-`X-FreeProxy-Admin: true` (защита от CSRF); лучше просто задать admin key.
+Если `FP_ADMIN_API_KEY` не задан, `/admin/*` закрыт полностью; при
+`FP_LOCAL_UI=1` локальный POST дополнительно требует
+`X-FreeProxy-Admin: true` (защита от CSRF). Лучше просто задать admin key.
 
 Перезапуск шлюза сбрасывает все in-memory лимиты и breaker'ы.

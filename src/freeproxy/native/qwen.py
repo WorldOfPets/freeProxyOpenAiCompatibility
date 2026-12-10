@@ -22,6 +22,7 @@ from .common import (
     format_prompt,
     looks_like_tool_markup,
     native_error_body,
+    native_network_error,
     openai_chunk,
     openai_error_event,
     openai_response,
@@ -1869,11 +1870,7 @@ class QwenService:
         except NativeError as exc:
             failure = exc
         except httpx.HTTPError as exc:
-            failure = NativeError(
-                503,
-                f"Qwen network error: {type(exc).__name__}",
-                "upstream_unavailable",
-            )
+            failure = native_network_error("Qwen", exc)
         finally:
             await completion.aclose()
 
@@ -2037,17 +2034,11 @@ def create_qwen_app(
                 headers=headers,
             )
         except httpx.HTTPError as exc:
+            failure = native_network_error("Qwen", exc)
             logger.warning("native Qwen network error: %s", type(exc).__name__)
             return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "message": f"Qwen network error: {type(exc).__name__}",
-                        "type": "upstream_error",
-                        "code": "upstream_unavailable",
-                        "param": None,
-                    }
-                },
+                status_code=failure.status_code,
+                content=native_error_body(failure),
             )
         except Exception as exc:
             logger.exception("native Qwen error")
