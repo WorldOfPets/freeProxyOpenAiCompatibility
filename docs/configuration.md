@@ -24,7 +24,7 @@
 | `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` | `10` | connect-таймаут сетевых клиентов провайдеров (read — `timeout_seconds`; у in-process ASGI-транспорта фазы connect нет) |
 | `FP_MODEL_DISCOVERY_TTL_SECONDS` | `300` | период обновления `/models` |
 | `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса `/v1` |
-| `FP_CONTROL_MAX_BODY_BYTES` | `524288` | максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`) |
+| `FP_CONTROL_MAX_BODY_BYTES` | `524288` | максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`); у `/ui/api/test-chat` route-specific лимит 4 MiB с тем же общим cap, остальные `/ui/api` и `/admin` — 512 KiB |
 | `FP_BODY_READ_TIMEOUT_SECONDS` | `30` | таймаут чтения тела |
 | `FP_MAX_UPSTREAM_BYTES` | `16000000` | максимум ответа upstream |
 | `FP_MAX_OUTPUT_TOKENS` | `8192` | максимум `max_tokens` |
