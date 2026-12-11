@@ -3,7 +3,7 @@ from __future__ import annotations
 from .models import VerificationAction, VerificationReason
 
 _REASON_LABELS = {
-    VerificationReason.CAPTCHA: "Aliyun captcha",
+    VerificationReason.CAPTCHA: "captcha challenge",
     VerificationReason.WAF: "WAF challenge",
     VerificationReason.AUTH: "expired authorization",
     VerificationReason.WAF_IP: "IP-level WAF block",
@@ -47,20 +47,29 @@ def instruction_for(
     action_value = VerificationAction(action)
     name = provider_name(provider)
 
+    if (
+        provider == "glm"
+        and reason_value is VerificationReason.AUTH
+        and action_value is VerificationAction.NONE
+    ):
+        return (
+            "GLM: native-провайдер не станет chat-capable после удаления legacy "
+            "solver, поэтому вход в аккаунт сам по себе не поможет: gateway никогда "
+            "не передаёт captcha_verify_param. Используйте DeepSeek, Qwen или "
+            "другого провайдера; HITL-сессия для GLM не создаётся."
+        )
+    if provider == "glm" and reason_value is VerificationReason.CAPTCHA:
+        return (
+            "GLM: автоматическое решение captcha не поддерживается. FreeProxyAPI не "
+            "выдаёт captcha_verify_param, а HITL не может его получить. Используйте "
+            "DeepSeek, Qwen или другого провайдера и уберите GLM из маршрута."
+        )
     if action_value is VerificationAction.ENV_CONFIG:
         if provider == "giga":
             return (
                 "GigaChat использует официальный OAuth и не имеет браузерного профиля. "
                 "Обновите GIGA_AUTH_KEY или GIGA_CLIENT_ID/GIGA_CLIENT_SECRET (и "
                 "GIGA_CA_BUNDLE при необходимости), затем перезапустите шлюз."
-            )
-        if provider == "glm" and reason_value is VerificationReason.CAPTCHA:
-            return (
-                "GLM: автоматический captcha solver не готов. Задайте "
-                "FP_GLM_CAPTCHA_SOLVER=1 (legacy, по умолчанию выключен) и настройте "
-                "FP_ALIYUN_CAPTCHA_ACCESS_KEY/FP_ALIYUN_CAPTCHA_SECRET_KEY (или "
-                "FP_GLM_TOKENS_DB), затем перезапустите шлюз. HITL-путь не выдаёт "
-                "captcha_verify_param."
             )
         return f"{name}: обновите переменные окружения провайдера в .env и перезапустите шлюз."
     if reason_value is VerificationReason.WAF_IP:
@@ -70,6 +79,11 @@ def instruction_for(
         )
     if action_value is VerificationAction.WAIT:
         return f"{name}: дождитесь снятия ограничения upstream и повторите запрос позже."
+    if action_value is VerificationAction.NONE:
+        return (
+            f"{name}: нет ручного действия, которое решит проблему; используйте "
+            "другого провайдера или повторите запрос позже."
+        )
     if action_value is VerificationAction.BROWSER_LOGIN:
         return (
             f"Откройте профиль {name} в обычном Chrome, войдите в аккаунт, "
@@ -91,19 +105,27 @@ def hint_for(
     reason_value = VerificationReason(reason)
     action_value = VerificationAction(action)
     name = provider_name(provider)
+    if (
+        provider == "glm"
+        and reason_value is VerificationReason.AUTH
+        and action_value is VerificationAction.NONE
+    ):
+        return (
+            "Native GLM is not chat-capable after the legacy solver removal: a login "
+            "alone does not make requests succeed and the gateway never sends "
+            "captcha_verify_param. Use DeepSeek, Qwen or another provider; no HITL "
+            "session is created for GLM."
+        )
+    if provider == "glm" and reason_value is VerificationReason.CAPTCHA:
+        return (
+            "GLM automatic captcha solving is not supported: FreeProxyAPI does not "
+            "mint captcha_verify_param. Use DeepSeek, Qwen or another provider."
+        )
     if action_value is VerificationAction.ENV_CONFIG:
         if provider == "giga":
             return (
                 "Update GIGA_AUTH_KEY or GIGA_CLIENT_ID/GIGA_CLIENT_SECRET in .env, "
                 "then restart the gateway."
-            )
-        if provider == "glm" and reason_value is VerificationReason.CAPTCHA:
-            return (
-                "GLM automatic captcha solver is not ready. Set "
-                "FP_GLM_CAPTCHA_SOLVER=1 (legacy, off by default) and configure "
-                "FP_ALIYUN_CAPTCHA_ACCESS_KEY/FP_ALIYUN_CAPTCHA_SECRET_KEY (or "
-                "FP_GLM_TOKENS_DB). HITL cannot mint captcha_verify_param; remove "
-                "GLM from the route if it cannot be enabled."
             )
         return (
             f"Update the {name} credentials in .env, then restart the gateway. "

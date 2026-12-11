@@ -17,7 +17,7 @@ from freeproxy.verification.browser import _ensure_profile_dir
 def _session(
     session_id: str = "ver_1",
     *,
-    provider: str = "glm",
+    provider: str = "qwen",
     status: str = "pending",
     action: str = "browser_captcha",
 ) -> dict[str, Any]:
@@ -28,8 +28,8 @@ def _session(
         "action": action,
         "status": status,
         "request_ids": ["req-1"],
-        "model": "glm-4.7",
-        "route": "glm/glm-4.7",
+        "model": "qwen3.7-max",
+        "route": "qwen/qwen3.7-max",
         "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:00:00Z",
         "expires_at": "2026-01-01T00:10:00Z",
@@ -204,7 +204,7 @@ def test_confirming_opens_browser_captures_and_completes(
 ):
     monkeypatch.setattr("builtins.input", lambda prompt: "y")
     assert run(["--session", "ver_1", "--yes"]) == 0
-    assert fake_capture == ["glm"]
+    assert fake_capture == ["qwen"]
     assert ("complete", "ver_1") in fake_admin.instances[0].calls
 
 
@@ -330,15 +330,15 @@ def test_provider_picks_newest_active_session(fake_admin, fake_capture, fake_pat
         _session("ver_2"),
     ]
     monkeypatch.setattr("builtins.input", lambda prompt: "n")
-    assert run(["--provider", "glm"]) == 0
-    assert fake_admin.instances[0].calls[0] == ("list", "glm")
+    assert run(["--provider", "qwen"]) == 0
+    assert fake_admin.instances[0].calls[0] == ("list", "qwen")
     assert ("prepare", "ver_2") in fake_admin.instances[0].calls
     assert all(call[1] != "ver_1" for call in fake_admin.instances[0].calls)
 
 
 def test_provider_without_session_fails(fake_admin, capsys):
     FakeAdminClient.sessions = []
-    assert run(["--provider", "glm"]) == 1
+    assert run(["--provider", "qwen"]) == 1
     assert "No pending verification session" in capsys.readouterr().err
 
 

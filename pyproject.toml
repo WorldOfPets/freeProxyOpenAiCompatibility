@@ -65,13 +65,7 @@ addopts = "-ra"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = [
-    ".opencode",
-    "src/freeproxy/native/glm_captcha/replay_template.py",
-    "src/freeproxy/native/glm_captcha/generate_device_data.py",
-    "src/freeproxy/native/glm_captcha/device_token_gen.py",
-    "src/freeproxy/native/glm_captcha/captcha_param_gen.py",
-]
+extend-exclude = [".opencode"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC", "SIM"]

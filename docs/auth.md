@@ -1,8 +1,8 @@
 # Авторизация в браузере
 
-FreeProxyAPI не хранит пароли и по умолчанию не обходит captcha; единственное
-исключение — legacy GLM solver, который оператор включает явно
-(`FP_GLM_CAPTCHA_SOLVER=1`, неподдерживаемо). `freeproxy-auth` открывает
+FreeProxyAPI не хранит пароли и не обходит captcha, включая GLM: автоматическое
+решение captcha не поддерживается, `captcha_verify_param` не выдаётся.
+`freeproxy-auth` открывает
 обычный Chrome, ждёт, пока вы войдёте в веб-чат, и **после подтверждения Enter**
 забирает токен из `localStorage`/cookies в `secrets/tokens.json`. Нативные
 провайдеры читают этот файл напрямую.
@@ -24,7 +24,7 @@ uv run playwright install chromium   # не нужно, если установ�
 
 `FP_AUTH_BROWSER_CHANNEL=chrome` (по умолчанию) использует обычный Chrome через
 DevTools-порт, без `--no-sandbox` и automation-флагов Playwright. Это важно для
-Aliyun Access Verification: слайдер в automation-браузере может не проходить.
+Access Verification: слайдер в automation-браузере может не проходить.
 
 Если Chrome/Edge лежит нестандартно:
 
@@ -183,13 +183,9 @@ Auth store: secrets/tokens.json
 2. Пройдите слайдер вручную.
 3. Отправьте тестовое сообщение и нажмите Enter в терминале.
 4. Если слайдер не проходит, попробуйте `--cdp-url` с уже запущенным Chrome.
-5. Для GLM автоматический captcha solver выключен по умолчанию; HITL-путь не
-   выдаёт `captcha_verify_param`. Legacy solver включается только явным
-   `FP_GLM_CAPTCHA_SOLVER=1` (неподдерживаемо). При включённом solver он может
-   получить risk-отказ Aliyun (`F001`); тогда один раз соберите `tokens.sqlite`
-   legacy-коллектором и укажите `FP_GLM_TOKENS_DB` (в `.env` или окружении;
-   значение применяется к работающему gateway и имеет приоритет над путями по
-   умолчанию).
+5. Для GLM автоматическое решение captcha не поддерживается, а HITL не выдаёт
+   `captcha_verify_param`. После логина native GLM отвечает fail-closed
+   (`503 captcha_failed`); используйте DeepSeek, Qwen или другого провайдера.
 
 ### Автоматическая пауза запроса (HITL)
 
@@ -200,7 +196,7 @@ Auth store: secrets/tokens.json
 
 ```bash
 uv run freeproxy-verify --list
-uv run freeproxy-verify --provider glm
+uv run freeproxy-verify --provider qwen
 # или: uv run freeproxy-verify --session ver_...
 ```
 
@@ -208,6 +204,10 @@ CLI вызовет `/admin/verifications/{id}/prepare`, покажет инст�
 вашего `y` откроет **тот же** профиль `secrets/browser/<provider>`. Пароль и
 капчу вы проходите вручную, затем подтверждаете Enter; CLI сохраняет токен в
 `secrets/tokens.json` и вызывает `complete`. Ожидающий запрос повторяется.
+
+Для GLM HITL-сессия не создаётся: captcha и auth приходят с
+`verification_action=none`, потому что login не делает native GLM
+chat-capable после удаления legacy solver.
 
 `--dry-run`/`--no-open` не открывают браузер. `FP_VERIFICATION_MODE=off`
 возвращает старое поведение (fallback/breaker), `async` сразу возвращает
@@ -273,7 +273,7 @@ staging-каталоги для `clear all` ищутся в `secrets/` и ряд
   или многострочное значение удаляемого ключа дают код `1`; для
   `--provider all` цели store/profile/export могут быть удалены до ошибки
   `.env`; `--include-ca` не удаляет защищённые credential-файлы
-  (`tokens.json`, `tokens.sqlite`, `upstream.env`, `deepseek-auth.json`,
+  (`tokens.json`, `upstream.env`, `deepseek-auth.json`,
   `.env`);
 - занятый браузерный профиль (OSError/EBUSY) пропускается с предупреждением и
   кодом выхода `0`; команда не завершает браузер, шлюз и не удаляет чужие файлы.
@@ -296,8 +296,6 @@ staging-каталоги для `clear all` ищутся в `secrets/` и ряд
   журналируемые ФС, снапшоты и SSD могут сохранять старые блоки. Для
   гарантированного уничтожения используйте шифрование диска или
   `shred`/secure erase вне репозитория;
-- `FP_GLM_TOKENS_DB` — отдельный harvested-пул, команда его не удаляет;
-  удалите вручную, если он больше не нужен;
 - `clear --provider yandex` удаляет только запись из token store.
   `YANDEX_API_KEY`/`YANDEX_FOLDER_ID` в `.env` имеют приоритет над store,
   поэтому команда предупреждает о них и не удаляет значения молча; отредактируйте
@@ -358,8 +356,7 @@ Yandex переносится только как token-only запись (`api_
 
 GigaChat в архив не попадает: он настраивается только через `.env`
 (`GIGA_*`). Команда с `--provider giga` завершается понятной ошибкой. Также не
-переносятся `.env`, `FP_GLM_TOKENS_DB`/`tokens.sqlite`, CA-сертификаты и
-`secrets/audit.log`.
+переносятся `.env`, CA-сертификаты и `secrets/audit.log`.
 
 ### Парольная фраза
 
@@ -413,14 +410,16 @@ AES-256-GCM; остальное — шифротекст. Это зашифро�
   points, но не ссылки: они пакуются как обычные файлы и не считаются
   симлинками, поэтому профиль под OneDrive не превращается в пустой архив;
 - в качестве `--out` нельзя указать креденшел-файл или его бэкап: `.env`,
-  имена, начинающиеся с `.env.`, `tokens.json`, `tokens.sqlite`,
+  имена, начинающиеся с `.env.`, `tokens.json`,
   `upstream.env`, `deepseek-auth.json`, `providers.local.json`, Qwen-файлы
   `auth_token.txt`, `token.txt`, `cookies.json`, `baxia.json`, любые
   `*-auth.json`, `*.sqlite`/`*.sqlite3` и их `.bak-*`-варианты отклоняются
   независимо от каталога. На Windows имя ещё сравнивается без хвостовых точек
   и пробелов, поэтому `tokens.json.` тоже отклоняется. Нельзя писать архив и
-  внутрь соседних каталогов из `--deepseek-repo`, `--qwen-repo` и
-  `--glm-repo` (по умолчанию это checkout'ы рядом с репозиторием).
+  внутрь соседних каталогов из `--deepseek-repo`, `--qwen-repo` и legacy
+  `--glm-repo` (по умолчанию это checkout'ы рядом с репозиторием). Эти пути
+  защищают vault и показываются в admin-статусе, а GLM export пишет
+  `secrets/upstream.env` и `--glm-repo` не использует.
   Обычный путь вроде `secrets/auth.vault` или `.vault` вне `secrets/`
   разрешён;
 - действуют ограничения: манифест до 16 МиБ, до 100 000 записей и до 4 ГиБ
@@ -505,7 +504,7 @@ store и переезжает вместе с ним. Права `0600`, на Wi
 ## 9. Безопасность
 
 - `secrets/` — секретный каталог; он в `.gitignore`.
-- `secrets/tokens.json`, `deepseek-auth.json`, `session/`, browser-профили и
-  `tokens.sqlite` нельзя коммитить, копировать в образ или показывать в логах.
+- `secrets/tokens.json`, `deepseek-auth.json`, `session/` и browser-профили
+  нельзя коммитить, копировать в образ или показывать в логах.
 - На сервере без GUI выполните вход на машине с браузером и перенесите
-  `secrets/tokens.json` (и `tokens.sqlite` для GLM).
+  `secrets/tokens.json`.

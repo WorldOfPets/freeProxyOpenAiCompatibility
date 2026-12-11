@@ -157,11 +157,10 @@ TUI в `freeproxy-up`, провайдер не появился, `Model unavaila
 - Arena в Docker-конфиге выключена (`"enabled": false`). Не включайте её в
   контейнере по умолчанию: без видимого Chrome Cloudflare/reCAPTCHA, скорее
   всего, заблокирует запросы; local opt-in рассчитан на видимый браузер.
-- Образ содержит Chromium для Qwen; `secrets/` монтируется writable, потому что
-  GLM удаляет израсходованные device-токены из `tokens.sqlite`; `.env` читается
-  compose, а не образом.
-- Для GLM положите `tokens.sqlite` в `secrets/` и задайте `FP_GLM_TOKENS_DB`
-  (значение из `.env` применяется и имеет приоритет над путями по умолчанию).
+- Образ содержит Chromium для Qwen; `secrets/` монтируется writable для
+  token store; `.env` читается compose, а не образом.
+- Native GLM не решает captcha и по умолчанию отвечает fail-closed:
+  используйте DeepSeek/Qwen или другого провайдера.
 - Проверка:
 
 ```bash

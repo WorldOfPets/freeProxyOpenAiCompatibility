@@ -444,6 +444,3 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
    token-only запись `api_key`/`folder_id`; `YANDEX_*` в `.env` имеют приоритет
    и вручную не удаляются. GigaChat не хранится в token store, поэтому `all`
    удаляет его только из `.env`.
-
-`FP_GLM_TOKENS_DB` (пул harvested device-токенов GLM) — отдельный файл, команда
-его не удаляет. Если он больше не нужен, удалите его вручную.

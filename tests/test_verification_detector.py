@@ -20,21 +20,21 @@ def signal(**kwargs):
             "captcha_failed",
             "",
             VerificationReason.CAPTCHA,
-            VerificationAction.BROWSER_CAPTCHA,
+            VerificationAction.NONE,
         ),
         (
             "glm",
             "upstream_auth_error",
             "",
             VerificationReason.AUTH,
-            VerificationAction.BROWSER_LOGIN,
+            VerificationAction.NONE,
         ),
         (
             "glm",
             "provider_not_configured",
             "",
             VerificationReason.AUTH,
-            VerificationAction.BROWSER_LOGIN,
+            VerificationAction.NONE,
         ),
         (
             "qwen",
@@ -81,16 +81,16 @@ def test_provider_code_mapping(provider, code, body, reason, action):
     assert result.action is action
 
 
-def test_glm_captcha_env_failure_maps_to_env_config():
+def test_glm_challenge_defaults_to_no_manual_action():
     result = classify_error(
         "glm",
         status_code=503,
         code="captcha_failed",
-        body="GLM captcha is not configured: set FP_ALIYUN_CAPTCHA_ACCESS_KEY",
+        body="GLM automatic captcha solving is not supported",
     )
     assert result is not None
     assert result.reason is VerificationReason.CAPTCHA
-    assert result.action is VerificationAction.ENV_CONFIG
+    assert result.action is VerificationAction.NONE
 
 
 def test_glm_ip_waf_is_not_solvable_in_a_browser():
@@ -141,7 +141,7 @@ def test_unknown_reason_and_action_are_ignored():
     )
     assert result is not None
     assert result.reason is VerificationReason.CAPTCHA
-    assert result.action is VerificationAction.BROWSER_CAPTCHA
+    assert result.action is VerificationAction.NONE
 
 
 def test_waf_ip_explicit_action_is_forced_to_wait():

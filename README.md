@@ -5,9 +5,10 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
 
 - **DeepSeek Web** — PoW через `wasmtime`, сессии и SSE; порт
   [FreeDeepseekAPI](https://github.com/ForgetMeAI/FreeDeepseekAPI);
-- **GLM / Z.AI** — прямой HTTP, подпись, device-token pool и legacy Aliyun
-  captcha (выключена по умолчанию);
-  порт [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API);
+- **GLM / Z.AI** — прямой HTTP и подпись; автоматическое решение captcha не
+  поддерживается, native GLM работает fail-closed (без `captcha_verify_param`).
+  HTTP-протокол портирован из
+  [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API);
 - **Qwen Chat** — встроенный Playwright-сеанс, который выполняет запросы из
   реальной страницы (Qwen WAF не пропускает обычный HTTP); порт
   [FreeQwenApi](https://github.com/y13sint/FreeQwenApi);
@@ -28,9 +29,9 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
 
 > **Статус порта.** Внешние bridge-процессы и порты `3001`, `3264`, `9655`
 > больше не нужны. `uv run freeproxy` — единственный сервис. Qwen требует
-> установленный Chrome/Chromium; GLM по умолчанию не решает captcha
-> автоматически: legacy-генератор включается только `FP_GLM_CAPTCHA_SOLVER=1`,
-> а `tokens.sqlite` собирается один раз для этого же legacy-пути.
+> установленный Chrome/Chromium; native GLM работает fail-closed: автоматическое
+> решение captcha не поддерживается, и шлюз не выдаёт `captcha_verify_param`.
+> Для работы используйте DeepSeek, Qwen или другого провайдера.
 > Подробно: [docs/native-port.md](docs/native-port.md).
 
 ## Возможности
@@ -89,7 +90,7 @@ OpenCode / OpenAI SDK / curl
   ├─ auth + client rate limits
   ├─ alias / namespace routing
   ├─ provider RPM + concurrency + breaker
-  ├─ native/glm.py       → chat.z.ai  (legacy captcha solver: opt-in)
+  ├─ native/glm.py       → chat.z.ai  (fail-closed: no captcha minting)
   ├─ native/qwen.py      → chat.qwen.ai (Playwright page context)
   ├─ native/deepseek.py  → chat.deepseek.com (PoW + SSE)
   ├─ native/giga.py      → api.giga.chat (OAuth + tools→functions shim)
@@ -132,7 +133,7 @@ CLI откроет обычный Chrome. Войдите в аккаунт, пр
 Enter в терминале. Для Arena нужен ручной проход Cloudflare/reCAPTCHA;
 `login all --headless` пропускает Arena. Если шлюз вернул `503
 captcha_required`/`waf_challenge`/`auth_required`, используйте
-`uv run freeproxy-verify --list`, затем `--provider glm` или `--session ver_...`.
+`uv run freeproxy-verify --list`, затем `--provider qwen` или `--session ver_...`.
 Подробно: [docs/auth.md](docs/auth.md) и
 [docs/verification.md](docs/verification.md).
 
@@ -162,11 +163,10 @@ OpenCode по умолчанию не запускается (`--opencode` вк�
 В шаблоне `FP_API_KEYS` намеренно пуст: `freeproxy-up` и `freeproxy-init`
 сгенерируют клиентский и admin ключи сами, а прямой запуск с пустым или
 публичным ключом завершится ошибкой. Без admin ключа UI выключен, пока не
-включён `FP_LOCAL_UI=1`; без ключа `/admin/*` тоже недоступен. Автоматический
-GLM captcha solver по умолчанию выключен, считается
-legacy и может нарушать ToS; включайте его только явно
-(`FP_GLM_CAPTCHA_SOLVER=1`) и на свой риск. Полные предупреждения и ручной
-запуск: [docs/installation.md](docs/installation.md).
+включён `FP_LOCAL_UI=1`; без ключа `/admin/*` тоже недоступен. Автоматическое
+решение GLM captcha не поддерживается: native GLM отвечает fail-closed, а
+gateway никогда не передаёт `captcha_verify_param`. Полные предупреждения и
+ручной запуск: [docs/installation.md](docs/installation.md).
 
 ### Проверка
 
@@ -319,11 +319,11 @@ docker compose up --build -d
 docker compose logs -f gateway
 ```
 
-Compose монтирует `./secrets` в контейнер: веб-провайдеры читают токены оттуда,
-GLM удаляет израсходованные device-токены из `tokens.sqlite`. GigaChat работает
-без `secrets/`: его `GIGA_*` и CA bundle передаются через окружение/volume.
-Образ собирается с Chromium для Qwen. Внешний `tokens.sqlite` для GLM положите
-в `secrets/` и задайте `FP_GLM_TOKENS_DB`. Прокси слушает только
+Compose монтирует `./secrets` в контейнер: веб-провайдеры читают токены оттуда.
+GigaChat работает без `secrets/`: его `GIGA_*` и CA bundle передаются через
+окружение/volume. Образ собирается с Chromium для Qwen. Native GLM не решает
+captcha автоматически и по умолчанию отвечает fail-closed; используйте
+DeepSeek/Qwen. Прокси слушает только
 `127.0.0.1:8080`; не меняйте это без reverse proxy и TLS/аутентификации.
 
 Arena в `config/providers.docker.json` выключена (`"enabled": false`).
@@ -353,9 +353,9 @@ uv run pytest --cov=freeproxy --cov-report=term-missing
 - Это неофициальный инструмент. Использование веб-чатов через прокси может
   нарушать ToS провайдеров; аккаунты могут получить ограничения. Только для
   локальных экспериментов, не для production.
-- Upstream'ы авторизуются вручную; шлюз не открывает браузер и по умолчанию не
-  обходит captcha. Исключение — legacy GLM solver `FP_GLM_CAPTCHA_SOLVER=1`
-  (неподдерживаемо).
+- Upstream'ы авторизуются вручную; шлюз не открывает браузер и не обходит
+  captcha. Автоматическое решение captcha не поддерживается, включая GLM:
+  native GLM без `captcha_verify_param` отвечает fail-closed.
 - GLM, Qwen, DeepSeek, GigaChat и YandexGPT могут менять API, лимиты и названия
   моделей. При поломке проверяйте upstream и `scripts/check_upstreams.py`.
 - GigaChat — официальный платный API: нужны `GIGA_*` и российский CA bundle;
@@ -368,8 +368,8 @@ uv run pytest --cov=freeproxy --cov-report=term-missing
 - За reverse proxy задавайте `FP_ADMIN_API_KEY` и не доверяйте
   `X-Forwarded-For` без очистки на прокси. `FP_TRUST_PROXY_HEADERS` включайте
   только для доверенного прокси.
-- Не логируйте `.env`, `secrets/tokens.json`, `deepseek-auth.json`, `session/`,
-  `tokens.sqlite` и browser-профили; `secrets/` исключён через `.gitignore`.
+- Не логируйте `.env`, `secrets/tokens.json`, `deepseek-auth.json`, `session/`
+  и browser-профили; `secrets/` исключён через `.gitignore`.
 
 Полные правила развёртывания и защиты: [SECURITY.md](SECURITY.md).
 

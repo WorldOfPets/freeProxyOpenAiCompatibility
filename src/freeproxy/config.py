@@ -718,16 +718,6 @@ class Settings(BaseSettings):
     )
     qwen_headless: bool = True
     arena_headless: bool = True
-    aliyun_captcha_access_key: SecretStr = SecretStr("")
-    aliyun_captcha_secret_key: SecretStr = SecretStr("")
-    # Optional harvested GLM device-token database. Empty/unset means "fall
-    # back to the built-in candidate paths" in the captcha solver.
-    glm_tokens_db: Path | None = None
-    # The legacy automatic GLM captcha solver is an unsupported operator
-    # exception and stays disabled unless explicitly opted in. Without it GLM
-    # fails closed with a captcha 503 instead of minting a captcha without a
-    # human.
-    glm_captcha_solver: bool = False
 
     # GigaChat (Sber) uses its own GIGA_* environment namespace rather than
     # the FP_ prefix; both spellings are accepted for compatibility.
@@ -848,17 +838,6 @@ class Settings(BaseSettings):
         value = value.upper()
         if value not in _LOG_LEVELS:
             raise ValueError(f"log level must be one of {sorted(_LOG_LEVELS)}")
-        return value
-
-    @field_validator("glm_tokens_db", mode="before")
-    @classmethod
-    def _blank_path_is_none(cls, value: object) -> object:
-        # Pydantic turns "" into a relative Path object (`.`) rather than
-        # failing, which would silently point the solver at the CWD. Treat
-        # unset/blank values as "not configured" instead.
-        if isinstance(value, str):
-            stripped = value.strip()
-            return Path(stripped) if stripped else None
         return value
 
     @field_validator("giga_ca_bundle", mode="before")

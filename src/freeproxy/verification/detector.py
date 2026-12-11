@@ -159,10 +159,14 @@ def classify_error(
         return None
 
     if action is None:
-        if reason is VerificationReason.CAPTCHA and (
-            "not configured" in text or "fp_aliyun_captcha" in text or "tokens.sqlite" in text
-        ):
-            action = VerificationAction.ENV_CONFIG
+        if provider == "glm" and reason in {
+            VerificationReason.CAPTCHA,
+            VerificationReason.AUTH,
+        }:
+            # FreeProxyAPI does not solve or mint GLM captchas, and a browser
+            # login cannot make native GLM chat-capable. No manual step helps,
+            # so the signal is non-parkable and goes straight to alias fallback.
+            action = VerificationAction.NONE
         else:
             action = _action_for(reason)
     if provider == "giga" and reason is VerificationReason.AUTH:

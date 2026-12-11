@@ -16,8 +16,8 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./config:/app/config:ro
-      # Native providers read tokens here; GLM consumes device tokens from
-      # tokens.sqlite, so this mount must stay writable.
+      # Native providers read tokens here; the mount stays writable for the
+      # token store and auth refresh.
       - ./secrets:/app/secrets
     read_only: true
     security_opt:

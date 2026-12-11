@@ -43,24 +43,23 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
 - проброс tool calls и reasoning;
 - вывод OpenAI JSON/SSE.
 
-Процесс Node.js не нужен. Браузер работает внутри Python-сервиса и
-используется только для сессий Qwen/GLM, которым нужен контекст web WAF.
+Процесс Node.js не нужен. Gateway-браузер используется только для Qwen WAF;
+для GLM браузер нужен только для обычного браузерного login
+(`freeproxy-auth`).
 
 ## Стадия 3 — нативный GLM
 
 Самая сложная стадия:
 
-- переносим обработку токенов/device-сессий из Go-коллектора токенов и
-  референсных Python-скриптов (`captcha_param_gen.py`, `device_token_gen.py`,
-  `signature_gen.py`);
-- генерация параметров captcha Aliyun и подпись запроса (legacy solver выключен
-  по умолчанию, `FP_GLM_CAPTCHA_SOLVER=1`);
+- переносим обработку токенов и подпись запроса из референсных Python-скриптов;
+- `captcha_verify_param` не генерируется: автоматическое решение captcha не
+  поддерживается, native GLM отвечает fail-closed;
 - `/api/v2/chat/completions` SSE;
 - prompt-шим для agent mode/tool calls;
 - пул сессий и cooldown на WAF.
 
-В рантайме процесс Go не нужен. Сбор токенов может остаться разовым шагом в
-браузере, но собранные данные использует Python-сервис.
+В рантайме Go-процесс не нужен; браузерный шаг остаётся только обычным входом
+в аккаунт.
 
 ## Определение готовности
 
@@ -83,9 +82,8 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
       для tool calls, OpenAI JSON/SSE, in-process ASGI провайдер).
 - [x] Нативный адаптер Qwen (in-process контекст страницы Playwright,
       WAF-safe fetch, создание чата, SSE-парсер, шим для tool calls).
-- [x] Нативный адаптер GLM (прямая HTTP-подпись, legacy captcha Aliyun только
-      при `FP_GLM_CAPTCHA_SOLVER=1`, fallback на пул device-токенов, SSE-парсер,
-      шим для tool calls).
+- [x] Нативный адаптер GLM (прямая HTTP-подпись, fail-closed без
+      `captcha_verify_param`, SSE-парсер, шим для tool calls).
 - [x] Удалена конфигурация upstream-шлюза и посвящённая ей документация.
 - [x] `scripts/run_upstreams.py` оставлен deprecated-алиасом: bridge-портов
       больше нет, `--help` не запускает gateway, неизвестные аргументы
@@ -163,18 +161,17 @@ FastAPI, который напрямую общается с DeepSeek, Qwen и G
   Контент и reasoning буферизуются до финального кадра: edit-события могут
   переписать уже отправленный текст, а SSE не умеет откатывать дельты. Плата —
   длинная генерация не отдаёт клиенту байты до финала.
-- `src/freeproxy/native/glm_captcha/` — Python-порт референсных скриптов
-  device-token/captcha с указанием лицензии MIT. Он может выпустить device-токен
-  из свежей сессии `InitCaptchaV3` или использовать `tokens.sqlite`, собранный
-  legacy-коллектором (`FP_GLM_TOKENS_DB`).
+- Встроенный captcha/device-token solver удалён и больше не поддерживается:
+  FreeProxyAPI не решает captcha и не выпускает `captcha_verify_param`, поэтому
+  native GLM отвечает fail-closed.
 - Одноразовые chat ID генерируются на каждый запрос; пула предварительно
   прогретых сессий нет. Сбои WAF/HTTP, кроме verification-сигналов, попадают в
   существующий circuit breaker провайдера, а не в отдельный цикл cooldown для
   GLM. Verification-ошибки breaker не открывают; вместо этого создаётся HITL-
   сессия или возвращается actionable-ошибка.
-- Risk-движок Aliyun всё ещё может ответить `F001` для синтетических/чужих
-  device-сессий. Это решение risk-движка, а не ошибка криптографии; надёжный
-  путь — пул токенов, собранный с того же аккаунта/IP.
+- Captcha-ошибка GLM возвращается как non-parkable `captcha` / `none`; с
+  следующим target алиаса запрос уходит в fallback (Qwen/DeepSeek), без
+  создания HITL-сессии.
 
 ### Известные пробелы
 

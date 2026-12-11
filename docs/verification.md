@@ -1,19 +1,18 @@
 # Human-in-the-loop верификация
 
-FreeProxyAPI по умолчанию не обходит captcha, WAF и не подменяет вход в
+FreeProxyAPI не обходит captcha, WAF и не подменяет вход в
 аккаунт. Когда upstream требует действия человека, шлюз может **поставить
 запрос на паузу**, создать in-memory сессию верификации и вернуть
 структурированную ошибку с командой для оператора. Браузер открывает только
 отдельный CLI, и только после явного подтверждения. Пароль, слайдер,
 Cloudflare/reCAPTCHA и вход в аккаунт проходит человек.
 
-Единственное исключение — legacy GLM captcha solver: он выключен по умолчанию и
-включается только явным операторским opt-in (`FP_GLM_CAPTCHA_SOLVER=1`), а не
-HITL-потоком.
+Автоматическое решение captcha не поддерживается, включая GLM: шлюз не выдаёт
+`captcha_verify_param`, а native GLM отвечает fail-closed. HITL не является
+заменой captcha-решению.
 
 Это компромисс между «молча упасть в fallback и скрыть причину» и
-«автоматически решать captcha» (по умолчанию выключено; legacy GLM solver —
-явное исключение, не поддерживаемый режим).
+«автоматически решать captcha» (не поддерживается).
 
 ## Режимы
 
@@ -110,8 +109,8 @@ POST /v1/chat/completions
   если она вернула non-parkable сигнал, срабатывает следующий target, а не
   `503`. Только на последнем target возвращается `503 verification_required` без
   `verification.id`. Так 401/403/captcha/WAF с non-parkable action (`waf_ip`,
-  `env_config`, `wait`) и следующим target могут уйти в fallback, и конкретная
-  причина не будет видна клиенту.
+  `env_config`, `wait`, `none`) и следующим target могут уйти в fallback, и
+  конкретная причина не будет видна клиенту.
 - После `complete` повтор может получить `429 RateLimitExceeded` (provider
   RPM/суточная квота) или `503 provider_busy`/`gateway_busy`. Верификация при
   этом остаётся завершённой; клиент может повторить запрос.
@@ -130,7 +129,7 @@ POST /v1/chat/completions
 
 ```bash
 uv run freeproxy-verify --list
-uv run freeproxy-verify --provider glm
+uv run freeproxy-verify --provider qwen
 uv run freeproxy-verify --session ver_abc123
 uv run freeproxy-verify --session ver_abc123 --dry-run
 uv run freeproxy-verify --session ver_abc123 --no-open
@@ -154,7 +153,7 @@ uv run freeproxy-verify --list --json
 
 1. Клиент получает `503 captcha_required` и `verification.id`.
 2. Оператор запускает `uv run freeproxy-verify --session ver_...` (или
-   `--provider glm`).
+   `--provider qwen`).
 3. CLI вызывает `prepare`, показывает провайдера, причину, профиль и
    инструкцию.
 4. После ответа `y` открывается **обычный Chrome** с persistent-профилем
@@ -164,7 +163,7 @@ uv run freeproxy-verify --list --json
 6. Ожидающий запрос повторяется; при успехе клиент получает обычный ответ.
 
 `--no-open` нужен для Docker/remote: оператор проходит проверку на машине с
-браузером, копирует `secrets/tokens.json` (и `tokens.sqlite` для GLM), затем
+браузером, копирует `secrets/tokens.json`, затем
 завершает сессию. `--dry-run` и `--no-open` не запускают Playwright.
 
 Если после `prepare` CLI получил Ctrl+C, EOF, ошибку браузера или отказ
@@ -191,12 +190,12 @@ Content-Type: application/json
 ```json
 {
   "error": {
-    "message": "Provider 'glm' requires manual verification: Aliyun captcha",
+    "message": "Provider 'qwen' requires manual verification: captcha challenge",
     "type": "verification_required",
     "code": "captcha_required",
     "param": null,
-    "provider": "glm",
-    "hint": "Run `uv run freeproxy-verify --provider glm` ...",
+    "provider": "qwen",
+    "hint": "Run `uv run freeproxy-verify --provider qwen` and complete the challenge manually in the opened browser profile.",
     "verification": {
       "id": "ver_abc123",
       "reason": "captcha",
@@ -204,7 +203,7 @@ Content-Type: application/json
       "status": "pending",
       "expires_at": "2026-12-04T19:10:00Z",
       "command": "uv run freeproxy-verify --session ver_abc123",
-      "instruction": "Откройте профиль GLM / Z.AI ..."
+      "instruction": "Откройте профиль Qwen Chat ..."
     }
   }
 }
@@ -227,10 +226,9 @@ Content-Type: application/json
 
 | Провайдер | Сигнал | Reason / action | Что делает человек |
 |---|---|---|---|
-| GLM | Aliyun `CaptchaError` | `captcha` / `browser_captcha` | браузер не выдаёт `captcha_verify_param`: проверьте Aliyun keys и `FP_GLM_TOKENS_DB`; нужен legacy solver или другой провайдер |
-| GLM | нет `FP_ALIYUN_CAPTCHA_*` | `captcha` / `env_config` | задаёт `FP_GLM_CAPTCHA_SOLVER=1` и credentials либо убирает GLM из маршрута, затем перезапускает шлюз |
-| GLM | `F001` | `captcha` / `browser_captcha` | браузер не выдаёт `captcha_verify_param`: нужен legacy solver или другой провайдер; HITL-сессия не поможет |
-| GLM | risk / `rgv587` / too many requests | `captcha` / `wait` | ждёт и проверяет `FP_GLM_TOKENS_DB`; при повторе может понадобиться solver |
+| GLM | native captcha (`captcha_failed`) | `captcha` / `none` | автоматическое решение не поддерживается: браузер не выдаёт `captcha_verify_param`, сессия не создаётся; используйте DeepSeek/Qwen/другого провайдера |
+| GLM | нет токена (`provider_not_configured`) | `auth` / `none` | вход не делает native GLM chat-capable после удаления legacy solver: сессия не создаётся, нужен DeepSeek/Qwen/другой провайдер |
+| GLM | истёкшая/невалидная сессия (`upstream_auth_error`) | `auth` / `none` | login сам по себе не помогает: сессия не создаётся, нужен DeepSeek/Qwen/другой провайдер |
 | GLM | 405 / «blocked as it may cause potential» | `waf_ip` / `wait` | ждёт/меняет IP; браузер не помогает |
 | Qwen | `_____tmd_____` / `punish` / WAF | `waf` / `browser_captcha` | проходит проверку в профиле Qwen |
 | Qwen | 401/403 / `Token has expired` | `auth` / `browser_login` | входит заново |
@@ -239,20 +237,22 @@ Content-Type: application/json
 | Arena | 401 / нет cookies | `auth` / `browser_login` | входит заново |
 | GigaChat | 401/403 / нет `GIGA_*` | `auth` / `env_config` | обновляет `GIGA_*` и перезапускает шлюз; **сессия не создаётся** |
 
-GLM solver по умолчанию выключен (`FP_GLM_CAPTCHA_SOLVER=false`), и HITL не
-может выдать `captcha_verify_param`. При настроенном GLM-токене и
-`FP_VERIFICATION_MODE != off` native GLM сразу возвращает `503 captcha_failed`, а
-через gateway приходит `503 captcha_required`. Без GLM-токена native отвечает
-`provider_not_configured` (`auth` / `browser_login`); в `mode=off` gateway
-отдаёт обычный `provider_unavailable`/fallback. HITL-сессия создаётся для других
-parkable-сигналов (WAF/401) и не является заменой solver'у. Если у alias есть
-следующий target, non-parkable сигнал (`env_config`, `wait`, `waf_ip`) уходит в
-fallback, и ошибка GLM может быть не видна клиенту.
+Автоматическое решение GLM captcha не поддерживается, и HITL не может выдать
+`captcha_verify_param`. При настроенном GLM-токене native GLM сразу возвращает
+`503 captcha_failed` с `verification_action=none`, а через gateway приходит
+`503 captcha_required`. Без GLM-токена native отвечает
+`provider_not_configured` с `auth` / `none`; в `mode=off` gateway отдаёт обычный
+`provider_unavailable`/fallback. HITL-сессии для GLM не создаются ни для
+captcha, ни для auth: login сам по себе не делает провайдера chat-capable. Для
+других провайдеров сессии создаются для parkable-сигналов (WAF/401). Если у
+alias есть следующий target, non-parkable сигнал (`none`, `env_config`, `wait`,
+`waf_ip`) уходит в fallback, и ошибка GLM может быть не видна клиенту.
 
-`create_glm_app(..., captcha_solver=...)` — программный API для embedder'ов:
-начиная с этого изменения он требует `captcha_solver_enabled=True` (обычно
-`FP_GLM_CAPTCHA_SOLVER=1`). Без флага вызов падает с `ValueError`, чтобы
-кастомный solver нельзя было включить случайно в обход default-off политики.
+`create_glm_app(...)` без `transport` создаёт fail-closed HTTP-транспорт:
+`/health` возвращает `503` с `chat_available=false`. Явно переданный
+`GlmHttpTransport` без `captcha_param` тоже считается неготовым. Embedders могут
+передать собственный `transport` или `GlmHttpTransport` с явным `captcha_param`;
+gateway его никогда не задаёт.
 
 ## Admin API
 
@@ -298,7 +298,7 @@ Audit пишется в общий structured log через logger `freeproxy.a
 Пример:
 
 ```json
-{"ts":"2026-12-04T19:00:00.000Z","level":"info","logger":"freeproxy.audit","message":"verification.requested","event":"verification.requested","verification_id":"ver_abc123","provider":"glm","reason":"captcha","action":"browser_captcha","status":"pending","request_id":"5f0c...","model":"glm-4.7","route":"glm/glm-4.7","attempt":1}
+{"ts":"2026-12-04T19:00:00.000Z","level":"info","logger":"freeproxy.audit","message":"verification.requested","event":"verification.requested","verification_id":"ver_abc123","provider":"qwen","reason":"captcha","action":"browser_captcha","status":"pending","request_id":"5f0c...","model":"qwen3.7-max","route":"qwen/qwen3.7-max","attempt":1}
 ```
 
 ## Метрики
@@ -316,10 +316,9 @@ Audit пишется в общий structured log через logger `freeproxy.a
 
 ## Безопасность и ToS
 
-- Шлюз **по умолчанию не решает** captcha, не обходит Cloudflare и не
-  подменяет авторизацию. Единственное исключение — legacy GLM solver, который
-  оператор включает явно (`FP_GLM_CAPTCHA_SOLVER=1`); это не поддерживаемый
-  режим. `prepare` только освобождает профиль, `complete` подтверждает ручное
+- Шлюз **не решает** captcha, не обходит Cloudflare и не подменяет
+  авторизацию. Автоматическое решение captcha не поддерживается, включая GLM.
+  `prepare` только освобождает профиль, `complete` подтверждает ручное
   завершение (для `auth` дополнительно проверяется store); для captcha/WAF
   объективной проверки нет, истина — следующий upstream-запрос.
 - **Egress-прокси и HITL.** `freeproxy-auth` и `freeproxy-verify` — отдельные
@@ -360,17 +359,16 @@ Audit пишется в общий structured log через logger `freeproxy.a
 
 ## Явно закрытые пункты
 
-1. **Автоматический обход captcha** — по умолчанию не реализуется. Legacy GLM
-   solver (`FP_GLM_CAPTCHA_SOLVER=1`) — единственное явное исключение для
-   оператора, не поддерживаемый режим и не часть HITL. Автоматический обход
-   остальных captcha нарушает ToS провайдеров, AGENTS.md и смысл
-   human-in-the-loop.
+1. **Автоматический обход captcha** — не реализуется. Шлюз никогда не решает
+   captcha, включая GLM: он не выдаёт `captcha_verify_param` и не принимает для
+   этого настроек. Автоматический обход captcha нарушает ToS провайдеров,
+   AGENTS.md и смысл human-in-the-loop.
 2. **Абстракция сторонних captcha-провайдеров** (2Captcha, CapSolver, ...) —
    не добавляется: это передача учётных данных/задач третьей стороне, платные
    обходы и нарушение ToS. Нет ни интерфейса, ни заглушки.
 3. **Обход IP-level WAF GLM** — невозможен через профиль. Возвращается
    `waf_ip`/`wait` без сессии; меняйте сеть/IP или ждите.
-4. **Headless-решение captcha** — не поддерживается. Для Cloudflare/Aliyun
+4. **Headless-решение captcha** — не поддерживается. Для Cloudflare/слайдера
    нужен видимый Chrome; headless-профиль можно использовать только если
    проверка уже пройдена.
 5. **Браузерный вход GigaChat** — невозможен: официальный OAuth, нет
@@ -381,7 +379,7 @@ Audit пишется в общий structured log через logger `freeproxy.a
 ## Ограничения
 
 - **Docker/remote.** В контейнере нет видимого Chrome. Проходите проверку на
-  хосте и переносите `secrets/tokens.json` (и `tokens.sqlite` для GLM) в
+  хосте и переносите `secrets/tokens.json` в
   контейнер; либо используйте `--no-open` и `complete` вручную.
 - **Профиль занят.** `prepare` ждёт до 10 секунд освобождения `_request_lock`,
   а затем и `_start_lock` (если браузер ещё запускается). Второй Chrome не
@@ -414,14 +412,14 @@ monkeypatched `capture_provider`, profile controller и audit.
 Ручной smoke на машине с Chrome:
 
 ```bash
-# 1. Запустите шлюз и спровоцируйте captcha (например, исчерпайте сессию GLM).
+# 1. Запустите шлюз и спровоцируйте captcha/WAF (например, исчерпайте сессию Qwen).
 uv run freeproxy
 
 # 2. Посмотрите сессии.
 uv run freeproxy-verify --list
 
 # 3. Пройдите проверку вручную.
-uv run freeproxy-verify --provider glm
+uv run freeproxy-verify --provider qwen
 
 # 4. Проверьте, что запрос повторился успешно.
 curl -H "Authorization: Bearer <client-key>" \

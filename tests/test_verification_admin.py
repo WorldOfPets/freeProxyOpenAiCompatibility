@@ -427,31 +427,42 @@ async def test_hint_matches_action(tmp_path, auth_headers):
 
     wait_hint = hint_for("glm", "waf_ip", "wait")
     env_hint = hint_for("giga", "auth", "env_config")
-    browser_hint = hint_for("glm", "captcha", "browser_captcha")
+    browser_hint = hint_for("qwen", "captcha", "browser_captcha")
     assert "freeproxy-verify" not in wait_hint
     assert "wait" in wait_hint.lower()
     assert "freeproxy-verify" not in env_hint
     assert "GIGA_AUTH_KEY" in env_hint
-    assert "freeproxy-verify --provider glm" in browser_hint
+    assert "freeproxy-verify --provider qwen" in browser_hint
 
 
-def test_glm_solver_hint_names_flag_and_credentials():
+def test_glm_challenge_hint_says_automatic_solving_is_unsupported():
     from freeproxy.verification.instructions import hint_for, instruction_for
 
     hint = hint_for("glm", "captcha", "env_config")
     instruction = instruction_for("glm", "captcha", "env_config")
-    # The same hint serves both causes: solver disabled and solver enabled but
-    # Aliyun credentials / device-token DB missing.
-    assert "FP_GLM_CAPTCHA_SOLVER=1" in hint
-    assert "FP_ALIYUN_CAPTCHA_ACCESS_KEY" in hint
-    assert "FP_ALIYUN_CAPTCHA_SECRET_KEY" in hint
-    assert "FP_GLM_TOKENS_DB" in hint
-    assert "remove GLM from the route" in hint
-    assert "FP_GLM_CAPTCHA_SOLVER=1" in instruction
-    assert "FP_ALIYUN_CAPTCHA_ACCESS_KEY" in instruction
-    assert "FP_ALIYUN_CAPTCHA_SECRET_KEY" in instruction
-    assert "FP_GLM_TOKENS_DB" in instruction
+    assert "automatic captcha solving is not supported" in hint
+    assert "captcha_verify_param" in hint
+    assert "DeepSeek" in hint
+    assert "автоматическое решение captcha не поддерживается" in instruction
     assert "captcha_verify_param" in instruction
+    assert "DeepSeek, Qwen" in instruction
+    assert "freeproxy-verify" not in hint
+
+
+def test_glm_auth_none_hint_says_login_does_not_help():
+    from freeproxy.verification.instructions import hint_for, instruction_for
+
+    hint = hint_for("glm", "auth", "none")
+    instruction = instruction_for("glm", "auth", "none")
+    assert "not chat-capable" in hint
+    assert "login" in hint
+    assert "DeepSeek" in hint
+    assert "no HITL session is created for GLM" in hint
+    assert "не станет chat-capable" in instruction
+    assert "вход в аккаунт" in instruction
+    assert "DeepSeek, Qwen" in instruction
+    assert "freeproxy-verify" not in hint
+    assert "freeproxy-verify" not in instruction
 
 
 def test_glm_zai_token_passes_auth_validation(tmp_path):

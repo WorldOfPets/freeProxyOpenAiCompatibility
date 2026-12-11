@@ -41,7 +41,7 @@ DeepSeek или Qwen.
 | uv | Окружение и команды проекта. |
 | Chrome или Chromium | Qwen и вход в провайдеры. |
 | Git или ZIP | Получить код. |
-| Аккаунт DeepSeek или Qwen | Хотя бы один. GLM необязателен: нужен `FP_GLM_CAPTCHA_SOLVER=1`, это может нарушать условия upstream. GigaChat и Arena необязательны. |
+| Аккаунт DeepSeek или Qwen | Хотя бы один. GLM необязателен и работает fail-closed: автоматическое решение captcha не поддерживается. GigaChat и Arena необязательны. |
 
 ## Windows PowerShell
 
@@ -147,8 +147,8 @@ uv run freeproxy-auth login all
 
 Chrome откроется: войдите, отправьте тестовое сообщение, вернитесь и нажмите
 Enter — CLI заберёт токен и cookies. `login all` идёт по очереди DeepSeek,
-Qwen, GLM, Arena; GLM без `FP_GLM_CAPTCHA_SOLVER=1` не отвечает (риск для
-upstream), Arena экспериментальная.
+Qwen, GLM, Arena; GLM после логина всё равно отвечает fail-closed
+(`captcha_failed`), Arena экспериментальная.
 
 Если нужны не все сервисы:
 
@@ -316,8 +316,8 @@ uv run freeproxy-auth login all
 
 Chrome откроется: войдите, отправьте тестовое сообщение, вернитесь и нажмите
 Enter — CLI заберёт токен и cookies. `login all` идёт по очереди DeepSeek,
-Qwen, GLM, Arena; GLM без `FP_GLM_CAPTCHA_SOLVER=1` не отвечает (риск для
-upstream), Arena экспериментальная.
+Qwen, GLM, Arena; GLM после логина всё равно отвечает fail-closed
+(`captcha_failed`), Arena экспериментальная.
 
 Если нужны не все сервисы:
 
@@ -493,7 +493,7 @@ uv run freeproxy-auth status
 |---|---:|---|---|
 | `invalid_api_key` | 401 | `invalid_api_key` | Ключ не совпадает с `FP_API_KEYS`. Проверьте `.env`, уберите кавычки/пробелы. В OpenCode — `FREEPROXY_API_KEY`. |
 | `provider_not_configured` | 503 | native, через шлюз часто `auth_required`/`provider_unavailable` | Нет токена. `uv run freeproxy-auth login <провайдер>`, затем `status`. |
-| `captcha_failed` | 503 | native, через шлюз `captcha_required` | GLM captcha solver выключен. Проще DeepSeek/Qwen. `FP_GLM_CAPTCHA_SOLVER=1` не рекомендуется: риск для upstream. |
+| `captcha_failed` | 503 | native, через шлюз `captcha_required` | Автоматическое решение GLM captcha не поддерживается: шлюз не выдаёт `captcha_verify_param`. Используйте DeepSeek/Qwen/другого провайдера. |
 | `/readyz` вернул `503` | 503 | `not_ready` | Ни один провайдер не здоров. `status`, `doctor`, логи. Достаточно одного живого. |
 
 Точные ответы.
@@ -522,10 +522,10 @@ DeepSeek без токена:
 {"error":{"message":"DeepSeek token is not configured. Run `uv run freeproxy-auth login deepseek`.","type":"upstream_error","code":"provider_not_configured","param":null,"verification_reason":"auth","verification_action":"browser_login"}}
 ```
 
-GLM без captcha solver:
+GLM без `captcha_verify_param`:
 
 ```json
-{"error":{"message":"GLM automatic captcha solver is disabled. Set FP_GLM_CAPTCHA_SOLVER=1 to enable the legacy solver. GLM cannot complete requests without it.","type":"upstream_error","code":"captcha_failed","param":null,"verification_reason":"captcha","verification_action":"env_config"}}
+{"error":{"message":"GLM automatic captcha solving is not supported: FreeProxyAPI does not mint captcha_verify_param. Use DeepSeek/Qwen or another provider.","type":"upstream_error","code":"captcha_failed","param":null,"verification_reason":"captcha","verification_action":"none"}}
 ```
 
 - Через шлюз при `FP_VERIFICATION_MODE=hybrid`/`async` это `503 auth_required`
