@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -23,6 +24,18 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class SbomError(SystemExit):
+    """A user-facing SBOM generation failure."""
+
+
+def _check_archive(archive: Path) -> None:
+    """Fail fast with a clean message before invoking uv or opening the file."""
+    if not archive.exists():
+        raise SbomError(f"archive not found: {archive}")
+    if not archive.is_file():
+        raise SbomError(f"archive is not a file: {archive}")
 
 
 def _sha256_stream(stream: Any) -> str:
@@ -124,11 +137,18 @@ def make_sbom(
     base_bom: Mapping[str, Any] | None = None,
 ) -> Path:
     """Generate an SBOM from locked dependencies plus files in *archive*."""
+    _check_archive(archive)
+    try:
+        members = list(_archive_files(archive))
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError) as exc:
+        raise SbomError(f"invalid archive: {archive}: {exc}") from None
+    except OSError as exc:
+        raise SbomError(f"cannot read archive: {archive}: {exc}") from None
+
     bom = dict(base_bom) if base_bom is not None else _base_bom()
     if bom.get("bomFormat") != "CycloneDX" or bom.get("specVersion") != "1.5":
         raise SystemExit("uv did not produce a CycloneDX 1.5 document")
 
-    members = list(_archive_files(archive))
     by_name = {name: (digest, link_target) for name, digest, link_target in members}
     requirements = by_name.get("requirements.txt")
     version_file = by_name.get("uv-version.txt")
@@ -245,7 +265,14 @@ def main() -> int:
     parser.add_argument("archive", type=Path, help="portable .zip or .tar.gz")
     parser.add_argument("--output", type=Path, help="CycloneDX output path")
     args = parser.parse_args()
-    make_sbom(args.archive, args.output)
+    try:
+        make_sbom(args.archive, args.output)
+    except SbomError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError) as exc:
+        print(f"error: invalid archive: {args.archive}: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

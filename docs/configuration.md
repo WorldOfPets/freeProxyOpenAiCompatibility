@@ -8,9 +8,12 @@
 | `FP_HOST` | `127.0.0.1` | адрес прослушивания; пустое или whitespace-значение отклоняется, потому что uvicorn трактует его как все интерфейсы |
 | `FP_PORT` | `8080` | порт `1..65535` (только десятичные цифры); fail-closed для `freeproxy-up`/`freeproxy-init` (см. ниже) |
 | `FP_SERVER_LIMIT_CONCURRENCY` | `128` | лимит соединений uvicorn |
+| `FP_ENVIRONMENT` | `local` | произвольная метка окружения; показывается в `/health`, `/admin/status` и UI, на поведение не влияет |
+| `FP_APP_NAME` | `FreeProxyAPI` | имя сервиса в `/health` и `/admin/status` |
+| `FP_VERSION` | `0.1.0` | версия сервиса в `/health`, `/admin/status` и UI |
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
 | `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
-| `FP_ADMIN_API_KEY` | пусто | ключ для `/ui` и `/admin/*`; `freeproxy-up` генерирует его по умолчанию. Пустое значение закрывает UI и админку (`403`), пока не включён `FP_LOCAL_UI` |
+| `FP_ADMIN_API_KEY` | пусто | ключ для `/ui` и `/admin/*`. Новый `.env` создаётся с готовым ключом; в существующем `.env` пустое или отсутствующее значение не заполняется (задайте ключ вручную или используйте `--force-env`), а публичная заглушка заменяется автоматически. Пустое значение закрывает UI и админку (`403`), пока не включён `FP_LOCAL_UI` |
 | `FP_LOCAL_UI` | `false` | разрешить `/ui` и `/admin/*` без admin key только с loopback; включать вручную на одной машине, reverse proxy на том же хосте не определяется |
 | `FP_TRUST_PROXY_HEADERS` | `false` | доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` от reverse proxy; включать только для доверенного прокси, очищающего клиентские заголовки |
 | `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`; см. [rate-limiting.md](rate-limiting.md) |
@@ -23,6 +26,7 @@
 | `FP_GLOBAL_QUEUE_TIMEOUT_SECONDS` | `10` | сколько ждать общий слот |
 | `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` | `10` | connect-таймаут сетевых клиентов провайдеров (read — `timeout_seconds`; у in-process ASGI-транспорта фазы connect нет) |
 | `FP_MODEL_DISCOVERY_TTL_SECONDS` | `300` | период обновления `/models` |
+| `FP_MODEL_DISCOVERY_TIMEOUT_SECONDS` | `5` | таймаут одного запроса обновления `/models` |
 | `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса `/v1` |
 | `FP_CONTROL_MAX_BODY_BYTES` | `524288` | максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`) |
 | `FP_BODY_READ_TIMEOUT_SECONDS` | `30` | таймаут чтения тела |
@@ -30,9 +34,20 @@
 | `FP_MAX_OUTPUT_TOKENS` | `8192` | максимум `max_tokens` |
 | `FP_DEFAULT_MAX_TOKENS` | `4096` | подставляется, если клиент не указал |
 | `FP_STRICT_MODELS` | `false` | запрещать неизвестные bare-модели |
+| `FP_DEFAULT_ALIAS` | `auto` | алиас по умолчанию, если клиент не указал модель; должен существовать в `aliases` файла `config/providers.json`, иначе старт завершается ошибкой |
 | `FP_PROVIDERS_FILE` | `config/providers.json` | реестр провайдеров |
 | `FP_DEMO_PROVIDER` | `false` | включает демо-провайдера Pollinations (без ключа; локальный лимит 60/мин, 1000/день) |
 | `FP_DEMO_ONLY` | `false` | отключает всех не-демо провайдеров; требует включённого демо-провайдера (демо-лаунчеры ставят `1`) |
+| `FP_PROXY_URLS` | пусто | список HTTP(S)/SOCKS5-прокси через запятую; credentials в URL не логируются |
+| `FP_PROXY_MODE` | `off` | `off`, `egress` или `all`; при `egress`/`all` нужен непустой `FP_PROXY_URLS` |
+| `FP_PROXY_REGIONS` | пусто | JSON-объект `safe_url` → регион; пусто означает «регионов нет» |
+| `FP_PROXY_ALLOW_PRIVATE` | `false` | разрешить loopback/private/link-local адреса прокси; только для тестов или доверенного sidecar |
+| `FP_PROXY_HEALTH_URL` | `https://1.1.1.1/cdn-cgi/trace` | абсолютный HTTP(S)-URL без credentials/query/fragment для активной проверки прокси |
+| `FP_PROXY_HEALTH_INTERVAL_SECONDS` | `60` | период активной проверки прокси |
+| `FP_PROXY_HEALTH_TIMEOUT_SECONDS` | `5` | таймаут одной проверки прокси |
+| `FP_PROXY_FAILURE_THRESHOLD` | `2` | сколько подряд неудач делают endpoint нездоровым |
+| `FP_PROXY_COOLDOWN_SECONDS` | `60` | пауза перед повторной проверкой нездорового endpoint |
+| `FP_PROXY_MAX_ATTEMPTS` | `2` | сколько endpoint'ов пробовать за запрос (только для replayable body) |
 | `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище захваченных токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
 | `FP_CHAT_SESSIONS_FILE` | рядом с token store | JSON-хранилище sticky-chat записей (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); `~` раскрывается в домашний каталог; пишется атомарно с `0600` под cross-process lock, файл больше 8 MiB игнорируется; store process-local — запускайте один worker (`uvicorn --workers > 1` не поддерживается), запись коалесцируется в фоне и flush'ится на shutdown; пустое значение означает путь по умолчанию, сам файл появляется только после первого commit; проверяется эффективный путь — явный или выведенный из `FP_AUTH_STORE_PATH` — и сравнение регистронезависимое: он не может совпадать с token store, `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json` или `FP_GLM_TOKENS_DB` |
 | `FP_CHAT_LOCK_TIMEOUT_SECONDS` | `60` | сколько ждать lease диалога `(provider, conversation_key)`; при занятом последнем target — `429 chat_busy` с `Retry-After` не больше 30 с, при следующем target busy уходит в fallback |
@@ -70,6 +85,10 @@
 | `FP_LOG_LEVEL` | `INFO` | уровень логов |
 | `FP_LOG_FORMAT` | `json` | `json` или `text` |
 | `FP_CORS_ORIGINS` | пусто | origins через запятую |
+| `FP_SHUTDOWN_TIMEOUT_SECONDS` | `15` | сколько ждать корректного завершения при остановке шлюза |
+
+`FP_PROXY_*` управляют опциональным egress-прокси. Режимы, SOCKS5, регионы,
+allowlist и health-проверки описаны в [egress-proxy.md](egress-proxy.md).
 
 Для всех переменных `GIGA_*` выше принимаются псевдонимы `FP_GIGA_*` во всех
 командах, включая `freeproxy-up`, `freeproxy-status` и doctor.
@@ -97,6 +116,19 @@
   использовать default `8080` при невалидном значении (read-only/display/probe
   или best-effort stop), но это не делает `.env` валидным для запуска.
 
+## `FP_ADMIN_API_KEY` в новом и существующем `.env`
+
+| Ситуация | Что делает `freeproxy-up` |
+|---|---|
+| `.env` отсутствует | создаёт файл и генерирует клиентский и admin ключи |
+| `.env` есть, `FP_ADMIN_API_KEY` пуст или отсутствует | admin ключ не заполняет: `/ui` и `/admin/*` отвечают `403`, пока не задан `FP_LOCAL_UI` |
+| `.env` есть, `FP_ADMIN_API_KEY` — публичная заглушка | заменяет заглушку новым ключом (с бэкапом); реальные ключи не трогает |
+| `--force-env` | пересоздаёт `.env` и генерирует оба ключа заново (с бэкапом) |
+
+Флаг `--local-ui` — отдельный явный режим: он очищает уже заданный
+`FP_ADMIN_API_KEY` и записывает `FP_LOCAL_UI=1`, поэтому UI открывается без
+ключа только с loopback.
+
 ## Порядок приоритета
 
 Порядок важнее всего перечисленного:
@@ -121,6 +153,34 @@
 Пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` теперь даёт значение по
 умолчанию `120`, а не ошибку валидации. Ошибкой остаются только нечисловые
 значения и значения вне диапазона.
+
+## Коды выхода `freeproxy-init --check`
+
+| Код | Когда |
+|---|---|
+| `0` | в preflight нет ERROR и сквозная проверка шлюза прошла; пропущенный chat-запрос ошибкой не считается |
+| `1` | есть хотя бы одна ERROR в preflight; клиентский ключ отсутствует или является заглушкой (кроме явного `FP_ALLOW_ANONYMOUS=true`, когда ключ не требуется); либо `health`/`readyz`/`models` (а с явным `--chat` и сам chat) вернули FAIL |
+| `2` | ошибка аргументов argparse: неизвестный флаг, `--chat` без `--check` и т.п. |
+| `130` | нажали Ctrl+C или мастер отменили |
+
+`--check` без `--chat` отмечает chat как `SKIP`, а не `FAIL`. Это не скрывает
+неготовый шлюз: `/readyz` проверяется отдельно, и его FAIL даёт код `1`.
+С `--chat` реальный запрос уходит даже при неготовом `/readyz`. `--help` и
+`--version` завершаются с кодом `0` и ничего не проверяют; ошибки, которые
+мастер показывает как `InitializerError`, дают код `1`.
+
+## `freeproxy-up`: `--base-url` и `--port`
+
+`--port` и `--base-url` взаимоисключающие: одновременная передача печатает
+ошибку argparse и завершается с кодом `2`, поэтому приоритета между ними нет.
+
+- `--port` (1..65535) переопределяет `FP_PORT` для текущего запуска. Если
+  `.env` создаётся впервые или пересоздаётся с `--force-env`, значение также
+  записывается в `FP_PORT`.
+- `--base-url` задаёт готовый origin `http(s)://host[:port]` и переопределяет
+  `FP_HOST`/`FP_PORT` для запускаемого процесса шлюза. В существующий `.env`
+  он не записывается.
+- Без флагов используются `FP_HOST`/`FP_PORT` из `.env` и окружения процесса.
 
 Пошаговое подключение GigaChat (Sber ID, scope, CA Минцифры, `.env`, проверка):
 [gigachat.md](gigachat.md).
