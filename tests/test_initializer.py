@@ -1381,6 +1381,9 @@ def test_first_time_real_preflight_creates_client_key(
         assert not list(tmp_path.glob(".env.bak-*"))
     else:
         assert list(tmp_path.glob(".env.bak-*"))
+        # A copied .env.example already exists, so its empty admin key is
+        # deliberately left empty by the repair step.
+        assert values.get("FP_ADMIN_API_KEY", "") == ""
 
 
 def test_first_time_invalid_port_blocks_before_env_changes(
