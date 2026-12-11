@@ -439,36 +439,51 @@ class UITestChatStream:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TEST_CHAT_CLEANUP_TIMEOUT_SECONDS
         cancelled = False
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                cleanup.cancel()
-                logger.warning(
-                    "ui test-chat cleanup timed out",
-                    extra={"event": "ui.test_chat.error", "status": "failed"},
-                )
-                # Let the cancellation reach the cleanup task before returning.
-                await asyncio.sleep(0)
-                raise TimeoutError("ui test-chat cleanup timed out")
-            try:
-                # Run cleanup in its own task so a cancellation of the response
-                # task cannot interrupt it between upstream and client close;
-                # the shield still keeps it bounded by the shared deadline.
-                await asyncio.wait_for(asyncio.shield(cleanup), timeout=remaining)
-                break
-            except asyncio.CancelledError:
-                cancelled = True
-                if cleanup.done():
+        try:
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    cleanup.cancel()
+                    logger.warning(
+                        "ui test-chat cleanup timed out",
+                        extra={"event": "ui.test_chat.error", "status": "failed"},
+                    )
+                    # Let the cancellation reach the cleanup task before returning.
+                    await asyncio.sleep(0)
+                    raise TimeoutError("ui test-chat cleanup timed out")
+                try:
+                    # Run cleanup in its own task so a cancellation of the response
+                    # task cannot interrupt it between upstream and client close;
+                    # the shield still keeps it bounded by the shared deadline.
+                    await asyncio.wait_for(asyncio.shield(cleanup), timeout=remaining)
                     break
-                continue
-            except TimeoutError:
-                cleanup.cancel()
-                logger.warning(
-                    "ui test-chat cleanup timed out",
-                    extra={"event": "ui.test_chat.error", "status": "failed"},
-                )
-                await asyncio.sleep(0)
-                raise TimeoutError("ui test-chat cleanup timed out") from None
+                except asyncio.CancelledError:
+                    cancelled = True
+                    if cleanup.done():
+                        break
+                    continue
+                except TimeoutError:
+                    cleanup.cancel()
+                    logger.warning(
+                        "ui test-chat cleanup timed out",
+                        extra={"event": "ui.test_chat.error", "status": "failed"},
+                    )
+                    await asyncio.sleep(0)
+                    raise TimeoutError("ui test-chat cleanup timed out") from None
+        except (asyncio.CancelledError, TimeoutError):
+            # Both are handled above and keep their existing meaning: a timeout
+            # leaves the cancelled cleanup task referenced so the next aclose()
+            # can surface it, and the caller's cancellation keeps propagating.
+            raise
+        except BaseException:
+            # The cleanup task failed (for example an upstream aclose() raised
+            # before the client was closed). Forget it so a repeated aclose()
+            # starts a fresh attempt instead of re-raising the stored exception
+            # forever. ``cleanup.result()`` below still handles failures that
+            # surface after the wait returned normally.
+            self._closed = False
+            self._cleanup_task = None
+            raise
 
         try:
             cleanup.result()

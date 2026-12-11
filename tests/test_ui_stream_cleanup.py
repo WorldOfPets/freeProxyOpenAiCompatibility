@@ -659,6 +659,49 @@ async def test_aclose_times_out_on_hanging_cleanup(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
+async def test_aclose_retries_cleanup_after_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed cleanup must not poison every later aclose() call."""
+    original = UITestChatStream._close_resources  # noqa: SLF001 - bound below
+    calls = 0
+
+    async def flaky_cleanup(self: UITestChatStream) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("simulated cleanup failure")
+        await original(self)
+
+    async def fake_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        raise AssertionError("the fake app must never be called")  # pragma: no cover
+
+    monkeypatch.setattr(UITestChatStream, "_close_resources", flaky_cleanup)
+    stream = UITestChatStream(
+        fake_app,
+        model="auto",
+        max_tokens=1,
+        api_key=None,
+        prompt="hi",
+    )
+
+    with pytest.raises(RuntimeError, match="simulated cleanup failure"):
+        await asyncio.wait_for(stream.aclose(), timeout=2)
+
+    assert stream.closed is False
+    assert stream._cleanup_task is None  # noqa: SLF001
+    assert stream._client.is_closed is False  # noqa: SLF001
+
+    # The retry starts a new cleanup task and closes the leftover client.
+    await asyncio.wait_for(stream.aclose(), timeout=2)
+
+    assert calls == 2
+    assert stream.closed is True
+    assert stream._client.is_closed is True  # noqa: SLF001
+    assert stream._cleanup_task is not None  # noqa: SLF001
+    current = asyncio.current_task()
+    assert not [task for task in asyncio.all_tasks() if task is not current and not task.done()]
+
+
+@pytest.mark.asyncio
 async def test_timeout_after_complete_answer_is_logged_as_completed(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
