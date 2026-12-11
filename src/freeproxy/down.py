@@ -10,7 +10,8 @@ Safety rules:
 - the PID file is removed only when it still records the PID that was stopped.
 
 ``--dry-run`` prints the action without sending a signal. ``--json`` prints
-``{"running", "pid", "action", "stopped", "error"?}``.
+``{"running", "pid", "action", "stopped", "error"?}`` on success and
+``{"ok": false, "error": ...}`` on failure.
 """
 
 from __future__ import annotations
@@ -29,7 +30,12 @@ import httpx
 from dotenv import dotenv_values
 
 from . import paths, state
-from .cli_io import json_dumps, make_output_robust
+from .cli_io import (
+    JsonErrorArgumentParser,
+    emit_json_error,
+    json_dumps,
+    make_output_robust,
+)
 from .config import env_value
 from .ports import parse_port
 
@@ -631,7 +637,7 @@ def _exit_code(result: DownResult) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonErrorArgumentParser(
         prog="freeproxy-down",
         description="Stop the background gateway started by freeproxy-up.",
     )
@@ -643,7 +649,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="print {running, pid, action, stopped, error?}",
+        help=(
+            "print {running, pid, action, stopped} on success; "
+            'failures use {"ok": false, "error": ...}'
+        ),
     )
     parser.add_argument(
         "--force",
@@ -659,14 +668,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result, code = _run(args)
     except DownError as error:
+        if args.json:
+            return emit_json_error(error.message, code=1)
         print(f"freeproxy-down: error: {error.message}", file=sys.stderr)
         if error.hint:
             print(f"  hint: {error.hint}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
+        if args.json:
+            return emit_json_error("interrupted", code=1)
         print("freeproxy-down: interrupted", file=sys.stderr)
         return 1
     if args.json:
+        if code != 0:
+            message = result.error or f"freeproxy-down failed (action: {result.action})"
+            return emit_json_error(message, code=code)
         print(json_dumps(result.payload()))
     else:
         _render(result)

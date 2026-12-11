@@ -252,9 +252,8 @@ def test_check_missing_and_invalid(tmp_path: Path, capsys: pytest.CaptureFixture
     assert main(["check", "--path", str(missing), "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
-    assert payload["size"] is None
     assert "not found" in payload["error"]
-    assert payload["path"] == str(missing)
+    assert "ERROR:" not in payload["error"]
 
     assert main(["check", "--path", str(missing)]) == 1
     assert "ERROR" in capsys.readouterr().err
@@ -501,6 +500,17 @@ def test_usage_errors_exit_two(tmp_path: Path) -> None:
     assert bad_flag.value.code == 2
 
 
+@pytest.mark.parametrize("value", ["nan", "inf"])
+def test_install_timeout_must_be_finite(
+    value: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        main(["install", "--timeout", value])
+    assert info.value.code == 2
+    assert "finite" in capsys.readouterr().err
+
+
 def test_output_never_contains_environment_secrets(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -653,6 +663,7 @@ def test_remove_missing_bundle_is_idempotent(
     assert main(["remove", "--path", str(missing), "--json", "--yes"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload == {
+        "ok": True,
         "dry_run": False,
         "bundle": str(missing),
         "removed": [],
@@ -714,6 +725,75 @@ def test_remove_refuses_directory(
     assert target.is_dir()
 
 
+def test_remove_refuses_directory_with_json_is_an_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    target = tmp_path / "certs"
+    target.mkdir()
+
+    assert main(["remove", "--path", str(target), "--yes", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "directory" in payload["error"]
+    assert target.is_dir()
+
+
+def test_bad_flag_with_json_prints_json(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    with pytest.raises(SystemExit) as info:
+        main(["check", "--json", "--nope"])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unrecognized arguments" in payload["error"]
+
+
+def test_remove_json_without_yes_or_dry_run_is_a_usage_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+
+    with pytest.raises(SystemExit) as info:
+        main(["remove", "--path", str(paths[BUNDLE_NAME]), "--json"])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "--yes" in payload["error"]
+    assert paths[BUNDLE_NAME].is_file()
+
+
+def test_remove_json_dry_run_is_accepted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_bundle_env(monkeypatch)
+    paths = _ca_files(tmp_path / "certs")
+
+    assert main(["remove", "--path", str(paths[BUNDLE_NAME]), "--json", "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["dry_run"] is True
+    assert paths[BUNDLE_NAME].is_file()
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -759,7 +839,8 @@ def test_remove_json_has_stable_shape_without_secrets(
     captured = capsys.readouterr()
 
     payload = json.loads(captured.out)
-    assert set(payload) == {"dry_run", "bundle", "removed", "missing", "root", "sub"}
+    assert set(payload) == {"ok", "dry_run", "bundle", "removed", "missing", "root", "sub"}
+    assert payload["ok"] is True
     assert payload["removed"] == [
         str(paths[BUNDLE_NAME]),
         str(paths[ROOT_NAME]),

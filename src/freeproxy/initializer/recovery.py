@@ -30,7 +30,7 @@ MENU_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("provider", "Добавить провайдера", "войти в браузере для DeepSeek / Qwen / GLM"),
     ("client", "Настроить AI-клиент", "freeproxy-setup для Codex / OpenCode / и др."),
     ("models", "Показать модели", "список моделей и alias'ов"),
-    ("api", "Проверить API", "health / readyz / models / chat"),
+    ("api", "Проверить API", "health / readyz / models / chat (если провайдер готов)"),
     ("diagnostics", "Расширенная диагностика", "полный freeproxy-doctor"),
     ("quit", "Выход", "ничего не менять"),
 )

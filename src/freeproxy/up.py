@@ -1696,7 +1696,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--base-url",
         type=_origin_argument,
-        help="gateway origin override, for example http://127.0.0.1:8080",
+        help=(
+            "gateway origin override, for example http://127.0.0.1:8080 "
+            "(mutually exclusive with --port)"
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -1709,7 +1712,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     make_output_robust()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.port is not None and args.base_url is not None:
+        parser.error("--port and --base-url are mutually exclusive")
     try:
         _run(args)
     except UpError as error:

@@ -11,11 +11,13 @@ alone; every other handler, including ``surrogateescape``, gets the fallback.
 
 from __future__ import annotations
 
+import argparse
 import codecs
 import contextlib
 import json
 import sys
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, NoReturn
 
 _SAFE_ERROR_HANDLERS = frozenset(
     {"replace", "backslashreplace", "ignore", "xmlcharrefreplace", "namereplace"}
@@ -76,3 +78,47 @@ def json_dumps(value: Any, /, **kwargs: Any) -> str:
 
     kwargs["ensure_ascii"] = True
     return json.dumps(value, **kwargs)
+
+
+def emit_json_error(message: str, *, code: int) -> int:
+    """Print a JSON error object on stdout and return the exit code."""
+
+    print(json_dumps({"ok": False, "error": message}))
+    return code
+
+
+def _json_requested(argv: Sequence[str]) -> bool:
+    """True when ``--json`` appears before the end-of-options marker."""
+
+    for argument in argv:
+        if argument == "--":
+            return False
+        if argument == "--json":
+            return True
+    return False
+
+
+class JsonErrorArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that reports usage errors as JSON when ``--json`` is used.
+
+    Human-readable argparse output is unchanged without ``--json``. Parsers
+    that do not support ``--json`` must keep using plain ``ArgumentParser``.
+    """
+
+    # Exact "--json" only: "--json=true" intentionally falls back to human text.
+    _json_mode: bool = False
+
+    def parse_known_args(
+        self,
+        args: Sequence[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> tuple[argparse.Namespace, list[str]]:
+        argv = sys.argv[1:] if args is None else args
+        self._json_mode = _json_requested(argv)
+        return super().parse_known_args(args, namespace)
+
+    def error(self, message: str) -> NoReturn:
+        if self._json_mode or _json_requested(sys.argv[1:]):
+            emit_json_error(message, code=2)
+            raise SystemExit(2)
+        super().error(message)

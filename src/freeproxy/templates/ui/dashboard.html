@@ -21,7 +21,7 @@
   </div>
 </div>
 
-<section class="status-strip{% if paused %} status-strip--paused{% endif %}" aria-labelledby="system-status">
+<section class="status-strip{% if state == 'warn' %} status-strip--warn{% endif %}{% if paused %} status-strip--paused{% endif %}" aria-labelledby="system-status">
   <div class="status-strip__main">
     <span class="state-dot state-dot--{{ 'warn' if paused else state }}"
           data-gateway-state-dot data-default-class="state-dot state-dot--{{ state }}" aria-hidden="true"></span>
@@ -47,7 +47,7 @@
         <span class="badge badge--warn" data-rate-limit-pending-badge data-rate-limit-hero-pending
               title="concurrency ждёт завершения активных запросов"
               {% if not overview.rate_limit.pending %}hidden{% endif %}>concurrency ждёт</span>
-        <span class="profile-control__status" data-rate-limit-status role="status"></span>
+        <span class="profile-control__status" data-rate-limit-status role="status"><span data-rate-limit-status-text aria-hidden="true"></span><span class="visually-hidden" data-rate-limit-status-detail></span></span>
         <span class="visually-hidden" data-rate-limit-profile-badge data-rate-limit-hero-profile aria-hidden="true">{{ overview.rate_limit.profile }}</span>
       </div>
 
@@ -116,19 +116,10 @@
     Желаемый профиль: <code>{{ overview.rate_limit.desired }}</code>.
     {% endif %}
   </p>
-</section>
-
-{% if overview.providers.breaker_open or overview.auth.expired or overview.auth.store_error
-      or overview.providers.healthy < overview.providers.enabled
-      or (overview.verifications and (overview.verifications.get("pending", 0) or overview.verifications.get("awaiting_human", 0)))
-      or overview.rate_limit.pending %}
-<section class="card card--attn" aria-labelledby="attention-title">
-  <div class="card__head">
-    <div>
-      <h2 class="card__title" id="attention-title">Требует внимания</h2>
-      <p class="card__hint">Предупреждения не блокируют шлюз.</p>
-    </div>
-  </div>
+  {% if overview.providers.breaker_open or overview.auth.expired or overview.auth.store_error
+        or overview.providers.healthy < overview.providers.enabled
+        or (overview.verifications and (overview.verifications.get("pending", 0) or overview.verifications.get("awaiting_human", 0)))
+        or overview.rate_limit.pending %}
   <ul class="notice-list">
     {% if overview.providers.breaker_open %}
     <li class="notice notice--bad">
@@ -191,8 +182,8 @@
     </li>
     {% endif %}
   </ul>
+  {% endif %}
 </section>
-{% endif %}
 
 <section class="section" aria-labelledby="metrics-title">
   <div class="section-head">

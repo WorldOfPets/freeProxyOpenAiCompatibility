@@ -403,6 +403,17 @@ def test_placeholder_key_with_anonymous_fails_doctor_main(
     assert all("repairable" not in item for item in output["findings"])
 
 
+def test_json_argparse_error(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["--json", "--nope"])
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unrecognized arguments" in payload["error"]
+
+
 def test_short_key_warns_even_when_settings_fails(tmp_path: Path) -> None:
     _setup(tmp_path, api_keys="shortkey123")
     findings = _run(tmp_path)

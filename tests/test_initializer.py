@@ -1744,6 +1744,311 @@ def test_no_secret_leaks_in_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
 
 # --------------------------------------------------------------------------- #
+# stage 6: chat runs only when /readyz is ready
+# --------------------------------------------------------------------------- #
+def _gateway_transport(
+    *,
+    readyz_status: int = 200,
+    posted: list[httpx.Request] | None = None,
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/chat/completions":
+            if posted is not None:
+                posted.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "model": "auto",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}}],
+                },
+            )
+        responses = {
+            "/health": httpx.Response(200, json={"status": "ok"}),
+            "/readyz": (
+                httpx.Response(
+                    200,
+                    json={"status": "ready", "providers": {"deepseek": {"ok": True}}},
+                )
+                if readyz_status == 200
+                else httpx.Response(503, json={"status": "not_ready", "providers": {}})
+            ),
+            "/v1/models": httpx.Response(200, json={"data": [{"id": "auto"}]}),
+        }
+        response = responses.get(request.url.path)
+        return response if response is not None else httpx.Response(404)
+
+    return httpx.MockTransport(handler)
+
+
+def _spy_verify_gateway(monkeypatch: pytest.MonkeyPatch, captured: dict[str, object]) -> None:
+    real_verify = wizard.verify_gateway
+
+    def spy(cwd: Path, raw: dict[str, str], origin: str, **kw: object) -> VerifyOutcome:
+        captured.update(kw)
+        return real_verify(cwd, raw, origin, **kw)
+
+    monkeypatch.setattr(wizard, "verify_gateway", spy)
+
+
+def _stage_verify_wizard(
+    tmp_path: Path,
+    *,
+    assume_yes: bool,
+    transport: httpx.BaseTransport,
+) -> tuple[wizard.Wizard, io.StringIO]:
+    console, stream = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=False,
+        assume_yes=assume_yes,
+        transport=transport,
+    )
+    return wiz, stream
+
+
+def test_stage_verify_yes_skips_chat(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_verify(cwd: Path, raw: dict[str, str], origin: str, **kw: object) -> VerifyOutcome:
+        captured.update(kw)
+        return VerifyOutcome(_ok_report())
+
+    monkeypatch.setattr(wizard, "verify_gateway", fake_verify)
+    console, _ = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=False,
+        assume_yes=True,
+    )
+    assert wiz._stage_verify() == 0
+    assert captured["include_chat"] is False
+    assert captured["chat_skip_reason"] == "режим --yes: chat-запрос не отправляется"
+
+
+def test_stage_verify_readyz_ready_sends_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    captured: dict[str, object] = {}
+    _spy_verify_gateway(monkeypatch, captured)
+    posted: list[httpx.Request] = []
+    wiz, stream = _stage_verify_wizard(
+        tmp_path,
+        assume_yes=False,
+        transport=_gateway_transport(readyz_status=200, posted=posted),
+    )
+
+    assert wiz._stage_verify() == 0
+    assert len(posted) == 1
+    assert captured["include_chat"] is True
+    assert captured["skip_chat_when_unready"] is True
+    assert captured["chat_skip_reason"] == wizard.READYZ_CHAT_SKIP_REASON
+    output = stream.getvalue()
+    assert "Готово: FreeProxyAPI работает" in output
+    assert "SKIP" not in output
+
+
+def test_stage_verify_readyz_not_ready_skips_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    captured: dict[str, object] = {}
+    _spy_verify_gateway(monkeypatch, captured)
+    posted: list[httpx.Request] = []
+    wiz, stream = _stage_verify_wizard(
+        tmp_path,
+        assume_yes=False,
+        transport=_gateway_transport(readyz_status=503, posted=posted),
+    )
+
+    assert wiz._stage_verify() == 1
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "chat" in output
+    assert "readyz не готов" in output
+    assert "FAIL" in output
+    assert "Готово: FreeProxyAPI работает" not in output
+
+
+def test_stage_verify_does_not_consult_provider_overview_for_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Yandex/Arena/demo-only setups are outside the local status list."""
+
+    def _forbidden(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("provider_overview must not gate the chat probe")
+
+    monkeypatch.setattr(recovery, "provider_overview", _forbidden)
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, _stream = _stage_verify_wizard(
+        tmp_path,
+        assume_yes=False,
+        transport=_gateway_transport(readyz_status=200, posted=posted),
+    )
+
+    assert wiz._stage_verify() == 0
+    assert len(posted) == 1
+
+
+def test_stage_verify_yes_never_posts_to_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regression for #151: `--yes` must not spend the 90s chat timeout."""
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(request)
+            raise AssertionError("--yes must not send a chat request")
+        responses = {
+            "/health": httpx.Response(200, json={"status": "ok"}),
+            "/readyz": httpx.Response(
+                200,
+                json={"status": "ready", "providers": {"deepseek": {"ok": True}}},
+            ),
+            "/v1/models": httpx.Response(200, json={"data": [{"id": "auto"}]}),
+        }
+        response = responses.get(request.url.path)
+        return response if response is not None else httpx.Response(404)
+
+    console, stream = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=False,
+        assume_yes=True,
+        transport=httpx.MockTransport(handler),
+    )
+    assert wiz._stage_verify() == 0
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "chat" in output
+    assert "chat-запрос не отправляется" in output
+    assert "Готово: FreeProxyAPI работает" not in output
+
+
+def test_stage_verify_yes_with_unready_gateway_exits_one_without_post(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#151: fresh install with `--yes` and readyz 503 fails fast, no POST."""
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, stream = _stage_verify_wizard(
+        tmp_path,
+        assume_yes=True,
+        transport=_gateway_transport(readyz_status=503, posted=posted),
+    )
+
+    assert wiz._stage_verify() == 1
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "chat-запрос не отправляется" in output
+
+
+# --------------------------------------------------------------------------- #
+# recovery menu: check/API also gate chat on /readyz
+# --------------------------------------------------------------------------- #
+def _menu_wizard(
+    tmp_path: Path, *, transport: httpx.BaseTransport
+) -> tuple[wizard.Wizard, io.StringIO]:
+    console, stream = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=False,
+        transport=transport,
+    )
+    return wiz, stream
+
+
+def _write_client_key(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("FP_API_KEYS=" + "a" * 40 + "\n", encoding="utf-8")
+
+
+def test_menu_check_skips_chat_when_readyz_not_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, stream = _menu_wizard(
+        tmp_path, transport=_gateway_transport(readyz_status=503, posted=posted)
+    )
+
+    wiz._menu_check()
+
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "readyz не готов" in output
+
+
+def test_menu_check_sends_chat_when_readyz_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, _stream = _menu_wizard(
+        tmp_path, transport=_gateway_transport(readyz_status=200, posted=posted)
+    )
+
+    wiz._menu_check()
+
+    assert len(posted) == 1
+
+
+def test_menu_api_skips_chat_when_readyz_not_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, stream = _menu_wizard(
+        tmp_path, transport=_gateway_transport(readyz_status=503, posted=posted)
+    )
+
+    wiz._menu_api()
+
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "readyz не готов" in output
+
+
+def test_menu_api_sends_chat_when_readyz_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, _stream = _menu_wizard(
+        tmp_path, transport=_gateway_transport(readyz_status=200, posted=posted)
+    )
+
+    wiz._menu_api()
+
+    assert len(posted) == 1
+
+
+# --------------------------------------------------------------------------- #
 # run_check entry point
 # --------------------------------------------------------------------------- #
 def test_run_check_passes_with_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1766,6 +2071,7 @@ def test_run_check_passes_with_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert "Проверка пройдена" in stream.getvalue()
     # `--check` must stay read-only: no real chat request unless opted in.
     assert captured["include_chat"] is False
+    assert captured["chat_skip_reason"] == "freeproxy-init --check без --chat"
 
 
 def test_run_check_chat_is_opt_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1785,6 +2091,34 @@ def test_run_check_chat_is_opt_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     console, _ = _console()
     assert wizard.run_check(cwd=tmp_path, console=console, include_chat=True) == 0
     assert captured["include_chat"] is True
+    assert captured["chat_skip_reason"] is None
+    # An explicit `--chat` is not gated on /readyz.
+    assert "skip_chat_when_unready" not in captured
+
+
+def test_run_check_explicit_chat_ignores_readyz(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    console, _stream = _console()
+
+    rc = wizard.run_check(
+        cwd=tmp_path,
+        console=console,
+        transport=_gateway_transport(readyz_status=503, posted=posted),
+        include_chat=True,
+    )
+
+    # readyz failed, so the check reports a failure, but the explicit chat ran.
+    assert rc == 1
+    assert len(posted) == 1
 
 
 def test_run_check_does_not_probe_writes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1879,6 +2213,20 @@ def test_cli_check_chat_flag(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cli, "run_check", fake_run_check)
     assert cli.main(["--check", "--chat"]) == 0
+    assert captured["include_chat"] is True
+
+
+def test_cli_check_chat_wins_over_yes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from freeproxy.initializer import cli
+
+    captured: dict[str, object] = {}
+
+    def fake_run_check(**kwargs: object) -> int:
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "run_check", fake_run_check)
+    assert cli.main(["--check", "--chat", "--yes"]) == 0
     assert captured["include_chat"] is True
 
 

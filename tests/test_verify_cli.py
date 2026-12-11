@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 import freeproxy.verification.cli as cli
@@ -359,6 +360,76 @@ def test_json_session_requires_noninteractive_flag(fake_admin):
     with pytest.raises(SystemExit) as info:
         cli.main(["--session", "ver_1", "--json"])
     assert info.value.code == 2
+
+
+def test_cli_error_is_json(fake_admin, capsys):
+    FakeAdminClient.sessions = []
+    assert run(["--session", "ver_missing", "--no-open", "--yes", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "404" in payload["error"]
+    assert "ERROR:" not in captured.out
+
+
+def test_http_error_is_json(fake_admin, monkeypatch, capsys):
+    async def fail(self, session_id: str) -> dict[str, Any]:
+        raise httpx.ConnectError("refused", request=httpx.Request("GET", "http://test"))
+
+    monkeypatch.setattr(FakeAdminClient, "get", fail)
+    assert run(["--session", "ver_1", "--no-open", "--yes", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "gateway is unavailable" in payload["error"]
+    assert "ERROR:" not in captured.out
+
+
+@pytest.mark.parametrize(
+    ("timeout", "message"),
+    [
+        ("0", "greater than zero"),
+        ("-1", "greater than zero"),
+        ("nan", "finite"),
+        ("inf", "finite"),
+    ],
+)
+def test_timeout_must_be_finite_and_positive(timeout: str, message: str, capsys):
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--list", "--timeout", timeout])
+    assert info.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "not-a-url",
+        "ftp://127.0.0.1:8080",
+        "http://user:pass@127.0.0.1:8080",
+        "http://127.0.0.1:8080/?x=1",
+        "http://127.0.0.1:8080/#frag",
+        "http://127.0.0.1:8080/v1",
+    ],
+)
+def test_base_url_must_be_absolute_without_credentials_or_query(base_url: str, capsys):
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--list", "--base-url", base_url])
+    assert info.value.code == 2
+    assert "base URL" in capsys.readouterr().err
+
+
+def test_base_url_error_is_json(capsys):
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--list", "--json", "--base-url", "not-a-url"])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "base URL" in payload["error"]
 
 
 def test_admin_client_headers():
