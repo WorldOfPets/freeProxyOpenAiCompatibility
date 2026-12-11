@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 
 from ..config import env_value, is_placeholder_key
+from ..ports import parse_port
 from .clients import client_choices
 from .envfile import EnvState, inspect_env
 from .launch import gateway_origin
@@ -107,6 +108,10 @@ def detect_installation(
             "FP_ADMIN_API_KEY содержит публичную заглушку; `freeproxy-up --force-env` "
             "сгенерирует новый ключ и сохранит бэкап `.env`"
         )
+    try:
+        parse_port(env_value(values, "FP_PORT"))
+    except ValueError:
+        issues.append("FP_PORT должен быть целым числом 1..65535; исправьте .env до запуска шлюза")
     if not providers:
         issues.append("нет авторизованного провайдера")
     gateway_healthy = _gateway_healthy(gateway_origin(values), include_network=include_network)

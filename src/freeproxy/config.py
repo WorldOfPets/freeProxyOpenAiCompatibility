@@ -40,6 +40,7 @@ from .egress import (
     parse_proxy_urls,
 )
 from .errors import ConfigurationError
+from .ports import DEFAULT_PORT
 
 logger = logging.getLogger("freeproxy.config")
 
@@ -630,8 +631,9 @@ class _BlankGigaFilterSource(PydanticBaseSettingsSource):
     pydantic-settings treats a present-but-empty value as real, and it wins
     over ``AliasChoices`` before validation. Filtering the dotenv source result
     lets ``FP_GIGA_*`` fill the gap while every other empty setting keeps its
-    normal behaviour (including validation errors for ``FP_PORT=``). The
-    process-environment source is deliberately not wrapped.
+    normal behaviour. ``FP_PORT=`` is handled separately by the port validator
+    (blank means 8080, matching the launcher). The process-environment source
+    is deliberately not wrapped.
     """
 
     def __init__(self, source: PydanticBaseSettingsSource) -> None:
@@ -821,6 +823,19 @@ class Settings(BaseSettings):
     cors_origins: str = ""
     log_level: str = "INFO"
     log_format: Literal["json", "text"] = "json"
+
+    @field_validator("port", mode="before")
+    @classmethod
+    def _blank_port_uses_default(cls, value: object) -> object:
+        """Treat a blank FP_PORT like an omitted one.
+
+        The launcher and docs define ``FP_PORT=`` as 8080. Without this,
+        pydantic would reject the same .env/process value that
+        ``freeproxy-up`` accepts, so dry-run and the real gateway disagree.
+        """
+        if isinstance(value, str) and not value.strip():
+            return DEFAULT_PORT
+        return value
 
     @field_validator("auth_store_path", mode="before")
     @classmethod

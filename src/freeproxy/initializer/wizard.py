@@ -19,7 +19,7 @@ from ..check import render as render_report
 from ..config import env_value, is_placeholder_key
 from ..doctor import ERROR, WARN, Finding, summarize
 from ..doctor import render as render_findings
-from ..up import merged_env, read_dotenv
+from ..up import merged_env, parse_port, read_dotenv
 from . import clients, providers, recovery
 from .checks import run_preflight
 from .clients import DEFAULT_API_KEY_ENV
@@ -216,6 +216,15 @@ class Wizard:
         # Stage 1 ------------------------------------------------------
         self.console.stage(1, TOTAL_STAGES, STAGE_TITLES[0])
         self.console.progress(1, TOTAL_STAGES)
+        try:
+            effective_port = parse_port(env_value(merged_env(self.cwd), "FP_PORT"))
+        except ValueError as exc:
+            self.console.error(
+                f"некорректный FP_PORT: {exc}.",
+                "Исправьте FP_PORT в .env или окружении (целое число 1..65535) "
+                "и запустите мастер снова. .env не изменялся.",
+            )
+            return 1
         process_placeholders = self._process_placeholder_names()
         if process_placeholders:
             self.console.error(
@@ -248,14 +257,14 @@ class Wizard:
         self.console.stage(2, TOTAL_STAGES, STAGE_TITLES[1])
         self.console.progress(2, TOTAL_STAGES)
         if self.dry_run:
-            plan = ensure_environment(self.cwd, dry_run=True)
+            plan = ensure_environment(self.cwd, port=effective_port, dry_run=True)
             self.console.info(f"[dry-run] .env: {plan.path} ({plan.action}); ключи не печатаются.")
         else:
             self.console.line(
                 "Создаю или проверяю .env (ключи генерируются безопасно, не печатаются)..."
             )
             try:
-                plan = ensure_environment(self.cwd)
+                plan = ensure_environment(self.cwd, port=effective_port)
             except Exception as exc:  # UpError and friends
                 return self._fail(exc)
             process_env, env_file = self._env_sources()

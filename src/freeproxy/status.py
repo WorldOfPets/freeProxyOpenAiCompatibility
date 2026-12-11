@@ -36,7 +36,13 @@ from .config import (
     resolve_giga_env,
     validation_errors,
 )
-from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_regions, parse_proxy_urls
+from .egress import (
+    EgressProxyMode,
+    ProxyEndpoint,
+    parse_proxy_regions,
+    parse_proxy_urls,
+)
+from .ports import parse_port
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -124,11 +130,11 @@ def _host_port(settings: Settings | None, raw: dict[str, str]) -> tuple[str, int
         port = settings.port
     else:
         try:
-            port = int((env_value(raw, "FP_PORT") or str(DEFAULT_PORT)).strip())
+            port = parse_port(env_value(raw, "FP_PORT"))
         except ValueError:
+            # Status is read-only; an invalid port is reported by the settings
+            # error and the default is only used to keep the display useful.
             port = DEFAULT_PORT
-    if not 1 <= port <= 65535:
-        port = DEFAULT_PORT
     return host.strip() or DEFAULT_HOST, port
 
 

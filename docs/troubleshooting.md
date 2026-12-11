@@ -108,6 +108,20 @@ Get-NetTCPConnection -LocalPort 8080
 
 Или задайте `FP_PORT=8081` и обновите `settings.baseURL` в OpenCode.
 
+### `FP_PORT must be an integer between 1 and 65535`
+
+`FP_PORT` содержит `0`, значение больше `65535`, не число или неканонические
+цифры вроде `+1`/`1_000`. Пустое значение (`FP_PORT=`) ошибкой не является:
+launcher и Settings используют `8080`. `freeproxy-up` и `freeproxy-init` теперь
+fail-closed: ошибка появляется до записи `.env`, бэкапа и запуска, включая
+`--force-env`. Эффективный порт: `--port` или порт из `--base-url` (флаги
+взаимоисключающие), иначе `FP_PORT` из process environment, иначе из `.env`,
+иначе `8080`; `--force-env` записывает валидный эффективный порт. Исправьте
+`.env`/окружение или передайте `--port <1..65535>`.
+`freeproxy-status`, `freeproxy-check` (display/probe) и `freeproxy-down`
+(best-effort stop) могут показать/использовать default `8080`, но шлюз с таким
+`.env` не стартует.
+
 ## Токены провайдеров
 
 Сначала:

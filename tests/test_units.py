@@ -1180,14 +1180,13 @@ def test_blank_dotenv_giga_model_and_verify_ssl_use_defaults(tmp_path):
     assert settings.giga_verify_ssl is True
 
 
-def test_empty_fp_port_still_raises_validation_error(monkeypatch):
-    monkeypatch.setenv("FP_PORT", "")
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_empty_fp_port_uses_default(monkeypatch, blank):
+    monkeypatch.setenv("FP_PORT", blank)
 
-    with pytest.raises(ValidationError) as exc_info:
-        Settings(_env_file=None, api_keys="key-0123456789abcdef")
+    settings = Settings(_env_file=None, api_keys="key-0123456789abcdef")
 
-    errors = exc_info.value.errors()
-    assert [error["loc"] for error in errors] == [("port",)]
+    assert settings.port == 8080
 
 
 GIGA_RESOLUTION_CASES = [
