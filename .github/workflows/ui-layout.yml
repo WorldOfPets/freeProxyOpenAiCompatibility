@@ -1,0 +1,37 @@
+name: UI layout
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly on Monday, away from the main CI peak.
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-layout
+  cancel-in-progress: true
+
+jobs:
+  layout:
+    name: Layout regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Install Chromium
+        run: uv run playwright install --with-deps chromium
+
+      - name: Check UI layout
+        run: uv run python scripts/check_ui_layout.py
