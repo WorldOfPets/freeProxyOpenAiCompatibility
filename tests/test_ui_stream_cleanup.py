@@ -697,8 +697,12 @@ async def test_timeout_after_complete_answer_is_logged_as_completed(
     assert stream.closed is True
     assert _event_names(body) == ["meta", "delta", "done"]
     records = [record for record in caplog.records if record.name == "freeproxy.ui"]
-    statuses = [getattr(record, "status", None) for record in records]
+    events = [
+        (getattr(record, "event", None), getattr(record, "status", None)) for record in records
+    ]
     # A timeout after a complete answer is a cleanup failure, not a failed
-    # request: it must not show up as status="failed" in alerts.
-    assert "completed" in statuses
-    assert "failed" not in statuses
+    # request: it must log the done event, not the error event, so alerts on
+    # ui.test_chat.error never count a healthy answer as a failure.
+    assert ("ui.test_chat.done", "completed") in events
+    assert ("ui.test_chat.error", "completed") not in events
+    assert all(status != "failed" for _event, status in events)

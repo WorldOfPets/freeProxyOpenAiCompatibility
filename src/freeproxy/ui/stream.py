@@ -227,9 +227,10 @@ class UITestChatStream:
 
             Calls :func:`decided_terminal` so an exception during the
             post-``[DONE]`` drain never flips an already decided outcome. A
-            failure after a complete answer is logged as ``completed`` (info)
-            because the client already received it; a real failure stays
-            ``failed`` (warning) so alerts still fire.
+            failure after a complete answer is logged as ``ui.test_chat.done``
+            with ``completed`` (info) because the client already received the
+            answer; a real failure stays ``ui.test_chat.error``/``failed``
+            (warning) so alerts still fire.
             """
             decided = decided_terminal()
             if decided is None:
@@ -242,7 +243,7 @@ class UITestChatStream:
             if event == "done":
                 logger.info(
                     log_message,
-                    extra={"event": "ui.test_chat.error", "status": "completed"},
+                    extra={"event": "ui.test_chat.done", "status": "completed"},
                 )
             else:
                 logger.warning(
