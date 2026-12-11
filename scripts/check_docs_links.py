@@ -10,14 +10,24 @@ Out of scope: ``http(s)``, ``mailto:``, ``tel:``, ``data:`` and absolute
 ``/`` links are skipped; reference-style links (``[text][ref]``) and raw HTML
 anchors are not checked. Inline code, fenced code blocks and backslash-escaped
 brackets are ignored so they cannot produce false positives.
+
+Usage:
+    uv run python scripts/check_docs_links.py [ROOT]
+
+``ROOT`` defaults to the repository root. Exits 2 when ``ROOT`` does not exist
+or is not a directory.
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import unquote
+
+DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 
 LINK_START_RE = re.compile(r"\[[^\]]*\]\(")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
@@ -225,8 +235,29 @@ def check_link(
     return None
 
 
-def main(argv: list[str]) -> int:
-    root = Path(argv[1]).resolve() if len(argv) > 1 else Path(__file__).resolve().parent.parent
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Check relative links and heading anchors in Markdown files.",
+    )
+    parser.add_argument(
+        "root",
+        nargs="?",
+        type=Path,
+        default=DEFAULT_ROOT,
+        help="repository root to scan (default: repository root)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    root = args.root.resolve()
+    if not root.exists():
+        print(f"error: root does not exist: {root}", file=sys.stderr)
+        return 2
+    if not root.is_dir():
+        print(f"error: root is not a directory: {root}", file=sys.stderr)
+        return 2
     slugs: dict[Path, set[str]] = {}
     failures = 0
     for path in markdown_files(root):
@@ -240,4 +271,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    raise SystemExit(main())
