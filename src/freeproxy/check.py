@@ -21,7 +21,7 @@ from typing import Any
 
 import httpx
 
-from .cli_io import json_dumps, make_output_robust
+from .cli_io import JsonErrorArgumentParser, json_dumps, make_output_robust
 
 # Reuse the same .env/settings resolution as `freeproxy-status` so the two CLIs
 # never disagree about which gateway or client key is configured.
@@ -340,7 +340,7 @@ def render(report: CheckReport) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonErrorArgumentParser(
         prog="freeproxy-check",
         description="Send real smoke requests to a running FreeProxyAPI gateway.",
     )

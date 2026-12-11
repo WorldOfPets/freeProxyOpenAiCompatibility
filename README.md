@@ -289,7 +289,12 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - `uv run freeproxy-ca install|check|remove` — CA bundle GigaChat.
 - `uv run freeproxy-down` и `uv run freeproxy-logs` — остановка и логи.
 
-Типовые ошибки, коды выхода и подробности команд:
+С `--json` команды `freeproxy-ca check|remove`, `freeproxy-down`,
+`freeproxy-models`, `freeproxy-verify` и `freeproxy-help` печатают ошибки как
+`{"ok": false, "error": ...}` в stdout, сохраняя exit code. `freeproxy-check`,
+`freeproxy-doctor` и `freeproxy-status` оставляют свой отчёт и сообщают о сбое
+только через exit code (кроме ошибок аргументов). Типовые ошибки, коды выхода и
+подробности команд:
 [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Конфигурация

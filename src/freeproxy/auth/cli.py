@@ -321,6 +321,16 @@ async def _login_one(
         )
 
 
+def _positive_timeout(value: str) -> int:
+    try:
+        timeout = int(value, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be an integer") from None
+    if timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be greater than zero")
+    return timeout
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freeproxy-auth",
@@ -335,9 +345,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--glm-repo", help="Path to GLM-Free-API checkout")
     parser.add_argument(
         "--browser",
+        choices=("chrome", "chromium"),
         help="Playwright browser channel: chrome (default) or chromium",
     )
-    parser.add_argument("--timeout", type=int, help="Login timeout in seconds (default 600)")
+    parser.add_argument(
+        "--timeout",
+        type=_positive_timeout,
+        help="Login timeout in seconds, greater than zero (default 600)",
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 

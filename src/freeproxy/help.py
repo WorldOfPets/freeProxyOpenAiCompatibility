@@ -7,7 +7,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .cli_io import json_dumps, make_output_robust
+from .cli_io import (
+    JsonErrorArgumentParser,
+    emit_json_error,
+    json_dumps,
+    make_output_robust,
+)
 
 __all__ = ["COMMANDS", "Command", "build_parser", "main"]
 
@@ -123,7 +128,7 @@ COMMANDS_BY_NAME: dict[str, Command] = {command.name: command for command in COM
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonErrorArgumentParser(
         prog="freeproxy-help",
         description=(
             "Offline reference for the FreeProxyAPI console scripts: list every command, "
@@ -160,7 +165,9 @@ def _resolve(name: str) -> Command | None:
     return command
 
 
-def _unknown(name: str) -> int:
+def _unknown(name: str, *, as_json: bool) -> int:
+    if as_json:
+        return emit_json_error(f"unknown command {name!r}", code=1)
     print(f"freeproxy-help: error: unknown command {name!r}", file=sys.stderr)
     print("Run 'freeproxy-help' to list the available commands.", file=sys.stderr)
     return 1
@@ -200,7 +207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         command = _resolve(args.command)
         if command is None:
-            return _unknown(args.command)
+            return _unknown(args.command, as_json=True)
         print(json_dumps(command.as_dict(), indent=2))
         return 0
 
@@ -210,7 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     command = _resolve(args.command)
     if command is None:
-        return _unknown(args.command)
+        return _unknown(args.command, as_json=False)
 
     if command.module is None:
         print(f"{command.name}: {command.summary}")
