@@ -417,6 +417,8 @@ uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 - [docs/architecture.md](docs/architecture.md) — устройство и поток запроса.
 - [docs/egress-proxy.md](docs/egress-proxy.md) — opt-in egress-прокси пул.
 - [docs/troubleshooting.md](docs/troubleshooting.md) — диагностика; разборы по темам — в `docs/troubleshooting/`.
+- [CHANGELOG.md](CHANGELOG.md) — история изменений.
+- [docs/release.md](docs/release.md) — версия, CHANGELOG и portable snapshot.
 
 ## Лицензия
 

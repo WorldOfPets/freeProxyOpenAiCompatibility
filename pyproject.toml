@@ -1,12 +1,12 @@
 [project]
 name = "freeproxyapi"
 version = "0.1.0"
-description = "One OpenAI-compatible proxy with native GLM, Qwen and DeepSeek web-chat providers"
+description = "One OpenAI-compatible proxy with native GLM, Qwen and DeepSeek plus GigaChat, YandexGPT, Arena and demo providers"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "FreeProxyAPI contributors" }]
-keywords = ["fastapi", "openai-compatible", "proxy", "glm", "qwen", "deepseek", "opencode"]
+keywords = ["fastapi", "openai-compatible", "proxy", "glm", "qwen", "deepseek", "gigachat", "yandex", "yandexgpt", "arena", "pollinations", "opencode"]
 dependencies = [
     "fastapi>=0.115,<1.0",
     "httpx>=0.28,<1.0",

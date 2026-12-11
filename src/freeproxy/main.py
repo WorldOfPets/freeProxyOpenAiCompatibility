@@ -524,9 +524,9 @@ def create_app(
         title=settings.app_name,
         version=settings.version,
         description=(
-            "Unified OpenAI-compatible gateway for the GLM, Qwen, DeepSeek and "
-            "GigaChat providers. Client keys, model routing, aliases and "
-            "rate limits are enforced here."
+            "Unified OpenAI-compatible gateway for GLM, Qwen, DeepSeek, "
+            "GigaChat, YandexGPT, Arena and demo providers. Client keys, "
+            "model routing, aliases and rate limits are enforced here."
         ),
         lifespan=lifespan,
     )
