@@ -2458,6 +2458,18 @@ def test_dry_run_opencode_variants(
 # Exit codes
 
 
+def test_port_and_base_url_are_mutually_exclusive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as info:
+        up.main(["--port", "8080", "--base-url", "http://127.0.0.1:8080"])
+    assert info.value.code == 2
+    assert "mutually exclusive" in capsys.readouterr().err
+
+
 def test_usage_error_exits_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as info:

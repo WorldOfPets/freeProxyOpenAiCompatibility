@@ -102,6 +102,11 @@ uv run freeproxy-models --aliases
 `aliases`, `providers` (`id`, `prefix`, `enabled`, `models`, `default_model`),
 `advertised`, `source` (`gateway`/`local`) и `default_alias`.
 
+`--aliases` влияет только на человекочитаемый вывод: в режиме `--json` он
+игнорируется, потому что JSON уже содержит `aliases`. `--provider` фильтрует
+секцию провайдеров, но не список alias'ов (alias'ы в конфиге общие). При
+ошибке с `--json` команда печатает `{"ok": false, "error": ...}`.
+
 Список моделей обновляется из upstream'ов в фоне (`/models`), TTL задаётся
 `FP_MODEL_DISCOVERY_TTL_SECONDS`. После успешного discovery `/v1/models`
 показывает только модели upstream'а; если он недоступен, используются

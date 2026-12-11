@@ -532,6 +532,17 @@ def test_main_rejects_bad_base_urls(value: str) -> None:
     assert excinfo.value.code == 2
 
 
+def test_main_json_argparse_error(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        check.main(["--json", "--nope"])
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unrecognized arguments" in payload["error"]
+
+
 def test_settings_errors_do_not_abort_the_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

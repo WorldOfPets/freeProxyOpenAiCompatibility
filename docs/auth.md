@@ -55,6 +55,10 @@ uv run freeproxy-auth login yandex  # API-ключ + folder ID, без брау�
 uv run freeproxy-auth login all
 ```
 
+`--browser` принимает только `chrome` (по умолчанию) или `chromium`, а
+`--timeout` должен быть целым числом больше нуля; иначе команда завершается
+с ошибкой аргументов (exit code `2`).
+
 `login all` включает DeepSeek, Qwen, GLM, Arena и Yandex. Для Arena нужны только
 cookies `arena-auth-prod-v1.0`/`.1`; токена в `localStorage` нет. Cloudflare/
 reCAPTCHA проходится вручную в открытом окне; после входа отправьте тестовое
