@@ -8,6 +8,11 @@ The release process is described in [docs/release.md](docs/release.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Provider metadata and release documentation now cover all supported providers
+  and define the version, CHANGELOG and portable-snapshot process.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
