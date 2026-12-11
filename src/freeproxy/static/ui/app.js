@@ -96,6 +96,17 @@
     }
   }
 
+  function isSessionExpired(response, payload) {
+    return response.status === 401 && payload?.error?.code === "session_required";
+  }
+
+  function expireSession() {
+    // The session expired: drop this tab's Playground snapshot before it
+    // redirects to the login form (the storage is per tab).
+    clearPlaygroundStorage();
+    window.location.assign("/ui/login");
+  }
+
   async function api(path, options = {}) {
     const init = { credentials: "same-origin", ...options };
     const headers = new Headers(init.headers || {});
@@ -124,12 +135,8 @@
     }
 
     if (!response.ok) {
-      const code = payload?.error?.code || "request_failed";
-      if (response.status === 401 && code === "session_required") {
-        // The session expired: drop this tab's Playground snapshot before it
-        // redirects to the login form (the storage is per tab).
-        clearPlaygroundStorage();
-        window.location.assign("/ui/login");
+      if (isSessionExpired(response, payload)) {
+        expireSession();
       }
       throw new Error(payload?.error?.message || `HTTP ${response.status}`);
     }
@@ -1896,6 +1903,13 @@
             payload = await response.json();
           } catch (error) {
             payload = null;
+          }
+          if (isSessionExpired(response, payload)) {
+            // Do not fall through to rollbackTurn(): it calls saveState(),
+            // which would write this tab's private history back into
+            // sessionStorage right after expireSession() cleared it.
+            expireSession();
+            return;
           }
           throw new Error(payload?.error?.message || `HTTP ${response.status}`);
         }

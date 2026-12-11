@@ -644,13 +644,46 @@ def test_playground_script_clears_storage_on_login_logout_and_expiry() -> None:
     ):
         assert key in script
     # Successful login, both logout paths (normal and already-expired 403) and
-    # the 401 session_required redirect in api().
+    # the shared 401 session_required expiry helper used by api() and the
+    # Playground submit handler.
     assert script.count("clearPlaygroundStorage();") >= 4
     api_block = script[
         script.index("async function api(") : script.index("const PLAYGROUND_STORAGE_PREFIX")
     ]
-    assert 'response.status === 401 && code === "session_required"' in api_block
-    assert "clearPlaygroundStorage();" in api_block
+    assert "if (isSessionExpired(response, payload))" in api_block
+    assert "expireSession();" in api_block
+    expiry = script[
+        script.index("function isSessionExpired(") : script.index("async function api(")
+    ]
+    assert "response.status === 401" in expiry
+    assert 'payload?.error?.code === "session_required"' in expiry
+    assert "clearPlaygroundStorage();" in expiry
+    assert 'window.location.assign("/ui/login");' in expiry
+
+
+def test_playground_script_expires_session_on_test_chat_401() -> None:
+    script = _ui_static("app.js")
+
+    submit = script[
+        script.index("const response = await fetch(endpoint") : script.index("if (!response.body)")
+    ]
+    # A 401 session_required from the streamed endpoint is not an ordinary
+    # request failure: the snapshot must be dropped and the tab redirected
+    # before rollbackTurn()/saveState() can write the history back.
+    assert "if (!response.ok)" in submit
+    assert "payload = await response.json();" in submit
+    assert "isSessionExpired(response, payload)" in submit
+    expiry = submit[
+        submit.index("if (isSessionExpired(response, payload))") : submit.index("throw new Error(")
+    ]
+    assert "expireSession();" in expiry
+    assert "return;" in expiry
+    assert expiry.index("expireSession();") < expiry.index("return;")
+    # The expiry branch must not call rollbackTurn(): saveState() would write
+    # the history back. Check the code without comments so the explanation
+    # above cannot satisfy the assertion.
+    code = "\n".join(line for line in expiry.splitlines() if not line.lstrip().startswith("//"))
+    assert "rollbackTurn(" not in code
 
 
 def test_playground_script_contains_rollback_and_storage_hooks() -> None:
