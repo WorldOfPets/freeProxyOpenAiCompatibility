@@ -27,7 +27,7 @@ uv run freeproxy-setup --agent all --yes
 | Continue | `auto` | CLI 1.5.47: headless-проверка (`continue-ok`) | [continue.md](agents/continue.md) |
 | Cline | `manual` | проверено вручную в UI, 2026-11-28 | [cline.md](agents/cline.md) |
 | Roo Code | `manual` | проверено вручную в UI, 2026-11-28 | [roo.md](agents/roo.md) |
-| Cursor | `incompatible` | 3.32.10: нет Override Base URL; CLI использует свой API | [cursor.md](agents/cursor.md) |
+| Cursor | `manual` | 3.32.10: нет Override Base URL; CLI печатает manual-инструкции для старых сборок | [cursor.md](agents/cursor.md) |
 | Claude Code | `incompatible` | мост LiteLLM 1.112.2 + Claude Code 2.1.337 (2026-12-05): чат и streaming; tool use после #89 без свежей проверки | [claude.md](agents/claude.md) |
 
 **Владелец матрицы:** maintainers. **Сверка:** перед каждым релизом;
@@ -233,7 +233,7 @@ Stateless-подмножество Responses API: `input` (строка/items), 
 | Continue | Continue CLI 1.5.47, headless | Расширение VS Code/JetBrains, edit/apply и цикл инструментов не проверялись. Переменную должен унаследовать процесс расширения: IDE из GUI может не видеть `export` из терминала, перезапустите её из shell с этой переменной. |
 | Cline | вручную в UI | Агентное использование инструментов вживую не проверялось. Ключ хранится в настройках Cline: очистка данных расширения его удаляет, экспорт настроек может раскрыть. |
 | Roo Code | вручную в UI | Агентное использование инструментов вживую не проверялось. Секреты лежат в secret storage VS Code: экспорт/импорт или синхронизация профиля переносят их на другую машину. |
-| Cursor | несовместим, 3.32.10 | Нет **Override OpenAI Base URL**, настройки моделей не принимают произвольный OpenAI-эндпоинт; Cursor Agent CLI (`cursor-agent`, сборка `2026.11.22`) говорит на проприетарном API Cursor, а не на Chat Completions. Vision и reasoning недоступны. Старые сборки с base URL override не проверялись. |
+| Cursor | manual для старых сборок; 3.32.10 несовместим | Нет **Override OpenAI Base URL**, настройки моделей не принимают произвольный OpenAI-эндпоинт; Cursor Agent CLI (`cursor-agent`, сборка `2026.11.22`) говорит на проприетарном API Cursor, а не на Chat Completions. Vision и reasoning недоступны. Старые сборки с base URL override не проверялись. |
 | Claude Code | чат и streaming через LiteLLM 1.112.2 | DeepSeek DSML после #89 разбирается в `tool_calls`, поэтому tool use должен работать; свежей живой проверки не было. Qwen и GLM не были авторизованы, их поведение с мостом не проверено. На Windows Bash требует Git Bash, Read и Write работают без него. Claude Code отправляет свой системный промпт и много инструментов, поэтому запросы крупные: учитывайте `FP_MAX_BODY_BYTES` и `FP_MAX_OUTPUT_TOKENS`. Anthropic thinking, кэш промптов и server tools мост может отбрасывать или эмулировать. |
 
 Названия пунктов GUI в Cline и Roo меняются между релизами; значения из

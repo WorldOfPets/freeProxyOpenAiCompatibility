@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The release process is described in [docs/release.md](docs/release.md).
 
+<!-- Compare links are added after the first v0.1.0 tag is published. -->
+
 ## [Unreleased]
 
 ### Changed

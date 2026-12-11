@@ -15,10 +15,12 @@
 2. `src/freeproxy/__init__.py` — `__version__` (CLI `--version`, demo, init и
    vault metadata);
 3. `src/freeproxy/config.py` — `Settings.version` (ответы `/health`,
-   `/admin/status` и UI payloads).
+   `/admin/status` и UI payloads);
+4. `uv.lock` — версия пакета `freeproxyapi` (после изменения `pyproject.toml`
+   выполните `uv lock` и закоммитьте lock вместе с релизом).
 
-`tests/test_release_metadata.py` падает, если эти значения расходятся или
-`description`/`keywords` в `pyproject.toml` не перечисляют поддерживаемых
+`tests/test_release_metadata.py` падает, если версия в этих файлах расходится
+или `description`/`keywords` в `pyproject.toml` не перечисляют поддерживаемых
 провайдеров.
 
 ## Версионирование
@@ -42,16 +44,20 @@
 ## Чек-лист релиза
 
 1. Убедиться, что `master` зелёный в CI.
-2. Обновить версию в трёх местах из раздела «Источник версии».
+2. Обновить версию в четырёх местах из раздела «Источник версии»; после
+   изменения `pyproject.toml` выполнить `uv lock` и закоммитить `uv.lock`.
 3. Перенести записи `[Unreleased]` в `[X.Y.Z] - YYYY-MM-DD` и добавить ссылки
-   на сравнение версий.
+   на сравнение версий. Для первого релиза, пока тега ещё нет, ссылки можно
+   добавить сразу после публикации тега.
 4. Пройти [чек-лист матрицы агентов](agents.md#чек-лист-перед-релизом):
    версии CLI, режимы `auto`/`manual`/`incompatible`, owner и дата сверки.
 5. Проверить, что примеры в документации не закрепляют старую версию
    (`/health`, OpenAPI, установка).
-6. Прогнать `uv run ruff check .`, `uv run ruff format --check .`,
-   `uv run python scripts/check_docs_links.py` и `uv run pytest -q`.
-7. Закоммитить `release: vX.Y.Z`, поставить тег `vX.Y.Z` и запушить тег.
+6. Прогнать `uv lock --check`, `uv run ruff check .`,
+   `uv run ruff format --check .`, `uv run python scripts/check_docs_links.py` и
+   `uv run pytest -q`.
+7. Закоммитить `release: vX.Y.Z` вместе с `uv.lock`, поставить тег `vX.Y.Z` и
+   запушить тег.
 8. Дождаться `.github/workflows/release.yml`: он собирает core/browser-архивы,
    smoke-тестирует core, генерирует `SHA256SUMS` и CycloneDX SBOM и публикует
    GitHub Release.
