@@ -35,6 +35,18 @@ def test_release_version_is_consistent() -> None:
     assert _lock_version() == __version__
 
 
+def test_agents_matrix_modes_match_cli() -> None:
+    from freeproxy.setup.agents import AGENTS
+
+    docs = (ROOT / "docs" / "agents.md").read_text(encoding="utf-8")
+    missing = [
+        f"{agent.display_name} ({agent.support})"
+        for agent in AGENTS
+        if f"| {agent.display_name} | `{agent.support}` |" not in docs
+    ]
+    assert missing == []
+
+
 def test_pyproject_metadata_lists_supported_providers() -> None:
     project = _project_metadata()
     keywords = project["keywords"]
