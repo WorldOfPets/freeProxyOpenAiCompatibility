@@ -165,6 +165,19 @@ def reset_provider(state: Any, provider_id: str) -> dict[str, Any]:
     return {"ok": True, "provider": provider_id, "reset": ["breaker", "rpm", "daily"]}
 
 
+async def reset_provider_chat_sessions(state: Any, provider_id: str) -> int | None:
+    """Drop local sticky-chat records for one provider.
+
+    Returns the number of removed records, or ``None`` when this app has no
+    chat session registry (or the configured stand-in cannot reset records).
+    """
+    registry = getattr(state, "chat_sessions", None)
+    reset = getattr(registry, "reset_provider", None)
+    if registry is None or not callable(reset):
+        return None
+    return await reset(provider_id)
+
+
 def store_status(
     paths: AuthPaths,
     *,
@@ -230,6 +243,7 @@ __all__ = [
     "export_auth_payload",
     "providers_payload",
     "reset_provider",
+    "reset_provider_chat_sessions",
     "status_payload",
     "store_status",
 ]

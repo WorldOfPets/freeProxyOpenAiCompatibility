@@ -441,6 +441,10 @@ async def api_reset_provider(
             status_code=404,
             code="provider_not_found",
         ) from None
+    removed = await admin_ops.reset_provider_chat_sessions(request.app.state, provider_id)
+    if removed is not None:
+        result["reset"] = [*result.get("reset", []), "chat_sessions"]
+        result["chat_sessions_removed"] = removed
     _audit(request, "ui.provider_reset", status="success", provider=provider_id)
     return result
 

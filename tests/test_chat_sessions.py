@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,7 @@ def test_invalid_explicit_header_with_short_anchor_returns_empty():
     "name",
     [
         "X-FreeProxy-Chat-Key",
+        "x-freeproxy-chat-reused",
         "x-freeproxy-request-id",
         "X-FreeProxy-Session",
         "x-agent-session",
@@ -457,6 +459,12 @@ async def test_load_without_file_writes_nothing(tmp_path):
     assert (await registry.stats())["entries"] == 0
 
 
+def test_registry_expands_home_in_path(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    registry = ChatSessionRegistry("~/chat_sessions.json")
+    assert registry.path == tmp_path / "chat_sessions.json"
+
+
 async def test_plan_without_record_is_full(tmp_path):
     plan = await _plan(_registry(tmp_path), _payload(_user("hi")))
     assert plan.reuse is False
@@ -631,6 +639,30 @@ async def test_commit_without_reply_never_reuses(tmp_path):
     assert plan.reuse is False
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": None},
+        {"role": "assistant", "content": None, "reasoning_content": "only reasoning"},
+    ],
+)
+async def test_commit_empty_assistant_reply_is_dirty_and_never_reused(tmp_path, reply):
+    registry = _registry(tmp_path)
+    record = await _commit(registry, _payload(_user("one")), reply_message=reply)
+
+    # An empty echo proves nothing: the record stays usable only as a full
+    # prompt and must not be reusable by another empty answer.
+    assert record.reply_hash == ""
+    assert record.dirty is True
+
+    plan = await _plan(
+        registry,
+        _payload(_user("one"), _assistant(""), _user("two")),
+    )
+    assert plan.reuse is False
+
+
 async def test_plan_falls_back_when_covered_history_diverges(tmp_path):
     registry = _registry(tmp_path)
     await _commit(registry, _payload(_user("one")), reply_message=_assistant("answer"))
@@ -741,10 +773,97 @@ async def test_corrupt_store_starts_empty_and_is_rewritten(tmp_path):
     assert (await registry.stats())["entries"] == 0
 
     await _commit(registry, _payload(_user("one")))
+    # Commits only mark memory dirty; the file is written by the background
+    # writer, so a reader must flush first.
+    await registry.flush()
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["version"] == 1
     assert data["salt"]
     assert "deepseek" in data["sessions"]
+
+
+async def test_reload_persists_pending_commits_before_reading(tmp_path):
+    path = tmp_path / "chat_sessions.json"
+    registry = ChatSessionRegistry(path)
+    await _commit(registry, _payload(_user("one")))
+
+    # A reload of a live registry must not drop commits that the background
+    # writer has not persisted yet.
+    await registry.load()
+
+    assert (await registry.snapshot())["entries"] == 1
+    assert path.exists()
+
+
+async def test_commit_does_not_wait_for_slow_store_write(tmp_path, monkeypatch):
+    path = tmp_path / "chat_sessions.json"
+    registry = ChatSessionRegistry(path)
+    started = threading.Event()
+    release = threading.Event()
+    original = ChatSessionRegistry._write_payload
+
+    def slow_write(self: ChatSessionRegistry, payload: dict) -> None:
+        started.set()
+        assert release.wait(timeout=5)
+        original(self, payload)
+
+    monkeypatch.setattr(ChatSessionRegistry, "_write_payload", slow_write)
+    try:
+        # The hot path must return while the worker thread is still blocked on
+        # the store write.
+        await asyncio.wait_for(
+            _commit(
+                registry,
+                _payload(_user("one")),
+                conversation_key="fp-one",
+                reply_message=_assistant("first"),
+            ),
+            timeout=1,
+        )
+        # Give the scheduled writer a turn to take its snapshot and block in
+        # the actual write (outside the registry lock).
+        assert await asyncio.to_thread(started.wait, 5)
+        # A second commit during the blocked write must not wait for the disk.
+        await asyncio.wait_for(
+            _commit(registry, _payload(_user("two")), conversation_key="fp-two"),
+            timeout=1,
+        )
+        assert not path.exists()
+    finally:
+        release.set()
+
+    # flush waits for the coalescing writer and guarantees persistence.
+    await registry.flush()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert set(data["sessions"]["deepseek"]) == {"fp-one", "fp-two"}
+
+
+async def test_flush_persists_all_coalesced_commits(tmp_path):
+    path = tmp_path / "chat_sessions.json"
+    registry = ChatSessionRegistry(path)
+    await _commit(
+        registry,
+        _payload(_user("one")),
+        conversation_key="fp-one",
+        reply_message=_assistant("first"),
+    )
+    await _commit(registry, _payload(_user("two")), conversation_key="fp-two")
+    await registry.flush()
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert set(data["sessions"]["deepseek"]) == {"fp-one", "fp-two"}
+
+
+async def test_flush_propagates_a_store_write_error(tmp_path, monkeypatch):
+    def failing_write(self: ChatSessionRegistry, payload: dict) -> None:
+        raise ChatSessionError("disk full")
+
+    monkeypatch.setattr(ChatSessionRegistry, "_write_payload", failing_write)
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    await _commit(registry, _payload(_user("one")))
+
+    with pytest.raises(ChatSessionError, match="disk full"):
+        await registry.flush()
 
 
 async def test_lease_serializes_and_times_out(tmp_path):
@@ -757,26 +876,54 @@ async def test_lease_serializes_and_times_out(tmp_path):
     assert stats["active_leases"] == 1
     assert stats["locks"] == 1
 
-    await lease.release()
-    await lease.release()
+    lease.release()
+    lease.release()
     stats = await registry.stats()
     assert lease.released is True
     assert stats["active_leases"] == 0
     assert stats["locks"] == 0
 
     second = await registry.acquire("deepseek", "fp-key", timeout=0.05)
-    await second.release()
+    second.release()
 
 
 async def test_unique_lease_churn_does_not_grow_locks(tmp_path):
     registry = _registry(tmp_path)
     for index in range(1_000):
         lease = await registry.acquire("deepseek", f"fp-{index}")
-        await lease.release()
+        lease.release()
 
     stats = await registry.stats()
     assert stats["active_leases"] == 0
     assert stats["locks"] == 0
+
+
+async def test_synchronous_lease_release_survives_task_cancellation(tmp_path):
+    registry = _registry(tmp_path)
+    started = asyncio.Event()
+
+    async def worker() -> None:
+        lease = await registry.acquire("deepseek", "fp-key")
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            # A synchronous release still runs in a cancelled task. An awaited
+            # release would raise CancelledError immediately and leak the lease.
+            lease.release()
+
+    task = asyncio.create_task(worker())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    stats = await registry.stats()
+    assert stats["active_leases"] == 0
+    assert stats["locks"] == 0
+
+    again = await registry.acquire("deepseek", "fp-key", timeout=0.05)
+    again.release()
 
 
 async def test_concurrent_acquire_for_one_key_serialises(tmp_path):
@@ -787,9 +934,9 @@ async def test_concurrent_acquire_for_one_key_serialises(tmp_path):
     assert waiter.done() is False
     assert (await registry.stats())["locks"] == 1
 
-    await first.release()
+    first.release()
     second = await waiter
-    await second.release()
+    second.release()
     assert (await registry.stats())["locks"] == 0
 
 
@@ -802,7 +949,7 @@ async def test_cancelled_waiter_releases_its_lock_reference(tmp_path):
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
-    await lease.release()
+    lease.release()
 
     stats = await registry.stats()
     assert stats["active_leases"] == 0
@@ -832,7 +979,7 @@ async def test_max_entries_evicts_oldest_but_not_active(tmp_path):
         )
     ).reuse is True
     assert (await _plan(registry, _payload(_user("two")), conversation_key="fp-2")).reuse is False
-    await lease.release()
+    lease.release()
 
 
 async def test_reset_provider_drops_only_that_provider(tmp_path):
@@ -863,7 +1010,7 @@ async def test_reset_provider_keeps_active_lock_until_release(tmp_path):
     lease = await registry.acquire("deepseek", "fp-conversation")
 
     assert await registry.reset_provider("deepseek") == 1
-    await lease.release()
+    lease.release()
 
     stats = await registry.stats()
     assert stats["entries"] == 0
@@ -954,5 +1101,5 @@ async def test_load_does_not_evict_active_records(tmp_path):
     assert keys == {"fp-0", "fp-2"}
     assert snapshot["locks"] == 1
 
-    await lease.release()
+    lease.release()
     assert (await registry.stats())["locks"] == 0

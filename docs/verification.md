@@ -100,8 +100,9 @@ POST /v1/chat/completions
   `failed`, и новые запросы получают `503` до истечения TTL.
 - `FP_VERIFICATION_FALLBACK_ON_TIMEOUT=true` позволяет продолжить alias
   fallback после hold-timeout. Сессия остаётся `pending`, но клиент уже получил
-  ответ от другого провайдера. Перед следующим target global semaphore берётся
-  заново; provider slot предыдущего target уже освобождён.
+  ответ от другого провайдера. Для следующего target global semaphore берётся
+  заново (после его conversation lease при sticky chat); provider slot
+  предыдущего target уже освобождён.
 - Non-parkable сигналы (`waf_ip`, `env_config`, `wait`, `none`) не создают
   HITL-сессию. Если в alias есть следующий target, шлюз записывает реальный
   upstream-статус в `runtime.record_failure` и `metrics.record_error` (для `429`

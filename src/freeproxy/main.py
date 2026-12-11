@@ -231,6 +231,15 @@ def create_app(
             # Loading never writes the store: an instance without any
             # chat_reuse provider leaves no chat_sessions.json behind.
             await registry.load()
+            if any(provider.chat_reuse for provider in proxy_config.providers):
+                # The JSON store and its salt are read once and rewritten by
+                # one process. Multiple workers would clobber each other's
+                # records (and the salt), so sticky chat only supports a
+                # single gateway worker.
+                logger.warning(
+                    "sticky chat store is process-local; run a single gateway worker "
+                    "(do not use uvicorn --workers > 1)"
+                )
             if pool is not None:
                 await pool.start()
             app.state.egress_pool = pool

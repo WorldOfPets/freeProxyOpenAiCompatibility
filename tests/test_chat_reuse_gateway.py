@@ -18,7 +18,7 @@ from freeproxy.chat_sessions import ChatSessionRegistry, derive_conversation_key
 from freeproxy.config import ProviderConfig, ProxyConfig
 from freeproxy.services.proxy import ProxyService, ProxyStreamingResponse
 
-from .conftest import gateway, make_provider, make_settings
+from .conftest import gateway, make_config, make_provider, make_settings
 
 CLIENT_KEY = "test-key-0123456789abcdef"
 CLIENT_ID = hashlib.sha256(CLIENT_KEY.encode("utf-8")).hexdigest()[:16]
@@ -254,11 +254,14 @@ async def test_busy_conversation_returns_chat_busy(tmp_path, monkeypatch, auth_h
             headers=auth_headers,
         )
 
-    await lease.release()
+    lease.release()
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "chat_busy"
+    # Only the remaining wait is advertised: with a 0.05 s lock timeout the
+    # request has already exhausted it, so Retry-After is the 1 s floor rather
+    # than the full timeout rounded down.
     retry_after = int(response.headers["Retry-After"])
-    assert 1 <= retry_after <= 30
+    assert retry_after == 1
     assert seen == []
     assert (await registry.stats())["active_leases"] == 0
 
@@ -288,7 +291,7 @@ async def test_chat_busy_is_not_recorded_as_provider_failure(tmp_path, monkeypat
         )
         breaker = app.state.runtimes["deepseek"].breaker.status()
 
-    await lease.release()
+    lease.release()
     assert response.status_code == 429
     assert breaker["consecutive_failures"] == 0
     assert breaker["open"] is False
@@ -328,7 +331,7 @@ async def test_busy_conversation_falls_back_to_next_target(tmp_path, monkeypatch
             )
             glm_breaker = app.state.runtimes["glm"].breaker.status()
     finally:
-        await lease.release()
+        lease.release()
 
     assert response.status_code == 200
     assert response.headers["X-FreeProxy-Provider"] == "deepseek"
@@ -389,6 +392,192 @@ async def test_retry_attempts_keep_chat_lease_held(tmp_path, monkeypatch, auth_h
     assert response.json()["choices"][0]["message"]["content"] == "after retry"
     assert len(seen) == 2
     assert (await registry.stats())["active_leases"] == 0
+
+
+@pytest.mark.asyncio
+async def test_global_permit_not_held_while_waiting_for_chat_lease(
+    tmp_path, monkeypatch, auth_headers
+):
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    calls = 0
+    native_app = FastAPI()
+
+    @native_app.post("/v1/chat/completions")
+    async def chat(request: Request) -> Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+
+            async def chunks():
+                started.set()
+                yield b'data: {"choices":[{"index":0,"delta":{"content":"first"}}]}\n\n'
+                await gate.wait()
+                yield b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            return StreamingResponse(chunks(), media_type="text/event-stream")
+        return JSONResponse(content=_completion_body(f"call-{calls}"))
+
+    _install_native(monkeypatch, "deepseek", native_app)
+    settings = make_settings(
+        chat_sessions_file=tmp_path / "chat_sessions.json",
+        chat_lock_timeout_seconds=5,
+        client_max_concurrency=4,
+        global_max_concurrency=2,
+        global_queue_timeout_seconds=0.2,
+    )
+    async with gateway(
+        settings,
+        _config(_deepseek()),
+        _unused_handler,
+        chat_sessions=registry,
+    ) as (app, client):
+        first = asyncio.create_task(
+            client.post(
+                "/v1/chat/completions",
+                json=_chat_payload(stream=True),
+                headers=auth_headers,
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        proxy = app.state.proxy
+        assert proxy._global_active == 1
+
+        # The same conversation: this duplicate must wait for the lease without
+        # occupying the second global permit.
+        second = asyncio.create_task(
+            client.post(
+                "/v1/chat/completions",
+                json=_chat_payload(),
+                headers=auth_headers,
+            )
+        )
+        lock_key = ("deepseek", _conversation_key(_chat_payload()))
+        for _ in range(200):
+            entry = registry._locks.get(lock_key)  # noqa: SLF001 - waiting state
+            if entry is not None and entry.users >= 2:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("the duplicate request never reached the conversation lease")
+        assert second.done() is False
+        assert proxy._global_active == 1
+
+        # A different conversation still has a global permit available.
+        third = await asyncio.wait_for(
+            client.post(
+                "/v1/chat/completions",
+                json=_chat_payload(text="a different conversation entirely"),
+                headers=auth_headers,
+            ),
+            timeout=3,
+        )
+        assert third.status_code == 200
+
+        gate.set()
+        first_response = await asyncio.wait_for(first, timeout=5)
+        second_response = await asyncio.wait_for(second, timeout=5)
+
+    assert first_response.status_code == 200
+    assert second_response.status_code == 200
+    assert (await registry.stats())["active_leases"] == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_busy_is_not_counted_in_attempts_header(tmp_path, monkeypatch, auth_headers):
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    payload = _chat_payload()
+    lease = await registry.acquire("glm", _conversation_key(payload))
+    seen_deepseek: list[dict[str, str]] = []
+    _install_native(monkeypatch, "glm", _fake_native_app([], sse=SSE_BODY))
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(
+            seen_deepseek,
+            status_code=429,
+            body={
+                "error": {
+                    "message": "too many requests",
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_error",
+                }
+            },
+        ),
+    )
+
+    settings = make_settings(
+        chat_sessions_file=tmp_path / "chat_sessions.json",
+        chat_lock_timeout_seconds=0.05,
+    )
+    try:
+        async with gateway(
+            settings,
+            _config(_glm(), _deepseek()),
+            _unused_handler,
+            chat_sessions=registry,
+        ) as (_app, client):
+            response = await client.post(
+                "/v1/chat/completions",
+                json=payload,
+                headers=auth_headers,
+            )
+    finally:
+        lease.release()
+
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "rate_limit_exceeded"
+    # glm was skipped as chat_busy and never contacted: only the real deepseek
+    # attempt is counted.
+    assert seen_deepseek
+    assert response.headers["X-FreeProxy-Attempts"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_admin_provider_reset_drops_only_that_provider_chat_sessions(tmp_path):
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    payload = _chat_payload()
+    await registry.commit(
+        provider_id="glm",
+        conversation_key="fp-glm",
+        payload=payload,
+        model="glm-4.7",
+        auth_epoch="epoch-1",
+        chat_id="chat-glm",
+        parent_message_id="msg-glm",
+        reply_message={"role": "assistant", "content": "glm answer"},
+    )
+    await registry.commit(
+        provider_id="deepseek",
+        conversation_key="fp-deepseek",
+        payload=payload,
+        model="deepseek-chat",
+        auth_epoch="epoch-1",
+        chat_id="chat-deepseek",
+        parent_message_id="msg-deepseek",
+        reply_message={"role": "assistant", "content": "deepseek answer"},
+    )
+    settings = make_settings(chat_sessions_file=tmp_path / "chat_sessions.json")
+
+    async with gateway(
+        settings,
+        make_config(),
+        _unused_handler,
+        chat_sessions=registry,
+    ) as (_app, client):
+        response = await client.post(
+            "/admin/providers/glm/reset",
+            headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["reset"] == ["breaker", "rpm", "daily", "chat_sessions"]
+    assert body["chat_sessions_removed"] == 1
+    snapshot = await registry.snapshot()
+    assert {entry["provider_id"] for entry in snapshot["entries_detail"]} == {"deepseek"}
 
 
 @pytest.mark.asyncio
@@ -488,7 +677,7 @@ async def test_streaming_cleanup_releases_chat_lease_after_cancelled_close():
         nonlocal released_global
         released_global = True
 
-    async def release_chat() -> None:
+    def release_chat() -> None:
         nonlocal released_chat
         released_chat = True
 

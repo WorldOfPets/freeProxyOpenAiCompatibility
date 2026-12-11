@@ -182,7 +182,9 @@ X-FreeProxy-Provider: qwen
   людей. Для них `X-FreeProxy-Chat-Key` не отправляется;
 - клиент обязан вернуть assistant-ответ предыдущего хода. Шлюз сверяет
   salted `reply_hash`; без echo или при несовпадении начинает новый чат с полным
-  prompt. Это защита от смешивания диалогов с одинаковым первым сообщением.
+  prompt. Это проверка целостности диалога, а не секретности: salt хранится в
+  том же файле, а hash не скрывает prompt или ответ. Защита нужна от
+  смешивания диалогов с одинаковым первым сообщением.
 
 Один диалог сериализуется lease на весь target, включая retry и streaming. Если
 диалог занят и в алиасе есть следующий target, запрос уходит на него; если
@@ -196,9 +198,11 @@ Sticky chat не изолирует тенантов: один API key — од�
 уникальный `X-Agent-Session` на агента и диалог; fallback по первому сообщению —
 удобство, не изоляция. `chat_sessions.json` — общий LRU на процесс, уникальные
 сессии одного клиента могут вытеснить записи других; старые upstream-чаты при
-eviction/replace/reset не удаляются. Для изоляции используйте отдельный API key
-на агента или loopback/single-user; `freeproxy-auth clear` store не удаляет
-(`secrets/`, `0600`, вручную).
+eviction/replace/reset не удаляются. Salt хранится в том же файле, поэтому
+salted-хэши не дают секретности и не скрывают prompt; fallback-ключ — хэш
+первого user-сообщения. Защищайте store как чувствительный файл (`secrets/`,
+`0600`); для изоляции используйте отдельный API key на агента или
+loopback/single-user. `freeproxy-auth clear` store не удаляет (только вручную).
 
 У DeepSeek, Qwen и GLM флаг меняет жизненный цикл upstream-чата: первый ход
 создаёт chat и отправляет полный prompt, следующий — продолжает его
@@ -446,7 +450,7 @@ Endpoint требует UI-сессию и CSRF-заголовок: в режи�
 | `POST` | `/admin/verifications/{id}/complete` | подтвердить завершение и разбудить waiters |
 | `POST` | `/admin/verifications/{id}/cancel` | отменить сессию |
 | `POST` | `/admin/auth/export` | повторный экспорт native-файлов |
-| `POST` | `/admin/providers/{id}/reset` | сброс breaker/RPM/суточной квоты провайдера |
+| `POST` | `/admin/providers/{id}/reset` | сброс breaker/RPM/суточной квоты провайдера и его записей sticky-chat |
 | `POST` | `/admin/limits/reset` | сброс клиентских лимитов |
 
 `GET /admin/status` и `GET /admin/providers` содержат `egress_proxy`:

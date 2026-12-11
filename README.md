@@ -45,7 +45,8 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
   upstream-чат на диалог, lease на весь ход (включая streaming) и
   `429 chat_busy` при конфликте; клиент обязан вернуть assistant-ответ
   предыдущего хода. По умолчанию выключен, перед включением нужен реальный
-  probe: [docs/providers/sticky-chat.md](docs/providers/sticky-chat.md).
+  probe: [docs/providers/sticky-chat.md](docs/providers/sticky-chat.md). Сброс
+  провайдера в `/admin` или UI удаляет и его локальные sticky-chat записи.
 - Единый `GET /v1/models` с пространствами имён `glm/...`, `qwen/...`,
   `deepseek/...`, `giga/...`, `yandex/...`, `arena/...`.
 - Алиасы `auto`, `fast`, `coding`, `reasoning`, `vision` с fallback между
