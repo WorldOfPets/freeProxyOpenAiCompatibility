@@ -461,6 +461,9 @@ async def test_load_without_file_writes_nothing(tmp_path):
 
 def test_registry_expands_home_in_path(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    if os.name == "nt":
+        # Windows' Path.expanduser() reads USERPROFILE, not HOME.
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
     registry = ChatSessionRegistry("~/chat_sessions.json")
     assert registry.path == tmp_path / "chat_sessions.json"
 

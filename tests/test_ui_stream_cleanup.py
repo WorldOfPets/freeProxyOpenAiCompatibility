@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -17,10 +18,11 @@ from typing import Any
 import httpx
 import pytest
 
+import freeproxy.ui.stream as stream_module
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig
 from freeproxy.native.pow import PowSolver
-from freeproxy.ui.stream import UITestChatStream
+from freeproxy.ui.stream import UITestChatResponse, UITestChatStream
 
 from .conftest import gateway, make_provider, make_settings
 
@@ -542,3 +544,161 @@ async def test_ui_stream_reports_empty_when_done_has_no_payload_then_fails() -> 
     assert stream.closed is True
     assert _event_names(body) == ["meta", "error"]
     assert _parse_events(body)[-1][1]["code"] == "upstream_stream_empty"
+
+
+@pytest.mark.asyncio
+async def test_ui_test_chat_response_closes_after_done_when_client_disconnects() -> None:
+    """A client disconnect between upstream [DONE] and EOF still cleans up."""
+    inner_cleaned = asyncio.Event()
+
+    async def fake_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/event-stream")],
+                }
+            )
+            # One chunk: the UI consumes the answer and [DONE], then waits for
+            # EOF (the inner gateway's sticky commit/delete) that never comes.
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": (
+                        b'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\ndata: [DONE]\n\n'
+                    ),
+                    "more_body": True,
+                }
+            )
+            await asyncio.Event().wait()
+        finally:
+            inner_cleaned.set()
+
+    stream = UITestChatStream(
+        fake_app,
+        model="auto",
+        max_tokens=1,
+        api_key=None,
+        prompt="hi",
+    )
+    response = UITestChatResponse(stream, media_type="text/event-stream")
+    sent: list[dict[str, Any]] = []
+    delta_delivered = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        # Starlette listens for disconnects in parallel with the body stream.
+        await delta_delivered.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+        if message["type"] == "http.response.body" and b"event: delta" in message.get("body", b""):
+            delta_delivered.set()
+
+    scope = {"type": "http", "method": "POST", "path": "/ui/api/test-chat", "headers": []}
+    await asyncio.wait_for(response(scope, receive, send), timeout=2)
+
+    names = [
+        json.loads(message["body"].split(b"data: ", 1)[1])["content"]
+        for message in sent
+        if message["type"] == "http.response.body" and b"event: delta" in message["body"]
+    ]
+    assert names == ["Hel"]
+    # [DONE] arrived, but EOF never did: the client gets no done event and the
+    # disconnect must close the UI stream and the inner gateway.
+    assert not any(b"event: done" in message.get("body", b"") for message in sent)
+    assert stream.closed is True
+    await asyncio.wait_for(inner_cleaned.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_aclose_times_out_on_hanging_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stream_module, "TEST_CHAT_CLEANUP_TIMEOUT_SECONDS", 0.01)
+    started = asyncio.Event()
+
+    async def hanging_cleanup(self: UITestChatStream) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    async def fake_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        raise AssertionError("the fake app must never be called")  # pragma: no cover
+
+    monkeypatch.setattr(UITestChatStream, "_close_resources", hanging_cleanup)
+    stream = UITestChatStream(
+        fake_app,
+        model="auto",
+        max_tokens=1,
+        api_key=None,
+        prompt="hi",
+    )
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(stream.aclose(), timeout=2)
+
+    assert started.is_set()
+    assert stream.closed is False
+    cleanup = stream._cleanup_task  # noqa: SLF001
+    assert cleanup is not None
+    # The cleanup task must be cancelled, not left pending forever.
+    done, pending = await asyncio.wait({cleanup}, timeout=1)
+    assert cleanup in done
+    assert pending == set()
+    assert cleanup.cancelled()
+
+    # A repeated aclose must not hang waiting for the already-cancelled task;
+    # it surfaces the cancellation and drops the task reference.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(stream.aclose(), timeout=1)
+    assert stream._cleanup_task is None  # noqa: SLF001
+    current = asyncio.current_task()
+    assert not [task for task in asyncio.all_tasks() if task is not current and not task.done()]
+
+    # Close the fake-independent client so the test leaks no resources.
+    await stream._client.aclose()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_timeout_after_complete_answer_is_logged_as_completed(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(stream_module, "TEST_CHAT_TOTAL_TIMEOUT_SECONDS", 0.05)
+    caplog.set_level(logging.INFO, logger="freeproxy.ui")
+
+    async def fake_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await receive()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": (b'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\ndata: [DONE]\n\n'),
+                "more_body": True,
+            }
+        )
+        # Never reaches EOF: the total timeout fires while the UI drains.
+        await asyncio.Event().wait()
+
+    stream = UITestChatStream(
+        fake_app,
+        model="auto",
+        max_tokens=1,
+        api_key=None,
+        prompt="hi",
+    )
+    body = b"".join([chunk async for chunk in stream]).decode()
+
+    assert stream.closed is True
+    assert _event_names(body) == ["meta", "delta", "done"]
+    records = [record for record in caplog.records if record.name == "freeproxy.ui"]
+    statuses = [getattr(record, "status", None) for record in records]
+    # A timeout after a complete answer is a cleanup failure, not a failed
+    # request: it must not show up as status="failed" in alerts.
+    assert "completed" in statuses
+    assert "failed" not in statuses

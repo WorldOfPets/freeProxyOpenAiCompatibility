@@ -126,6 +126,9 @@
     if (!response.ok) {
       const code = payload?.error?.code || "request_failed";
       if (response.status === 401 && code === "session_required") {
+        // The session expired: drop this tab's Playground snapshot before it
+        // redirects to the login form (the storage is per tab).
+        clearPlaygroundStorage();
         window.location.assign("/ui/login");
       }
       throw new Error(payload?.error?.message || `HTTP ${response.status}`);
@@ -1311,7 +1314,12 @@
     }
 
     function saveState() {
-      writeStorage(storageKeys.messages, JSON.stringify(messages));
+      // Keep the previous valid snapshot when the current history is invalid
+      // or over the transport limits: a reload then restores the last good
+      // conversation instead of dropping the whole transcript.
+      if (normalizeHistory(messages) !== null) {
+        writeStorage(storageKeys.messages, JSON.stringify(messages));
+      }
       if (conversationId) {
         writeStorage(storageKeys.conversation, conversationId);
       }
@@ -1568,8 +1576,9 @@
       setHidden(finishBadge, false);
       setChatState("ok", `готово · ${reason}`);
       syncPlaceholder();
-      // Persist even an oversized turn; the warning explains why the next
-      // request would be rejected instead of silently dropping history later.
+      // saveState() keeps the last valid snapshot when this turn overflowed
+      // the transport limits; the warning below explains why the next request
+      // would be rejected instead of silently dropping history on reload.
       saveState();
       const totalChars = messages.reduce(
         (total, message) => total + message.content.length,
@@ -1605,7 +1614,12 @@
       saveState();
       showError(message, statusText, statusKind);
       if (prompt) {
-        if (!prompt.value.trim()) {
+        // Never drop either the sent question or a draft typed while the
+        // stream was running: keep both, sent question first.
+        const draft = prompt.value;
+        if (draft.trim() && draft.trim() !== promptValue) {
+          prompt.value = `${promptValue}\n\n${draft}`;
+        } else {
           prompt.value = promptValue;
         }
         setText(promptCount, formatNumber(prompt.value.length));
@@ -1640,15 +1654,27 @@
       }
     }
 
+    function confirmNewConversation() {
+      // Ask before clearing anything the user would lose: the transcript, an
+      // unsent draft, or both. Returning true is a no-op when nothing exists.
+      const hasHistory = messages.length > 0;
+      const hasDraft = Boolean(prompt && prompt.value.trim());
+      if (!hasHistory && !hasDraft) {
+        return true;
+      }
+      const target = hasHistory
+        ? hasDraft
+          ? "История диалога и черновик будут очищены."
+          : "Текущая история будет очищена."
+        : "Черновик будет очищен.";
+      return window.confirm(`Начать новый диалог? ${target}`);
+    }
+
     function startNewConversation(options = {}) {
       if (running) {
         return false;
       }
-      if (
-        options.confirm !== false &&
-        messages.length &&
-        !window.confirm("Начать новый диалог? Текущая история будет очищена.")
-      ) {
+      if (options.confirm !== false && !confirmNewConversation()) {
         return false;
       }
       messages = [];
@@ -1749,7 +1775,7 @@
       }
       const nextModel = model.value;
       if (messages.length) {
-        if (!window.confirm("Начать новый диалог? Текущая история будет очищена.")) {
+        if (!confirmNewConversation()) {
           model.value = previousModel;
           return;
         }

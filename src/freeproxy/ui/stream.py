@@ -28,6 +28,10 @@ TEST_CHAT_CONNECT_TIMEOUT_SECONDS = 5.0
 TEST_CHAT_READ_TIMEOUT_SECONDS = 120.0
 TEST_CHAT_ERROR_BODY_LIMIT = 64_000
 TEST_CHAT_MAX_TOKENS_CAP = 1024
+# Closing the upstream response and the inner client is bounded: a wedged
+# httpx/browser cleanup must not keep a client response (and its task) alive
+# forever. The cleanup task is cancelled once this budget is spent.
+TEST_CHAT_CLEANUP_TIMEOUT_SECONDS = 10.0
 _CODE_RE = re.compile(r"[a-z0-9_]{1,64}")
 _SSE_HEADERS = {
     "Cache-Control": "no-store",
@@ -214,6 +218,39 @@ class UITestChatStream:
                 }
             return None
 
+        def failure_terminal(
+            *,
+            log_message: str,
+            fallback: dict[str, str],
+        ) -> tuple[str, dict[str, Any]]:
+            """Terminal event for an exception raised while streaming.
+
+            Calls :func:`decided_terminal` so an exception during the
+            post-``[DONE]`` drain never flips an already decided outcome. A
+            failure after a complete answer is logged as ``completed`` (info)
+            because the client already received it; a real failure stays
+            ``failed`` (warning) so alerts still fire.
+            """
+            decided = decided_terminal()
+            if decided is None:
+                logger.warning(
+                    log_message,
+                    extra={"event": "ui.test_chat.error", "status": "failed"},
+                )
+                return "error", fallback
+            event, payload = decided
+            if event == "done":
+                logger.info(
+                    log_message,
+                    extra={"event": "ui.test_chat.error", "status": "completed"},
+                )
+            else:
+                logger.warning(
+                    log_message,
+                    extra={"event": "ui.test_chat.error", "status": "failed"},
+                )
+            return event, payload
+
         try:
             try:
                 async with asyncio.timeout(TEST_CHAT_TOTAL_TIMEOUT_SECONDS):
@@ -338,85 +375,49 @@ class UITestChatStream:
                 terminal = True
                 yield sse_event("done", {"finish_reason": finish_reason or "stop"})
             except TimeoutError:
-                decided = decided_terminal()
-                if decided is not None:
-                    logger.warning(
-                        "ui test-chat stream timed out after a decided outcome",
-                        extra={"event": "ui.test_chat.error", "status": "failed"},
-                    )
-                    if not terminal:
-                        terminal = True
-                        yield sse_event(*decided)
-                    return
-                if not terminal:
-                    terminal = True
-                    yield sse_event(
-                        "error",
-                        {
-                            "message": "Превышено время ожидания ответа провайдера.",
-                            "code": "upstream_timeout",
-                        },
-                    )
-            except httpx.TimeoutException:
-                decided = decided_terminal()
-                if decided is not None:
-                    logger.warning(
-                        "ui test-chat stream timed out after a decided outcome",
-                        extra={"event": "ui.test_chat.error", "status": "failed"},
-                    )
-                    if not terminal:
-                        terminal = True
-                        yield sse_event(*decided)
-                    return
-                if not terminal:
-                    terminal = True
-                    yield sse_event(
-                        "error",
-                        {
-                            "message": "Превышено время ожидания ответа провайдера.",
-                            "code": "upstream_timeout",
-                        },
-                    )
-            except httpx.HTTPError:
-                decided = decided_terminal()
-                if decided is not None:
-                    logger.warning(
-                        "ui test-chat stream failed after a decided outcome",
-                        extra={"event": "ui.test_chat.error", "status": "failed"},
-                    )
-                    if not terminal:
-                        terminal = True
-                        yield sse_event(*decided)
-                    return
-                if not terminal:
-                    terminal = True
-                    yield sse_event(
-                        "error",
-                        {
-                            "message": "Не удалось получить ответ от шлюза.",
-                            "code": "upstream_unavailable",
-                        },
-                    )
-            except Exception:  # noqa: BLE001 - a streaming endpoint must terminate cleanly
-                logger.warning(
-                    "ui test-chat stream failed",
-                    extra={"event": "ui.test_chat.error", "status": "failed"},
+                event, payload = failure_terminal(
+                    log_message="ui test-chat stream timed out",
+                    fallback={
+                        "message": "Превышено время ожидания ответа провайдера.",
+                        "code": "upstream_timeout",
+                    },
                 )
-                decided = decided_terminal()
-                if decided is not None:
-                    if not terminal:
-                        terminal = True
-                        yield sse_event(*decided)
-                    return
                 if not terminal:
                     terminal = True
-                    yield sse_event(
-                        "error",
-                        {
-                            "message": "Внутренняя ошибка тестового запроса.",
-                            "code": "ui_stream_error",
-                        },
-                    )
+                    yield sse_event(event, payload)
+            except httpx.TimeoutException:
+                event, payload = failure_terminal(
+                    log_message="ui test-chat stream timed out",
+                    fallback={
+                        "message": "Превышено время ожидания ответа провайдера.",
+                        "code": "upstream_timeout",
+                    },
+                )
+                if not terminal:
+                    terminal = True
+                    yield sse_event(event, payload)
+            except httpx.HTTPError:
+                event, payload = failure_terminal(
+                    log_message="ui test-chat stream failed",
+                    fallback={
+                        "message": "Не удалось получить ответ от шлюза.",
+                        "code": "upstream_unavailable",
+                    },
+                )
+                if not terminal:
+                    terminal = True
+                    yield sse_event(event, payload)
+            except Exception:  # noqa: BLE001 - a streaming endpoint must terminate cleanly
+                event, payload = failure_terminal(
+                    log_message="ui test-chat stream failed",
+                    fallback={
+                        "message": "Внутренняя ошибка тестового запроса.",
+                        "code": "ui_stream_error",
+                    },
+                )
+                if not terminal:
+                    terminal = True
+                    yield sse_event(event, payload)
         finally:
             self._task = None
             await self.aclose()
@@ -434,18 +435,39 @@ class UITestChatStream:
             cleanup = asyncio.create_task(self._close_resources(), name="ui-test-chat-cleanup")
             self._cleanup_task = cleanup
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + TEST_CHAT_CLEANUP_TIMEOUT_SECONDS
         cancelled = False
         while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                cleanup.cancel()
+                logger.warning(
+                    "ui test-chat cleanup timed out",
+                    extra={"event": "ui.test_chat.error", "status": "failed"},
+                )
+                # Let the cancellation reach the cleanup task before returning.
+                await asyncio.sleep(0)
+                raise TimeoutError("ui test-chat cleanup timed out")
             try:
                 # Run cleanup in its own task so a cancellation of the response
-                # task cannot interrupt it between upstream and client close.
-                await asyncio.shield(cleanup)
+                # task cannot interrupt it between upstream and client close;
+                # the shield still keeps it bounded by the shared deadline.
+                await asyncio.wait_for(asyncio.shield(cleanup), timeout=remaining)
                 break
             except asyncio.CancelledError:
                 cancelled = True
                 if cleanup.done():
                     break
                 continue
+            except TimeoutError:
+                cleanup.cancel()
+                logger.warning(
+                    "ui test-chat cleanup timed out",
+                    extra={"event": "ui.test_chat.error", "status": "failed"},
+                )
+                await asyncio.sleep(0)
+                raise TimeoutError("ui test-chat cleanup timed out") from None
 
         try:
             cleanup.result()
@@ -508,6 +530,7 @@ def _chat_reused(response: httpx.Response) -> bool | None:
 
 
 __all__ = [
+    "TEST_CHAT_CLEANUP_TIMEOUT_SECONDS",
     "TEST_CHAT_MAX_TOKENS_CAP",
     "TEST_CHAT_TOTAL_TIMEOUT_SECONDS",
     "UITestChatResponse",

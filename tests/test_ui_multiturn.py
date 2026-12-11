@@ -484,6 +484,65 @@ async def test_test_chat_accepts_empty_assistant_and_maximal_history() -> None:
     assert response.headers["content-type"].startswith("text/event-stream")
 
 
+# 7 x 30 000 CJK symbols: 210 000 characters (under the 256 000 char budget)
+# but 630 000 UTF-8 bytes, i.e. over the default 512 KiB control body limit.
+CJK_HISTORY = [
+    {
+        "role": "user" if index % 2 == 0 else "assistant",
+        "content": "汉" * 30_000,
+    }
+    for index in range(7)
+]
+
+
+@pytest.mark.asyncio
+async def test_test_chat_accepts_cjk_history_above_control_body_limit() -> None:
+    seen: dict[str, Any] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"ok": True})
+        seen.update(json.loads(request.content))
+        return sse_response()
+
+    body = json.dumps({"model": "auto", "messages": CJK_HISTORY}, ensure_ascii=False).encode(
+        "utf-8"
+    )
+    assert 512 * 1024 < len(body) < 4 * 1024 * 1024
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        csrf = await _csrf(client)
+        response = await client.post(
+            "/ui/api/test-chat",
+            content=body,
+            headers={"X-CSRF-Token": csrf, "Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 200, response.text
+    assert seen["messages"] == CJK_HISTORY
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+
+@pytest.mark.asyncio
+async def test_test_chat_still_rejects_a_body_over_the_route_limit() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    # The route-specific 4 MiB budget has a hard ceiling (and is capped by
+    # FP_MAX_BODY_BYTES): a really huge body keeps returning 413.
+    settings = make_settings(admin_api_key="", max_body_bytes=8_000_000)
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        csrf = await _csrf(client)
+        response = await client.post(
+            "/ui/api/test-chat",
+            content=b"x" * (4 * 1024 * 1024 + 1),
+            headers={"X-CSRF-Token": csrf, "Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "payload_too_large"
+
+
 @pytest.mark.asyncio
 async def test_ui_stream_requires_prompt_or_messages() -> None:
     async def fake_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -594,7 +653,7 @@ def test_playground_script_clears_storage_on_login_logout_and_expiry() -> None:
     assert "clearPlaygroundStorage();" in api_block
 
 
-def test_playground_script_covers_placeholder_draft_restore_and_limits() -> None:
+def test_playground_script_contains_rollback_and_storage_hooks() -> None:
     script = _ui_static("app.js")
 
     submit = script[
@@ -613,10 +672,19 @@ def test_playground_script_covers_placeholder_draft_restore_and_limits() -> None
     rollback = script[
         script.index("function rollbackTurn(") : script.index("function requestedMaxTokens(")
     ]
-    assert "const draft = prompt.value" in rollback
+    # A draft typed during the stream is kept after the sent question instead
+    # of being dropped or overwriting it.
+    assert "const draft = prompt.value;" in rollback
     assert "draft.trim() && draft.trim() !== promptValue" in rollback
     assert "prompt.value = `${promptValue}\\n\\n${draft}`;" in rollback
     assert "prompt.value = promptValue;" in rollback
+    assert "setText(promptCount, formatNumber(prompt.value.length));" in rollback
+    assert "prompt.focus();" in rollback
+
+    save = script[script.index("function saveState()") : script.index("function restoreState()")]
+    # An invalid or oversized history never overwrites the previous snapshot.
+    assert "if (normalizeHistory(messages) !== null)" in save
+    assert "writeStorage(storageKeys.messages, JSON.stringify(messages));" in save
 
     restore = script[
         script.index("function restoreState()") : script.index("function setChatState(")
@@ -635,6 +703,27 @@ def test_playground_script_covers_placeholder_draft_restore_and_limits() -> None
     assert "totalChars >= maxTotalChars" in finalize
     assert "showError(" in finalize
     assert "транспортного лимита" in finalize
+
+
+def test_playground_script_asks_before_clearing_history_or_draft() -> None:
+    script = _ui_static("app.js")
+
+    helper = script[
+        script.index("function confirmNewConversation()") : script.index(
+            "function startNewConversation("
+        )
+    ]
+    assert "const hasHistory = messages.length > 0;" in helper
+    assert "const hasDraft = Boolean(prompt && prompt.value.trim());" in helper
+    assert "История диалога и черновик будут очищены." in helper
+    assert "Текущая история будет очищена." in helper
+    assert "Черновик будет очищен." in helper
+    start = script[
+        script.index("function startNewConversation(") : script.index("function handleEvent(")
+    ]
+    # An already-confirmed caller (model switch) passes confirm: false.
+    assert "options.confirm !== false && !confirmNewConversation()" in start
+    assert "startNewConversation({ confirm: false })" in script
 
 
 def test_playground_css_contains_transcript_bubble_styles() -> None:
