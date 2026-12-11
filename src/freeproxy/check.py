@@ -243,6 +243,8 @@ def run_checks(
     *,
     model: str = DEFAULT_MODEL,
     include_chat: bool = True,
+    chat_skip_reason: str | None = None,
+    skip_chat_when_unready: bool = False,
     timeout: float = PROBE_TIMEOUT_SECONDS,
     chat_timeout: float = CHAT_TIMEOUT_SECONDS,
     transport: httpx.BaseTransport | None = None,
@@ -254,19 +256,30 @@ def run_checks(
         transport=transport,
     )
     try:
-        checks = [
-            check_health(client, base_url),
-            check_readyz(client, base_url),
-            check_models(client, base_url, api_key),
-        ]
+        health = check_health(client, base_url)
+        readyz = check_readyz(client, base_url)
+        models = check_models(client, base_url, api_key)
+        checks = [health, readyz, models]
         if include_chat:
-            checks.append(check_chat(client, base_url, api_key, model, chat_timeout))
+            if skip_chat_when_unready and not readyz.ok:
+                reason = chat_skip_reason or "readyz is not ready"
+                checks.append(
+                    CheckResult(
+                        "chat",
+                        True,
+                        f"skipped ({reason}); would use model={model}",
+                        skipped=True,
+                    )
+                )
+            else:
+                checks.append(check_chat(client, base_url, api_key, model, chat_timeout))
         else:
+            reason = chat_skip_reason or "--no-chat"
             checks.append(
                 CheckResult(
                     "chat",
                     True,
-                    f"skipped (--no-chat); would use model={model}",
+                    f"skipped ({reason}); would use model={model}",
                     skipped=True,
                 )
             )
