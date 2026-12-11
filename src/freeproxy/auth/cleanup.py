@@ -387,10 +387,6 @@ def plan(
     ca_bundle = (
         _resolve_ca_bundle(env_path, env_values, file_values) if wants_giga and include_ca else None
     )
-    if wants_giga:
-        notes.append(
-            "FP_GLM_TOKENS_DB is a separately harvested pool and is not removed by this command"
-        )
     return CleanupPlan(
         provider=provider,
         providers=selected,

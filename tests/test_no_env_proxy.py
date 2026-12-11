@@ -9,7 +9,6 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,9 +111,6 @@ def test_browser_launches_disable_env_proxy(relative: str, function: str) -> Non
     [
         "src/freeproxy/native/deepseek.py",
         "src/freeproxy/native/glm.py",
-        "src/freeproxy/native/glm_captcha/solver.py",
-        "src/freeproxy/native/glm_captcha/device_token_gen.py",
-        "src/freeproxy/native/glm_captcha/captcha_param_gen.py",
         "src/freeproxy/auth/capture.py",
         "scripts/check_upstreams.py",
         "scripts/smoke.py",
@@ -140,51 +136,3 @@ def test_short_form_helpers_are_detected() -> None:
     tree = ast.parse("httpx.Client(trust_env=False)")
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
     assert calls and not any(_is_httpx_verb_call(call) for call in calls)
-
-
-def test_fetch_device_config_builds_a_client_without_env_proxy(monkeypatch) -> None:
-    from freeproxy.native.glm_captcha import device_token_gen
-
-    captured: dict[str, object] = {}
-    closed: list[bool] = []
-
-    def fake_client(*, timeout: int, trust_env: bool):
-        captured["timeout"] = timeout
-        captured["trust_env"] = trust_env
-
-        class _Client:
-            def post(self, url, *, headers=None, content=None):
-                request = httpx.Request("POST", url, headers=headers, content=content)
-                return httpx.Response(
-                    200, request=request, json={"Success": True, "CertifyId": "cid"}
-                )
-
-            def close(self) -> None:
-                closed.append(True)
-
-        return _Client()
-
-    monkeypatch.setattr(device_token_gen.httpx, "Client", fake_client)
-
-    result = device_token_gen.fetch_device_config("access", "secret")
-
-    assert result["CertifyId"] == "cid"
-    assert captured["trust_env"] is False
-    assert closed == [True]
-
-
-def test_fetch_device_config_leaves_caller_owned_client_open() -> None:
-    from freeproxy.native.glm_captcha import device_token_gen
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, request=request, json={"Success": True, "CertifyId": "cid"})
-
-    client = httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
-    try:
-        result = device_token_gen.fetch_device_config("access", "secret", client=client)
-        closed_by_helper = client.is_closed
-    finally:
-        client.close()
-
-    assert result["CertifyId"] == "cid"
-    assert closed_by_helper is False

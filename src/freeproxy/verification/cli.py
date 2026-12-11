@@ -68,9 +68,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = JsonErrorArgumentParser(
         prog="freeproxy-verify",
         description=(
-            "Human-in-the-loop verification for GLM/Qwen/DeepSeek/Arena. "
-            "Lists waiting sessions or opens the saved browser profile after "
-            "your explicit confirmation. Captcha is never solved automatically."
+            "Human-in-the-loop verification for Qwen/DeepSeek/Arena. GLM "
+            "auth/captcha is non-parkable; use `freeproxy-auth login glm` only for "
+            "capturing its token. Lists waiting sessions or opens the saved browser "
+            "profile after your explicit confirmation. Captcha is never solved "
+            "automatically."
         ),
     )
     parser.add_argument("--list", action="store_true", help="List verification sessions")

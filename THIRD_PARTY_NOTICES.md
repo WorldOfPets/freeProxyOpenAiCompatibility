@@ -1,5 +1,10 @@
-The files in this directory are derived from the MIT-licensed
-GLM-Free-API project (https://github.com/izaart95-jpg/GLM-Free-API).
+# Third-party notices
+
+## GLM-Free-API
+
+The GLM HTTP signature/SSE path in `src/freeproxy/native/glm.py` is derived from
+the MIT-licensed [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API)
+project. Its legacy captcha/device-token code has been removed.
 
 MIT License
 

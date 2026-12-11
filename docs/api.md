@@ -596,12 +596,12 @@ target могут не попасть в ответ и раствориться 
 ```json
 {
   "error": {
-    "message": "Provider 'glm' requires manual verification: Aliyun captcha",
+    "message": "Provider 'qwen' requires manual verification: captcha challenge",
     "type": "verification_required",
     "code": "captcha_required",
     "param": null,
-    "provider": "glm",
-    "hint": "Run `uv run freeproxy-verify --provider glm` ...",
+    "provider": "qwen",
+    "hint": "Run `uv run freeproxy-verify --provider qwen` and complete the challenge manually in the opened browser profile.",
     "verification": {
       "id": "ver_abc123",
       "reason": "captcha",

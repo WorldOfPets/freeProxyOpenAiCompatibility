@@ -5,7 +5,7 @@ Node.js и Go в runtime не нужны.
 
 | Провайдер | Транспорт | Порт | Что требуется |
 |---|---|---:|---|
-| GLM / Z.AI | прямой HTTP + подпись + legacy Aliyun captcha (opt-in) | — | `freeproxy-auth login glm`, при risk-отказе — `tokens.sqlite` |
+| GLM / Z.AI | прямой HTTP + подпись; captcha не решается (fail-closed) | — | `freeproxy-auth login glm`, но запросы отвечают `captcha_failed`; нужен DeepSeek/Qwen |
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
@@ -117,15 +117,14 @@ uv run freeproxy-models --aliases
 
 ## GLM / Z.AI
 
-Нативный провайдер (`native/glm.py`) ходит напрямую в `chat.z.ai`: HMAC-подпись,
-device-token pool и legacy Aliyun captcha. Автоматический solver выключен по
-умолчанию: `FP_GLM_CAPTCHA_SOLVER=1` — явный операторский opt-in. Без него GLM с
-настроенным токеном при `FP_VERIFICATION_MODE != off` отвечает нативно
+Нативный провайдер (`native/glm.py`) ходит напрямую в `chat.z.ai`: HMAC-подпись
+и edit-SSE. Автоматическое решение captcha не поддерживается, и gateway не
+выдаёт `captcha_verify_param`. С настроенным токеном GLM отвечает нативно
 `503 captcha_failed`, а через шлюз тем же `503 captcha_required`
-(`error.verification.action=env_config`); `tokens.sqlite` нужен только
-legacy-пути.
+(`error.verification.action=none`); с следующим target алиаса запрос уходит в
+fallback. Для работы используйте DeepSeek/Qwen/другого провайдера.
 
-Устройство адаптера, captcha/risk-отказ, переменные solver'а и модели:
+Устройство адаптера, fail-closed и модели:
 [providers/glm.md](providers/glm.md).
 
 ## Qwen Chat
@@ -241,7 +240,8 @@ ToS запрещают автоматизированный доступ. В э�
   read-таймаут внутреннего клиента. `FP_REQUEST_CONNECT_TIMEOUT_SECONDS`
   относится к сетевым клиентам; у in-process `StreamingASGITransport` нет фазы
   connect, поэтому действует только read-таймаут.
-- `max_concurrency`: для Qwen, GLM и Arena рекомендуется `1` (браузер/captcha).
+- `max_concurrency`: для Qwen и Arena рекомендуется `1` (браузер/WAF); GLM —
+  direct HTTP и по умолчанию fail-closed.
 - `health_url` не нужен: health нативного провайдера проверяет token store
   (для `giga` — наличие `GIGA_*` креденшелов).
 - `demo`: `true` только у демо-провайдера (Pollinations); такие провайдеры не
