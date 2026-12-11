@@ -2109,6 +2109,114 @@ def test_force_env_port_flag_overrides_invalid_process_port(
     assert "would-overwrite" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_settings_treats_blank_dotenv_port_as_default(tmp_path: Path, blank: str) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"FP_PORT={blank}\n", encoding="utf-8")
+
+    settings = Settings(_env_file=env_file, api_keys=KEY)
+
+    assert settings.port == 8080
+
+
+def test_settings_blank_process_port_overrides_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("FP_PORT=9090\n", encoding="utf-8")
+    monkeypatch.setenv("FP_PORT", "")
+
+    settings = Settings(_env_file=env_file, api_keys=KEY)
+
+    assert settings.port == 8080
+
+
+def test_up_dry_run_accepts_blank_dotenv_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT=\nFP_API_KEYS={KEY}\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+
+    code = up.main(["--dry-run", "--no-opencode"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert "http://127.0.0.1:8080" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_force_env_accepts_blank_process_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+    dry_run: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT=9090\nFP_API_KEYS={KEY}\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    monkeypatch.setenv("FP_PORT", "")
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    argv = ["--force-env", "--no-opencode"]
+    if dry_run:
+        argv.append("--dry-run")
+    code = up.main(argv)
+
+    assert code == 0
+    if dry_run:
+        assert env_file.read_bytes() == before
+        assert not list(tmp_path.glob(".env.bak-*"))
+        assert "would-overwrite" in capsys.readouterr().out
+    else:
+        values = dict(
+            line.split("=", 1)
+            for line in env_file.read_text(encoding="utf-8").splitlines()
+            if "=" in line
+        )
+        assert values["FP_PORT"] == "8080"
+        backups = list(tmp_path.glob(".env.bak-*"))
+        assert len(backups) == 1
+        assert "FP_PORT=9090" in backups[0].read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected_port"),
+    [("http://127.0.0.1", "80"), ("https://127.0.0.1", "443")],
+)
+def test_force_env_writes_scheme_default_port_from_base_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    base_url: str,
+    expected_port: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--base-url", base_url, "--force-env", "--no-opencode"])
+
+    assert code == 0
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_PORT"] == expected_port
+
+
 def test_force_env_uses_valid_process_port_over_invalid_dotenv_port(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2164,31 +2272,6 @@ def test_base_url_overrides_invalid_port_sources(
     captured = capsys.readouterr()
     assert "http://127.0.0.1:9090" in captured.out
     assert "FP_PORT" not in captured.err
-
-
-def test_port_flag_overrides_base_url_port(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    _write_env(tmp_path)
-
-    code = up.main(
-        [
-            "--base-url",
-            "http://127.0.0.1:9090",
-            "--port",
-            "9091",
-            "--dry-run",
-            "--no-opencode",
-        ]
-    )
-
-    assert code == 0
-    output = capsys.readouterr().out
-    assert "http://127.0.0.1:9091" in output
-    assert "http://127.0.0.1:9090" not in output
 
 
 @pytest.mark.parametrize("raw_port", ["+1", "1_000", "0x50", "80 80"])

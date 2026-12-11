@@ -305,7 +305,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 [docs/configuration.md](docs/configuration.md).
 
 `FP_PORT` должен состоять из десятичных цифр и быть в диапазоне `1..65535`
-(знаки и `_` отклоняются). Эффективный порт выбирается по приоритету `--port` →
+(знаки и `_` отклоняются); пустое значение означает `8080`. Эффективный порт
+выбирается по приоритету `--port` →
 порт из `--base-url` → `FP_PORT` в process environment → `FP_PORT` в `.env` →
 `8080`. `freeproxy-up`/`freeproxy-init` работают fail-closed и сообщают ошибку до
 записи `.env`, бэкапа и запуска (включая `--force-env`). `freeproxy-status`,
