@@ -5,12 +5,12 @@ import logging
 import re
 import secrets
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from ..auth.paths import AuthPaths
 from ..auth_throttle import throttle_peer
@@ -50,6 +50,12 @@ router = APIRouter(
 
 audit_logger = logging.getLogger("freeproxy.audit")
 _provider_id_pattern = re.compile(PROVIDER_ID_PATTERN)
+UI_TEST_CHAT_MAX_PROMPT_CHARS = 32_000
+UI_TEST_CHAT_MAX_MESSAGE_CHARS = 32_000
+UI_TEST_CHAT_MAX_TOTAL_CHARS = 256_000
+UI_TEST_CHAT_MAX_MESSAGES = 100
+UI_TEST_CHAT_MAX_CONVERSATION_ID = 128
+_conversation_id_pattern = re.compile(rf"[A-Za-z0-9._:-]{{1,{UI_TEST_CHAT_MAX_CONVERSATION_ID}}}")
 
 
 def _safe_provider_id(value: str) -> str:
@@ -528,12 +534,63 @@ async def api_rate_limit(
     return JSONResponse(status_code=202 if partial else 200, content=body)
 
 
+class TestChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["system", "user", "assistant"]
+    content: str = Field(max_length=UI_TEST_CHAT_MAX_MESSAGE_CHARS)
+
+
 class TestChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model: str = Field(min_length=1, max_length=200)
-    prompt: str
+    # Exactly one of ``prompt`` (one-shot compatibility) / ``messages`` (a full
+    # history) is accepted; the route rejects both or neither with a 422.
+    prompt: str | None = None
+    messages: list[TestChatMessage] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=UI_TEST_CHAT_MAX_MESSAGES,
+    )
+    conversation_id: str | None = Field(default=None, max_length=UI_TEST_CHAT_MAX_CONVERSATION_ID)
     max_tokens: int | None = None
+
+    @field_validator("max_tokens", mode="before")
+    @classmethod
+    def _reject_boolean_max_tokens(cls, value: Any) -> Any:
+        # Pydantic's lax mode would silently turn ``true`` into 1; the public
+        # gateway rejects a boolean max_tokens, so the UI must too. Numeric
+        # strings keep coercing as before.
+        if isinstance(value, bool):
+            raise ValueError("max_tokens must be an integer")
+        return value
+
+
+def _validate_history(messages: list[TestChatMessage]) -> list[dict[str, str]]:
+    """Normalise a Playground history; messages never reach a log or audit field."""
+    total = 0
+    for message in messages:
+        if message.role != "assistant" and not message.content.strip():
+            raise UIError(
+                "Сообщения user и system не должны быть пустыми.",
+                status_code=422,
+                code="invalid_messages",
+            )
+        total += len(message.content)
+    if total > UI_TEST_CHAT_MAX_TOTAL_CHARS:
+        raise UIError(
+            "История диалога длиннее 256 000 символов.",
+            status_code=422,
+            code="messages_too_long",
+        )
+    if messages[-1].role != "user":
+        raise UIError(
+            "Последнее сообщение должно быть от пользователя.",
+            status_code=422,
+            code="invalid_messages",
+        )
+    return [{"role": message.role, "content": message.content} for message in messages]
 
 
 @router.post("/api/test-chat")
@@ -558,18 +615,44 @@ async def api_test_chat(
             status_code=400,
             code="invalid_model",
         )
-    prompt = payload.prompt
-    if not prompt.strip():
+    conversation_id = payload.conversation_id
+    if conversation_id is not None and not _conversation_id_pattern.fullmatch(conversation_id):
+        # Never sanitise: a client that sends an invalid conversation id has a
+        # bug, and one silently repaired id could mix two UI conversations.
         raise UIError(
-            "Промпт не должен быть пустым.",
+            "conversation_id: 1–128 символов из [A-Za-z0-9._:-].",
             status_code=422,
-            code="invalid_prompt",
+            code="invalid_conversation_id",
         )
-    if len(prompt) > 32_000:
+    prompt: str | None = None
+    history: list[dict[str, str]] | None = None
+    if payload.messages is not None:
+        if payload.prompt is not None:
+            raise UIError(
+                "Передайте либо prompt, либо messages, но не оба.",
+                status_code=422,
+                code="invalid_messages",
+            )
+        history = _validate_history(payload.messages)
+    elif payload.prompt is not None:
+        prompt = payload.prompt
+        if not prompt.strip():
+            raise UIError(
+                "Промпт не должен быть пустым.",
+                status_code=422,
+                code="invalid_prompt",
+            )
+        if len(prompt) > UI_TEST_CHAT_MAX_PROMPT_CHARS:
+            raise UIError(
+                "Промпт длиннее 32 000 символов.",
+                status_code=422,
+                code="prompt_too_long",
+            )
+    else:
         raise UIError(
-            "Промпт длиннее 32 000 символов.",
+            "Передайте prompt или messages.",
             status_code=422,
-            code="prompt_too_long",
+            code="invalid_messages",
         )
     cap = test_chat_max_tokens(settings)
     max_tokens = payload.max_tokens if payload.max_tokens is not None else min(256, cap)
@@ -594,9 +677,11 @@ async def api_test_chat(
         UITestChatStream(
             request.app,
             model=model,
-            prompt=prompt,
             max_tokens=max_tokens,
             api_key=api_key,
+            prompt=prompt,
+            messages=history,
+            conversation_id=conversation_id,
         ),
         media_type="text/event-stream",
         headers=sse_response_headers(),

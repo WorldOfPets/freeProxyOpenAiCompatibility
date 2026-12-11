@@ -1164,3 +1164,55 @@ async def test_gateway_sticky_deepseek_hides_header_and_reuses_chat(tmp_path):
     assert bodies[1]["parent_message_id"] == "m1"
     assert bodies[1]["prompt"] == "User: next"
     assert "x-freeproxy-chat-key" not in {key.lower() for key in second.headers}
+
+
+@pytest.mark.asyncio
+async def test_streaming_route_reports_chat_reuse_header(tmp_path):
+    store = _store(tmp_path)
+    seen: list[httpx.Request] = []
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    app = create_deepseek_app(
+        store,
+        transport=httpx.MockTransport(
+            _handler(
+                seen,
+                answers=[
+                    _answer("m1", "hello"),
+                    _answer("m2", "again"),
+                    _answer("m3", "fresh"),
+                ],
+            )
+        ),
+        chat_sessions=registry,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        first = await client.post(
+            "/v1/chat/completions",
+            json={**_payload(SYSTEM, _user("hi")), "stream": True},
+            headers={"x-freeproxy-chat-key": CHAT_KEY},
+        )
+        second = await client.post(
+            "/v1/chat/completions",
+            json={
+                **_payload(SYSTEM, _user("hi"), _assistant("hello"), _user("next")),
+                "stream": True,
+            },
+            headers={"x-freeproxy-chat-key": CHAT_KEY},
+        )
+        stateless = await client.post(
+            "/v1/chat/completions",
+            json={**_payload(SYSTEM, _user("hi")), "stream": True},
+        )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert stateless.status_code == 200
+    # No record yet: sticky chat was requested but served with a full prompt.
+    assert first.headers["x-freeproxy-chat-reused"] == "false"
+    assert second.headers["x-freeproxy-chat-reused"] == "true"
+    # Without the internal key sticky chat was never requested.
+    assert "x-freeproxy-chat-reused" not in stateless.headers

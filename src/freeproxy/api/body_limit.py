@@ -11,6 +11,14 @@ from ..config import Settings
 _JSON_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _LIMITED_PREFIXES = ("/admin", "/ui/api")
 _MAX_CHUNKS = 10_000
+# The Playground sends the whole chat history, and the route's character
+# budget (256 000 symbols) can exceed the default 512 KiB control limit once
+# the history is CJK/emoji (3-4 UTF-8 bytes per symbol). This route therefore
+# gets its own body budget so a long history ends in the route's
+# ``422 messages_too_long`` instead of an early ``413 payload_too_large``.
+# Every other UI/admin JSON route keeps the control limit, and the override is
+# still capped by ``FP_MAX_BODY_BYTES``.
+_ROUTE_BODY_LIMITS = {"/ui/api/test-chat": 4 * 1024 * 1024}
 
 _PAYLOAD_TOO_LARGE = {
     "error": {
@@ -44,6 +52,18 @@ class _BodyDisconnected(Exception):
 
 def _path_is_limited(path: str) -> bool:
     return any(path == prefix or path.startswith(f"{prefix}/") for prefix in _LIMITED_PREFIXES)
+
+
+def _body_limit(path: str, settings: Settings) -> int:
+    """Return the JSON body budget for ``path`` in bytes.
+
+    A route-specific override may raise the control limit (the Playground
+    history), but never above ``FP_MAX_BODY_BYTES``.
+    """
+    override = _ROUTE_BODY_LIMITS.get(path)
+    if override is not None:
+        return min(override, settings.max_body_bytes)
+    return min(settings.control_max_body_bytes, settings.max_body_bytes)
 
 
 def _content_length(scope: Scope) -> int | None:
@@ -126,7 +146,7 @@ class BodyLimitMiddleware:
             return
 
         settings = self._settings_getter()
-        limit = min(settings.control_max_body_bytes, settings.max_body_bytes)
+        limit = _body_limit(scope.get("path", ""), settings)
         declared = _content_length(scope)
         if declared is not None and declared > limit:
             await _send_json(send, scope, 413, _PAYLOAD_TOO_LARGE)

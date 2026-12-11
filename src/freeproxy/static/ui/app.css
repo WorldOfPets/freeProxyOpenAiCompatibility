@@ -2688,6 +2688,95 @@ progress.meter--bad::-moz-progress-bar {
   overflow-wrap: anywhere;
 }
 
+.chat-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  white-space: normal;
+}
+
+.chat-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.chat-turn--user {
+  align-self: flex-end;
+  align-items: flex-end;
+  max-width: min(82%, 720px);
+}
+
+.chat-turn--assistant {
+  align-self: stretch;
+}
+
+.chat-turn__head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.chat-turn__role {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.chat-turn__bubble {
+  max-width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+
+.chat-turn--user .chat-turn__bubble {
+  border-color: var(--border-strong);
+  background: var(--accent-weak);
+}
+
+.chat-turn__text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-turn__note {
+  display: block;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.chat-turn.is-streaming .chat-turn__text::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  background: var(--accent);
+  vertical-align: -0.15em;
+  animation: chat-caret 1s steps(2, start) infinite;
+}
+
+@keyframes chat-caret {
+  50% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-turn.is-streaming .chat-turn__text::after {
+    animation: none;
+  }
+}
+
 .stream-placeholder {
   position: absolute;
   inset: 0;
@@ -3402,6 +3491,10 @@ progress.meter--bad::-moz-progress-bar {
 
   .composer__actions .button {
     flex: 1 1 100%;
+  }
+
+  .chat-turn--user {
+    max-width: 92%;
   }
 
   .output-card__foot {

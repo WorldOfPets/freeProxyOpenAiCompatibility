@@ -96,6 +96,17 @@
     }
   }
 
+  function isSessionExpired(response, payload) {
+    return response.status === 401 && payload?.error?.code === "session_required";
+  }
+
+  function expireSession() {
+    // The session expired: drop this tab's Playground snapshot before it
+    // redirects to the login form (the storage is per tab).
+    clearPlaygroundStorage();
+    window.location.assign("/ui/login");
+  }
+
   async function api(path, options = {}) {
     const init = { credentials: "same-origin", ...options };
     const headers = new Headers(init.headers || {});
@@ -124,13 +135,32 @@
     }
 
     if (!response.ok) {
-      const code = payload?.error?.code || "request_failed";
-      if (response.status === 401 && code === "session_required") {
-        window.location.assign("/ui/login");
+      if (isSessionExpired(response, payload)) {
+        expireSession();
       }
       throw new Error(payload?.error?.message || `HTTP ${response.status}`);
     }
     return payload;
+  }
+
+  const PLAYGROUND_STORAGE_PREFIX = "freeproxy.playground.";
+
+  function clearPlaygroundStorage() {
+    try {
+      const storage = window.sessionStorage;
+      const keys = [];
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        if (key && key.startsWith(PLAYGROUND_STORAGE_PREFIX)) {
+          keys.push(key);
+        }
+      }
+      for (const key of keys) {
+        storage.removeItem(key);
+      }
+    } catch (error) {
+      // Blocked storage must never block login or logout.
+    }
   }
 
   async function copyText(value) {
@@ -320,6 +350,7 @@
           const response = await submitForm(login);
           const target = new URL(response.url, window.location.href);
           if (response.ok && target.pathname === "/ui") {
+            clearPlaygroundStorage();
             window.location.assign("/ui");
             return;
           }
@@ -355,10 +386,12 @@
         try {
           const response = await submitForm(logout);
           if (response.status === 403) {
+            clearPlaygroundStorage();
             showToast("Сессия уже завершена или истекла. Обновите страницу.", "warn");
             setBusy(submit, false);
             return;
           }
+          clearPlaygroundStorage();
           window.location.assign("/ui/login");
         } catch (error) {
           showToast(errorMessage(error), "bad");
@@ -1144,6 +1177,7 @@
     const maxTokens = qs("#playground-max-tokens", form);
     const submit = form.querySelector('button[type="submit"]');
     const stop = qs("[data-test-chat-stop]");
+    const newChat = qs("[data-test-chat-new]");
     const statusLine = qs("[data-test-chat-status]", form);
     const statusBadge = qs("[data-test-chat-status-badge]");
     const output = qs("[data-test-chat-output]");
@@ -1156,14 +1190,218 @@
     const metaProvider = qs("[data-chat-provider]");
     const metaModel = qs("[data-chat-model]");
     const metaRequest = qs("[data-chat-request]");
+    const metaConversation = qs("[data-chat-conversation]");
+    const stickyBadge = qs("[data-test-chat-sticky]");
     const finishBadge = qs("[data-chat-finish]");
     const usageBox = qs("[data-test-chat-usage]");
     const usagePrompt = qs("[data-chat-prompt]");
     const usageCompletion = qs("[data-chat-completion]");
     const usageTotal = qs("[data-chat-total]");
     const promptCount = qs("[data-prompt-count]");
-    let controller = null;
+    const lastAnswer = qs("[data-chat-last-answer]");
+
+    const maxMessages = 100;
+    const maxMessageChars = 32000;
+    const maxTotalChars = 256000;
+    const conversationPattern = /^[A-Za-z0-9._:-]{1,128}$/;
+    const storageKeys = {
+      messages: "freeproxy.playground.messages",
+      conversation: "freeproxy.playground.conversation",
+      model: "freeproxy.playground.model",
+      maxTokens: "freeproxy.playground.max_tokens",
+    };
+
+    let messages = [];
+    let conversationId = "";
     let running = false;
+    let controller = null;
+    let currentAssistant = null;
+    let pendingUser = null;
+    let lastAssistantContent = "";
+    let previousModel = model ? model.value : "";
+
+    function readStorage(key) {
+      try {
+        return window.sessionStorage.getItem(key);
+      } catch (error) {
+        return null;
+      }
+    }
+
+    function writeStorage(key, value) {
+      try {
+        window.sessionStorage.setItem(key, value);
+      } catch (error) {
+        // Private mode or a blocked storage does not break the in-memory chat.
+      }
+    }
+
+    function removeStorage(key) {
+      try {
+        window.sessionStorage.removeItem(key);
+      } catch (error) {
+        // Ignore: the in-memory state stays authoritative.
+      }
+    }
+
+    function randomHex(length) {
+      const bytes = new Uint8Array(Math.ceil(length / 2));
+      try {
+        if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+          window.crypto.getRandomValues(bytes);
+          return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"))
+            .join("")
+            .slice(0, length);
+        }
+      } catch (error) {
+        // Fall through to Math.random below.
+      }
+      let value = "";
+      for (let index = 0; index < length; index += 1) {
+        value += Math.floor(Math.random() * 16).toString(16);
+      }
+      return value;
+    }
+
+    function createConversationId() {
+      try {
+        if (window.crypto && typeof window.crypto.randomUUID === "function") {
+          return `ui-${window.crypto.randomUUID()}`;
+        }
+      } catch (error) {
+        // Fall through to a random hex id.
+      }
+      return `ui-${randomHex(32)}`;
+    }
+
+    function normalizeHistory(value) {
+      if (!Array.isArray(value) || value.length > maxMessages) {
+        return null;
+      }
+      const history = [];
+      let total = 0;
+      for (let index = 0; index < value.length; index += 1) {
+        const item = value[index];
+        if (!item || typeof item !== "object") {
+          return null;
+        }
+        const role = item.role;
+        const content = item.content;
+        if (role !== "user" && role !== "assistant") {
+          return null;
+        }
+        if (typeof content !== "string" || content.length > maxMessageChars) {
+          return null;
+        }
+        if (role !== (index % 2 === 0 ? "user" : "assistant")) {
+          return null;
+        }
+        if (role === "user" && !content.trim()) {
+          return null;
+        }
+        total += content.length;
+        if (total > maxTotalChars) {
+          return null;
+        }
+        history.push({ role, content });
+      }
+      if (history.length && history[history.length - 1].role !== "assistant") {
+        return null;
+      }
+      return history;
+    }
+
+    function lastAssistantFromMessages() {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        if (messages[index].role === "assistant") {
+          return messages[index].content;
+        }
+      }
+      return "";
+    }
+
+    function saveState() {
+      // Keep the previous valid snapshot when the current history is invalid
+      // or over the transport limits: a reload then restores the last good
+      // conversation instead of dropping the whole transcript.
+      if (normalizeHistory(messages) !== null) {
+        writeStorage(storageKeys.messages, JSON.stringify(messages));
+      }
+      if (conversationId) {
+        writeStorage(storageKeys.conversation, conversationId);
+      }
+      writeStorage(storageKeys.model, model ? model.value : "");
+      writeStorage(storageKeys.maxTokens, maxTokens ? maxTokens.value : "");
+    }
+
+    function restoreState() {
+      const storedModel = readStorage(storageKeys.model);
+      if (model && storedModel) {
+        const option = Array.from(model.options).find((entry) => entry.value === storedModel);
+        if (option) {
+          model.value = storedModel;
+        } else {
+          removeStorage(storageKeys.model);
+        }
+      }
+
+      const storedMaxTokens = readStorage(storageKeys.maxTokens);
+      if (maxTokens && storedMaxTokens !== null && /^\d+$/.test(storedMaxTokens)) {
+        const value = Number(storedMaxTokens);
+        const min = Number(maxTokens.min || 1);
+        const max = Number(maxTokens.max || 0);
+        if (Number.isInteger(value) && value >= min && (!max || value <= max)) {
+          maxTokens.value = String(value);
+        } else {
+          removeStorage(storageKeys.maxTokens);
+        }
+      } else if (maxTokens && storedMaxTokens !== null) {
+        removeStorage(storageKeys.maxTokens);
+      }
+
+      let restored = null;
+      let invalidHistory = false;
+      const rawMessages = readStorage(storageKeys.messages);
+      if (rawMessages !== null) {
+        try {
+          restored = normalizeHistory(JSON.parse(rawMessages));
+        } catch (error) {
+          restored = null;
+        }
+        invalidHistory = restored === null;
+      }
+      if (restored !== null) {
+        messages = restored;
+      } else {
+        if (rawMessages !== null) {
+          removeStorage(storageKeys.messages);
+        }
+        messages = [];
+      }
+      const storedConversation = readStorage(storageKeys.conversation) || "";
+      const validConversation = conversationPattern.test(storedConversation);
+      if (validConversation) {
+        conversationId = storedConversation;
+      } else {
+        if (storedConversation) {
+          removeStorage(storageKeys.conversation);
+        }
+        conversationId = createConversationId();
+      }
+      previousModel = model ? model.value : "";
+      renderHistory();
+      updateConversationMeta();
+      clearResponseMeta();
+      syncPlaceholder();
+      saveState();
+      if (invalidHistory) {
+        showError(
+          "Сохранённая история Playground повреждена или превышает лимиты; диалог начат заново.",
+          "история сброшена",
+          "warn",
+        );
+      }
+    }
 
     function setChatState(kind, text) {
       if (statusBadge) {
@@ -1173,35 +1411,122 @@
       setText(statusLine, text);
     }
 
-    function showError(message) {
+    function showError(message, statusText = "ошибка", statusKind = "bad") {
       setText(errorText, message);
       setHidden(errorBox, false);
-      setChatState("bad", "ошибка");
+      setChatState(statusKind, statusText);
+    }
+
+    function clearError() {
+      setHidden(errorBox, true);
+      setText(errorText, "");
+    }
+
+    function setSticky(value) {
+      if (!stickyBadge) {
+        return;
+      }
+      if (value === true) {
+        stickyBadge.className = "badge badge--ok";
+        setText(stickyBadge, "продолжение");
+        stickyBadge.title = "Сервер продолжил существующий upstream-чат.";
+        stickyBadge.dataset.stickyState = "reused";
+      } else if (value === false) {
+        stickyBadge.className = "badge badge--info";
+        setText(stickyBadge, "новый чат");
+        stickyBadge.title = "Сервер начал новый upstream-чат.";
+        stickyBadge.dataset.stickyState = "new";
+      } else {
+        stickyBadge.className = "badge badge--plain";
+        setText(stickyBadge, "sticky: —");
+        stickyBadge.title = "Sticky-статус неизвестен: провайдер не сообщил chat_reused.";
+        stickyBadge.dataset.stickyState = "unknown";
+      }
+    }
+
+    function updateConversationMeta() {
+      if (!metaConversation) {
+        return;
+      }
+      const tail = conversationId.slice(-8);
+      setText(metaConversation, tail ? `диалог: …${tail}` : "");
+      metaConversation.title = conversationId;
+      setHidden(metaConversation, !tail);
+    }
+
+    function nearBottom(node) {
+      if (!node) {
+        return true;
+      }
+      return node.scrollHeight - node.scrollTop - node.clientHeight < 90;
+    }
+
+    function scrollIfNear(node, wasNear) {
+      if (node && wasNear) {
+        node.scrollTop = node.scrollHeight;
+      }
     }
 
     function appendText(node, text) {
       if (!node || !text) {
         return;
       }
-      const nearBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 90;
+      const wasNear = nearBottom(node);
       node.append(document.createTextNode(text));
-      if (nearBottom) {
-        node.scrollTop = node.scrollHeight;
-      }
+      scrollIfNear(node, wasNear);
     }
 
-    function resetOutput() {
-      output.replaceChildren();
-      setHidden(placeholder, false);
+    function createTurn(role, content) {
+      const wasNear = nearBottom(output);
+      const row = create("div", `chat-turn chat-turn--${role}`);
+      row.setAttribute("data-chat-role", role);
+      const head = create("div", "chat-turn__head");
+      head.append(
+        create("span", "chat-turn__role", role === "user" ? "Вы" : "Ассистент"),
+      );
+      const bubble = create("div", "chat-turn__bubble");
+      const text = create("div", "chat-turn__text");
+      if (content) {
+        text.textContent = content;
+      }
+      bubble.append(text);
+      row.append(head, bubble);
+      output.append(row);
+      scrollIfNear(output, wasNear);
+      return { row, bubble, text, content: content || "" };
+    }
+
+    function ensureAssistantTurn() {
+      if (!currentAssistant) {
+        currentAssistant = createTurn("assistant", "");
+        currentAssistant.row.classList.add("is-streaming");
+        syncPlaceholder();
+      }
+      return currentAssistant;
+    }
+
+    function appendAssistant(content) {
+      const turn = ensureAssistantTurn();
+      const wasNear = nearBottom(output);
+      turn.content += content;
+      turn.text.append(document.createTextNode(content));
+      scrollIfNear(output, wasNear);
+    }
+
+    function clearReasoning() {
       setHidden(reasoningBox, true);
       if (reasoningBox) {
         reasoningBox.open = false;
       }
       setText(reasoningOutput, "");
       setText(reasoningCount, "0 символов");
-      setHidden(errorBox, true);
-      setText(errorText, "");
+    }
+
+    function clearResponseMeta() {
       setHidden(usageBox, true);
+      setText(usagePrompt, "—");
+      setText(usageCompletion, "—");
+      setText(usageTotal, "—");
       setHidden(metaProvider, true);
       setHidden(metaModel, true);
       setHidden(metaRequest, true);
@@ -1210,6 +1535,29 @@
       setText(metaModel, "");
       setText(metaRequest, "");
       setText(finishBadge, "");
+      setSticky(null);
+    }
+
+    function syncPlaceholder() {
+      setHidden(placeholder, Boolean(output?.children.length));
+    }
+
+    function renderHistory() {
+      if (!output) {
+        return;
+      }
+      output.replaceChildren();
+      currentAssistant = null;
+      pendingUser = null;
+      messages.forEach((message) => {
+        const turn = createTurn(message.role, message.content);
+        if (message.role === "assistant" && !message.content) {
+          turn.bubble.append(create("span", "chat-turn__note", "Пустой ответ"));
+        }
+      });
+      lastAssistantContent = lastAssistantFromMessages();
+      setText(lastAnswer, lastAssistantContent);
+      syncPlaceholder();
     }
 
     function updateUsage(data) {
@@ -1217,6 +1565,148 @@
       setText(usagePrompt, data.prompt_tokens ?? "—");
       setText(usageCompletion, data.completion_tokens ?? "—");
       setText(usageTotal, data.total_tokens ?? "—");
+    }
+
+    function finalizeAssistant(reason) {
+      const turn = ensureAssistantTurn();
+      turn.row.classList.remove("is-streaming");
+      turn.row.setAttribute("data-chat-state", "done");
+      if (!turn.content) {
+        turn.bubble.append(create("span", "chat-turn__note", "Пустой ответ"));
+      }
+      messages.push({ role: "assistant", content: turn.content });
+      lastAssistantContent = turn.content;
+      setText(lastAnswer, lastAssistantContent);
+      currentAssistant = null;
+      pendingUser = null;
+      setText(finishBadge, reason);
+      setHidden(finishBadge, false);
+      setChatState("ok", `готово · ${reason}`);
+      syncPlaceholder();
+      // saveState() keeps the last valid snapshot when this turn overflowed
+      // the transport limits; the warning below explains why the next request
+      // would be rejected instead of silently dropping history on reload.
+      saveState();
+      const totalChars = messages.reduce(
+        (total, message) => total + message.content.length,
+        0,
+      );
+      if (messages.length >= maxMessages || totalChars >= maxTotalChars) {
+        showError(
+          "История достигла транспортного лимита UI. Начните новый диалог, иначе следующий запрос будет отклонён.",
+          "лимит истории",
+          "warn",
+        );
+      }
+    }
+
+    function rollbackTurn(promptValue, message, statusText = "ошибка", statusKind = "bad") {
+      if (currentAssistant) {
+        currentAssistant.row.remove();
+        currentAssistant = null;
+      }
+      if (pendingUser) {
+        pendingUser.row.remove();
+        const last = messages[messages.length - 1];
+        if (last && last.role === "user" && last.content === pendingUser.content) {
+          messages.pop();
+        }
+        pendingUser = null;
+      }
+      clearReasoning();
+      clearResponseMeta();
+      lastAssistantContent = lastAssistantFromMessages();
+      setText(lastAnswer, lastAssistantContent);
+      syncPlaceholder();
+      saveState();
+      showError(message, statusText, statusKind);
+      if (prompt) {
+        // Never drop either the sent question or a draft typed while the
+        // stream was running: keep both, sent question first.
+        const draft = prompt.value;
+        if (draft.trim() && draft.trim() !== promptValue) {
+          prompt.value = `${promptValue}\n\n${draft}`;
+        } else {
+          prompt.value = promptValue;
+        }
+        setText(promptCount, formatNumber(prompt.value.length));
+        prompt.focus();
+      }
+    }
+
+    function requestedMaxTokens() {
+      const value = Number(maxTokens?.value);
+      if (Number.isInteger(value) && value > 0) {
+        return value;
+      }
+      const fallback = Number(maxTokens?.getAttribute("max"));
+      return Number.isInteger(fallback) && fallback > 0 ? Math.min(fallback, 256) : 256;
+    }
+
+    function setRunning(value) {
+      running = value;
+      setBusy(submit, value);
+      if (stop) {
+        stop.hidden = !value;
+        stop.disabled = false;
+      }
+      if (newChat) {
+        newChat.disabled = value;
+      }
+      if (model) {
+        model.disabled = value;
+      }
+      if (maxTokens) {
+        maxTokens.disabled = value;
+      }
+    }
+
+    function confirmNewConversation() {
+      // Ask before clearing anything the user would lose: the transcript, an
+      // unsent draft, or both. Returning true is a no-op when nothing exists.
+      const hasHistory = messages.length > 0;
+      const hasDraft = Boolean(prompt && prompt.value.trim());
+      if (!hasHistory && !hasDraft) {
+        return true;
+      }
+      const target = hasHistory
+        ? hasDraft
+          ? "История диалога и черновик будут очищены."
+          : "Текущая история будет очищена."
+        : "Черновик будет очищен.";
+      return window.confirm(`Начать новый диалог? ${target}`);
+    }
+
+    function startNewConversation(options = {}) {
+      if (running) {
+        return false;
+      }
+      if (options.confirm !== false && !confirmNewConversation()) {
+        return false;
+      }
+      messages = [];
+      currentAssistant = null;
+      pendingUser = null;
+      conversationId = createConversationId();
+      if (output) {
+        output.replaceChildren();
+      }
+      clearReasoning();
+      clearResponseMeta();
+      clearError();
+      setChatState("info", "ожидание");
+      updateConversationMeta();
+      lastAssistantContent = "";
+      setText(lastAnswer, "");
+      syncPlaceholder();
+      if (prompt) {
+        prompt.value = "";
+        setText(promptCount, "0");
+        prompt.focus();
+      }
+      previousModel = model ? model.value : "";
+      saveState();
+      return true;
     }
 
     function handleEvent(event) {
@@ -1234,12 +1724,13 @@
         setHidden(metaProvider, !data.provider);
         setHidden(metaModel, !data.model);
         setHidden(metaRequest, !data.request_id);
+        setSticky(data.chat_reused);
         setChatState("info", "поток открыт");
       } else if (event.event === "delta") {
         const content = data.content || "";
         if (content) {
           setHidden(placeholder, true);
-          appendText(output, content);
+          appendAssistant(content);
         }
       } else if (event.event === "reasoning") {
         const content = data.content || "";
@@ -1253,15 +1744,11 @@
       } else if (event.event === "usage") {
         updateUsage(data);
       } else if (event.event === "done") {
-        const reason = data.finish_reason || "stop";
-        setText(finishBadge, reason);
-        setHidden(finishBadge, false);
-        setChatState("ok", `готово · ${reason}`);
+        finalizeAssistant(data.finish_reason || "stop");
         return true;
       } else if (event.event === "error") {
         const code = data.code ? ` (${data.code})` : "";
-        showError(`${data.message || "Ошибка upstream"}${code}`);
-        return true;
+        throw new Error(`${data.message || "Ошибка upstream"}${code}`);
       }
       return false;
     }
@@ -1282,6 +1769,33 @@
 
     stop?.addEventListener("click", () => {
       void stopStream();
+    });
+
+    newChat?.addEventListener("click", () => {
+      startNewConversation();
+    });
+
+    model?.addEventListener("change", () => {
+      if (running) {
+        model.value = previousModel;
+        return;
+      }
+      const nextModel = model.value;
+      if (messages.length) {
+        if (!confirmNewConversation()) {
+          model.value = previousModel;
+          return;
+        }
+        previousModel = nextModel;
+        startNewConversation({ confirm: false });
+      } else {
+        previousModel = nextModel;
+        saveState();
+      }
+    });
+
+    maxTokens?.addEventListener("change", () => {
+      saveState();
     });
 
     prompt?.addEventListener("input", () => {
@@ -1315,16 +1829,55 @@
         prompt.focus();
         return;
       }
-
-      resetOutput();
-      running = true;
-      controller = new AbortController();
-      setBusy(submit, true);
-      if (stop) {
-        stop.hidden = false;
-        stop.disabled = false;
+      if (messages.length >= maxMessages) {
+        showError(
+          "История достигла лимита в 100 сообщений. Начните новый диалог.",
+        );
+        return;
       }
+      const totalChars =
+        messages.reduce((total, message) => total + message.content.length, 0) +
+        promptValue.length;
+      if (totalChars > maxTotalChars) {
+        showError(
+          "История диалога длиннее 256 000 символов. Начните новый диалог.",
+        );
+        return;
+      }
+      if (!conversationPattern.test(conversationId)) {
+        conversationId = createConversationId();
+        updateConversationMeta();
+      }
+
+      clearError();
+      clearReasoning();
+      clearResponseMeta();
       setChatState("info", "отправляем…");
+      const userTurn = createTurn("user", promptValue);
+      messages.push({ role: "user", content: promptValue });
+      pendingUser = { row: userTurn.row, content: promptValue };
+      syncPlaceholder();
+      prompt.value = "";
+      setText(promptCount, "0");
+
+      setRunning(true);
+      controller = new AbortController();
+      let reader = null;
+      let completed = false;
+
+      async function closeReader() {
+        if (!reader || completed) {
+          return;
+        }
+        try {
+          await reader.cancel();
+        } catch (error) {
+          // The stream is already closed or aborted.
+        } finally {
+          completed = true;
+          reader = null;
+        }
+      }
 
       try {
         const response = await fetch(endpoint, {
@@ -1336,9 +1889,10 @@
             Accept: "text/event-stream",
           },
           body: JSON.stringify({
-            model: model.value,
-            prompt: promptValue,
-            max_tokens: Number(maxTokens.value || 256),
+            model: model ? model.value : "",
+            messages: messages.map(({ role, content }) => ({ role, content })),
+            conversation_id: conversationId,
+            max_tokens: requestedMaxTokens(),
           }),
           signal: controller.signal,
         });
@@ -1350,18 +1904,26 @@
           } catch (error) {
             payload = null;
           }
+          if (isSessionExpired(response, payload)) {
+            // Do not fall through to rollbackTurn(): it calls saveState(),
+            // which would write this tab's private history back into
+            // sessionStorage right after expireSession() cleared it.
+            expireSession();
+            return;
+          }
           throw new Error(payload?.error?.message || `HTTP ${response.status}`);
         }
         if (!response.body) {
           throw new Error("Сервер не вернул поток ответа.");
         }
 
-        const reader = response.body.getReader();
+        ensureAssistantTurn();
+        reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
         let terminal = false;
 
-        while (true) {
+        while (!terminal) {
           const { value, done } = await reader.read();
           if (done) {
             break;
@@ -1373,38 +1935,52 @@
             buffer = buffer.slice(index + 2);
             if (parseAndHandle(block)) {
               terminal = true;
+              break;
             }
             index = buffer.indexOf("\n\n");
           }
         }
 
-        buffer += decoder.decode();
-        if (buffer.trim() && parseAndHandle(buffer)) {
-          terminal = true;
+        if (!terminal) {
+          buffer += decoder.decode();
+          if (buffer.trim() && parseAndHandle(buffer)) {
+            terminal = true;
+          }
         }
         if (!terminal) {
-          setChatState("warn", "поток завершён без финального события");
-          setHidden(placeholder, Boolean(output.textContent || reasoningOutput.textContent));
+          throw new Error("Поток завершён без финального события.");
         }
+        // UITestChatStream sees the upstream [DONE], drains the inner gateway
+        // to EOF after [DONE], and only then emits the UI done event, so sticky
+        // commit, native delete and success metrics are already done. Cancelling
+        // the remaining HTTP response is therefore safe.
+        await closeReader();
       } catch (error) {
-        if (error.name === "AbortError") {
-          setChatState("warn", "остановлено пользователем");
+        if (error && error.name === "AbortError") {
+          rollbackTurn(
+            promptValue,
+            "Запрос остановлен. Сообщение возвращено в поле ввода.",
+            "остановлено",
+            "warn",
+          );
         } else {
-          showError(errorMessage(error));
+          const message =
+            error instanceof TypeError
+              ? "Не удалось связаться с сервером. Проверьте, что freeproxy запущен."
+              : errorMessage(error);
+          rollbackTurn(promptValue, message);
         }
       } finally {
-        running = false;
+        await closeReader();
+        setRunning(false);
         controller = null;
-        setBusy(submit, false);
-        if (stop) {
-          stop.hidden = true;
-          stop.disabled = false;
-        }
-        if (output.textContent || reasoningOutput.textContent) {
+        if (output?.children.length) {
           setHidden(placeholder, true);
         }
       }
     });
+
+    restoreState();
   }
 
   // --- OpenCode ----------------------------------------------------------

@@ -954,3 +954,46 @@ async def test_gateway_sticky_qwen_hides_header_and_reuses_chat(tmp_path):
     assert second_call["parent_id"] == "resp-1"
     assert second_call["prompt"] == "User: next"
     assert "x-freeproxy-chat-key" not in {key.lower() for key in second.headers}
+
+
+@pytest.mark.asyncio
+async def test_streaming_route_reports_chat_reuse_header(tmp_path):
+    store = _store(tmp_path)
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    transport = FakeQwenTransport(
+        [
+            FakeTurn("hello", "resp-1"),
+            FakeTurn("again", "resp-2"),
+            FakeTurn("fresh", "resp-3"),
+        ]
+    )
+    app = create_qwen_app(store, transport=transport, chat_sessions=registry)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        first = await client.post(
+            "/v1/chat/completions",
+            json={**_payload(SYSTEM, _user("hi")), "stream": True},
+            headers={"x-freeproxy-chat-key": CHAT_KEY},
+        )
+        second = await client.post(
+            "/v1/chat/completions",
+            json={
+                **_payload(SYSTEM, _user("hi"), _assistant("hello"), _user("next")),
+                "stream": True,
+            },
+            headers={"x-freeproxy-chat-key": CHAT_KEY},
+        )
+        stateless = await client.post(
+            "/v1/chat/completions",
+            json={**_payload(SYSTEM, _user("hi")), "stream": True},
+        )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert stateless.status_code == 200
+    assert first.headers["x-freeproxy-chat-reused"] == "false"
+    assert second.headers["x-freeproxy-chat-reused"] == "true"
+    assert "x-freeproxy-chat-reused" not in stateless.headers

@@ -614,6 +614,7 @@ def create_app(
                 "X-FreeProxy-Route",
                 "X-FreeProxy-Requested-Model",
                 "X-FreeProxy-Fallback",
+                "X-FreeProxy-Chat-Reused",
                 "X-FreeProxy-Upstream-Status",
                 "X-FreeProxy-Attempts",
                 "X-FreeProxy-Verification",

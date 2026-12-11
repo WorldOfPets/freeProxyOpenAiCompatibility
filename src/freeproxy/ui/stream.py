@@ -28,6 +28,10 @@ TEST_CHAT_CONNECT_TIMEOUT_SECONDS = 5.0
 TEST_CHAT_READ_TIMEOUT_SECONDS = 120.0
 TEST_CHAT_ERROR_BODY_LIMIT = 64_000
 TEST_CHAT_MAX_TOKENS_CAP = 1024
+# Closing the upstream response and the inner client is bounded: a wedged
+# httpx/browser cleanup must not keep a client response (and its task) alive
+# forever. The cleanup task is cancelled once this budget is spent.
+TEST_CHAT_CLEANUP_TIMEOUT_SECONDS = 10.0
 _CODE_RE = re.compile(r"[a-z0-9_]{1,64}")
 _SSE_HEADERS = {
     "Cache-Control": "no-store",
@@ -118,8 +122,11 @@ def _delta_parts(payload: dict[str, Any]) -> tuple[str, str, str | None, dict[st
 class UITestChatStream:
     """Owns the inner gateway request and all resources it acquires.
 
-    The async iterator yields normalized SSE frames. ``aclose`` is idempotent
-    and is called both by the iterator's ``finally`` and by
+    ``messages`` carries the full Playground history; ``prompt`` is the
+    one-shot fallback. ``conversation_id`` is forwarded as the gateway's
+    ``X-FreeProxy-Session`` so a multi-turn conversation reuses one upstream
+    chat. The async iterator yields normalized SSE frames. ``aclose`` is
+    idempotent and is called both by the iterator's ``finally`` and by
     :class:`UITestChatResponse`, so a client disconnect at ``await send`` still
     closes the upstream response and the inner ``httpx.AsyncClient`` promptly.
     """
@@ -129,10 +136,18 @@ class UITestChatStream:
         app: Any,
         *,
         model: str,
-        prompt: str,
         max_tokens: int,
         api_key: str | None,
+        prompt: str | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        conversation_id: str | None = None,
     ) -> None:
+        if messages is not None:
+            chat_messages = messages
+        elif prompt is not None:
+            chat_messages = [{"role": "user", "content": prompt}]
+        else:
+            raise ValueError("test chat requires messages or prompt")
         self._transport = StreamingASGITransport(app, client=("127.0.0.1", 0))
         self._client = httpx.AsyncClient(
             transport=self._transport,
@@ -148,12 +163,16 @@ class UITestChatStream:
         headers = {"Accept": "text/event-stream"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        if conversation_id is not None:
+            # The gateway hashes this into the sticky-chat conversation key and
+            # never forwards it upstream.
+            headers["X-FreeProxy-Session"] = conversation_id
         self._request = self._client.build_request(
             "POST",
             "/v1/chat/completions",
             json={
                 "model": model,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": chat_messages,
                 "stream": True,
                 "max_tokens": max_tokens,
             },
@@ -177,6 +196,62 @@ class UITestChatStream:
         terminal = False
         finish_reason: str | None = None
         saw_payload = False
+        saw_done = False
+        pending_error: dict[str, str] | None = None
+
+        def decided_terminal() -> tuple[str, dict[str, Any]] | None:
+            """Terminal event when a stream failure follows a decided outcome.
+
+            Mirrors the normal EOF predicate so an exception during drain does
+            not flip a complete answer into an error (or an empty one into a
+            completed answer). ``None`` means the outcome is still unknown and
+            the caller keeps its transport-specific error.
+            """
+            if pending_error is not None:
+                return "error", pending_error
+            if saw_payload and (saw_done or finish_reason is not None):
+                return "done", {"finish_reason": finish_reason or "stop"}
+            if saw_done:
+                return "error", {
+                    "message": "Провайдер вернул пустой поток.",
+                    "code": "upstream_stream_empty",
+                }
+            return None
+
+        def failure_terminal(
+            *,
+            log_message: str,
+            fallback: dict[str, str],
+        ) -> tuple[str, dict[str, Any]]:
+            """Terminal event for an exception raised while streaming.
+
+            Calls :func:`decided_terminal` so an exception during the
+            post-``[DONE]`` drain never flips an already decided outcome. A
+            failure after a complete answer is logged as ``ui.test_chat.done``
+            with ``completed`` (info) because the client already received the
+            answer; a real failure stays ``ui.test_chat.error``/``failed``
+            (warning) so alerts still fire.
+            """
+            decided = decided_terminal()
+            if decided is None:
+                logger.warning(
+                    log_message,
+                    extra={"event": "ui.test_chat.error", "status": "failed"},
+                )
+                return "error", fallback
+            event, payload = decided
+            if event == "done":
+                logger.info(
+                    log_message,
+                    extra={"event": "ui.test_chat.done", "status": "completed"},
+                )
+            else:
+                logger.warning(
+                    log_message,
+                    extra={"event": "ui.test_chat.error", "status": "failed"},
+                )
+            return event, payload
+
         try:
             try:
                 async with asyncio.timeout(TEST_CHAT_TOTAL_TIMEOUT_SECONDS):
@@ -206,9 +281,15 @@ class UITestChatStream:
                             "model": safe_header(upstream, "x-freeproxy-model"),
                             "request_id": safe_header(upstream, "x-request-id"),
                             "max_tokens": self._max_tokens,
+                            "chat_reused": _chat_reused(upstream),
                         },
                     )
                     async for line in upstream.aiter_lines():
+                        if saw_done:
+                            # Keep draining to EOF: only then has the inner
+                            # gateway finished its own cleanup. Frames after
+                            # [DONE] are protocol noise and are not parsed.
+                            continue
                         stripped = line.strip()
                         if not stripped or stripped.startswith(":"):
                             continue
@@ -218,7 +299,15 @@ class UITestChatStream:
                         if not data:
                             continue
                         if data == "[DONE]":
-                            break
+                            # Never close the gateway just because [DONE] was
+                            # seen: cancelling its response here skips
+                            # runtime.record_success()/metrics and aborts the
+                            # native completion's aclose(), which deletes the
+                            # stateless upstream chat. Read until EOF instead;
+                            # TEST_CHAT_TOTAL_TIMEOUT_SECONDS still bounds a
+                            # stalled upstream.
+                            saw_done = True
+                            continue
                         try:
                             payload = json.loads(data)
                         except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
@@ -233,19 +322,20 @@ class UITestChatStream:
                                 else "Провайдер вернул ошибку."
                             )
                             code_source = error.get("code") if isinstance(error, dict) else None
-                            terminal = True
-                            yield sse_event(
-                                "error",
-                                {
-                                    "message": redact_text(
-                                        message if isinstance(message, str) else "",
-                                        limit=500,
-                                    )
-                                    or "Провайдер вернул ошибку.",
-                                    "code": _error_code(code_source),
-                                },
-                            )
-                            return
+                            pending_error = {
+                                "message": redact_text(
+                                    message if isinstance(message, str) else "",
+                                    limit=500,
+                                )
+                                or "Провайдер вернул ошибку.",
+                                "code": _error_code(code_source),
+                            }
+                            # Report the error only after the stream reaches
+                            # EOF: closing now would cancel the inner gateway's
+                            # failure metrics and the native provider's
+                            # cleanup. Stop parsing; later frames are ignored.
+                            saw_done = True
+                            continue
                         content, reasoning, finish, usage = _delta_parts(payload)
                         if content or reasoning or finish or usage:
                             saw_payload = True
@@ -259,6 +349,10 @@ class UITestChatStream:
                             finish_reason = finish
                 if terminal:
                     return
+                if pending_error is not None:
+                    terminal = True
+                    yield sse_event("error", pending_error)
+                    return
                 if not saw_payload:
                     terminal = True
                     yield sse_event(
@@ -269,52 +363,62 @@ class UITestChatStream:
                         },
                     )
                     return
+                if not saw_done and finish_reason is None:
+                    terminal = True
+                    yield sse_event(
+                        "error",
+                        {
+                            "message": "Провайдер вернул незавершённый поток.",
+                            "code": "upstream_stream_incomplete",
+                        },
+                    )
+                    return
                 terminal = True
                 yield sse_event("done", {"finish_reason": finish_reason or "stop"})
             except TimeoutError:
-                if not terminal:
-                    terminal = True
-                    yield sse_event(
-                        "error",
-                        {
-                            "message": "Превышено время ожидания ответа провайдера.",
-                            "code": "upstream_timeout",
-                        },
-                    )
-            except httpx.TimeoutException:
-                if not terminal:
-                    terminal = True
-                    yield sse_event(
-                        "error",
-                        {
-                            "message": "Превышено время ожидания ответа провайдера.",
-                            "code": "upstream_timeout",
-                        },
-                    )
-            except httpx.HTTPError:
-                if not terminal:
-                    terminal = True
-                    yield sse_event(
-                        "error",
-                        {
-                            "message": "Не удалось получить ответ от шлюза.",
-                            "code": "upstream_unavailable",
-                        },
-                    )
-            except Exception:  # noqa: BLE001 - a streaming endpoint must terminate cleanly
-                logger.warning(
-                    "ui test-chat stream failed",
-                    extra={"event": "ui.test_chat.error", "status": "failed"},
+                event, payload = failure_terminal(
+                    log_message="ui test-chat stream timed out",
+                    fallback={
+                        "message": "Превышено время ожидания ответа провайдера.",
+                        "code": "upstream_timeout",
+                    },
                 )
                 if not terminal:
                     terminal = True
-                    yield sse_event(
-                        "error",
-                        {
-                            "message": "Внутренняя ошибка тестового запроса.",
-                            "code": "ui_stream_error",
-                        },
-                    )
+                    yield sse_event(event, payload)
+            except httpx.TimeoutException:
+                event, payload = failure_terminal(
+                    log_message="ui test-chat stream timed out",
+                    fallback={
+                        "message": "Превышено время ожидания ответа провайдера.",
+                        "code": "upstream_timeout",
+                    },
+                )
+                if not terminal:
+                    terminal = True
+                    yield sse_event(event, payload)
+            except httpx.HTTPError:
+                event, payload = failure_terminal(
+                    log_message="ui test-chat stream failed",
+                    fallback={
+                        "message": "Не удалось получить ответ от шлюза.",
+                        "code": "upstream_unavailable",
+                    },
+                )
+                if not terminal:
+                    terminal = True
+                    yield sse_event(event, payload)
+            except Exception:  # noqa: BLE001 - a streaming endpoint must terminate cleanly
+                event, payload = failure_terminal(
+                    log_message="ui test-chat stream failed",
+                    fallback={
+                        "message": "Внутренняя ошибка тестового запроса.",
+                        "code": "ui_stream_error",
+                    },
+                )
+                if not terminal:
+                    terminal = True
+                    yield sse_event(event, payload)
         finally:
             self._task = None
             await self.aclose()
@@ -332,18 +436,54 @@ class UITestChatStream:
             cleanup = asyncio.create_task(self._close_resources(), name="ui-test-chat-cleanup")
             self._cleanup_task = cleanup
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + TEST_CHAT_CLEANUP_TIMEOUT_SECONDS
         cancelled = False
-        while True:
-            try:
-                # Run cleanup in its own task so a cancellation of the response
-                # task cannot interrupt it between upstream and client close.
-                await asyncio.shield(cleanup)
-                break
-            except asyncio.CancelledError:
-                cancelled = True
-                if cleanup.done():
+        try:
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    cleanup.cancel()
+                    logger.warning(
+                        "ui test-chat cleanup timed out",
+                        extra={"event": "ui.test_chat.error", "status": "failed"},
+                    )
+                    # Let the cancellation reach the cleanup task before returning.
+                    await asyncio.sleep(0)
+                    raise TimeoutError("ui test-chat cleanup timed out")
+                try:
+                    # Run cleanup in its own task so a cancellation of the response
+                    # task cannot interrupt it between upstream and client close;
+                    # the shield still keeps it bounded by the shared deadline.
+                    await asyncio.wait_for(asyncio.shield(cleanup), timeout=remaining)
                     break
-                continue
+                except asyncio.CancelledError:
+                    cancelled = True
+                    if cleanup.done():
+                        break
+                    continue
+                except TimeoutError:
+                    cleanup.cancel()
+                    logger.warning(
+                        "ui test-chat cleanup timed out",
+                        extra={"event": "ui.test_chat.error", "status": "failed"},
+                    )
+                    await asyncio.sleep(0)
+                    raise TimeoutError("ui test-chat cleanup timed out") from None
+        except (asyncio.CancelledError, TimeoutError):
+            # Both are handled above and keep their existing meaning: a timeout
+            # leaves the cancelled cleanup task referenced so the next aclose()
+            # can surface it, and the caller's cancellation keeps propagating.
+            raise
+        except BaseException:
+            # The cleanup task failed (for example an upstream aclose() raised
+            # before the client was closed). Forget it so a repeated aclose()
+            # starts a fresh attempt instead of re-raising the stored exception
+            # forever. ``cleanup.result()`` below still handles failures that
+            # surface after the wait returned normally.
+            self._closed = False
+            self._cleanup_task = None
+            raise
 
         try:
             cleanup.result()
@@ -395,7 +535,18 @@ def safe_header(response: httpx.Response, name: str) -> str | None:
     return cleaned[:200] or None
 
 
+def _chat_reused(response: httpx.Response) -> bool | None:
+    """Read the gateway sticky-chat flag; anything but ``true``/``false`` is null."""
+    value = response.headers.get("x-freeproxy-chat-reused")
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    return None
+
+
 __all__ = [
+    "TEST_CHAT_CLEANUP_TIMEOUT_SECONDS",
     "TEST_CHAT_MAX_TOKENS_CAP",
     "TEST_CHAT_TOTAL_TIMEOUT_SECONDS",
     "UITestChatResponse",
