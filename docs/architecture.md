@@ -4,7 +4,8 @@
 
 Пять основных upstream-протоколов работают внутри одного FastAPI-сервиса:
 
-- GLM: подпись, legacy Aliyun captcha/device-token pool (opt-in), WAF-ошибки, SSE;
+- GLM: подпись, completion, edit-SSE, WAF-ошибки; captcha не решается и не
+  выдаётся (fail-closed);
 - Qwen: встроенный Playwright-page для WAF-защищённых запросов, SSE;
 - DeepSeek: PoW через `wasmtime`, сессии, SSE, tool shim;
 - GigaChat: OAuth-токен, валидация `2xx` и проброс валидных OpenAI JSON/SSE;
@@ -104,10 +105,9 @@ SOCKS5. Если в регионе нет здорового endpoint'а (или
 | `native/deepseek.py` | DeepSeek: сессия, completion, SSE, tools, OpenAI JSON/SSE |
 | `native/pow.py` | DeepSeek PoW: WASM через `wasmtime`, `X-DS-PoW-Response` |
 | `native/qwen.py` | Qwen: Playwright page context, chat/SSE, tools |
-| `native/glm.py` | GLM: подпись, completion, edit-SSE, tools; legacy captcha только при `FP_GLM_CAPTCHA_SOLVER=1` |
+| `native/glm.py` | GLM: подпись, completion, edit-SSE, tools; captcha не решается, без `captcha_verify_param` fail-closed |
 | `native/giga.py` | GigaChat: OAuth-токен, tools→legacy functions, JSON/SSE translation, маппинг ошибок |
 | `native/arena.py` | Arena.ai experimental: cookie-сессия, Playwright page fetch, Vercel-поток |
-| `native/glm_captcha/` | порт Aliyun device-token/captcha (MIT) |
 | `verification/` | детектор captcha/WAF/auth, single-flight broker, профили, CLI, audit |
 | `middleware.py` | request ID, security headers, structured access log |
 | `logging.py` | JSON/text formatters + bounded redacted `LogBuffer` для UI |
@@ -265,10 +265,9 @@ health, breaker и метрики не штрафуются.
 Перед включением `chat_reuse` нужен реальный
 [probe](providers/sticky-chat.md) на своём аккаунте: для DeepSeek и Qwen —
 `reuse_ok=true` и `context_ok=true` (для production-delta у Qwen ещё
-`strategy=delta`), для GLM — extended-вариант с `strategy=extended`,
-`reuse_ok=true` и `context_ok=true`. Upstream `t2t` у Qwen может принять chat,
-не подмешивая историю; GLM без `FP_GLM_CAPTCHA_SOLVER=1` остаётся fail-closed и
-captcha не обходит. Без `chat_reuse` или без внутреннего ключа поведение
+`strategy=delta`). Upstream `t2t` у Qwen может принять chat, не подмешивая
+историю; GLM в gateway остаётся fail-closed: `captcha_verify_param` не выдаётся
+и captcha не обходится. Без `chat_reuse` или без внутреннего ключа поведение
 провайдеров прежнее.
 
 ## Лимиты и cooldown
@@ -320,7 +319,7 @@ JSON: используются `${ENV_VAR}` / `${ENV_VAR:-default}`. При от
 - По умолчанию bind `127.0.0.1`.
 - Все провайдеры работают внутри процесса; портов `3001/3264/9655` больше нет.
 - Для Docker используйте `config/providers.docker.json` и mount `./secrets`
-  (writable: GLM consumes device tokens); образ содержит Chromium для Qwen.
+  (writable для token store); образ содержит Chromium для Qwen.
   Arena в Docker-конфиге выключена: без видимого Chrome Cloudflare/reCAPTCHA
   блокирует запросы, поэтому Docker не рекомендуется для её opt-in.
   См. `docker-compose.yml`.

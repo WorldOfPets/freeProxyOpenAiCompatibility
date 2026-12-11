@@ -23,7 +23,7 @@ from pydantic import ValidationError
 
 from .auth.store import AuthStoreError, TokenStore
 from .auth.yandex_state import yandex_auth_state
-from .cli_io import json_dumps, make_output_robust
+from .cli_io import JsonErrorArgumentParser, json_dumps, make_output_robust
 from .config import (
     ConfigurationError,
     ProxyConfig,
@@ -36,7 +36,13 @@ from .config import (
     resolve_giga_env,
     validation_errors,
 )
-from .egress import EgressProxyMode, ProxyEndpoint, parse_proxy_regions, parse_proxy_urls
+from .egress import (
+    EgressProxyMode,
+    ProxyEndpoint,
+    parse_proxy_regions,
+    parse_proxy_urls,
+)
+from .ports import parse_port
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -124,11 +130,11 @@ def _host_port(settings: Settings | None, raw: dict[str, str]) -> tuple[str, int
         port = settings.port
     else:
         try:
-            port = int((env_value(raw, "FP_PORT") or str(DEFAULT_PORT)).strip())
+            port = parse_port(env_value(raw, "FP_PORT"))
         except ValueError:
+            # Status is read-only; an invalid port is reported by the settings
+            # error and the default is only used to keep the display useful.
             port = DEFAULT_PORT
-    if not 1 <= port <= 65535:
-        port = DEFAULT_PORT
     return host.strip() or DEFAULT_HOST, port
 
 
@@ -983,13 +989,17 @@ def _strict_failure(data: dict[str, Any]) -> bool:
     if data["settings"].get("error"):
         return True
     gateway = data["gateway"]
-    if gateway["checked"] and (not gateway["up"] or gateway["ready"] is not True):
+    if not gateway["checked"]:
+        # --no-network leaves the gateway state unknown; strict mode cannot
+        # claim a healthy gateway without probing it.
+        return True
+    if not gateway["up"] or gateway["ready"] is not True:
         return True
     return not any(provider["enabled"] for provider in data["providers"])
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonErrorArgumentParser(
         prog="freeproxy-status",
         description="Read-only status of a FreeProxyAPI installation.",
     )
@@ -1002,7 +1012,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="exit 1 when the gateway is down/not ready or no provider is enabled",
+        help=(
+            "exit 1 when settings fail, the gateway is down/not ready or unknown, "
+            "or no provider is enabled"
+        ),
     )
     parser.add_argument(
         "--base-url",

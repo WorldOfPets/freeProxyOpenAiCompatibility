@@ -70,14 +70,6 @@ def _challenge_response() -> httpx.Response:
     )
 
 
-class _Solver:
-    async def get(self) -> str:
-        return "captcha-param"
-
-    async def aclose(self) -> None:
-        return None
-
-
 # --- delta prompts ----------------------------------------------------------
 
 
@@ -414,7 +406,7 @@ async def test_glm_reuses_chat_id_and_keeps_chat(tmp_path):
 
     transport = GlmHttpTransport(
         _glm_store(tmp_path),
-        captcha_solver=_Solver(),  # type: ignore[arg-type]
+        captcha_param="captcha-param",
         transport=httpx.MockTransport(handler),
     )
     completion = await transport.open_completion(
@@ -456,7 +448,7 @@ async def test_glm_default_delete_on_close_removes_generated_chat(tmp_path):
 
     transport = GlmHttpTransport(
         _glm_store(tmp_path),
-        captcha_solver=_Solver(),  # type: ignore[arg-type]
+        captcha_param="captcha-param",
         transport=httpx.MockTransport(handler),
     )
     completion = await transport.open_completion("hi", "glm-5.3", [])

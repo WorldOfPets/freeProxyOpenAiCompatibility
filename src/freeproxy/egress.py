@@ -8,8 +8,8 @@ proxy is unavailable requests fail closed instead of falling back to a direct
 connection.
 
 Interactive auth and captcha helpers stay direct: ``freeproxy-auth``,
-``freeproxy-verify``, the GigaChat OAuth token endpoint, the Aliyun captcha SDK
-and CA installation never use this pool.  The Qwen/Arena gateway browser
+``freeproxy-verify``, the GigaChat OAuth token endpoint and CA installation
+never use this pool.  The Qwen/Arena gateway browser
 context is different: when a provider opts in, the whole Playwright browser
 (page load, in-page ``fetch`` and any WAF/Cloudflare challenge it triggers)
 uses the proxy, because Playwright cannot select a proxy per request.  That is

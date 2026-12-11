@@ -56,10 +56,10 @@ as a documentation nit.
   provider ToS and accounts may be restricted. It is intended for local
   experiments, not production.
 - Upstreams must be authorized manually; the gateway does not open a browser and
-  does not bypass captcha by default. The only exception is the legacy GLM
-  solver, enabled explicitly with `FP_GLM_CAPTCHA_SOLVER=1` (unsupported). For
-  expired sessions/captcha, use `freeproxy-verify`; it opens the profile only
-  after your confirmation.
+  never bypasses captcha. Automatic captcha solving is not supported, including
+  GLM: the gateway does not mint `captcha_verify_param`, so native GLM fails
+  closed. For expired sessions, use `freeproxy-verify`; it opens the profile
+  only after your confirmation.
 - GLM, Qwen, DeepSeek and GigaChat may change internal APIs, limits and model
   names. When something breaks, check the upstream first, then run
   `scripts/check_upstreams.py`.
@@ -88,8 +88,8 @@ as a documentation nit.
   not a loopback peer, `FP_TRUST_PROXY_HEADERS=true`. Enable the flag only when
   the proxy removes client `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP`;
   otherwise scheme/Origin and throttling can be spoofed.
-- Never log `.env`, `secrets/tokens.json`, `deepseek-auth.json`, `session/`,
-  `tokens.sqlite` or browser profiles. `secrets/` is excluded through
+- Never log `.env`, `secrets/tokens.json`, `deepseek-auth.json`, `session/`
+  or browser profiles. `secrets/` is excluded through
   `.gitignore`.
 - `X-Forwarded-For` is not used to identify API clients: `freeproxy` and the
   Docker image run uvicorn with `--no-proxy-headers`. Behind a reverse proxy,

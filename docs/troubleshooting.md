@@ -108,6 +108,20 @@ Get-NetTCPConnection -LocalPort 8080
 
 Или задайте `FP_PORT=8081` и обновите `settings.baseURL` в OpenCode.
 
+### `FP_PORT must be an integer between 1 and 65535`
+
+`FP_PORT` содержит `0`, значение больше `65535`, не число или неканонические
+цифры вроде `+1`/`1_000`. Пустое значение (`FP_PORT=`) ошибкой не является:
+launcher и Settings используют `8080`. `freeproxy-up` и `freeproxy-init` теперь
+fail-closed: ошибка появляется до записи `.env`, бэкапа и запуска, включая
+`--force-env`. Эффективный порт: `--port` или порт из `--base-url` (флаги
+взаимоисключающие), иначе `FP_PORT` из process environment, иначе из `.env`,
+иначе `8080`; `--force-env` записывает валидный эффективный порт. Исправьте
+`.env`/окружение или передайте `--port <1..65535>`.
+`freeproxy-status`, `freeproxy-check` (display/probe) и `freeproxy-down`
+(best-effort stop) могут показать/использовать default `8080`, но шлюз с таким
+`.env` не стартует.
+
 ## Токены провайдеров
 
 Сначала:
@@ -163,11 +177,10 @@ TUI в `freeproxy-up`, провайдер не появился, `Model unavaila
 - Arena в Docker-конфиге выключена (`"enabled": false`). Не включайте её в
   контейнере по умолчанию: без видимого Chrome Cloudflare/reCAPTCHA, скорее
   всего, заблокирует запросы; local opt-in рассчитан на видимый браузер.
-- Образ содержит Chromium для Qwen; `secrets/` монтируется writable, потому что
-  GLM удаляет израсходованные device-токены из `tokens.sqlite`; `.env` читается
-  compose, а не образом.
-- Для GLM положите `tokens.sqlite` в `secrets/` и задайте `FP_GLM_TOKENS_DB`
-  (значение из `.env` применяется и имеет приоритет над путями по умолчанию).
+- Образ содержит Chromium для Qwen; `secrets/` монтируется writable для
+  token store; `.env` читается compose, а не образом.
+- Native GLM не решает captcha и по умолчанию отвечает fail-closed:
+  используйте DeepSeek/Qwen или другого провайдера.
 - Проверка:
 
 ```bash

@@ -1,10 +1,13 @@
 """Stage 6: проверка реальной работоспособности.
 
-Thin wrapper around :func:`freeproxy.check.run_checks`, which already probes
-``/health``, ``/readyz``, ``/v1/models`` and sends one real chat request. The
-wizard reuses its :class:`freeproxy.check.CheckReport` untouched so the final
-verdict matches what ``freeproxy-check`` would print. Keys are never echoed:
-the report only carries HTTP status codes and short messages.
+Thin wrapper around :func:`freeproxy.check.run_checks`, which probes
+``/health``, ``/readyz``, ``/v1/models`` and may send one real chat request.
+Chat is skipped when it is an explicit ``--yes`` run or when ``/readyz`` is
+not ready; the skipped check is not a failure. The wizard reuses the
+:class:`freeproxy.check.CheckReport` shape, but automatic checks can report an
+explicit ``SKIP`` for chat, so the verdict may differ from a default
+``freeproxy-check`` run. Keys are never echoed: the report only carries HTTP
+status codes and short messages.
 """
 
 from __future__ import annotations
@@ -43,6 +46,8 @@ def verify_gateway(
     *,
     model: str = "auto",
     include_chat: bool = True,
+    chat_skip_reason: str | None = None,
+    skip_chat_when_unready: bool = False,
     transport: httpx.BaseTransport | None = None,
 ) -> VerifyOutcome:
     """Run the end-to-end smoke check against *origin*."""
@@ -52,6 +57,8 @@ def verify_gateway(
         api_key,
         model=model,
         include_chat=include_chat,
+        chat_skip_reason=chat_skip_reason,
+        skip_chat_when_unready=skip_chat_when_unready,
         transport=transport,
     )
     return VerifyOutcome(report)

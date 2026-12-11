@@ -2,7 +2,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from scripts.check_docs_links import check_link, heading_slugs, iter_links, slugify
+import pytest
+
+from scripts.check_docs_links import (
+    DEFAULT_ROOT,
+    build_parser,
+    check_link,
+    heading_slugs,
+    iter_links,
+    main,
+    slugify,
+)
 
 
 def test_slugify_preserves_trailing_and_double_hyphens() -> None:
@@ -81,3 +91,69 @@ def test_self_anchor_resolves_and_missing_anchor_is_reported(tmp_path: Path) -> 
     assert iter_links(document) == [(3, "#foo"), (4, "#bar")]
     assert check_link(tmp_path, document, 3, "#foo", {}) is None
     assert check_link(tmp_path, document, 4, "#bar", {}) == "missing anchor #bar in doc.md"
+
+
+def test_main_help_exits_zero(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--help"])
+
+    assert exc_info.value.code == 0
+    out = capsys.readouterr().out
+    assert out.startswith("usage:")
+    assert "--help" in out
+
+
+def test_default_root_is_repository_root() -> None:
+    assert build_parser().parse_args([]).root == DEFAULT_ROOT
+
+
+def test_main_rejects_missing_root(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "missing"
+
+    assert main([str(missing)]) == 2
+
+    err = capsys.readouterr().err
+    assert err.startswith("error: root does not exist:")
+    assert "missing" in err
+
+
+def test_main_rejects_file_root(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    file_path = tmp_path / "doc.md"
+    file_path.write_text("# Doc\n", encoding="utf-8")
+
+    assert main([str(file_path)]) == 2
+
+    err = capsys.readouterr().err
+    assert err.startswith("error: root is not a directory:")
+    assert "doc.md" in err
+
+
+def test_main_reports_broken_links(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "good.md").write_text("# Good\n\n[self](#good)\n", encoding="utf-8")
+    (tmp_path / "bad.md").write_text("[missing](missing.md)\n", encoding="utf-8")
+
+    assert main([str(tmp_path)]) == 1
+
+    assert capsys.readouterr().out == "bad.md:1: missing target: missing.md\n"
+
+
+def test_main_returns_zero_for_clean_root(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "doc.md").write_text("# Doc\n", encoding="utf-8")
+
+    assert main([str(tmp_path)]) == 0
+
+    assert capsys.readouterr().out == ""

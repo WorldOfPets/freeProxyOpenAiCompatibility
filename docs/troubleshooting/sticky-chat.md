@@ -31,9 +31,9 @@ Busy не считается ошибкой upstream и не влияет на h
 - запись вытеснена по `FP_CHAT_SESSION_MAX_ENTRIES`, файл хранилища больше
   8 MiB (при чтении на старте) или повреждён — реестр стартует пустым, история
   клиента не теряется;
-- для Qwen/GLM не пройден probe (`reuse_ok=true` и `context_ok=true`; GLM —
-  `strategy=extended`), либо GLM без `FP_GLM_CAPTCHA_SOLVER=1` не может решить
-  captcha. Реальный probe перед включением обязателен. Полные условия и
+- для Qwen/GLM не пройден probe (`reuse_ok=true` и `context_ok=true`), либо
+  GLM остаётся fail-closed: `captcha_verify_param` не выдаётся, captcha не
+  решается. Реальный probe перед включением обязателен. Полные условия и
   команды — в [providers/sticky-chat.md](../providers/sticky-chat.md).
 
 ## Sticky chat и shared API key

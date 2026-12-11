@@ -221,10 +221,9 @@ dirty/оборванный ход, смена модели, `tools` или syste
 [probe](providers/sticky-chat.md) на своём аккаунте. Для DeepSeek и Qwen нужны
 `reuse_ok=true` и `context_ok=true`; для Qwen production-путь подтверждает
 `strategy=delta`, потому что upstream `t2t` может принять chat, не подмешивая
-историю. Для GLM нужен extended-вариант (`strategy=extended`) с
-`reuse_ok=true` и `context_ok=true`; без `FP_GLM_CAPTCHA_SOLVER=1` GLM остаётся
-fail-closed и captcha не обходит. По умолчанию (`chat_reuse: false`) поведение
-всех провайдеров прежнее.
+историю. GLM в gateway остаётся fail-closed, потому что
+`captcha_verify_param` не выдаётся и captcha не обходится. По умолчанию
+(`chat_reuse: false`) поведение всех провайдеров прежнее.
 
 ### Заголовки ответа
 
@@ -356,7 +355,9 @@ Alias'ы и маршрутизация при этом продолжают пр
 
 Посмотреть алиасы, провайдеров и тот же список моделей без запуска клиента:
 `uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`);
-подробнее — [README](../README.md#модели-и-алиасы). Вывод `--json` у CLI-команд
+подробнее — [README](../README.md#модели-и-алиасы). При ошибке команда с
+`--json` печатает в stdout `{"ok": false, "error": ...}` и сохраняет exit code;
+без `--json` остаётся человекочитаемый вывод. Вывод `--json` у CLI-команд
 ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. На не-UTF консоли обычный
 вывод продолжает работать: символы, которые не может закодировать её кодовая
 страница, заменяются на `?` в stdout и на `\uXXXX` в stderr, а JSON остаётся
@@ -376,10 +377,13 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
   "version": "0.1.0",
   "environment": "local",
   "uptime_seconds": 42.1,
-  "providers": 3,
+  "providers": 7,
   "paused": false
 }
 ```
+
+`providers` — число configured provider runtime'ов, включая выключенные; в
+стандартном `config/providers.json` их 7.
 
 ### `GET /readyz`
 
@@ -398,6 +402,7 @@ ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. 
 }
 ```
 
+Пример сокращён: `/readyz` перечисляет только включённых провайдеров.
 Публичный `/readyz` не раскрывает коды/латентность/режим upstream'ов.
 Детали доступны в `/admin/status`. При включённой паузе `/readyz` сразу
 отвечает `503` со `status: paused` и `Cache-Control: no-store`, намеренно без
@@ -649,12 +654,12 @@ target могут не попасть в ответ и раствориться 
 ```json
 {
   "error": {
-    "message": "Provider 'glm' requires manual verification: Aliyun captcha",
+    "message": "Provider 'qwen' requires manual verification: captcha challenge",
     "type": "verification_required",
     "code": "captcha_required",
     "param": null,
-    "provider": "glm",
-    "hint": "Run `uv run freeproxy-verify --provider glm` ...",
+    "provider": "qwen",
+    "hint": "Run `uv run freeproxy-verify --provider qwen` and complete the challenge manually in the opened browser profile.",
     "verification": {
       "id": "ver_abc123",
       "reason": "captcha",

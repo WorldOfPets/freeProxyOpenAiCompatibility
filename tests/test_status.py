@@ -219,6 +219,32 @@ def test_gateway_up_with_admin_key_uses_admin_providers(
     json.dumps(data)
 
 
+def test_strict_passes_when_gateway_is_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        if request.url.path == "/admin/providers":
+            return httpx.Response(200, json=_admin_provider_payload())
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    monkeypatch.setattr(status, "_new_client", lambda: _client_for(handler))
+
+    assert status.main(["--strict", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["gateway"]["checked"] is True
+    assert payload["gateway"]["up"] is True
+    assert payload["gateway"]["ready"] is True
+
+
 def test_admin_403_falls_back_to_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup(tmp_path)
 
@@ -264,6 +290,11 @@ def test_no_admin_key_falls_back_to_models(tmp_path: Path, monkeypatch: pytest.M
     data = status.collect(cwd=tmp_path)
     assert data["gateway"]["source"] == "models"
     assert data["gateway"]["model_count"] == 1
+
+
+def test_host_port_invalid_fp_port_falls_back_for_display() -> None:
+    assert status._host_port(None, {"FP_PORT": "abc"}) == ("127.0.0.1", 8080)
+    assert status._host_port(None, {"FP_PORT": "70000"}) == ("127.0.0.1", 8080)
 
 
 def test_gateway_down_keeps_local_data_and_strict_fails(
@@ -312,6 +343,36 @@ def test_no_network_makes_no_http_calls(
     assert output["gateway"]["up"] is None
     assert output["gateway"]["ready"] is None
     assert output["providers"]
+
+
+def test_strict_fails_when_gateway_state_is_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    def fail() -> httpx.Client:
+        raise AssertionError("--no-network must not create an HTTP client")
+
+    monkeypatch.setattr(status, "_new_client", fail)
+    assert status.main(["--no-network", "--strict", "--json"]) == 1
+    output = json.loads(capsys.readouterr().out)
+    assert output["gateway"]["checked"] is False
+    assert output["providers"]
+    assert all(provider["enabled"] for provider in output["providers"])
+
+
+def test_bad_flag_with_json_prints_json(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        status.main(["--json", "--nope"])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unrecognized arguments" in payload["error"]
 
 
 def test_auth_store_and_gigachat_states_without_secrets(

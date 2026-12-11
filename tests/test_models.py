@@ -311,3 +311,85 @@ def test_bad_flag_exits_two() -> None:
     with pytest.raises(SystemExit) as info:
         models.main(["--nope"])
     assert info.value.code == 2
+
+
+def test_bad_flag_with_json_prints_json(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        models.main(["--nope", "--json"])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unrecognized arguments" in payload["error"]
+
+
+def test_aliases_with_provider_keeps_current_behaviour(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    assert models.main(["--no-network", "--provider", "giga", "--aliases"]) == 0
+    output = capsys.readouterr().out
+    assert "auto: giga/GigaChat-Pro -> glm/glm-4.7" in output
+    assert "Модели по провайдерам" not in output
+
+
+def test_aliases_with_json_is_ignored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    assert models.main(["--no-network", "--aliases", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["aliases"] == {"auto": ["giga/GigaChat-Pro", "glm/glm-4.7"]}
+
+
+def test_json_after_double_dash_keeps_human_output(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        models.main(["--no-network", "--", "--json"])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "unrecognized arguments" in captured.err
+
+
+def test_usage_error_with_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    assert models.main(["--no-network", "--provider", "nope", "--json"]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unknown provider" in payload["error"]
+
+
+def test_models_error_with_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path)
+    (tmp_path / "config" / "providers.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    assert models.main(["--no-network", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "config:" in payload["error"]

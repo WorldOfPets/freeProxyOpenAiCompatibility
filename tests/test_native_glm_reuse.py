@@ -54,14 +54,6 @@ def _error_sse() -> bytes:
     return b'data: {"error": {"code": 500, "message": "boom"}}\n\n'
 
 
-class _FakeSolver:
-    async def get(self) -> str:
-        return "captcha-param"
-
-    async def warm(self) -> str:
-        return await self.get()
-
-
 class _BlockingSSEStream(httpx.AsyncByteStream):
     """Upstream stream that keeps the connection open after the first frame."""
 
@@ -117,7 +109,7 @@ def _service(
 ) -> GlmService:
     transport = GlmHttpTransport(
         store,
-        captcha_solver=_FakeSolver(),  # type: ignore[arg-type]
+        captcha_param="captcha-param",
         transport=httpx.MockTransport(handler),
     )
     return GlmService(store, transport, chat_sessions=registry)
@@ -494,7 +486,7 @@ async def test_custom_provider_id_uses_its_own_registry_namespace(tmp_path):
     registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
     transport = GlmHttpTransport(
         store,
-        captcha_solver=_FakeSolver(),  # type: ignore[arg-type]
+        captcha_param="captcha-param",
         transport=httpx.MockTransport(_handler(seen, [_sse("hello")])),
     )
     app = create_glm_app(
@@ -758,7 +750,7 @@ async def test_native_route_reads_chat_key_header(tmp_path):
     registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
     transport = GlmHttpTransport(
         store,
-        captcha_solver=_FakeSolver(),  # type: ignore[arg-type]
+        captcha_param="captcha-param",
         transport=httpx.MockTransport(_handler(seen, [_sse("hello"), _sse("again")])),
     )
     app = create_glm_app(store, transport=transport, chat_sessions=registry)
@@ -788,6 +780,30 @@ async def test_native_route_reads_chat_key_header(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_open_completion_auth_dict_without_user_id_fails_closed(tmp_path):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    transport = GlmHttpTransport(
+        _store(tmp_path),
+        captcha_param="captcha-param",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(NativeError) as info:
+        await transport.open_completion(
+            "hello",
+            "glm-5.3",
+            [],
+            auth={"token": "not-a-jwt"},
+        )
+    error = info.value
+    assert error.status_code == 401
+    assert error.code == "upstream_auth_error"
+    assert error.verification_reason == "auth"
+    assert error.verification_action == "none"
+
+
+@pytest.mark.asyncio
 async def test_captcha_disabled_stays_fail_closed_with_sticky(tmp_path):
     store = _store(tmp_path)
     registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
@@ -795,7 +811,7 @@ async def test_captcha_disabled_stays_fail_closed_with_sticky(tmp_path):
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        raise AssertionError("no upstream call expected without a captcha solver")
+        raise AssertionError("no upstream call expected without captcha_verify_param")
 
     app = create_glm_app(
         store,
@@ -816,13 +832,13 @@ async def test_captcha_disabled_stays_fail_closed_with_sticky(tmp_path):
     assert response.status_code == 503
     assert body["code"] == "captcha_failed"
     assert body["verification_reason"] == "captcha"
-    assert body["verification_action"] == "env_config"
+    assert body["verification_action"] == "none"
     assert requests == []
     assert (await registry.stats())["entries"] == 0
 
 
 @pytest.mark.asyncio
-async def test_gateway_reports_verification_required_without_solver(tmp_path):
+async def test_gateway_reports_verification_required_without_captcha_param(tmp_path):
     store = _store(tmp_path)
     registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
     requests: list[httpx.Request] = []
@@ -870,6 +886,7 @@ async def test_gateway_reports_verification_required_without_solver(tmp_path):
     assert response.status_code == 503
     assert body["type"] == "verification_required"
     assert body["verification"]["reason"] == "captcha"
-    assert body["verification"]["action"] == "env_config"
+    assert body["verification"]["action"] == "none"
+    assert body["verification"]["status"] == "failed"
     assert requests == []
     assert (await registry.stats())["entries"] == 0

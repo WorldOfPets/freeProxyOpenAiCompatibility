@@ -39,30 +39,11 @@ from .common import (
     read_bounded_body,
     retry_after_seconds,
 )
-from .glm_captcha.solver import CaptchaError, GlmCaptchaSolver
 
 if TYPE_CHECKING:
     from ..chat_sessions import ChatSessionRegistry
 
 logger = logging.getLogger("freeproxy.native.glm")
-
-
-def _captcha_verification(message: str) -> tuple[str, str]:
-    """Map a solver failure to (reason, action) without exposing secrets."""
-    lowered = message.lower()
-    if (
-        "not configured" in lowered
-        or "fp_aliyun_captcha" in lowered
-        or "tokens.sqlite" in lowered
-        or "credentials" in lowered
-    ):
-        return "captcha", "env_config"
-    if "f001" in lowered:
-        return "captcha", "browser_captcha"
-    if "rgv587" in lowered or "too many requests" in lowered or "risk" in lowered:
-        return "captcha", "wait"
-    return "captcha", "browser_captcha"
-
 
 BASE_URL = "https://chat.z.ai"
 CHAT_PATH = "/api/v2/chat/completions"
@@ -389,8 +370,8 @@ def _native_error(
     if code in {401, 403, 40003} or (code is None and any(hint in lowered for hint in _AUTH_HINTS)):
         return NativeError(
             401,
-            "GLM web session is invalid or expired; "
-            "run `uv run freeproxy-auth login glm`. "
+            "GLM web session is invalid or expired; native GLM stays fail-closed; "
+            "use DeepSeek/Qwen or another provider. "
             f"Upstream: {text}",
             "upstream_auth_error",
         )
@@ -600,14 +581,17 @@ class GlmHttpTransport:
         self,
         store_path: Path,
         *,
-        captcha_solver: GlmCaptchaSolver | None = None,
+        captcha_param: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 600.0,
     ) -> None:
         self.store_path = Path(store_path)
-        # ``None`` means the automatic solver is disabled; the transport then
-        # fails closed in ``open_completion`` instead of minting a captcha.
-        self.captcha_solver = captcha_solver
+        # FreeProxyAPI never mints ``captcha_verify_param`` itself. The value is
+        # an explicit hook for embedders and tests; the gateway always leaves it
+        # unset, which makes ``open_completion`` fail closed.
+        self.captcha_param = (
+            captcha_param.strip() if isinstance(captcha_param, str) else captcha_param
+        )
         self.transport = transport
         self.timeout_seconds = timeout_seconds
 
@@ -617,28 +601,31 @@ class GlmHttpTransport:
         except AuthStoreError as exc:
             raise NativeError(
                 503,
-                f"GLM auth store is unreadable: {exc}",
+                f"GLM auth store is unreadable: {exc}. Native GLM stays fail-closed; "
+                "use DeepSeek/Qwen or another provider.",
                 "provider_not_configured",
                 verification_reason="auth",
-                verification_action="browser_login",
+                verification_action="none",
             ) from exc
         token = str(data.get("token") or data.get("zai_token") or "")
         if not token:
             raise NativeError(
                 503,
-                "GLM token is not configured. Run `uv run freeproxy-auth login glm`.",
+                "GLM token is not configured. Native GLM stays fail-closed; "
+                "use DeepSeek/Qwen or another provider.",
                 "provider_not_configured",
                 verification_reason="auth",
-                verification_action="browser_login",
+                verification_action="none",
             )
         user_id = str(data.get("user_id") or "") or decode_jwt_user(token)
         if not user_id:
             raise NativeError(
                 401,
-                "GLM token has no user id; run `uv run freeproxy-auth login glm`.",
+                "GLM token has no user id. Native GLM stays fail-closed; "
+                "use DeepSeek/Qwen or another provider.",
                 "upstream_auth_error",
                 verification_reason="auth",
-                verification_action="browser_login",
+                verification_action="none",
             )
         return token, user_id
 
@@ -678,43 +665,42 @@ class GlmHttpTransport:
         ``extra_body`` merges provider-specific continuation fields (message
         ids, a reduced ``messages`` list) used by the diagnostic probe.
         """
-        # Validate the auth store before the solver gate: a token that exists but
-        # lacks a user id is an auth problem even though proactive captcha solving
-        # is disabled and every request will still fail closed.
+        # Validate the auth store before the captcha gate: a token that exists
+        # but lacks a user id is an auth problem even though every request
+        # still fails closed without a pre-minted ``captcha_verify_param``.
         if isinstance(auth, dict) and auth:
             token = str(auth.get("token") or auth.get("zai_token") or "")
             user_id = str(auth.get("user_id") or "") or (decode_jwt_user(token) if token else "")
-            if not token or not user_id:
+            if not token:
+                raise NativeError(
+                    503,
+                    "GLM token is not configured. Native GLM stays fail-closed; "
+                    "use DeepSeek/Qwen or another provider.",
+                    "provider_not_configured",
+                    verification_reason="auth",
+                    verification_action="none",
+                )
+            if not user_id:
                 raise NativeError(
                     401,
-                    "GLM token has no user id; run `uv run freeproxy-auth login glm`.",
+                    "GLM token has no user id. Native GLM stays fail-closed; "
+                    "use DeepSeek/Qwen or another provider.",
                     "upstream_auth_error",
                     verification_reason="auth",
-                    verification_action="browser_login",
+                    verification_action="none",
                 )
         else:
             token, user_id = await self._auth_async()
-        if self.captcha_solver is None:
+        if not self.captcha_param:
             raise NativeError(
                 503,
-                "GLM automatic captcha solver is disabled. Set "
-                "FP_GLM_CAPTCHA_SOLVER=1 to enable the legacy solver. GLM cannot "
-                "complete requests without it.",
+                "GLM automatic captcha solving is not supported: FreeProxyAPI does "
+                "not mint captcha_verify_param. Use DeepSeek/Qwen or another provider.",
                 "captcha_failed",
                 verification_reason="captcha",
-                verification_action="env_config",
+                verification_action="none",
             )
-        try:
-            captcha_param = await self.captcha_solver.get()
-        except CaptchaError as exc:
-            reason, action = _captcha_verification(str(exc))
-            raise NativeError(
-                503,
-                str(exc),
-                "captcha_failed",
-                verification_reason=reason,
-                verification_action=action,
-            ) from exc
+        captcha_param = self.captcha_param
         signature, query = generate_signature(prompt, token, user_id)
         headers = self._headers(token, signature)
         session_chat_id = chat_id or str(uuid.uuid4())
@@ -755,11 +741,11 @@ class GlmHttpTransport:
                 if status in {401, 403} or "not authenticated" in snippet.lower():
                     raise NativeError(
                         401,
-                        "GLM web session is invalid or expired; "
-                        "run `uv run freeproxy-auth login glm`.",
+                        "GLM web session is invalid or expired; native GLM stays "
+                        "fail-closed; use DeepSeek/Qwen or another provider.",
                         "upstream_auth_error",
                         verification_reason="auth",
-                        verification_action="browser_login",
+                        verification_action="none",
                     )
                 if status == 429:
                     raise NativeError(
@@ -821,8 +807,7 @@ class GlmHttpTransport:
             await client.aclose()
 
     async def aclose(self) -> None:
-        if self.captcha_solver is not None:
-            await self.captcha_solver.aclose()
+        return None
 
 
 @dataclass(slots=True)
@@ -1239,11 +1224,6 @@ def create_glm_app(
     store_path: Path | str | None = None,
     *,
     transport: GlmTransport | None = None,
-    captcha_solver: GlmCaptchaSolver | None = None,
-    captcha_access_key: str = "",
-    captcha_secret_key: str = "",
-    tokens_db: Path | None = None,
-    captcha_solver_enabled: bool = False,
     http_transport: httpx.AsyncBaseTransport | None = None,
     timeout_seconds: float = 600.0,
     chat_sessions: ChatSessionRegistry | None = None,
@@ -1251,36 +1231,29 @@ def create_glm_app(
 ) -> FastAPI:
     """Build the native GLM ASGI app.
 
-    ``captcha_solver`` is an optional programmatic override and now requires
-    ``captcha_solver_enabled=True``: pass both to opt in explicitly. Embedders
-    that passed only ``captcha_solver`` must also set the flag (normally via
-    ``FP_GLM_CAPTCHA_SOLVER=1``) or the call raises ``ValueError``.
+    GLM has no built-in captcha solver and FreeProxyAPI never mints
+    ``captcha_verify_param``. The default HTTP transport therefore fails closed
+    with ``captcha_failed`` on every completion. Pass a custom ``transport`` or a
+    ``GlmHttpTransport`` with an explicit ``captcha_param`` to make chat
+    available; a ``GlmHttpTransport`` without one stays fail-closed.
 
     ``provider_id`` is the sticky-chat registry key (default ``glm``); the
     upstream auth store still uses the ``glm`` credentials.
     """
     paths = AuthPaths.from_env()
     resolved_store = Path(store_path or paths.store)
-    if captcha_solver is not None and not captcha_solver_enabled:
-        raise ValueError(
-            "captcha_solver requires captcha_solver_enabled=True; "
-            "set FP_GLM_CAPTCHA_SOLVER=1 to use a custom GLM captcha solver"
+    chat_available = transport is not None and (
+        not isinstance(transport, GlmHttpTransport) or bool(transport.captcha_param)
+    )
+    if not chat_available:
+        logger.warning(
+            "GLM native transport has no pre-minted captcha_verify_param; without "
+            "a token requests return provider_not_configured, with a token they "
+            "return 503 captcha_failed"
         )
     if transport is None:
-        if captcha_solver is None and captcha_solver_enabled:
-            captcha_solver = GlmCaptchaSolver(
-                access_key=captcha_access_key,
-                secret_key=captcha_secret_key,
-                tokens_db=tokens_db,
-            )
-        if captcha_solver is None:
-            logger.warning(
-                "GLM automatic captcha solver is disabled; GLM requests will "
-                "return 503 until FP_GLM_CAPTCHA_SOLVER=1 is set"
-            )
         transport = GlmHttpTransport(
             resolved_store,
-            captcha_solver=captcha_solver,
             transport=http_transport,
             timeout_seconds=timeout_seconds,
         )
@@ -1290,9 +1263,6 @@ def create_glm_app(
         chat_sessions=chat_sessions,
         provider_id=provider_id,
     )
-    solver_available = captcha_solver is not None or (
-        getattr(transport, "captcha_solver", None) is not None
-    )
     app = FastAPI()
     app.state.close = transport.aclose
     app.state.chat_sessions = chat_sessions
@@ -1300,15 +1270,15 @@ def create_glm_app(
     @app.get("/health")
     async def health() -> JSONResponse:
         configured = await asyncio.to_thread(service.configured)
-        # A token without a solver still guarantees a 503 on every GLM request,
-        # so readiness must reflect both requirements instead of the token only.
-        healthy = configured and solver_available
+        # A token without a chat-capable transport still guarantees a 503 on
+        # every GLM request, so readiness must reflect both requirements.
+        healthy = configured and chat_available
         return JSONResponse(
             status_code=200 if healthy else 503,
             content={
                 "healthy": healthy,
                 "mode": "native-glm",
-                "captcha_solver": "enabled" if solver_available else "disabled",
+                "chat_available": chat_available,
             },
         )
 
@@ -1355,10 +1325,11 @@ def create_glm_app(
             if not await asyncio.to_thread(service.configured):
                 raise NativeError(
                     503,
-                    "GLM token is not configured. Run `uv run freeproxy-auth login glm`.",
+                    "GLM token is not configured. Native GLM stays fail-closed; "
+                    "use DeepSeek/Qwen or another provider.",
                     "provider_not_configured",
                     verification_reason="auth",
-                    verification_action="browser_login",
+                    verification_action="none",
                 )
             # Internal sticky-chat correlation. It is set by the gateway only
             # for chat_reuse providers and is never forwarded upstream.

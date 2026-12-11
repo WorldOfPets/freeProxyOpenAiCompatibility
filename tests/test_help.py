@@ -110,8 +110,30 @@ def test_unknown_command_fails(capsys: pytest.CaptureFixture[str]) -> None:
 def test_unknown_command_json_fails(capsys: pytest.CaptureFixture[str]) -> None:
     assert help_module.main(["nope", "--json"]) == 1
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "unknown command" in captured.err
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unknown command" in payload["error"]
+
+
+def test_argparse_error_is_json_with_json_flag(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        help_module.main(["--json", "--nope"])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unrecognized arguments" in payload["error"]
+
+
+def test_help_still_prints_human_text(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        help_module.main(["--help"])
+    assert info.value.code == 0
+    assert "usage: freeproxy-help" in capsys.readouterr().out
 
 
 def test_import_failure_is_reported_without_traceback(

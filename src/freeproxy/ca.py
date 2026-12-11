@@ -15,6 +15,7 @@ enabled. The downloaded files are then validated locally before they are used.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import ssl
 import sys
@@ -28,7 +29,12 @@ from typing import Any
 import httpx
 from dotenv import dotenv_values
 
-from .cli_io import json_dumps, make_output_robust
+from .cli_io import (
+    JsonErrorArgumentParser,
+    emit_json_error,
+    json_dumps,
+    make_output_robust,
+)
 from .config import resolve_giga_env
 
 ROOT_URL = "https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt"
@@ -99,11 +105,12 @@ class RemoveResult:
     root: Path | None = None
     sub: Path | None = None
     # Internal plan detail; deliberately absent from ``as_json`` so the JSON
-    # shape stays {dry_run, bundle, removed, missing, root, sub}.
+    # shape stays {ok, dry_run, bundle, removed, missing, root, sub}.
     would_remove: list[Path] = field(default_factory=list)
 
     def as_json(self) -> dict[str, Any]:
         return {
+            "ok": True,
             "dry_run": self.dry_run,
             "bundle": str(self.bundle),
             "removed": [str(path) for path in self.removed],
@@ -514,6 +521,8 @@ def _positive_timeout(value: str) -> float:
         timeout = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError("timeout must be a number of seconds") from None
+    if not math.isfinite(timeout):
+        raise argparse.ArgumentTypeError("timeout must be a finite number")
     if timeout <= 0:
         raise argparse.ArgumentTypeError("timeout must be greater than zero")
     return timeout
@@ -525,13 +534,15 @@ def _install_command(args: argparse.Namespace) -> int:
     try:
         result = install(target_dir, force=args.force, timeout=args.timeout)
     except CAError as exc:
+        if getattr(args, "json", False):
+            return emit_json_error(str(exc), code=1)
         print(f"freeproxy-ca: error: {exc}", file=sys.stderr)
         return 1
     except (OSError, UnicodeError) as exc:
-        print(
-            f"freeproxy-ca: error: cannot write to {target_dir}: {_describe(exc)}",
-            file=sys.stderr,
-        )
+        message = f"cannot write to {target_dir}: {_describe(exc)}"
+        if getattr(args, "json", False):
+            return emit_json_error(message, code=1)
+        print(f"freeproxy-ca: error: {message}", file=sys.stderr)
         return 1
 
     root = result.root.resolve()
@@ -555,7 +566,10 @@ def _check_command(args: argparse.Namespace) -> int:
     path = resolve_bundle_path(path=args.path, env=values)
     result = check_bundle(path)
     if args.json:
-        print(json_dumps(result.as_json()))
+        if result.ok:
+            print(json_dumps(result.as_json()))
+        else:
+            return emit_json_error(result.error or "CA bundle check failed", code=1)
     elif result.ok:
         print(f"CA bundle OK: {result.path} ({result.size} bytes)")
     else:
@@ -605,6 +619,8 @@ def _remove_command(args: argparse.Namespace) -> int:
     try:
         plan = remove_ca(bundle, include_ca=args.all, dry_run=True)
     except CAError as exc:
+        if args.json:
+            return emit_json_error(str(exc), code=1)
         print(f"freeproxy-ca: error: {exc}", file=sys.stderr)
         return 1
 
@@ -622,6 +638,8 @@ def _remove_command(args: argparse.Namespace) -> int:
     try:
         result = remove_ca(bundle, include_ca=args.all, dry_run=False)
     except CAError as exc:
+        if args.json:
+            return emit_json_error(str(exc), code=1)
         print(f"freeproxy-ca: error: {exc}", file=sys.stderr)
         return 1
 
@@ -635,7 +653,7 @@ def _remove_command(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonErrorArgumentParser(
         prog="freeproxy-ca",
         description="Install and validate the Russian Trusted CA bundle for GigaChat.",
     )
@@ -694,7 +712,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     make_output_robust()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "remove" and args.json and not (args.yes or args.dry_run):
+        parser.error("--json requires --yes or --dry-run for remove")
     if args.command == "install":
         return _install_command(args)
     if args.command == "remove":

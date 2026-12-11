@@ -40,6 +40,7 @@ from .egress import (
     parse_proxy_urls,
 )
 from .errors import ConfigurationError
+from .ports import DEFAULT_PORT
 
 logger = logging.getLogger("freeproxy.config")
 
@@ -681,8 +682,9 @@ class _BlankGigaFilterSource(PydanticBaseSettingsSource):
     pydantic-settings treats a present-but-empty value as real, and it wins
     over ``AliasChoices`` before validation. Filtering the dotenv source result
     lets ``FP_GIGA_*`` fill the gap while every other empty setting keeps its
-    normal behaviour (including validation errors for ``FP_PORT=``). The
-    process-environment source is deliberately not wrapped.
+    normal behaviour. ``FP_PORT=`` is handled separately by the port validator
+    (blank means 8080, matching the launcher). The process-environment source
+    is deliberately not wrapped.
     """
 
     def __init__(self, source: PydanticBaseSettingsSource) -> None:
@@ -774,16 +776,6 @@ class Settings(BaseSettings):
     chat_session_max_entries: int = Field(default=256, ge=1, le=10_000)
     qwen_headless: bool = True
     arena_headless: bool = True
-    aliyun_captcha_access_key: SecretStr = SecretStr("")
-    aliyun_captcha_secret_key: SecretStr = SecretStr("")
-    # Optional harvested GLM device-token database. Empty/unset means "fall
-    # back to the built-in candidate paths" in the captcha solver.
-    glm_tokens_db: Path | None = None
-    # The legacy automatic GLM captcha solver is an unsupported operator
-    # exception and stays disabled unless explicitly opted in. Without it GLM
-    # fails closed with a captcha 503 instead of minting a captcha without a
-    # human.
-    glm_captcha_solver: bool = False
 
     # GigaChat (Sber) uses its own GIGA_* environment namespace rather than
     # the FP_ prefix; both spellings are accepted for compatibility.
@@ -888,6 +880,19 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_format: Literal["json", "text"] = "json"
 
+    @field_validator("port", mode="before")
+    @classmethod
+    def _blank_port_uses_default(cls, value: object) -> object:
+        """Treat a blank FP_PORT like an omitted one.
+
+        The launcher and docs define ``FP_PORT=`` as 8080. Without this,
+        pydantic would reject the same .env/process value that
+        ``freeproxy-up`` accepts, so dry-run and the real gateway disagree.
+        """
+        if isinstance(value, str) and not value.strip():
+            return DEFAULT_PORT
+        return value
+
     @field_validator("auth_store_path", mode="before")
     @classmethod
     def _blank_auth_store_path(cls, value: object) -> object:
@@ -904,17 +909,6 @@ class Settings(BaseSettings):
         value = value.upper()
         if value not in _LOG_LEVELS:
             raise ValueError(f"log level must be one of {sorted(_LOG_LEVELS)}")
-        return value
-
-    @field_validator("glm_tokens_db", mode="before")
-    @classmethod
-    def _blank_path_is_none(cls, value: object) -> object:
-        # Pydantic turns "" into a relative Path object (`.`) rather than
-        # failing, which would silently point the solver at the CWD. Treat
-        # unset/blank values as "not configured" instead.
-        if isinstance(value, str):
-            stripped = value.strip()
-            return Path(stripped) if stripped else None
         return value
 
     @field_validator("chat_sessions_file", mode="before")
@@ -1166,16 +1160,14 @@ class Settings(BaseSettings):
             self.providers_file,
             *_RESERVED_CHAT_SESSIONS_PATHS,
         ]
-        if self.glm_tokens_db is not None:
-            candidates.append(self.glm_tokens_db)
         target = self.chat_sessions_path
         if any(_paths_collide(target, candidate) for candidate in candidates):
             # Never echo the path itself: it may be an operator's private location.
             raise ValueError(
                 "effective chat_sessions_path (FP_CHAT_SESSIONS_FILE or the "
                 "derived default) must not point at or collide with auth_store_path, "
-                "providers_file, .env, the provider registry (config/providers.json "
-                "or config/providers.local.json) or glm_tokens_db; choose a "
+                "providers_file, .env or the provider registry "
+                "(config/providers.json or config/providers.local.json); choose a "
                 "separate path"
             )
         return self

@@ -352,18 +352,6 @@ def create_app(
                             settings.auth_store_path,
                             transport=(native_transports or {}).get("glm"),
                             http_transport=chat_transport,
-                            captcha_access_key=(
-                                settings.aliyun_captcha_access_key.get_secret_value()
-                                if settings.glm_captcha_solver
-                                else ""
-                            ),
-                            captcha_secret_key=(
-                                settings.aliyun_captcha_secret_key.get_secret_value()
-                                if settings.glm_captcha_solver
-                                else ""
-                            ),
-                            tokens_db=settings.glm_tokens_db,
-                            captcha_solver_enabled=settings.glm_captcha_solver,
                             chat_sessions=registry,
                             provider_id=provider.id,
                         )

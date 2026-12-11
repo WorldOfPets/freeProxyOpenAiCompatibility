@@ -47,7 +47,9 @@ uv run freeproxy-init
    молча.
 5. **Запускает шлюз** — и не поднимает второй экземпляр, если он уже работает.
 6. **Проверяет, что всё реально работает** — `health`, `readyz`, список моделей
-   и тестовый запрос к чату.
+   и тестовый запрос к чату. В автоматических проверках мастера chat-запрос
+   отправляется только если `/readyz` готов; в режиме `--yes` он пропускается,
+   но явный `--check --chat` важнее `--yes`.
 
 **Что вас защищает:**
 
@@ -62,12 +64,22 @@ uv run freeproxy-init
 Полезные режимы:
 
 - `uv run freeproxy-init --check` — только проверить, ничего не менять: без
-  временных файлов и без реального запроса в чат; добавьте `--chat`, если нужен
-  сквозной тест до провайдера;
+  временных файлов и без реального запроса в чат (в выводе будет понятная
+  причина пропуска); добавьте `--chat`, если нужен сквозной тест до провайдера.
+  Это явный запрос, поэтому `/readyz`-гейт к нему не применяется, а `--chat`
+  важнее `--yes`;
 - `uv run freeproxy-init --dry-run` — показать план без записи файлов и запуска;
 - `uv run freeproxy-init --yes` — без вопросов: используются безопасные значения
-  по умолчанию; браузерный вход в провайдеры и настройка AI-клиентов
-  пропускаются (для CI). Опасные действия этим флагом не подтверждаются.
+  по умолчанию; браузерный вход в провайдеры, настройка AI-клиентов и реальный
+  chat-запрос пропускаются (для CI). Опасные действия этим флагом не
+  подтверждаются.
+
+Код выхода `freeproxy-init`: пропущенный chat-запрос сам по себе ошибкой не
+считается. Автоматическая проверка мастера отправляет chat только при готовом
+`/readyz`; если провайдер не настроен или не готов, `/readyz` вернёт `503`,
+поэтому установка завершится с кодом `1` и подсказкой выполнить
+`uv run freeproxy-auth login <provider>`. После входа проверьте всё явно:
+`uv run freeproxy-init --check --chat` или `uv run freeproxy-check`.
 
 Повторный запуск на уже установленной системе открывает меню восстановления
 (проверить / исправить безопасное / добавить провайдера / новый клиент / модели /
@@ -101,7 +113,9 @@ uv run freeproxy-up
 (совместимый синоним пропуска), `--no-start`, `--yes` (установить
 CA-бандл GigaChat без вопроса), `--force-env` (пересоздать `.env` с бэкапом и
 новыми ключами), `--local-ui` (очистить `FP_ADMIN_API_KEY` в `.env` с бэкапом
-и записать `FP_LOCAL_UI=1` для localhost).
+и записать `FP_LOCAL_UI=1` для localhost). `--port` и `--base-url`
+взаимоисключающие: одновременное использование завершается ошибкой с кодом
+`2`.
 
 `.env` должен быть обычным файлом: симлинк (висячий или рабочий) отклоняется
 без `--force-env`. С `--force-env` сама ссылка сохраняется как `.env.bak-*`,
@@ -197,7 +211,7 @@ uv run freeproxy-auth status
 
 ```bash
 uv run freeproxy-verify --list
-uv run freeproxy-verify --provider glm
+uv run freeproxy-verify --provider qwen
 # или: uv run freeproxy-verify --session ver_...
 ```
 
@@ -243,37 +257,20 @@ FP_API_KEYS=<ваш-длинный-ключ>
 FP_ALLOW_ANONYMOUS=false
 ```
 
-Автоматический GLM captcha solver по умолчанию **выключен**. Он собирает
-Aliyun captcha без человека, считается legacy и не поддерживается; рабочего
-HITL-пути, который выдаёт `captcha_verify_param`, нет. При настроенном
-GLM-токене и `FP_VERIFICATION_MODE != off` без флага GLM отвечает `503` с
-`error.code=captcha_failed` и `verification_action=env_config`. Через gateway та
-же ошибка выглядит как `503 captcha_required` с
-`error.verification.action=env_config`. Без GLM-токена native отвечает
-`provider_not_configured` (`auth`/`browser_login`), а в `mode=off` gateway
+Автоматическое решение GLM captcha не поддерживается. Шлюз не собирает Aliyun
+captcha, не выдаёт `captcha_verify_param` и не читает captcha-креденшелы. При
+настроенном GLM-токене native отвечает `503` с `error.code=captcha_failed`,
+`verification_reason=captcha` и `verification_action=none`. Через gateway та же
+ошибка выглядит как `503 captcha_required` с
+`error.verification.action=none`. Без GLM-токена native отвечает
+`provider_not_configured` (`auth`/`none`), а в `mode=off` gateway
 возвращает обычный `provider_unavailable`/fallback. Если у alias есть следующий
-target, non-parkable GLM-сигнал может уйти в fallback, и ошибка будет не видна
+target, non-parkable GLM-сигнал уходит в fallback, и ошибка может быть не видна
 клиенту.
 
-Legacy-поведение можно вернуть только явным операторским исключением:
-
-```dotenv
-FP_GLM_CAPTCHA_SOLVER=1
-FP_ALIYUN_CAPTCHA_ACCESS_KEY=...
-FP_ALIYUN_CAPTCHA_SECRET_KEY=...
-```
-
-При включённом solver нужны креденшелы Aliyun captcha SDK
-(`FP_ALIYUN_CAPTCHA_ACCESS_KEY`, `FP_ALIYUN_CAPTCHA_SECRET_KEY`; в репозиторий
-они не попадают), а при наличии `tokens.sqlite` от старого token-collector —
-`FP_GLM_TOKENS_DB=...`. `FP_VERIFICATION_MODE` управляет HITL отдельно и solver
-не включает.
-
-**Риск.** Включение solver может нарушать условия upstream и привести к
-ограничению аккаунта. Используйте только собственный Aliyun-аккаунт, не берите
-и не передавайте чужие credentials. `tokens.sqlite` содержит живые токены
-аккаунта: храните его вне репозитория, ограничьте доступ и ротируйте токены
-после любого подозрения на утечку.
+GLM остаётся в реестре, но `/readyz` честно показывает его неготовым по
+умолчанию. Для работы используйте DeepSeek, Qwen или другого провайдера.
+`FP_VERIFICATION_MODE` управляет HITL отдельно и GLM не включает.
 
 Достаточно авторизовать **один** провайдер: `/readyz` вернёт `200`, если хотя бы
 один провайдер здоров, а алиасы с fallback обойдут недоступные. `FP_API_KEYS`
