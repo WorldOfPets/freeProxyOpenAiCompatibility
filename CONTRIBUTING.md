@@ -191,4 +191,5 @@ Attribution and license: [.opencode/README.md](.opencode/README.md),
 - [ ] No secrets, tokens or unredacted logs in the diff.
 - [ ] Streaming and rate-limit cleanup considered.
 - [ ] Docs updated when behavior, env vars, endpoints or limits changed.
+- [ ] User-visible changes have a [CHANGELOG](CHANGELOG.md) entry under `[Unreleased]`.
 - [ ] No unrelated formatting or refactors.

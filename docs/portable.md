@@ -159,3 +159,6 @@ journalctl --user -u freeproxy.service -f
 `.github/workflows/ci.yml` прогоняет тесты и собирает/проверяет core-архивы
 на обеих ОС; POSIX-специфичные тесты помечены `requires_posix` и пропускаются
 на Windows.
+
+Версионирование, CHANGELOG и правила пересборки portable snapshot после
+релиза описаны в [release.md](release.md).

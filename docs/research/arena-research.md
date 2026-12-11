@@ -4,10 +4,6 @@
 > **Статус документа:** заморожено (историческое исследование)
 > **Решение:** upstream `not planned`; в этом форке провайдер реализован как experimental opt-in.
 
-- **Статус:** `implemented (experimental, opt-in) in this fork`
-- **Upstream:** `not planned` (не планируется)
-- **Дата исследования:** 2026-12-01
-- **Дата обновления:** 2026-12-03
 - **Задача:** [#14](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/14)
 - **PR исследования:** [#50](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/pull/50)
 - **Связанный трекер:** [#2](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/2)

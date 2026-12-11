@@ -16,7 +16,8 @@ uv run freeproxy-setup --agent all --yes
 
 ## Матрица поддержки
 
-Даты проверок указаны в таблице. `auto` — CLI пишет конфиг, `manual` — печатает
+В таблице зафиксированы версии и известные даты проверок; актуальность
+сверяется по чек-листу ниже. `auto` — CLI пишет конфиг, `manual` — печатает
 значения для GUI, `incompatible` — объясняет мост и ничего не пишет.
 
 | Агент | Режим | Проверка | Гайд |
@@ -28,6 +29,21 @@ uv run freeproxy-setup --agent all --yes
 | Roo Code | `manual` | проверено вручную в UI, 2026-11-28 | [roo.md](agents/roo.md) |
 | Cursor | `incompatible` | 3.32.10: нет Override Base URL; CLI использует свой API | [cursor.md](agents/cursor.md) |
 | Claude Code | `incompatible` | мост LiteLLM 1.112.2 + Claude Code 2.1.337 (2026-12-05): чат и streaming; tool use после #89 без свежей проверки | [claude.md](agents/claude.md) |
+
+**Владелец матрицы:** maintainers. **Сверка:** перед каждым релизом;
+последняя редакция — 2026-12-11.
+
+### Чек-лист перед релизом
+
+- [ ] `uv run freeproxy-setup --list` показывает те же режимы, что и таблица.
+- [ ] Для `auto`-агентов выполнен `--dry-run` или `--print`; в конфиге нет
+  значений ключей.
+- [ ] Версии сверены с установленными CLI: `opencode --version`,
+  `codex --version`, `cn --version`, `cursor-agent --version`,
+  `claude --version` (или зафиксировано, что CLI недоступен).
+- [ ] Для `manual`/`incompatible` обновлены даты, ссылки на issue/PR и
+  ограничения.
+- [ ] Обновлены дата последней сверки и, при необходимости, владелец.
 
 Для OpenCode есть готовый мульти-агентный пример
 `examples/opencode-multi-agent.jsonc`; детали — в [opencode.md](agents/opencode.md).
