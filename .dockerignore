@@ -10,6 +10,13 @@ __pycache__
 .env.*
 !.env.example
 secrets
+# Local secrets/state: never send auth tokens, sessions or vaults to the build
+config/providers.local.json
+deepseek-auth.json
+auth*.json
+session/
+sessions/
+*.vault
 tests
 docs
 examples
