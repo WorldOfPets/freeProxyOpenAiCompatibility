@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -136,6 +137,82 @@ def test_sbom_rejects_archive_without_hash_pinned_wheel(tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit, match="does not pin"):
         make_sbom(archive, base_bom=_minimal_bom())
+
+
+def test_sbom_rejects_missing_archive_before_uv(tmp_path: Path) -> None:
+    make_sbom = _load_packaging_module("portable_make_sbom", "make_sbom.py").make_sbom
+    missing = tmp_path / "missing.zip"
+
+    with pytest.raises(SystemExit, match="archive not found"):
+        make_sbom(missing)
+
+
+def test_sbom_rejects_broken_archive_before_uv(tmp_path: Path) -> None:
+    make_sbom = _load_packaging_module("portable_make_sbom", "make_sbom.py").make_sbom
+    archive = tmp_path / "broken.zip"
+    archive.write_bytes(b"not a zip archive")
+
+    with pytest.raises(SystemExit, match="invalid archive"):
+        make_sbom(archive)
+
+
+def _run_sbom_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int:
+    module = _load_packaging_module("portable_make_sbom", "make_sbom.py")
+    monkeypatch.setattr(sys, "argv", ["make_sbom.py", *argv])
+    return module.main()
+
+
+def test_sbom_cli_reports_missing_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "missing.zip"
+
+    assert _run_sbom_cli(monkeypatch, str(missing)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: archive not found: {missing}\n"
+    assert "Traceback" not in captured.err
+
+
+def test_sbom_cli_reports_non_file_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    directory = tmp_path / "archive.zip"
+    directory.mkdir()
+
+    assert _run_sbom_cli(monkeypatch, str(directory)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: archive is not a file: {directory}\n"
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("name", "payload"),
+    [("broken.zip", b"not a zip archive"), ("broken.tar.gz", b"not a gzip archive")],
+)
+def test_sbom_cli_reports_broken_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    payload: bytes,
+) -> None:
+    archive = tmp_path / name
+    archive.write_bytes(payload)
+
+    assert _run_sbom_cli(monkeypatch, str(archive)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"error: invalid archive: {archive}: ")
+    assert "Traceback" not in captured.err
 
 
 def test_smoke_tar_extraction_rejects_path_traversal(tmp_path: Path) -> None:
