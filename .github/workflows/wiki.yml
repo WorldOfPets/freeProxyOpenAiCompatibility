@@ -20,11 +20,9 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
+          persist-credentials: false
 
       - name: Clone wiki
         env:
@@ -37,10 +35,12 @@ jobs:
             echo "::error::Cannot clone ${GITHUB_REPOSITORY}.wiki.git. Enable Wikis in Settings -> Features and create the first page in the web UI."
             exit 1
           fi
+          # Drop the token from .git/config so later steps cannot read it.
+          git -C "${RUNNER_TEMP}/wiki" remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.wiki.git"
 
       - name: Render wiki pages
         run: |
-          python scripts/sync_wiki.py \
+          python3 scripts/sync_wiki.py \
             --source docs \
             --dest "${RUNNER_TEMP}/wiki" \
             --repo-url "https://github.com/${GITHUB_REPOSITORY}" \
@@ -48,6 +48,8 @@ jobs:
 
       - name: Commit and push
         working-directory: ${{ runner.temp }}/wiki
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "$(git status --porcelain)" ]; then
@@ -58,4 +60,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add --all
           git commit -m "docs: sync wiki from ${GITHUB_SHA::7}"
-          git push
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
+          git -c http.https://github.com/.extraheader="${auth_header}" push

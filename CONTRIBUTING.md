@@ -31,10 +31,18 @@ uv run ruff check .
 uv run ruff format --check .
 uv run python scripts/check_docs_links.py
 uv run pytest -q
-uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=65
+uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 ```
 
 CI runs the same commands.
+
+## Type checking
+
+`mypy` is the chosen type checker, but it is not enforced in CI yet. The
+current baseline and adoption plan are tracked in
+[#177](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/177);
+a separate Linux-only job will be added once the baseline is clean or frozen.
+New code should keep full type hints.
 
 ## Ground rules
 

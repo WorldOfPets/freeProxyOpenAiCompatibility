@@ -15,6 +15,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -45,7 +46,7 @@ jobs:
 
       - name: Tests with coverage
         if: runner.os == 'Linux'
-        run: uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=65
+        run: uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 
       - name: Build portable archives
         run: uv run python packaging/build_portable.py
