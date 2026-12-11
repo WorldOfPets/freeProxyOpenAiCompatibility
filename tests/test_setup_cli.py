@@ -587,6 +587,144 @@ def test_custom_base_url_and_api_key_env(tmp_path: Path, home: Path):
 
 
 @pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("http://127.0.0.1:9099", "http://127.0.0.1:9099/v1"),
+        ("http://127.0.0.1:9099/", "http://127.0.0.1:9099/v1"),
+        ("http://127.0.0.1:9099/v1", "http://127.0.0.1:9099/v1"),
+        ("http://127.0.0.1:9099/v1/", "http://127.0.0.1:9099/v1"),
+        ("https://gw.example", "https://gw.example/v1"),
+    ],
+)
+def test_base_url_is_normalised(value: str, expected: str):
+    args = cli.build_parser().parse_args(["--agent", "opencode", "--base-url", value])
+    assert args.base_url == expected
+
+
+def test_default_base_url_goes_through_normaliser():
+    args = cli.build_parser().parse_args(["--agent", "opencode"])
+    assert args.base_url == cli.DEFAULT_BASE_URL
+
+
+def test_base_url_without_v1_is_written_with_v1(tmp_path: Path, home: Path):
+    target = tmp_path / "opencode.jsonc"
+    argv = [
+        "--agent",
+        "opencode",
+        "--path",
+        str(target),
+        "--base-url",
+        "http://127.0.0.1:9099",
+        "--no-verify",
+    ]
+    assert cli.main(argv) == 0
+    assert '"baseURL": "http://127.0.0.1:9099/v1"' in target.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "ftp://127.0.0.1:9099/v1",
+        "http://user:pass@127.0.0.1:9099/v1",
+        "http://127.0.0.1:9099/v1?x=1",
+        "http://127.0.0.1:9099/v1#frag",
+        "http://127.0.0.1:9099/other",
+        "127.0.0.1:9099",
+    ],
+)
+def test_invalid_base_url_exits_2_without_writing(
+    value: str, tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "opencode.jsonc"
+    argv = [
+        "--agent",
+        "opencode",
+        "--path",
+        str(target),
+        "--base-url",
+        value,
+        "--no-verify",
+    ]
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(argv)
+    assert excinfo.value.code == 2
+    capsys.readouterr()
+    assert not target.exists()
+    assert not list(tmp_path.glob("*.bak-*"))
+
+
+def test_invalid_base_url_leaves_existing_file_unchanged(
+    tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "opencode.jsonc"
+    sentinel = b"// user config sentinel\n"
+    target.write_bytes(sentinel)
+    argv = [
+        "--agent",
+        "opencode",
+        "--path",
+        str(target),
+        "--base-url",
+        "http://127.0.0.1:9099/other",
+        "--no-verify",
+    ]
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(argv)
+    assert excinfo.value.code == 2
+    capsys.readouterr()
+    assert target.read_bytes() == sentinel
+    assert not list(tmp_path.glob("*.bak-*"))
+
+
+def test_base_url_credentials_are_not_echoed(
+    tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "opencode.jsonc"
+    argv = [
+        "--agent",
+        "opencode",
+        "--path",
+        str(target),
+        "--base-url",
+        "http://user:pass@127.0.0.1:9099/v1",
+        "--no-verify",
+    ]
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(argv)
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "credentials" in captured.err
+    assert "user:pass@127.0.0.1" not in captured.out + captured.err
+    assert not target.exists()
+
+
+@pytest.mark.parametrize(
+    "value", ["1BAD", "BAD-NAME", "BAD NAME", "BAD.NAME", "", "sk-test-not-a-real-key"]
+)
+def test_invalid_api_key_env_exits_2_without_writing(
+    value: str, tmp_path: Path, home: Path, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / "opencode.jsonc"
+    argv = [
+        "--agent",
+        "opencode",
+        "--path",
+        str(target),
+        "--api-key-env",
+        value,
+        "--no-verify",
+    ]
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(argv)
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "invalid environment variable name" in captured.err
+    if value:
+        assert value not in captured.err
+    assert not target.exists()
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         [],

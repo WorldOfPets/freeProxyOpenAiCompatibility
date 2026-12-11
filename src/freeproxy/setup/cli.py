@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -8,12 +9,31 @@ from pathlib import Path
 import httpx
 
 from ..cli_io import make_output_robust
+from ..opencode import normalise_base_url
 from .agents import AGENTS, AGENTS_BY_NAME, AgentSpec
 from .agents.base import ApplyResult, SetupContext
 from .verify import VerifyResult, verify_gateway
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_API_KEY_ENV = "FREEPROXY_API_KEY"
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _base_url_argument(value: str) -> str:
+    """Reuse the launcher's normaliser so both commands accept the same URLs."""
+    try:
+        return normalise_base_url(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _api_key_env_argument(value: str) -> str:
+    if _ENV_NAME_RE.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(
+            "invalid environment variable name; "
+            "use letters, digits and underscores, not starting with a digit"
+        )
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -32,13 +52,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--base-url",
+        type=_base_url_argument,
         default=DEFAULT_BASE_URL,
-        help=f"OpenAI-compatible base URL (default: {DEFAULT_BASE_URL}).",
+        help=(
+            "OpenAI-compatible base URL; /v1 is appended when the path is empty or / "
+            f"(default: {DEFAULT_BASE_URL})."
+        ),
     )
     parser.add_argument(
         "--api-key-env",
+        type=_api_key_env_argument,
         default=DEFAULT_API_KEY_ENV,
-        help=f"Environment variable holding the client API key (default: {DEFAULT_API_KEY_ENV}).",
+        help=(
+            "Environment variable holding the client API key; letters, digits and "
+            f"underscores (default: {DEFAULT_API_KEY_ENV})."
+        ),
     )
     parser.add_argument(
         "--path",
@@ -157,7 +185,7 @@ def main(
         if selected[0].support != "auto":
             parser.error(f"--path is not supported for the '{selected[0].name}' agent")
 
-    base_url = args.base_url.rstrip("/")
+    base_url = args.base_url
     ctx = SetupContext(
         base_url=base_url,
         api_key_env=args.api_key_env,
