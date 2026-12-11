@@ -67,10 +67,10 @@ salted `reply_hash`; при plan он требует, чтобы сообщен�
   контекст держится только при полной истории, и delta-путь не проверен.
 - **GLM.** Продолжение использует `chat_id` и браузерные поля `id`,
   `current_user_message_id`, `current_user_message_parent_id` (предыдущий `id`,
-  не `parser.message_id`). Включать только если extended-вариант probe
-  (`strategy=extended`) дал `reuse_ok=true` и `context_ok=true`; `minimal` —
-  дифференциальная проверка, production-путь она не подтверждает. Без
-  `FP_GLM_CAPTCHA_SOLVER=1` GLM остаётся fail-closed, captcha не обходится.
+  не `parser.message_id`). В gateway GLM остаётся fail-closed:
+  `captcha_verify_param` не выдаётся и captcha не обходится, поэтому штатный
+  probe возвращает `captcha_failed`; sticky-путь доступен только embedder'у с
+  явным `captcha_param`.
 
 ## Жизненный цикл
 
@@ -218,19 +218,20 @@ uv run python scripts/probe_chat_reuse.py --provider deepseek --confirm --cleanu
 означает, что провайдер действительно продолжил тот же чат, и проверяется по
 фактическому апстриму, а не по аргументам probe: у DeepSeek за оба хода должно
 быть ровно одно `POST /api/v0/chat_session/create` и одинаковый
-`chat_session_id` в телах completion; у Qwen и GLM второй ход должен вернуть тот
+`chat_session_id` в телах completion; у Qwen второй ход должен вернуть тот
 же непустой `chat_id`. Пустой `chat_id` даёт `reuse_ok=false`, ошибка до второго
 хода — `null`. `context_ok` означает, что модель вспомнила `ALPHA` на втором
 ходе, то есть история действительно попала в контекст.
 
 `strategy` показывает, какой вариант продолжения проверялся: `delta` (у
 DeepSeek — единственный; у Qwen — контекст сохранился на delta-prompt), `full`
-(Qwen повторил полную историю в том же чате), `minimal`/`extended` (GLM
-проверил минимальное тело и production-вариант с браузерными полями), `none` —
-контекст не сохранился.
+(Qwen повторил полную историю в том же чате), `none` — контекст не сохранился.
+GLM probe всегда возвращает `captcha_failed`: gateway не выдаёт
+`captcha_verify_param`, поэтому первый completion падает fail-closed ещё до
+upstream-запроса.
 `--cleanup` удаляет тестовые чаты best-effort, не маскируя результат probe.
 Captcha/WAF/auth не обходятся: при таком сигнале probe возвращает
 `verification_required` или `captcha_failed`. Для Qwen остановите шлюз перед
-probe: persistent Chrome-профиль может быть занят запущенным gateway. GLM без
-`FP_GLM_CAPTCHA_SOLVER=1` не решает captcha; это operator opt-in, а не
-поддерживаемый default.
+probe: persistent Chrome-профиль может быть занят запущенным gateway. GLM не
+решает captcha и в gateway отвечает `captcha_failed`; настройки, включающей
+solver или выдачу `captcha_verify_param`, нет.

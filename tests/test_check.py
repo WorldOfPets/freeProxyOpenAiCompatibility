@@ -277,6 +277,107 @@ def test_no_chat_skips_the_post_request() -> None:
     assert "--no-chat" in chat.detail
 
 
+def test_chat_skip_reason_is_reported_without_a_post_request() -> None:
+    routes = _ok_routes()
+    posted: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(request)
+            raise AssertionError("a skipped chat must not send a request")
+        return routes[(request.method, request.url.path)]
+
+    report = check.run_checks(
+        BASE,
+        KEY,
+        include_chat=False,
+        chat_skip_reason="нет провайдера",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert posted == []
+    assert report.ok is True
+    chat = _by_name(report)["chat"]
+    assert chat.ok is True
+    assert chat.skipped is True
+    assert chat.detail == "skipped (нет провайдера); would use model=auto"
+
+
+def test_no_chat_label_is_kept_without_a_skip_reason() -> None:
+    report = check.run_checks(BASE, KEY, include_chat=False, transport=_handle(_ok_routes()))
+
+    chat = _by_name(report)["chat"]
+    assert chat.skipped is True
+    assert chat.detail == "skipped (--no-chat); would use model=auto"
+
+
+def test_skip_chat_when_unready_skips_the_post_request() -> None:
+    routes = _ok_routes()
+    routes[("GET", "/readyz")] = httpx.Response(503, json={"providers": {}})
+    posted: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(request)
+            raise AssertionError("unready gateway must not receive a chat request")
+        return routes[(request.method, request.url.path)]
+
+    report = check.run_checks(
+        BASE,
+        KEY,
+        skip_chat_when_unready=True,
+        chat_skip_reason="нет провайдера",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert posted == []
+    assert report.ok is False
+    chat = _by_name(report)["chat"]
+    assert chat.ok is True
+    assert chat.skipped is True
+    assert chat.detail == "skipped (нет провайдера); would use model=auto"
+
+
+def test_skip_chat_when_unready_runs_chat_on_a_ready_gateway() -> None:
+    posted: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(request)
+        return _ok_routes()[(request.method, request.url.path)]
+
+    report = check.run_checks(
+        BASE,
+        KEY,
+        skip_chat_when_unready=True,
+        chat_skip_reason="нет провайдера",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert len(posted) == 1
+    assert report.ok is True
+    chat = _by_name(report)["chat"]
+    assert chat.ok is True
+    assert chat.skipped is False
+    assert "model=auto" in chat.detail
+
+
+def test_readyz_failure_does_not_skip_chat_by_default() -> None:
+    routes = _ok_routes()
+    routes[("GET", "/readyz")] = httpx.Response(503, json={"providers": {}})
+    posted: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(request)
+        return routes[(request.method, request.url.path)]
+
+    report = check.run_checks(BASE, KEY, transport=httpx.MockTransport(handler))
+
+    assert len(posted) == 1
+    assert _by_name(report)["chat"].skipped is False
+
+
 def test_render_marks_skipped_checks_and_summarises() -> None:
     report = check.run_checks(BASE, KEY, include_chat=False, transport=_handle(_ok_routes()))
 
@@ -429,6 +530,17 @@ def test_main_rejects_bad_base_urls(value: str) -> None:
         check.main(["--base-url", value, "--api-key", KEY])
 
     assert excinfo.value.code == 2
+
+
+def test_main_json_argparse_error(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        check.main(["--json", "--nope"])
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unrecognized arguments" in payload["error"]
 
 
 def test_settings_errors_do_not_abort_the_probe(

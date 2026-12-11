@@ -13,10 +13,9 @@ arguments the probe passed:
   ``POST /api/v0/chat_session/create`` and the completion bodies must carry the
   same ``chat_session_id``. A counting transport records the request paths.
 - Qwen: the second completion must return the same non-empty ``chat_id``.
-- GLM: the extended variant sends the production ``id`` /
-  ``current_user_message_id`` fields, uses the previous turn's ``id`` as
-  ``current_user_message_parent_id`` and must return the same non-empty
-  ``chat_id``; the minimal variant is kept as a differential check.
+- GLM: always reports ``captcha_failed``. The gateway never mints
+  ``captcha_verify_param``, so the first completion fails closed before any
+  upstream request and no chat is created.
 
 An empty ``chat_id`` yields ``reuse_ok=false``; an error before the second turn
 yields ``reuse_ok=null``. ``notes`` contains facts only (for example
@@ -41,7 +40,6 @@ import json
 import logging
 import os
 import sys
-import uuid
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -49,13 +47,12 @@ from typing import Any
 import httpx
 
 from freeproxy.auth.paths import AuthPaths
-from freeproxy.config import env_flag, parse_env_bool, resolve_auth_store_path
+from freeproxy.config import parse_env_bool, resolve_auth_store_path
 from freeproxy.native import glm as glm_native
 from freeproxy.native import qwen as qwen_native
 from freeproxy.native.common import NativeError
 from freeproxy.native.deepseek import COMPLETION_PATH, DeepSeekService
 from freeproxy.native.glm import GlmHttpTransport
-from freeproxy.native.glm_captcha.solver import CaptchaError, GlmCaptchaSolver
 from freeproxy.native.qwen import QwenBrowserTransport
 
 PROVIDERS: tuple[str, ...] = ("deepseek", "qwen", "glm")
@@ -329,151 +326,30 @@ async def probe_qwen(store: Path, *, cleanup: bool) -> dict[str, Any]:
                 await transport.aclose()
 
 
-def _glm_solver() -> GlmCaptchaSolver | None:
-    if not env_flag(os.environ, "FP_GLM_CAPTCHA_SOLVER"):
-        return None
-    return GlmCaptchaSolver()
-
-
-def _glm_extended_body(parent_turn_id: str | None) -> dict[str, Any]:
-    """Continuation fields used by production GLM sticky turns (variant b).
-
-    ``parent_turn_id`` is the previous turn's client-generated ``id``, not the
-    upstream ``parser.message_id``: that is what ``GlmService._open_turn``
-    records as the parent of the next turn.
-    """
-    body: dict[str, Any] = {
-        "id": uuid.uuid4().hex,
-        "current_user_message_id": uuid.uuid4().hex,
-        "messages": [{"role": "user", "content": PROMPT_RECALL}],
-        "signature_prompt": PROMPT_RECALL,
-    }
-    if parent_turn_id:
-        body["current_user_message_parent_id"] = parent_turn_id
-    return body
-
-
 async def probe_glm(store: Path, *, cleanup: bool) -> dict[str, Any]:
-    notes: list[str] = []
-    solver = _glm_solver()
-    if solver is None:
-        notes.append(
-            "automatic captcha solver is disabled (FP_GLM_CAPTCHA_SOLVER); "
-            "the probe never bypasses captcha"
-        )
-    transport = GlmHttpTransport(store, captcha_solver=solver)
-    model = glm_native.DEFAULT_MODEL
-    created: list[str] = []
+    """Report GLM as fail-closed without a pre-minted ``captcha_verify_param``.
+
+    FreeProxyAPI never mints the value and the probe has no operator hook for
+    it, so the first ``open_completion`` raises ``captcha_failed`` before any
+    upstream request. ``_run_one`` turns that into the provider result; the
+    transport is still closed on every path.
+    """
+    transport = GlmHttpTransport(store)
     try:
-        first = await transport.open_completion(
+        await transport.open_completion(
             PROMPT_ALPHA,
-            model,
+            glm_native.DEFAULT_MODEL,
             [],
             delete_on_close=False,
-        )
-        chat_id = first.chat_id
-        created.append(chat_id)
-        if not _remembers_alpha(await _drain(first)):
-            notes.append("first turn did not answer ALPHA")
-        if not chat_id:
-            notes.append("first turn exposed no chat_id")
-            return _result(
-                "glm",
-                reuse_ok=False,
-                strategy="none",
-                fields_required=FIELDS_REQUIRED["glm"],
-                notes=notes,
-            )
-
-        # Minimal continuation: only chat_id (the body is identical to the
-        # production prompt/signature_prompt) as a differential check.
-        second = await transport.open_completion(
-            PROMPT_RECALL,
-            model,
-            [],
-            chat_id=chat_id,
-            delete_on_close=False,
-        )
-        context_minimal = _remembers_alpha(await _drain(second))
-        minimal_reuse = second.chat_id == chat_id
-        if not minimal_reuse:
-            notes.append("minimal continuation changed chat_id")
-        if context_minimal:
-            return _result(
-                "glm",
-                reuse_ok=minimal_reuse,
-                context_ok=True,
-                strategy="minimal",
-                fields_required=FIELDS_REQUIRED["glm"],
-                notes=notes,
-            )
-
-        # Variant b: a fresh chat continued with the browser client's extended
-        # body (completion id + message ids + only the latest message).
-        notes.append("minimal body did not keep context; tried extended body")
-        extended_turn_id = uuid.uuid4().hex
-        first_extended = await transport.open_completion(
-            PROMPT_ALPHA,
-            model,
-            [],
-            delete_on_close=False,
-            extra_body={
-                "id": extended_turn_id,
-                "current_user_message_id": uuid.uuid4().hex,
-            },
-        )
-        extended_chat_id = first_extended.chat_id
-        created.append(extended_chat_id)
-        await _drain(first_extended)
-        if not extended_chat_id:
-            notes.append("extended variant exposed no chat_id")
-            return _result(
-                "glm",
-                reuse_ok=False,
-                strategy="none",
-                fields_required=[
-                    "chat_id",
-                    "id",
-                    "current_user_message_id",
-                    "current_user_message_parent_id",
-                    "messages",
-                ],
-                notes=notes,
-            )
-
-        second_extended = await transport.open_completion(
-            PROMPT_RECALL,
-            model,
-            [],
-            chat_id=extended_chat_id,
-            delete_on_close=False,
-            extra_body=_glm_extended_body(extended_turn_id),
-        )
-        extended_reuse = second_extended.chat_id == extended_chat_id
-        if not extended_reuse:
-            notes.append("extended continuation changed chat_id")
-        context_extended = _remembers_alpha(await _drain(second_extended))
-        return _result(
-            "glm",
-            reuse_ok=extended_reuse,
-            context_ok=context_extended,
-            strategy="extended" if context_extended else "none",
-            fields_required=[
-                "chat_id",
-                "id",
-                "current_user_message_id",
-                "current_user_message_parent_id",
-                "messages",
-            ],
-            notes=notes,
         )
     finally:
-        try:
-            if cleanup:
-                await _delete_chats(transport, created)
-        finally:
-            with contextlib.suppress(Exception):
-                await transport.aclose()
+        with contextlib.suppress(Exception):
+            await transport.aclose()
+    return _result(
+        "glm",
+        fields_required=FIELDS_REQUIRED["glm"],
+        notes=["GLM stays fail-closed without captcha_verify_param; nothing was sent"],
+    )
 
 
 async def _run_one(provider: str, store: Path, *, cleanup: bool) -> dict[str, Any]:
@@ -486,7 +362,7 @@ async def _run_one(provider: str, store: Path, *, cleanup: bool) -> dict[str, An
     except NativeError as exc:
         if exc.verification_reason is not None:
             code = "verification_required"
-            notes = ["upstream requires human verification; no solver was used"]
+            notes = ["upstream requires human verification; the probe does not bypass it"]
         else:
             code = exc.code
             notes = []
@@ -497,13 +373,6 @@ async def _run_one(provider: str, store: Path, *, cleanup: bool) -> dict[str, An
             fields_required=FIELDS_REQUIRED[provider],
             error_code=code,
             notes=notes,
-        )
-    except CaptchaError:
-        return _result(
-            provider,
-            fields_required=FIELDS_REQUIRED[provider],
-            error_code="captcha_failed",
-            notes=["captcha solver failed; the probe never bypasses verification"],
         )
     except Exception as exc:  # noqa: BLE001 - diagnostic script reports the type only
         return _result(

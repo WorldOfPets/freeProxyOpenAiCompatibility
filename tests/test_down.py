@@ -624,7 +624,7 @@ def test_json_stopped(
     assert payload == {"running": True, "pid": PID, "action": "stop", "stopped": True}
 
 
-def test_json_refused_includes_error(
+def test_json_refused_is_an_error_object(
     tmp_path: Path, isolated_state: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     _write_pid(isolated_state, f"{PID}\n")
@@ -636,9 +636,47 @@ def test_json_refused_includes_error(
     code = down.main(["--json"])
 
     assert code == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["running"] is True
-    assert payload["pid"] == PID
-    assert payload["action"] == "refused"
-    assert payload["stopped"] is False
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
     assert "refusing" in payload["error"]
+
+
+def test_down_error_is_json(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    def fail(args: object) -> None:
+        raise down.DownError("cannot stop the gateway", "check the PID file")
+
+    monkeypatch.setattr(down, "_run", fail)
+    assert down.main(["--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert payload["error"] == "cannot stop the gateway"
+
+
+def test_nonzero_result_without_error_still_emits_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    result = down.DownResult(False, None, "stop", False, None)
+    monkeypatch.setattr(down, "_run", lambda args: (result, 1))
+
+    assert down.main(["--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "action: stop" in payload["error"]
+
+
+def test_bad_flag_with_json_prints_json(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        down.main(["--json", "--nope"])
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "unrecognized arguments" in payload["error"]

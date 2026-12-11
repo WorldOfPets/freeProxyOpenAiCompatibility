@@ -116,7 +116,8 @@ curl -i -H "Authorization: Bearer <key>" \
   "error": {
     "type": "verification_required",
     "code": "captcha_required",
-    "provider": "glm",
+    "provider": "qwen",
+    "hint": "Run `uv run freeproxy-verify --provider qwen` and complete the challenge manually in the opened browser profile.",
     "verification": {
       "id": "ver_abc123",
       "reason": "captcha",
@@ -128,11 +129,16 @@ curl -i -H "Authorization: Bearer <key>" \
 }
 ```
 
+Для GLM такая сессия не создаётся: captcha и auth приходят с
+`verification.action=none`, `verification.id`/`command` равны `null`, потому что
+после удаления legacy solver login не делает native GLM chat-capable. Для GLM
+сразу используйте DeepSeek/Qwen/другого провайдера.
+
 Что делать:
 
 ```bash
 uv run freeproxy-verify --list
-uv run freeproxy-verify --provider glm
+uv run freeproxy-verify --provider qwen
 # или: uv run freeproxy-verify --session ver_abc123
 ```
 
@@ -155,20 +161,15 @@ curl http://127.0.0.1:8080/readyz
 uv run freeproxy-auth status
 ```
 
-- GLM: автоматический captcha solver выключен по умолчанию. При настроенном
-  GLM-токене и `FP_VERIFICATION_MODE != off` пока не задан
-  `FP_GLM_CAPTCHA_SOLVER=1` (legacy, неподдерживаемо), native-приложение
-  отвечает `503 captcha_failed`, а через gateway приходит
-  `503 captcha_required` (`captcha`/`env_config`): HITL-путь не создаёт
-  `captcha_verify_param`. Без GLM-токена native отвечает
-  `provider_not_configured` (`auth`/`browser_login`), а `mode=off` даёт обычный
-  `provider_unavailable`/fallback. Non-parkable сигнал с следующим target может
-  уйти в alias fallback, и ошибка будет не видна клиенту. Если solver включён, проверьте
-  `FP_ALIYUN_CAPTCHA_ACCESS_KEY`/`FP_ALIYUN_CAPTCHA_SECRET_KEY`, Aliyun
-  risk/flow rejection и `FP_GLM_TOKENS_DB` с `tokens.sqlite`.
-  Если Aliyun отвечает `RGV587_ERROR` («too many requests»), это risk-блокировка
-  по частоте: выдержите cooldown и не повторяйте запросы подряд — иначе
-  блокировка продлевается.
+- GLM: автоматическое решение captcha не поддерживается. При настроенном
+  GLM-токене native-приложение отвечает `503 captcha_failed` с
+  `verification_action=none`, а через gateway приходит `503 captcha_required`
+  (`captcha`/`none`): HITL не создаёт `captcha_verify_param`. Без GLM-токена
+  native отвечает `provider_not_configured` (`auth`/`none`); HITL-сессии для GLM
+  не создаются, а `mode=off` даёт обычный `provider_unavailable`/fallback.
+  Non-parkable сигнал с
+  следующим target уходит в alias fallback, и ошибка может быть не видна
+  клиенту. Для работы используйте DeepSeek/Qwen/другого провайдера.
 - Qwen: `upstream_auth_error` — токен/сессия истекли; `uv run freeproxy-auth login qwen`.
   Если браузер не стартует, установите Chrome или `uv run playwright install chromium`.
 - DeepSeek: `provider_not_configured` — нет токена в `secrets/tokens.json`;
@@ -204,7 +205,10 @@ Upstream вернул `200`, но не JSON (или сломанный JSON). С
 `provider_unavailable`, потому что клиент не может исправить авторизацию
 прокси. Проверьте:
 
-- GLM: `ZAI_TOKEN` читается из `secrets/tokens.json`; при `401` повторите вход.
+- GLM: `ZAI_TOKEN` читается из `secrets/tokens.json`; auth-ошибка приходит с
+  `verification_action=none`, HITL-сессия не создаётся. После удаления legacy
+  solver вход сам по себе не делает native GLM chat-capable — используйте
+  DeepSeek/Qwen/другого провайдера.
 - DeepSeek: веб-токен истёк — `uv run freeproxy-auth login deepseek`.
 - Qwen: токен короткоживущий — повторите `uv run freeproxy-auth login qwen`.
   Провайдер различает истечение сессии (`unauthorized` / `Token has expired`)

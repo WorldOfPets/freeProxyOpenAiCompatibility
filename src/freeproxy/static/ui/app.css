@@ -364,10 +364,6 @@ strong {
   background: var(--bad);
 }
 
-.state-dot--muted {
-  background: var(--muted);
-}
-
 /* ---------- Top bar ---------- */
 
 .topbar {
@@ -1081,6 +1077,7 @@ label {
 
 /* ---------- Login and error ---------- */
 
+/* base.html applies this via `page page--{{ page }}` when page == "login". */
 .page--login {
   display: grid;
   place-items: center;
@@ -2313,22 +2310,6 @@ progress.meter--bad::-moz-progress-bar {
   max-width: 100%;
 }
 
-.inline-links {
-  display: flex;
-  gap: var(--space-4);
-  flex-wrap: wrap;
-  margin: 8px 0 0;
-  font-size: var(--text-sm);
-}
-
-.inline-links a {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  font-weight: 600;
-  text-decoration: none;
-}
-
 /* ---------- Auth ---------- */
 
 .auth-store {
@@ -3288,13 +3269,6 @@ progress.meter--bad::-moz-progress-bar {
     gap: var(--space-4);
   }
 
-  .rate-limit__limits {
-    padding-top: 16px;
-    padding-left: 0;
-    border-top: 1px solid var(--border);
-    border-left: 0;
-  }
-
   .playground,
   .split {
     grid-template-columns: minmax(0, 1fr);
@@ -3616,6 +3590,7 @@ progress.meter--bad::-moz-progress-bar {
     margin-left: 18px;
   }
 
+  /* Login page: base.html applies page--login dynamically (see the base rule). */
   .page--login {
     min-height: calc(100vh - var(--topbar-h) - 32px);
     padding-top: 20px;

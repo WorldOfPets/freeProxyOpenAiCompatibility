@@ -30,7 +30,7 @@ from pydantic import ValidationError
 
 from . import paths
 from .auth.store import AuthStoreError, TokenStore
-from .cli_io import json_dumps, make_output_robust
+from .cli_io import JsonErrorArgumentParser, json_dumps, make_output_robust
 from .config import (
     ConfigurationError,
     Settings,
@@ -2126,7 +2126,7 @@ def render(findings: Sequence[Finding], *, color: bool = False) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonErrorArgumentParser(
         prog="freeproxy-doctor",
         description="Read-only diagnostics for a FreeProxyAPI installation.",
     )

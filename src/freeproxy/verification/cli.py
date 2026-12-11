@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import sys
 from contextlib import suppress
@@ -23,7 +24,13 @@ from dotenv import dotenv_values
 from ..auth.capture import AuthCaptureError
 from ..auth.egress_notice import auth_direct_notice
 from ..auth.paths import AuthPaths
-from ..cli_io import json_dumps, make_output_robust
+from ..cli_io import (
+    JsonErrorArgumentParser,
+    emit_json_error,
+    json_dumps,
+    make_output_robust,
+)
+from ..status import _base_url_argument
 from .browser import (
     VERIFICATION_PROVIDERS,
     capture_provider,
@@ -45,13 +52,27 @@ class VerifyCliError(RuntimeError):
     pass
 
 
+def _positive_timeout(value: str) -> float:
+    try:
+        timeout = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a number of seconds") from None
+    if not math.isfinite(timeout):
+        raise argparse.ArgumentTypeError("timeout must be a finite number")
+    if timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be greater than zero")
+    return timeout
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonErrorArgumentParser(
         prog="freeproxy-verify",
         description=(
-            "Human-in-the-loop verification for GLM/Qwen/DeepSeek/Arena. "
-            "Lists waiting sessions or opens the saved browser profile after "
-            "your explicit confirmation. Captcha is never solved automatically."
+            "Human-in-the-loop verification for Qwen/DeepSeek/Arena. GLM "
+            "auth/captcha is non-parkable; use `freeproxy-auth login glm` only for "
+            "capturing its token. Lists waiting sessions or opens the saved browser "
+            "profile after your explicit confirmation. Captcha is never solved "
+            "automatically."
         ),
     )
     parser.add_argument("--list", action="store_true", help="List verification sessions")
@@ -74,10 +95,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="Machine-readable output")
     parser.add_argument(
         "--base-url",
+        type=_base_url_argument,
         help="Gateway base URL (default: FP_HOST/FP_PORT or http://127.0.0.1:8080)",
     )
     parser.add_argument("--admin-key", help="Admin key (default: FP_ADMIN_API_KEY)")
-    parser.add_argument("--timeout", type=float, default=30.0, help="HTTP timeout in seconds")
+    parser.add_argument(
+        "--timeout",
+        type=_positive_timeout,
+        default=30.0,
+        help="HTTP timeout in seconds (must be greater than zero)",
+    )
     parser.add_argument(
         "--yes",
         action="store_true",
@@ -480,11 +507,7 @@ async def _handle_session(
 
         if not proceed:
             await _cancel_quietly(client, session_id)
-            message = "Cancelled: no browser opened."
-            if as_json:
-                print(json_dumps({"ok": False, "cancelled": True, "message": message}))
-            else:
-                print(message)
+            print("Cancelled: no browser opened.")
             return 0
 
         if not no_open:
@@ -613,10 +636,15 @@ def main(argv: list[str] | None = None) -> None:
         print("\nCancelled.", file=sys.stderr)
         raise SystemExit(130) from None
     except VerifyCliError as exc:
+        if args.json:
+            raise SystemExit(emit_json_error(str(exc), code=1)) from None
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
     except httpx.HTTPError as exc:
-        print(f"ERROR: gateway is unavailable ({type(exc).__name__})", file=sys.stderr)
+        message = f"gateway is unavailable ({type(exc).__name__})"
+        if args.json:
+            raise SystemExit(emit_json_error(message, code=1)) from None
+        print(f"ERROR: {message}", file=sys.stderr)
         raise SystemExit(1) from None
 
 

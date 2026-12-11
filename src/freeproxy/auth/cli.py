@@ -315,10 +315,21 @@ async def _login_one(
             print(f"  {file}")
     if provider == "glm":
         print(
-            "[glm] Captcha: нативный генератор уже встроен. Если Aliyun вернёт "
-            "risk-отказ F001, один раз соберите `tokens.sqlite` legacy-коллектором "
-            "и укажите `FP_GLM_TOKENS_DB`."
+            "[glm] Captcha: автоматическое решение не поддерживается. После логина "
+            "native GLM всё равно отвечает fail-closed (503 captcha_failed), а "
+            "gateway никогда не передаёт captcha_verify_param. Используйте "
+            "DeepSeek/Qwen или другого провайдера."
         )
+
+
+def _positive_timeout(value: str) -> int:
+    try:
+        timeout = int(value, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be an integer") from None
+    if timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be greater than zero")
+    return timeout
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -335,9 +346,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--glm-repo", help="Path to GLM-Free-API checkout")
     parser.add_argument(
         "--browser",
+        choices=("chrome", "chromium"),
         help="Playwright browser channel: chrome (default) or chromium",
     )
-    parser.add_argument("--timeout", type=int, help="Login timeout in seconds (default 600)")
+    parser.add_argument(
+        "--timeout",
+        type=_positive_timeout,
+        help="Login timeout in seconds, greater than zero (default 600)",
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 

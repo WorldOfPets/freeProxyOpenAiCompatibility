@@ -19,7 +19,7 @@ from ..check import render as render_report
 from ..config import env_value, is_placeholder_key
 from ..doctor import ERROR, WARN, Finding, summarize
 from ..doctor import render as render_findings
-from ..up import merged_env, read_dotenv
+from ..up import merged_env, parse_port, read_dotenv
 from . import clients, providers, recovery
 from .checks import run_preflight
 from .clients import DEFAULT_API_KEY_ENV
@@ -30,6 +30,9 @@ from .ui import Console, banner, is_interactive
 from .verify import verify_gateway
 
 TOTAL_STAGES = 6
+
+# Used by automatic checks: chat runs only when /readyz reports a ready gateway.
+READYZ_CHAT_SKIP_REASON = "readyz не готов"
 
 STAGE_TITLES = (
     "Проверка окружения",
@@ -191,6 +194,7 @@ class Wizard:
                 raw,
                 gateway_origin(raw),
                 include_chat=include_chat,
+                chat_skip_reason=(None if include_chat else "freeproxy-init --check без --chat"),
                 transport=self.transport,
             )
             self.console.line()
@@ -212,6 +216,15 @@ class Wizard:
         # Stage 1 ------------------------------------------------------
         self.console.stage(1, TOTAL_STAGES, STAGE_TITLES[0])
         self.console.progress(1, TOTAL_STAGES)
+        try:
+            effective_port = parse_port(env_value(merged_env(self.cwd), "FP_PORT"))
+        except ValueError as exc:
+            self.console.error(
+                f"некорректный FP_PORT: {exc}.",
+                "Исправьте FP_PORT в .env или окружении (целое число 1..65535) "
+                "и запустите мастер снова. .env не изменялся.",
+            )
+            return 1
         process_placeholders = self._process_placeholder_names()
         if process_placeholders:
             self.console.error(
@@ -244,14 +257,14 @@ class Wizard:
         self.console.stage(2, TOTAL_STAGES, STAGE_TITLES[1])
         self.console.progress(2, TOTAL_STAGES)
         if self.dry_run:
-            plan = ensure_environment(self.cwd, dry_run=True)
+            plan = ensure_environment(self.cwd, port=effective_port, dry_run=True)
             self.console.info(f"[dry-run] .env: {plan.path} ({plan.action}); ключи не печатаются.")
         else:
             self.console.line(
                 "Создаю или проверяю .env (ключи генерируются безопасно, не печатаются)..."
             )
             try:
-                plan = ensure_environment(self.cwd)
+                plan = ensure_environment(self.cwd, port=effective_port)
             except Exception as exc:  # UpError and friends
                 return self._fail(exc)
             process_env, env_file = self._env_sources()
@@ -491,25 +504,79 @@ class Wizard:
     def _stage_verify(self) -> int:
         raw = merged_env(self.cwd)
         origin = gateway_origin(raw)
+        include_chat, skip_reason = self._chat_plan()
+        if include_chat:
+            # The real decision is made against /readyz inside run_checks.
+            skip_reason = READYZ_CHAT_SKIP_REASON
         if self.dry_run:
-            self.console.info(f"[dry-run] проверка health/readyz/models/chat на {origin}.")
+            self.console.info(f"[dry-run] проверка health/readyz/models на {origin}.")
+            if include_chat:
+                self.console.info(
+                    "[dry-run] chat будет отправлен только если /readyz покажет "
+                    "готового провайдера."
+                )
+            else:
+                self.console.skip(f"Chat-проверка не будет отправлена: {skip_reason}.")
             self.console.line()
             self.console.ok("План установки готов. Изменения не вносились (--dry-run).")
             return 0
-        self.console.line("Отправляю реальные запросы (health, readyz, models, chat)...")
-        outcome = verify_gateway(self.cwd, raw, origin, transport=self.transport)
+        if include_chat:
+            self.console.line(
+                "Отправляю запросы health/readyz/models; chat — только если /readyz "
+                "покажет готового провайдера..."
+            )
+        else:
+            self.console.line("Отправляю реальные запросы (health, readyz, models)...")
+            self.console.skip(f"Chat-проверка пропущена: {skip_reason}.")
+        outcome = verify_gateway(
+            self.cwd,
+            raw,
+            origin,
+            include_chat=include_chat,
+            chat_skip_reason=skip_reason,
+            skip_chat_when_unready=True,
+            transport=self.transport,
+        )
         self.console.line()
         self.console.line(render_report(outcome.report))
         self.console.line()
+        chat_skipped = any(
+            check.name == "chat" and check.skipped for check in outcome.report.checks
+        )
         if outcome.ok:
-            self.console.heading("Готово: FreeProxyAPI работает.")
-            self.console.ok("Шлюз отвечает на все проверенные эндпоинты.")
+            if chat_skipped:
+                self.console.heading("Готово: шлюз запущен.")
+                self.console.ok(
+                    "Шлюз отвечает на проверенные эндпоинты; chat-проверка "
+                    f"пропущена ({skip_reason})."
+                )
+                self.console.info(
+                    "Полная end-to-end проверка с реальным chat-запросом: `uv run freeproxy-check`."
+                )
+            else:
+                self.console.heading("Готово: FreeProxyAPI работает.")
+                self.console.ok("Шлюз отвечает на все проверенные эндпоинты.")
             return 0
         self.console.error(
             "Проверка не пройдена: " + ", ".join(outcome.failed_checks()) + ".",
             "Проверьте строки выше и журнал `uv run freeproxy-logs`.",
         )
         return 1
+
+    def _chat_plan(self) -> tuple[bool, str | None]:
+        """Whether the wizard may attempt a real chat request at all.
+
+        ``--yes`` never sends chat. Otherwise the decision belongs to
+        :func:`freeproxy.check.run_checks`: with ``skip_chat_when_unready`` it
+        skips chat unless ``/readyz`` reports a ready provider. That covers
+        providers outside the local status list (Yandex, Arena, demo) and a
+        configured-but-broken upstream. An explicit
+        ``freeproxy-init --check --chat`` is the user's own request and does not
+        go through this helper.
+        """
+        if self.assume_yes:
+            return False, "режим --yes: chat-запрос не отправляется"
+        return True, None
 
     # -- recovery flow ---------------------------------------------------
     def _run_recovery(self, state: recovery.InstallationState, raw: dict[str, str]) -> int:
@@ -598,7 +665,17 @@ class Wizard:
         preflight = run_preflight(self.cwd, include_network=True)
         _print_findings(self.console, preflight.findings)
         if inspect_env(self.cwd, process_env, env_file).has_client_key:
-            outcome = verify_gateway(self.cwd, raw, gateway_origin(raw), transport=self.transport)
+            include_chat, skip_reason = self._chat_plan()
+            chat_skip_reason = skip_reason if not include_chat else READYZ_CHAT_SKIP_REASON
+            outcome = verify_gateway(
+                self.cwd,
+                raw,
+                gateway_origin(raw),
+                include_chat=include_chat,
+                chat_skip_reason=chat_skip_reason,
+                skip_chat_when_unready=True,
+                transport=self.transport,
+            )
             self.console.line()
             self.console.line(render_report(outcome.report))
 
@@ -623,7 +700,17 @@ class Wizard:
         if not env_state.has_client_key and not env_state.allow_anonymous:
             self.console.warn("В .env нет клиентского ключа — проверка API невозможна.")
             return
-        outcome = verify_gateway(self.cwd, raw, gateway_origin(raw), transport=self.transport)
+        include_chat, skip_reason = self._chat_plan()
+        chat_skip_reason = skip_reason if not include_chat else READYZ_CHAT_SKIP_REASON
+        outcome = verify_gateway(
+            self.cwd,
+            raw,
+            gateway_origin(raw),
+            include_chat=include_chat,
+            chat_skip_reason=chat_skip_reason,
+            skip_chat_when_unready=True,
+            transport=self.transport,
+        )
         self.console.line(render_report(outcome.report))
 
     def _menu_diagnostics(self) -> None:

@@ -128,13 +128,13 @@ reference and are updated when the web APIs change:
 | Qwen Chat | [y13sint/FreeQwenApi](https://github.com/y13sint/FreeQwenApi) | not specified |
 | GLM / Z.AI | [izaart95-jpg/GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) | MIT |
 
-They no longer need to run alongside FreeProxyAPI: all three providers work
-inside one process. The GLM captcha code was ported from
-[GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) with the MIT
-attribution preserved in
-[`src/freeproxy/native/glm_captcha/LICENSE.glm-free-api`](src/freeproxy/native/glm_captcha/LICENSE.glm-free-api).
-The package is kept for compatibility, but the legacy solver is off by default
-(`FP_GLM_CAPTCHA_SOLVER=false`).
+They no longer need to run alongside FreeProxyAPI: all providers work inside one
+process. The GLM HTTP signature/SSE path was ported from
+[GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) (MIT). Its legacy
+captcha/device-token code is no longer bundled: FreeProxyAPI does not solve
+captcha or mint `captcha_verify_param`, and native GLM fails closed. The MIT
+license text and copyright are preserved in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## GitHub Wiki
 

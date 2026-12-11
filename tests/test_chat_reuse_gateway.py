@@ -1112,8 +1112,8 @@ def test_chat_session_settings_default_and_env(tmp_path, monkeypatch):
 
 def test_chat_sessions_file_must_not_collide_with_private_files(tmp_path):
     # The registry rewrites its store; a collision with credentials, the
-    # environment file, the provider registry or the GLM token DB would corrupt
-    # them, so the effective path is rejected without echoing it.
+    # environment file or the provider registry would corrupt them, so the
+    # effective path is rejected without echoing it.
     collisions = [
         {
             "chat_sessions_file": tmp_path / "tokens.json",
@@ -1122,10 +1122,6 @@ def test_chat_sessions_file_must_not_collide_with_private_files(tmp_path):
         {
             "chat_sessions_file": tmp_path / "providers.json",
             "providers_file": tmp_path / "providers.json",
-        },
-        {
-            "chat_sessions_file": tmp_path / "glm-tokens.sqlite",
-            "glm_tokens_db": tmp_path / "glm-tokens.sqlite",
         },
         {
             "chat_sessions_file": tmp_path / "nested" / ".." / "tokens.json",

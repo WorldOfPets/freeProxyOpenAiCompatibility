@@ -267,6 +267,11 @@ def test_inspect_env_ignores_placeholder_key(tmp_path: Path) -> None:
     assert envfile.inspect_env(tmp_path, raw).has_client_key is False
 
 
+def test_inspect_env_invalid_port_falls_back_for_display(tmp_path: Path) -> None:
+    state = envfile.inspect_env(tmp_path, {"FP_PORT": "70000"})
+    assert state.port == 8080
+
+
 def test_inspect_env_marks_placeholder_admin(tmp_path: Path) -> None:
     state = envfile.inspect_env(
         tmp_path,
@@ -861,85 +866,77 @@ def test_wait_for_health_times_out_without_sleeping(monkeypatch: pytest.MonkeyPa
     assert sleeps == []
 
 
-class _FakeSocket:
-    instances: list[_FakeSocket] = []
+def test_port_free_delegates_to_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, int]] = []
 
-    def __init__(self, family: int, kind: int) -> None:
-        self.family = family
-        self.kind = kind
-        self.bound: tuple[str, int] | None = None
-        _FakeSocket.instances.append(self)
-
-    def __enter__(self) -> _FakeSocket:
-        return self
-
-    def __exit__(self, *args: object) -> bool:
+    def fake_port_is_free(host: str, port: int) -> bool:
+        calls.append((host, port))
         return False
 
-    def setsockopt(self, *args: object) -> None:
-        return None
+    monkeypatch.setattr(up, "_port_is_free", fake_port_is_free)
 
-    def bind(self, address: tuple[str, int]) -> None:
-        self.bound = address
-
-
-def test_port_free_wildcard_binds_all_interfaces(monkeypatch: pytest.MonkeyPatch) -> None:
-    _FakeSocket.instances = []
-    monkeypatch.setattr(launch.socket, "socket", _FakeSocket)
-
-    assert launch._port_free("0.0.0.0", 8123) is True
-    sock = _FakeSocket.instances[-1]
-    assert sock.family == launch.socket.AF_INET
-    assert sock.bound == ("", 8123)
+    assert launch._port_free("0.0.0.0", 8123) is False
+    assert calls == [("0.0.0.0", 8123)]
 
 
-def test_port_free_ipv6_host_uses_ipv6_family(monkeypatch: pytest.MonkeyPatch) -> None:
-    _FakeSocket.instances = []
-    monkeypatch.setattr(launch.socket, "socket", _FakeSocket)
-
-    assert launch._port_free("[::1]", 8123) is True
-    sock = _FakeSocket.instances[-1]
-    assert sock.family == launch.socket.AF_INET6
-    assert sock.bound == ("::1", 8123)
-
-
-@pytest.mark.parametrize("error_type", [OSError, OverflowError, ValueError, UnicodeError])
-def test_port_free_returns_false_when_bind_fails(
-    monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+@pytest.mark.parametrize(("connect_result", "expected"), [(0, False), (10061, True)])
+def test_port_free_uses_up_windows_listener_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    connect_result: int,
+    expected: bool,
 ) -> None:
-    class _BusySocket(_FakeSocket):
-        def bind(self, address: tuple[str, int]) -> None:
-            raise error_type("bind failed")
+    class ProbeSocket:
+        def __init__(self, _family: int, _kind: int) -> None:
+            pass
 
-    _FakeSocket.instances = []
-    monkeypatch.setattr(launch.socket, "socket", _BusySocket)
+        def __enter__(self):
+            return self
 
-    assert launch._port_free("127.0.0.1", 8123) is False
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def setsockopt(self, *_args: object) -> None:
+            return None
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def bind(self, _address: tuple[str, int]) -> None:
+            raise OSError(10048, "address already in use")
+
+        def connect_ex(self, _address: tuple[str, int]) -> int:
+            return connect_result
+
+    monkeypatch.setattr(up.os, "name", "nt")
+    monkeypatch.setattr(up.socket, "socket", ProbeSocket)
+
+    assert launch._port_free("127.0.0.1", 8080) is expected
 
 
-def test_launch_invalid_port_falls_back_to_default(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("raw_port", ["not-a-port", "0", "-1", "65536", "999999"])
+def test_launch_rejects_invalid_port_before_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw_port: str
 ) -> None:
-    seen: dict[str, object] = {}
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("health/probe/spawn must not run for invalid FP_PORT")
 
-    def fake_port_free(host: str, port: int) -> bool:
-        seen.update(host=host, port=port)
-        return False
+    monkeypatch.setattr(launch, "_health_ok", unexpected)
+    monkeypatch.setattr(launch, "_port_free", unexpected)
+    monkeypatch.setattr(launch.up, "start_gateway", unexpected)
 
-    monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
-    monkeypatch.setattr(launch, "_port_free", fake_port_free)
-    with pytest.raises(InitializerError):
-        launch.start_or_reuse_gateway(cwd=tmp_path, raw={"FP_PORT": "not-a-port"})
+    with pytest.raises(InitializerError) as excinfo:
+        launch.start_or_reuse_gateway(cwd=tmp_path, raw={"FP_PORT": raw_port})
 
-    assert seen == {"host": up.DEFAULT_HOST, "port": up.DEFAULT_PORT}
+    message = excinfo.value.message
+    assert "FP_PORT" in message
+    assert "некоррект" in message.lower()
+    assert "занят" not in message
 
 
 @pytest.mark.parametrize(
     ("raw_port", "expected_port"),
     [
-        ("0", up.DEFAULT_PORT),
-        ("65536", up.DEFAULT_PORT),
-        ("999999", up.DEFAULT_PORT),
+        ("", up.DEFAULT_PORT),
         ("1", 1),
         ("65535", 65535),
     ],
@@ -977,8 +974,8 @@ def test_launch_uses_the_validated_port(
     assert started
 
 
-@pytest.mark.parametrize("raw_port", ["0", "65536", "999999"])
-def test_launch_busy_error_uses_the_validated_port(
+@pytest.mark.parametrize("raw_port", ["1", "65535"])
+def test_launch_busy_error_uses_the_configured_port(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw_port: str
 ) -> None:
     monkeypatch.setattr(launch, "_health_ok", lambda client, origin: False)
@@ -987,8 +984,7 @@ def test_launch_busy_error_uses_the_validated_port(
     with pytest.raises(InitializerError) as excinfo:
         launch.start_or_reuse_gateway(cwd=tmp_path, raw={"FP_PORT": raw_port})
 
-    assert f"порт {up.DEFAULT_PORT} " in excinfo.value.message
-    assert f"порт {raw_port} " not in excinfo.value.message
+    assert f"порт {raw_port} " in excinfo.value.message
 
 
 def test_launch_wraps_start_gateway_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1078,6 +1074,37 @@ def test_detect_installation_reports_placeholder_admin(
     assert state.env.admin_key_placeholder is True
     assert any("FP_ADMIN_API_KEY" in issue and "заглушк" in issue for issue in state.issues)
     assert "публичная заглушка" in "\n".join(state.summary_lines())
+
+
+def test_detect_installation_reports_invalid_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        recovery, "configured_providers", lambda cwd, raw, env_file=None: ["deepseek"]
+    )
+    monkeypatch.setattr(recovery, "client_choices", lambda: [])
+    state = recovery.detect_installation(
+        tmp_path,
+        {"FP_API_KEYS": "a" * 40, "FP_PORT": "abc"},
+        include_network=False,
+    )
+    assert any("FP_PORT" in issue for issue in state.issues)
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_detect_installation_accepts_blank_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank: str
+) -> None:
+    monkeypatch.setattr(
+        recovery, "configured_providers", lambda cwd, raw, env_file=None: ["deepseek"]
+    )
+    monkeypatch.setattr(recovery, "client_choices", lambda: [])
+    state = recovery.detect_installation(
+        tmp_path,
+        {"FP_API_KEYS": "a" * 40, "FP_PORT": blank},
+        include_network=False,
+    )
+    assert not any("FP_PORT" in issue for issue in state.issues)
 
 
 def test_detect_installation_empty_env_file_keeps_sources_separate(
@@ -1354,6 +1381,51 @@ def test_first_time_real_preflight_creates_client_key(
         assert not list(tmp_path.glob(".env.bak-*"))
     else:
         assert list(tmp_path.glob(".env.bak-*"))
+
+
+def test_first_time_invalid_port_blocks_before_env_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=abc\nFP_API_KEYS=replace-with-a-long-random-key-0123456789\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+
+    console, stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+
+    assert wiz.run() == 1
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = stream.getvalue()
+    assert "FP_PORT" in output
+    assert ".env не изменялся" in output
+
+
+def test_first_time_valid_process_port_overrides_invalid_dotenv_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Stage 1 and stage 2 must agree on the effective (merged) port."""
+    _patch_happy(monkeypatch, tmp_path, first_run=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=abc\nFP_API_KEYS=replace-with-a-long-random-key-0123456789\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FP_PORT", "18089")
+
+    console, _stream = _console()
+    wiz = wizard.Wizard(cwd=tmp_path, console=console, interactive=False)
+
+    assert wiz.run() == 0
+    values = read_dotenv(tmp_path)
+    # Without --force-env the existing file is repaired, not rewritten, but
+    # the process-environment port wins at runtime and must not block stage 2.
+    assert values["FP_PORT"] == "abc"
+    assert not values["FP_API_KEYS"].startswith("replace-with")
 
 
 def test_first_time_blocks_placeholder_in_process_env(
@@ -1688,6 +1760,311 @@ def test_no_secret_leaks_in_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
 
 # --------------------------------------------------------------------------- #
+# stage 6: chat runs only when /readyz is ready
+# --------------------------------------------------------------------------- #
+def _gateway_transport(
+    *,
+    readyz_status: int = 200,
+    posted: list[httpx.Request] | None = None,
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/chat/completions":
+            if posted is not None:
+                posted.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "model": "auto",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}}],
+                },
+            )
+        responses = {
+            "/health": httpx.Response(200, json={"status": "ok"}),
+            "/readyz": (
+                httpx.Response(
+                    200,
+                    json={"status": "ready", "providers": {"deepseek": {"ok": True}}},
+                )
+                if readyz_status == 200
+                else httpx.Response(503, json={"status": "not_ready", "providers": {}})
+            ),
+            "/v1/models": httpx.Response(200, json={"data": [{"id": "auto"}]}),
+        }
+        response = responses.get(request.url.path)
+        return response if response is not None else httpx.Response(404)
+
+    return httpx.MockTransport(handler)
+
+
+def _spy_verify_gateway(monkeypatch: pytest.MonkeyPatch, captured: dict[str, object]) -> None:
+    real_verify = wizard.verify_gateway
+
+    def spy(cwd: Path, raw: dict[str, str], origin: str, **kw: object) -> VerifyOutcome:
+        captured.update(kw)
+        return real_verify(cwd, raw, origin, **kw)
+
+    monkeypatch.setattr(wizard, "verify_gateway", spy)
+
+
+def _stage_verify_wizard(
+    tmp_path: Path,
+    *,
+    assume_yes: bool,
+    transport: httpx.BaseTransport,
+) -> tuple[wizard.Wizard, io.StringIO]:
+    console, stream = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=False,
+        assume_yes=assume_yes,
+        transport=transport,
+    )
+    return wiz, stream
+
+
+def test_stage_verify_yes_skips_chat(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_verify(cwd: Path, raw: dict[str, str], origin: str, **kw: object) -> VerifyOutcome:
+        captured.update(kw)
+        return VerifyOutcome(_ok_report())
+
+    monkeypatch.setattr(wizard, "verify_gateway", fake_verify)
+    console, _ = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=False,
+        assume_yes=True,
+    )
+    assert wiz._stage_verify() == 0
+    assert captured["include_chat"] is False
+    assert captured["chat_skip_reason"] == "режим --yes: chat-запрос не отправляется"
+
+
+def test_stage_verify_readyz_ready_sends_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    captured: dict[str, object] = {}
+    _spy_verify_gateway(monkeypatch, captured)
+    posted: list[httpx.Request] = []
+    wiz, stream = _stage_verify_wizard(
+        tmp_path,
+        assume_yes=False,
+        transport=_gateway_transport(readyz_status=200, posted=posted),
+    )
+
+    assert wiz._stage_verify() == 0
+    assert len(posted) == 1
+    assert captured["include_chat"] is True
+    assert captured["skip_chat_when_unready"] is True
+    assert captured["chat_skip_reason"] == wizard.READYZ_CHAT_SKIP_REASON
+    output = stream.getvalue()
+    assert "Готово: FreeProxyAPI работает" in output
+    assert "SKIP" not in output
+
+
+def test_stage_verify_readyz_not_ready_skips_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    captured: dict[str, object] = {}
+    _spy_verify_gateway(monkeypatch, captured)
+    posted: list[httpx.Request] = []
+    wiz, stream = _stage_verify_wizard(
+        tmp_path,
+        assume_yes=False,
+        transport=_gateway_transport(readyz_status=503, posted=posted),
+    )
+
+    assert wiz._stage_verify() == 1
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "chat" in output
+    assert "readyz не готов" in output
+    assert "FAIL" in output
+    assert "Готово: FreeProxyAPI работает" not in output
+
+
+def test_stage_verify_does_not_consult_provider_overview_for_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Yandex/Arena/demo-only setups are outside the local status list."""
+
+    def _forbidden(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("provider_overview must not gate the chat probe")
+
+    monkeypatch.setattr(recovery, "provider_overview", _forbidden)
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, _stream = _stage_verify_wizard(
+        tmp_path,
+        assume_yes=False,
+        transport=_gateway_transport(readyz_status=200, posted=posted),
+    )
+
+    assert wiz._stage_verify() == 0
+    assert len(posted) == 1
+
+
+def test_stage_verify_yes_never_posts_to_chat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regression for #151: `--yes` must not spend the 90s chat timeout."""
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(request)
+            raise AssertionError("--yes must not send a chat request")
+        responses = {
+            "/health": httpx.Response(200, json={"status": "ok"}),
+            "/readyz": httpx.Response(
+                200,
+                json={"status": "ready", "providers": {"deepseek": {"ok": True}}},
+            ),
+            "/v1/models": httpx.Response(200, json={"data": [{"id": "auto"}]}),
+        }
+        response = responses.get(request.url.path)
+        return response if response is not None else httpx.Response(404)
+
+    console, stream = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=False,
+        assume_yes=True,
+        transport=httpx.MockTransport(handler),
+    )
+    assert wiz._stage_verify() == 0
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "chat" in output
+    assert "chat-запрос не отправляется" in output
+    assert "Готово: FreeProxyAPI работает" not in output
+
+
+def test_stage_verify_yes_with_unready_gateway_exits_one_without_post(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#151: fresh install with `--yes` and readyz 503 fails fast, no POST."""
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, stream = _stage_verify_wizard(
+        tmp_path,
+        assume_yes=True,
+        transport=_gateway_transport(readyz_status=503, posted=posted),
+    )
+
+    assert wiz._stage_verify() == 1
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "chat-запрос не отправляется" in output
+
+
+# --------------------------------------------------------------------------- #
+# recovery menu: check/API also gate chat on /readyz
+# --------------------------------------------------------------------------- #
+def _menu_wizard(
+    tmp_path: Path, *, transport: httpx.BaseTransport
+) -> tuple[wizard.Wizard, io.StringIO]:
+    console, stream = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=False,
+        transport=transport,
+    )
+    return wiz, stream
+
+
+def _write_client_key(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("FP_API_KEYS=" + "a" * 40 + "\n", encoding="utf-8")
+
+
+def test_menu_check_skips_chat_when_readyz_not_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, stream = _menu_wizard(
+        tmp_path, transport=_gateway_transport(readyz_status=503, posted=posted)
+    )
+
+    wiz._menu_check()
+
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "readyz не готов" in output
+
+
+def test_menu_check_sends_chat_when_readyz_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, _stream = _menu_wizard(
+        tmp_path, transport=_gateway_transport(readyz_status=200, posted=posted)
+    )
+
+    wiz._menu_check()
+
+    assert len(posted) == 1
+
+
+def test_menu_api_skips_chat_when_readyz_not_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, stream = _menu_wizard(
+        tmp_path, transport=_gateway_transport(readyz_status=503, posted=posted)
+    )
+
+    wiz._menu_api()
+
+    assert posted == []
+    output = stream.getvalue()
+    assert "SKIP" in output
+    assert "readyz не готов" in output
+
+
+def test_menu_api_sends_chat_when_readyz_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    wiz, _stream = _menu_wizard(
+        tmp_path, transport=_gateway_transport(readyz_status=200, posted=posted)
+    )
+
+    wiz._menu_api()
+
+    assert len(posted) == 1
+
+
+# --------------------------------------------------------------------------- #
 # run_check entry point
 # --------------------------------------------------------------------------- #
 def test_run_check_passes_with_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1710,6 +2087,7 @@ def test_run_check_passes_with_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert "Проверка пройдена" in stream.getvalue()
     # `--check` must stay read-only: no real chat request unless opted in.
     assert captured["include_chat"] is False
+    assert captured["chat_skip_reason"] == "freeproxy-init --check без --chat"
 
 
 def test_run_check_chat_is_opt_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1729,6 +2107,34 @@ def test_run_check_chat_is_opt_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     console, _ = _console()
     assert wizard.run_check(cwd=tmp_path, console=console, include_chat=True) == 0
     assert captured["include_chat"] is True
+    assert captured["chat_skip_reason"] is None
+    # An explicit `--chat` is not gated on /readyz.
+    assert "skip_chat_when_unready" not in captured
+
+
+def test_run_check_explicit_chat_ignores_readyz(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_client_key(tmp_path)
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: "test-client-key")
+    posted: list[httpx.Request] = []
+    console, _stream = _console()
+
+    rc = wizard.run_check(
+        cwd=tmp_path,
+        console=console,
+        transport=_gateway_transport(readyz_status=503, posted=posted),
+        include_chat=True,
+    )
+
+    # readyz failed, so the check reports a failure, but the explicit chat ran.
+    assert rc == 1
+    assert len(posted) == 1
 
 
 def test_run_check_does_not_probe_writes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1823,6 +2229,20 @@ def test_cli_check_chat_flag(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cli, "run_check", fake_run_check)
     assert cli.main(["--check", "--chat"]) == 0
+    assert captured["include_chat"] is True
+
+
+def test_cli_check_chat_wins_over_yes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from freeproxy.initializer import cli
+
+    captured: dict[str, object] = {}
+
+    def fake_run_check(**kwargs: object) -> int:
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "run_check", fake_run_check)
+    assert cli.main(["--check", "--chat", "--yes"]) == 0
     assert captured["include_chat"] is True
 
 

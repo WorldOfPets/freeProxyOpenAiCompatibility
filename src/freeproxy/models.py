@@ -26,7 +26,12 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
-from .cli_io import json_dumps, make_output_robust
+from .cli_io import (
+    JsonErrorArgumentParser,
+    emit_json_error,
+    json_dumps,
+    make_output_robust,
+)
 from .config import (
     ConfigurationError,
     ProviderConfig,
@@ -257,7 +262,7 @@ def render(data: Mapping[str, Any], *, aliases_only: bool = False) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonErrorArgumentParser(
         prog="freeproxy-models",
         description="Show configured models, aliases and what the gateway advertises.",
     )
@@ -287,9 +292,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         data = collect(include_network=not args.no_network, provider=args.provider)
     except UsageError as exc:
+        if args.json:
+            return emit_json_error(str(exc), code=2)
         print(f"freeproxy-models: {exc}", file=sys.stderr)
         return 2
     except ModelsError as exc:
+        if args.json:
+            return emit_json_error(str(exc), code=1)
         print(f"freeproxy-models: error: {exc}", file=sys.stderr)
         return 1
 

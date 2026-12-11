@@ -508,7 +508,16 @@ def _ui_static(name: str) -> str:
     return (package / "static" / "ui" / name).read_text(encoding="utf-8")
 
 
-def test_playground_template_exposes_multiturn_transcript_controls() -> None:
+# --- static markup/source checks -------------------------------------------
+# The tests below grep the shipped template/JS/CSS text for the hooks the
+# Playground relies on. They are markup/source checks, not state-machine
+# tests: they cannot prove how the browser behaves at runtime. Transcript
+# behaviour (turn rollback, draft restore, storage snapshot) is verified
+# manually in a browser; real JS tests need a separate PR that extracts the
+# pure Playground functions into a testable module.
+
+
+def test_playground_markup_contains_multiturn_transcript_controls() -> None:
     template = _ui_asset("playground.html")
 
     # The old single-output region is now a transcript container for both roles.
@@ -529,7 +538,7 @@ def test_playground_template_exposes_multiturn_transcript_controls() -> None:
     assert "sessionStorage" in template
 
 
-def test_playground_script_keeps_full_history_and_conversation_state() -> None:
+def test_playground_script_contains_full_history_and_conversation_hooks() -> None:
     script = _ui_static("app.js")
 
     assert "freeproxy.playground.messages" in script
@@ -550,7 +559,7 @@ def test_playground_script_keeps_full_history_and_conversation_state() -> None:
     assert "data-test-chat-new" in script
 
 
-def test_playground_script_closes_the_sse_reader_after_terminal() -> None:
+def test_playground_script_contains_sse_reader_close_after_terminal() -> None:
     script = _ui_static("app.js")
 
     assert "async function closeReader()" in script
@@ -562,7 +571,7 @@ def test_playground_script_closes_the_sse_reader_after_terminal() -> None:
     assert "} finally {\n        await closeReader();" in script
 
 
-def test_playground_storage_is_cleared_on_login_and_logout() -> None:
+def test_playground_script_clears_storage_on_login_logout_and_expiry() -> None:
     script = _ui_static("app.js")
 
     assert "function clearPlaygroundStorage()" in script
@@ -575,8 +584,14 @@ def test_playground_storage_is_cleared_on_login_and_logout() -> None:
         "freeproxy.playground.max_tokens",
     ):
         assert key in script
-    # Successful login and both logout paths (normal and already-expired 403).
-    assert script.count("clearPlaygroundStorage();") >= 3
+    # Successful login, both logout paths (normal and already-expired 403) and
+    # the 401 session_required redirect in api().
+    assert script.count("clearPlaygroundStorage();") >= 4
+    api_block = script[
+        script.index("async function api(") : script.index("const PLAYGROUND_STORAGE_PREFIX")
+    ]
+    assert 'response.status === 401 && code === "session_required"' in api_block
+    assert "clearPlaygroundStorage();" in api_block
 
 
 def test_playground_script_covers_placeholder_draft_restore_and_limits() -> None:
@@ -598,7 +613,9 @@ def test_playground_script_covers_placeholder_draft_restore_and_limits() -> None
     rollback = script[
         script.index("function rollbackTurn(") : script.index("function requestedMaxTokens(")
     ]
-    assert "if (!prompt.value.trim())" in rollback
+    assert "const draft = prompt.value" in rollback
+    assert "draft.trim() && draft.trim() !== promptValue" in rollback
+    assert "prompt.value = `${promptValue}\\n\\n${draft}`;" in rollback
     assert "prompt.value = promptValue;" in rollback
 
     restore = script[
@@ -620,7 +637,7 @@ def test_playground_script_covers_placeholder_draft_restore_and_limits() -> None
     assert "транспортного лимита" in finalize
 
 
-def test_playground_css_styles_transcript_bubbles() -> None:
+def test_playground_css_contains_transcript_bubble_styles() -> None:
     css = _ui_static("app.css")
 
     assert ".chat-transcript" in css

@@ -32,7 +32,7 @@ HTTP-транспортов. Browser-egress интеграция шлюза (Pla
 [«Регионы»](#регионы).
 
 Интерактивный вход (`freeproxy-auth`), проверка (`freeproxy-verify`), OAuth
-token endpoint GigaChat, Aliyun captcha SDK и установка CA **не используют
+token endpoint GigaChat и установка CA **не используют
 управляемый пул**. Когда auth/verification CLI сами запускают браузер, они
 передают `--no-proxy-server`; `freeproxy-auth login <provider> --cdp-url` —
 исключение: он подключается к уже запущенному внешнему Chrome. Gateway-браузер
@@ -134,8 +134,8 @@ Egress-прокси нужен, когда upstream важно видеть др
   иначе API-ключ ушёл бы через HTTP-прокси открытым текстом. Для `giga` при
   opt-in `GIGA_BASE_URL` тоже должен быть `https://` (OAuth token endpoint в
   любом случае идёт напрямую). Шлюз отказывается стартовать при нарушении.
-- **«Auth не через прокси» — это про CLI, OAuth и captcha.** `freeproxy-auth`,
-  `freeproxy-verify`, Aliyun captcha SDK, OAuth token endpoint GigaChat и
+- **«Auth не через прокси» — это про CLI и OAuth.** `freeproxy-auth`,
+  `freeproxy-verify`, OAuth token endpoint GigaChat и
   установка CA не используют управляемый пул. Когда auth/verification CLI
   сами запускают браузер, они передают `--no-proxy-server`;
   `freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome и
@@ -632,7 +632,7 @@ Arena allowlist в `all` покрывает только catalog HTTP; browser c
 
 | Провайдер | HTTP-трафик (`egress_proxy: true`) | Browser (`egress_browser: true`) | Всегда напрямую |
 |---|---|---|---|
-| GLM / Z.AI (`native: glm`) | chat-completion HTTP и связанные вызовы completion | не применимо | token store, Aliyun captcha, login, verification |
+| GLM / Z.AI (`native: glm`) | completion HTTP только для embedder-транспорта с явным `captcha_param`; default gateway GLM completion не делает | не применимо | token store, login, verification |
 | DeepSeek (`native: deepseek`) | создание сессии, PoW-challenge, completion/SSE и cleanup | не применимо | token store, login, verification |
 | GigaChat (`native: giga`) | `chat/completions` | не применимо | OAuth token endpoint, CA bundle/download; HITL-сессий для GigaChat нет |
 | Generic HTTP / Pollinations | chat; в `all` — ещё models/health/discovery | не применимо | в `egress` — models/health/discovery |

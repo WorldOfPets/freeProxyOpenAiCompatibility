@@ -6,7 +6,7 @@
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_HOST` | `127.0.0.1` | адрес прослушивания; пустое или whitespace-значение отклоняется, потому что uvicorn трактует его как все интерфейсы |
-| `FP_PORT` | `8080` | порт |
+| `FP_PORT` | `8080` | порт `1..65535` (только десятичные цифры); fail-closed для `freeproxy-up`/`freeproxy-init` (см. ниже) |
 | `FP_SERVER_LIMIT_CONCURRENCY` | `128` | лимит соединений uvicorn |
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
 | `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
@@ -51,10 +51,6 @@
 | `FP_VERIFICATION_FALLBACK_ON_TIMEOUT` | `false` | продолжить alias fallback после hold-timeout |
 | `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
 | `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
-| `FP_GLM_TOKENS_DB` | пусто | путь к `tokens.sqlite`; используется только при включённом legacy solver, значение из `.env` важнее путей по умолчанию (`../GLM-Free-API/tokens.sqlite`, `secrets/glm-tokens.sqlite`) |
-| `FP_GLM_CAPTCHA_SOLVER` | `false` | legacy-исключение: включает автоматический GLM captcha solver (неподдерживаемо). При настроенном GLM-токене и `FP_VERIFICATION_MODE != off` без него GLM возвращает `503`: native `captcha_failed`, через gateway `captcha_required`; без токена native отдаёт `provider_not_configured`, а non-parkable сигнал с следующим target может уйти в fallback |
-| `FP_ALIYUN_CAPTCHA_ACCESS_KEY` | пусто | Aliyun AccessKey ID для legacy GLM captcha solver |
-| `FP_ALIYUN_CAPTCHA_SECRET_KEY` | пусто | Aliyun AccessKey Secret для legacy GLM captcha solver |
 | `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается |
 | `GIGA_CLIENT_ID` | пусто | client id для Basic-авторизации (альтернатива ключу) |
 | `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
@@ -70,13 +66,36 @@
 | `YANDEX_BASE_URL` | `https://llm.api.cloud.yandex.net/v1` | base URL Yandex AI Studio; в консоли может быть `ai.api.cloud.yandex.net` |
 | `FP_DEEPSEEK_REPO` | `../FreeDeepseekAPI` | только для `freeproxy-auth export` |
 | `FP_QWEN_REPO` | `../FreeQwenApi` | только для `freeproxy-auth export` |
-| `FP_GLM_REPO` | `../GLM-Free-API` | только для `freeproxy-auth export` |
+| `FP_GLM_REPO` | `../GLM-Free-API` | legacy-путь для admin-статуса и защиты путей в `freeproxy-auth profile export/import`; GLM export пишет `secrets/upstream.env` и этот путь не использует |
 | `FP_LOG_LEVEL` | `INFO` | уровень логов |
 | `FP_LOG_FORMAT` | `json` | `json` или `text` |
 | `FP_CORS_ORIGINS` | пусто | origins через запятую |
 
 Для всех переменных `GIGA_*` выше принимаются псевдонимы `FP_GIGA_*` во всех
 командах, включая `freeproxy-up`, `freeproxy-status` и doctor.
+
+## `FP_PORT` и fail-closed
+
+- Допустимое значение — целое число из десятичных цифр в диапазоне
+  `1..65535`; пустое значение означает `8080`. Знаки и разделители (`+1`,
+  `1_000`) отклоняются.
+- `freeproxy-up` и `freeproxy-init` отклоняют `0`, `>65535` и нечисловые
+  значения **до** записи `.env`, бэкапа и запуска шлюза.
+- Эффективный порт вычисляется по приоритету: `--port` → порт из `--base-url`
+  → `FP_PORT` в process environment → `FP_PORT` в `.env` → `8080`.
+- Если `--base-url` не содержит порт, эффективный порт — `80` для `http` и
+  `443` для `https`; `--force-env` записывает его в `.env`.
+- `--force-env` валидирует эффективный порт (включая `--base-url` и process
+  environment) до генерации ключей и перезаписи файла. Если `.env` содержит
+  невалидный `FP_PORT`, но process environment или `--base-url` задаёт валидный,
+  в файл записывается эффективный порт.
+- `--port <1..65535>` переопределяет `FP_PORT` для запуска. `--port` и
+  `--base-url` взаимоисключающие.
+- Проверка `parse_port` в launcher'ах строже обычного `int()`: `+1` и `1_000`
+  отклоняются, хотя Python `int()` их принимает.
+- `freeproxy-status`, `freeproxy-check` и `freeproxy-down` могут показать или
+  использовать default `8080` при невалидном значении (read-only/display/probe
+  или best-effort stop), но это не делает `.env` валидным для запуска.
 
 ## Порядок приоритета
 

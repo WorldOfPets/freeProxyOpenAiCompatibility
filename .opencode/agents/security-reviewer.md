@@ -14,7 +14,7 @@ permissions:
 ## Project Context
 
 - This repository is a FastAPI proxy with native in-process providers for three web chats (GLM, Qwen, DeepSeek).
-- Focus on API-key handling, admin authorization, header forwarding, SSRF boundaries, body limits, rate-limit bypasses, browser/page boundaries, captcha/device-token handling, and secret redaction.
+- Focus on API-key handling, admin authorization, header forwarding, SSRF boundaries, body limits, rate-limit bypasses, browser/page boundaries, captcha handling, and secret redaction.
 - Never read `.env`, `config/providers.local.json`, `secrets/`, `tokens.sqlite`, browser profiles, or upstream auth/session files.
 
 ## Prompt Defense Baseline

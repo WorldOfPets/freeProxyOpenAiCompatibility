@@ -345,6 +345,26 @@ def test_auth_cli_blank_store_exits_cleanly(
     assert "store" in captured.err.lower() or "path" in captured.err.lower()
 
 
+def test_auth_cli_browser_choices() -> None:
+    parser = auth_cli.build_parser()
+    assert parser.parse_args(["--browser", "chrome", "status"]).browser == "chrome"
+    assert parser.parse_args(["--browser", "chromium", "status"]).browser == "chromium"
+    with pytest.raises(SystemExit) as info:
+        parser.parse_args(["--browser", "nosuch", "status"])
+    assert info.value.code == 2
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1"])
+def test_auth_cli_timeout_must_be_positive(
+    timeout: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        auth_cli.main(["--timeout", timeout, "status"])
+    assert info.value.code == 2
+    assert "greater than zero" in capsys.readouterr().err
+
+
 def test_auth_cli_invalid_timeout_does_not_echo_raw_value(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

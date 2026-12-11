@@ -21,7 +21,7 @@ from typing import Any
 
 import httpx
 
-from .cli_io import json_dumps, make_output_robust
+from .cli_io import JsonErrorArgumentParser, json_dumps, make_output_robust
 
 # Reuse the same .env/settings resolution as `freeproxy-status` so the two CLIs
 # never disagree about which gateway or client key is configured.
@@ -243,6 +243,8 @@ def run_checks(
     *,
     model: str = DEFAULT_MODEL,
     include_chat: bool = True,
+    chat_skip_reason: str | None = None,
+    skip_chat_when_unready: bool = False,
     timeout: float = PROBE_TIMEOUT_SECONDS,
     chat_timeout: float = CHAT_TIMEOUT_SECONDS,
     transport: httpx.BaseTransport | None = None,
@@ -254,19 +256,30 @@ def run_checks(
         transport=transport,
     )
     try:
-        checks = [
-            check_health(client, base_url),
-            check_readyz(client, base_url),
-            check_models(client, base_url, api_key),
-        ]
+        health = check_health(client, base_url)
+        readyz = check_readyz(client, base_url)
+        models = check_models(client, base_url, api_key)
+        checks = [health, readyz, models]
         if include_chat:
-            checks.append(check_chat(client, base_url, api_key, model, chat_timeout))
+            if skip_chat_when_unready and not readyz.ok:
+                reason = chat_skip_reason or "readyz is not ready"
+                checks.append(
+                    CheckResult(
+                        "chat",
+                        True,
+                        f"skipped ({reason}); would use model={model}",
+                        skipped=True,
+                    )
+                )
+            else:
+                checks.append(check_chat(client, base_url, api_key, model, chat_timeout))
         else:
+            reason = chat_skip_reason or "--no-chat"
             checks.append(
                 CheckResult(
                     "chat",
                     True,
-                    f"skipped (--no-chat); would use model={model}",
+                    f"skipped ({reason}); would use model={model}",
                     skipped=True,
                 )
             )
@@ -327,7 +340,7 @@ def render(report: CheckReport) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonErrorArgumentParser(
         prog="freeproxy-check",
         description="Send real smoke requests to a running FreeProxyAPI gateway.",
     )
