@@ -465,6 +465,22 @@ def test_glm_auth_none_hint_says_login_does_not_help():
     assert "freeproxy-verify" not in instruction
 
 
+def test_glm_waf_none_hint_does_not_suggest_glm_verify():
+    from freeproxy.verification.instructions import hint_for, instruction_for
+
+    hint = hint_for("glm", "waf", "none")
+    instruction = instruction_for("glm", "waf", "none")
+    assert "WAF challenges" in hint
+    assert "captcha_verify_param" in hint
+    assert "DeepSeek" in hint
+    assert "no HITL session is created" in hint
+    assert "WAF-проверка" in instruction
+    assert "captcha_verify_param" in instruction
+    assert "DeepSeek, Qwen" in instruction
+    assert "freeproxy-verify" not in hint
+    assert "freeproxy-verify" not in instruction
+
+
 def test_glm_zai_token_passes_auth_validation(tmp_path):
     from freeproxy.auth.store import TokenStore
     from freeproxy.verification.browser import validate_refreshed_credentials

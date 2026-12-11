@@ -37,6 +37,13 @@ def signal(**kwargs):
             VerificationAction.NONE,
         ),
         (
+            "glm",
+            "upstream_waf_blocked",
+            "Just a moment",
+            VerificationReason.WAF,
+            VerificationAction.NONE,
+        ),
+        (
             "qwen",
             "upstream_waf_blocked",
             "",

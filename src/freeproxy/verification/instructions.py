@@ -58,6 +58,12 @@ def instruction_for(
             "не передаёт captcha_verify_param. Используйте DeepSeek, Qwen или "
             "другого провайдера; HITL-сессия для GLM не создаётся."
         )
+    if provider == "glm" and reason_value is VerificationReason.WAF:
+        return (
+            "GLM: WAF-проверка не решается браузерным профилем без "
+            "captcha_verify_param — native GLM не станет chat-capable, HITL-сессия "
+            "не создаётся. Используйте DeepSeek, Qwen или другого провайдера."
+        )
     if provider == "glm" and reason_value is VerificationReason.CAPTCHA:
         return (
             "GLM: автоматическое решение captcha не поддерживается. FreeProxyAPI не "
@@ -115,6 +121,12 @@ def hint_for(
             "alone does not make requests succeed and the gateway never sends "
             "captcha_verify_param. Use DeepSeek, Qwen or another provider; no HITL "
             "session is created for GLM."
+        )
+    if provider == "glm" and reason_value is VerificationReason.WAF:
+        return (
+            "GLM WAF challenges cannot be solved with a browser profile without "
+            "captcha_verify_param: native GLM is not chat-capable and no HITL "
+            "session is created. Use DeepSeek, Qwen or another provider."
         )
     if provider == "glm" and reason_value is VerificationReason.CAPTCHA:
         return (

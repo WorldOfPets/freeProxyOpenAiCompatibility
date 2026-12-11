@@ -132,7 +132,9 @@ They no longer need to run alongside FreeProxyAPI: all providers work inside one
 process. The GLM HTTP signature/SSE path was ported from
 [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) (MIT). Its legacy
 captcha/device-token code is no longer bundled: FreeProxyAPI does not solve
-captcha or mint `captcha_verify_param`, and native GLM fails closed.
+captcha or mint `captcha_verify_param`, and native GLM fails closed. The MIT
+license text and copyright are preserved in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## GitHub Wiki
 

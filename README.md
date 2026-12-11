@@ -396,5 +396,6 @@ uv run pytest --cov=freeproxy --cov-report=term-missing
 
 ## Лицензия
 
-MIT. Сторонние проекты и ECC-материалы сохраняют свои лицензии; см. ссылки
-выше и `.opencode/ECC-LICENSE`.
+MIT. Сторонние проекты и ECC-материалы сохраняют свои лицензии;
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), ссылки выше и
+`.opencode/ECC-LICENSE`.

@@ -21,7 +21,9 @@ native отвечает `503` с `error.code=captcha_failed`,
 ошибка выглядит как `503 captcha_required` с
 `error.verification.action=none`. Без GLM-токена native отвечает
 `provider_not_configured` (`auth`/`none`), а в `mode=off` gateway
-отдаёт обычный `provider_unavailable`/fallback. Non-parkable сигнал с
+отдаёт обычный `provider_unavailable`/fallback. WAF-проверка GLM
+(`verification_reason=waf`) также non-parkable (`none`): браузерный профиль не
+выдаёт `captcha_verify_param`. Non-parkable сигнал с
 следующим target уходит в alias fallback, и ошибка GLM может быть не видна
 клиенту.
 

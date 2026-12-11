@@ -229,6 +229,7 @@ Content-Type: application/json
 | GLM | native captcha (`captcha_failed`) | `captcha` / `none` | автоматическое решение не поддерживается: браузер не выдаёт `captcha_verify_param`, сессия не создаётся; используйте DeepSeek/Qwen/другого провайдера |
 | GLM | нет токена (`provider_not_configured`) | `auth` / `none` | вход не делает native GLM chat-capable после удаления legacy solver: сессия не создаётся, нужен DeepSeek/Qwen/другой провайдер |
 | GLM | истёкшая/невалидная сессия (`upstream_auth_error`) | `auth` / `none` | login сам по себе не помогает: сессия не создаётся, нужен DeepSeek/Qwen/другой провайдер |
+| GLM | WAF/Cloudflare (`upstream_waf_blocked`, `Just a moment`) | `waf` / `none` | браузер не выдаёт `captcha_verify_param`, сессия не создаётся; нужен DeepSeek/Qwen/другой провайдер |
 | GLM | 405 / «blocked as it may cause potential» | `waf_ip` / `wait` | ждёт/меняет IP; браузер не помогает |
 | Qwen | `_____tmd_____` / `punish` / WAF | `waf` / `browser_captcha` | проходит проверку в профиле Qwen |
 | Qwen | 401/403 / `Token has expired` | `auth` / `browser_login` | входит заново |
@@ -243,7 +244,8 @@ Content-Type: application/json
 `503 captcha_required`. Без GLM-токена native отвечает
 `provider_not_configured` с `auth` / `none`; в `mode=off` gateway отдаёт обычный
 `provider_unavailable`/fallback. HITL-сессии для GLM не создаются ни для
-captcha, ни для auth: login сам по себе не делает провайдера chat-capable. Для
+captcha, ни для auth, ни для WAF: login и браузерный профиль сами по себе не
+делают провайдера chat-capable. Для
 других провайдеров сессии создаются для parkable-сигналов (WAF/401). Если у
 alias есть следующий target, non-parkable сигнал (`none`, `env_config`, `wait`,
 `waf_ip`) уходит в fallback, и ошибка GLM может быть не видна клиенту.

@@ -162,10 +162,13 @@ def classify_error(
         if provider == "glm" and reason in {
             VerificationReason.CAPTCHA,
             VerificationReason.AUTH,
+            VerificationReason.WAF,
         }:
-            # FreeProxyAPI does not solve or mint GLM captchas, and a browser
-            # login cannot make native GLM chat-capable. No manual step helps,
-            # so the signal is non-parkable and goes straight to alias fallback.
+            # FreeProxyAPI does not solve or mint GLM captchas, and neither a
+            # browser login nor a browser WAF challenge can make native GLM
+            # chat-capable. No manual step helps, so the signal is non-parkable
+            # and goes straight to alias fallback. WAF_IP stays a separate
+            # network-level WAIT below.
             action = VerificationAction.NONE
         else:
             action = _action_for(reason)

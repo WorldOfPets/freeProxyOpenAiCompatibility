@@ -847,8 +847,9 @@ def create_glm_app(
     )
     if not chat_available:
         logger.warning(
-            "GLM native transport has no pre-minted captcha_verify_param; "
-            "with a configured token, requests will return 503 captcha_failed"
+            "GLM native transport has no pre-minted captcha_verify_param; without "
+            "a token requests return provider_not_configured, with a token they "
+            "return 503 captcha_failed"
         )
     if transport is None:
         transport = GlmHttpTransport(
