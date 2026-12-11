@@ -19,6 +19,7 @@ from starlette.responses import HTMLResponse
 
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore
+from freeproxy.chat_sessions import ChatSessionRegistry
 from freeproxy.config import ProxyConfig
 from freeproxy.logging import LogBuffer, LogBufferHandler, TextFormatter
 from freeproxy.main import create_app
@@ -467,11 +468,29 @@ async def test_rate_limit_switch_validation_and_state() -> None:
 
 
 @pytest.mark.asyncio
-async def test_provider_reset_and_unknown_provider() -> None:
+async def test_provider_reset_and_unknown_provider(tmp_path: Path) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    for provider_id, model in (("glm", "glm-4.7"), ("deepseek", "deepseek-chat")):
+        await registry.commit(
+            provider_id=provider_id,
+            conversation_key=f"fp-{provider_id}",
+            payload={"messages": [{"role": "user", "content": "hello sticky chat"}]},
+            model=model,
+            auth_epoch="epoch-1",
+            chat_id=f"chat-{provider_id}",
+            parent_message_id=f"msg-{provider_id}",
+            reply_message={"role": "assistant", "content": f"{provider_id} answer"},
+        )
+
+    async with gateway(
+        make_settings(admin_api_key=""),
+        make_config(),
+        handler,
+        chat_sessions=registry,
+    ) as (app, client):
         csrf = await _loopback_csrf(client)
         app.state.runtimes["glm"].record_failure(status_code=500)
         app.state.runtimes["glm"].record_failure(status_code=500)
@@ -482,8 +501,11 @@ async def test_provider_reset_and_unknown_provider() -> None:
             headers={"X-CSRF-Token": csrf},
         )
         assert reset.status_code == 200
-        assert reset.json()["reset"] == ["breaker", "rpm", "daily"]
+        assert reset.json()["reset"] == ["breaker", "rpm", "daily", "chat_sessions"]
+        assert reset.json()["chat_sessions_removed"] == 1
         assert app.state.runtimes["glm"].breaker.status()["consecutive_failures"] == 0
+        snapshot = await registry.snapshot()
+        assert {entry["provider_id"] for entry in snapshot["entries_detail"]} == {"deepseek"}
 
         missing = await client.post(
             "/ui/api/providers/nope/reset",

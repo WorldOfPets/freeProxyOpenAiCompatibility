@@ -4,8 +4,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -182,7 +183,7 @@ class ProxyStreamingResponse(StreamingResponse):
         upstream: httpx.Response,
         slot: ProviderSlot,
         release_global: Callable[[], None],
-        release_chat: Callable[[], Awaitable[None]] | None = None,
+        release_chat: Callable[[], None] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(content, **kwargs)
@@ -212,9 +213,10 @@ class ProxyStreamingResponse(StreamingResponse):
                         try:
                             # Release the conversation lease last: the upstream
                             # turn is over only after its response is closed.
-                            # The release is idempotent, so retries are safe.
-                            await self._release_chat()
-                        except (Exception, asyncio.CancelledError):
+                            # The release is synchronous and idempotent so a
+                            # cancelled cleanup still frees the lease.
+                            self._release_chat()
+                        except Exception:
                             stream_logger.debug("error releasing chat lease", exc_info=True)
 
 
@@ -931,8 +933,11 @@ class ProxyService:
         )
         request.state.rate_limit_profile = self.settings.rate_limit_profile.value
 
-        await self._acquire_global()
-        global_owned = True
+        # The global permit is acquired per alias target, only after the
+        # conversation lease: a duplicate request waiting for a busy chat must
+        # not occupy a gateway concurrency slot while it waits.
+        global_owned = False
+        attempts = 0
         failures: list[dict[str, Any]] = []
         retry_afters: list[int] = []
         had_rate_limit = False
@@ -1008,6 +1013,7 @@ class ProxyService:
                     # requests must never drive the same upstream chat
                     # concurrently. A timeout is a conversation conflict, not
                     # an upstream failure.
+                    lease_started = time.monotonic()
                     try:
                         chat_lease = await self.chat_sessions.acquire(
                             target.provider_id,
@@ -1015,13 +1021,17 @@ class ProxyService:
                             timeout=self.settings.chat_lock_timeout_seconds,
                         )
                     except TimeoutError:
-                        retry_after = min(int(self.settings.chat_lock_timeout_seconds), 30) or 2
+                        # Advertise only the wait that is actually left, not the
+                        # full lock timeout: a duplicate may have already spent
+                        # most of it waiting.
+                        elapsed = time.monotonic() - lease_started
+                        remaining = max(1.0, self.settings.chat_lock_timeout_seconds - elapsed)
+                        retry_after = min(math.ceil(remaining), 30)
                         if target_index + 1 >= len(targets):
                             raise ChatBusy(target.provider_id, retry_after=retry_after) from None
-                        # Another request owns this conversation: keep the
-                        # global permit and let the next alias target serve the
-                        # request. A busy conversation is not a provider
-                        # failure, so its health is untouched.
+                        # Another request owns this conversation: let the next
+                        # alias target serve the request. A busy conversation
+                        # is not a provider failure, so its health is untouched.
                         failures.append(
                             {
                                 "provider": target.provider_id,
@@ -1033,6 +1043,8 @@ class ProxyService:
                         continue
 
                 try:
+                    await self._acquire_global()
+                    global_owned = True
                     for attempt in range(runtime.config.max_retries + 1):
                         slot: ProviderSlot | None = None
                         try:
@@ -1063,6 +1075,7 @@ class ProxyService:
                                     retry_afters.append(exc.retry_after)
                                 break
 
+                            attempts += 1
                             self.metrics.record_attempt(target.provider_id, stream=stream)
                             started = time.perf_counter()
                             try:
@@ -1211,11 +1224,9 @@ class ProxyService:
                                     retry_state=verification_retry_state,
                                     chat_lease=chat_lease,
                                 )
+                                attempts += int(verification_retry_state.get("attempts") or 0)
                                 if response is not None:
                                     return response
-                                if not global_owned:
-                                    await self._acquire_global()
-                                    global_owned = True
                                 if verification_retry_state.get("rate_limited"):
                                     had_rate_limit = True
                                 elif verification_retry_state.get("egress_denied"):
@@ -1285,9 +1296,16 @@ class ProxyService:
                 finally:
                     # The streaming response takes ownership of the lease on
                     # success; every other exit (retry exhaustion, fallback,
-                    # final error, exception) releases it here.
+                    # final error, exception) releases it here. The release is
+                    # synchronous so cancellation cannot skip it, and the
+                    # global permit is returned before the next target waits
+                    # for its own conversation lease.
                     if chat_lease is not None:
-                        await chat_lease.release()
+                        chat_lease.release()
+                        chat_lease = None
+                    if global_owned:
+                        self._release_global()
+                        global_owned = False
 
             summary = ", ".join(
                 f"{item['provider']}={item.get('status') or item.get('kind')}"
@@ -1306,7 +1324,7 @@ class ProxyService:
                     f"All candidate providers are rate limited ({summary})",
                     retry_after=max(1, min(retry_afters or [5])),
                     scope="providers",
-                    headers={"X-FreeProxy-Attempts": str(len(failures))},
+                    headers={"X-FreeProxy-Attempts": str(attempts)},
                 )
             raise ProviderUnavailable(
                 f"No provider could serve the request ({summary or 'no attempts'})",
@@ -1578,6 +1596,7 @@ class ProxyService:
             # response) must return both to the pool; normal returns transfer
             # ownership to the caller/streaming response.
             try:
+                retry_state["attempts"] = int(retry_state.get("attempts") or 0) + 1
                 self.metrics.record_attempt(target.provider_id, stream=stream)
                 started = time.perf_counter()
                 try:

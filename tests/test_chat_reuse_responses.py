@@ -14,15 +14,22 @@ the reply hash must accept.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import hashlib
 import json
 from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI, Request
+from fastapi.responses import Response, StreamingResponse
 
-from freeproxy.chat_sessions import ChatSessionRegistry
+import freeproxy.main as main_module
+from freeproxy.chat_sessions import ChatSessionRegistry, derive_conversation_key
 from freeproxy.config import ProxyConfig
 from freeproxy.native.pow import PowSolver
+from freeproxy.services.responses import responses_to_chat_payload
 
 from .conftest import gateway, make_provider, make_settings
 from .test_native_deepseek_reuse import (
@@ -35,6 +42,7 @@ from .test_native_deepseek_reuse import (
 )
 
 CLIENT_KEY = "test-key-0123456789abcdef"
+CLIENT_ID = hashlib.sha256(CLIENT_KEY.encode("utf-8")).hexdigest()[:16]
 ANCHOR = "hello sticky chat"
 TOOL_CALL = '{"tool_call":{"name":"read_file","arguments":{"path":"a.txt"}}}'
 
@@ -51,7 +59,7 @@ async def _unused_handler(request: httpx.Request) -> httpx.Response:  # pragma: 
     raise AssertionError("unexpected HTTP transport call")
 
 
-def _sticky_env(tmp_path, answers):
+def _sticky_env(tmp_path, answers, **settings_overrides):
     """Native DeepSeek on a mock transport plus a temp sticky-chat store."""
     store = _store(tmp_path)
     registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
@@ -78,6 +86,7 @@ def _sticky_env(tmp_path, answers):
     settings = make_settings(
         auth_store_path=store,
         chat_sessions_file=tmp_path / "chat_sessions.json",
+        **settings_overrides,
     )
     return registry, seen, native_handler, config, settings
 
@@ -271,3 +280,163 @@ async def test_responses_tool_call_echo_reuses_upstream_session(tmp_path):
     assert bodies[1]["chat_session_id"] == "session-1"
     assert bodies[1]["parent_message_id"] == "m1"
     assert bodies[1]["prompt"] == "[Tool Result: read_file]\nfile body"
+
+
+@pytest.mark.asyncio
+async def test_responses_chat_busy_returns_429(tmp_path):
+    registry, seen, _native_handler, config, settings = _sticky_env(
+        tmp_path,
+        [_answer("m1", "must not run")],
+        chat_lock_timeout_seconds=0.05,
+    )
+    payload = {"model": "auto", "input": [_user_item(ANCHOR)], "stream": False}
+    headers = {
+        "Authorization": f"Bearer {CLIENT_KEY}",
+        "X-FreeProxy-Session": "pinned-busy-chat",
+    }
+    # The explicit session header pins the key; derive it exactly like the
+    # gateway does instead of guessing a hash.
+    conversation_key = derive_conversation_key(
+        CLIENT_ID,
+        responses_to_chat_payload(payload, settings),
+        headers,
+    )
+    assert conversation_key
+    lease = await registry.acquire("deepseek", conversation_key)
+    try:
+        async with gateway(
+            settings,
+            config,
+            _unused_handler,
+            chat_sessions=registry,
+        ) as (_app, client):
+            response = await client.post("/v1/responses", json=payload, headers=headers)
+    finally:
+        lease.release()
+
+    assert response.status_code == 429
+    error = response.json()["error"]
+    assert error["code"] == "chat_busy"
+    assert error["provider"] == "deepseek"
+    assert "Retry-After" in response.headers
+    # The lease conflict is resolved before any upstream work.
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_disconnect_releases_chat_lease(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    registry, _seen, _native_handler, config, settings = _sticky_env(
+        tmp_path,
+        [_answer("m1", "unused")],
+    )
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def chunks():
+        started.set()
+        yield b'data: {"choices":[{"index":0,"delta":{"content":"first"}}]}\n\n'
+        await gate.wait()
+        yield b"data: [DONE]\n\n"
+
+    native_app = FastAPI()
+
+    @native_app.post("/v1/chat/completions")
+    async def chat(request: Request) -> Response:
+        return StreamingResponse(chunks(), media_type="text/event-stream")
+
+    monkeypatch.setattr(
+        main_module,
+        "create_deepseek_app",
+        lambda *args, **kwargs: native_app,
+    )
+
+    session = "pinned-disconnect"
+    responses_payload = {"model": "auto", "input": ANCHOR, "stream": True}
+    headers = [
+        (b"host", b"127.0.0.1"),
+        (b"authorization", f"Bearer {CLIENT_KEY}".encode()),
+        (b"content-type", b"application/json"),
+        # The public sticky-session header; a typo here would fall back to the
+        # first-message key and hide a broken disconnect test.
+        (b"x-freeproxy-session", session.encode()),
+    ]
+    body = json.dumps(responses_payload).encode()
+    disconnect = asyncio.Event()
+    streamed = asyncio.Event()
+    request_delivered = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal request_delivered
+        if not request_delivered:
+            request_delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body" and b"first" in message.get("body", b""):
+            streamed.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/responses",
+        "raw_path": b"/v1/responses",
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "server": ("127.0.0.1", 80),
+        "client": ("127.0.0.1", 12345),
+    }
+
+    # Derive the key from the same translated payload and header the gateway
+    # sees, not from an empty payload or a guessed id.
+    conversation_key = derive_conversation_key(
+        CLIENT_ID,
+        responses_to_chat_payload(responses_payload, settings),
+        {"X-FreeProxy-Session": session},
+    )
+    assert conversation_key
+
+    async with gateway(
+        settings,
+        config,
+        _unused_handler,
+        chat_sessions=registry,
+    ) as (app, _client):
+        task = asyncio.create_task(app(scope, receive, send))
+        try:
+            await asyncio.wait_for(streamed.wait(), timeout=5)
+            assert started.is_set()
+            # The gateway holds the conversation while the native stream is
+            # still in flight, under the expected key.
+            assert (await registry.stats())["active_leases"] == 1
+            try:
+                probe = await registry.acquire("deepseek", conversation_key, timeout=0.05)
+            except TimeoutError:
+                pass
+            else:
+                probe.release()
+                pytest.fail("gateway did not hold the expected conversation key")
+            disconnect.set()
+            await asyncio.wait_for(task, timeout=5)
+        finally:
+            disconnect.set()
+            gate.set()
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            elif not task.cancelled():
+                task.exception()
+
+    # The client went away mid-stream; the conversation lease must be free
+    # again, not leak until the native generator finishes.
+    assert (await registry.stats())["active_leases"] == 0
+    lease = await registry.acquire("deepseek", conversation_key, timeout=0.1)
+    lease.release()

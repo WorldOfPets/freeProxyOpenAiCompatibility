@@ -148,8 +148,9 @@ concurrency:
 5. `FP_VERIFICATION_MAX_ATTEMPTS` ограничивает число раундов; после
    исчерпания сессия становится `failed`.
 6. `FP_VERIFICATION_FALLBACK_ON_TIMEOUT=true` позволяет после hold-timeout
-   продолжить alias fallback. Перед следующим target global semaphore берётся
-   заново (и удерживается до конца его ответа), а provider slot предыдущего
+   продолжить alias fallback. Перед upstream-попыткой следующего target global
+   semaphore берётся заново (после его conversation lease, если sticky chat
+   включён) и удерживается до конца его ответа, а provider slot предыдущего
    target уже освобождён; сессия остаётся открытой.
 
 Non-parkable сигналы (`waf_ip`, GigaChat `env_config`, `wait`, `none`) HITL-сессию

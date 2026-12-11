@@ -229,8 +229,9 @@ DeepSeek, Qwen и GLM выполняют `plan` перед запросом и `
   commit; non-streaming — после терминального кадра, а без него запрос
   завершается `502 stream_incomplete` и не коммитится;
 - ошибка/обрыв/отмена, `stream_incomplete`, неудачное открытие
-  переиспользуемого чата, ошибка сохранения или отсутствие id продолжения
-  помечают запись dirty (best effort); следующий ход снова шлёт полный prompt;
+  переиспользуемого чата, ошибка `commit` (например, пустой `chat_id`) или
+  отсутствие id продолжения помечают запись dirty (best effort); следующий ход
+  снова шлёт полный prompt;
 - новый чат также требуется после смены auth epoch (только реальный
   `freeproxy-auth login`; ручная `freeproxy-verify` epoch не меняет), модели,
   `tools`, system/developer-prompt, при расхождении истории, dirty и для
@@ -239,19 +240,27 @@ DeepSeek, Qwen и GLM выполняют `plan` перед запросом и `
 Записи `(provider, conversation_key)` лежат в `secrets/chat_sessions.json`
 (`FP_CHAT_SESSIONS_FILE`) и пишутся атомарно с `0600` через тот же механизм
 advisory cross-process lock, что и token store; в файле upstream chat/message
-id, метаданные записи и salted-хэши, без prompt'ов и текстов ответов.
+id, метаданные записи и salted-хэши, без prompt'ов и текстов ответов. Salt
+лежит в том же файле, поэтому хэши — проверка целостности, а не граница
+секретности. Память обновляется под registry lock, а запись коалесцируется в
+фоновой задаче: `commit`/`mark_dirty`/`reset` не ждут диск, `flush` (вызывается
+`aclose` на shutdown) дожидается её и дописывает dirty state; ошибка фоновой
+записи логируется. Store process-local: поддерживается ровно один worker шлюза.
 Хранилище больше 8 MiB при чтении игнорируется, число записей ограничено
 `FP_CHAT_SESSION_MAX_ENTRIES`, самые старые вытесняются без активных lease.
 Без `chat_reuse` файл не создаётся.
 Замена записи, eviction и reset **не удаляют** старый upstream-чат: чистить его
 нужно вручную или средствами провайдера.
 
-Шлюз берёт lease диалога до `runtime.acquire()` и держит его на весь target,
-включая retry и streaming до disconnect; в `hybrid`-режиме lease удерживается и
-на время HITL-ожидания. `ProxyStreamingResponse` освобождает его в `finally`.
+Шлюз берёт lease диалога раньше `runtime.acquire()` и глобального
+concurrency-permit'а и держит его на весь target, включая retry и streaming до
+disconnect; в `hybrid`-режиме lease удерживается и на время HITL-ожидания.
+Ожидание занятого диалога не расходует global semaphore.
+`ProxyStreamingResponse` освобождает lease синхронно в `finally`.
 Если диалог занят и есть следующий alias-target, запрос уходит туда; если занят
-последний — клиент получает `429 chat_busy` с `Retry-After` не больше 30 секунд.
-Busy не считается provider failure: health, breaker и метрики не штрафуются.
+последний — клиент получает `429 chat_busy` с `Retry-After`, посчитанным от
+остатка ожидания (не больше 30 секунд). Busy не считается provider failure:
+health, breaker и метрики не штрафуются.
 
 Перед включением `chat_reuse` нужен реальный
 [probe](providers/sticky-chat.md) на своём аккаунте: для DeepSeek и Qwen —

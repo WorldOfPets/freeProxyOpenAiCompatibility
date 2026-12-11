@@ -15,9 +15,13 @@ This module is the Phase-1 core of the sticky-chat design (#148/#149):
 Native providers call :meth:`ChatSessionRegistry.plan` before a request and
 :meth:`ChatSessionRegistry.commit` after it. The gateway only uses
 :meth:`ChatSessionRegistry.acquire` to hold a conversation lease for the whole
-upstream turn (including streaming). All disk I/O runs in a worker thread; the
-file is written atomically with ``0600`` permissions under an advisory
-cross-process lock shared with the token store.
+upstream turn (including streaming). Memory is updated synchronously under the
+registry lock; persistence is a coalescing background task so a streaming tail
+never waits for a slow disk or another process's cross-process lock.
+:meth:`ChatSessionRegistry.flush` (called by ``aclose`` on shutdown) waits for
+that task and writes any remaining dirty state synchronously. The file is
+written atomically with ``0600`` permissions under an advisory cross-process
+lock shared with the token store.
 """
 
 from __future__ import annotations
@@ -182,11 +186,11 @@ class ChatSessionLease:
     def released(self) -> bool:
         return self._released
 
-    async def release(self) -> None:
+    def release(self) -> None:
         if self._released:
             return
         self._released = True
-        await self._registry._release_lease(self._key)  # noqa: SLF001 - lease protocol
+        self._registry._release_lease(self._key)  # noqa: SLF001 - lease protocol
 
 
 def _required_str(data: Mapping[str, Any], key: str) -> str:
@@ -429,6 +433,36 @@ def history_hash(canonical: list[dict[str, Any]], salt: str) -> str:
     return hashlib.sha256(f"{salt}|{serialized}".encode()).hexdigest()
 
 
+def _canonical_part_has_payload(part: Any) -> bool:
+    """Return True when one canonical content part carries an actual answer."""
+    if not isinstance(part, dict):
+        return False
+    text = part.get("text")
+    if isinstance(text, str) and text.strip():
+        return True
+    return part.get("type") == "image"
+
+
+def _assistant_reply_is_reusable(canonical: Mapping[str, Any]) -> bool:
+    """An assistant echo is only reusable with real content or tool calls.
+
+    Providers commonly commit ``content or None``; an empty answer (aborted or
+    reasoning-only turn) canonicalises to empty content, which any client could
+    "echo" without proving it saw the same upstream answer.
+    """
+    content = canonical.get("content")
+    if isinstance(content, str):
+        if content.strip():
+            return True
+    elif isinstance(content, dict):
+        if _canonical_part_has_payload(content):
+            return True
+    elif isinstance(content, list) and any(_canonical_part_has_payload(part) for part in content):
+        return True
+    tool_calls = canonical.get("tool_calls")
+    return isinstance(tool_calls, list) and bool(tool_calls)
+
+
 def _canonical_tools(tools: Any) -> list[dict[str, Any]]:
     if not isinstance(tools, list):
         return []
@@ -499,7 +533,7 @@ class ChatSessionRegistry:
             raise ValueError("max_entries must be at least 1")
         if lock_timeout_seconds <= 0:
             raise ValueError("lock_timeout_seconds must be positive")
-        self.path = Path(path)
+        self.path = Path(path).expanduser()
         self.max_entries = max_entries
         self.lock_timeout_seconds = lock_timeout_seconds
         self._salt = ""
@@ -511,26 +545,110 @@ class ChatSessionRegistry:
         # Nothing is written until a commit/invalidation actually changes
         # state: a gateway without chat_reuse must not create the store.
         self._dirty = False
+        # Coalescing writer: commits mark memory dirty and let this task fold
+        # one or more changes into a single atomic write. ``_write_error``
+        # keeps the last background failure for diagnostics; ``flush`` retries
+        # synchronously and propagates it.
+        self._write_task: asyncio.Task[None] | None = None
+        self._write_error: ChatSessionError | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
     async def load(self) -> None:
-        """(Re)load the store from disk. Never writes the file."""
+        """(Re)load the store from disk.
+
+        A loaded registry persists its pending commits first so a reload
+        cannot silently drop them; a fresh registry (startup) never writes.
+        """
+        if self._loaded:
+            await self.flush()
         async with self._io_lock:
             data = await asyncio.to_thread(self._read_store)
             self._apply_store(data)
             self._loaded = True
 
     async def flush(self) -> None:
+        """Persist every committed change and surface a failed write.
+
+        Waits for the coalescing writer, then, if the state is still dirty
+        (the task failed or a commit raced it), writes synchronously. Errors
+        from that write propagate; the background writer itself only logs.
+        """
         await self._ensure_loaded()
+        task = self._write_task
+        if task is not None:
+            if not task.done():
+                await task
+            self._write_task = None
         async with self._io_lock:
             if not self._dirty:
                 return
             await asyncio.to_thread(self._write_store)
             self._dirty = False
+            self._write_error = None
 
     async def aclose(self) -> None:
         await self.flush()
+
+    def _schedule_write(self) -> None:
+        """Start the coalescing writer unless one is already running."""
+        if not self._dirty:
+            return
+        task = self._write_task
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # commit/mark_dirty/reset_provider are async, so a running loop is
+            # the normal case. If a synchronous caller ever reaches this, the
+            # state stays dirty and flush() persists it.
+            return
+        self._write_task = loop.create_task(self._write_loop())
+
+    async def _write_loop(self) -> None:
+        """Write dirty state in the background, coalescing bursts of commits.
+
+        The registry lock is held only long enough to take a point-in-time
+        snapshot: the disk write (and the cross-process lock it takes) runs
+        outside it, so a commit that lands during a slow write never waits for
+        the disk. It only marks the state dirty again and the loop writes one
+        more snapshot.
+        """
+        while True:
+            async with self._io_lock:
+                if not self._dirty:
+                    return
+                payload = self._store_payload()
+                self._dirty = False
+            try:
+                await asyncio.to_thread(self._write_payload, payload)
+            except asyncio.CancelledError:
+                # The snapshot may not have reached the disk; keep the state
+                # dirty so flush() writes the current state again.
+                self._dirty = True
+                raise
+            except ChatSessionError as exc:
+                async with self._io_lock:
+                    self._dirty = True
+                    self._write_error = exc
+                logger.warning(
+                    "could not persist chat sessions (%s); keeping them dirty for flush",
+                    type(exc).__name__,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - a background task must not die silently
+                async with self._io_lock:
+                    self._dirty = True
+                    self._write_error = ChatSessionError(
+                        f"cannot persist chat sessions ({type(exc).__name__})"
+                    )
+                logger.warning(
+                    "unexpected chat session write failure (%s); keeping them dirty for flush",
+                    type(exc).__name__,
+                )
+                return
+            self._write_error = None
 
     async def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -544,6 +662,7 @@ class ChatSessionRegistry:
 
     def _apply_store(self, data: Mapping[str, Any]) -> None:
         self._dirty = False
+        self._write_error = None
         salt = data.get("salt")
         self._salt = salt if isinstance(salt, str) and salt else uuid.uuid4().hex
         sessions: dict[tuple[str, str], ChatSessionRecord] = {}
@@ -615,21 +734,34 @@ class ChatSessionRegistry:
             return {}
         return data
 
-    def _write_store(self) -> None:
+    def _store_payload(self) -> dict[str, Any]:
+        """Build a point-in-time snapshot of the store.
+
+        The caller must hold ``_io_lock``: the returned payload is detached
+        from the live records and is safe to serialise in a worker thread
+        while commits keep mutating memory.
+        """
         sessions: dict[str, dict[str, Any]] = {}
         for (provider_id, key), record in self._sessions.items():
             sessions.setdefault(provider_id, {})[key] = record.to_dict()
-        payload = {
+        return {
             "version": STORE_VERSION,
             "salt": self._salt,
             "sessions": sessions,
         }
+
+    def _write_payload(self, payload: Mapping[str, Any]) -> None:
+        """Persist one snapshot; runs outside the registry lock."""
         text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         try:
             with cross_process_lock(self.path):
                 secure_write(self.path, text)
         except (AuthStoreError, OSError) as exc:
             raise ChatSessionError(f"cannot persist chat sessions ({type(exc).__name__})") from exc
+
+    def _write_store(self) -> None:
+        """Synchronous whole-store write used by ``flush`` and tests."""
+        self._write_payload(self._store_payload())
 
     # -- leases ------------------------------------------------------------
 
@@ -662,7 +794,7 @@ class ChatSessionRegistry:
         self._active[key] = self._active.get(key, 0) + 1
         return ChatSessionLease(self, key)
 
-    async def _release_lease(self, key: tuple[str, str]) -> None:
+    def _release_lease(self, key: tuple[str, str]) -> None:
         remaining = self._active.get(key, 0) - 1
         if remaining > 0:
             self._active[key] = remaining
@@ -766,7 +898,9 @@ class ChatSessionRegistry:
         ``reply_message`` is the assistant answer produced for this turn. Its
         canonical hash is persisted so the next request can prove it echoes
         the same answer. When omitted the record is persisted with an empty
-        ``reply_hash`` and will never be reused.
+        ``reply_hash`` and will never be reused. An empty answer (no content
+        and no tool calls) is persisted the same way and additionally marked
+        ``dirty``: an empty echo must not continue the chat.
         """
         if not isinstance(chat_id, str) or not chat_id.strip():
             raise ChatSessionError("chat_id must be a non-empty string")
@@ -778,13 +912,16 @@ class ChatSessionRegistry:
         messages = _payload_messages(payload)
         key = (provider_id, conversation_key)
         now = time.time()
+        reply_hash = ""
+        reply_dirty = False
+        if reply_message is not None:
+            canonical_reply = canonical_assistant_reply(reply_message)
+            if _assistant_reply_is_reusable(canonical_reply):
+                reply_hash = history_hash([canonical_reply], self._salt)
+            else:
+                reply_dirty = True
         async with self._io_lock:
             existing = self._sessions.get(key)
-            reply_hash = (
-                history_hash([canonical_assistant_reply(reply_message)], self._salt)
-                if reply_message is not None
-                else ""
-            )
             record = ChatSessionRecord(
                 provider_id=provider_id,
                 conversation_key=conversation_key,
@@ -795,7 +932,7 @@ class ChatSessionRegistry:
                 covered_hash=history_hash(canonical_messages(messages), self._salt),
                 tools_fingerprint=tools_fingerprint(payload.get("tools")),
                 model=model,
-                dirty=False,
+                dirty=reply_dirty,
                 created_at=existing.created_at if existing is not None else now,
                 last_used_at=now,
                 reply_hash=reply_hash,
@@ -803,8 +940,10 @@ class ChatSessionRegistry:
             self._sessions[key] = record
             self._evict(key)
             self._dirty = True
-            await asyncio.to_thread(self._write_store)
-            self._dirty = False
+        # Never wait for the disk on the hot path: the coalescing writer folds
+        # this commit into the next atomic write and flush() persists it on
+        # shutdown. A background write failure is logged and stays dirty.
+        self._schedule_write()
         return replace(record)
 
     def _evict(self, protected: tuple[str, str]) -> None:
@@ -838,16 +977,10 @@ class ChatSessionRegistry:
             record.last_used_at = time.time()
             self._sessions[key] = record
             self._dirty = True
-            try:
-                await asyncio.to_thread(self._write_store)
-                self._dirty = False
-            except ChatSessionError:
-                # Invalidation already happened in memory; persistence failure
-                # must not turn a provider error path into a gateway 500.
-                logger.warning(
-                    "could not persist dirty chat session for provider '%s'", provider_id
-                )
-                return False
+        # Invalidation already happened in memory; the background writer logs
+        # a persistence failure instead of turning a provider error path into
+        # a gateway 500.
+        self._schedule_write()
         return True
 
     async def reset_provider(self, provider_id: str) -> int:
@@ -859,9 +992,10 @@ class ChatSessionRegistry:
                 self._sessions.pop(key, None)
             if keys:
                 self._dirty = True
-                await asyncio.to_thread(self._write_store)
-                self._dirty = False
             self._prune_locks()
+        # The in-memory reset is authoritative; the writer persists it in the
+        # background and flush() covers shutdown.
+        self._schedule_write()
         return len(keys)
 
     # -- diagnostics -------------------------------------------------------
