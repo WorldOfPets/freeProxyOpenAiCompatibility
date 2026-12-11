@@ -10,14 +10,15 @@ contains other tables, and any row starting with ``| `NAME` `` counts as
 documentation.
 
 It prints names that are not listed in the other file and exits 1 when the sets
-differ.
+differ. An empty name set is an error: exits 2 instead of accepting a truncated
+or broken file.
 
 Usage:
     uv run python scripts/check_env_docs.py [ROOT]
 
 ``ROOT`` defaults to the repository root. Exits 2 when ``ROOT`` does not exist,
-is not a directory, an input file is missing, or an input file cannot be read
-as UTF-8.
+is not a directory, an input file is missing, an input file cannot be read as
+UTF-8, or either file yields no names.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from pathlib import Path
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 ENV_ASSIGNMENT_RE = re.compile(r"^\s*(?:#\s*)?(?:export\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=")
 TABLE_ROW_RE = re.compile(r"^\|(?P<cell>[^|]*)\|")
-CELL_NAME_RE = re.compile(r"^\s*`(?P<name>[A-Z][A-Z0-9_]*)`")
+CELL_NAME_RE = re.compile(r"`(?P<name>[A-Z][A-Z0-9_]*)`")
 
 
 def _read_error(exc: BaseException) -> str:
@@ -66,7 +67,7 @@ def env_names(path: Path) -> set[str] | None:
 
 
 def documented_names(path: Path) -> set[str] | None:
-    """Return leading backticked names from the first cell of table rows."""
+    """Return every backticked name from the first cell of table rows."""
     text = _read_text(path)
     if text is None:
         return None
@@ -75,9 +76,7 @@ def documented_names(path: Path) -> set[str] | None:
         row = TABLE_ROW_RE.match(line)
         if row is None:
             continue
-        match = CELL_NAME_RE.match(row.group("cell"))
-        if match is not None:
-            names.add(match.group("name"))
+        names.update(match.group("name") for match in CELL_NAME_RE.finditer(row.group("cell")))
     return names
 
 
@@ -120,6 +119,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     env = env_names(env_path)
     docs = documented_names(docs_path)
     if env is None or docs is None:
+        return 2
+    if not env:
+        print(f"error: no variable names found in {env_path}", file=sys.stderr)
+        return 2
+    if not docs:
+        print(f"error: no documented variable names found in {docs_path}", file=sys.stderr)
         return 2
     missing_in_docs = env - docs
     missing_in_env = docs - env

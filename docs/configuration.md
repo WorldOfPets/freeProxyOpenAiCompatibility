@@ -9,7 +9,7 @@
 | `FP_PORT` | `8080` | порт `1..65535` (только десятичные цифры); fail-closed для `freeproxy-up`/`freeproxy-init` (см. ниже) |
 | `FP_SERVER_LIMIT_CONCURRENCY` | `128` | лимит соединений uvicorn |
 | `FP_ENVIRONMENT` | `local` | произвольная метка окружения; показывается в `/health`, `/admin/status` и UI, на поведение не влияет |
-| `FP_APP_NAME` | `FreeProxyAPI` | имя сервиса в `/health`, `/admin/status` и UI |
+| `FP_APP_NAME` | `FreeProxyAPI` | имя сервиса в `/health` и `/admin/status` |
 | `FP_VERSION` | `0.1.0` | версия сервиса в `/health`, `/admin/status` и UI |
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
 | `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |

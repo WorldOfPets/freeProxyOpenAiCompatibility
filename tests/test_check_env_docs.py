@@ -48,13 +48,13 @@ def test_documented_names_read_the_first_table_column(tmp_path: Path) -> None:
     assert documented_names(document) == {"FP_A", "FP_B"}
 
 
-def test_documented_names_accept_names_inside_the_first_cell(tmp_path: Path) -> None:
+def test_documented_names_accept_multiple_names_in_the_first_cell(tmp_path: Path) -> None:
     document = _write_docs(
         tmp_path,
         "| `FP_HOST`/`FP_PORT` | `127.0.0.1`/`8080` | example |\n",
     )
 
-    assert documented_names(document) == {"FP_HOST"}
+    assert documented_names(document) == {"FP_HOST", "FP_PORT"}
 
 
 def test_main_reports_drift_in_both_directions(
@@ -136,6 +136,47 @@ def test_main_rejects_root_without_input_files(
     err = capsys.readouterr().err
     assert err.startswith("error: missing")
     assert ".env.example" in err
+
+
+def test_main_rejects_missing_docs_file(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / ".env.example").write_text("FP_A=1\n", encoding="utf-8")
+
+    assert main([str(tmp_path)]) == 2
+
+    err = capsys.readouterr().err
+    assert err.startswith("error: missing")
+    assert "configuration.md" in err
+
+
+def test_main_rejects_env_file_without_assignments(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / ".env.example").write_text("# only a comment\n", encoding="utf-8")
+    _write_docs(tmp_path, "| `FP_A` | `1` | example |\n")
+
+    assert main([str(tmp_path)]) == 2
+
+    err = capsys.readouterr().err
+    assert "no variable names found" in err
+    assert ".env.example" in err
+
+
+def test_main_rejects_docs_file_without_table(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / ".env.example").write_text("FP_A=1\n", encoding="utf-8")
+    _write_docs(tmp_path, "# Configuration\n\nNo table here.\n")
+
+    assert main([str(tmp_path)]) == 2
+
+    err = capsys.readouterr().err
+    assert "no documented variable names found" in err
+    assert "configuration.md" in err
 
 
 def test_main_reports_unreadable_input_without_traceback(
