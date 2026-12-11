@@ -22,6 +22,7 @@ from ..chat_sessions import ChatPlan
 from ..retry import parse_retry_after
 from .common import (
     NativeError,
+    chat_reused_headers,
     clean_inline_message,
     egress_destination_error,
     iter_sse_lines,
@@ -1506,7 +1507,11 @@ def create_deepseek_app(
                 return StreamingResponse(
                     service.stream_chat(payload, completion),
                     media_type="text/event-stream",
-                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "X-Accel-Buffering": "no",
+                        **chat_reused_headers(completion, chat_key),
+                    },
                 )
             return await service.chat(payload, chat_key=chat_key)
         except NativeError as exc:

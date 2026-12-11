@@ -873,3 +873,47 @@ async def test_gateway_reports_verification_required_without_solver(tmp_path):
     assert body["verification"]["action"] == "env_config"
     assert requests == []
     assert (await registry.stats())["entries"] == 0
+
+
+@pytest.mark.asyncio
+async def test_streaming_route_reports_chat_reuse_header(tmp_path):
+    store = _store(tmp_path)
+    seen: list[httpx.Request] = []
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    transport = GlmHttpTransport(
+        store,
+        captcha_solver=_FakeSolver(),  # type: ignore[arg-type]
+        transport=httpx.MockTransport(
+            _handler(seen, [_sse("hello"), _sse("again"), _sse("fresh")])
+        ),
+    )
+    app = create_glm_app(store, transport=transport, chat_sessions=registry)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://native",
+    ) as client:
+        first = await client.post(
+            "/v1/chat/completions",
+            json={**_payload(SYSTEM, _user("hi")), "stream": True},
+            headers={"x-freeproxy-chat-key": CHAT_KEY},
+        )
+        second = await client.post(
+            "/v1/chat/completions",
+            json={
+                **_payload(SYSTEM, _user("hi"), _assistant("hello"), _user("next")),
+                "stream": True,
+            },
+            headers={"x-freeproxy-chat-key": CHAT_KEY},
+        )
+        stateless = await client.post(
+            "/v1/chat/completions",
+            json={**_payload(SYSTEM, _user("hi")), "stream": True},
+        )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert stateless.status_code == 200
+    assert first.headers["x-freeproxy-chat-reused"] == "false"
+    assert second.headers["x-freeproxy-chat-reused"] == "true"
+    assert "x-freeproxy-chat-reused" not in stateless.headers

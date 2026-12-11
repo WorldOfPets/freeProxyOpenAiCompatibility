@@ -18,7 +18,7 @@ from freeproxy.chat_sessions import ChatSessionRegistry, derive_conversation_key
 from freeproxy.config import ProviderConfig, ProxyConfig
 from freeproxy.services.proxy import ProxyService, ProxyStreamingResponse
 
-from .conftest import gateway, make_provider, make_settings
+from .conftest import gateway, make_config, make_provider, make_settings
 
 CLIENT_KEY = "test-key-0123456789abcdef"
 CLIENT_ID = hashlib.sha256(CLIENT_KEY.encode("utf-8")).hexdigest()[:16]
@@ -111,6 +111,7 @@ def _fake_native_app(
     sse: bytes | None = None,
     status_code: int = 200,
     body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> FastAPI:
     app = FastAPI()
 
@@ -118,8 +119,12 @@ def _fake_native_app(
     async def chat(request: Request) -> Response:
         seen.append(dict(request.headers))
         if sse is not None:
-            return Response(content=sse, media_type="text/event-stream")
-        return JSONResponse(status_code=status_code, content=body or {})
+            return Response(
+                content=sse,
+                media_type="text/event-stream",
+                headers=headers,
+            )
+        return JSONResponse(status_code=status_code, content=body or {}, headers=headers)
 
     return app
 
@@ -1008,3 +1013,157 @@ def test_chat_reuse_requires_native_provider():
                 default_model="m",
                 chat_reuse=True,
             )
+
+
+@pytest.mark.parametrize("reused", ["true", "false"])
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "json"])
+@pytest.mark.asyncio
+async def test_gateway_forwards_native_chat_reused_header(
+    tmp_path, monkeypatch, auth_headers, reused: str, stream: bool
+):
+    seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(
+            seen,
+            sse=SSE_BODY if stream else None,
+            body=None if stream else _completion_body("ok"),
+            headers={
+                "X-FreeProxy-Chat-Reused": reused,
+                # Arbitrary internal/upstream headers must never leak.
+                "X-FreeProxy-Chat-Key": "should-not-leak",
+                "X-Native-Internal": "should-not-leak",
+            },
+        ),
+    )
+    settings = make_settings(chat_sessions_file=tmp_path / "chat_sessions.json")
+
+    async with gateway(
+        settings,
+        _config(_deepseek()),
+        _unused_handler,
+    ) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json=_chat_payload(stream=stream),
+            headers=auth_headers,
+        )
+
+    assert response.status_code == 200
+    if stream:
+        assert response.headers["X-FreeProxy-Chat-Reused"] == reused
+    else:
+        # Documented contract: the reuse flag is streaming-only.
+        assert "x-freeproxy-chat-reused" not in {key.lower() for key in response.headers}
+    assert "x-freeproxy-chat-key" not in {key.lower() for key in response.headers}
+    assert "x-native-internal" not in {key.lower() for key in response.headers}
+
+
+@pytest.mark.parametrize("value", ["yes", "TRUE", "1", ""])
+@pytest.mark.asyncio
+async def test_gateway_drops_unknown_native_chat_reused_value(
+    tmp_path, monkeypatch, auth_headers, value: str
+):
+    seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(
+            seen,
+            sse=SSE_BODY,
+            headers={"X-FreeProxy-Chat-Reused": value},
+        ),
+    )
+    settings = make_settings(chat_sessions_file=tmp_path / "chat_sessions.json")
+
+    async with gateway(
+        settings,
+        _config(_deepseek()),
+        _unused_handler,
+    ) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json=_chat_payload(stream=True),
+            headers=auth_headers,
+        )
+
+    assert response.status_code == 200
+    assert "x-freeproxy-chat-reused" not in {key.lower() for key in response.headers}
+
+
+@pytest.mark.asyncio
+async def test_gateway_ignores_chat_reused_from_plain_upstream(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(
+            200,
+            content=SSE_BODY,
+            headers={
+                "content-type": "text/event-stream",
+                "X-FreeProxy-Chat-Reused": "true",
+                "X-Upstream-Internal": "should-not-leak",
+            },
+        )
+
+    # A plain HTTP provider is not a native app: the reuse flag is meaningful
+    # only for native sticky chat and must not be forwarded from anywhere else.
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json=_chat_payload(stream=True),
+            headers=auth_headers,
+        )
+
+    assert response.status_code == 200
+    assert "x-freeproxy-chat-reused" not in {key.lower() for key in response.headers}
+    assert "x-upstream-internal" not in {key.lower() for key in response.headers}
+
+
+@pytest.mark.asyncio
+async def test_gateway_ignores_chat_reused_when_sticky_is_disabled(
+    tmp_path, monkeypatch, auth_headers
+):
+    seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(
+            seen,
+            sse=SSE_BODY,
+            headers={"X-FreeProxy-Chat-Reused": "true"},
+        ),
+    )
+    provider = make_provider(
+        "deepseek",
+        base_url="http://deepseek.native",
+        prefix="deepseek",
+        models=["deepseek-chat"],
+        default_model="deepseek-chat",
+        health_url="http://deepseek.native/health",
+        auth_mode="none",
+        auth_required=False,
+        native="deepseek",
+        chat_path="/v1/chat/completions",
+        models_path="/v1/models",
+        chat_reuse=False,
+    )
+    settings = make_settings(chat_sessions_file=tmp_path / "chat_sessions.json")
+
+    async with gateway(
+        settings,
+        _config(provider),
+        _unused_handler,
+    ) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json=_chat_payload(stream=True),
+            headers=auth_headers,
+        )
+
+    assert response.status_code == 200
+    assert seen
+    # Sticky chat was never requested, so a native reuse header is meaningless.
+    assert "x-freeproxy-chat-key" not in seen[0]
+    assert "x-freeproxy-chat-reused" not in {key.lower() for key in response.headers}

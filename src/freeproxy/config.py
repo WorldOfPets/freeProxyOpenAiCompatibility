@@ -125,6 +125,9 @@ _RESERVED_HEADERS = {
     # Gateway-internal correlation and sticky-chat headers. An operator-provided
     # ``extra_headers`` value must never impersonate them on an upstream request.
     "x-freeproxy-chat-key",
+    # Gateway-internal response header that reports sticky-chat reuse to the
+    # client; it is never an upstream request header.
+    "x-freeproxy-chat-reused",
     "x-freeproxy-request-id",
     "x-freeproxy-session",
     "x-agent-session",

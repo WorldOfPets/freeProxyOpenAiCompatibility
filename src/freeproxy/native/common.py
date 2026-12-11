@@ -23,6 +23,23 @@ INLINE_ERROR_BODY_LIMIT = 64 * 1024
 INLINE_ERROR_MESSAGE_LIMIT = 500
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 MAX_SSE_LINE_BYTES = 1_000_000
+CHAT_REUSED_HEADER = "X-FreeProxy-Chat-Reused"
+
+
+def chat_reused_headers(completion: Any, chat_key: str | None) -> dict[str, str]:
+    """Return the sticky-chat reuse header for a native streaming response.
+
+    The header is only meaningful when the gateway asked for sticky chat and
+    sent an internal ``X-FreeProxy-Chat-Key``: without the key the header is
+    omitted so a client can distinguish "not requested" (absent) from
+    "requested but served with a full prompt" (``false``).
+    """
+    if chat_key is None:
+        return {}
+    plan = getattr(getattr(completion, "sticky", None), "plan", None)
+    reused = bool(plan is not None and getattr(plan, "reuse", False))
+    return {CHAT_REUSED_HEADER: "true" if reused else "false"}
+
 
 # Playwright surfaces proxy/tunnel failures as the Chromium network error name
 # embedded in the exception text.  A local Chrome/profile/WAF failure does not

@@ -231,6 +231,7 @@ X-FreeProxy-Model: glm-4.7
 X-FreeProxy-Route: glm/glm-4.7
 X-FreeProxy-Requested-Model: auto
 X-FreeProxy-Fallback: false
+X-FreeProxy-Chat-Reused: true      # native + chat_reuse, только streaming
 X-RateLimit-Profile: balanced
 X-FreeProxy-Verification: ver_abc123        # только при verification_required
 X-FreeProxy-Verification-Reason: captcha  # captcha|waf|auth|waf_ip
@@ -252,6 +253,13 @@ X-Accel-Buffering: no
 непустом `tools` Arena исключается, а `arena-ai` начинается с Qwen. Если provider
 вернул `404 model_not_found` (например, Arena не нашла модель в каталоге),
 шлюз переходит к следующему target'у, пока не начал стрим.
+
+`X-FreeProxy-Chat-Reused: true|false` появляется в streaming-ответе, только
+если успешный target — native-провайдер с `"chat_reuse": true`, и шлюз
+запрашивал sticky chat. `true` — ход продолжил существующий upstream-чат,
+`false` — отправлен полный prompt (новая сессия). В JSON-ответе
+(`stream: false`) заголовка нет. Заголовок экспонируется браузеру при
+настроенном `FP_CORS_ORIGINS` (`expose_headers`).
 
 ## `POST /v1/responses`
 

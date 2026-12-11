@@ -300,3 +300,41 @@ async def test_omitted_max_tokens_uses_low_cap_default() -> None:
         )
         assert too_many.status_code == 422
         assert too_many.json()["error"]["code"] == "invalid_max_tokens"
+
+
+@pytest.mark.asyncio
+async def test_test_chat_rejects_boolean_max_tokens() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        csrf = await _csrf(client)
+        response = await client.post(
+            "/ui/api/test-chat",
+            json={"model": "auto", "prompt": "hi", "max_tokens": True},
+            headers={"X-CSRF-Token": csrf},
+        )
+
+    # Pydantic's lax mode would coerce ``true`` to 1; the public gateway rejects
+    # a boolean max_tokens, so the UI must reject it too.
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+@pytest.mark.asyncio
+async def test_test_chat_still_accepts_numeric_string_max_tokens() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"ok": True})
+        return sse_response()
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        csrf = await _csrf(client)
+        response = await client.post(
+            "/ui/api/test-chat",
+            json={"model": "auto", "prompt": "hi", "max_tokens": "5"},
+            headers={"X-CSRF-Token": csrf},
+        )
+
+    assert response.status_code == 200
+    assert parse_events(response.text)[0][1]["max_tokens"] == 5

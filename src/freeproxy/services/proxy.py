@@ -1832,6 +1832,7 @@ class ProxyService:
             headers_out = self._response_headers(
                 target, request_id, limits, target_index, stream=True
             )
+            headers_out.update(self._native_chat_reused_headers(runtime, upstream, stream=True))
             if transform_stream is not None:
                 headers_out["Content-Type"] = "text/event-stream; charset=utf-8"
             generator = self._stream_body(
@@ -1921,9 +1922,12 @@ class ProxyService:
             JSONResponse(
                 content=response_payload,
                 status_code=upstream.status_code,
-                headers=self._response_headers(
-                    target, request_id, limits, target_index, stream=False
-                ),
+                headers={
+                    **self._response_headers(
+                        target, request_id, limits, target_index, stream=False
+                    ),
+                    **self._native_chat_reused_headers(runtime, upstream, stream=False),
+                },
             ),
             False,
         )
@@ -2165,6 +2169,29 @@ class ProxyService:
         else:
             headers["Cache-Control"] = "no-store"
         return headers
+
+    @staticmethod
+    def _native_chat_reused_headers(
+        runtime: ProviderRuntime,
+        upstream: httpx.Response,
+        *,
+        stream: bool,
+    ) -> dict[str, str]:
+        """Forward the native sticky-chat reuse flag, and nothing else.
+
+        The flag is streaming-only (the public contract in ``docs/api.md``):
+        JSON completions never carry it. Only a native target with
+        ``chat_reuse`` enabled may report reuse, and only the exact ``true`` /
+        ``false`` values are forwarded; arbitrary upstream headers stay
+        internal. The header belongs to the successful target, so fallback and
+        retry attempts that failed never contribute one.
+        """
+        if not stream or runtime.config.native is None or not runtime.config.chat_reuse:
+            return {}
+        value = upstream.headers.get("x-freeproxy-chat-reused")
+        if value in {"true", "false"}:
+            return {"X-FreeProxy-Chat-Reused": value}
+        return {}
 
     def _client_error_response(
         self,

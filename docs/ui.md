@@ -142,7 +142,7 @@ HTML-шаблоны используют Jinja autoescape; динамическ�
 | `/ui/models` | алиасы, fallback-цепочки, доступные модели |
 | `/ui/auth` | auth-статус, GigaChat credentials, экспорт auth-файлов |
 | `/ui/logs` | ring buffer логов с фильтрами и polling |
-| `/ui/playground` | тестовый чат через SSE |
+| `/ui/playground` | многоходовой тестовый чат через SSE |
 | `/ui/opencode` | генератор `opencode.jsonc` (без ключа) |
 
 Страницы dashboard/providers/models/auth/opencode рендерят начальные данные
@@ -382,7 +382,7 @@ Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/
 | `GET` | `/ui/api/logs` | `after`, `limit` (1..200), `level`, `provider` |
 | `POST` | `/ui/api/rate-limit` | `{"profile": "safe|balanced|max"}`; `202` при pending concurrency |
 | `POST` | `/ui/api/gateway-pause` | `{"paused": true\|false}`; ответ `{"paused": bool}`; пауза клиентов, не процесса |
-| `POST` | `/ui/api/test-chat` | SSE-тест чата |
+| `POST` | `/ui/api/test-chat` | SSE-тест многоходового чата |
 | `GET` | `/ui/api/opencode-config` | готовый `opencode.jsonc` |
 
 `providers` не отдают `health.detail`, `breaker.last_error`, upstream-ключи и
@@ -411,21 +411,44 @@ payload можно показывать оператору без дополни
 `--no-proxy-server`, а `freeproxy-auth login <provider> --cdp-url` подключается
 к внешнему Chrome.
 
-## SSE-тест чата
+## SSE-тест чата (Playground)
 
-`POST /ui/api/test-chat` принимает:
+Playground — многоходовой чат: он отправляет полную историю и стабильный
+`conversation_id`, поэтому модели доступен предыдущий контекст.
 
 ```json
-{"model": "auto", "prompt": "Привет", "max_tokens": 256}
+{
+  "model": "deepseek/deepseek-chat",
+  "messages": [
+    {"role": "user", "content": "Привет"},
+    {"role": "assistant", "content": "Здравствуйте!"},
+    {"role": "user", "content": "Продолжи"}
+  ],
+  "conversation_id": "ui-8f14e45f-ceea-4a7b-9a2d-1b2c3d4e5f60",
+  "max_tokens": 256
+}
 ```
 
 Правила:
 
 - `model` — alias или ID из `GET /v1/models`; иначе `400 invalid_model`;
-- `prompt` — непустой, не длиннее 32 000 символов;
+- `messages` — от 1 до 100 сообщений; последнее должно быть `user`.
+  `user` и `system` не могут быть пустыми, `assistant` может быть пустым.
+  Одно сообщение — до 32 000 символов, вся история — до 256 000;
+- `prompt` — устаревший one-shot fallback: ровно одно из полей `prompt` или
+  `messages`. UI всегда отправляет `messages`;
+- `conversation_id` — 1–128 символов из `[A-Za-z0-9._:-]`. Сервер передаёт его
+  во внутренний `/v1/chat/completions` как `X-FreeProxy-Session`; gateway
+  выводит из него sticky-chat ключ и не отправляет заголовок upstream;
 - `max_tokens` — от 1 до `min(FP_MAX_OUTPUT_TOKENS, 1024)`; если поле не
   передано, используется `min(256, этот лимит)`. Явное превышение —
   `422 invalid_max_tokens` (без молчаливого clamp).
+
+Лимиты 256 000 символов и 100 сообщений — транспортные для UI и этого
+эндпоинта, а не окно контекста модели. Native-провайдеры формуют историю в
+prompt и могут его компактить (ориентир — около 80 000 символов), поэтому в
+очень длинных диалогах старые ходы могут не дойти до модели. Для длинного
+контекста начинайте новый диалог или сокращайте историю.
 
 Сервер сам вызывает `POST /v1/chat/completions` с `stream: true` через
 `StreamingASGITransport`, с первым клиентским ключом из `FP_API_KEYS`. Если
@@ -436,7 +459,7 @@ Admin key как клиентский ключ не используется и 
 
 ```text
 event: meta
-data: {"provider":"glm","model":"glm-4.7","request_id":"...","max_tokens":256}
+data: {"provider":"deepseek","model":"deepseek-chat","request_id":"...","max_tokens":256,"chat_reused":true}
 
 event: delta
 data: {"content":"..."}
@@ -454,11 +477,39 @@ event: error
 data: {"message":"Безопасный текст","code":"rate_limit_exceeded"}
 ```
 
+В `meta` поле `chat_reused` описано так: `true` — сервер продолжил
+существующий upstream-чат, `false` — начал новый, `null` — провайдер не
+сообщил sticky-статус. Playground показывает это как «продолжение»,
+«новый чат» или «sticky: —»; короткий id диалога (последние 8 символов)
+виден рядом с `request_id`.
+
+Sticky-продолжение гарантировано только у провайдеров с `chat_reuse`. Для
+проверки DeepSeek выбирайте явный `deepseek/deepseek-chat`, а не `auto`:
+алиас может уйти на другого провайдера, и следующий запрос не продолжит
+тот же чат.
+
+История Playground, `conversation_id`, выбранная модель и `max_tokens`
+хранятся в `sessionStorage` вкладки под ключами с префиксом
+`freeproxy.playground.`. Эти ключи очищаются при успешном login и при
+logout, включая ответ `403` для уже истёкшей сессии. `sessionStorage`
+привязан к вкладке и не является tenant-границей: на общем профиле браузера
+для строгого разделения операторов используйте отдельный профиль, хотя UI
+дополнительно очищает эти ключи при login/logout. «Новый диалог» очищает
+transcript и генерирует новый `ui-<uuid>`; смена модели при непустой истории
+спрашивает подтверждение и тоже начинает новый диалог. При ошибке, отмене или потоке
+без терминального события незавершённая реплика assistant удаляется,
+последняя реплика user возвращается в поле ввода, а ошибка показывается
+в карточке. «Скопировать последний ответ» копирует только последнюю
+assistant-реплику, не весь transcript.
+
 Ровно одно терминальное событие: `done` или `error`. Ошибка upstream
 превращается в `error` с безопасным текстом; пустой поток — `error` с
-`upstream_stream_empty`; `httpx.ReadTimeout`/общий таймаут — `upstream_timeout`,
-сетевая ошибка — `upstream_unavailable`. Таймауты: connect 5 с, read 120 с,
-общий cap 180 с.
+`upstream_stream_empty`; поток с контентом, но без `[DONE]`/`finish_reason` —
+`error` с `upstream_stream_incomplete`; `httpx.ReadTimeout`/общий таймаут —
+`upstream_timeout`, сетевая ошибка — `upstream_unavailable`. In-stream
+error-кадр не закрывает поток сразу: сервер дочитывает inner-ответ до EOF
+(чтобы завершились cleanup провайдера и метрики шлюза) и отдаёт ровно один
+`error` после этого. Таймауты: connect 5 с, read 120 с, общий cap 180 с.
 Заголовки ответа: `text/event-stream`, `Cache-Control: no-store`,
 `X-Accel-Buffering: no`.
 
