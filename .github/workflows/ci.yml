@@ -61,3 +61,30 @@ jobs:
         run: |
           $archive = Get-ChildItem dist/portable/*-windows-x64-core.zip | Select-Object -First 1
           uv run python packaging/smoke_portable.py $archive.FullName
+
+  typecheck:
+    name: Type check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Type check
+        run: |
+          status=0
+          uv run mypy src/freeproxy --no-color-output > /tmp/mypy.out || status=$?
+          if [ "$status" -gt 1 ]; then
+            cat /tmp/mypy.out
+            echo "::error::mypy failed to run (exit $status)"
+            exit "$status"
+          fi
+          uv run mypy-baseline filter --baseline-path mypy-baseline.txt < /tmp/mypy.out

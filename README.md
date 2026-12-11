@@ -363,6 +363,7 @@ uv sync
 uv run ruff check .
 uv run ruff format --check .
 uv run python scripts/check_docs_links.py
+uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
 uv run pytest -q
 uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 ```
