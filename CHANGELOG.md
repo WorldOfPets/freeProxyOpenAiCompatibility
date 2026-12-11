@@ -20,7 +20,7 @@ The release process is described in [docs/release.md](docs/release.md).
 - OpenAI-compatible gateway with `/v1/chat/completions`, `/v1/responses`,
   streaming, tools, model aliases and fallback routing.
 - Native GLM, Qwen and DeepSeek web-chat providers; GigaChat and YandexGPT HTTP
-  providers; experimental opt-in Arena and demo Pollinations providers.
+  providers; experimental opt-in Arena provider and demo Pollinations.
 - Local `/ui` console, provider auth store, verification flow, egress proxy,
   rate-limit profiles and health/readiness endpoints.
 - Portable Windows/Linux archives, CycloneDX SBOMs, checksums and release
