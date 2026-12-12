@@ -154,7 +154,7 @@ def _write_store(
     *,
     provider: str = "deepseek",
     token: str = "t" * 48,
-    expires_at: int | None = None,
+    expires_at: int | float | None = None,
     cookies: bool = True,
 ) -> Path:
     entry: dict[str, object] = {"token": token, "updated_at": "2026-01-01T00:00:00Z"}
@@ -1397,6 +1397,27 @@ def test_invalid_auth_store_json_warns_once(tmp_path: Path) -> None:
     assert store_findings[0].level == WARN
     assert "not readable" in store_findings[0].message
     assert not [item for item in findings if item.level == ERROR]
+
+
+@pytest.mark.parametrize("expires_at", [1_700_000_000_000, 10**20, float("inf"), float("nan")])
+def test_implausible_expiry_is_reported_as_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    expires_at: int | float,
+) -> None:
+    _setup(tmp_path, store=False)
+    _write_store(tmp_path, expires_at=expires_at)
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network"])
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out + captured.err
+    data = json.loads(captured.out)
+    store_findings = [item for item in data["findings"] if item["check"] == "auth-store"]
+    assert any("expiry unknown" in item["message"] for item in store_findings)
+    assert code == 0
 
 
 def test_non_utf8_auth_store_is_graceful(

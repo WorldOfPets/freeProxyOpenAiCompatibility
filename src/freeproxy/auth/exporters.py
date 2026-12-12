@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .paths import AuthPaths
-from .store import TokenStore, secure_write
+from .store import TokenStore, sane_expiry, secure_write
 
 
 def _export_dir(paths: AuthPaths, provider: str) -> Path:
@@ -150,8 +150,8 @@ def export_provider(store: TokenStore, paths: AuthPaths, provider: str) -> list[
         token = str(data.get("zai_token") or "")
     if not token:
         return []
-    expires_at = data.get("expires_at")
-    if isinstance(expires_at, (int, float)) and int(expires_at) <= int(time.time()):
+    expires_at = sane_expiry(data.get("expires_at"))
+    if expires_at is not None and expires_at <= int(time.time()):
         return []
     if provider == "deepseek":
         return [export_deepseek(data, paths)]
