@@ -17,6 +17,9 @@ The release process is described in [docs/release.md](docs/release.md).
 
 ### Fixed
 
+- Non-stream 2xx responses with invalid JSON, a non-object payload or an
+  oversized body now fall back to the next alias target instead of failing on
+  the first provider (#193).
 - `scripts/smoke.py` now validates the chat reply (`gateway-ok`), the SSE
   `data: [DONE]` marker and error frames instead of trusting HTTP 200 alone,
   and exits 1 on wrong or truncated content (#186).
