@@ -15,6 +15,12 @@ The release process is described in [docs/release.md](docs/release.md).
 - Provider metadata and release documentation now cover all supported providers
   and define the version, CHANGELOG and portable-snapshot process.
 
+### Fixed
+
+- `freeproxy-check --timeout` refuses `nan`, `inf` and an overflow such as
+  `1e400` with exit 2, like the other CLIs, instead of probing with an unbounded
+  or undefined httpx timeout (#187).
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
