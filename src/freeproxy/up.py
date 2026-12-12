@@ -25,6 +25,7 @@ CA download, no processes, no OpenCode launch.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import secrets
@@ -132,6 +133,8 @@ def _timeout_argument(value: str) -> float:
         timeout = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError("timeout must be a number of seconds") from None
+    if not math.isfinite(timeout):
+        raise argparse.ArgumentTypeError("timeout must be a finite number")
     if timeout <= 0:
         raise argparse.ArgumentTypeError("timeout must be greater than zero")
     return timeout

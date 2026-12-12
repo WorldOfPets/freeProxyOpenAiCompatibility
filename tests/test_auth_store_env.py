@@ -24,6 +24,7 @@ def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
         monkeypatch.delenv(name, raising=False)
     for name in (
         "FP_AUTH_BROWSER_DIR",
+        "FP_AUTH_TIMEOUT_SECONDS",
         "FP_DEEPSEEK_REPO",
         "FP_QWEN_REPO",
         "FP_GLM_REPO",
@@ -365,6 +366,28 @@ def test_auth_cli_timeout_must_be_positive(
     assert "greater than zero" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_auth_paths_rejects_non_positive_explicit_timeout(timeout: int) -> None:
+    with pytest.raises(ValueError, match="greater than zero"):
+        AuthPaths.from_env(timeout_seconds=timeout)
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_auth_paths_rejects_non_positive_env_timeout(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("FP_AUTH_TIMEOUT_SECONDS", value)
+
+    with pytest.raises(ValueError, match="greater than zero"):
+        AuthPaths.from_env()
+
+
+def test_auth_paths_blank_env_timeout_uses_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FP_AUTH_TIMEOUT_SECONDS", "   ")
+
+    assert AuthPaths.from_env().timeout_seconds == 600
+
+
 def test_auth_cli_invalid_timeout_does_not_echo_raw_value(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -376,6 +399,23 @@ def test_auth_cli_invalid_timeout_does_not_echo_raw_value(
     captured = capsys.readouterr()
     assert "FP_AUTH_TIMEOUT_SECONDS must be an integer" in captured.err
     assert "not-a-number" not in captured.err
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_auth_cli_env_timeout_must_be_positive(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    value: str,
+) -> None:
+    monkeypatch.setenv("FP_AUTH_TIMEOUT_SECONDS", value)
+
+    with pytest.raises(SystemExit) as excinfo:
+        auth_cli.main(["status"])
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert "FP_AUTH_TIMEOUT_SECONDS must be greater than zero" in captured.err
+    assert "Traceback" not in captured.err
 
 
 def test_cli_auth_paths_explicit_path_dot_is_preserved() -> None:

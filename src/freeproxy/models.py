@@ -280,14 +280,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--aliases",
         action="store_true",
-        help="show aliases only (human output)",
+        help="show aliases only (human output; mutually exclusive with --provider)",
     )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     make_output_robust()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.provider is not None and args.aliases:
+        parser.error("--provider and --aliases are mutually exclusive")
 
     try:
         data = collect(include_network=not args.no_network, provider=args.provider)

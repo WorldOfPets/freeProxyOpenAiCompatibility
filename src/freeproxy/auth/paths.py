@@ -96,13 +96,17 @@ def _explicit_store_path(store: str | Path) -> Path:
 
 
 def _timeout_seconds(value: str | None) -> int:
-    if value is None:
+    text = "" if value is None else value.strip()
+    if not text:
         return 600
     try:
-        return int(value)
+        timeout = int(text)
     except ValueError:
         # Do not echo the raw value: it may be a typo pasted near secrets.
         raise ValueError("FP_AUTH_TIMEOUT_SECONDS must be an integer") from None
+    if timeout <= 0:
+        raise ValueError("FP_AUTH_TIMEOUT_SECONDS must be greater than zero")
+    return timeout
 
 
 @dataclass(frozen=True)
@@ -144,6 +148,11 @@ class AuthPaths:
             if store is None
             else _explicit_store_path(store)
         )
+        timeout = _timeout_seconds(
+            str(timeout_seconds)
+            if timeout_seconds is not None
+            else env.get("FP_AUTH_TIMEOUT_SECONDS")
+        )
         return cls(
             store=store_path,
             browser_dir=_explicit_path(
@@ -164,7 +173,7 @@ class AuthPaths:
             chrome_path=chrome_path or _first_env(env, "FP_AUTH_CHROME_PATH", "CHROME_PATH"),
             playwright_browsers_path=playwright_browsers_path
             or _first_env(env, "PLAYWRIGHT_BROWSERS_PATH"),
-            timeout_seconds=timeout_seconds or _timeout_seconds(env.get("FP_AUTH_TIMEOUT_SECONDS")),
+            timeout_seconds=timeout,
         )
 
     @property

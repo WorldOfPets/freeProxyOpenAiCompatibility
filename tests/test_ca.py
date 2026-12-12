@@ -725,16 +725,18 @@ def test_remove_refuses_directory(
     assert target.is_dir()
 
 
+@pytest.mark.parametrize("extra", [["--yes"], ["--dry-run"]])
 def test_remove_refuses_directory_with_json_is_an_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    extra: list[str],
 ) -> None:
     _clear_bundle_env(monkeypatch)
     target = tmp_path / "certs"
     target.mkdir()
 
-    assert main(["remove", "--path", str(target), "--yes", "--json"]) == 1
+    assert main(["remove", "--path", str(target), "--json", *extra]) == 1
     captured = capsys.readouterr()
     assert captured.err == ""
     payload = json.loads(captured.out)

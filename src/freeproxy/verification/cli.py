@@ -646,6 +646,12 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(emit_json_error(message, code=1)) from None
         print(f"ERROR: {message}", file=sys.stderr)
         raise SystemExit(1) from None
+    except (OSError, ValueError) as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        if args.json:
+            raise SystemExit(emit_json_error(message, code=1)) from None
+        print(f"ERROR: {message}", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

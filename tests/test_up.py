@@ -2753,6 +2753,29 @@ def test_port_and_base_url_are_mutually_exclusive(
     assert "mutually exclusive" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("0", "greater than zero"),
+        ("-1", "greater than zero"),
+        ("nan", "finite"),
+        ("inf", "finite"),
+    ],
+)
+def test_timeout_must_be_finite_and_positive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    value: str,
+    message: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as info:
+        up.main(["--timeout", value, "--no-opencode"])
+    assert info.value.code == 2
+    assert message in capsys.readouterr().err
+
+
 def test_usage_error_exits_2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as info:
