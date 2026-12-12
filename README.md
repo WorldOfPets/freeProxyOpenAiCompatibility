@@ -191,6 +191,11 @@ curl -H "Authorization: Bearer <ваш-ключ>" http://127.0.0.1:8080/v1/model
 uv run python scripts/smoke.py --api-key <ваш-ключ>
 ```
 
+`smoke.py` проверяет содержимое, а не только HTTP-статусы: chat-ответ должен
+содержать `gateway-ok` как отдельный токен, SSE-поток — дойти до `data: [DONE]`
+без error-событий; иначе скрипт печатает `FAIL` и выходит с кодом `1`.
+Подробности — [docs/installation.md](docs/installation.md).
+
 Swagger: `http://127.0.0.1:8080/docs`. UI: `http://127.0.0.1:8080/ui`
 (admin key или `FP_LOCAL_UI=1`; [docs/ui.md](docs/ui.md)).
 

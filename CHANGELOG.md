@@ -15,6 +15,12 @@ The release process is described in [docs/release.md](docs/release.md).
 - Provider metadata and release documentation now cover all supported providers
   and define the version, CHANGELOG and portable-snapshot process.
 
+### Fixed
+
+- `scripts/smoke.py` now validates the chat reply (`gateway-ok`), the SSE
+  `data: [DONE]` marker and error frames instead of trusting HTTP 200 alone,
+  and exits 1 on wrong or truncated content (#186).
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
