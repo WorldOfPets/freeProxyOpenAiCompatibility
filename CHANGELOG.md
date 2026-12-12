@@ -20,6 +20,9 @@ The release process is described in [docs/release.md](docs/release.md).
 - `freeproxy-auth status`, `freeproxy-status` and `freeproxy-doctor` no longer
   crash when a JWT expiry or a stored `expires_at` is non-finite, a millisecond
   timestamp or absurdly large (#196).
+- `scripts/smoke.py` now validates the chat reply (`gateway-ok`), the SSE
+  `data: [DONE]` marker and error frames instead of trusting HTTP 200 alone,
+  and exits 1 on wrong or truncated content (#186).
 
 ## [0.1.0] - 2026-12-11
 
