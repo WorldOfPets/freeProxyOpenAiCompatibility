@@ -90,6 +90,29 @@ class _InlineUpstreamFailure(Exception):
         self.detail = detail or f"HTTP {status_code}"
 
 
+class _InlineProtocolFailure(_InlineUpstreamFailure):
+    """A 2xx body that cannot be decoded; fall back, then surface 502.
+
+    ``_forward`` records the failure and tries the next alias target. On the
+    last target it raises the original client-facing :class:`UpstreamError`,
+    preserving the non-stream 502 contract. A body carrying a verification
+    marker is classified as a verification signal before this guard runs, so
+    it surfaces 503 ``verification_required`` instead.
+    """
+
+    def __init__(
+        self,
+        raw: bytes,
+        *,
+        detail: str,
+        client_code: str,
+        client_message: str,
+    ) -> None:
+        super().__init__(502, raw, detail=detail)
+        self.client_code = client_code
+        self.client_message = client_message
+
+
 def _is_sse_content_type(value: str) -> bool:
     return value.split(";", 1)[0].strip().lower() == _SSE_MEDIA_TYPE
 
@@ -1247,6 +1270,20 @@ class ProxyService:
                                 target.provider_id,
                                 rate_limited=status_code == 429,
                             )
+                            if isinstance(
+                                failure, _InlineProtocolFailure
+                            ) and target_index + 1 >= len(targets):
+                                # A marker body (captcha/WAF/login HTML) was
+                                # already classified above as a verification
+                                # signal; only plain protocol failures reach
+                                # this 502. Nothing was sent to the client yet,
+                                # so the last target keeps the pre-fallback 502
+                                # instead of the generic "all providers down".
+                                raise UpstreamError(
+                                    failure.client_message,
+                                    provider=target.provider_id,
+                                    code=failure.client_code,
+                                )
                             if status_code == 429:
                                 had_rate_limit = True
                             else:
@@ -1893,26 +1930,35 @@ class ProxyService:
                 self.settings.max_upstream_bytes,
                 target.provider_id,
             )
-        except UpstreamError:
-            runtime.record_failure(status_code=502, detail="response_read")
-            self.metrics.record_error(target.provider_id)
-            raise
+        except UpstreamError as exc:
+            if exc.code != "upstream_response_too_large":
+                runtime.record_failure(status_code=502, detail="response_read")
+                self.metrics.record_error(target.provider_id)
+                raise
+            # The body cannot be used, but the failure is a protocol result:
+            # let an alias target serve the request before surfacing 502.
+            raise _InlineProtocolFailure(
+                b"",
+                detail="response_too_large",
+                client_code=exc.code,
+                client_message=str(exc),
+            ) from exc
         latency_ms = (time.perf_counter() - started) * 1000
         try:
             response_payload = json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-            runtime.record_failure(status_code=502, detail="invalid_json")
-            self.metrics.record_error(target.provider_id)
-            raise UpstreamError(
-                "Upstream returned a non-JSON response",
-                provider=target.provider_id,
+            raise _InlineProtocolFailure(
+                raw,
+                detail="invalid_json",
+                client_code="upstream_error",
+                client_message="Upstream returned a non-JSON response",
             ) from None
         if not isinstance(response_payload, dict):
-            runtime.record_failure(status_code=502, detail="invalid_json")
-            self.metrics.record_error(target.provider_id)
-            raise UpstreamError(
-                "Upstream returned an unexpected JSON payload",
-                provider=target.provider_id,
+            raise _InlineProtocolFailure(
+                raw,
+                detail="invalid_payload",
+                client_code="upstream_error",
+                client_message="Upstream returned an unexpected JSON payload",
             )
         inline_error = _inline_error_payload(response_payload)
         if inline_error is not None:
