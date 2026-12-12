@@ -49,6 +49,7 @@ LAUNCHERS: dict[str, str] = {
     "freeproxy-opencode": "freeproxy.opencode",
     "freeproxy-ca": "freeproxy.ca",
     "freeproxy-auth": "freeproxy.auth.cli",
+    "freeproxy-verify": "freeproxy.verification.cli",
     "freeproxy-setup": "freeproxy.setup.cli",
     "freeproxy-demo": "freeproxy.demo",
     "freeproxy-init": "freeproxy.initializer.cli",
