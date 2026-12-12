@@ -492,6 +492,49 @@ def test_glm_zai_token_passes_auth_validation(tmp_path):
     assert detail == ""
 
 
+@pytest.mark.parametrize("expires_at", [float("inf"), float("nan")])
+def test_auth_validation_tolerates_non_finite_expiry(tmp_path, expires_at):
+    """``POST /admin/verifications/{id}/complete`` must not 500 on bad ``expires_at``."""
+    from freeproxy.verification.browser import validate_refreshed_credentials
+
+    store_path = tmp_path / "tokens.json"
+    store_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": {"deepseek": {"token": "opaque", "expires_at": expires_at}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ok, detail = validate_refreshed_credentials("deepseek", store_path)
+
+    assert ok is True
+    assert detail == ""
+
+
+def test_auth_validation_keeps_negative_expiry_expired(tmp_path):
+    """A finite negative timestamp is still a past expiry, so it stays fail-closed."""
+    from freeproxy.verification.browser import validate_refreshed_credentials
+
+    store_path = tmp_path / "tokens.json"
+    store_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": {"deepseek": {"token": "opaque", "expires_at": -1}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ok, detail = validate_refreshed_credentials("deepseek", store_path)
+
+    assert ok is False
+    assert "still expired" in detail
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [KeyboardInterrupt(), asyncio.CancelledError()])
 async def test_prepare_base_exception_after_release_resumes_profile(

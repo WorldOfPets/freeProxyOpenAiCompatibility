@@ -406,6 +406,29 @@ def test_auth_store_and_gigachat_states_without_secrets(
         assert "cookie-secret-value" not in output
 
 
+@pytest.mark.parametrize("expires_at", [1_700_000_000_000, 10**20, float("inf"), float("nan")])
+def test_status_cli_tolerates_implausible_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    expires_at: int | float,
+) -> None:
+    _setup(tmp_path)
+    _write_store(tmp_path, entries={"deepseek": {"token": "d" * 40, "expires_at": expires_at}})
+    monkeypatch.chdir(tmp_path)
+
+    code = status.main(["--no-network", "--json"])
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out + captured.err
+    assert code == 0
+    payload = json.loads(captured.out)
+    provider = payload["auth"]["providers"]["deepseek"]
+    assert provider["configured"] is True
+    assert provider["expired"] is False
+    assert payload["auth"]["error"] is None
+
+
 def test_yandex_status_from_store_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup(tmp_path)
     key = "test-yandex-key"

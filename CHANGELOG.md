@@ -15,6 +15,12 @@ The release process is described in [docs/release.md](docs/release.md).
 - Provider metadata and release documentation now cover all supported providers
   and define the version, CHANGELOG and portable-snapshot process.
 
+### Fixed
+
+- `freeproxy-auth status`, `freeproxy-status` and `freeproxy-doctor` no longer
+  crash when a JWT expiry or a stored `expires_at` is non-finite, a millisecond
+  timestamp or absurdly large (#196).
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

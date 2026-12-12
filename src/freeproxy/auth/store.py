@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -16,6 +17,10 @@ from .fslinks import chmod_no_follow, is_link_like
 from .paths import is_secrets_root
 
 _STORE_VERSION = 1
+# JWT ``exp`` values are epoch seconds. Magnitudes past 2100-01-01 cannot be a
+# real token lifetime and would overflow platform time formatting, so they are
+# treated as unknown rather than crashing the status commands.
+_MAX_EXPIRY_SECONDS = 4_102_444_800
 _PROVIDERS = ("deepseek", "qwen", "glm", "arena", "yandex")
 _ARENA_COOKIE_PREFIX = "arena-auth-prod-v1"
 _YANDEX_FOLDER_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -126,6 +131,27 @@ class AuthStoreError(RuntimeError):
     pass
 
 
+def sane_expiry(value: object) -> int | None:
+    """Return *value* as epoch seconds when plausible, otherwise ``None``.
+
+    Only values that cannot be formatted safely are rejected: non-numeric
+    types, booleans, non-finite floats and magnitudes past 2100-01-01. Finite
+    negative values are kept so an already-expired timestamp still reports
+    ``expired: True`` instead of turning into "unknown".
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        # ``bool`` is an ``int`` subclass; int(True) == 1 was an accidental
+        # epoch-1 timestamp, never a real expiry, so it counts as unknown.
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        value = int(value)
+    if abs(value) > _MAX_EXPIRY_SECONDS:
+        return None
+    return int(value)
+
+
 def decode_jwt_expiry(token: str) -> int | None:
     """Return a JWT exp timestamp without verifying the signature."""
     parts = token.split(".")
@@ -139,7 +165,7 @@ def decode_jwt_expiry(token: str) -> int | None:
     except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
         return None
     exp = data.get("exp") if isinstance(data, dict) else None
-    return int(exp) if isinstance(exp, (int, float)) else None
+    return sane_expiry(exp)
 
 
 def secure_write(path: Path, text: str, *, mode: int = 0o600) -> None:
@@ -281,9 +307,10 @@ class TokenStore:
                 expires_int = None
             else:
                 expires_at = value.get("expires_at")
-                if not isinstance(expires_at, (int, float)):
-                    expires_at = decode_jwt_expiry(token) if token else None
-                expires_int = int(expires_at) if isinstance(expires_at, (int, float)) else None
+                if isinstance(expires_at, (int, float)):
+                    expires_int = sane_expiry(expires_at)
+                else:
+                    expires_int = decode_jwt_expiry(token) if token else None
             configured = has_arena_cookies(value) if provider == "arena" else bool(token)
             result[provider] = {
                 "configured": configured,

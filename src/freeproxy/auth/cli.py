@@ -250,8 +250,13 @@ def _print_status(
             continue
         expiry = item.get("expires_at")
         expiry_text = "unknown"
-        if expiry:
-            expiry_text = datetime.fromtimestamp(int(expiry), tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
+        if expiry and isinstance(expiry, (int, float)) and not isinstance(expiry, bool):
+            try:
+                expiry_text = datetime.fromtimestamp(int(expiry), tz=UTC).strftime(
+                    "%Y-%m-%d %H:%M UTC"
+                )
+            except (OverflowError, OSError, ValueError):
+                expiry_text = "unknown"
         state = "EXPIRED" if item.get("expired") else "ok"
         if provider == "arena":
             print(f"  {provider:9} : {state}, session cookies={item.get('has_cookies')}")

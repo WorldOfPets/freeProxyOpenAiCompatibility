@@ -620,7 +620,7 @@ def _auth_payload(
         try:
             status = store.status()
             raw_providers = store.load()["providers"]
-        except (AuthStoreError, OSError) as exc:
+        except (AuthStoreError, OSError, OverflowError) as exc:
             error = str(exc)[:200]
             status = {}
             raw_providers = {}
