@@ -26,6 +26,9 @@ The release process is described in [docs/release.md](docs/release.md).
 - `scripts/smoke.py` now validates the chat reply (`gateway-ok`), the SSE
   `data: [DONE]` marker and error frames instead of trusting HTTP 200 alone,
   and exits 1 on wrong or truncated content (#186).
+- `Retry-After` parsing no longer raises on absurd HTTP-dates or huge
+  delta-seconds, and an upstream 429 now opens the provider breaker for at most
+  one hour instead of years (#192).
 
 ## [0.1.0] - 2026-12-11
 
