@@ -20,6 +20,9 @@ The release process is described in [docs/release.md](docs/release.md).
 - Non-stream 2xx responses with invalid JSON, a non-object payload or an
   oversized body now fall back to the next alias target instead of failing on
   the first provider (#193).
+- `freeproxy-auth status`, `freeproxy-status` and `freeproxy-doctor` no longer
+  crash when a JWT expiry or a stored `expires_at` is non-finite, a millisecond
+  timestamp or absurdly large (#196).
 - `scripts/smoke.py` now validates the chat reply (`gateway-ok`), the SSE
   `data: [DONE]` marker and error frames instead of trusting HTTP 200 alone,
   and exits 1 on wrong or truncated content (#186).

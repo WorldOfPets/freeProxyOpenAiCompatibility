@@ -746,7 +746,10 @@ def _client_auth_findings(
 def _expiry_text(expires_at: int | None) -> str:
     if not expires_at:
         return "expiry unknown"
-    delta = int(expires_at) - int(time.time())
+    try:
+        delta = int(expires_at) - int(time.time())
+    except (OverflowError, TypeError, ValueError):
+        return "expiry unknown"
     if delta <= 0:
         return f"expired {_duration(-delta)} ago"
     return f"expires in {_duration(delta)}"
@@ -783,7 +786,7 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
     try:
         status = store.status()
         providers_raw = store.load()["providers"]
-    except (AuthStoreError, OSError) as exc:
+    except (AuthStoreError, OSError, OverflowError) as exc:
         # One finding for an unreadable store; no duplicate per-provider noise.
         findings.append(
             Finding(
