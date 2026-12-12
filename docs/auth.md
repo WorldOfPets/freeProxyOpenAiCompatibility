@@ -145,6 +145,14 @@ uv run freeproxy-auth login qwen --cdp-url http://127.0.0.1:9222
 Старые файлы `deepseek-auth.json`, `session/`, `upstream.env` нужны только для
 `freeproxy-auth export`; нативные провайдеры их не используют.
 
+При `freeproxy-auth export` для Qwen account id из `session/tokens.json`
+используется как имя каталога в `session/accounts`. Допускаются только
+ASCII-идентификаторы `[A-Za-z0-9._-]{1,64}` (кроме `.` и `..`): записи с
+невалидным id игнорируются, не переписываются в `tokens.json` и не создают
+каталоги или файлы, а для текущего токена генерируется новый `acc_<ms>`.
+Экспорт отказывается писать, если `session/accounts` или каталог аккаунта —
+symlink/junction либо путь выходит за пределы `session/accounts`.
+
 ## 4. Проверка
 
 ```bash

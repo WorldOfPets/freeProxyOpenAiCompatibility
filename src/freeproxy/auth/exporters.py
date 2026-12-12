@@ -1,12 +1,59 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
 
+from .fslinks import is_link_like
 from .paths import AuthPaths
-from .store import TokenStore, secure_write
+from .store import AuthStoreError, TokenStore, secure_write
+
+# Qwen account ids come from an untrusted ``session/tokens.json`` and become a
+# single directory component under ``session/accounts``. Keep the alphabet
+# ASCII-only so Windows normalization and Unicode lookalikes cannot widen it.
+_ACCOUNT_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def _account_id(value: object) -> str | None:
+    """Return *value* when it is a safe single-component account id."""
+    if not isinstance(value, str) or value in {".", ".."}:
+        return None
+    if _ACCOUNT_ID_PATTERN.fullmatch(value) is None:
+        return None
+    return value
+
+
+def _qwen_account_dir(session: Path, account_id: str) -> Path:
+    """Resolve ``session/accounts/<account_id>`` and keep it inside the root.
+
+    The id is validated first, but a symlinked ``accounts`` root or an existing
+    ``accounts/<id>`` link can still redirect the write outside the auth tree.
+    Fail before creating directories or writing credentials.
+    """
+    accounts_root = session / "accounts"
+    if is_link_like(accounts_root):
+        raise AuthStoreError(
+            f"refusing to export Qwen credentials: {accounts_root} is a symlink or junction"
+        )
+    account_dir = accounts_root / account_id
+    if is_link_like(account_dir):
+        raise AuthStoreError(
+            f"refusing to export Qwen credentials: {account_dir} is a symlink or junction"
+        )
+    try:
+        resolved_root = accounts_root.resolve()
+        resolved_dir = account_dir.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise AuthStoreError(
+            f"refusing to export Qwen credentials: cannot resolve {accounts_root}"
+        ) from exc
+    if not resolved_dir.is_relative_to(resolved_root):
+        raise AuthStoreError(
+            f"refusing to export Qwen credentials: {account_dir} escapes {accounts_root}"
+        )
+    return account_dir
 
 
 def _export_dir(paths: AuthPaths, provider: str) -> Path:
@@ -78,7 +125,13 @@ def export_qwen(data: dict[str, Any], paths: AuthPaths) -> list[Path]:
         try:
             loaded = json.loads(tokens_path.read_text(encoding="utf-8"))
             if isinstance(loaded, list):
-                existing = [item for item in loaded if isinstance(item, dict)]
+                # Drop records that cannot map to a safe directory before they
+                # can influence the path, the rewritten file or the id pool.
+                existing = [
+                    item
+                    for item in loaded
+                    if isinstance(item, dict) and _account_id(item.get("id")) is not None
+                ]
             else:
                 malformed = True
         except (OSError, UnicodeError, json.JSONDecodeError):
@@ -88,7 +141,11 @@ def export_qwen(data: dict[str, Any], paths: AuthPaths) -> list[Path]:
 
     account = next((item for item in existing if item.get("token") == token), None)
     if account is None:
-        used = {str(item.get("id")) for item in existing}
+        used = {
+            existing_id
+            for item in existing
+            if (existing_id := _account_id(item.get("id"))) is not None
+        }
         base_ms = int(time.time() * 1000)
         suffix = 0
         account_id = f"acc_{base_ms}"
@@ -102,8 +159,12 @@ def export_qwen(data: dict[str, Any], paths: AuthPaths) -> list[Path]:
             "label": "freeproxy-auth",
         }
         existing.append(account)
-    account_id = str(account.get("id"))
-    account_dir = session / "accounts" / account_id
+    else:
+        existing_id = _account_id(account.get("id"))
+        if existing_id is None:  # pragma: no cover - sanitization above guarantees this
+            raise AuthStoreError("refusing to export Qwen credentials: invalid account id")
+        account_id = existing_id
+    account_dir = _qwen_account_dir(session, account_id)
     account_dir.mkdir(parents=True, exist_ok=True)
 
     written: list[Path] = []
