@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -10,19 +11,61 @@ from .fslinks import is_link_like
 from .paths import AuthPaths
 from .store import AuthStoreError, TokenStore, sane_expiry, secure_write
 
+logger = logging.getLogger(__name__)
+
 # Qwen account ids come from an untrusted ``session/tokens.json`` and become a
 # single directory component under ``session/accounts``. Keep the alphabet
 # ASCII-only so Windows normalization and Unicode lookalikes cannot widen it.
 _ACCOUNT_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
+# Mirrors ``auth.vault._WINDOWS_RESERVED_NAMES``; importing vault here would
+# pull in its crypto dependencies for a five-line check.
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{number}" for number in range(1, 10)),
+        *(f"LPT{number}" for number in range(1, 10)),
+    }
+)
+
 
 def _account_id(value: object) -> str | None:
-    """Return *value* when it is a safe single-component account id."""
+    """Return *value* when it is a safe single-component account id.
+
+    Trailing dots and Windows device names (``CON``, ``NUL.txt``, ...) are
+    rejected too: Windows strips the suffix or resolves the device, which can
+    alias another directory even when the path itself stays inside the root.
+    """
     if not isinstance(value, str) or value in {".", ".."}:
+        return None
+    if value.endswith("."):
+        return None
+    if value.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
         return None
     if _ACCOUNT_ID_PATTERN.fullmatch(value) is None:
         return None
     return value
+
+
+def _next_account_id(used: set[str], base_ms: int) -> str:
+    """Return an ``acc_<ms>`` id that is not already present in *used*."""
+    suffix = 0
+    account_id = f"acc_{base_ms}"
+    while account_id in used:
+        suffix += 1
+        account_id = f"acc_{base_ms + suffix}"
+    return account_id
+
+
+def _refuse_link_like_session(session: Path) -> None:
+    """Refuse a symlinked/junction Qwen session before any write or backup."""
+    if is_link_like(session):
+        raise AuthStoreError(
+            f"refusing to export Qwen credentials: {session} is a symlink or junction"
+        )
 
 
 def _qwen_account_dir(session: Path, account_id: str) -> Path:
@@ -33,10 +76,7 @@ def _qwen_account_dir(session: Path, account_id: str) -> Path:
     redirect the write outside the auth tree. Fail before creating directories
     or writing credentials.
     """
-    if is_link_like(session):
-        raise AuthStoreError(
-            f"refusing to export Qwen credentials: {session} is a symlink or junction"
-        )
+    _refuse_link_like_session(session)
     accounts_root = session / "accounts"
     if is_link_like(accounts_root):
         raise AuthStoreError(
@@ -77,7 +117,7 @@ def _write_json(path: Path, payload: Any) -> None:
 
 
 def _backup_unreadable(path: Path) -> Path:
-    """Preserve a malformed existing export before replacing it.
+    """Preserve a malformed or sanitized existing export before replacing it.
 
     Delegates to the shared symlink-safe backup helper: an occupied
     ``.bak-*`` path (including a dangling symlink) is skipped via ``lexists``,
@@ -119,44 +159,53 @@ def export_deepseek(data: dict[str, Any], paths: AuthPaths) -> Path:
 def export_qwen(data: dict[str, Any], paths: AuthPaths) -> list[Path]:
     base = _repo_or_export(paths, "qwen", paths.qwen_repo)
     session = base / "session"
+    # Check before reading tokens.json: a malformed file under a linked session
+    # must not get a ``tokens.json.bak-*`` backup outside the auth tree.
+    _refuse_link_like_session(session)
     token = str(data.get("token") or "")
     cookies = data.get("cookies") or []
     baxia_headers = data.get("baxia_headers") or {}
 
     tokens_path = session / "tokens.json"
     existing: list[dict[str, Any]] = []
+    used: set[str] = set()
+    regenerated = 0
+    dropped = 0
+    backed_up = False
+    base_ms = int(time.time() * 1000)
     if tokens_path.is_file():
         malformed = False
         try:
             loaded = json.loads(tokens_path.read_text(encoding="utf-8"))
             if isinstance(loaded, list):
-                # Drop records that cannot map to a safe directory before they
-                # can influence the path, the rewritten file or the id pool.
-                existing = [
-                    item
-                    for item in loaded
-                    if isinstance(item, dict) and _account_id(item.get("id")) is not None
-                ]
+                records = [item for item in loaded if isinstance(item, dict)]
+                dropped = len(loaded) - len(records)
+                # Collect every valid id first so regenerated ids cannot take
+                # an id that a valid record later in the list already uses.
+                used = {
+                    existing_id
+                    for item in records
+                    if (existing_id := _account_id(item.get("id"))) is not None
+                }
+                for item in records:
+                    existing_id = _account_id(item.get("id"))
+                    if existing_id is None:
+                        existing_id = _next_account_id(used, base_ms)
+                        item["id"] = existing_id
+                        used.add(existing_id)
+                        regenerated += 1
+                    existing.append(item)
             else:
                 malformed = True
         except (OSError, UnicodeError, json.JSONDecodeError):
             malformed = True
         if malformed:
             _backup_unreadable(tokens_path)
-
+            backed_up = True
     account = next((item for item in existing if item.get("token") == token), None)
     if account is None:
-        used = {
-            existing_id
-            for item in existing
-            if (existing_id := _account_id(item.get("id"))) is not None
-        }
-        base_ms = int(time.time() * 1000)
-        suffix = 0
-        account_id = f"acc_{base_ms}"
-        while account_id in used:
-            suffix += 1
-            account_id = f"acc_{base_ms + suffix}"
+        account_id = _next_account_id(used, base_ms)
+        used.add(account_id)
         account = {
             "id": account_id,
             "token": token,
@@ -170,6 +219,15 @@ def export_qwen(data: dict[str, Any], paths: AuthPaths) -> list[Path]:
             raise AuthStoreError("refusing to export Qwen credentials: invalid account id")
         account_id = existing_id
     account_dir = _qwen_account_dir(session, account_id)
+    if (regenerated or dropped) and not backed_up:
+        _backup_unreadable(tokens_path)
+    if regenerated or dropped:
+        logger.warning(
+            "Qwen export: regenerated %d unsafe account id(s), dropped %d "
+            "non-object record(s) from tokens.json",
+            regenerated,
+            dropped,
+        )
     account_dir.mkdir(parents=True, exist_ok=True)
 
     written: list[Path] = []

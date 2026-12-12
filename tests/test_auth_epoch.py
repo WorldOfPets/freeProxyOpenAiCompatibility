@@ -9,6 +9,8 @@ from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import TokenStore
 from freeproxy.verification.browser import capture_provider
 
+from ._platform import make_dir_link_or_skip
+
 
 def test_upsert_assigns_and_rotates_auth_epoch(tmp_path):
     store = TokenStore(tmp_path / "tokens.json")
@@ -75,17 +77,15 @@ async def test_capture_provider_preserves_epoch_for_verification(tmp_path):
     assert store.provider("glm")["auth_epoch"] != epoch
 
 
-async def test_capture_provider_keeps_login_when_qwen_export_is_unsafe(tmp_path):
+@pytest.mark.parametrize("kind", ("symlink", "junction"))
+async def test_capture_provider_keeps_login_when_qwen_export_is_unsafe(tmp_path, kind, caplog):
     store = TokenStore(tmp_path / "tokens.json")
     qwen_repo = tmp_path / "FreeQwenApi"
     session = qwen_repo / "session"
     session.mkdir(parents=True)
     outside = tmp_path / "outside-accounts"
     outside.mkdir()
-    try:
-        (session / "accounts").symlink_to(outside, target_is_directory=True)
-    except (NotImplementedError, OSError) as exc:
-        pytest.skip(f"symlinks are unavailable: {exc}")
+    make_dir_link_or_skip(session / "accounts", outside, kind)
 
     paths = AuthPaths(
         store=store.path,
@@ -99,13 +99,14 @@ async def test_capture_provider_keeps_login_when_qwen_export_is_unsafe(tmp_path)
             "cookies": [{"name": "qwen-cookie", "value": "yes"}],
         }
 
-    outcome = await capture_provider(
-        "qwen",
-        paths,
-        store=store,
-        export_files=True,
-        capture_func=fake_capture,
-    )
+    with caplog.at_level("WARNING", logger="freeproxy.verification.browser"):
+        outcome = await capture_provider(
+            "qwen",
+            paths,
+            store=store,
+            export_files=True,
+            capture_func=fake_capture,
+        )
 
     # The store write is the successful login; an unsafe legacy export path
     # must not turn it into an exception.
@@ -114,6 +115,8 @@ async def test_capture_provider_keeps_login_when_qwen_export_is_unsafe(tmp_path)
     assert list(outside.iterdir()) == []
     assert not (outside / "token.txt").exists()
     assert not (outside / "cookies.json").exists()
+    assert any("legacy qwen export skipped" in message for message in caplog.messages)
+    assert "new-token" not in caplog.text
 
 
 def test_auth_epoch_is_per_provider(tmp_path):

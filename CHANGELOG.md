@@ -30,8 +30,9 @@ The release process is described in [docs/release.md](docs/release.md).
 ### Security
 
 - `freeproxy-auth export` now validates Qwen account IDs from the untrusted
-  `FreeQwenApi/session/tokens.json`, drops unsafe entries, and refuses to write
-  Qwen account credentials (`token.txt`/`cookies.json`) outside
+  `FreeQwenApi/session/tokens.json`, regenerates unsafe IDs while preserving
+  their records, drops non-object records with a `tokens.json.bak-*` backup, and
+  refuses to write Qwen account credentials (`token.txt`/`cookies.json`) outside
   `session/accounts` (including through symlinks or junctions).
 
 ## [0.1.0] - 2026-12-11

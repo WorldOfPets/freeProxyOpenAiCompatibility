@@ -4,18 +4,18 @@ import argparse
 import base64
 import json
 import os
-import re
 from pathlib import Path
 
 import pytest
 
 from freeproxy.auth import cli as auth_cli
 from freeproxy.auth.egress_notice import auth_direct_notice
-from freeproxy.auth.exporters import export_all, export_provider
+from freeproxy.auth.exporters import _account_id, export_all, export_provider
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import AuthStoreError, TokenStore, decode_jwt_expiry
 from freeproxy.config import ProxyConfig
 
+from ._platform import make_dir_link_or_skip
 from .conftest import gateway, make_config, make_provider, make_settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,9 +39,6 @@ def _paths(tmp_path: Path) -> AuthPaths:
     )
 
 
-_QWEN_ACCOUNT_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
-
-
 def _write_qwen_tokens(paths: AuthPaths, records: list[object]) -> Path:
     session = paths.qwen_repo / "session"
     session.mkdir(parents=True, exist_ok=True)
@@ -54,15 +51,14 @@ def _assert_qwen_records_safe(paths: AuthPaths) -> list[dict]:
     session = paths.qwen_repo / "session"
     accounts = session / "accounts"
     for entry in accounts.iterdir():
-        assert _QWEN_ACCOUNT_ID_RE.fullmatch(entry.name), entry.name
+        assert _account_id(entry.name) == entry.name, entry.name
     tokens = json.loads((session / "tokens.json").read_text(encoding="utf-8"))
     assert isinstance(tokens, list)
     for record in tokens:
         assert isinstance(record, dict)
         record_id = record.get("id")
         assert isinstance(record_id, str)
-        assert record_id not in {".", ".."}
-        assert _QWEN_ACCOUNT_ID_RE.fullmatch(record_id), record_id
+        assert _account_id(record_id) == record_id, record_id
     return tokens
 
 
@@ -957,7 +953,7 @@ def test_export_qwen_backup_preserves_source_symlink(tmp_path, monkeypatch):
     assert isinstance(json.loads(tokens_path.read_text(encoding="utf-8")), list)
 
 
-def test_export_qwen_drops_traversal_account_id(tmp_path):
+def test_export_qwen_regenerates_traversal_account_id(tmp_path, caplog):
     # The extra nesting makes four ``..`` components land inside this test's
     # tmp_path instead of a shared pytest temp parent.
     paths = AuthPaths(
@@ -968,6 +964,7 @@ def test_export_qwen_drops_traversal_account_id(tmp_path):
         glm_repo=tmp_path / "GLM-Free-API",
     )
     token = "qwen-secret-token"
+    session = paths.qwen_repo / "session"
     _write_qwen_tokens(
         paths,
         [{"id": "../../../../escape", "token": token, "resetAt": None}],
@@ -978,7 +975,8 @@ def test_export_qwen_drops_traversal_account_id(tmp_path):
         {"token": token, "cookies": [{"name": "qwen-cookie", "value": "yes"}]},
     )
 
-    files = export_provider(store, paths, "qwen")
+    with caplog.at_level("WARNING", logger="freeproxy.auth.exporters"):
+        files = export_provider(store, paths, "qwen")
 
     assert files
     escaped_root = tmp_path / "escape"
@@ -986,22 +984,29 @@ def test_export_qwen_drops_traversal_account_id(tmp_path):
     assert not (escaped_root / "token.txt").exists()
     assert not (escaped_root / "cookies.json").exists()
     records = _assert_qwen_records_safe(paths)
-    assert all(record["id"] != "../../../../escape" for record in records)
-    assert any(record["token"] == token for record in records)
+    assert len(records) == 1
+    record = records[0]
+    assert record["id"] != "../../../../escape"
+    assert record["id"].startswith("acc_")
+    assert record["token"] == token
+    assert record["resetAt"] is None
+    assert "label" not in record
+    assert any("regenerated 1" in message for message in caplog.messages)
+    assert token not in caplog.text
 
-    accounts = paths.qwen_repo / "session" / "accounts"
-    account_dirs = sorted(accounts.iterdir())
-    assert len(account_dirs) == 1
-    assert account_dirs[0].name.startswith("acc_")
+    assert len(list(session.glob("tokens.json.bak-*"))) == 1
+    account_dirs = sorted((session / "accounts").iterdir())
+    assert [entry.name for entry in account_dirs] == [record["id"]]
     assert (account_dirs[0] / "token.txt").read_text(encoding="utf-8") == token
     assert json.loads((account_dirs[0] / "cookies.json").read_text(encoding="utf-8")) == [
         {"name": "qwen-cookie", "value": "yes"}
     ]
 
 
-def test_export_qwen_drops_absolute_account_id(tmp_path):
+def test_export_qwen_regenerates_absolute_account_id(tmp_path):
     paths = _paths(tmp_path)
     token = "qwen-secret-token"
+    session = paths.qwen_repo / "session"
     absolute_id = str(tmp_path / "absolute-escape")
     _write_qwen_tokens(paths, [{"id": absolute_id, "token": token, "resetAt": None}])
     store = TokenStore(paths.store)
@@ -1012,8 +1017,11 @@ def test_export_qwen_drops_absolute_account_id(tmp_path):
     assert files
     assert not (tmp_path / "absolute-escape").exists()
     records = _assert_qwen_records_safe(paths)
-    assert all(record["id"] != absolute_id for record in records)
-    assert any(record["token"] == token for record in records)
+    assert len(records) == 1
+    assert records[0]["id"] != absolute_id
+    assert records[0]["id"].startswith("acc_")
+    assert records[0]["token"] == token
+    assert len(list(session.glob("tokens.json.bak-*"))) == 1
 
 
 @pytest.mark.parametrize(
@@ -1022,6 +1030,8 @@ def test_export_qwen_drops_absolute_account_id(tmp_path):
         "..",
         ".",
         "",
+        "...",
+        "acc.",
         "acc/child",
         "acc\\child",
         "C:acc",
@@ -1029,6 +1039,16 @@ def test_export_qwen_drops_absolute_account_id(tmp_path):
         "acc child",
         "аккаунт",
         "a" * 65,
+        "CON",
+        "con.txt",
+        "PRN",
+        "AUX",
+        "NUL",
+        "NUL.txt",
+        "COM1",
+        "COM9",
+        "LPT1",
+        "LPT9",
         123,
         1.5,
         True,
@@ -1037,7 +1057,7 @@ def test_export_qwen_drops_absolute_account_id(tmp_path):
         {"id": "acc_safe"},
     ],
 )
-def test_export_qwen_drops_invalid_account_ids(tmp_path, bad_id):
+def test_export_qwen_regenerates_invalid_account_ids(tmp_path, bad_id):
     paths = _paths(tmp_path)
     token = "qwen-secret-token"
     _write_qwen_tokens(
@@ -1054,12 +1074,16 @@ def test_export_qwen_drops_invalid_account_ids(tmp_path, bad_id):
 
     assert files
     records = _assert_qwen_records_safe(paths)
-    assert any(record["id"] == "acc_keep" and record["token"] == "kept-token" for record in records)
+    assert len(records) == 2
+    kept = [record for record in records if record["token"] == "kept-token"]
+    assert len(kept) == 1
+    assert kept[0]["id"] == "acc_keep"
     current = [record for record in records if record["token"] == token]
     assert len(current) == 1
     assert current[0]["id"].startswith("acc_")
     if isinstance(bad_id, str):
-        assert bad_id not in {record["id"] for record in records}
+        assert current[0]["id"] != bad_id
+    assert current[0]["resetAt"] is None
 
     session = paths.qwen_repo / "session"
     accounts = session / "accounts"
@@ -1067,9 +1091,100 @@ def test_export_qwen_drops_invalid_account_ids(tmp_path, bad_id):
     # ``..`` used to make the account directory resolve back to the session.
     assert not (session / "token.txt").exists()
     assert not (session / "cookies.json").exists()
+    assert len(list(session.glob("tokens.json.bak-*"))) == 1
 
 
-def test_export_qwen_refuses_symlinked_account_dir(tmp_path):
+def test_export_qwen_preserves_regenerated_foreign_token(tmp_path):
+    paths = _paths(tmp_path)
+    session = paths.qwen_repo / "session"
+    current_token = "current-token"
+    foreign_token = "foreign-token"
+    _write_qwen_tokens(
+        paths,
+        [
+            {"id": "../../escape", "token": foreign_token, "resetAt": 123, "label": "other"},
+            {"id": "acc_existing", "token": "existing-token"},
+        ],
+    )
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": current_token})
+
+    files = export_provider(store, paths, "qwen")
+
+    assert files
+    records = _assert_qwen_records_safe(paths)
+    assert len(records) == 3
+    foreign = [record for record in records if record["token"] == foreign_token]
+    assert len(foreign) == 1
+    assert foreign[0]["id"].startswith("acc_")
+    assert foreign[0]["id"] != "../../escape"
+    assert foreign[0]["resetAt"] == 123
+    assert foreign[0]["label"] == "other"
+    existing = [record for record in records if record["token"] == "existing-token"]
+    assert len(existing) == 1
+    assert existing[0]["id"] == "acc_existing"
+    current = [record for record in records if record["token"] == current_token]
+    assert len(current) == 1
+    assert current[0]["id"].startswith("acc_")
+    assert current[0]["id"] not in {foreign[0]["id"], "acc_existing"}
+
+    accounts = session / "accounts"
+    assert sorted(entry.name for entry in accounts.iterdir()) == [current[0]["id"]]
+    assert len(list(session.glob("tokens.json.bak-*"))) == 1
+
+
+def test_export_qwen_drops_non_object_records_with_backup(tmp_path, caplog):
+    paths = _paths(tmp_path)
+    session = paths.qwen_repo / "session"
+    token = "current-token"
+    original = ["not-a-record", 42, None, {"id": "acc_keep", "token": "kept-token"}]
+    _write_qwen_tokens(paths, original)
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": token})
+
+    with caplog.at_level("WARNING", logger="freeproxy.auth.exporters"):
+        files = export_provider(store, paths, "qwen")
+
+    assert files
+    records = _assert_qwen_records_safe(paths)
+    assert len(records) == 2
+    kept = [record for record in records if record["token"] == "kept-token"]
+    assert len(kept) == 1
+    assert kept[0]["id"] == "acc_keep"
+    current = [record for record in records if record["token"] == token]
+    assert len(current) == 1
+    assert current[0]["id"].startswith("acc_")
+    assert any("dropped 3" in message for message in caplog.messages)
+    assert token not in caplog.text
+
+    backups = list(session.glob("tokens.json.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == json.dumps(original)
+
+
+def test_export_qwen_keeps_64_char_account_id(tmp_path):
+    paths = _paths(tmp_path)
+    session = paths.qwen_repo / "session"
+    account_id = "a" * 64
+    token = "qwen-secret-token"
+    _write_qwen_tokens(paths, [{"id": account_id, "token": token, "resetAt": None}])
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": token})
+
+    files = export_provider(store, paths, "qwen")
+
+    assert files
+    records = _assert_qwen_records_safe(paths)
+    assert len(records) == 1
+    assert records[0]["id"] == account_id
+    assert records[0]["token"] == token
+    account_dir = session / "accounts" / account_id
+    assert (account_dir / "token.txt").read_text(encoding="utf-8") == token
+    assert not list(session.glob("tokens.json.bak-*"))
+
+
+@pytest.mark.parametrize("kind", ("symlink", "junction"))
+def test_export_qwen_refuses_symlinked_account_dir(tmp_path, kind):
     paths = _paths(tmp_path)
     token = "qwen-secret-token"
     session = paths.qwen_repo / "session"
@@ -1077,10 +1192,7 @@ def test_export_qwen_refuses_symlinked_account_dir(tmp_path):
     accounts.mkdir(parents=True)
     outside = tmp_path / "outside"
     outside.mkdir()
-    try:
-        (accounts / "acc_safe").symlink_to(outside, target_is_directory=True)
-    except (NotImplementedError, OSError) as exc:
-        pytest.skip(f"symlinks are unavailable: {exc}")
+    make_dir_link_or_skip(accounts / "acc_safe", outside, kind)
     tokens_path = _write_qwen_tokens(paths, [{"id": "acc_safe", "token": token}])
     original = tokens_path.read_text(encoding="utf-8")
     store = TokenStore(paths.store)
@@ -1096,17 +1208,15 @@ def test_export_qwen_refuses_symlinked_account_dir(tmp_path):
     assert tokens_path.read_text(encoding="utf-8") == original
 
 
-def test_export_qwen_refuses_symlinked_accounts_root(tmp_path):
+@pytest.mark.parametrize("kind", ("symlink", "junction"))
+def test_export_qwen_refuses_symlinked_accounts_root(tmp_path, kind):
     paths = _paths(tmp_path)
     token = "qwen-secret-token"
     session = paths.qwen_repo / "session"
     session.mkdir(parents=True)
     outside = tmp_path / "outside-accounts"
     outside.mkdir()
-    try:
-        (session / "accounts").symlink_to(outside, target_is_directory=True)
-    except (NotImplementedError, OSError) as exc:
-        pytest.skip(f"symlinks are unavailable: {exc}")
+    make_dir_link_or_skip(session / "accounts", outside, kind)
     _write_qwen_tokens(paths, [])
     store = TokenStore(paths.store)
     store.upsert("qwen", {"token": token})
@@ -1117,6 +1227,35 @@ def test_export_qwen_refuses_symlinked_accounts_root(tmp_path):
     assert token not in str(excinfo.value)
     assert list(outside.iterdir()) == []
     assert not (session / "auth_token.txt").exists()
+
+
+@pytest.mark.parametrize("kind", ("symlink", "junction"))
+def test_export_qwen_refuses_symlinked_session(tmp_path, kind):
+    paths = _paths(tmp_path)
+    token = "qwen-secret-token"
+    qwen_repo = paths.qwen_repo
+    qwen_repo.mkdir(parents=True)
+    outside = tmp_path / "outside-session"
+    outside.mkdir()
+    malformed = "{not-json"
+    tokens_path = outside / "tokens.json"
+    tokens_path.write_text(malformed, encoding="utf-8")
+    make_dir_link_or_skip(qwen_repo / "session", outside, kind)
+    store = TokenStore(paths.store)
+    store.upsert(
+        "qwen",
+        {"token": token, "cookies": [{"name": "qwen-cookie", "value": "yes"}]},
+    )
+
+    with pytest.raises(AuthStoreError, match="symlink or junction") as excinfo:
+        export_provider(store, paths, "qwen")
+
+    assert token not in str(excinfo.value)
+    for name in ("accounts", "token.txt", "cookies.json", "auth_token.txt"):
+        assert not (outside / name).exists()
+    assert not list(outside.glob("tokens.json.bak-*"))
+    assert tokens_path.read_text(encoding="utf-8") == malformed
+    assert [entry.name for entry in outside.iterdir()] == ["tokens.json"]
 
 
 def test_export_blank_repo_env_does_not_write_cwd(tmp_path, monkeypatch):
