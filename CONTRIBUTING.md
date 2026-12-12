@@ -30,6 +30,7 @@ Environment variables and `config/providers.json`:
 uv run ruff check .
 uv run ruff format --check .
 uv run python scripts/check_docs_links.py
+uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
 uv run pytest -q
 uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 ```
@@ -38,11 +39,38 @@ CI runs the same commands.
 
 ## Type checking
 
-`mypy` is the chosen type checker, but it is not enforced in CI yet. The
-current baseline and adoption plan are tracked in
-[#177](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/177);
-a separate Linux-only job will be added once the baseline is clean or frozen.
-New code should keep full type hints.
+`mypy` runs over `src/freeproxy` and is enforced by a separate Linux-only
+`Type check` job. The known errors are frozen in `mypy-baseline.txt`, a
+`mypy-baseline` ratchet: locally and in CI run
+
+```bash
+uv run mypy src/freeproxy --no-color-output \
+  | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
+```
+
+`filter` hides the errors and notes recorded in the committed
+`mypy-baseline.txt` and fails when new ones appear (`new:` count above zero).
+Do not add new type errors and keep full type hints in new code.
+
+When you fix an error, resync the baseline in the same PR so it drops the fixed
+entry:
+
+```bash
+uv run mypy src/freeproxy --no-color-output > /tmp/mypy.out || true
+uv run mypy-baseline sync --baseline-path mypy-baseline.txt < /tmp/mypy.out
+```
+
+`sync` rewrites the whole baseline from the current output, so run it only when
+mypy reports normal type errors (not a fatal startup failure) and review the
+diff: it should only remove the errors you actually fixed. `filter` also fails
+while the baseline contains a resolved error (`fixed:` count above zero): its
+exit code is the number of new plus fixed entries, capped at 100. A fatal mypy
+crash (exit code above 1, e.g. an unreadable file) is reported separately by the
+CI job. The default baseline format strips
+line numbers (`file.py:0`), so moving code does not force a resync; do not pass
+`--preserve-position`. A `mypy` or plugin upgrade can change the error set:
+resync the baseline in that dependency PR and note the new counts in the
+description.
 
 ## Ground rules
 

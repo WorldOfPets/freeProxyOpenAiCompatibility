@@ -23,6 +23,7 @@ Read first:
 uv sync
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
 uv run pytest -q
 uv run freeproxy
 uv run freeproxy-auth status
@@ -36,6 +37,10 @@ log or commit its contents. Do not run Playwright browser tests in the default
 unit suite (CI may not have a browser).
 
 Use `uv add` / `uv remove` for dependencies and commit the updated `uv.lock`.
+
+Type checking is a baseline ratchet: `mypy-baseline.txt` freezes the known
+errors, so do not add new ones, and resync the baseline (`mypy-baseline sync`)
+in the same PR when you fix an error. Details: `CONTRIBUTING.md`.
 
 ## Non-negotiable rules
 
@@ -120,6 +125,7 @@ OpenCode configuration.
 ## Definition of done
 
 - `uv run ruff check .` passes.
+- `uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt` passes (no new errors against the committed baseline).
 - `uv run pytest -q` passes.
 - New behavior is documented.
 - No secrets or real account data are added to the repo.
