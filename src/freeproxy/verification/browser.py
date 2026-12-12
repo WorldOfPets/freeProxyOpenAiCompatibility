@@ -13,7 +13,7 @@ from ..auth.capture import capture
 from ..auth.exporters import export_provider
 from ..auth.fslinks import ensure_private_dir
 from ..auth.paths import AuthPaths
-from ..auth.store import AuthStoreError, TokenStore, has_arena_cookies
+from ..auth.store import AuthStoreError, TokenStore, has_arena_cookies, sane_expiry
 from .instructions import instruction_for
 from .models import VerificationSession
 
@@ -118,14 +118,13 @@ def _outcome(
     token = str(data.get("token") or "")
     cookies = data.get("cookies")
     cookie_count = len(cookies) if isinstance(cookies, list) else 0
-    expires_at = data.get("expires_at")
     return CaptureOutcome(
         provider=provider,
         store_path=store.path,
         opened=opened,
         token_length=len(token),
         cookie_count=cookie_count,
-        expires_at=int(expires_at) if isinstance(expires_at, (int, float)) else None,
+        expires_at=sane_expiry(data.get("expires_at")),
         exported=tuple(exported or ()),
     )
 
@@ -178,8 +177,8 @@ def validate_refreshed_credentials(
             f"{provider} token is still missing; finish the login in the browser "
             "profile and retry complete.",
         )
-    expires_at = data.get("expires_at")
-    if isinstance(expires_at, (int, float)) and int(expires_at) <= int(time.time()):
+    expires_at = sane_expiry(data.get("expires_at"))
+    if expires_at is not None and expires_at <= int(time.time()):
         return (
             False,
             f"{provider} token is still expired; sign in again and retry complete.",

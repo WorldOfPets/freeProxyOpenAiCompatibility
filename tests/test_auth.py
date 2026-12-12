@@ -375,6 +375,19 @@ def test_jwt_expiry_decode():
     assert decode_jwt_expiry("opaque-token") is None
 
 
+@pytest.mark.parametrize(
+    "exp", [float("inf"), float("nan"), "not-a-number", True, 10**20, -(10**20)]
+)
+def test_jwt_expiry_decode_rejects_implausible_values(exp):
+    assert decode_jwt_expiry(_jwt({"exp": exp})) is None
+
+
+@pytest.mark.parametrize("exp", [-1, 0])
+def test_jwt_expiry_decode_keeps_negative_and_zero(exp):
+    """Master kept these verbatim; negation must not silently become "unknown"."""
+    assert decode_jwt_expiry(_jwt({"exp": exp})) == exp
+
+
 def test_token_store_status_redacts_tokens(tmp_path):
     paths = _paths(tmp_path)
     store = TokenStore(paths.store)
@@ -385,6 +398,110 @@ def test_token_store_status_redacts_tokens(tmp_path):
     assert status["expired"] is False
     assert token not in json.dumps(status)
     assert status["token_length"] == len(token)
+
+
+@pytest.mark.parametrize("exp", [float("inf"), float("nan")])
+def test_token_store_status_tolerates_non_finite_jwt_expiry(tmp_path, exp):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": _jwt({"exp": exp})})
+    status = store.status()["qwen"]
+    assert status["configured"] is True
+    assert status["expires_at"] is None
+    assert status["expired"] is False
+
+
+@pytest.mark.parametrize("expires_at", [1_700_000_000_000, 10**20])
+def test_token_store_status_tolerates_out_of_range_expires_at(tmp_path, expires_at):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    _write_expiry_store(store, expires_at)
+    status = store.status()["qwen"]
+    assert status["configured"] is True
+    assert status["expires_at"] is None
+    assert status["expired"] is False
+
+
+@pytest.mark.parametrize("expires_at, expired", [(-1, True), (0, False)])
+def test_token_store_status_keeps_negative_and_zero_expiry(tmp_path, expires_at, expired):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    _write_expiry_store(store, expires_at)
+    status = store.status()["qwen"]
+    assert status["expires_at"] == expires_at
+    assert status["expired"] is expired
+
+
+def _write_expiry_store(store: TokenStore, expires_at: int | float) -> None:
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    store.path.write_text(
+        json.dumps(
+            {"version": 1, "providers": {"qwen": {"token": "opaque", "expires_at": expires_at}}}
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("expires_at", [1_700_000_000_000, 10**20])
+def test_auth_status_prints_unknown_for_invalid_expiry(tmp_path, capsys, expires_at):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    _write_expiry_store(store, expires_at)
+
+    auth_cli._print_status(
+        store,
+        paths,
+        env={"FP_PROVIDERS_FILE": str(ROOT / "config" / "providers.json")},
+    )
+
+    output = capsys.readouterr().out
+    assert "expires=unknown" in output
+    assert "Traceback" not in output
+
+
+def test_auth_status_prints_unknown_for_zero_expiry(tmp_path, capsys):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    _write_expiry_store(store, 0)
+
+    auth_cli._print_status(
+        store,
+        paths,
+        env={"FP_PROVIDERS_FILE": str(ROOT / "config" / "providers.json")},
+    )
+
+    assert "expires=unknown" in capsys.readouterr().out
+
+
+def test_auth_status_formats_valid_expiry(tmp_path, capsys):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": _jwt({"exp": 2_000_000_000})})
+
+    auth_cli._print_status(
+        store,
+        paths,
+        env={"FP_PROVIDERS_FILE": str(ROOT / "config" / "providers.json")},
+    )
+
+    assert "expires=2033-05-18 03:33 UTC" in capsys.readouterr().out
+
+
+def test_auth_status_cli_survives_millisecond_expiry(
+    tmp_path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    _write_expiry_store(store, 1_700_000_000_000)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(SystemExit) as info:
+        auth_cli.main(["--store", str(paths.store), "status"])
+
+    assert info.value.code == 0
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out + captured.err
+    assert "expires=unknown" in captured.out
 
 
 def test_yandex_status_requires_api_key_and_folder_and_redacts_values(tmp_path):
@@ -534,6 +651,19 @@ def test_export_all_writes_native_files(tmp_path):
 
     env_file = paths.upstream_env_path.read_text(encoding="utf-8")
     assert "ZAI_TOKEN=" in env_file
+
+
+@pytest.mark.parametrize("expires_at", [float("inf"), float("nan")])
+def test_export_provider_tolerates_non_finite_expiry(tmp_path, expires_at):
+    """The export command must not crash on Infinity/NaN stored as ``expires_at``."""
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    _write_expiry_store(store, expires_at)
+
+    files = export_provider(store, paths, "qwen")
+
+    assert files
+    assert all(path.is_file() for path in files)
 
 
 @pytest.mark.asyncio
