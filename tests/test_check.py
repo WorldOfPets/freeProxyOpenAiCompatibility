@@ -521,6 +521,16 @@ def test_main_rejects_non_positive_timeout(value: str) -> None:
     assert excinfo.value.code == 2
 
 
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "1e400"])
+def test_main_rejects_non_finite_timeout(value: str, capsys: pytest.CaptureFixture[str]) -> None:
+    """Issue #187: `--timeout nan`/`inf`/`1e400` must be an argument error, not a probe."""
+    with pytest.raises(SystemExit) as excinfo:
+        check.main(["--base-url", BASE, "--api-key", KEY, f"--timeout={value}"])
+
+    assert excinfo.value.code == 2
+    assert "finite" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "value",
     ["127.0.0.1:8080", "http://user:pass@127.0.0.1:8080", "http://127.0.0.1:8080/v1"],
