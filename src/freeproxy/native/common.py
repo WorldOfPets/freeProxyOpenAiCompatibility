@@ -23,6 +23,23 @@ INLINE_ERROR_BODY_LIMIT = 64 * 1024
 INLINE_ERROR_MESSAGE_LIMIT = 500
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 MAX_SSE_LINE_BYTES = 1_000_000
+CHAT_REUSED_HEADER = "X-FreeProxy-Chat-Reused"
+
+
+def chat_reused_headers(completion: Any, chat_key: str | None) -> dict[str, str]:
+    """Return the sticky-chat reuse header for a native streaming response.
+
+    The header is only meaningful when the gateway asked for sticky chat and
+    sent an internal ``X-FreeProxy-Chat-Key``: without the key the header is
+    omitted so a client can distinguish "not requested" (absent) from
+    "requested but served with a full prompt" (``false``).
+    """
+    if chat_key is None:
+        return {}
+    plan = getattr(getattr(completion, "sticky", None), "plan", None)
+    reused = bool(plan is not None and getattr(plan, "reuse", False))
+    return {CHAT_REUSED_HEADER: "true" if reused else "false"}
+
 
 # Playwright surfaces proxy/tunnel failures as the Chromium network error name
 # embedded in the exception text.  A local Chrome/profile/WAF failure does not
@@ -276,6 +293,58 @@ def format_prompt(payload: dict[str, Any], *, max_chars: int = MAX_PROMPT_CHARS)
     if conversation:
         full += "\n\n" + "\n\n".join(conversation)
     full = full.strip()
+    if len(full) > max_chars:
+        head = full[:4_000]
+        tail = full[-(max_chars - 4_100) :]
+        full = head + "\n...[context compacted]...\n" + tail
+    return full
+
+
+def format_delta_prompt(
+    messages: list[dict[str, Any]],
+    start: int,
+    *,
+    max_chars: int = MAX_PROMPT_CHARS,
+) -> str:
+    """Format only the new turn of a continued chat, without system/tools.
+
+    ``start`` is the absolute index returned by ``ChatSessionRegistry.plan``.
+    The whole history is still scanned for assistant ``tool_calls`` so a tool
+    result in the delta can name the function it answers. System/developer
+    messages are skipped: their content is already part of the upstream chat
+    and re-sending it would inject a second system prompt.
+    """
+    conversation: list[str] = []
+    tool_names: dict[str, str] = {}
+    history = [message for message in messages if isinstance(message, dict)]
+    for message in history:
+        if message.get("role") == "assistant" and isinstance(message.get("tool_calls"), list):
+            for tool_call in message["tool_calls"]:
+                function = tool_call.get("function") if isinstance(tool_call, dict) else None
+                if isinstance(function, dict) and tool_call.get("id"):
+                    tool_names[str(tool_call["id"])] = str(function.get("name") or "")
+
+    start = max(0, min(int(start), len(history)))
+    for message in history[start:]:
+        role = message.get("role")
+        text = content_text(message.get("content"))
+        if role == "user":
+            if text:
+                conversation.append(f"User: {text}")
+        elif role == "assistant":
+            if text:
+                conversation.append(f"Assistant: {text}")
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tool_call in tool_calls:
+                    if isinstance(tool_call, dict):
+                        conversation.append(f"Assistant: {tool_call_text(tool_call)}")
+        elif role in {"tool", "function"}:
+            name = message.get("name") or tool_names.get(str(message.get("tool_call_id") or ""), "")
+            label = f"[Tool Result: {name}]" if name else "[Tool Result]"
+            conversation.append(f"{label}\n{text}")
+
+    full = "\n\n".join(conversation).strip()
     if len(full) > max_chars:
         head = full[:4_000]
         tail = full[-(max_chars - 4_100) :]

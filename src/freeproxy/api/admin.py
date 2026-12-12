@@ -263,7 +263,12 @@ async def admin_auth_export() -> dict[str, Any]:
 
 @router.post("/providers/{provider_id}/reset")
 async def reset_provider(request: Request, provider_id: str) -> dict[str, Any]:
-    return admin_ops.reset_provider(request.app.state, provider_id)
+    result = admin_ops.reset_provider(request.app.state, provider_id)
+    removed = await admin_ops.reset_provider_chat_sessions(request.app.state, provider_id)
+    if removed is not None:
+        result["reset"] = [*result.get("reset", []), "chat_sessions"]
+        result["chat_sessions_removed"] = removed
+    return result
 
 
 @router.post("/limits/reset")

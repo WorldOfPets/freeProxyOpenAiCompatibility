@@ -11,6 +11,7 @@ import httpx
 import pytest
 from asgi_lifespan import LifespanManager
 
+from freeproxy.chat_sessions import ChatSessionRegistry
 from freeproxy.config import ProviderConfig, ProxyConfig, Settings
 from freeproxy.main import create_app
 
@@ -62,6 +63,10 @@ def make_provider(
     discover_models: bool = True,
     rewrite_response_model: bool = False,
     extra_headers: dict[str, str] | None = None,
+    native: str | None = None,
+    chat_reuse: bool = False,
+    chat_path: str = "/chat/completions",
+    models_path: str = "/models",
 ) -> ProviderConfig:
     return ProviderConfig(
         id=provider_id,
@@ -92,6 +97,10 @@ def make_provider(
         discover_models=discover_models,
         rewrite_response_model=rewrite_response_model,
         extra_headers=extra_headers or {},
+        native=native,
+        chat_reuse=chat_reuse,
+        chat_path=chat_path,
+        models_path=models_path,
     )
 
 
@@ -245,6 +254,7 @@ async def gateway(
     native_http_transports: dict[str, httpx.AsyncBaseTransport] | None = None,
     native_transports: dict[str, Any] | None = None,
     yandex_env: dict[str, str] | None | object = _DEFAULT_YANDEX_ENV,
+    chat_sessions: ChatSessionRegistry | None = None,
 ) -> AsyncIterator[tuple[Any, httpx.AsyncClient]]:
     transport = httpx.MockTransport(handler)
     if yandex_env is _DEFAULT_YANDEX_ENV:
@@ -257,6 +267,7 @@ async def gateway(
         native_transports=native_transports,
         start_discovery=start_discovery,
         yandex_env=yandex_env,
+        chat_sessions=chat_sessions,
     )
     async with (
         LifespanManager(app),

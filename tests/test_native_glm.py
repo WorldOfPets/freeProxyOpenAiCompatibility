@@ -41,6 +41,9 @@ class FakeGlmCompletion:
             if content or reasoning:
                 yield content, reasoning
 
+    async def close_response(self) -> None:
+        return None
+
     async def aclose(self) -> None:
         self.closed = True
 
@@ -50,7 +53,7 @@ class FakeGlmTransport:
         self.lines = lines
         self.closed = False
 
-    async def open_completion(self, prompt, model, tools):
+    async def open_completion(self, prompt, model, tools, **kwargs):
         assert "User: hi" in prompt
         return FakeGlmCompletion(self.lines)
 
@@ -615,7 +618,7 @@ async def test_http_transport_aclose_without_captcha_is_safe(tmp_path):
 @pytest.mark.asyncio
 async def test_app_exposes_verification_signal_fields(tmp_path):
     class FailingTransport:
-        async def open_completion(self, prompt, model, tools):
+        async def open_completion(self, prompt, model, tools, **kwargs):
             raise NativeError(
                 503,
                 "captcha",

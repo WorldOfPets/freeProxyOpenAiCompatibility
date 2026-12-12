@@ -100,4 +100,5 @@ async def chat_completions(
         identity_id=_identity.id,
         limits=limits,
         request_id=request_id,
+        allow_chat_reuse=not _identity.anonymous,
     )

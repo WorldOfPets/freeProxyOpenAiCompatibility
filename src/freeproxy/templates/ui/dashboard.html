@@ -78,6 +78,19 @@
       <dt>Алиас по умолчанию</dt>
       <dd><code>{{ overview.default_alias }}</code></dd>
     </div>
+    <div>
+      <dt>Sticky chat</dt>
+      {% if overview.chat_sessions.enabled_providers %}
+      <dd>
+        <span class="nowrap"><span class="num">{{ overview.chat_sessions.entries|num }}</span> / {{ overview.chat_sessions.max_entries|num }}</span>
+        {% if overview.chat_sessions.active_leases %}
+        <span class="register__note nowrap">· {{ overview.chat_sessions.active_leases|num }} активн.</span>
+        {% endif %}
+      </dd>
+      {% else %}
+      <dd>выключен</dd>
+      {% endif %}
+    </div>
   </dl>
   <dl class="status-strip__limits">
     <div>

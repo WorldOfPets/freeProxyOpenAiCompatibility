@@ -12,6 +12,9 @@
     </p>
   </div>
   <div class="page-head__actions">
+    <button type="button" class="button button--secondary" data-test-chat-new data-requires-js>
+      {{ icon("refresh", 16) }}<span>Новый диалог</span>
+    </button>
     <a class="button button--secondary" href="/ui/models">{{ icon("layers", 16) }}<span>Модели</span></a>
   </div>
 </div>
@@ -30,7 +33,8 @@
     <div class="card__head">
       <div>
         <h2 class="card__title">Запрос</h2>
-        <p class="card__hint">Prompt и параметры не логируются.</p>
+        <p class="card__hint">История диалога хранится только в этой вкладке
+          (sessionStorage) и не логируется.</p>
       </div>
     </div>
 
@@ -49,6 +53,10 @@
         </optgroup>
       </select>
       <p class="field__hint">Алиас выбирает провайдера по цепочке fallback.</p>
+      <p class="field__hint">Sticky-продолжение гарантировано только у провайдеров с
+        <code>chat_reuse</code>. Для проверки DeepSeek выбирайте
+        <code>deepseek/deepseek-chat</code>, а не <code>auto</code>: алиас может уйти
+        на другого провайдера.</p>
     </div>
 
     <div class="field">
@@ -81,8 +89,9 @@
   <section class="card output-card" aria-labelledby="output-title">
     <div class="card__head output-card__head">
       <div>
-        <h2 class="card__title" id="output-title">Ответ</h2>
-        <p class="card__hint">Поток обновляется по мере поступления delta-событий.</p>
+        <h2 class="card__title" id="output-title">Диалог</h2>
+        <p class="card__hint">Реплики добавляются в историю, ответ модели обновляется по мере
+          поступления delta-событий.</p>
       </div>
       <span class="badge badge--plain" data-test-chat-status-badge role="status">ожидание</span>
     </div>
@@ -90,7 +99,10 @@
     <div class="stream-meta" data-test-chat-meta>
       <span class="badge badge--tag" data-chat-provider hidden></span>
       <span class="badge badge--tag" data-chat-model hidden></span>
+      <span class="badge badge--plain" data-test-chat-sticky data-chat-sticky>sticky: —</span>
       <span class="visually-hidden" data-chat-finish aria-hidden="true" hidden></span>
+      <span class="stream-meta__request" data-chat-conversation
+            data-test-chat-conversation hidden></span>
       <span class="stream-meta__request" data-chat-request hidden></span>
     </div>
 
@@ -112,11 +124,11 @@
     <div class="stream-wrap">
       <div class="stream-placeholder" data-chat-placeholder>
         <span class="stream-placeholder__icon">{{ icon("terminal", 20) }}</span>
-        <strong>Ответ появится здесь</strong>
-        <span>Выберите модель, введите промпт и отправьте запрос.</span>
+        <strong>Диалог начнётся здесь</strong>
+        <span>Выберите модель, введите сообщение и отправьте запрос.</span>
       </div>
-      <div class="stream" data-test-chat-output role="log" aria-live="polite"
-           aria-relevant="additions text" aria-label="Потоковый ответ модели"></div>
+      <div class="stream chat-transcript" data-test-chat-output role="log" aria-live="polite"
+           aria-relevant="additions text" aria-label="История диалога с моделью"></div>
     </div>
 
     <div class="callout callout--bad" data-test-chat-error role="alert" hidden>
@@ -135,10 +147,12 @@
 
     <div class="output-card__foot">
       <button type="button" class="button button--secondary button--sm" data-requires-js
-              data-copy-target="[data-test-chat-output]" data-copy-empty="Ответа пока нет">
-        {{ icon("copy", 15) }}<span>Скопировать ответ</span>
+              data-copy-target="[data-chat-last-answer]" data-copy-empty="Ответа пока нет">
+        {{ icon("copy", 15) }}<span>Скопировать последний ответ</span>
       </button>
-      <span class="field__hint">Провайдер и request_id приходят в событии <code>meta</code>.</span>
+      <span hidden data-chat-last-answer></span>
+      <span class="field__hint">Провайдер, request_id и sticky-статус приходят в событии
+        <code>meta</code>.</span>
     </div>
   </section>
 </div>

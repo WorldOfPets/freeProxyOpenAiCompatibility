@@ -209,6 +209,21 @@ def test_confirming_opens_browser_captures_and_completes(
     assert ("complete", "ver_1") in fake_admin.instances[0].calls
 
 
+def test_verification_capture_preserves_auth_epoch(fake_admin, fake_paths, monkeypatch):
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def capture(provider, paths, **kwargs):
+        calls.append((provider, kwargs))
+
+    monkeypatch.setattr(cli, "capture_provider", capture)
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+
+    assert run(["--session", "ver_1", "--yes"]) == 0
+    assert calls
+    assert calls[0][0] == "qwen"
+    assert calls[0][1]["rotate_auth_epoch"] is False
+
+
 def test_no_open_skips_browser_and_completes_with_yes(fake_admin, fake_capture, fake_paths):
     assert run(["--session", "ver_1", "--no-open", "--yes"]) == 0
     assert fake_capture == []

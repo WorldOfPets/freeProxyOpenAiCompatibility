@@ -10,7 +10,9 @@
 - вызывает `POST https://chat.z.ai/api/v2/chat/completions`;
 - разбирает edit-based SSE (`content`, `delta_content`, `edit_content`,
   `<details>` → reasoning);
-- удаляет одноразовый chat после ответа.
+- без `chat_reuse` удаляет одноразовый chat после ответа; при активном
+  sticky-turn успешный commit оставляет его для продолжения диалога
+  ([sticky-chat.md](sticky-chat.md)).
 
 ## Captcha и fail-closed
 

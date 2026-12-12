@@ -814,7 +814,10 @@ def test_yandex_health_url_normalizes_env_trailing_slash():
     assert yandex.health_check_url == "https://yandex.test/v1/models"
 
 
-@pytest.mark.parametrize("name", ["Authorization", "X-API-Key"])
+@pytest.mark.parametrize(
+    "name",
+    ["Authorization", "X-API-Key", "x-freeproxy-chat-key", "X-FreeProxy-Chat-Reused"],
+)
 def test_reserved_extra_headers_are_rejected(name):
     with pytest.raises(ValidationError, match="reserved"):
         ProviderConfig(

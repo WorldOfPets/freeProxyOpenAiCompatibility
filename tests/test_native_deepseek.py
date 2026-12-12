@@ -379,6 +379,30 @@ async def test_native_deepseek_nonstream(tmp_path, monkeypatch):
     assert seen[0].headers["authorization"] == "Bearer deepseek-web-token"
 
 
+@pytest.mark.parametrize(
+    ("status", "finish_reason"),
+    [
+        ("FINISHED", "stop"),
+        ("finished", "stop"),
+        ("COMPLETE", "stop"),
+        ("COMPLETED", "stop"),
+        ("INCOMPLETE", "length"),
+    ],
+)
+def test_deepseek_terminal_status_finishes(status, finish_reason):
+    parser = DeepSeekStreamParser()
+    parser.handle_line("data: " + json.dumps({"p": "response/status", "v": status}))
+    assert parser.saw_finish is True
+    assert parser.finalize() == finish_reason
+
+
+@pytest.mark.parametrize("status", ["GENERATING", "RUNNING", "THINKING", ""])
+def test_deepseek_nonterminal_status_is_not_a_finish(status):
+    parser = DeepSeekStreamParser()
+    parser.handle_line("data: " + json.dumps({"p": "response/status", "v": status}))
+    assert parser.saw_finish is False
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.asyncio
 async def test_native_deepseek_deletes_chat_session_once(tmp_path, monkeypatch, stream):

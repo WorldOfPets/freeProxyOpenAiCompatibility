@@ -252,6 +252,21 @@ class GatewayBusy(ProxyError):
         )
 
 
+class ChatBusy(ProxyError):
+    """Another request still holds the sticky upstream chat for this conversation."""
+
+    def __init__(self, provider: str, retry_after: int = 2) -> None:
+        super().__init__(
+            f"Conversation for provider '{provider}' is busy with another request; retry shortly",
+            status_code=429,
+            code="chat_busy",
+            error_type="rate_limit_error",
+            retry_after=retry_after,
+            provider=provider,
+            hint=RATE_LIMIT_HINT,
+        )
+
+
 class GatewayPaused(ProxyError):
     """The operator paused the gateway for new client API requests."""
 

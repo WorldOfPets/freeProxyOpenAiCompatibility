@@ -142,7 +142,7 @@ HTML-шаблоны используют Jinja autoescape; динамическ�
 | `/ui/models` | алиасы, fallback-цепочки, доступные модели |
 | `/ui/auth` | auth-статус, GigaChat credentials, экспорт auth-файлов |
 | `/ui/logs` | ring buffer логов с фильтрами и polling |
-| `/ui/playground` | тестовый чат через SSE |
+| `/ui/playground` | многоходовой тестовый чат через SSE |
 | `/ui/opencode` | генератор `opencode.jsonc` (без ключа) |
 
 Страницы dashboard/providers/models/auth/opencode рендерят начальные данные
@@ -187,6 +187,13 @@ UI вызывает `POST /ui/api/gateway-pause` с JSON `{"paused": true|false}
 `paused`. Пока запрос выполняется, switch disabled и показывает `aria-busy`;
 при ошибке он возвращается в прежнее положение и показывает inline-ошибку и
 toast.
+
+### Sticky chat
+
+Если хотя бы у одного native-провайдера включён `chat_reuse`, статус-строка
+dashboard показывает sticky-chat записи (`entries / max_entries`) и число
+активных lease'ов. Без `chat_reuse` выводится «выключен»; список записей,
+conversation key, upstream chat ID, salt и путь хранилища в UI не попадают.
 
 ## Оформление и темы
 
@@ -403,8 +410,14 @@ JSON API отвечает JSON; единственное исключение �
 `Content-Length` больше лимита или поток с превышением лимита/числа чанков
 даёт `413 payload_too_large`, таймаут чтения — `408 request_timeout`. `/v1/*`
 использует `FP_MAX_BODY_BYTES` и собственный `read_limited_body` и не
-затронут. 413/408 для `/ui/api` получает CSP и `no-store`; для `/admin` —
-CORS-заголовки, если `FP_CORS_ORIGINS` разрешает origin, без UI CSP.
+затронут. Исключение — `/ui/api/test-chat`: у него route-specific лимит
+тела 4 MiB (по-прежнему ограничен `FP_MAX_BODY_BYTES`). История из 256 000
+CJK/эмодзи-символов может занимать больше 512 КБ в UTF-8, и этот запас
+позволяет вернуть контрактный `422 messages_too_long` из роутера, а не
+ранний `413` от middleware. Тело больше 4 MiB для `/ui/api/test-chat`
+по-прежнему получает `413 payload_too_large`. 413/408 для `/ui/api` получает
+CSP и `no-store`; для `/admin` — CORS-заголовки, если `FP_CORS_ORIGINS`
+разрешает origin, без UI CSP.
 
 Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/v1`)
 отдают `Connection: close` для HTTP/1.x, чтобы uvicorn/httptools закрыл
@@ -423,7 +436,7 @@ Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/
 | `GET` | `/ui/api/logs` | `after`, `limit` (1..200), `level`, `provider` |
 | `POST` | `/ui/api/rate-limit` | `{"profile": "safe|balanced|max"}`; `202` при pending concurrency |
 | `POST` | `/ui/api/gateway-pause` | `{"paused": true\|false}`; ответ `{"paused": bool}`; пауза клиентов, не процесса |
-| `POST` | `/ui/api/test-chat` | SSE-тест чата |
+| `POST` | `/ui/api/test-chat` | SSE-тест многоходового чата |
 | `GET` | `/ui/api/opencode-config` | готовый `opencode.jsonc` |
 
 `providers` не отдают `health.detail`, `breaker.last_error`, upstream-ключи и
@@ -452,32 +465,65 @@ payload можно показывать оператору без дополни
 `--no-proxy-server`, а `freeproxy-auth login <provider> --cdp-url` подключается
 к внешнему Chrome.
 
-## SSE-тест чата
+## SSE-тест чата (Playground)
 
-`POST /ui/api/test-chat` принимает:
+Playground — многоходовой чат: он отправляет полную историю и стабильный
+`conversation_id`, поэтому модели доступен предыдущий контекст.
 
 ```json
-{"model": "auto", "prompt": "Привет", "max_tokens": 256}
+{
+  "model": "deepseek/deepseek-chat",
+  "messages": [
+    {"role": "user", "content": "Привет"},
+    {"role": "assistant", "content": "Здравствуйте!"},
+    {"role": "user", "content": "Продолжи"}
+  ],
+  "conversation_id": "ui-8f14e45f-ceea-4a7b-9a2d-1b2c3d4e5f60",
+  "max_tokens": 256
+}
 ```
 
 Правила:
 
 - `model` — alias или ID из `GET /v1/models`; иначе `400 invalid_model`;
-- `prompt` — непустой, не длиннее 32 000 символов;
+- `messages` — от 1 до 100 сообщений; последнее должно быть `user`.
+  `user` и `system` не могут быть пустыми, `assistant` может быть пустым.
+  Одно сообщение — до 32 000 символов, вся история — до 256 000;
+- `role` — `system`, `user` или `assistant`. Endpoint принимает `system` для
+  совместимости с OpenAI-контрактом, но UI отправляет только `user` и
+  `assistant`: системного промпта в Playground нет;
+- `prompt` — устаревший one-shot fallback: ровно одно из полей `prompt` или
+  `messages`. UI всегда отправляет `messages`;
+- `conversation_id` — 1–128 символов из `[A-Za-z0-9._:-]`. Сервер передаёт его
+  во внутренний `/v1/chat/completions` как `X-FreeProxy-Session`; gateway
+  выводит из него sticky-chat ключ и не отправляет заголовок upstream;
 - `max_tokens` — от 1 до `min(FP_MAX_OUTPUT_TOKENS, 1024)`; если поле не
   передано, используется `min(256, этот лимит)`. Явное превышение —
   `422 invalid_max_tokens` (без молчаливого clamp).
+
+Лимиты 256 000 символов и 100 сообщений — транспортные для UI и этого
+эндпоинта, а не окно контекста модели. 256 000 CJK/эмодзи-символов занимают
+до ~1 МБ в UTF-8, поэтому у маршрута отдельный лимит тела 4 MiB (см. JSON
+API); тела сверх него по-прежнему получают `413 payload_too_large`.
+Native-провайдеры формуют историю в
+prompt и могут его компактить (ориентир — около 80 000 символов), поэтому в
+очень длинных диалогах старые ходы могут не дойти до модели. Для длинного
+контекста начинайте новый диалог или сокращайте историю.
 
 Сервер сам вызывает `POST /v1/chat/completions` с `stream: true` через
 `StreamingASGITransport`, с первым клиентским ключом из `FP_API_KEYS`. Если
 ключей нет, но включён `FP_ALLOW_ANONYMOUS=true`, заголовок не отправляется.
 Admin key как клиентский ключ не используется и в браузер не попадает.
+Поэтому все операторы Playground используют один `client_id` (sha256 первого
+ключа), а значит делят sticky-namespace и клиентские лимиты (RPM, суточную
+квоту, concurrency) этого ключа. Для изоляции запустите отдельный инстанс
+gateway с отдельным `FP_API_KEYS`.
 
 Нормализованный SSE:
 
 ```text
 event: meta
-data: {"provider":"glm","model":"glm-4.7","request_id":"...","max_tokens":256}
+data: {"provider":"deepseek","model":"deepseek-chat","request_id":"...","max_tokens":256,"chat_reused":true}
 
 event: delta
 data: {"content":"..."}
@@ -495,12 +541,56 @@ event: error
 data: {"message":"Безопасный текст","code":"rate_limit_exceeded"}
 ```
 
-Ровно одно терминальное событие: `done` или `error`. Ошибка upstream
+В `meta` поле `chat_reused` описано так: `true` — сервер продолжил
+существующий upstream-чат, `false` — начал новый, `null` — провайдер не
+сообщил sticky-статус. Playground показывает это как «продолжение»,
+«новый чат» или «sticky: —»; короткий id диалога (последние 8 символов)
+виден рядом с `request_id`.
+
+Sticky-продолжение гарантировано только у провайдеров с `chat_reuse`. Для
+проверки DeepSeek выбирайте явный `deepseek/deepseek-chat`, а не `auto`:
+алиас может уйти на другого провайдера, и следующий запрос не продолжит
+тот же чат.
+
+История Playground, `conversation_id`, выбранная модель и `max_tokens`
+хранятся в `sessionStorage` вкладки под ключами с префиксом
+`freeproxy.playground.`. Эти ключи очищаются при успешном login, при logout
+(включая ответ `403` для уже истёкшей сессии) и при истечении сессии
+(`401 session_required`), в том числе для стримингового запроса Playground
+`/ui/api/test-chat`, но только в той вкладке, которая выполняет
+login/logout или получила `401`: соседние вкладки сохраняют свой
+`sessionStorage` и будут очищены собственной сессией. `sessionStorage`
+привязан к вкладке и не является tenant-границей: на общем профиле браузера
+для строгого разделения операторов используйте отдельный профиль или
+отдельный инстанс с отдельным `FP_API_KEYS` (см. выше). «Новый диалог»
+очищает transcript и генерирует новый `ui-<uuid>`; подтверждение
+спрашивается, если есть история и/или непустой черновик, а текст говорит,
+что именно будет очищено. Смена модели при непустой истории использует то же
+подтверждение и тоже начинает новый диалог. При ошибке, отмене или потоке
+без терминального события незавершённая реплика assistant удаляется,
+последняя реплика user возвращается в поле ввода, а набранный во время
+стрима черновик сохраняется после возвращённого вопроса через пустую строку
+(ничего не теряется). Если ход превысил транспортные лимиты, `saveState`
+не перезаписывает последнюю валидную историю: после reload останется
+предыдущий валидный диалог, а не пустой transcript. «Скопировать последний
+ответ» копирует только последнюю assistant-реплику, не весь transcript.
+
+Ровно одно терминальное событие: `done` или `error`. `done` отправляется
+только после EOF inner-gateway и завершения cleanup (sticky commit,
+`chat_session/delete`, `aclose()`); поэтому после upstream `[DONE]` стрим
+может оставаться открытым до конца cleanup. Это осознанно: рано закрытый
+поток отменил бы commit, success-метрики и cleanup. Ошибка upstream
 превращается в `error` с безопасным текстом; пустой поток — `error` с
-`upstream_stream_empty`; `httpx.ReadTimeout`/общий таймаут — `upstream_timeout`,
-сетевая ошибка — `upstream_unavailable`. Таймауты: connect 5 с, read 120 с,
-общий cap 180 с.
-Заголовки ответа: `text/event-stream`, `Cache-Control: no-store`,
+`upstream_stream_empty`; поток с контентом, но без `[DONE]`/`finish_reason` —
+`error` с `upstream_stream_incomplete`; `httpx.ReadTimeout`/общий таймаут —
+`upstream_timeout`, сетевая ошибка — `upstream_unavailable`. In-stream
+error-кадр не закрывает поток сразу: сервер дочитывает inner-ответ до EOF
+(чтобы завершились cleanup провайдера и метрики шлюза) и отдаёт ровно один
+`error` после этого. Таймаут/сетевая ошибка после уже принятого решения
+(полный ответ) не меняют исход: `done` остаётся `done`, а в лог пишется
+`status="completed"`, а не `failed`. Таймауты: connect 5 с, read 120 с,
+общий cap 180 с; cleanup при закрытии ограничен 10 с, после чего cleanup
+отменяется. Заголовки ответа: `text/event-stream`, `Cache-Control: no-store`,
 `X-Accel-Buffering: no`.
 
 Cleanup: `UITestChatResponse` в `finally` вызывает идемпотентный

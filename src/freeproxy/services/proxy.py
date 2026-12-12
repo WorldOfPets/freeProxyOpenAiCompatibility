@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
@@ -14,11 +15,13 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from ..chat_sessions import ChatSessionLease, ChatSessionRegistry, derive_conversation_key
 from ..config import ProviderConfig, Settings, is_safe_model_id
 from ..egress import host_matches_allowlist
 from ..errors import (
     MODEL_NOT_FOUND_HINT,
     PROVIDER_NOT_FOUND_HINT,
+    ChatBusy,
     EgressDestinationDenied,
     GatewayBusy,
     InvalidRequest,
@@ -180,12 +183,14 @@ class ProxyStreamingResponse(StreamingResponse):
         upstream: httpx.Response,
         slot: ProviderSlot,
         release_global: Callable[[], None],
+        release_chat: Callable[[], None] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(content, **kwargs)
         self._upstream = upstream
         self._slot = slot
         self._release_global = release_global
+        self._release_chat = release_chat
         self._cleaned = False
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -198,8 +203,21 @@ class ProxyStreamingResponse(StreamingResponse):
                 self._release_global()
                 try:
                     await self._upstream.aclose()
-                except Exception:  # noqa: BLE001 - cleanup must not mask the response
+                except (Exception, asyncio.CancelledError):
+                    # Cleanup must not mask the response outcome, but a
+                    # cancellation while closing the upstream must not skip
+                    # the conversation lease below.
                     stream_logger.debug("error closing upstream stream", exc_info=True)
+                finally:
+                    if self._release_chat is not None:
+                        try:
+                            # Release the conversation lease last: the upstream
+                            # turn is over only after its response is closed.
+                            # The release is synchronous and idempotent so a
+                            # cancelled cleanup still frees the lease.
+                            self._release_chat()
+                        except Exception:
+                            stream_logger.debug("error releasing chat lease", exc_info=True)
 
 
 def _error_code_from_body(raw: bytes) -> str | None:
@@ -654,12 +672,14 @@ class ProxyService:
         global_max_concurrency: int | None = None,
         verification: VerificationBroker | None = None,
         egress_pool: ProxyPool | None = None,
+        chat_sessions: ChatSessionRegistry | None = None,
     ) -> None:
         self.settings = settings
         self.router = router
         self.runtimes = runtimes
         self.metrics = metrics
         self.verification = verification
+        self.chat_sessions = chat_sessions
         # Used only to reject a denied chat destination before a provider slot
         # and its rate limits are consumed. The proxy transport remains the
         # authoritative enforcement point.
@@ -810,6 +830,9 @@ class ProxyService:
         identity_id: str,
         limits: ClientLimitResult,
         request_id: str,
+        # Defence in depth: callers must opt in explicitly. The HTTP routes pass
+        # ``not identity.anonymous`` so authenticated clients stay sticky.
+        allow_chat_reuse: bool = False,
     ) -> Response:
         return await self._forward(
             request,
@@ -819,6 +842,7 @@ class ProxyService:
             request_id=request_id,
             transform_response=None,
             transform_stream=None,
+            allow_chat_reuse=allow_chat_reuse,
         )
 
     async def forward_translated(
@@ -831,6 +855,7 @@ class ProxyService:
         request_id: str,
         transform_response: Callable[[dict[str, Any]], dict[str, Any]],
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]],
+        allow_chat_reuse: bool = False,
     ) -> Response:
         """Forward a chat payload and translate the upstream response.
 
@@ -846,6 +871,7 @@ class ProxyService:
             request_id=request_id,
             transform_response=transform_response,
             transform_stream=transform_stream,
+            allow_chat_reuse=allow_chat_reuse,
         )
 
     async def _forward(
@@ -858,6 +884,7 @@ class ProxyService:
         request_id: str,
         transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
+        allow_chat_reuse: bool = False,
     ) -> Response:
         self.metrics.gateway_requests += 1
         stream = bool(payload.get("stream", False))
@@ -889,10 +916,28 @@ class ProxyService:
                     code="unsupported_image_input",
                 )
         session_id = derive_session_id(identity_id, payload, request.headers, requested_model)
+        # Anonymous clients are identified by their peer address only, so
+        # several clients behind NAT/proxies share one identity; reusing an
+        # upstream chat across them would mix unrelated conversations.
+        sticky_targets = (
+            allow_chat_reuse
+            and self.chat_sessions is not None
+            and any(self.runtimes[target.provider_id].config.chat_reuse for target in targets)
+        )
+        # The core returns an empty key when the fallback first message is
+        # shorter than its minimum anchor length; an empty key means "stateless".
+        conversation_key = (
+            (derive_conversation_key(identity_id, payload, request.headers) or None)
+            if sticky_targets
+            else None
+        )
         request.state.rate_limit_profile = self.settings.rate_limit_profile.value
 
-        await self._acquire_global()
-        global_owned = True
+        # The global permit is acquired per alias target, only after the
+        # conversation lease: a duplicate request waiting for a busy chat must
+        # not occupy a gateway concurrency slot while it waits.
+        global_owned = False
+        attempts = 0
         failures: list[dict[str, Any]] = []
         retry_afters: list[int] = []
         had_rate_limit = False
@@ -918,6 +963,11 @@ class ProxyService:
                     # Internal correlation only; the ASGI app never exposes it
                     # to the upstream and client auth headers are not forwarded.
                     headers["X-FreeProxy-Request-ID"] = request_id
+                    if conversation_key is not None and runtime.config.chat_reuse:
+                        # Internal sticky-chat key for the native app. It is
+                        # derived from the client identity and never forwarded
+                        # to the upstream nor echoed to the client.
+                        headers["X-FreeProxy-Chat-Key"] = conversation_key
                 upstream_request = runtime.http.client.build_request(
                     "POST",
                     runtime.config.chat_url,
@@ -952,238 +1002,310 @@ class ProxyService:
                     )
                     continue
 
-                for attempt in range(runtime.config.max_retries + 1):
-                    slot: ProviderSlot | None = None
+                chat_lease: ChatSessionLease | None = None
+                if (
+                    self.chat_sessions is not None
+                    and conversation_key is not None
+                    and runtime.config.chat_reuse
+                ):
+                    # Serialise the whole target (every retry attempt and the
+                    # streaming turn) before consuming a provider slot: two
+                    # requests must never drive the same upstream chat
+                    # concurrently. A timeout is a conversation conflict, not
+                    # an upstream failure.
+                    lease_started = time.monotonic()
                     try:
-                        try:
-                            slot = await runtime.acquire()
-                        except RateLimitExceeded as exc:
-                            had_rate_limit = True
-                            failures.append(
-                                {
-                                    "provider": target.provider_id,
-                                    "status": exc.status_code,
-                                    "kind": exc.code,
-                                }
-                            )
-                            if exc.retry_after:
-                                retry_afters.append(exc.retry_after)
-                            break
-                        except (ProviderUnavailable, ProviderBusy) as exc:
-                            had_other_failure = True
-                            failures.append(
-                                {
-                                    "provider": target.provider_id,
-                                    "status": exc.status_code,
-                                    "kind": exc.code,
-                                }
-                            )
-                            if exc.retry_after:
-                                retry_afters.append(exc.retry_after)
-                            break
-
-                        self.metrics.record_attempt(target.provider_id, stream=stream)
-                        started = time.perf_counter()
-                        try:
-                            upstream = await runtime.http.client.send(upstream_request, stream=True)
-                        except EgressDestinationDenied as exc:
-                            # The pre-check above normally catches this; keep the
-                            # transport denial authoritative and treat it as a
-                            # policy result, never as a provider failure.
-                            had_policy_denial = True
-                            denied_provider = target.provider_id
-                            denied_host = denied_host or exc.host
-                            failures.append(
-                                {
-                                    "provider": target.provider_id,
-                                    "status": 403,
-                                    "kind": "egress_destination_denied",
-                                }
-                            )
-                            break
-                        except httpx.TimeoutException:
-                            had_other_failure = True
-                            runtime.record_failure(status_code=None, detail="timeout")
-                            self.metrics.record_error(target.provider_id)
-                            failures.append(
-                                {"provider": target.provider_id, "status": None, "kind": "timeout"}
-                            )
-                            if attempt < runtime.config.max_retries:
-                                await asyncio.sleep(0.5 * (attempt + 1))
-                                continue
-                            break
-                        except httpx.RequestError as exc:
-                            had_other_failure = True
-                            runtime.record_failure(
-                                status_code=None,
-                                detail=type(exc).__name__,
-                            )
-                            self.metrics.record_error(target.provider_id)
-                            failures.append(
-                                {
-                                    "provider": target.provider_id,
-                                    "status": None,
-                                    "kind": type(exc).__name__,
-                                }
-                            )
-                            if attempt < runtime.config.max_retries:
-                                await asyncio.sleep(0.5 * (attempt + 1))
-                                continue
-                            break
-
-                        failure: _InlineUpstreamFailure | None = None
-                        if upstream.status_code >= 300:
-                            failure = _InlineUpstreamFailure(
-                                upstream.status_code,
-                                await self._read_response(upstream),
-                            )
-                        else:
-                            try:
-                                response, transferred = await self._success_response(
-                                    upstream,
-                                    slot=slot,
-                                    runtime=runtime,
-                                    target=target,
-                                    started=started,
-                                    request_id=request_id,
-                                    limits=limits,
-                                    target_index=target_index,
-                                    stream=stream,
-                                    transform_response=transform_response,
-                                    transform_stream=transform_stream,
-                                )
-                            except _InlineUpstreamFailure as exc:
-                                failure = exc
-                            else:
-                                if transferred:
-                                    slot = None
-                                    global_owned = False
-                                runtime.clear_verification()
-                                return response
-
-                        assert failure is not None
-                        status_code = failure.status_code
-                        raw = failure.raw
-                        if (
-                            runtime.config.native is not None
-                            and status_code == 403
-                            and _error_code_from_body(raw) == "egress_destination_denied"
-                        ):
-                            # Native providers surface the transport allowlist
-                            # denial as a 403 JSON envelope. It is a policy
-                            # result, not an auth/WAF failure: no verification
-                            # session, breaker or metrics penalty.
-                            had_policy_denial = True
-                            denied_provider = target.provider_id
-                            failures.append(
-                                {
-                                    "provider": target.provider_id,
-                                    "status": 403,
-                                    "kind": "egress_destination_denied",
-                                }
-                            )
-                            break
-                        retry_after = ProviderHTTP.retry_after_seconds(upstream)
-                        signal = self._verification_signal(runtime, status_code, raw)
-                        if signal is not None:
-                            if slot is not None:
-                                slot.release()
-                                slot = None
-                            if global_owned:
-                                self._release_global()
-                                global_owned = False
-                            verification_retry_state: dict[str, Any] = {}
-                            response, slot, global_owned = await self._handle_verification(
-                                request=request,
-                                identity_id=identity_id,
-                                target=target,
-                                runtime=runtime,
-                                signal=signal,
-                                stream=stream,
-                                request_id=request_id,
-                                limits=limits,
-                                target_index=target_index,
-                                has_next_target=target_index + 1 < len(targets),
-                                status_code=status_code,
-                                retry_after=retry_after,
-                                transform_response=transform_response,
-                                transform_stream=transform_stream,
-                                upstream_request=upstream_request,
-                                failures=failures,
-                                retry_afters=retry_afters,
-                                retry_state=verification_retry_state,
-                            )
-                            if response is not None:
-                                return response
-                            if not global_owned:
-                                await self._acquire_global()
-                                global_owned = True
-                            if verification_retry_state.get("rate_limited"):
-                                had_rate_limit = True
-                            elif verification_retry_state.get("egress_denied"):
-                                had_policy_denial = True
-                                denied_provider = target.provider_id
-                                denied_host = (
-                                    verification_retry_state.get("egress_host") or denied_host
-                                )
-                            else:
-                                had_other_failure = True
-                            break
-                        runtime.record_failure(
-                            status_code=status_code,
-                            retry_after=retry_after,
-                            detail=failure.detail,
-                        )
-                        self.metrics.record_error(
+                        chat_lease = await self.chat_sessions.acquire(
                             target.provider_id,
-                            rate_limited=status_code == 429,
+                            conversation_key,
+                            timeout=self.settings.chat_lock_timeout_seconds,
                         )
-                        if status_code == 429:
-                            had_rate_limit = True
-                        else:
-                            had_other_failure = True
-                        if retry_after:
-                            retry_afters.append(retry_after)
+                    except TimeoutError:
+                        # Advertise only the wait that is actually left, not the
+                        # full lock timeout: a duplicate may have already spent
+                        # most of it waiting.
+                        elapsed = time.monotonic() - lease_started
+                        remaining = max(1.0, self.settings.chat_lock_timeout_seconds - elapsed)
+                        retry_after = min(math.ceil(remaining), 30)
+                        if target_index + 1 >= len(targets):
+                            raise ChatBusy(target.provider_id, retry_after=retry_after) from None
+                        # Another request owns this conversation: let the next
+                        # alias target serve the request. A busy conversation
+                        # is not a provider failure, so its health is untouched.
                         failures.append(
                             {
                                 "provider": target.provider_id,
-                                "status": status_code,
-                                "kind": "http",
+                                "status": 429,
+                                "kind": "chat_busy",
                             }
                         )
-                        if 400 <= status_code < 500 and status_code not in {
-                            401,
-                            403,
-                            408,
-                            429,
-                        }:
-                            if (
-                                status_code == 404
-                                and target_index + 1 < len(targets)
-                                and _error_code_from_body(raw) in _MODEL_MISMATCH_CODES
-                            ):
-                                # The alias listed a model this provider no
-                                # longer has; try the next target instead of
-                                # failing the whole request.
+                        retry_afters.append(retry_after)
+                        continue
+
+                try:
+                    await self._acquire_global()
+                    global_owned = True
+                    for attempt in range(runtime.config.max_retries + 1):
+                        slot: ProviderSlot | None = None
+                        try:
+                            try:
+                                slot = await runtime.acquire()
+                            except RateLimitExceeded as exc:
+                                had_rate_limit = True
+                                failures.append(
+                                    {
+                                        "provider": target.provider_id,
+                                        "status": exc.status_code,
+                                        "kind": exc.code,
+                                    }
+                                )
+                                if exc.retry_after:
+                                    retry_afters.append(exc.retry_after)
                                 break
-                            return self._client_error_response(
-                                status_code,
-                                raw,
-                                target,
-                                request_id,
-                                limits,
-                                target_index,
+                            except (ProviderUnavailable, ProviderBusy) as exc:
+                                had_other_failure = True
+                                failures.append(
+                                    {
+                                        "provider": target.provider_id,
+                                        "status": exc.status_code,
+                                        "kind": exc.code,
+                                    }
+                                )
+                                if exc.retry_after:
+                                    retry_afters.append(exc.retry_after)
+                                break
+
+                            attempts += 1
+                            self.metrics.record_attempt(target.provider_id, stream=stream)
+                            started = time.perf_counter()
+                            try:
+                                upstream = await runtime.http.client.send(
+                                    upstream_request, stream=True
+                                )
+                            except EgressDestinationDenied as exc:
+                                # The pre-check above normally catches this; keep the
+                                # transport denial authoritative and treat it as a
+                                # policy result, never as a provider failure.
+                                had_policy_denial = True
+                                denied_provider = target.provider_id
+                                denied_host = denied_host or exc.host
+                                failures.append(
+                                    {
+                                        "provider": target.provider_id,
+                                        "status": 403,
+                                        "kind": "egress_destination_denied",
+                                    }
+                                )
+                                break
+                            except httpx.TimeoutException:
+                                had_other_failure = True
+                                runtime.record_failure(status_code=None, detail="timeout")
+                                self.metrics.record_error(target.provider_id)
+                                failures.append(
+                                    {
+                                        "provider": target.provider_id,
+                                        "status": None,
+                                        "kind": "timeout",
+                                    }
+                                )
+                                if attempt < runtime.config.max_retries:
+                                    await asyncio.sleep(0.5 * (attempt + 1))
+                                    continue
+                                break
+                            except httpx.RequestError as exc:
+                                had_other_failure = True
+                                runtime.record_failure(
+                                    status_code=None,
+                                    detail=type(exc).__name__,
+                                )
+                                self.metrics.record_error(target.provider_id)
+                                failures.append(
+                                    {
+                                        "provider": target.provider_id,
+                                        "status": None,
+                                        "kind": type(exc).__name__,
+                                    }
+                                )
+                                if attempt < runtime.config.max_retries:
+                                    await asyncio.sleep(0.5 * (attempt + 1))
+                                    continue
+                                break
+
+                            failure: _InlineUpstreamFailure | None = None
+                            if upstream.status_code >= 300:
+                                failure = _InlineUpstreamFailure(
+                                    upstream.status_code,
+                                    await self._read_response(upstream),
+                                )
+                            else:
+                                try:
+                                    response, transferred = await self._success_response(
+                                        upstream,
+                                        slot=slot,
+                                        runtime=runtime,
+                                        target=target,
+                                        started=started,
+                                        request_id=request_id,
+                                        limits=limits,
+                                        target_index=target_index,
+                                        stream=stream,
+                                        transform_response=transform_response,
+                                        transform_stream=transform_stream,
+                                        chat_lease=chat_lease,
+                                    )
+                                except _InlineUpstreamFailure as exc:
+                                    failure = exc
+                                else:
+                                    if transferred:
+                                        slot = None
+                                        global_owned = False
+                                        # The streaming response now owns the lease
+                                        # and releases it when the upstream stream
+                                        # ends, including client disconnects.
+                                        chat_lease = None
+                                    runtime.clear_verification()
+                                    return response
+
+                            assert failure is not None
+                            status_code = failure.status_code
+                            raw = failure.raw
+                            if (
+                                runtime.config.native is not None
+                                and status_code == 403
+                                and _error_code_from_body(raw) == "egress_destination_denied"
+                            ):
+                                # Native providers surface the transport allowlist
+                                # denial as a 403 JSON envelope. It is a policy
+                                # result, not an auth/WAF failure: no verification
+                                # session, breaker or metrics penalty.
+                                had_policy_denial = True
+                                denied_provider = target.provider_id
+                                failures.append(
+                                    {
+                                        "provider": target.provider_id,
+                                        "status": 403,
+                                        "kind": "egress_destination_denied",
+                                    }
+                                )
+                                break
+                            retry_after = ProviderHTTP.retry_after_seconds(upstream)
+                            signal = self._verification_signal(runtime, status_code, raw)
+                            if signal is not None:
+                                if slot is not None:
+                                    slot.release()
+                                    slot = None
+                                if global_owned:
+                                    self._release_global()
+                                    global_owned = False
+                                verification_retry_state: dict[str, Any] = {}
+                                (
+                                    response,
+                                    slot,
+                                    global_owned,
+                                    chat_lease,
+                                ) = await self._handle_verification(
+                                    request=request,
+                                    identity_id=identity_id,
+                                    target=target,
+                                    runtime=runtime,
+                                    signal=signal,
+                                    stream=stream,
+                                    request_id=request_id,
+                                    limits=limits,
+                                    target_index=target_index,
+                                    has_next_target=target_index + 1 < len(targets),
+                                    status_code=status_code,
+                                    retry_after=retry_after,
+                                    transform_response=transform_response,
+                                    transform_stream=transform_stream,
+                                    upstream_request=upstream_request,
+                                    failures=failures,
+                                    retry_afters=retry_afters,
+                                    retry_state=verification_retry_state,
+                                    chat_lease=chat_lease,
+                                )
+                                attempts += int(verification_retry_state.get("attempts") or 0)
+                                if response is not None:
+                                    return response
+                                if verification_retry_state.get("rate_limited"):
+                                    had_rate_limit = True
+                                elif verification_retry_state.get("egress_denied"):
+                                    had_policy_denial = True
+                                    denied_provider = target.provider_id
+                                    denied_host = (
+                                        verification_retry_state.get("egress_host") or denied_host
+                                    )
+                                else:
+                                    had_other_failure = True
+                                break
+                            runtime.record_failure(
+                                status_code=status_code,
                                 retry_after=retry_after,
+                                detail=failure.detail,
                             )
-                        if status_code == 429:
+                            self.metrics.record_error(
+                                target.provider_id,
+                                rate_limited=status_code == 429,
+                            )
+                            if status_code == 429:
+                                had_rate_limit = True
+                            else:
+                                had_other_failure = True
+                            if retry_after:
+                                retry_afters.append(retry_after)
+                            failures.append(
+                                {
+                                    "provider": target.provider_id,
+                                    "status": status_code,
+                                    "kind": "http",
+                                }
+                            )
+                            if 400 <= status_code < 500 and status_code not in {
+                                401,
+                                403,
+                                408,
+                                429,
+                            }:
+                                if (
+                                    status_code == 404
+                                    and target_index + 1 < len(targets)
+                                    and _error_code_from_body(raw) in _MODEL_MISMATCH_CODES
+                                ):
+                                    # The alias listed a model this provider no
+                                    # longer has; try the next target instead of
+                                    # failing the whole request.
+                                    break
+                                return self._client_error_response(
+                                    status_code,
+                                    raw,
+                                    target,
+                                    request_id,
+                                    limits,
+                                    target_index,
+                                    retry_after=retry_after,
+                                )
+                            if status_code == 429:
+                                break
+                            if attempt < runtime.config.max_retries:
+                                await asyncio.sleep(0.5 * (attempt + 1))
+                                continue
                             break
-                        if attempt < runtime.config.max_retries:
-                            await asyncio.sleep(0.5 * (attempt + 1))
-                            continue
-                        break
-                    finally:
-                        if slot is not None:
-                            slot.release()
+                        finally:
+                            if slot is not None:
+                                slot.release()
+                finally:
+                    # The streaming response takes ownership of the lease on
+                    # success; every other exit (retry exhaustion, fallback,
+                    # final error, exception) releases it here. The release is
+                    # synchronous so cancellation cannot skip it, and the
+                    # global permit is returned before the next target waits
+                    # for its own conversation lease.
+                    if chat_lease is not None:
+                        chat_lease.release()
+                        chat_lease = None
+                    if global_owned:
+                        self._release_global()
+                        global_owned = False
 
             summary = ", ".join(
                 f"{item['provider']}={item.get('status') or item.get('kind')}"
@@ -1202,7 +1324,7 @@ class ProxyService:
                     f"All candidate providers are rate limited ({summary})",
                     retry_after=max(1, min(retry_afters or [5])),
                     scope="providers",
-                    headers={"X-FreeProxy-Attempts": str(len(failures))},
+                    headers={"X-FreeProxy-Attempts": str(attempts)},
                 )
             raise ProviderUnavailable(
                 f"No provider could serve the request ({summary or 'no attempts'})",
@@ -1299,7 +1421,8 @@ class ProxyService:
         failures: list[dict[str, Any]],
         retry_afters: list[int],
         retry_state: dict[str, Any],
-    ) -> tuple[Response | None, ProviderSlot | None, bool]:
+        chat_lease: ChatSessionLease | None,
+    ) -> tuple[Response | None, ProviderSlot | None, bool, ChatSessionLease | None]:
         """Cap parked requests per client, then wait for a human.
 
         A request parked in a HITL hold keeps its body and upstream request in
@@ -1325,7 +1448,7 @@ class ProxyService:
                     retry_state["rate_limited"] = True
                 if retry_after:
                     retry_afters.append(retry_after)
-                return None, None, False
+                return None, None, False, chat_lease
             raise self._verification_error_without_session(runtime.id, signal)
 
         parked = self._parked_by_client.get(identity_id, 0)
@@ -1359,6 +1482,7 @@ class ProxyService:
                 failures=failures,
                 retry_afters=retry_afters,
                 retry_state=retry_state,
+                chat_lease=chat_lease,
             )
         finally:
             if parks:
@@ -1382,11 +1506,14 @@ class ProxyService:
         failures: list[dict[str, Any]],
         retry_afters: list[int],
         retry_state: dict[str, Any],
-    ) -> tuple[Response | None, ProviderSlot | None, bool]:
+        chat_lease: ChatSessionLease | None,
+    ) -> tuple[Response | None, ProviderSlot | None, bool, ChatSessionLease | None]:
         """Pause for a human, then retry the same target once per attempt.
 
         The normal caller ``finally`` must not release them twice. A return of
-        ``(None, slot, global_owned)`` means "continue with the next alias".
+        ``(None, slot, global_owned, chat_lease)`` means "continue with the
+        next alias"; a ``chat_lease`` of ``None`` means a streaming response
+        now owns the conversation lease.
         """
         slot: ProviderSlot | None = None
         global_owned = False
@@ -1437,7 +1564,7 @@ class ProxyService:
                     self._reacquire_client_concurrency(request)
                     self.verification.note_fallback(session, request_id=request_id)
                     if has_next_target:
-                        return None, None, False
+                        return None, None, False, chat_lease
                     # The alias has no target left: surface the existing
                     # verification_required 503 with the session id instead of
                     # losing it in a generic "no attempts" provider_unavailable.
@@ -1469,6 +1596,7 @@ class ProxyService:
             # response) must return both to the pool; normal returns transfer
             # ownership to the caller/streaming response.
             try:
+                retry_state["attempts"] = int(retry_state.get("attempts") or 0) + 1
                 self.metrics.record_attempt(target.provider_id, stream=stream)
                 started = time.perf_counter()
                 try:
@@ -1491,7 +1619,7 @@ class ProxyService:
                     self._release_global()
                     global_owned = False
                     runtime.clear_verification()
-                    return None, None, False
+                    return None, None, False, chat_lease
                 except httpx.TimeoutException:
                     runtime.record_failure(status_code=None, detail="timeout")
                     self.metrics.record_error(target.provider_id)
@@ -1503,7 +1631,7 @@ class ProxyService:
                     self._release_global()
                     global_owned = False
                     runtime.clear_verification()
-                    return None, None, False
+                    return None, None, False, chat_lease
                 except httpx.RequestError as exc:
                     runtime.record_failure(status_code=None, detail=type(exc).__name__)
                     self.metrics.record_error(target.provider_id)
@@ -1519,7 +1647,7 @@ class ProxyService:
                     self._release_global()
                     global_owned = False
                     runtime.clear_verification()
-                    return None, None, False
+                    return None, None, False, chat_lease
 
                 failure: _InlineUpstreamFailure | None = None
                 if upstream.status_code >= 300:
@@ -1541,6 +1669,7 @@ class ProxyService:
                             stream=stream,
                             transform_response=transform_response,
                             transform_stream=transform_stream,
+                            chat_lease=chat_lease,
                         )
                     except _InlineUpstreamFailure as exc:
                         failure = exc
@@ -1548,8 +1677,9 @@ class ProxyService:
                         if transferred:
                             slot = None
                             global_owned = False
+                            chat_lease = None
                         runtime.clear_verification()
-                        return response, slot, global_owned
+                        return response, slot, global_owned, chat_lease
 
                 assert failure is not None
                 status_code = failure.status_code
@@ -1577,7 +1707,7 @@ class ProxyService:
                     if global_owned:
                         self._release_global()
                         global_owned = False
-                    return None, None, False
+                    return None, None, False, chat_lease
                 retry_after = ProviderHTTP.retry_after_seconds(upstream)
                 repeated = self._verification_signal(runtime, status_code, raw)
                 if repeated is not None:
@@ -1612,7 +1742,7 @@ class ProxyService:
                                 retry_state["rate_limited"] = True
                             if retry_after:
                                 retry_afters.append(retry_after)
-                            return None, None, False
+                            return None, None, False, chat_lease
                         raise self._verification_error_without_session(runtime.id, repeated)
                     session = await self.verification.request(
                         provider=runtime.id,
@@ -1666,9 +1796,10 @@ class ProxyService:
                         ),
                         slot,
                         global_owned,
+                        chat_lease,
                     )
                 runtime.clear_verification()
-                return None, slot, global_owned
+                return None, slot, global_owned, chat_lease
             except BaseException:
                 if slot is not None:
                     slot.release()
@@ -1693,6 +1824,7 @@ class ProxyService:
         stream: bool,
         transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
+        chat_lease: ChatSessionLease | None = None,
     ) -> tuple[Response, bool]:
         """Build a JSON/SSE response; the bool is True when slots transferred."""
         rewrite_model = (
@@ -1719,6 +1851,7 @@ class ProxyService:
             headers_out = self._response_headers(
                 target, request_id, limits, target_index, stream=True
             )
+            headers_out.update(self._native_chat_reused_headers(runtime, upstream, stream=True))
             if transform_stream is not None:
                 headers_out["Content-Type"] = "text/event-stream; charset=utf-8"
             generator = self._stream_body(
@@ -1746,6 +1879,7 @@ class ProxyService:
                     upstream=upstream,
                     slot=slot,
                     release_global=self._release_global,
+                    release_chat=chat_lease.release if chat_lease is not None else None,
                     status_code=upstream.status_code,
                     media_type=upstream.headers.get("content-type", "text/event-stream"),
                     headers=headers_out,
@@ -1807,9 +1941,12 @@ class ProxyService:
             JSONResponse(
                 content=response_payload,
                 status_code=upstream.status_code,
-                headers=self._response_headers(
-                    target, request_id, limits, target_index, stream=False
-                ),
+                headers={
+                    **self._response_headers(
+                        target, request_id, limits, target_index, stream=False
+                    ),
+                    **self._native_chat_reused_headers(runtime, upstream, stream=False),
+                },
             ),
             False,
         )
@@ -2051,6 +2188,29 @@ class ProxyService:
         else:
             headers["Cache-Control"] = "no-store"
         return headers
+
+    @staticmethod
+    def _native_chat_reused_headers(
+        runtime: ProviderRuntime,
+        upstream: httpx.Response,
+        *,
+        stream: bool,
+    ) -> dict[str, str]:
+        """Forward the native sticky-chat reuse flag, and nothing else.
+
+        The flag is streaming-only (the public contract in ``docs/api.md``):
+        JSON completions never carry it. Only a native target with
+        ``chat_reuse`` enabled may report reuse, and only the exact ``true`` /
+        ``false`` values are forwarded; arbitrary upstream headers stay
+        internal. The header belongs to the successful target, so fallback and
+        retry attempts that failed never contribute one.
+        """
+        if not stream or runtime.config.native is None or not runtime.config.chat_reuse:
+            return {}
+        value = upstream.headers.get("x-freeproxy-chat-reused")
+        if value in {"true", "false"}:
+            return {"X-FreeProxy-Chat-Reused": value}
+        return {}
 
     def _client_error_response(
         self,

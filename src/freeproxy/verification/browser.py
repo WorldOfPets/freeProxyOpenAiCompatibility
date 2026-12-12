@@ -52,13 +52,15 @@ async def capture_provider(
     store: TokenStore | None = None,
     export_files: bool = True,
     open_browser: bool = True,
+    rotate_auth_epoch: bool = True,
     capture_func: Callable[..., Awaitable[dict[str, Any]]] | None = None,
 ) -> CaptureOutcome:
     """Capture and persist one provider session.
 
     ``open_browser=False`` (used by ``--dry-run``/``--no-open``) reads the
     existing store without starting Playwright. The browser is only ever
-    opened for a real, user-confirmed login.
+    opened for a real, user-confirmed login. ``rotate_auth_epoch=False`` keeps
+    the current sticky-chat auth epoch: verification is not a new login.
     """
     if provider not in VERIFICATION_PROVIDERS:
         raise ValueError(f"provider '{provider}' has no browser profile")
@@ -76,7 +78,7 @@ async def capture_provider(
         confirm=confirm,
         cdp_url=cdp_url,
     )
-    await asyncio.to_thread(store.upsert, provider, data)
+    await asyncio.to_thread(store.upsert, provider, data, rotate_auth_epoch=rotate_auth_epoch)
 
     exported: list[str] = []
     if export_files:

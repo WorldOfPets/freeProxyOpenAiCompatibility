@@ -84,6 +84,16 @@ Use `uv add` / `uv remove` for dependencies and commit the updated `uv.lock`.
     disappear behind a successful alias. Native GLM fails closed with
     `503 captcha_failed` and `verification_action=none`; HITL cannot mint
     `captcha_verify_param`.
+13. **Sticky chat**: `chat_reuse` is opt-in and only for native
+    `deepseek`/`qwen`/`glm`. Hold the conversation lease for the whole target
+    (including retries and streaming) and release it on every path. Never reuse
+    a chat without the client's assistant echo (`reply_hash`), commit a
+    successful streaming turn before `[DONE]`, and mark the record dirty on
+    error/cancel/truncated `stream_incomplete` or failed commit. The internal
+    `X-FreeProxy-Chat-Key` header must never reach the upstream or client.
+    Only a real login rotates `auth_epoch`; `freeproxy-verify` keeps it.
+    Anonymous clients and short first messages without an explicit session
+    header stay stateless.
 
 ## Code style
 

@@ -151,6 +151,12 @@ GigaChat не использует token store и браузерный вход:
 `provider_unavailable`, `provider_busy`, `upstream_error`, ошибки upstream и
 Arena: [troubleshooting/http-errors.md](troubleshooting/http-errors.md).
 
+## Sticky chat
+
+`429 chat_busy`, «диалог не продолжается», shared API key/trust domain и
+`502 stream_incomplete`:
+[troubleshooting/sticky-chat.md](troubleshooting/sticky-chat.md).
+
 ## GigaChat
 
 Ошибки TLS/CA, `401` после обновления токена, `429`, `provider_not_configured`

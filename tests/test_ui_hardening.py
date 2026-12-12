@@ -966,6 +966,53 @@ async def test_control_body_limit_applies_to_ui_api() -> None:
         assert response.json()["error"]["code"] == "payload_too_large"
 
 
+def test_body_limit_route_override_for_test_chat() -> None:
+    settings = make_settings(max_body_bytes=8_000_000, control_max_body_bytes=512 * 1024)
+    middleware = BodyLimitMiddleware(
+        lambda scope, receive, send: None, settings_getter=lambda: settings
+    )
+
+    # 1 MiB clears the route-specific 4 MiB budget but not the 512 KiB control
+    # limit every other UI JSON route keeps.
+    one_mib = b"x" * (1024 * 1024)
+    sent, called = asyncio.run(
+        _run_body_limit(
+            middleware,
+            path="/ui/api/test-chat",
+            headers=[(b"content-length", b"1048576")],
+            messages=[{"type": "http.request", "body": one_mib, "more_body": False}],
+        )
+    )
+    assert _sent_status(sent) == 200
+    assert called == [one_mib]
+
+    sent, called = asyncio.run(
+        _run_body_limit(
+            middleware,
+            path="/ui/api/rate-limit",
+            headers=[(b"content-length", b"1048576")],
+            messages=[{"type": "http.request", "body": one_mib, "more_body": False}],
+        )
+    )
+    assert _sent_status(sent) == 413
+    assert _sent_json(sent)["error"]["code"] == "payload_too_large"
+    assert called == []
+
+    # The route override is itself capped at 4 MiB, so 5 MiB is rejected.
+    five_mib = b"x" * (5 * 1024 * 1024)
+    sent, called = asyncio.run(
+        _run_body_limit(
+            middleware,
+            path="/ui/api/test-chat",
+            headers=[(b"content-length", b"5242880")],
+            messages=[{"type": "http.request", "body": five_mib, "more_body": False}],
+        )
+    )
+    assert _sent_status(sent) == 413
+    assert _sent_json(sent)["error"]["code"] == "payload_too_large"
+    assert called == []
+
+
 def _form_scope(app: Any, headers: list[tuple[bytes, bytes]] | None = None) -> dict[str, Any]:
     return {
         "type": "http",

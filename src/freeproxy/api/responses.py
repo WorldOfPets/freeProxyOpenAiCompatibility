@@ -154,6 +154,7 @@ async def create_response(
         request_id=request_id,
         transform_response=lambda chat: _translate_json(chat, requested_model, custom_tools),
         transform_stream=_make_stream_translator(requested_model, custom_tools),
+        allow_chat_reuse=not _identity.anonymous,
     )
 
 

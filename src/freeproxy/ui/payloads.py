@@ -301,6 +301,24 @@ def _limit_summary(state: Any) -> dict[str, Any]:
     }
 
 
+async def _chat_sessions_summary(state: Any) -> dict[str, Any]:
+    """Counts only: upstream chat IDs, conversation keys and the store path stay private."""
+    enabled_providers = sorted(
+        runtime.config.id
+        for runtime in getattr(state, "runtimes", {}).values()
+        if bool(getattr(runtime.config, "chat_reuse", False))
+    )
+    registry = getattr(state, "chat_sessions", None)
+    stats = await registry.stats() if registry is not None else {}
+    return {
+        "enabled_providers": enabled_providers,
+        "entries": int(stats.get("entries") or 0),
+        "active_leases": int(stats.get("active_leases") or 0),
+        "max_entries": int(stats.get("max_entries") or 0),
+        "loaded": bool(stats.get("loaded", False)),
+    }
+
+
 async def overview_payload(state: Any) -> dict[str, Any]:
     settings = state.settings
     broker = getattr(state, "verification_broker", None)
@@ -339,6 +357,7 @@ async def overview_payload(state: Any) -> dict[str, Any]:
         },
         "auth": await auth_summary(state),
         "verifications": await broker.stats() if broker is not None else {},
+        "chat_sessions": await _chat_sessions_summary(state),
         "metrics": state.metrics.snapshot(),
     }
 

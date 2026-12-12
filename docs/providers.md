@@ -300,6 +300,13 @@ health/discovery передают собственный per-request тайма�
 Веб-адаптеры сами читают токены из `secrets/tokens.json`; GigaChat берёт
 OAuth-креденшелы из окружения (`GIGA_*`) и не использует token store.
 
+## Sticky chat (opt-in)
+
+`"chat_reuse": true` у native `deepseek`/`qwen`/`glm` закрепляет один upstream-чат
+за парой `(provider, conversation_key)`; по умолчанию выключено. Ключ диалога,
+assistant echo, lease/`chat_busy`, хранилище, probe и ограничения изоляции:
+[providers/sticky-chat.md](providers/sticky-chat.md).
+
 ## Добавить свой OpenAI-совместимый провайдер
 
 Можно добавить обычный HTTP-провайдер без `native`:

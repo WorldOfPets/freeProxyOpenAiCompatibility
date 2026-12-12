@@ -28,7 +28,7 @@
 | `FP_MODEL_DISCOVERY_TTL_SECONDS` | `300` | период обновления `/models` |
 | `FP_MODEL_DISCOVERY_TIMEOUT_SECONDS` | `5` | таймаут одного запроса обновления `/models` |
 | `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса `/v1` |
-| `FP_CONTROL_MAX_BODY_BYTES` | `524288` | максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`) |
+| `FP_CONTROL_MAX_BODY_BYTES` | `524288` | максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`); у `/ui/api/test-chat` route-specific лимит 4 MiB с тем же общим cap, остальные `/ui/api` и `/admin` — 512 KiB |
 | `FP_BODY_READ_TIMEOUT_SECONDS` | `30` | таймаут чтения тела |
 | `FP_MAX_UPSTREAM_BYTES` | `16000000` | максимум ответа upstream |
 | `FP_MAX_OUTPUT_TOKENS` | `8192` | максимум `max_tokens` |
@@ -49,6 +49,9 @@
 | `FP_PROXY_COOLDOWN_SECONDS` | `60` | пауза перед повторной проверкой нездорового endpoint |
 | `FP_PROXY_MAX_ATTEMPTS` | `2` | сколько endpoint'ов пробовать за запрос (только для replayable body) |
 | `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище захваченных токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
+| `FP_CHAT_SESSIONS_FILE` | рядом с token store | JSON-хранилище sticky-chat записей (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); `~` раскрывается в домашний каталог; пишется атомарно с `0600` под cross-process lock, файл больше 8 MiB игнорируется; store process-local — запускайте один worker (`uvicorn --workers > 1` не поддерживается), запись коалесцируется в фоне и flush'ится на shutdown; пустое значение означает путь по умолчанию, сам файл появляется только после первого commit; проверяется эффективный путь — явный или выведенный из `FP_AUTH_STORE_PATH` — и сравнение регистронезависимое: он не может совпадать с token store, `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json` или `FP_GLM_TOKENS_DB` |
+| `FP_CHAT_LOCK_TIMEOUT_SECONDS` | `60` | сколько ждать lease диалога `(provider, conversation_key)`; при занятом последнем target — `429 chat_busy` с `Retry-After` не больше 30 с, при следующем target busy уходит в fallback |
+| `FP_CHAT_SESSION_MAX_ENTRIES` | `256` | максимум sticky-chat записей; самые старые вытесняются, активные lease не трогаются, upstream-чаты при вытеснении не удаляются |
 | `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
 | `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
 | `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
@@ -229,3 +232,9 @@ in-process ASGI-транспорта фазы connect нет. `health_url` дл�
 Ключи в JSON можно не хранить: используйте `${ENV_VAR}` или
 `${ENV_VAR:-default}`. При отсутствии переменной без default старт завершится
 понятной ошибкой.
+
+Заголовки `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`,
+`x-freeproxy-request-id` и `x-freeproxy-chat-reused` зарезервированы шлюзом.
+Если раньше они были в `extra_headers` провайдера, удалите их: валидация
+конфига теперь отклоняет такого провайдера на старте с ошибкой `header '...'
+is reserved`.

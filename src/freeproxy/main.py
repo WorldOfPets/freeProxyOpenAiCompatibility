@@ -25,6 +25,7 @@ from .api import admin, chat, health, models, responses
 from .api.body_limit import BodyLimitMiddleware, connection_close_headers
 from .auth.paths import AuthPaths
 from .auth_throttle import AuthThrottle
+from .chat_sessions import ChatSessionRegistry
 from .cli_io import make_output_robust
 from .config import (
     ProviderConfig,
@@ -173,6 +174,7 @@ def create_app(
     start_discovery: bool = True,
     egress_pool: ProxyPool | None = None,
     yandex_env: Mapping[str, str] | None = None,
+    chat_sessions: ChatSessionRegistry | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     # Defense in depth: an already-constructed Settings may have been mutated
@@ -220,7 +222,24 @@ def create_app(
         native_closers: list[Any] = []
         discovery_task: asyncio.Task[None] | None = None
         verification: VerificationBroker | None = None
+        registry = chat_sessions or ChatSessionRegistry(
+            settings.chat_sessions_path,
+            max_entries=settings.chat_session_max_entries,
+            lock_timeout_seconds=settings.chat_lock_timeout_seconds,
+        )
         try:
+            # Loading never writes the store: an instance without any
+            # chat_reuse provider leaves no chat_sessions.json behind.
+            await registry.load()
+            if any(provider.chat_reuse for provider in proxy_config.providers):
+                # The JSON store and its salt are read once and rewritten by
+                # one process. Multiple workers would clobber each other's
+                # records (and the salt), so sticky chat only supports a
+                # single gateway worker.
+                logger.warning(
+                    "sticky chat store is process-local; run a single gateway worker "
+                    "(do not use uvicorn --workers > 1)"
+                )
             if pool is not None:
                 await pool.start()
             app.state.egress_pool = pool
@@ -314,6 +333,8 @@ def create_app(
                         native_app = create_deepseek_app(
                             settings.auth_store_path,
                             transport=chat_transport,
+                            chat_sessions=registry,
+                            provider_id=provider.id,
                         )
                     elif provider.native == "qwen":
                         native_app = create_qwen_app(
@@ -323,12 +344,16 @@ def create_app(
                             model_ttl_seconds=settings.model_discovery_ttl_seconds,
                             proxy_provider=browser_proxy_provider,
                             proxy_failure=browser_proxy_failure,
+                            chat_sessions=registry,
+                            provider_id=provider.id,
                         )
                     elif provider.native == "glm":
                         native_app = create_glm_app(
                             settings.auth_store_path,
                             transport=(native_transports or {}).get("glm"),
                             http_transport=chat_transport,
+                            chat_sessions=registry,
+                            provider_id=provider.id,
                         )
                     elif provider.native == "arena":
                         injected_arena_http = (native_http_transports or {}).get("arena")
@@ -465,6 +490,7 @@ def create_app(
                 global_max_concurrency=client_policy.global_max_concurrency,
                 verification=verification,
                 egress_pool=pool,
+                chat_sessions=registry,
             )
 
             app.state.settings = settings
@@ -475,6 +501,7 @@ def create_app(
             app.state.client_limiter = client_limiter
             app.state.client_policy = client_policy
             app.state.proxy = proxy
+            app.state.chat_sessions = registry
             app.state.verification_broker = verification
             app.state.auth_paths_loader = AuthPaths.from_env
             # Stable merged .env + process snapshot for UI/status source
@@ -518,6 +545,13 @@ def create_app(
             await client.aclose()
             if pool is not None:
                 await pool.aclose()
+            try:
+                await registry.aclose()
+            except Exception as exc:  # noqa: BLE001 - shutdown must not fail on persistence
+                logger.warning(
+                    "could not persist chat sessions on shutdown (%s)",
+                    type(exc).__name__,
+                )
             logger.info("gateway stopped")
 
     app = FastAPI(
@@ -580,6 +614,7 @@ def create_app(
                 "X-FreeProxy-Route",
                 "X-FreeProxy-Requested-Model",
                 "X-FreeProxy-Fallback",
+                "X-FreeProxy-Chat-Reused",
                 "X-FreeProxy-Upstream-Status",
                 "X-FreeProxy-Attempts",
                 "X-FreeProxy-Verification",

@@ -1516,7 +1516,20 @@ def test_service_configured_treats_unreadable_store_as_missing(tmp_path):
 
 async def test_service_chat_returns_content_without_tools(tmp_path):
     completion = ScriptedCompletion(
-        [{"choices": [{"index": 0, "delta": {"content": "answer", "reasoning_content": "why"}}]}]
+        [
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "content": "answer",
+                            "reasoning_content": "why",
+                            "status": "finished",
+                        },
+                    }
+                ]
+            }
+        ]
     )
     service = QwenService(tmp_path / "tokens.json", ScriptedTransport(completion))
 
