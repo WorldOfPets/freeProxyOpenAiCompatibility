@@ -694,6 +694,4 @@ access log при этом остаётся.
   поведение.
 - `FP_UI_ENABLED`/`FP_UI_ALLOW_INSECURE` не добавлены; есть только startup
   warning для non-loopback HTTP. Kill switch для UI — follow-up.
-- Pre-existing: stdout-форматтеры не редактируют секреты, а
-  `auth/exporters.py` строит путь из `account_id` — отдельный security
-  follow-up.
+- Pre-existing: stdout-форматтеры не редактируют секреты.
