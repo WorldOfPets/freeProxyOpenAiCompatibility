@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .fslinks import is_link_like
+from .fslinks import chmod_no_follow, is_link_like
 from .paths import AuthPaths
 from .store import AuthStoreError, TokenStore, sane_expiry, secure_write
 
@@ -129,6 +129,10 @@ def _backup_unreadable(path: Path) -> Path:
     backup = backup_file(path)
     if backup is None:
         raise FileNotFoundError(path)
+    # ``backup_file`` preserves the source mode (often 0644). The backup holds
+    # provider tokens, so tighten it without following a preserved symlink.
+    if not is_link_like(backup):
+        chmod_no_follow(backup, 0o600)
     return backup
 
 
@@ -197,7 +201,7 @@ def export_qwen(data: dict[str, Any], paths: AuthPaths) -> list[Path]:
                     existing.append(item)
             else:
                 malformed = True
-        except (OSError, UnicodeError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
             malformed = True
         if malformed:
             _backup_unreadable(tokens_path)

@@ -15,7 +15,7 @@ from freeproxy.auth.paths import AuthPaths
 from freeproxy.auth.store import AuthStoreError, TokenStore, decode_jwt_expiry
 from freeproxy.config import ProxyConfig
 
-from ._platform import make_dir_link_or_skip
+from ._platform import assert_mode, assert_private_mode, make_dir_link_or_skip
 from .conftest import gateway, make_config, make_provider, make_settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -898,6 +898,51 @@ def test_export_qwen_backs_up_malformed_tokens_file(tmp_path):
     assert len(backups) == 1
     assert backups[0].read_text(encoding="utf-8") == "{not-valid-json"
     assert isinstance(json.loads(tokens_path.read_text(encoding="utf-8")), list)
+
+
+def test_export_qwen_backup_is_private(tmp_path):
+    paths = _paths(tmp_path)
+    token = "qwen-secret-token"
+    tokens_path = _write_qwen_tokens(
+        paths,
+        [{"id": "../../escape", "token": token, "resetAt": None}],
+    )
+    os.chmod(tokens_path, 0o644)
+    assert_mode(tokens_path, 0o644)
+
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": token})
+    files = export_provider(store, paths, "qwen")
+
+    assert files
+    backups = list(tokens_path.parent.glob("tokens.json.bak-*"))
+    assert len(backups) == 1
+    assert_private_mode(backups[0])
+    assert_private_mode(tokens_path)
+
+
+def test_export_qwen_backs_up_recursive_tokens_file(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    tokens_path = _write_qwen_tokens(paths, [{"id": "acc_existing", "token": "old"}])
+    original = tokens_path.read_text(encoding="utf-8")
+    real_loads = json.loads
+
+    def loads_with_recursion_error(text, *args, **kwargs):
+        # The Qwen export file is a JSON array; the token store is an object.
+        if text.lstrip().startswith("["):
+            raise RecursionError("too deep")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr("freeproxy.auth.exporters.json.loads", loads_with_recursion_error)
+    store = TokenStore(paths.store)
+    store.upsert("qwen", {"token": "qwen-token"})
+
+    files = export_provider(store, paths, "qwen")
+
+    assert files
+    backups = list(tokens_path.parent.glob("tokens.json.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == original
 
 
 def test_export_qwen_backup_skips_dangling_bak_symlink(tmp_path, monkeypatch):
