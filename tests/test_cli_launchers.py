@@ -408,6 +408,64 @@ def test_run_upstreams_rejects_unknown_argument(
     assert exc_info.value.code == 2
 
 
+@pytest.mark.parametrize("returncode", [0, 1, 2])
+def test_run_upstreams_propagates_child_exit_code(
+    returncode: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, returncode)
+
+    monkeypatch.setattr(run_upstreams.subprocess, "run", fake_run)
+
+    with pytest.raises(SystemExit) as exc_info:
+        run_upstreams.main([])
+
+    assert exc_info.value.code == returncode
+    assert calls == [[sys.executable, "-m", "freeproxy"]]
+
+
+def test_run_upstreams_suppresses_keyboard_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _interrupt(*_: Any, **__: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_upstreams.subprocess, "run", _interrupt)
+
+    # Ctrl-C reaches the gateway too; the launcher must not fail on top of it.
+    run_upstreams.main([])
+
+
+def test_run_upstreams_script_propagates_configuration_failure(tmp_path: Path) -> None:
+    """A child that dies on bad config must not look like a successful start."""
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("FP_", "GIGA_", "YANDEX_"))
+    }
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(ROOT / "src"), env.get("PYTHONPATH", "")) if part
+    )
+    env["FP_API_KEYS"] = "test-key-0123456789abcdef"
+    env["FP_PORT"] = "abc"
+
+    completed = subprocess.run(
+        [sys.executable, os.fspath(ROOT / "scripts" / "run_upstreams.py")],
+        capture_output=True,
+        cwd=tmp_path,
+        env=env,
+        check=False,
+        timeout=120,
+    )
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 1
+    assert b"Configuration error" in output
+
+
 def test_run_upstreams_script_help_exits_zero() -> None:
     completed = subprocess.run(
         [sys.executable, os.fspath(ROOT / "scripts" / "run_upstreams.py"), "--help"],
