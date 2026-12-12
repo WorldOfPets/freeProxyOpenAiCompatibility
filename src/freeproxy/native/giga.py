@@ -16,6 +16,7 @@ import contextlib
 import json
 import logging
 import re
+import ssl
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -64,7 +65,7 @@ ClientFactory = Callable[..., httpx.AsyncClient]
 def build_http_client(
     *,
     transport: httpx.AsyncBaseTransport | None,
-    verify: bool | str,
+    verify: bool | ssl.SSLContext,
     timeout_seconds: float,
 ) -> httpx.AsyncClient:
     return httpx.AsyncClient(
@@ -85,27 +86,29 @@ def _redact(text: str, secrets: Sequence[str]) -> str:
 
 def _ca_bundle_problem(path: Path) -> str | None:
     """Return a safe error message when the configured CA bundle is unusable."""
+    if not path.is_file():
+        return f"GIGA_CA_BUNDLE not found: {path}"
     try:
-        if not path.is_file():
-            return f"GIGA_CA_BUNDLE not found: {path}"
         with path.open("rb") as handle:
             handle.read(1)
     except OSError:
-        return f"GIGA_CA_BUNDLE not found: {path}"
+        return f"GIGA_CA_BUNDLE is not readable: {path}"
     return None
 
 
 def resolve_giga_verify(
     verify_ssl: bool,
     ca_bundle: Path | None,
-) -> tuple[bool | str, str | None]:
+) -> tuple[bool | ssl.SSLContext, str | None]:
     """Resolve the httpx ``verify`` value and a safe configuration error.
 
-    The same value is used by the direct clients and by the egress proxy
-    transport: httpx ignores an AsyncClient's ``verify`` when a custom
+    Returns ``True``/``False`` or an ``ssl.SSLContext`` loaded from the CA
+    bundle. The same value is used by the direct clients and by the egress
+    proxy transport: httpx ignores an AsyncClient's ``verify`` when a custom
     transport is supplied, so the proxy transport must receive it explicitly.
-    A missing/unreadable bundle fails closed with ``verify=True`` instead of
-    handing an invalid path to httpx or silently disabling TLS verification.
+    A missing, unreadable or unloadable bundle fails closed with ``verify=True``
+    instead of handing an invalid file to httpx or silently disabling TLS
+    verification.
     """
     if not verify_ssl:
         logger.warning(
@@ -113,19 +116,31 @@ def resolve_giga_verify(
             "(GIGA_VERIFY_SSL=false); this is insecure"
         )
         return False, None
-    if ca_bundle is not None:
-        expanded = Path(ca_bundle).expanduser()
-        problem = _ca_bundle_problem(expanded)
-        if problem:
-            logger.warning(
-                "GigaChat CA bundle is missing or unreadable (%s); the "
-                "provider stays up but chat and token requests fail closed "
-                "until GIGA_CA_BUNDLE is fixed",
-                expanded,
-            )
-            return True, problem
-        return str(expanded), None
-    return True, None
+    if ca_bundle is None:
+        return True, None
+    expanded = Path(ca_bundle).expanduser()
+    problem = _ca_bundle_problem(expanded)
+    if problem:
+        logger.warning(
+            "GigaChat CA bundle is missing or unreadable (%s); the "
+            "provider stays up but chat and token requests fail closed "
+            "until GIGA_CA_BUNDLE is fixed",
+            expanded,
+        )
+        return True, problem
+    try:
+        context = ssl.create_default_context(cafile=str(expanded))
+    except (OSError, ssl.SSLError, ValueError):
+        # The file exists and is readable but is not a loadable PEM bundle
+        # (empty, truncated, wrong encoding). Never echo its content.
+        logger.warning(
+            "GigaChat CA bundle is not a loadable PEM bundle (%s); the "
+            "provider stays up but chat and token requests fail closed "
+            "until GIGA_CA_BUNDLE is fixed",
+            expanded,
+        )
+        return True, f"GIGA_CA_BUNDLE is not a loadable PEM bundle: {expanded}"
+    return context, None
 
 
 def _json_error_message(value: Any) -> str:

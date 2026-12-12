@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import ssl
 import sys
 import time
 from pathlib import Path
@@ -37,7 +38,13 @@ from freeproxy.providers.http import build_auth_headers
 
 
 def giga_status(settings: Settings) -> tuple[bool, str]:
-    """Return (healthy, detail) for the native GigaChat provider."""
+    """Return (healthy, detail) for the native GigaChat provider.
+
+    The native provider requires a CA bundle whenever TLS verification is on,
+    and an unusable bundle fails closed at runtime too, so an unset, missing
+    or unloadable ``GIGA_CA_BUNDLE`` is reported as unhealthy instead of a
+    false OK.
+    """
     has_key = bool(settings.giga_auth_key.get_secret_value().strip())
     has_pair = bool(
         settings.giga_client_id.get_secret_value().strip()
@@ -50,6 +57,14 @@ def giga_status(settings: Settings) -> tuple[bool, str]:
         if bundle is None or not Path(bundle).is_file():
             ok = False
             detail += "; GIGA_CA_BUNDLE unset or missing (TLS verification will fail)"
+        else:
+            try:
+                ssl.create_default_context(cafile=str(bundle))
+            except (OSError, ssl.SSLError, ValueError):
+                ok = False
+                detail += (
+                    "; GIGA_CA_BUNDLE is not a loadable PEM bundle (TLS verification will fail)"
+                )
     elif ok:
         detail += "; TLS verification disabled"
     return ok, detail

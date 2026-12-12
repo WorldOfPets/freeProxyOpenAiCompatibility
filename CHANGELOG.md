@@ -14,6 +14,11 @@ The release process is described in [docs/release.md](docs/release.md).
 
 - Provider metadata and release documentation now cover all supported providers
   and define the version, CHANGELOG and portable-snapshot process.
+- GigaChat and egress proxy TLS trust is now an `ssl.SSLContext` built from
+  `GIGA_CA_BUNDLE` (`ssl.create_default_context(cafile=...)`) instead of the
+  deprecated httpx `verify=<str>` path; a missing, unreadable or unloadable CA
+  bundle stays fail-closed with `verify=True`, and `scripts/check_upstreams.py`
+  reports `native giga` as `FAIL` for an unloadable PEM (#154).
 
 ### Fixed
 
