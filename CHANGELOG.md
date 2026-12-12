@@ -15,6 +15,12 @@ The release process is described in [docs/release.md](docs/release.md).
 - Provider metadata and release documentation now cover all supported providers
   and define the version, CHANGELOG and portable-snapshot process.
 
+### Fixed
+
+- `scripts/run_upstreams.py` now exits with the child `freeproxy` status code,
+  so a configuration error or a busy port is no longer reported as a successful
+  start.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
