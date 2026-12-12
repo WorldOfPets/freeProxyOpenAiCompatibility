@@ -640,6 +640,14 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(emit_json_error(str(exc), code=1)) from None
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
+    except httpx.InvalidURL as exc:
+        # FP_HOST/FP_PORT are raw env values here, so a host:port or a
+        # non-numeric port must not escape as a traceback.
+        message = f"invalid gateway URL: {exc}"
+        if args.json:
+            raise SystemExit(emit_json_error(message, code=1)) from None
+        print(f"ERROR: {message}", file=sys.stderr)
+        raise SystemExit(1) from None
     except httpx.HTTPError as exc:
         message = f"gateway is unavailable ({type(exc).__name__})"
         if args.json:

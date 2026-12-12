@@ -40,7 +40,7 @@ from .egress import (
     parse_proxy_urls,
 )
 from .errors import ConfigurationError
-from .ports import DEFAULT_PORT
+from .ports import DEFAULT_PORT, parse_port
 
 logger = logging.getLogger("freeproxy.config")
 
@@ -212,6 +212,38 @@ def is_loopback_host(value: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _is_ipv6_literal(value: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(value), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _validate_bind_host(host: str) -> None:
+    """Reject a bind host that carries a port or malformed IPv6 brackets.
+
+    ``ipaddress`` is used instead of a string heuristic so legitimate IPv6
+    literals such as ``::``, ``::1`` and ``2001:db8::1`` keep working, with or
+    without brackets. A colon in any other form is a host:port mistake, and a
+    bracket that does not wrap a complete IPv6 literal would fail later in
+    ``urlsplit``/uvicorn with a traceback. Wildcards (``*``, ``0.0.0.0``) and
+    ordinary hostnames contain neither, so they pass through unchanged.
+    """
+    if "[" in host or "]" in host:
+        inner = host[1:-1] if host.startswith("[") and host.endswith("]") else None
+        if inner is None or not _is_ipv6_literal(inner):
+            raise ValueError(
+                f"FP_HOST={host!r} is not a valid bind host; brackets are only "
+                "for IPv6 literals such as [::1]"
+            )
+        return
+    if ":" in host and not _is_ipv6_literal(host):
+        raise ValueError(
+            f"FP_HOST={host!r} is not a valid bind host; use a hostname or IP "
+            "literal without a port (IPv6 is ::1 or [::1])"
+        )
 
 
 class ProviderConfig(BaseModel):
@@ -883,15 +915,34 @@ class Settings(BaseSettings):
     @field_validator("port", mode="before")
     @classmethod
     def _blank_port_uses_default(cls, value: object) -> object:
-        """Treat a blank FP_PORT like an omitted one.
+        """Treat a blank FP_PORT like an omitted one and name FP_PORT errors.
 
         The launcher and docs define ``FP_PORT=`` as 8080. Without this,
         pydantic would reject the same .env/process value that
         ``freeproxy-up`` accepts, so dry-run and the real gateway disagree.
+        Pydantic's own integer parser reports the field name ``port`` and can
+        echo the raw input, so validate the range here with a message an
+        operator can act on.
         """
-        if isinstance(value, str) and not value.strip():
-            return DEFAULT_PORT
-        return value
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return DEFAULT_PORT
+            try:
+                return parse_port(text)
+            except ValueError as exc:
+                # parse_port guards int()'s digit limit and signs; re-raise with
+                # the FP_PORT name and the rejected value an operator can act on.
+                raise ValueError(
+                    f"FP_PORT={text!r} is not a valid port; use an integer from 1 to 65535"
+                ) from exc
+        if isinstance(value, int) and not isinstance(value, bool):
+            port = value
+        else:
+            return value
+        if not 1 <= port <= 65535:
+            raise ValueError(f"FP_PORT={value!r} is out of range; use an integer from 1 to 65535")
+        return port
 
     @field_validator("auth_store_path", mode="before")
     @classmethod
@@ -1029,6 +1080,7 @@ class Settings(BaseSettings):
                     "FP_HOST must not be empty or whitespace; use 127.0.0.1 for a "
                     "loopback-only instance"
                 )
+            _validate_bind_host(host)
             return host
         return value
 

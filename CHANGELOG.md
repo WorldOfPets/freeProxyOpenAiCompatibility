@@ -17,6 +17,9 @@ The release process is described in [docs/release.md](docs/release.md).
 
 ### Fixed
 
+- `freeproxy`, `freeproxy-check`, `freeproxy-verify` and `freeproxy-opencode`
+  now report invalid `FP_HOST`/`FP_PORT` values and missing providers files as
+  a short configuration error instead of a Python traceback (#194).
 - Non-stream 2xx responses with invalid JSON, a non-object payload or an
   oversized body now fall back to the next alias target instead of failing on
   the first provider (#193).
