@@ -21,6 +21,12 @@ logger = logging.getLogger("freeproxy.provider")
 # long; force=True is still available for explicit checks.
 _HEALTH_CACHE_SECONDS = 30.0
 
+# An upstream 429 must never disable a provider for longer than an hour. A huge
+# delta-seconds value or a far-future HTTP-date is a broken header, not a real
+# cooldown instruction. The clamp lives here, where the breaker cooldown is
+# computed, so client-facing Retry-After headers keep the parsed upstream value.
+MAX_RETRY_AFTER_SECONDS = 3600
+
 
 class _CircuitBreaker:
     def __init__(self) -> None:
@@ -69,7 +75,8 @@ class _CircuitBreaker:
             self.open_until = max(self.open_until, now + 60)
             return
         if status_code == 429:
-            self.open_until = max(self.open_until, now + (retry_after or 30))
+            cooldown = min(max(retry_after or 30, 1), MAX_RETRY_AFTER_SECONDS)
+            self.open_until = max(self.open_until, now + cooldown)
             return
         if status_code is None or (status_code is not None and status_code >= 500):
             self.failures += 1
