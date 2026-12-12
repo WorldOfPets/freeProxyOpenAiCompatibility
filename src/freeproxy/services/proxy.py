@@ -1188,7 +1188,7 @@ class ProxyService:
                                     }
                                 )
                                 break
-                            retry_after = ProviderHTTP.retry_after_seconds(upstream)
+                            upstream_retry_after = ProviderHTTP.retry_after_seconds(upstream)
                             signal = self._verification_signal(runtime, status_code, raw)
                             if signal is not None:
                                 if slot is not None:
@@ -1215,7 +1215,7 @@ class ProxyService:
                                     target_index=target_index,
                                     has_next_target=target_index + 1 < len(targets),
                                     status_code=status_code,
-                                    retry_after=retry_after,
+                                    retry_after=upstream_retry_after,
                                     transform_response=transform_response,
                                     transform_stream=transform_stream,
                                     upstream_request=upstream_request,
@@ -1240,7 +1240,7 @@ class ProxyService:
                                 break
                             runtime.record_failure(
                                 status_code=status_code,
-                                retry_after=retry_after,
+                                retry_after=upstream_retry_after,
                                 detail=failure.detail,
                             )
                             self.metrics.record_error(
@@ -1251,8 +1251,8 @@ class ProxyService:
                                 had_rate_limit = True
                             else:
                                 had_other_failure = True
-                            if retry_after:
-                                retry_afters.append(retry_after)
+                            if upstream_retry_after:
+                                retry_afters.append(upstream_retry_after)
                             failures.append(
                                 {
                                     "provider": target.provider_id,
@@ -1282,7 +1282,7 @@ class ProxyService:
                                     request_id,
                                     limits,
                                     target_index,
-                                    retry_after=retry_after,
+                                    retry_after=upstream_retry_after,
                                 )
                             if status_code == 429:
                                 break
