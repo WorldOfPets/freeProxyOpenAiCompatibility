@@ -492,13 +492,17 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "export":
-        if args.provider == "all":
-            result = export_all(store, paths)
-        else:
-            from .exporters import export_provider
+        try:
+            if args.provider == "all":
+                result = export_all(store, paths)
+            else:
+                from .exporters import export_provider
 
-            files = export_provider(store, paths, args.provider)
-            result = {args.provider: [str(path) for path in files]} if files else {}
+                files = export_provider(store, paths, args.provider)
+                result = {args.provider: [str(path) for path in files]} if files else {}
+        except (OSError, UnicodeError, AuthStoreError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         if not result:
             print("Nothing to export: run `freeproxy-auth login ...` first.")
             return 1
