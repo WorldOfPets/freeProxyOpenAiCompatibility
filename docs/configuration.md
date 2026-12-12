@@ -55,7 +55,7 @@
 | `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
 | `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
 | `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
-| `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа |
+| `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа в секундах, целое `> 0` |
 | `FP_AUTH_PASSPHRASE` | пусто | парольная фраза для `freeproxy-auth profile export/import` (окружение или `.env`); если не задана, CLI спросит скрыто. `clear --provider all` удаляет её из `.env`; лучше не держать фразу рядом с архивом |
 | `FP_VERIFICATION_MODE` | `hybrid` | `hybrid`, `async` или `off` для human-in-the-loop |
 | `FP_VERIFICATION_HOLD_SECONDS` | `90` | сколько держать запрос в `hybrid` (меньше TTL) |

@@ -1036,7 +1036,9 @@ class GlmService:
         chat_key: str | None = None,
     ) -> GlmCompletion:
         plan, model, auth, turn = await self._prepare_turn(payload, chat_key)
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        tools: list[dict[str, Any]] = (
+            payload["tools"] if isinstance(payload.get("tools"), list) else []
+        )
         return await self._open_turn(self._prompt(payload, plan), model, tools, plan, auth, turn)
 
     async def chat(
@@ -1046,7 +1048,9 @@ class GlmService:
         chat_key: str | None = None,
     ) -> dict[str, Any]:
         plan, model, auth, turn = await self._prepare_turn(payload, chat_key)
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        tools: list[dict[str, Any]] = (
+            payload["tools"] if isinstance(payload.get("tools"), list) else []
+        )
         prompt = self._prompt(payload, plan)
         completion = await self._open_turn(prompt, model, tools, plan, auth, turn)
         try:
@@ -1125,7 +1129,9 @@ class GlmService:
         turn = getattr(completion, "sticky", None)
         plan = turn.plan if turn is not None else ChatPlan(reuse=False)
         prompt = self._prompt(payload, plan)
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        tools: list[dict[str, Any]] = (
+            payload["tools"] if isinstance(payload.get("tools"), list) else []
+        )
         parser = completion.parser
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())

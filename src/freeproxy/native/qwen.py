@@ -528,6 +528,12 @@ class _StickyTurn:
 
 class QwenCompletion(Protocol):
     parser: QwenStreamParser
+    sticky: _StickyTurn | None
+    prompt: str
+    chat_id: str
+    delete_on_close: bool
+    turn_committed: bool
+    turn_dirty: bool
 
     def deltas(self) -> AsyncIterator[tuple[str, str]]: ...
 
@@ -2065,7 +2071,9 @@ class QwenService:
         chat_key: str | None = None,
     ) -> QwenCompletion:
         prompt, model, turn = await self._prepare_turn(payload, chat_key)
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        tools: list[dict[str, Any]] = (
+            payload["tools"] if isinstance(payload.get("tools"), list) else []
+        )
         return await self._open_completion(prompt, model, tools, turn)
 
     async def _read(
@@ -2075,7 +2083,9 @@ class QwenService:
         chat_key: str | None = None,
     ) -> tuple[str, QwenCompletion]:
         prompt, model, turn = await self._prepare_turn(payload, chat_key)
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        tools: list[dict[str, Any]] = (
+            payload["tools"] if isinstance(payload.get("tools"), list) else []
+        )
         completion = await self._open_completion(prompt, model, tools, turn)
         try:
             async for _content, _reasoning in completion.deltas():
@@ -2096,7 +2106,9 @@ class QwenService:
         model = self._model(payload)
         prompt, completion = await self._read(payload, chat_key=chat_key)
         parser = completion.parser
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        tools: list[dict[str, Any]] = (
+            payload["tools"] if isinstance(payload.get("tools"), list) else []
+        )
         try:
             if not (parser.saw_finish or getattr(parser, "saw_done", False)):
                 # Mirror the streaming path: a clean EOF after content but
@@ -2170,7 +2182,9 @@ class QwenService:
         prompt = getattr(completion, "prompt", "") or format_prompt(
             payload, max_chars=MAX_PROMPT_CHARS
         )
-        tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+        tools: list[dict[str, Any]] = (
+            payload["tools"] if isinstance(payload.get("tools"), list) else []
+        )
         parser = completion.parser
         response_id = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())

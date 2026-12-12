@@ -362,8 +362,9 @@ upstream'а; статический список из конфига испол�
 Alias'ы и маршрутизация при этом продолжают принимать настроенные ID.
 
 Посмотреть алиасы, провайдеров и тот же список моделей без запуска клиента:
-`uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`);
-подробнее — [README](../README.md#модели-и-алиасы). При ошибке команда с
+`uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`;
+`--provider` и `--aliases` взаимоисключающие); подробнее —
+[README](../README.md#модели-и-алиасы). При ошибке команда с
 `--json` печатает в stdout `{"ok": false, "error": ...}` и сохраняет exit code;
 без `--json` остаётся человекочитаемый вывод. Вывод `--json` у CLI-команд
 ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. На не-UTF консоли обычный

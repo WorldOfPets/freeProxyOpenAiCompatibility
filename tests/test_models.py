@@ -324,7 +324,7 @@ def test_bad_flag_with_json_prints_json(capsys: pytest.CaptureFixture[str]) -> N
     assert "unrecognized arguments" in payload["error"]
 
 
-def test_aliases_with_provider_keeps_current_behaviour(
+def test_aliases_with_provider_is_usage_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -332,10 +332,30 @@ def test_aliases_with_provider_keeps_current_behaviour(
     _setup(tmp_path)
     monkeypatch.chdir(tmp_path)
 
-    assert models.main(["--no-network", "--provider", "giga", "--aliases"]) == 0
-    output = capsys.readouterr().out
-    assert "auto: giga/GigaChat-Pro -> glm/glm-4.7" in output
-    assert "Модели по провайдерам" not in output
+    with pytest.raises(SystemExit) as info:
+        models.main(["--no-network", "--provider", "giga", "--aliases"])
+
+    assert info.value.code == 2
+    assert "mutually exclusive" in capsys.readouterr().err
+
+
+def test_aliases_with_provider_json_is_usage_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(SystemExit) as info:
+        models.main(["--no-network", "--provider", "giga", "--aliases", "--json"])
+
+    assert info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "mutually exclusive" in payload["error"]
 
 
 def test_aliases_with_json_is_ignored(

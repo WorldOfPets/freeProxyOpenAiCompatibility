@@ -388,6 +388,34 @@ def test_cli_error_is_json(fake_admin, capsys):
     assert "ERROR:" not in captured.out
 
 
+def test_list_error_is_json(fake_admin, monkeypatch, capsys):
+    async def fail(self, provider: str | None = None) -> list[dict[str, Any]]:
+        raise cli.VerifyCliError("403: forbidden")
+
+    monkeypatch.setattr(FakeAdminClient, "list", fail)
+    assert run(["--list", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "403" in payload["error"]
+    assert "ERROR:" not in captured.out
+
+
+def test_config_error_is_json(fake_admin, monkeypatch, capsys):
+    def fail(*args: object, **kwargs: object) -> AuthPaths:
+        raise ValueError("FP_AUTH_TIMEOUT_SECONDS must be greater than zero")
+
+    monkeypatch.setattr(cli.AuthPaths, "from_env", fail)
+    assert run(["--session", "ver_1", "--dry-run", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "greater than zero" in payload["error"]
+    assert "Traceback" not in captured.out
+
+
 def test_http_error_is_json(fake_admin, monkeypatch, capsys):
     async def fail(self, session_id: str) -> dict[str, Any]:
         raise httpx.ConnectError("refused", request=httpx.Request("GET", "http://test"))
