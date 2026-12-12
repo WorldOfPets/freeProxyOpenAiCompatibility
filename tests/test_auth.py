@@ -655,6 +655,55 @@ async def test_login_confirmation_is_bound_to_provider(tmp_path, monkeypatch):
     assert seen["provider"] == "deepseek"
 
 
+def _export_cli_args(paths: AuthPaths) -> list[str]:
+    return [
+        "--store",
+        str(paths.store),
+        "--deepseek-repo",
+        str(paths.deepseek_repo),
+        "--qwen-repo",
+        str(paths.qwen_repo),
+        "--glm-repo",
+        str(paths.glm_repo),
+        "export",
+    ]
+
+
+def test_cli_export_writes_files_and_exits_zero(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    paths = _paths(tmp_path)
+    TokenStore(paths.store).upsert("deepseek", {"token": "deepseek-token"})
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main([*_export_cli_args(paths), "deepseek"])
+    assert exc.value.code == 0
+
+    captured = capsys.readouterr()
+    exported = paths.export_dir / "deepseek" / "deepseek-auth.json"
+    assert exported.is_file()
+    assert "[deepseek]" in captured.out
+    assert str(exported) in captured.out
+    assert captured.err == ""
+
+
+def test_cli_export_reports_write_error_without_traceback(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    paths = _paths(tmp_path)
+    TokenStore(paths.store).upsert("deepseek", {"token": "deepseek-token"})
+    paths.secrets_dir.mkdir(parents=True, exist_ok=True)
+    (paths.secrets_dir / "exports").write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        auth_cli.main(_export_cli_args(paths))
+    assert exc.value.code == 1
+
+    captured = capsys.readouterr()
+    assert "ERROR:" in captured.err
+    assert "Traceback" not in captured.err + captured.out
+    assert "exports" in captured.err
+    assert len([line for line in captured.err.splitlines() if line.strip()]) == 1
+
+
 def test_export_falls_back_to_secrets_when_repo_missing(tmp_path):
     paths = _paths(tmp_path)
     store = TokenStore(paths.store)
