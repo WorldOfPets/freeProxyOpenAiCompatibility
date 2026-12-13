@@ -4,6 +4,8 @@ import asyncio
 import base64
 import json
 import logging
+import os
+import ssl
 import uuid
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,9 @@ from freeproxy.native.giga import (
 )
 from scripts.check_upstreams import giga_status
 
+from ._platform import requires_posix
 from .conftest import gateway, make_provider, make_settings
+from .test_doctor import TEST_CA_PEM
 
 
 class RecordingStream(httpx.AsyncByteStream):
@@ -573,13 +577,24 @@ def test_resolve_giga_verify_variants(tmp_path: Path, monkeypatch: pytest.Monkey
     assert resolve_giga_verify(False, None) == (False, None)
     assert resolve_giga_verify(True, None) == (True, None)
 
+    expected_der = ssl.PEM_cert_to_DER_cert(TEST_CA_PEM.strip())
     ca_bundle = tmp_path / "giga-ca.pem"
-    ca_bundle.write_text("test bundle")
-    assert resolve_giga_verify(True, ca_bundle) == (str(ca_bundle), None)
+    ca_bundle.write_text(TEST_CA_PEM)
+    context, error = resolve_giga_verify(True, ca_bundle)
+    assert error is None
+    assert isinstance(context, ssl.SSLContext)
+    assert context.check_hostname is True
+    assert context.verify_mode is ssl.CERT_REQUIRED
+    assert expected_der in context.get_ca_certs(binary_form=True)
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    assert resolve_giga_verify(True, Path("~/giga-ca.pem")) == (str(ca_bundle), None)
+    context, error = resolve_giga_verify(True, Path("~/giga-ca.pem"))
+    assert error is None
+    assert isinstance(context, ssl.SSLContext)
+    assert context.check_hostname is True
+    assert context.verify_mode is ssl.CERT_REQUIRED
+    assert expected_der in context.get_ca_certs(binary_form=True)
 
     missing = tmp_path / "missing-ca.pem"
     verify, error = resolve_giga_verify(True, missing)
@@ -588,10 +603,49 @@ def test_resolve_giga_verify_variants(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "not found" in error
 
 
+@pytest.mark.parametrize("content", ["not a certificate", ""])
+def test_resolve_giga_verify_rejects_unloadable_pem(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    content: str,
+) -> None:
+    ca_bundle = tmp_path / "giga-ca.pem"
+    ca_bundle.write_text(content)
+
+    with caplog.at_level(logging.WARNING, logger="freeproxy.native.giga"):
+        verify, error = resolve_giga_verify(True, ca_bundle)
+
+    assert verify is True
+    assert error is not None
+    assert "not a loadable PEM bundle" in error
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages, "an unloadable CA bundle must be logged"
+    if content:
+        assert content not in error
+        assert all(content not in message for message in messages)
+
+
+@requires_posix
+def test_resolve_giga_verify_rejects_unreadable_bundle(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root can read chmod 000 files")
+    bundle = tmp_path / "giga-ca.pem"
+    bundle.write_text(TEST_CA_PEM)
+    bundle.chmod(0o000)
+    try:
+        verify, error = resolve_giga_verify(True, bundle)
+    finally:
+        bundle.chmod(0o600)
+    assert verify is True
+    assert error is not None
+    assert "not readable" in error
+
+
 @pytest.mark.asyncio
 async def test_giga_tls_ca_bundle_is_passed_to_client(tmp_path: Path):
     ca_bundle = tmp_path / "giga-ca.pem"
-    ca_bundle.write_text("test bundle")
+    ca_bundle.write_text(TEST_CA_PEM)
+    expected_der = ssl.PEM_cert_to_DER_cert(TEST_CA_PEM.strip())
     captured: list[dict[str, Any]] = []
 
     def factory(**kwargs: Any) -> httpx.AsyncClient:
@@ -607,7 +661,12 @@ async def test_giga_tls_ca_bundle_is_passed_to_client(tmp_path: Path):
         client_factory=factory,
     )
     try:
-        assert [item["verify"] for item in captured] == [str(ca_bundle), str(ca_bundle)]
+        verifies = [item["verify"] for item in captured]
+        assert len(verifies) == 2
+        assert all(isinstance(verify, ssl.SSLContext) for verify in verifies)
+        # The service resolves the bundle once and shares the context.
+        assert verifies[0] is verifies[1]
+        assert expected_der in verifies[0].get_ca_certs(binary_form=True)
     finally:
         await service.aclose()
 
@@ -742,17 +801,24 @@ async def test_giga_gateway_routing_and_header_boundary():
 
 
 @pytest.mark.asyncio
-async def test_giga_missing_ca_bundle_fails_closed(tmp_path: Path):
+@pytest.mark.parametrize("case", ["missing", "invalid"])
+async def test_giga_unusable_ca_bundle_fails_closed(tmp_path: Path, case: str):
     calls: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
         return _oauth()
 
-    missing = tmp_path / "missing" / "ca.pem"
+    if case == "missing":
+        ca_bundle = tmp_path / "missing" / "ca.pem"
+    else:
+        # Readable but not a loadable PEM bundle.
+        ca_bundle = tmp_path / "giga-ca.pem"
+        ca_bundle.write_text("not a certificate")
+    # A broken bundle must never stop the gateway from starting.
     app = create_giga_app(
         auth_key="auth-key",
-        ca_bundle=missing,
+        ca_bundle=ca_bundle,
         verify_ssl=True,
         transport=httpx.MockTransport(handler),
         clock=lambda: 1000.0,
@@ -781,6 +847,8 @@ async def test_giga_missing_ca_bundle_fails_closed(tmp_path: Path):
     assert chat.status_code == 503
     assert chat.json()["error"]["code"] == "provider_not_configured"
     assert excinfo.value.code == "provider_not_configured"
+    if case == "invalid":
+        assert "not a loadable PEM bundle" in health.json()["detail"]
     assert calls == []
 
 
@@ -917,10 +985,16 @@ def test_giga_status_requires_ca_bundle_when_verifying(tmp_path: Path):
     assert "GIGA_CA_BUNDLE" in detail
 
     valid = tmp_path / "ca.pem"
-    valid.write_text("test bundle")
+    valid.write_text(TEST_CA_PEM)
     ok, detail = giga_status(make_settings(giga_auth_key="auth-key", giga_ca_bundle=str(valid)))
     assert ok is True
     assert "missing" not in detail
+
+    invalid = tmp_path / "invalid.pem"
+    invalid.write_text("not a certificate")
+    ok, detail = giga_status(make_settings(giga_auth_key="auth-key", giga_ca_bundle=str(invalid)))
+    assert ok is False
+    assert "not a loadable PEM bundle" in detail
 
 
 def test_giga_status_ok_when_verification_disabled():

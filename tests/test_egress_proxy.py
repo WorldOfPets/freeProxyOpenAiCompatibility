@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import socket
+import ssl
 
 import httpx
 import pytest
@@ -685,7 +686,7 @@ async def test_transport_fails_over_to_the_next_proxy() -> None:
         "b.example": FakeTransport(second_handler),
     }
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -713,7 +714,7 @@ async def test_transport_fails_closed_when_all_proxies_fail() -> None:
         "b.example": FakeTransport(_failing_handler),
     }
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -738,7 +739,7 @@ async def test_transport_does_not_retry_after_a_response() -> None:
     )
     second = FakeTransport(_ok_handler)
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return first if endpoint.host == "a.example" else second
 
     pool = _pool(
@@ -929,7 +930,7 @@ async def test_streaming_request_body_is_not_replayed() -> None:
     first = FakeTransport(_failing_handler)
     second = FakeTransport(_ok_handler)
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return first if endpoint.host == "a.example" else second
 
     pool = _pool(
@@ -978,7 +979,7 @@ async def test_passive_errors_mark_failure_without_retry(error_factory) -> None:
         "b.example": FakeTransport(other),
     }
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -1017,7 +1018,7 @@ async def test_http_407_fails_over_to_the_next_proxy() -> None:
         "b.example": FakeTransport(other),
     }
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -1059,7 +1060,7 @@ async def test_http_407_fails_over_and_replays_post_body() -> None:
         "b.example": FakeTransport(other),
     }
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -1098,7 +1099,7 @@ async def test_https_connect_proxy_error_fails_over() -> None:
         "b.example": FakeTransport(other),
     }
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -1130,7 +1131,7 @@ async def test_http_407_everywhere_fails_closed() -> None:
         "b.example": FakeTransport(unauthorized),
     }
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -1156,7 +1157,7 @@ async def test_http_407_for_streaming_body_fails_closed_without_retry() -> None:
     first = FakeTransport(unauthorized)
     second = FakeTransport(_ok_handler)
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return first if endpoint.host == "a.example" else second
 
     pool = _pool(
@@ -1198,17 +1199,17 @@ async def test_wrapper_aclose_does_not_close_pool_transports() -> None:
 
 
 async def test_transport_passes_verify_to_factory_and_caches_per_variant() -> None:
-    seen: list[tuple[str, bool | str]] = []
+    seen: list[tuple[str, bool | ssl.SSLContext]] = []
     fake = FakeTransport(_ok_handler)
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         seen.append((endpoint.host, verify))
         return fake
 
     pool = _pool("http://a.example:8080", transport_factory=factory)
-    ca_bundle = "/tmp/giga-ca.pem"
+    ca_context = ssl.create_default_context()
 
-    ca_transport = pool.transport("provider", verify=ca_bundle)
+    ca_transport = pool.transport("provider", verify=ca_context)
     assert ca_transport is not None
     await ca_transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
     await ca_transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
@@ -1221,31 +1222,51 @@ async def test_transport_passes_verify_to_factory_and_caches_per_variant() -> No
     assert no_verify_transport is not None
     await no_verify_transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
 
+    # ``ca_context`` compares by identity, so this also pins the cached value:
+    # one transport per distinct verify value, not one per request.
     assert seen == [
-        ("a.example", ca_bundle),
+        ("a.example", ca_context),
         ("a.example", True),
         ("a.example", False),
     ]
 
 
-async def test_aclose_closes_every_verify_variant() -> None:
-    transports: dict[bool | str, FakeTransport] = {}
+def test_default_transport_factory_passes_verify_to_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def fake_transport(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", fake_transport)
+    pool = _pool("http://a.example:8080")
+    context = ssl.create_default_context()
+
+    pool._default_transport_factory(pool._states[0].endpoint, context)
+
+    assert captured["verify"] is context
+    assert captured["proxy"] == pool._states[0].endpoint.httpx_proxy
+    assert captured["trust_env"] is False
+
+
+async def test_aclose_closes_every_verify_variant() -> None:
+    transports: dict[bool | ssl.SSLContext, FakeTransport] = {}
+
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         transport = FakeTransport(_ok_handler)
         transports[verify] = transport
         return transport
 
     pool = _pool("http://a.example:8080", transport_factory=factory)
-    ca_bundle = "/tmp/giga-ca.pem"
-    for verify in (ca_bundle, True):
+    ca_context = ssl.create_default_context()
+    for verify in (ca_context, True):
         transport = pool.transport("provider", verify=verify)
         assert transport is not None
         await transport.handle_async_request(httpx.Request("GET", "https://upstream.test/"))
 
     await pool.aclose()
 
-    assert set(transports) == {ca_bundle, True}
+    assert set(transports) == {ca_context, True}
     assert all(transport.closed == 1 for transport in transports.values())
 
 
@@ -1273,7 +1294,7 @@ async def test_pool_timeout_does_not_punish_the_proxy() -> None:
 
 @pytest.mark.parametrize("error_type", [httpx.InvalidURL, ImportError, ValueError])
 async def test_invalid_transport_factory_fails_closed_without_500(error_type) -> None:
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         raise error_type("invalid proxy configuration")
 
     pool = _pool(
@@ -2092,7 +2113,7 @@ async def test_transport_selects_only_endpoints_from_its_region() -> None:
     fake["eu.example"].handler = eu_handler
     fake["us.example"].handler = us_handler
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return fake[endpoint.host]
 
     pool = _pool(
@@ -2353,7 +2374,7 @@ async def test_health_probe_import_error_marks_endpoint_unhealthy() -> None:
 async def test_transport_import_error_fails_over_to_http_endpoint() -> None:
     fake = FakeTransport(_ok_handler)
 
-    def factory(endpoint: ProxyEndpoint, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         if endpoint.scheme in {"socks5", "socks5h"}:
             raise ImportError("socksio is not installed")
         return fake

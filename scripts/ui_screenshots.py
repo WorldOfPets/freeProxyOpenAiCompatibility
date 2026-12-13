@@ -25,6 +25,7 @@ import logging
 import re
 import shutil
 import socket
+import ssl
 import struct
 import sys
 import tempfile
@@ -107,7 +108,9 @@ async def _egress_health_probe(endpoint: ProxyEndpoint) -> float:
     return (42.0, 27.0, 18.0)[endpoint.index]
 
 
-def _egress_transport(_endpoint: ProxyEndpoint, _verify: bool | str) -> httpx.AsyncBaseTransport:
+def _egress_transport(
+    _endpoint: ProxyEndpoint, _verify: bool | ssl.SSLContext
+) -> httpx.AsyncBaseTransport:
     """Serve pool traffic through the same in-process upstream stub."""
     return httpx.MockTransport(_upstream)
 

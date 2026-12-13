@@ -46,6 +46,7 @@ import json
 import logging
 import re
 import socket
+import ssl
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -68,10 +69,11 @@ DEFAULT_PROXY_HEALTH_URL = "https://1.1.1.1/cdn-cgi/trace"
 Clock = Callable[[], float]
 HealthProbe = Callable[["ProxyEndpoint"], Awaitable[float]]
 # ``verify`` mirrors ``httpx.AsyncClient(verify=...)``: ``True``, ``False`` or
-# a CA bundle path.  It must reach ``httpx.AsyncHTTPTransport`` directly:
-# httpx ignores an async client's ``verify`` argument when a custom transport
-# is supplied, so the proxy transport owns TLS policy.
-TransportFactory = Callable[["ProxyEndpoint", bool | str], httpx.AsyncBaseTransport]
+# an ``ssl.SSLContext`` (not a CA bundle path, which httpx deprecates).  It must
+# reach ``httpx.AsyncHTTPTransport`` directly: httpx ignores an async client's
+# ``verify`` argument when a custom transport is supplied, so the proxy
+# transport owns TLS policy.
+TransportFactory = Callable[["ProxyEndpoint", bool | ssl.SSLContext], httpx.AsyncBaseTransport]
 
 _PROXY_URL_SEPARATOR = ","
 _PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
@@ -719,7 +721,7 @@ class ProxyPool:
         self._clock = clock
         self._transport_factory = transport_factory or self._default_transport_factory
         self._health_probe = health_probe or self._default_health_probe
-        self._transports: dict[tuple[int, bool | str], httpx.AsyncBaseTransport] = {}
+        self._transports: dict[tuple[int, bool | ssl.SSLContext], httpx.AsyncBaseTransport] = {}
         # Sticky selection is scoped per (provider, region, browser_only).
         # HTTP and browser traffic normally share an endpoint, but browser
         # selection can never stick to a SOCKS5 endpoint.
@@ -969,7 +971,7 @@ class ProxyPool:
         self,
         provider_id: str,
         *,
-        verify: bool | str = True,
+        verify: bool | ssl.SSLContext = True,
         allow_hosts: Sequence[str] | None = None,
         region: str | None = None,
     ) -> ProxyPoolTransport | None:
@@ -992,7 +994,7 @@ class ProxyPool:
         )
 
     def _default_transport_factory(
-        self, endpoint: ProxyEndpoint, verify: bool | str
+        self, endpoint: ProxyEndpoint, verify: bool | ssl.SSLContext
     ) -> httpx.AsyncBaseTransport:
         # Explicit proxy only: ``trust_env=False`` keeps ambient proxy and
         # ``NO_PROXY`` settings out of the decision.  ``verify`` must be set
@@ -1096,7 +1098,7 @@ class ProxyPool:
             raise IndexError("egress proxy index out of range")
         return self._states[index]
 
-    def _get_transport(self, index: int, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def _get_transport(self, index: int, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         key = (index, verify)
         transport = self._transports.get(key)
         if transport is None:
@@ -1186,7 +1188,7 @@ class ProxyPoolTransport(httpx.AsyncBaseTransport):
         pool: ProxyPool,
         provider_id: str,
         *,
-        verify: bool | str = True,
+        verify: bool | ssl.SSLContext = True,
         allow_hosts: Sequence[str] | None = None,
         region: str | None = None,
     ) -> None:

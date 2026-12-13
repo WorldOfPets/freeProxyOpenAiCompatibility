@@ -29,20 +29,27 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
 `GIGA_VERIFY_SSL=false` убирает ошибку, но отключает
 проверку TLS — не используйте это вне локальной отладки.
 
-## `GIGA_CA_BUNDLE` не найден
+## `GIGA_CA_BUNDLE` не найден или невалиден
 
-Если путь в `GIGA_CA_BUNDLE` отсутствует или файл не читается, шлюз не падает
-и не отключает TLS молча. GigaChat-провайдер остаётся unhealthy:
+Если путь в `GIGA_CA_BUNDLE` отсутствует, файл не читается или читается, но не
+загружается как PEM bundle (пустой или повреждённый), шлюз не падает и не
+отключает TLS молча. GigaChat-провайдер остаётся unhealthy:
 
-- `/health` native-приложения (и строка `native giga` в
+- native `/health` (и строка `native giga` в
   `uv run python scripts/check_upstreams.py`) → `FAIL`/`503` с detail про
   `GIGA_CA_BUNDLE`;
-- chat → `503 provider_not_configured`, OAuth-запрос не отправляется.
+- native chat → `503 provider_not_configured`;
+- через gateway (когда следующего кандидата в алиасе нет) клиент получает
+  `503 verification_required` (`code=auth_required`,
+  `verification_action=env_config`); `verification.instruction` подсказывает
+  проверить `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` и
+  `GIGA_CA_BUNDLE`;
+- OAuth-запрос не отправляется.
 
-Исправьте путь и перезапустите шлюз либо соберите PEM из Russian Trusted Root
-CA и Sub CA. Если нужен явный opt-out (только локально), задайте
-`GIGA_VERIFY_SSL=false` — адаптер предупредит в логе, что проверка TLS
-отключена; CA bundle в этом режиме игнорируется.
+Исправьте путь, пересоберите bundle (`uv run freeproxy-ca install --force`)
+или соберите PEM из Russian Trusted Root CA и Sub CA. Если нужен явный opt-out
+(только локально), задайте `GIGA_VERIFY_SSL=false` — адаптер предупредит в
+логе, что проверка TLS отключена; CA bundle в этом режиме игнорируется.
 
 ## `401` после обновления токена
 
@@ -63,8 +70,10 @@ upstream_rate_limited`. Физлицам доступен один поток �
 ## `provider_not_configured`
 
 Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`.
-Chat отвечает `503`, health — `503`. `uv run python scripts/check_upstreams.py`
-показывает строку `native giga` с detail об отсутствующих креденшелах.
+Native chat отвечает `503`, native health — `503`; через gateway — `503
+verification_required` (`code=auth_required`).
+`uv run python scripts/check_upstreams.py` показывает строку `native giga` с
+detail об отсутствующих креденшелах.
 
 ## `2xx` с ошибкой вместо ответа
 
