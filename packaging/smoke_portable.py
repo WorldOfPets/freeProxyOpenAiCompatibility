@@ -24,14 +24,44 @@ import zipfile
 from pathlib import Path
 
 
+class SmokeError(SystemExit):
+    """A user-facing portable smoke-test failure."""
+
+
+def _check_archive(archive: Path) -> None:
+    """Fail fast with a clean message before opening the archive."""
+    if not archive.exists():
+        raise SmokeError(f"archive not found: {archive}")
+    if not archive.is_file():
+        raise SmokeError(f"archive is not a file: {archive}")
+
+
+def _check_extracted(directory: Path) -> None:
+    """Fail fast with a clean message before using an extracted directory."""
+    if not directory.exists():
+        raise SmokeError(f"extracted directory not found: {directory}")
+    if not directory.is_dir():
+        raise SmokeError(f"extracted path is not a directory: {directory}")
+
+
 def _extract(archive: Path, dest: Path) -> Path:
+    _check_archive(archive)
     if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as bundle:
-            _safe_extract_zip(bundle, dest)
+        try:
+            with zipfile.ZipFile(archive) as bundle:
+                _safe_extract_zip(bundle, dest)
+        except (zipfile.BadZipFile, EOFError, OSError) as exc:
+            raise SmokeError(f"invalid archive: {archive}: {exc}") from None
     elif archive.name.endswith(".tar.gz"):
-        with tarfile.open(archive) as bundle:
-            dest.mkdir(parents=True, exist_ok=True)
-            bundle.extractall(dest, filter="data")
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            with tarfile.open(archive) as bundle:
+                bundle.extractall(dest, filter="data")
+        except tarfile.FilterError:
+            # Unsafe member paths are a security failure, not a broken archive.
+            raise
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise SmokeError(f"invalid archive: {archive}: {exc}") from None
     else:
         raise SystemExit(f"unsupported archive type: {archive}")
     return dest
@@ -69,8 +99,10 @@ def run(archive: Path | None, extracted: Path | None) -> None:
         root = extracted
         if root is None:
             if archive is None:
-                raise SystemExit("pass an archive path or --extracted")
+                raise SmokeError("pass an archive path or --extracted")
             root = _extract(archive, work / "app")
+        else:
+            _check_extracted(root)
         uv_name = "uv.exe" if sys.platform == "win32" else "uv"
         if not (root / uv_name).is_file():
             raise SystemExit(f"pinned uv executable is missing from the archive: {uv_name}")
@@ -146,7 +178,13 @@ def main() -> int:
     parser.add_argument("archive", nargs="?", type=Path, help="portable .zip or .tar.gz")
     parser.add_argument("--extracted", type=Path, help="use an already extracted directory")
     args = parser.parse_args()
-    run(args.archive, args.extracted)
+    if args.archive is None and args.extracted is None:
+        parser.error("pass an archive path or --extracted")
+    try:
+        run(args.archive, args.extracted)
+    except SmokeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -246,6 +246,183 @@ def test_sbom_cli_reports_broken_archive(
     assert "Traceback" not in captured.err
 
 
+def _run_checksums_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int:
+    module = _load_packaging_module("portable_make_checksums", "make_checksums.py")
+    monkeypatch.setattr(sys, "argv", ["make_checksums.py", *argv])
+    return module.main()
+
+
+def test_checksums_cli_reports_missing_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "missing"
+
+    assert _run_checksums_cli(monkeypatch, str(missing)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: directory not found: {missing}\n"
+    assert "Traceback" not in captured.err
+
+
+def test_checksums_cli_reports_non_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    file_path = tmp_path / "SHA256SUMS"
+    file_path.write_text("", encoding="utf-8")
+
+    assert _run_checksums_cli(monkeypatch, str(file_path)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: not a directory: {file_path}\n"
+    assert "Traceback" not in captured.err
+
+
+def test_checksums_cli_requires_directory(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        _run_checksums_cli(monkeypatch)
+
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "usage:" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_checksums_cli_writes_sha256sums(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    archive = tmp_path / "freeproxyapi-0.1.0-linux-x64-core.tar.gz"
+    archive.write_bytes(b"archive bytes")
+    sbom = tmp_path / "freeproxyapi-0.1.0-linux-x64-core.cdx.json"
+    sbom.write_text("{}\n", encoding="utf-8")
+
+    assert _run_checksums_cli(monkeypatch, str(tmp_path)) == 0
+
+    expected = "".join(
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+        for path in sorted((archive, sbom))
+    )
+    assert (tmp_path / "SHA256SUMS").read_text(encoding="utf-8") == expected
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out == f"wrote {tmp_path / 'SHA256SUMS'} (2 files)\n"
+
+
+def _run_smoke_cli(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int:
+    module = _load_packaging_module("portable_smoke", "smoke_portable.py")
+    monkeypatch.setattr(sys, "argv", ["smoke_portable.py", *argv])
+    return module.main()
+
+
+def test_smoke_cli_reports_missing_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "missing.zip"
+
+    assert _run_smoke_cli(monkeypatch, str(missing)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: archive not found: {missing}\n"
+    assert "Traceback" not in captured.err
+
+
+def test_smoke_cli_reports_non_file_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    directory = tmp_path / "archive.zip"
+    directory.mkdir()
+
+    assert _run_smoke_cli(monkeypatch, str(directory)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: archive is not a file: {directory}\n"
+    assert "Traceback" not in captured.err
+
+
+def test_smoke_cli_requires_archive_or_extracted(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        _run_smoke_cli(monkeypatch)
+
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "usage:" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_smoke_cli_reports_missing_extracted_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "extracted"
+
+    assert _run_smoke_cli(monkeypatch, "--extracted", str(missing)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: extracted directory not found: {missing}\n"
+    assert "Traceback" not in captured.err
+
+
+def test_smoke_cli_reports_non_directory_extracted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    file_path = tmp_path / "extracted"
+    file_path.write_text("", encoding="utf-8")
+
+    assert _run_smoke_cli(monkeypatch, "--extracted", str(file_path)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: extracted path is not a directory: {file_path}\n"
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("name", "payload"),
+    [("broken.zip", b"not a zip archive"), ("broken.tar.gz", b"not a gzip archive")],
+)
+def test_smoke_cli_reports_broken_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    payload: bytes,
+) -> None:
+    archive = tmp_path / name
+    archive.write_bytes(payload)
+
+    assert _run_smoke_cli(monkeypatch, str(archive)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"error: invalid archive: {archive}: ")
+    assert "Traceback" not in captured.err
+
+
 def test_smoke_tar_extraction_rejects_path_traversal(tmp_path: Path) -> None:
     smoke = _load_packaging_module("portable_smoke", "smoke_portable.py")
     archive = tmp_path / "malicious.tar.gz"
