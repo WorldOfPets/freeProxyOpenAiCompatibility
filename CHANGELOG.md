@@ -40,6 +40,9 @@ The release process is described in [docs/release.md](docs/release.md).
 - `scripts/run_upstreams.py` now exits with the child `freeproxy` status code,
   so a configuration error or a busy port is no longer reported as a successful
   start (#185).
+- `scripts/sync_wiki.py` now reports a missing `--source` directory or a
+  reserved wiki page name as `error: ...` with exit code 1 instead of a
+  traceback (#189).
 
 ### Security
 

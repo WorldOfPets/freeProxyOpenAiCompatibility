@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.sync_wiki import MARKER_PREFIX, _rewrite_link, sync
+from scripts.sync_wiki import MARKER_PREFIX, _rewrite_link, main, sync
 
 
 def _write(path: Path, text: str) -> None:
@@ -113,3 +113,52 @@ def test_sync_requires_docs_directory(tmp_path):
             tmp_path / "wiki",
             repo_url="https://github.com/o/r",
         )
+
+
+def test_main_reports_missing_docs_directory(tmp_path, capsys):
+    missing = tmp_path / "missing"
+    wiki = tmp_path / "wiki"
+
+    exit_code = main(
+        ["--source", str(missing), "--dest", str(wiki), "--repo-url", "https://github.com/o/r"]
+    )
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"error: docs directory not found: {missing}\n"
+    assert "Traceback" not in captured.err
+    assert not wiki.exists()
+
+
+def test_main_reports_reserved_page_name(tmp_path, capsys):
+    docs = tmp_path / "docs"
+    _write(docs / "Home.md", "# Home\n")
+    wiki = tmp_path / "wiki"
+
+    exit_code = main(
+        ["--source", str(docs), "--dest", str(wiki), "--repo-url", "https://github.com/o/r"]
+    )
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: docs page name is reserved by the wiki: Home.md\n"
+    assert "Traceback" not in captured.err
+    assert not list(wiki.glob("*.md"))
+
+
+def test_main_writes_pages(tmp_path, capsys):
+    docs = tmp_path / "docs"
+    _write(docs / "api.md", "# API\n\nHello.\n")
+    wiki = tmp_path / "wiki"
+
+    exit_code = main(
+        ["--source", str(docs), "--dest", str(wiki), "--repo-url", "https://github.com/o/r"]
+    )
+
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out == "wiki: wrote 3 page(s), removed 0 stale page(s)\n"
+    assert {path.name for path in wiki.glob("*.md")} == {"api.md", "Home.md", "_Sidebar.md"}
