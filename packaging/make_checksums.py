@@ -13,7 +13,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import sys
 from pathlib import Path
+
+
+class ChecksumError(SystemExit):
+    """A user-facing checksum generation failure."""
+
+
+def _check_directory(directory: Path) -> None:
+    """Fail fast with a clean message before listing the directory."""
+    if not directory.exists():
+        raise ChecksumError(f"directory not found: {directory}")
+    if not directory.is_dir():
+        raise ChecksumError(f"not a directory: {directory}")
 
 
 def _digest(path: Path) -> str:
@@ -25,6 +38,7 @@ def _digest(path: Path) -> str:
 
 
 def make_checksums(directory: Path, output: Path | None = None) -> Path:
+    _check_directory(directory)
     files = sorted(
         path
         for path in directory.iterdir()
@@ -44,7 +58,11 @@ def main() -> int:
     parser.add_argument("directory", type=Path, help="directory with archives and SBOMs")
     parser.add_argument("--output", type=Path, help="checksum file path")
     args = parser.parse_args()
-    make_checksums(args.directory, args.output)
+    try:
+        make_checksums(args.directory, args.output)
+    except ChecksumError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

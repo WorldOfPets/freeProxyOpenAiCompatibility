@@ -72,6 +72,11 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-ra"
+filterwarnings = [
+    # httpx 0.28 deprecated `verify=<str>`; the gateway must pass
+    # `ssl.SSLContext` (or a bool) to clients and egress transports instead.
+    "error:`verify=<str>` is deprecated:DeprecationWarning",
+]
 
 [tool.ruff]
 line-length = 100

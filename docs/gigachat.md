@@ -66,10 +66,12 @@ uv run freeproxy-ca check
 Ручная сборка возможна, но обычно не нужна: Root CA и Sub CA с
 <https://gu-st.ru> кладутся в один PEM (root первым, sub вторым).
 
-Зачем: `httpx` передаёт этот файл в TLS-слой как дополнительный trust store
-(`verify=<путь>`), и только после этого `api.giga.chat` и
-`ngw.devices.sberbank.ru` проходят проверку. Каталог `secrets/` исключён из
-git — bundle не попадёт в коммит.
+Зачем: шлюз загружает этот файл в `ssl.SSLContext`
+(`ssl.create_default_context(cafile=...)`) и передаёт готовый контекст прямым
+клиентам и egress-транспорту; строковый `verify=<путь>` в httpx 0.28
+устарел. Только после этого `api.giga.chat` и `ngw.devices.sberbank.ru`
+проходят проверку. Каталог `secrets/` исключён из git — bundle не попадёт в
+коммит.
 
 Путь разрешается одинаково для `install`, `check` и `remove`: сначала
 `GIGA_CA_BUNDLE` из `.env` в текущем каталоге (относительный путь считается от
@@ -148,14 +150,23 @@ GIGA_TIMEOUT_SECONDS=120
 Пустое значение `GIGA_SCOPE`, `GIGA_BASE_URL` или `GIGA_TOKEN_URL` (и в `.env`,
 и в окружении процесса) заменяется значением по умолчанию из таблицы выше.
 
-Если `GIGA_CA_BUNDLE` указывает на отсутствующий или нечитаемый файл, шлюз не
-падает и не выключает TLS молча: GigaChat-провайдер остаётся unhealthy, `/health`
-отдаёт `503`, chat — `503 provider_not_configured`, OAuth-запросы не
-отправляются.
+Если `GIGA_CA_BUNDLE` указывает на отсутствующий или нечитаемый файл, либо
+файл читается, но не загружается как PEM bundle (пустой или повреждённый),
+шлюз не падает и не выключает TLS молча. Что при этом видит клиент:
+
+- native `/health` → `503` с detail про `GIGA_CA_BUNDLE`;
+- native chat → `503 provider_not_configured`;
+- через gateway (когда следующего кандидата в алиасе нет) клиент получает
+  `503 verification_required` (`code=auth_required`,
+  `verification_action=env_config`); `verification.instruction` подсказывает
+  проверить `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` и
+  `GIGA_CA_BUNDLE`;
+- OAuth-запрос не отправляется.
 
 `freeproxy-up` учитывает, что значение из процесса важнее `.env` и в дочернем
 шлюзе. Если в окружении процесса задан непустой `GIGA_CA_BUNDLE` (или
-`FP_GIGA_CA_BUNDLE`) и он указывает на отсутствующий или нечитаемый PEM, команда
+`FP_GIGA_CA_BUNDLE`) и он указывает на отсутствующий, нечитаемый или
+невалидный PEM (не загружается через `ssl.create_default_context`), команда
 останавливается до вопроса об установке и записи CA-пути в `.env`: установленный
 bundle всё равно был бы проигнорирован. Снимите переменную или укажите путь к
 загружаемому PEM bundle и повторите запуск; `--dry-run` завершается той же
@@ -360,7 +371,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | Симптом | Причина и действие |
 |---|---|
 | `CERTIFICATE_VERIFY_FAILED`, `unable to get local issuer certificate` | Нет российского CA. Соберите `giga-ca-bundle.pem` (шаг 2) и укажите `GIGA_CA_BUNDLE`. `GIGA_VERIFY_SSL=false` — только для отладки. |
-| `GIGA_CA_BUNDLE` не найден | Путь не существует или файл не читается. Шлюз стартует, но провайдер unhealthy: `/health` → `503`, chat → `503 provider_not_configured`. Исправьте путь и перезапустите. |
+| `GIGA_CA_BUNDLE` не найден или невалиден | Путь не существует, файл не читается, либо он не загружается как PEM bundle (пустой или повреждённый). Шлюз стартует, но провайдер unhealthy: native `/health` → `503`, native chat → `503 provider_not_configured`; через gateway возможен `503 verification_required` (`code=auth_required`), OAuth-запросы не отправляются. Проверка TLS не отключается молча. Исправьте путь или пересоберите bundle и перезапустите. |
 | `.env` или CA-путь — симлинк | `freeproxy-up` без `--force-env` и `freeproxy-ca install` без `--force` отказываются. Флаг сохраняет саму ссылку как `.bak-*` и пишет обычный файл, не трогая цель. |
 | `401` после обновления токена | Адаптер уже обновил OAuth-токен, значит отклонены креденшелы или scope. Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и `GIGA_SCOPE`; при необходимости перевыпустите ключ и перезапустите шлюз. Шлюз отдаёт `verification_reason=auth`, `verification_action=env_config`, но HITL-сессию не создаёт. |
 | `429 upstream_rate_limited` | Квота аккаунта, а не клиентский лимит. Смотрите `Retry-After`, держите один поток для `GIGACHAT_API_PERS`, уменьшите `max_rpm`/параллелизм. Это обычная ошибка fallback, не `auth_required`. |
@@ -368,7 +379,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `2xx`, но стрим не начинается или пустой | Ответ не с `text/event-stream` или `204` даёт обычную JSON-ошибку до старта потока; SSE без кадров `data:` отдаёт data-кадр с `error` (`upstream_error`) и `data: [DONE]`. Upstream-ответ закрывается. |
 | `5xx upstream_unavailable`/`upstream_error` | Временная ошибка OAuth/chat; verification-полей нет. Работает обычный fallback/breaker. |
 | `404 model_not_found` / ошибка модели | Возьмите имя из `GET /v1/models` (`giga/...`) или проверьте `GIGA_MODEL`. |
-| `503 provider_not_configured` | Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`; либо не читается CA bundle при `GIGA_VERIFY_SSL=true`. |
+| `503 provider_not_configured` | Native-ответ. Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`; либо при `GIGA_VERIFY_SSL=true` CA bundle отсутствует, не читается или не загружается как PEM. Через gateway (когда следующего кандидата в алиасе нет) клиент видит `503 verification_required` с `code=auth_required`. |
 | `502 upstream_error` про `function_call without a name` | GigaChat вернул legacy-вызов без имени; OpenAI-клиент такую форму использовать не может. Повторите запрос; если повторяется — проверьте описание функции. |
 
 Подробнее по остальным ошибкам: [providers/gigachat-adapter.md](providers/gigachat-adapter.md).

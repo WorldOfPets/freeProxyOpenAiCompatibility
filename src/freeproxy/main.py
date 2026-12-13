@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import ssl
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
@@ -285,7 +286,7 @@ def create_app(
                     )
                 if proxy_opt_in and provider.enabled and provider.native is None:
                     _require_https_egress_urls(provider)
-                proxy_verify: bool | str = True
+                proxy_verify: bool | ssl.SSLContext = True
                 if provider.native == "giga":
                     if proxy_opt_in and provider.enabled:
                         if not settings.giga_verify_ssl:
@@ -301,7 +302,9 @@ def create_app(
                             )
                     # The same CA/verify decision must reach the proxy
                     # transport: httpx ignores a custom transport's client
-                    # ``verify`` argument.
+                    # ``verify`` argument. ``resolve_giga_verify`` returns
+                    # ``True``/``False`` or an ``ssl.SSLContext`` built from the
+                    # CA bundle (never a deprecated path string).
                     proxy_verify, _ = resolve_giga_verify(
                         settings.giga_verify_ssl, settings.giga_ca_bundle
                     )

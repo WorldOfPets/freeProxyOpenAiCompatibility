@@ -137,10 +137,18 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
 предупреждение), но это небезопасно и не рекомендуется. Файл CA держите вне
 репозитория.
 
-Если `GIGA_CA_BUNDLE` указывает на отсутствующий или нечитаемый файл, шлюз
-всё равно стартует: GigaChat `/health` отдаёт `503` с detail, chat отвечает
-`503 provider_not_configured`, а OAuth-запросы не отправляются. TLS-проверка
-при этом **не** отключается молча. `GIGA_VERIFY_SSL=false` — явный opt-out:
+Если `GIGA_CA_BUNDLE` указывает на отсутствующий или нечитаемый файл, либо
+файл читается, но не загружается как PEM bundle (пустой или повреждённый),
+шлюз всё равно стартует: native-приложение GigaChat отдаёт `/health` `503` с
+detail про `GIGA_CA_BUNDLE`, chat — `503 provider_not_configured`, а
+OAuth-запросы не отправляются. TLS-проверка при этом **не** отключается молча.
+Через gateway (когда следующего кандидата в алиасе нет) та же ошибка с
+`verification_reason=auth`/`verification_action=env_config` приходит как
+`503 verification_required` (`code=auth_required`), а
+`verification.instruction` подсказывает проверить
+`GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` и `GIGA_CA_BUNDLE`.
+
+`GIGA_VERIFY_SSL=false` — явный opt-out:
 он снимает требование к CA bundle, пишет предупреждение в лог и оставляет
 соединение без проверки сертификата (только для локальной отладки).
 
@@ -189,7 +197,9 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
   обычные ошибки fallback/breaker, не `auth_required`.
 - `5xx` → `502 upstream_error`; сетевые ошибки и таймауты → `503
   upstream_unavailable`.
-- Без креденшелов chat отвечает `503 provider_not_configured`, health — `503`.
+- Без креденшелов native chat отвечает `503 provider_not_configured`, native
+  health — `503`; через gateway — `503 verification_required`
+  (`code=auth_required`).
 
 ## Ограничения
 

@@ -8,6 +8,7 @@ can touch a real network.
 from __future__ import annotations
 
 import json
+import ssl
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -75,7 +76,7 @@ def _regional_pool(
 
     raw = ",".join(f"http://{host}:8080" for host in handlers)
 
-    def factory(endpoint: Any, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: Any, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return httpx.MockTransport(handlers[endpoint.host])
 
     return ProxyPool(
@@ -108,7 +109,7 @@ def _mixed_pool(
         for endpoint, handler in zip(endpoints, handlers.values(), strict=True)
     }
 
-    def factory(endpoint: Any, verify: bool | str) -> httpx.AsyncBaseTransport:
+    def factory(endpoint: Any, verify: bool | ssl.SSLContext) -> httpx.AsyncBaseTransport:
         return httpx.MockTransport(by_safe_url[endpoint.safe_url])
 
     return ProxyPool(
@@ -563,9 +564,12 @@ async def test_create_app_gives_giga_proxy_chat_and_direct_token_transport(
         assert app.state.egress_pool is pool
 
     assert isinstance(captured["transport"], ProxyPoolTransport)
-    # The CA path must reach the proxy transport: httpx ignores a custom
-    # transport's client-level ``verify``.
-    assert captured["transport"]._verify == str(ca_bundle)
+    # The CA context must reach the proxy transport: httpx ignores a custom
+    # transport's client-level ``verify``, and a path string is deprecated.
+    proxy_verify = captured["transport"]._verify
+    assert isinstance(proxy_verify, ssl.SSLContext)
+    expected_der = ssl.PEM_cert_to_DER_cert(TEST_CA_PEM.strip())
+    assert expected_der in proxy_verify.get_ca_certs(binary_form=True)
     # OAuth keeps the injected/direct transport; the pool must never carry it.
     assert captured["token_transport"] is None
 
