@@ -904,7 +904,7 @@ def _serve(settings: Settings) -> None:
         uvicorn.run(
             _app_factory,
             factory=True,
-            host=settings.host,
+            host=settings.bind_host,
             port=settings.port,
             log_config=None,
             access_log=False,

@@ -90,6 +90,13 @@ def run(archive: Path | None, extracted: Path | None) -> None:
         if sys.platform != "win32":
             env["XDG_DATA_HOME"] = str(data / "xdg")
 
+        # The docs advertise freeproxy-verify for human-in-the-loop provider
+        # approval. Only check that the launcher shipped: running it would need
+        # a live browser session and network access.
+        verify_name = "freeproxy-verify.cmd" if sys.platform == "win32" else "freeproxy-verify"
+        if not (root / verify_name).is_file():
+            raise SystemExit(f"verification launcher is missing from the archive: {verify_name}")
+
         print(f"Smoke-testing {root} with FP_HOME={data}", flush=True)
         completed = subprocess.run(
             _launcher(root),

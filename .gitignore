@@ -24,6 +24,9 @@ sessions/
 auth*.json
 deepseek-auth.json
 tokens.sqlite
+# Local LiteLLM bridge config (may contain a local-only bridge token)
+/bridge.yaml
+/bridge.yaml.bak*
 opencode.jsonc.normal-backup
 opencode.jsonc.normal-backup-*
 

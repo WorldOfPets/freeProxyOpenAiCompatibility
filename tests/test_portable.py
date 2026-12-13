@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
 from types import ModuleType
@@ -54,6 +55,36 @@ def _load_packaging_module(name: str, filename: str) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_portable_launchers_cover_pyproject_scripts(tmp_path: Path) -> None:
+    """Every console script must ship a launcher in both portable archives."""
+    build_portable = _load_packaging_module("portable_build", "build_portable.py")
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    # Entry points that intentionally have no portable launcher. This stays
+    # empty: the portable archive is a supported install path, so every command
+    # advertised by pyproject.toml must exist there too.
+    intentional_exceptions: set[str] = set()
+    entrypoints = set(project["project"]["scripts"]) - intentional_exceptions
+    assert entrypoints
+
+    for platform_tag, suffix in (("windows-x64", ".cmd"), ("linux-x64", "")):
+        dest = tmp_path / platform_tag
+        dest.mkdir()
+        build_portable._write_launchers(dest, platform_tag)
+        missing = sorted(name for name in entrypoints if not (dest / f"{name}{suffix}").is_file())
+        assert not missing, f"{platform_tag} archive is missing launchers for {missing}"
+
+    # A launcher can exist under the right name yet point at a wrong or swapped
+    # module. Do not compare module strings with pyproject: LAUNCHERS["freeproxy"]
+    # deliberately maps to the package (its __main__), not freeproxy.main:cli.
+    # Importability via find_spec catches typos for every launcher instead.
+    unresolvable = sorted(
+        name
+        for name in entrypoints
+        if importlib.util.find_spec(build_portable.LAUNCHERS[name]) is None
+    )
+    assert not unresolvable, f"launchers point at unimportable modules: {unresolvable}"
 
 
 def _minimal_bom() -> dict[str, Any]:

@@ -230,6 +230,11 @@ def _validate_bind_host(host: str) -> None:
     bracket that does not wrap a complete IPv6 literal would fail later in
     ``urlsplit``/uvicorn with a traceback. Wildcards (``*``, ``0.0.0.0``) and
     ordinary hostnames contain neither, so they pass through unchanged.
+
+    This validator only rejects values that cannot be a host. Brackets and the
+    ``*`` wildcard are normalized for the bind address in
+    ``Settings.bind_host``; do not duplicate that here, because ``host`` must
+    keep the bracketed form for URL building.
     """
     if "[" in host or "]" in host:
         inner = host[1:-1] if host.startswith("[") and host.endswith("]") else None
@@ -1223,6 +1228,21 @@ class Settings(BaseSettings):
                 "separate path"
             )
         return self
+
+    @property
+    def bind_host(self) -> str:
+        """Host value uvicorn can bind; ``host`` keeps its URL form.
+
+        Uvicorn does not accept every form that is valid in a URL: a bracketed
+        IPv6 literal fails to bind on POSIX and ``*`` fails everywhere, while
+        URL building needs ``[::1]`` to produce ``http://[::1]:8080``. Keep the
+        operator's value in ``host`` and normalize only the bind address.
+        """
+        if self.host == "*":
+            return "0.0.0.0"
+        if self.host.startswith("[") and self.host.endswith("]"):
+            return self.host[1:-1]
+        return self.host
 
     @property
     def chat_sessions_path(self) -> Path:

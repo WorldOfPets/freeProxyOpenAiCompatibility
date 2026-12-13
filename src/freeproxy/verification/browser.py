@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -18,6 +19,8 @@ from .instructions import instruction_for
 from .models import VerificationSession
 
 VERIFICATION_PROVIDERS = ("glm", "qwen", "deepseek", "arena")
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -101,9 +104,10 @@ def _load_provider(store: TokenStore, provider: str) -> dict[str, Any]:
 def _export(store: TokenStore, paths: AuthPaths, provider: str) -> list[str]:
     try:
         return [str(path) for path in export_provider(store, paths, provider)]
-    except OSError:
-        # The token store is already written; a broken legacy export path must
-        # not turn a successful manual login into a failure.
+    except (OSError, AuthStoreError) as exc:
+        # The token store is already written; a broken or unsafe legacy export
+        # path must not turn a successful manual login into a failure.
+        logger.warning("legacy %s export skipped: %s", provider, exc)
         return []
 
 

@@ -8,7 +8,6 @@ starts the single FastAPI service.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -33,8 +32,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         "All providers are native; starting the single FreeProxyAPI process.\n"
         "Pinned bridge commands are no longer required."
     )
-    with contextlib.suppress(KeyboardInterrupt):
-        subprocess.run([sys.executable, "-m", "freeproxy"], check=False)
+    try:
+        completed = subprocess.run([sys.executable, "-m", "freeproxy"], check=False)
+    except KeyboardInterrupt:
+        return
+    # A crashed child (bad config, busy port) must not look like a good start.
+    raise SystemExit(completed.returncode)
 
 
 if __name__ == "__main__":

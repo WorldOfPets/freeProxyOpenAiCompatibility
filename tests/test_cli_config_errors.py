@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 
 import pytest
 from pydantic import ValidationError
@@ -68,6 +69,61 @@ def test_settings_reject_host_with_port_or_bad_brackets(host: str) -> None:
 def test_settings_accept_hostnames_and_ipv6_literals(host: str) -> None:
     settings = Settings(_env_file=None, api_keys=KEY, host=host)
     assert settings.host == host
+
+
+@pytest.mark.parametrize(
+    ("host", "bind_host"),
+    [
+        ("[::1]", "::1"),
+        ("[fe80::1%eth0]", "fe80::1%eth0"),
+        ("*", "0.0.0.0"),
+        ("::1", "::1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("localhost", "localhost"),
+    ],
+)
+def test_settings_bind_host_is_what_uvicorn_can_bind(host: str, bind_host: str) -> None:
+    """``host`` keeps the URL form; only the bind address is normalized."""
+    settings = Settings(_env_file=None, api_keys=KEY, host=host)
+    assert settings.host == host
+    assert settings.bind_host == bind_host
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "127.0.0.1",
+        "localhost",
+        "0.0.0.0",
+        "*",
+        "::",
+        "::1",
+        "[::1]",
+        "fe80::1",
+        "fe80::1%eth0",
+        "::1:8080",
+    ],
+)
+def test_accepted_host_forms_yield_a_resolvable_bind_host(host: str) -> None:
+    """Every accepted FP_HOST must reach uvicorn as a resolvable address.
+
+    No server is started: ``getaddrinfo`` is the same lookup the socket bind
+    performs. Platforms without IPv6 (or without the named IPv6 zone) cannot
+    resolve the address; skip that case with the reason instead of faking it.
+    """
+    settings = Settings(_env_file=None, api_keys=KEY, host=host)
+
+    try:
+        socket.getaddrinfo(settings.bind_host, 18099, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        pytest.skip(f"platform cannot resolve bind host {settings.bind_host!r}: {exc}")
+
+
+def test_settings_accept_ipv6_literal_that_looks_like_host_port() -> None:
+    """``::1:8080`` is a valid IPv6 address, not host ``::1`` port 8080."""
+    settings = Settings(_env_file=None, api_keys=KEY, host="::1:8080")
+    assert settings.host == "::1:8080"
+    assert settings.bind_host == "::1:8080"
 
 
 @pytest.mark.parametrize("port", ["abc", "0", "65536", "-1", "12x"])
