@@ -195,12 +195,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--branch", default="master")
     args = parser.parse_args(argv)
 
-    result = sync(
-        args.source,
-        args.dest,
-        repo_url=args.repo_url,
-        branch=args.branch,
-    )
+    try:
+        result = sync(
+            args.source,
+            args.dest,
+            repo_url=args.repo_url,
+            branch=args.branch,
+        )
+    except (OSError, ValueError) as exc:
+        # Bad input or an unwritable destination is a user error, not a bug.
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     print(f"wiki: wrote {len(result.written)} page(s), removed {len(result.removed)} stale page(s)")
     return 0
 
