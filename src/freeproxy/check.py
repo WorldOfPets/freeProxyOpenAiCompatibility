@@ -21,7 +21,7 @@ from typing import Any
 
 import httpx
 
-from .cli_io import JsonErrorArgumentParser, json_dumps, make_output_robust
+from .cli_io import JsonErrorArgumentParser, emit_json_error, json_dumps, make_output_robust
 
 # Reuse the same .env/settings resolution as `freeproxy-status` so the two CLIs
 # never disagree about which gateway or client key is configured.
@@ -391,14 +391,24 @@ def main(
         parser.error("--timeout must be greater than zero")
 
     base_url, api_key, settings_error = _resolve_target(args)
-    report = run_checks(
-        base_url,
-        api_key,
-        model=args.model,
-        include_chat=not args.no_chat,
-        timeout=args.timeout,
-        transport=transport,
-    )
+    try:
+        report = run_checks(
+            base_url,
+            api_key,
+            model=args.model,
+            include_chat=not args.no_chat,
+            timeout=args.timeout,
+            transport=transport,
+        )
+    except httpx.InvalidURL as exc:
+        # A host:port in FP_HOST (or a raw fallback when Settings rejects it)
+        # reaches httpx as an invalid URL. It is a configuration mistake, not a
+        # failed probe, so report one clean error instead of a traceback.
+        message = f"invalid gateway URL: {exc}"
+        if args.json:
+            return emit_json_error(message, code=1)
+        print(f"freeproxy-check: error: {message}", file=sys.stderr)
+        return 1
     report.settings_error = settings_error
 
     if args.json:

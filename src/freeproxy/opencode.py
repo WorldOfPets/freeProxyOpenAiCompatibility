@@ -399,7 +399,13 @@ def prepare(
     ``dry_run`` the config is never created, replaced or backed up.
     """
     settings = _load_settings()
-    resolved = base_url or normalise_base_url(_gateway_base(settings))
+    try:
+        resolved = base_url or normalise_base_url(_gateway_base(settings))
+    except ValueError as exc:
+        # urlsplit raises ValueError for a malformed bracketed host. Settings
+        # rejects most of these first; this keeps direct prepare() callers and
+        # any future bind-host form from printing a traceback.
+        raise OpenCodeError(f"invalid gateway URL: {exc}") from None
     api_key, is_client_key = _client_key(settings)
 
     problem = _gateway_problem(resolved, api_key)

@@ -126,6 +126,10 @@ class _FakeSettings:
     server_limit_concurrency = 128
     shutdown_timeout_seconds = 10.0
 
+    @property
+    def bind_host(self) -> str:
+        return self.host
+
     def __init__(self, **overrides: Any) -> None:
         for key, value in overrides.items():
             setattr(self, key, value)

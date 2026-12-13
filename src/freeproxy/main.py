@@ -903,18 +903,24 @@ def _serve(settings: Settings) -> None:
     def _app_factory() -> FastAPI:
         return create_app(settings=settings)
 
-    uvicorn.run(
-        _app_factory,
-        factory=True,
-        host=settings.host,
-        port=settings.port,
-        log_config=None,
-        access_log=False,
-        server_header=False,
-        proxy_headers=False,
-        limit_concurrency=settings.server_limit_concurrency,
-        timeout_graceful_shutdown=int(settings.shutdown_timeout_seconds),
-    )
+    try:
+        uvicorn.run(
+            _app_factory,
+            factory=True,
+            host=settings.bind_host,
+            port=settings.port,
+            log_config=None,
+            access_log=False,
+            server_header=False,
+            proxy_headers=False,
+            limit_concurrency=settings.server_limit_concurrency,
+            timeout_graceful_shutdown=int(settings.shutdown_timeout_seconds),
+        )
+    except ConfigurationError as exc:
+        # uvicorn loads the factory without catching its exceptions, so a bad
+        # providers file would otherwise print a traceback. ConfigurationError
+        # is startup-only here; runtime errors keep their normal handling.
+        raise SystemExit(f"Configuration error: {exc}") from None
 
 
 def _port(value: str) -> int:
