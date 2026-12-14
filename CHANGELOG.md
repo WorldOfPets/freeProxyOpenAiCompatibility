@@ -22,6 +22,9 @@ The release process is described in [docs/release.md](docs/release.md).
 
 ### Fixed
 
+- `freeproxy-check --timeout` now rejects `nan`, `inf` and overflowing values
+  such as `1e400` with exit 2 instead of running an unbounded or undefined
+  probe (#187).
 - `freeproxy`, `freeproxy-check`, `freeproxy-verify` and `freeproxy-opencode`
   now report invalid `FP_HOST`/`FP_PORT` values and missing providers files as
   a short configuration error instead of a Python traceback (#194).

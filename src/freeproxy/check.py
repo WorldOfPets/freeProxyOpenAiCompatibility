@@ -12,6 +12,7 @@ reported.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from collections.abc import Sequence
@@ -339,6 +340,18 @@ def render(report: CheckReport) -> str:
     return "\n".join(lines)
 
 
+def _timeout_argument(value: str) -> float:
+    try:
+        timeout = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a number of seconds") from None
+    if not math.isfinite(timeout):
+        raise argparse.ArgumentTypeError("timeout must be a finite number")
+    if timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be greater than zero")
+    return timeout
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = JsonErrorArgumentParser(
         prog="freeproxy-check",
@@ -365,9 +378,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--timeout",
-        type=float,
+        type=_timeout_argument,
         default=PROBE_TIMEOUT_SECONDS,
-        help=f"probe timeout in seconds (default: {PROBE_TIMEOUT_SECONDS:g})",
+        help=(
+            "probe timeout in seconds, a finite number greater than zero "
+            f"(default: {PROBE_TIMEOUT_SECONDS:g})"
+        ),
     )
     parser.add_argument(
         "--no-chat",
@@ -386,9 +402,6 @@ def main(
     make_output_robust()
     parser = build_parser()
     args = parser.parse_args(argv)
-
-    if args.timeout <= 0:
-        parser.error("--timeout must be greater than zero")
 
     base_url, api_key, settings_error = _resolve_target(args)
     try:
