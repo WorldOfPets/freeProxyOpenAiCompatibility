@@ -513,12 +513,62 @@ def test_main_can_read_the_key_from_a_named_variable(
     assert seen["authorization"] == f"Bearer {OTHER_KEY}"
 
 
-@pytest.mark.parametrize("value", ["0", "-1"])
+@pytest.mark.parametrize("value", ["0", "-1", "-0.5"])
 def test_main_rejects_non_positive_timeout(value: str) -> None:
     with pytest.raises(SystemExit) as excinfo:
         check.main(["--base-url", BASE, "--api-key", KEY, "--timeout", value])
 
     assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "1e400"])
+def test_main_rejects_non_finite_timeout(value: str, capsys: pytest.CaptureFixture[str]) -> None:
+    # "=" keeps a value such as "-inf" from being read as an option.
+    with pytest.raises(SystemExit) as excinfo:
+        check.main(["--base-url", BASE, "--api-key", KEY, f"--timeout={value}"])
+
+    assert excinfo.value.code == 2
+    assert "finite" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "1e400"])
+def test_rejected_timeout_never_runs_a_probe(value: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("probe must not run")
+
+    with pytest.raises(SystemExit) as excinfo:
+        check.main(
+            ["--base-url", BASE, "--api-key", KEY, f"--timeout={value}"],
+            transport=httpx.MockTransport(handler),
+        )
+
+    assert excinfo.value.code == 2
+
+
+def test_main_rejects_non_numeric_timeout(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        check.main(["--base-url", BASE, "--api-key", KEY, "--timeout=abc"])
+
+    assert excinfo.value.code == 2
+    assert "number of seconds" in capsys.readouterr().err
+
+
+def test_main_json_rejects_non_finite_timeout(capsys: pytest.CaptureFixture[str]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("probe must not run")
+
+    with pytest.raises(SystemExit) as excinfo:
+        check.main(
+            ["--base-url", BASE, "--api-key", KEY, "--json", "--timeout", "nan"],
+            transport=httpx.MockTransport(handler),
+        )
+
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "finite" in payload["error"]
 
 
 @pytest.mark.parametrize(

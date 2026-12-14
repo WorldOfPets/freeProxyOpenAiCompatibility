@@ -85,6 +85,10 @@ uv run freeproxy-check --json       # машиночитаемый вывод
 uv run freeproxy-check --model auto --timeout 10
 ```
 
+`--timeout` принимает только конечное число больше нуля; `nan`, `inf` и
+переполнение (например, `1e400`) завершаются ошибкой аргумента с exit 2 до
+отправки probe-запросов.
+
 Ключ берётся из `FP_API_KEYS` в `.env`; его можно передать через `--api-key`
 или через переменную, заданную в `--api-key-env` (по умолчанию
 `FREEPROXY_API_KEY`). Адрес берётся из `FP_HOST`/`FP_PORT` или `--base-url`.
