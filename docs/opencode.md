@@ -1,6 +1,6 @@
 # OpenCode V2: подключение FreeProxyAPI
 
-Подключение шлюза к OpenCode V2: запуск, конфиг, модели, мульти-агентность, проверка и ошибки. Демо без ключа — [отдельный рецепт](opencode-demo-desktop.md).
+Подключение шлюза к OpenCode V2: запуск, конфиг, модели, мульти-агентность, проверка и ошибки. Демо без входа и ключа — [отдельный рецепт](#демо-без-входа-и-ключа-десктопный-opencode).
 
 ## Быстрый запуск
 
@@ -30,7 +30,7 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 ошибка/не-TTY, `2` — неверные аргументы; TUI требует TTY (в CI/pipe — `--dry-run`).
 
 Полная генерация — `freeproxy-setup --agent opencode`. Демо-лаунчеры
-`Запустить_демо.cmd`/`./start-demo.sh` — см. [opencode-demo-desktop.md](opencode-demo-desktop.md) (loopback, анонимно, квота 5/сутки, `FP_DEMO_ONLY=1`, без `FP_API_KEYS`/CORS).
+`Запустить_демо.cmd`/`./start-demo.sh` — см. [Демо без входа и ключа](#демо-без-входа-и-ключа-десктопный-opencode) (loopback, анонимно, квота 5/сутки, `FP_DEMO_ONLY=1`, без `FP_API_KEYS`/CORS).
 
 Инструкция для **OpenCode V2** (`opencode.jsonc`, `providers`, `models`); для V1 — [гайд миграции](https://opencode.ai/docs/migrate-v1).
 
@@ -130,16 +130,7 @@ opencode run --model freeproxy/coding "Напиши тест для rate limiter
 | Конкретный провайдер | `freeproxy/glm` и т.п. | без fallback |
 | Демо без входа | `freeproxy-demo/pollinations-demo` | Pollinations Classic при `FP_DEMO_PROVIDER=true` |
 
-Для агентной работы начинайте с `coding`; для принудительного провайдера — `glm` и т.п. (`X-FreeProxy-Provider` в примере не задан).
-
-### Демо без авторизации
-
-[`examples/opencode.demo.jsonc`](../examples/opencode.demo.jsonc) добавляет `freeproxy-demo`
-(`FreeProxyAPI Demo (no auth)` → `pollinations-demo`) при `FP_DEMO_PROVIDER=true`: без входа/ключа,
-без SLA (промпты могут логироваться). `demo-glm`/`demo-qwen`/`demo-deepseek`/`demo-giga` — не
-настоящие модели, а пункты через Pollinations. Лаунчеры копируют конфиг как `opencode.jsonc`
-(обычный — в `opencode.jsonc.normal-backup-N`), ставят `FP_ANONYMOUS_DAILY_REQUESTS=5` (обычно
-`1000`); агент `demo` отключает инструменты/компактацию.
+Для агентной работы начинайте с `coding`; для принудительного провайдера — `glm` и т.п. (`X-FreeProxy-Provider` в примере не задан). Демо без входа и ключа — [Демо без входа и ключа](#демо-без-входа-и-ключа-десктопный-opencode).
 
 ## Мульти-агентная схема
 
@@ -199,18 +190,113 @@ SDK работает, а OpenCode — нет: смотрите `opencode.jsonc`,
 
 | Симптом | Причина / решение |
 |---|---|
-| `Model unavailable: freeproxy/auto` | В `models` нет `auto` или провайдер не загрузился. Скопируйте полный пример. |
-| `Cannot initialize provider ... baseURL` | В `settings.baseURL` пусто/опечатка; нужен `http://127.0.0.1:8080/v1`. |
 | `401 invalid_api_key` | `FREEPROXY_API_KEY` не совпадает с `FP_API_KEYS`. |
 | `404 model_not_found` | Неизвестный namespace/модель в `modelID`; сверьтесь с `/v1/models`. |
 | `429` | Лимит клиента/шлюза/провайдера; смотрите `Retry-After`. |
 | `503 provider_unavailable` | Upstream не отвечает/cooldown; `/readyz`, логи upstream. |
-| Пустой ответ / обрыв | Сессия upstream истекла или лимит; переавторизуйте, проверьте `/health`. |
-| Tool call не приходит | Для GLM не включён `--agent-mode` или модель без tools. |
-| `OpenAI Chat stream ended without finish_reason` | Upstream без `finish_reason`; обновите его или `compatibility.requireFinishReason: false`. |
-| Долгий первый ответ | DeepSeek/GLM «думают»; `headerTimeout` увеличен, проверьте `timeout_seconds`. |
+
+### После `freeproxy-up` терминал заполняется буквами/символами
+
+`freeproxy-up` по умолчанию OpenCode не запускает. С `--opencode` без настоящего TTY
+(захваченный вывод, запуск из OpenCode) запуск пропускается с подсказкой; стартуйте
+`opencode` отдельно в терминале (`--no-opencode` — синоним пропуска).
+
+### Провайдер не появился
+
+- `opencode.jsonc` в проекте или `~/.config/opencode/`; V2-поле `providers`, а не
+  `provider`; `package` — `@opencode/ai/providers/openai-compatible`;
+  `settings.baseURL` заканчивается на `/v1`.
+- После изменения env перезапустите OpenCode (конфиг перечитывается сам, env —
+  нет).
+
+### `Model unavailable: freeproxy/auto`
+
+В `models` нет ключа `auto` или ошибка в `modelID`; скопируйте
+[`examples/opencode.jsonc`](../examples/opencode.jsonc) целиком.
+
+### `Cannot initialize provider ... baseURL`
+
+Пустая/битая переменная в `baseURL` или OpenCode не видит `FREEPROXY_API_KEY`
+(в PowerShell: `$env:FREEPROXY_API_KEY`).
+
+### Модель отвечает, но tools не работают
+
+- Нативные провайдеры используют prompt-shim: сломанный JSON даёт
+  `malformed_tool_call`, а не текст; Arena при непустом `tools` не выбирается,
+  демо-провайдер вычищает `tools`. Пробуйте `coding`/`qwen-coder`/`deepseek-chat`.
+- DeepSeek DSML разбирается в `tool_calls`; повторный `malformed_tool_call` —
+  сломанная разметка, повторите запрос. У модели должно быть `"tools": true`.
+
+### `OpenAI Chat stream ended without finish_reason`
+
+Upstream не прислал финальный chunk с `finish_reason`; обновите upstream.
+Временная мера в `opencode.jsonc` у модели (только если обрыв не теряет ответ):
+
+```jsonc
+"compatibility": { "requireFinishReason": false }
+```
+
+### Долгий первый ответ / обрыв
+
+DeepSeek «думает» долго; в примере `headerTimeout`/`chunkTimeout` увеличены.
+Проверьте `timeout_seconds` провайдера в `providers.json`; без SSE keep-alive от
+upstream увеличьте `chunkTimeout`.
+
+### Пустой ответ
+
+Истекла web-сессия провайдера или лимит. Проверьте `/readyz` и
+`freeproxy-auth status`, переавторизуйте аккаунт.
 
 ## 12. Ограничения
 
 - Chat Completions; есть stateless `/v1/responses` (Codex), Anthropic `/v1/messages` нет; медиа Qwen (`images`, `videos`) не объединены.
 - Провайдеры неофициальные: OpenCode ретраит запросы, upstream меняет лимиты — следите за логами и не ставьте агрессивный concurrency.
+
+## Демо без входа и ключа (десктопный OpenCode)
+
+Короткий рецепт для проверки свежей установки: без команд в Windows, `.env`, входа в аккаунт и API-ключа.
+
+Демо-лаунчеры в корне репозитория включают демо-режим, слушают только `127.0.0.1`, очищают клиентские ключи для своего процесса и ставят лимит 5 анонимных запросов в сутки:
+
+- Windows: `Запустить_демо.cmd` — двойной клик;
+- Linux/macOS: `./start-demo.sh` или `sh start-demo.sh`.
+
+Лаунчеры читают `.env` из корня чекаута (даже при запуске из подкаталога) так же, как шлюз (`python-dotenv`: `export`, BOM, табы); относительные пути из `.env` разрешаются от корня. Для своего процесса принудительно ставятся `FP_HOST=127.0.0.1`, `FP_ALLOW_ANONYMOUS=true`, `FP_ANONYMOUS_DAILY_REQUESTS=5`, пустые `FP_API_KEYS` и `FP_CORS_ORIGINS`, а также `FP_DEMO_ONLY=1` — доступен только демо-провайдер. `FP_PORT` и `FP_PROVIDERS_FILE` не переопределяются. Любое значение `FP_DEMO_PROVIDER`, кроме `1`/`true`/`yes`/`on`/`t`/`y`, — отказ: лаунчер завершится, ничего не устанавливая.
+
+[`examples/opencode.demo.jsonc`](../examples/opencode.demo.jsonc) добавляет `freeproxy-demo` (`FreeProxyAPI Demo (no auth)` → `pollinations-demo`) при `FP_DEMO_PROVIDER=true`: без входа/ключа, без SLA (промпты могут логироваться). Лаунчеры копируют конфиг как `opencode.jsonc` (обычный — в `opencode.jsonc.normal-backup-N`), ставят `FP_ANONYMOUS_DAILY_REQUESTS=5` (обычно `1000`); агент `demo` отключает инструменты/компактацию.
+
+### Что реально подключено
+
+| Сеть | Нужен вход в её сервис | Что выбрать в демо |
+|---|---|---|
+| GLM / Z.AI | Да, токен входа | `demo-glm` |
+| Qwen Chat | Да, токен входа | `demo-qwen` |
+| DeepSeek Web | Да, токен входа | `demo-deepseek` |
+| GigaChat (Sber) | Да, `GIGA_AUTH_KEY` | `demo-giga` |
+| Pollinations Classic | Нет, единственный no-auth | `pollinations-demo` |
+
+`demo-glm`, `demo-qwen`, `demo-deepseek` и `demo-giga` — **не настоящие модели** этих сетей, а демо-пункты; все четыре отвечают через публичный Pollinations. Настоящим моделям нужна авторизация в своих сервисах. `freeproxy/auto` и обычные модели отключены через `FP_DEMO_ONLY=1`; для них нужны настоящие токены/ключи.
+
+### Проверка с нуля в Windows
+
+Нужен `uv`; если его нет, лаунчер попробует `python`, иначе покажет ссылку на установку `uv`. Python 3.12 `uv` подтянет сам.
+
+1. В папке репозитория дважды кликните `Запустить_демо.cmd`. Откроется чёрное окно с английскими строками — не закрывайте его, пока пользуетесь OpenCode. Проверка шлюза: `http://127.0.0.1:8080/health` → `{"status":"ok",...}`.
+2. Откройте десктопный OpenCode → **Open Project / Открыть папку** → папку репозитория. Лаунчер уже установил демо-конфиг как корневой `opencode.jsonc`, обычный сохранил в `opencode.jsonc.normal-backup-N`. Если моделей нет, переоткройте папку; затем полностью закройте OpenCode (включая трей) и запустите снова.
+3. `/models` → провайдер **FreeProxyAPI Demo (no auth)** → модели `pollinations-demo`, `demo-glm`, `demo-qwen`, `demo-deepseek`, `demo-giga`. По умолчанию выбрана `pollinations-demo`.
+4. Отправьте короткое сообщение, например `привет`. Первый ответ обычно ~3 с, следующий подряд — до 45 с (лимит бесплатного Pollinations, не ошибка). При `Prompt too long ... 16,000 characters max` выберите модель из **FreeProxyAPI Demo (no auth)**, а не `freeproxy/auto`, и наберите `/new`: шлюз сам обрезает такие запросы, но свежая сессия без тяжёлого промпта и инструментов быстрее.
+5. После пятого запроса шлюз ответит `429`. Чтобы продолжить сразу, закройте окно шлюза и снова запустите `Запустить_демо.cmd` — счётчик обнулится. Либо дождитесь следующего дня.
+
+### Linux / macOS
+
+```sh
+./start-demo.sh
+```
+
+Если бит исполнения не сохранился: `sh start-demo.sh`. Скрипт перейдёт в корень репозитория и запустит `uv run freeproxy-demo`; без `uv` — `python3 -m freeproxy.demo` (в `src/`-раскладке только с установленным пакетом: `uv sync`, `pip install -e .` или активный venv). Дальше откройте папку репозитория в десктопном OpenCode, `/models`, выберите демо-модель и отправьте запрос.
+
+### Важно
+
+- Все демо-запросы уходят в публичный Pollinations и могут логироваться третьей стороной. **Не отправляйте секреты, пароли, ключи и персональные данные.**
+- Демо-переменные действуют только в процессе лаунчера; обычный запуск через `uv run freeproxy` не меняется.
+- Демо-конфиг ставится только при включённом демо. Вернуть обычный: скопируйте нужный `opencode.jsonc.normal-backup-N` обратно в `opencode.jsonc` (самый свежий — по времени изменения). Чтобы демо не запускалось, укажите `FP_DEMO_PROVIDER=false` в `.env`: лаунчер завершится и конфиг не тронет.

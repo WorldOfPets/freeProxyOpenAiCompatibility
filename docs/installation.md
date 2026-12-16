@@ -163,7 +163,7 @@ uvicorn; неизвестный аргумент или некорректный
 `scripts/run_upstreams.py` — deprecated-алиас (bridge-портов `3001`/`3264`/`9655` нет): запускает
 `freeproxy`, `--help` ничего не запускает, неизвестные аргументы — код `2`, код выхода `freeproxy`
 пробрасывается. Демо-лаунчеры (`freeproxy-demo`) —
-[providers/pollinations.md](providers/pollinations.md#pollinations-classic-демо-провайдер); их
+[providers.md](providers.md#pollinations-classic-демо-провайдер); их
 `--help`/`--version` безопасны (до чтения `.env` и перезаписи `opencode.jsonc`), неизвестные
 аргументы — код `2`; обычный `freeproxy` держит демо выключенным.
 

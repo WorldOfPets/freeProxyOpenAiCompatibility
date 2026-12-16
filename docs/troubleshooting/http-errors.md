@@ -130,7 +130,7 @@ Upstream вернул `200`, но не JSON (или сломанный JSON) —
 
 - **Qwen:** тело с `_____tmd_____/punish` — Aliyun WAF Access Verification; теперь приходит как `503 upstream_waf_blocked` с `verification_reason=waf` (раньше `502 upstream_error`). Запустите `uv run freeproxy-verify --provider qwen` или сервис с `FP_QWEN_HEADLESS=false`, пройдите слайдер и повторите. Первый round-trip (токен, создание чата, заголовки completion POST) ограничен 90 с, challenge не ждёт полный `timeout_ms`. Стрим без событий дольше `timeout_ms` → `503 upstream_unavailable` (`Qwen stream stalled`). Очистка (снятие handle, удаление чата) — до 5 с на шаг, не блокирует завершение/disconnect.
 
-`502 stream_incomplete` (clean EOF без терминального кадра в non-streaming) — [Sticky chat](sticky-chat.md#502-stream_incomplete). Ошибки egress (`proxy_unavailable`, `egress_destination_denied`) — [egress.md](egress.md).
+`502 stream_incomplete` (clean EOF без терминального кадра в non-streaming) — [Sticky chat](../providers/sticky-chat.md#502-stream_incomplete). Ошибки egress (`proxy_unavailable`, `egress_destination_denied`) — [egress.md](egress.md).
 
 ### Upstream вернул 401/403
 

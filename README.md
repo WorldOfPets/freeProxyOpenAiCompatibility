@@ -132,7 +132,7 @@ uv run freeproxy-check
 | [Sticky chat](docs/providers/sticky-chat.md) | [YandexGPT](docs/providers/yandexgpt.md) | [Arena](docs/providers/arena-experimental.md) | [GigaChat](docs/gigachat.md) |
 | [Лимиты](docs/rate-limiting.md) | [Архитектура](docs/architecture.md) | [Egress-прокси](docs/egress-proxy.md) | [Portable](docs/portable.md) |
 | [Диагностика](docs/troubleshooting.md) | [Агенты](docs/agents.md) | [OpenCode](docs/opencode.md) | [Глоссарий](docs/glossary.md) |
-| [Release](docs/release.md) | [CHANGELOG](CHANGELOG.md) | [Contributing](CONTRIBUTING.md) | [Security](SECURITY.md) |
+| [Release](CONTRIBUTING.md#releases) | [CHANGELOG](CHANGELOG.md) | [Contributing](CONTRIBUTING.md) | [Security](SECURITY.md) |
 
 ## Разработка
 

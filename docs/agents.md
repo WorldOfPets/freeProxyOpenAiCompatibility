@@ -20,9 +20,9 @@ uv run freeproxy-setup --agent all --yes
 | OpenCode | `auto` | 2.3.2: чат, streaming, алиасы | [opencode.md](agents/opencode.md) |
 | Codex CLI | `auto` | 0.80.0: `exec`; 0.81+ через Responses API (`/v1/responses`) | [codex.md](agents/codex.md) |
 | Continue | `auto` | CLI 1.5.47: headless-проверка (`continue-ok`) | [continue.md](agents/continue.md) |
-| Cline | `manual` | вручную в UI, 2026-11-28 | [cline.md](agents/cline.md) |
-| Roo Code | `manual` | вручную в UI, 2026-11-28 | [roo.md](agents/roo.md) |
-| Cursor | `manual` | 3.32.10: нет Override Base URL; CLI для старых сборок | [cursor.md](agents/cursor.md) |
+| Cline | `manual` | вручную в UI, 2026-11-28 | [Cline](#cline) |
+| Roo Code | `manual` | вручную в UI, 2026-11-28 | [Roo Code](#roo-code) |
+| Cursor | `manual` | 3.32.10: нет Override Base URL; CLI для старых сборок | [Cursor](#cursor) |
 | Claude Code | `incompatible` | мост LiteLLM 1.112.2 + Claude Code 2.1.304 (2026-12-12, macOS): чат, streaming, tool use на DeepSeek; 2.1.337/Windows — чат и streaming (2026-12-05) | [claude.md](agents/claude.md) |
 
 Владелец матрицы: maintainers. Сверка: перед релизом; последняя редакция — 2026-12-12.
@@ -169,6 +169,46 @@ Stateless-подмножество Responses API: `input` (строка/items), 
 | Claude Code | Чат, streaming и tool use через LiteLLM 1.112.2; tool use подтверждён на DeepSeek (2026-12-12, Claude Code 2.1.304), Qwen и GLM не проверены. Anthropic thinking, `cache_control`, server tools и vision не поддерживаются/не проверены; forced `tool_choice` не проверен. На Windows Bash требует Git Bash, Read/Write работают без него. Большой системный промпт и tools упираются в `FP_MAX_BODY_BYTES`/`FP_MAX_OUTPUT_TOKENS`. |
 
 Названия пунктов GUI в Cline и Roo меняются между релизами; значения настроек прежние.
+
+## Cline
+
+Cline — GUI-расширение VS Code; проверено вручную в UI 2026-11-28. Файлового конфига нет: `freeproxy-setup --agent cline` только печатает значения и не трогает storage Cline. Общие требования и модели — в [матрице поддержки](#матрица-поддержки).
+
+Запустите `uv run freeproxy-setup --agent cline` и перенесите значения в VS Code: Cline → **Settings** → **API Configuration**:
+
+1. **API Provider**: `OpenAI Compatible`.
+2. **Base URL**: `http://127.0.0.1:8080/v1` (Cline сам дописывает `/chat/completions`).
+3. **API Key**: клиентский ключ из `FP_API_KEYS` (хранится настройками Cline).
+4. **Model ID**: `coding` (или другой алиас из общей таблицы).
+
+Проверка: в чате выберите модель и отправьте `Reply with exactly: cline-ok`. Ожидаемый ответ: `cline-ok`. Проверка ручная, в среде проверки не выполнялась.
+
+## Cursor
+
+Cursor 3.32.10 **несовместим** с FreeProxyAPI (проверено 2026-11-28). Файлового конфига нет: `freeproxy-setup --agent cursor` только печатает справку и не настраивает ни IDE, ни CLI; в 3.32.10 нет **Override OpenAI Base URL**, применить значения нельзя. Значения для старых сборок, где override ещё был:
+
+- Base URL: `http://127.0.0.1:8080/v1`
+- API key: клиентский ключ из `FP_API_KEYS` (не вставляйте в файл репозитория)
+- Model ID: алиас или namespaced ID, например `deepseek/deepseek-chat`
+
+Проверка:
+
+```bash
+uv run freeproxy-setup --agent cursor
+```
+
+## Roo Code
+
+Roo Code — GUI-расширение VS Code; проверено вручную в UI 2026-11-28. Файлового конфига нет: `freeproxy-setup --agent roo` только печатает значения и не трогает storage Roo. Общие требования и модели — в [матрице поддержки](#матрица-поддержки).
+
+Запустите `uv run freeproxy-setup --agent roo` и перенесите значения в VS Code: Roo Code → **Settings** → **Providers**:
+
+1. **Provider**: `OpenAI Compatible`.
+2. **Base URL**: `http://127.0.0.1:8080/v1` (Roo сам дописывает `/chat/completions`).
+3. **API Key**: клиентский ключ из `FP_API_KEYS` (хранится самим Roo).
+4. **Model ID**: `coding` (или другой алиас из общей таблицы).
+
+Проверка: в чате выберите модель и отправьте `Reply with exactly: roo-ok`. Ожидаемый ответ: `roo-ok`. Проверка ручная, в среде проверки не выполнялась.
 
 ## Безопасность
 

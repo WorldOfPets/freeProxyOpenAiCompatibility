@@ -1,4 +1,6 @@
-# Arena.ai — исследование провайдера
+# Исследования провайдеров
+
+## Arena.ai — исследование провайдера
 
 Arena.ai — платформа сравнения и рейтинга AI-моделей, а не поставщик
 inference-доступа. Публичного API нет, ToS запрещают автоматизацию; в этом
@@ -13,9 +15,9 @@ inference-доступа. Публичного API нет, ToS запрещаю�
 - **Задача:** [#14](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/14)
 - **PR исследования:** [#50](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/pull/50)
 - **Связанный трекер:** [#2](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/2)
-- **Реализация в форке:** [arena-experimental.md](../providers/arena-experimental.md)
+- **Реализация в форке:** [arena-experimental.md](providers/arena-experimental.md)
 
-## Краткий вывод
+### Краткий вывод
 
 `arena.ai` — чат «модель против модели», голосование и таблицы лидеров. Публичного self-serve API, API-ключей и документации нет; early-access Max Router API не является публичным документированным API для автоматизированных клиентов.
 
@@ -23,7 +25,7 @@ ToS (обновление **2026-02-23**) запрещают программн�
 
 **Итог:** upstream — `not planned`; в этом форке — `implemented (experimental, opt-in)`. Остаточный риск для аккаунта — **высокий**, см. [Оценку риска для аккаунтов](#оценка-риска-для-аккаунтов).
 
-## Матрица проверки
+### Матрица проверки
 
 Шкала риска: низкий / средний / высокий. Риск указан для аккаунта Arena, а не для доступности функции.
 
@@ -42,7 +44,7 @@ ToS (обновление **2026-02-23**) запрещают программн�
 | Каталог моделей | Публичный `GET /nextjs-api/model-catalog` без авторизации | Кэш 300 с; `/v1/models` — статический fallback; чат по публичному имени при недоступном каталоге — `503` (UUID принимается) | Средний |
 | Коммерческое использование / перепродажа | Запрещены | Не поддерживаются; для дистрибутива рекомендуется `enabled: false` | Высокий |
 
-## Оценка риска для аккаунтов
+### Оценка риска для аккаунтов
 
 Оценка для владельца аккаунта Arena и не зависит от качества кода: даже рабочий клиент остаётся автоматизированным доступом, который ToS запрещает.
 
@@ -59,11 +61,11 @@ ToS (обновление **2026-02-23**) запрещают программн�
 | Детекция автоматизации | Средняя | Высокий | **Высокий** | Низкая частота, один запрос за раз, ручной challenge, без stealth-обхода |
 | Распространение или зеркалирование Output | Высокая | Высокий | **Высокий** | Не публиковать ответы и не отдавать третьим лицам; только локально; не коммерциализировать |
 
-### Остаточный риск
+#### Остаточный риск
 
 **Высокий.** Автоматизированный доступ нельзя сделать ToS-compliant без официального разрешения Arena. Лимиты, выделенный аккаунт, local-only и ручной challenge уменьшают вероятность обнаружения и масштаб последствий, но не дают разрешения и не снимают юридический риск. Снизить его может только официальный API и изменение условий.
 
-### Рекомендации
+#### Рекомендации
 
 - **Аккаунт и локальность.** Один выделенный аккаунт на пользователя; только
   loopback, не выставлять в интернет и не подключать к публичному сервису.
@@ -83,13 +85,13 @@ ToS (обновление **2026-02-23**) запрещают программн�
   `config/providers.docker.json`), включение — локальный opt-in через
   `config/providers.local.json`.
 
-## Детали
+### Детали
 
-### 1. Официального публичного API нет
+#### 1. Официального публичного API нет
 
 На сайте нет документации API, ключей, OAuth или SDK; `/docs` отдаёт клиентское приложение. Endpoint'ы `/api/` и `/nextjs-api/` закрыты в `robots.txt`. В FAQ работа с предприятиями и разработчиками упоминается только в контексте оценки моделей (evaluations), а не публичного API генерации. Early access Max Router API вывод не меняет.
 
-### 2. Условия использования запрещают автоматизацию
+#### 2. Условия использования запрещают автоматизацию
 
 ToS (Arena Intelligence, Inc.; обновление **2026-02-23**) запрещают: «access the
 Services through programmatic or automated means or automatically query the
@@ -105,7 +107,7 @@ ToS также устанавливают один аккаунт на поль�
 компании немедленно приостановить или прекратить доступ при нарушении без
 предварительного уведомления.
 
-### 3. Arena не является поставщиком моделей
+#### 3. Arena не является поставщиком моделей
 
 ToS указывают, что Arena отдаёт «the raw output of third-party AI Services for
 comparison purposes only» и не является поставщиком этих AI-сервисов или их
@@ -113,7 +115,7 @@ comparison purposes only» и не является поставщиком эт�
 AI-сервисам с неясной конфиденциальностью; ответственность за их условия и
 отправленные данные лежит на пользователе.
 
-### 4. Ключевые риски
+#### 4. Ключевые риски
 
 - Нарушение правил даёт право немедленно приостановить или прекратить доступ; возможны удаление аккаунта и потеря данных.
 - Нет публичного SLA, лимитов и договора на автоматизированные запросы.
@@ -122,7 +124,7 @@ AI-сервисам с неясной конфиденциальностью; о
 - Автоматизация может быть обнаружена; API и Cloudflare/reCAPTCHA могут измениться без предупреждения.
 - Полный risk register — [Оценка риска для аккаунтов](#оценка-риска-для-аккаунтов).
 
-### 5. Что было реализовано
+#### 5. Что было реализовано
 
 - нативный провайдер `native/arena.py` с Playwright, cookies `arena-auth-prod-v1.*` из `secrets/tokens.json`, запросы через `page.evaluate(fetch(...))` внутри `arena.ai`;
 - reCAPTCHA-токен `chat_submit` best-effort, ручной Cloudflare/reCAPTCHA;
@@ -131,7 +133,7 @@ AI-сервисам с неясной конфиденциальностью; о
 
 Подробности — [Реализация в этом форке](#реализация-в-этом-форке).
 
-### 6. Неофициальные мосты: технически это работает
+#### 6. Неофициальные мосты: технически это работает
 
 На 2026-12-03 существуют [CloudWaddie/LMArenaBridge](https://github.com/CloudWaddie/LMArenaBridge), [deanxv/lmarena2api](https://github.com/deanxv/lmarena2api) и [dongjuthedeveloper/LMArena-Api](https://github.com/dongjuthedeveloper/LMArena-Api) — OpenAI/Anthropic-совместимые фасады над evaluation API Arena. Типовая схема: вход в реальный аккаунт в браузере; мост забирает cookies `arena-auth-prod-v1.0`/`.1` (иногда `__cf_bm`, `_vcrr_*`), использует Playwright/Camoufox для Cloudflare Turnstile/reCAPTCHA и вызывает внутренний API.
 
@@ -144,9 +146,9 @@ AI-сервисам с неясной конфиденциальностью; о
 
 Поэтому upstream выбрал `not planned`: код, который автоматически обходит защиты и нарушает ToS, в upstream не добавляется. В этом форке реализации — осознанный experimental opt-in с принятием риска.
 
-### 7. Реализованный вариант «как Qwen»
+#### 7. Реализованный вариант «как Qwen»
 
-Код — [`src/freeproxy/native/arena.py`](../../src/freeproxy/native/arena.py), тесты — [`tests/test_native_arena.py`](../../tests/test_native_arena.py) и [`tests/test_arena_cookies.py`](../../tests/test_arena_cookies.py). Playwright держит страницу `arena.ai`, запросы идут через `page.evaluate`. Отличия от Qwen:
+Код — [`src/freeproxy/native/arena.py`](../src/freeproxy/native/arena.py), тесты — [`tests/test_native_arena.py`](../tests/test_native_arena.py) и [`tests/test_arena_cookies.py`](../tests/test_arena_cookies.py). Playwright держит страницу `arena.ai`, запросы идут через `page.evaluate`. Отличия от Qwen:
 
 - авторизация **только на cookies**: `arena-auth-prod-v1.0` и `arena-auth-prod-v1.1` (допускается точное имя `arena-auth-prod-v1`); токена в `localStorage` нет;
 - reCAPTCHA-токен `chat_submit` через `grecaptcha.enterprise.execute` запрашивается на каждый вызов и может быть пустым, если `grecaptcha` не загрузился;
@@ -157,12 +159,12 @@ AI-сервисам с неясной конфиденциальностью; о
 
 Нужен отдельный адаптер с cookie-авторизацией, reCAPTCHA-токеном, парсером Arena и управлением сессиями. Реализация работает, но остаётся экспериментальной, не поддерживает tools и нарушает ToS.
 
-## Реализация в этом форке
+### Реализация в этом форке
 
-### Что именно реализовано
+#### Что именно реализовано
 
 - **Транспорт.**
-  [`src/freeproxy/native/arena.py`](../../src/freeproxy/native/arena.py)
+  [`src/freeproxy/native/arena.py`](../src/freeproxy/native/arena.py)
   запускает Playwright (Chrome/Chromium), держит страницу `arena.ai` и
   выполняет `fetch` через `page.evaluate`.
 - **Авторизация.** Cookies `arena-auth-prod-v1.*` из `secrets/tokens.json`;
@@ -188,7 +190,7 @@ AI-сервисам с неясной конфиденциальностью; о
 - **Лимиты.** `max_rpm: 2`, `max_concurrency: 1`, `max_requests_per_day: 100`,
   `max_retries: 0`, `timeout_seconds: 600`, `queue_timeout_seconds: 120`.
 
-### Ограничения
+#### Ограничения
 
 - **Headless и Cloudflare.** `FP_ARENA_HEADLESS` по умолчанию `true`; в
   headless Cloudflare может показывать `Just a moment...`, а `grecaptcha` быть
@@ -214,34 +216,34 @@ AI-сервисам с неясной конфиденциальностью; о
   ToS; возможна блокировка. Не production-провайдер и не замена официальному
   API.
 
-### Тесты и проверки
+#### Тесты и проверки
 
-- [`tests/test_native_arena.py`](../../tests/test_native_arena.py) — парсер
+- [`tests/test_native_arena.py`](../tests/test_native_arena.py) — парсер
   Vercel-потока, OpenAI-чанки, ошибки, каталог, payload, non-stream, stream,
   `503` без cookies, `404` для неизвестной модели, `/v1/models`. Используются
   `httpx.MockTransport`, `httpx.ASGITransport` и fake transport; сети нет.
-- [`tests/test_arena_cookies.py`](../../tests/test_arena_cookies.py) — detection
+- [`tests/test_arena_cookies.py`](../tests/test_arena_cookies.py) — detection
   cookies, точное имя и числовые чанки, статус checker'а, stale token без
   cookies.
-- [`tests/test_units.py`](../../tests/test_units.py) — alias `arena-ai`, порядок
+- [`tests/test_units.py`](../tests/test_units.py) — alias `arena-ai`, порядок
   fallback, отсутствие Arena в `reasoning`/`vision`.
-- [`tests/test_doctor.py`](../../tests/test_doctor.py) — платформа и браузерные
+- [`tests/test_doctor.py`](../tests/test_doctor.py) — платформа и браузерные
   зависимости.
 - Полный suite: `uv run python -m pytest -q`. Ручная проверка: non-stream
   `HTTP 200`, `content="pong"`; stream `HTTP 200` с OpenAI chunks и `[DONE]` на
   `arena/gemini-3.8-flash-high`.
 
-### Соответствие acceptance criteria issue #14
+#### Соответствие acceptance criteria issue #14
 
 | Acceptance criterion | Статус |
 |---|---|
 | Research doc с выводами и ссылками | ✓ этот документ |
 | Решение: реализовать / отложить / not planned | ✓ `implemented (experimental, opt-in) in this fork`; upstream — `not planned` |
 | Если реализуем — тесты с mock transport | ✓ `tests/test_native_arena.py`, `tests/test_arena_cookies.py` |
-| Docs | ✓ этот документ, [arena-experimental.md](../providers/arena-experimental.md), `providers.md`, `opencode.md`, `troubleshooting.md` |
+| Docs | ✓ этот документ, [arena-experimental.md](providers/arena-experimental.md), `providers.md`, `opencode.md`, `troubleshooting.md` |
 | Конфиг | ✓ `config/providers.json`, `config/providers.docker.json`, alias `arena-ai` |
 
-## Решение
+### Решение
 
 **`implemented (experimental, opt-in)` в этом форке. Upstream остаётся `not planned`.**
 
@@ -255,15 +257,15 @@ Issue #14 закрыт PR #50 с research-документом и решение
 
 Меры снижения риска — [Рекомендации](#рекомендации).
 
-### Альтернатива без кода Arena в репозитории
+#### Альтернатива без кода Arena в репозитории
 
-Запустить сторонний мост отдельно и подключить к FreeProxyAPI как обычный OpenAI-совместимый провайдер (пример `local` в [providers.md](../providers.md)). Кода, автоматизирующего защиты Arena, в репозитории нет; ответственность за ToS и аккаунт несёт пользователь.
+Запустить сторонний мост отдельно и подключить к FreeProxyAPI как обычный OpenAI-совместимый провайдер (пример `local` в [providers.md](providers.md)). Кода, автоматизирующего защиты Arena, в репозитории нет; ответственность за ToS и аккаунт несёт пользователь.
 
-## Альтернативы
+### Альтернативы
 
-Уже поддерживаются нативные GLM, Qwen и DeepSeek, GigaChat — по официальному OpenAI-совместимому API ([providers.md](../providers.md)). Разумнее расширяться провайдерами с публичным OpenAI-совместимым API и документированными лимитами: OpenRouter, Groq, Google AI Studio / Gemini OpenAI-compat, Mistral, Cerebras. Они добавляются как обычный HTTP-провайдер в `config/providers.json` (`base_url`, `api_key` через `${ENV_VAR}`, `auth_mode`, `models`, `max_rpm`) и тестируются через `httpx.MockTransport`. В репозитории они **не** интегрированы; это кандидаты.
+Уже поддерживаются нативные GLM, Qwen и DeepSeek, GigaChat — по официальному OpenAI-совместимому API ([providers.md](providers.md)). Разумнее расширяться провайдерами с публичным OpenAI-совместимым API и документированными лимитами: OpenRouter, Groq, Google AI Studio / Gemini OpenAI-compat, Mistral, Cerebras. Они добавляются как обычный HTTP-провайдер в `config/providers.json` (`base_url`, `api_key` через `${ENV_VAR}`, `auth_mode`, `models`, `max_rpm`) и тестируются через `httpx.MockTransport`. В репозитории они **не** интегрированы; это кандидаты.
 
-## Условия пересмотра
+### Условия пересмотра
 
 Вернуться к официальной интеграции можно при одновременном выполнении условий:
 
@@ -272,9 +274,9 @@ Issue #14 закрыт PR #50 с research-документом и решение
 3. ToS явно разрешают автоматизированные запросы и проксирование/передачу ответов третьим лицам.
 4. Опубликованы лимиты, streaming и поддержка вызова инструментов.
 
-Текущая реализация **не ждёт** официального API: это risk-accepted experiment. Если API появится, адаптер заменить обычным HTTP-провайдером или выключить. Для upstream: OpenAI-совместимый API — обычный HTTP-провайдер в `config/providers.json` (по образцу `local` из [providers.md](../providers.md)); несовместимый — нативный адаптер по образцу `native/giga.py`; тесты с `httpx.MockTransport`, обновление `docs/providers.md` и `README.md`.
+Текущая реализация **не ждёт** официального API: это risk-accepted experiment. Если API появится, адаптер заменить обычным HTTP-провайдером или выключить. Для upstream: OpenAI-совместимый API — обычный HTTP-провайдер в `config/providers.json` (по образцу `local` из [providers.md](providers.md)); несовместимый — нативный адаптер по образцу `native/giga.py`; тесты с `httpx.MockTransport`, обновление `docs/providers.md` и `README.md`.
 
-## Ссылки
+### Ссылки
 
 Внешние ссылки проверены 2026-12-03; относительные указывают на файлы этого репозитория. `arena.ai` может отвечать `403` автоматическим HTTP-клиентам из-за Cloudflare — это ожидаемо.
 
@@ -284,12 +286,141 @@ Issue #14 закрыт PR #50 с research-документом и решение
 - [Условия использования](https://arena.ai/terms-of-use) — запрет автоматизированного доступа и ограничения на ответы (обновление 2026-02-23).
 - [FAQ](https://arena.ai/faq) — описание сервиса и направления оценки моделей.
 - [robots.txt](https://arena.ai/robots.txt) — `Disallow: /api/`, `Disallow: /nextjs-api/`.
-- [Исходник адаптера](../../src/freeproxy/native/arena.py).
-- [Тесты адаптера](../../tests/test_native_arena.py).
-- [Тесты cookies](../../tests/test_arena_cookies.py).
-- [Конфиг `providers.json`](../../config/providers.json).
-- [Конфиг `providers.docker.json`](../../config/providers.docker.json).
-- [Экспериментальный провайдер](../providers/arena-experimental.md).
+- [Исходник адаптера](../src/freeproxy/native/arena.py).
+- [Тесты адаптера](../tests/test_native_arena.py).
+- [Тесты cookies](../tests/test_arena_cookies.py).
+- [Конфиг `providers.json`](../config/providers.json).
+- [Конфиг `providers.docker.json`](../config/providers.docker.json).
+- [Экспериментальный провайдер](providers/arena-experimental.md).
 - [CloudWaddie/LMArenaBridge](https://github.com/CloudWaddie/LMArenaBridge) — неофициальный OpenAI/Anthropic-совместимый мост.
 - [deanxv/lmarena2api](https://github.com/deanxv/lmarena2api) — неофициальный прокси с cookie-пулом.
 - [dongjuthedeveloper/LMArena-Api](https://github.com/dongjuthedeveloper/LMArena-Api) — неофициальный прокси.
+
+## Исследование: провайдер без авторизации на 5–10 запросов
+
+Нужен демо/fallback-путь для проверки установки шлюза без браузерной авторизации и секретов. Оставлен только Pollinations Classic — выключенный по умолчанию opt-in, не для реальной работы.
+
+> **Дата:** 2026-11-30 · **Обновлено:** 2026-11-30
+> **Статус:** заморожено (историческое исследование)
+> **Решение:** оставлен только Pollinations Classic как opt-in демо-провайдер; остальные кандидаты — `not planned`.
+
+Связано с issue #15 и пунктом 13 трекера #2.
+
+### Задача
+
+Нужен **только демонстрационный/fallback** путь для проверки установки шлюза без браузерной авторизации и секретов. Ограничение шлюза — 5–10 запросов; upstream может быть либеральнее. Провайдер не должен включаться случайно и использоваться для реальной работы.
+
+### Кандидаты
+
+| Кандидат | Авторизация | Лимиты и стабильность | ToS и приватность | Решение |
+|---|---|---|---|---|
+| [Pollinations Classic](https://text.pollinations.ai/) | Нет, ключ не нужен | Официальный [OpenAI-совместимый endpoint](https://github.com/pollinations/pollinations/blob/master/APIDOCS.md) `POST /openai`; один запрос на IP одновременно, не чаще 45 с, до 100 ответов в сутки; сверх лимита `402` (или `429` для `HEAD`) с `Retry-After`. best-effort, без SLA, результаты могут кэшироваться. | [Terms](https://pollinations.ai/terms), [Privacy](https://pollinations.ai/privacy). Публичный сервис: промпты покидают машину и могут логироваться/кэшироваться. | **Реализован** как opt-in демо-провайдер; локальный предохранитель 60 запросов/мин и 1000 запросов/день, чтобы клиент не упирался в собственный `429`. |
+| [DuckDuckGo AI Chat](https://duckduckgo.com/?ia=chat) | Нет входа в аккаунт, но есть внутренний handshake-токен | Нет документированного публичного Chat Completions API; протокол веб-страницы меняется без уведомления. | Публичный web-продукт без публичного API; использование внутреннего endpoint через прокси — риск нарушить ToS. | **Not planned**: нестабильный протокол и неясные ToS. |
+| [AI Horde](https://aihorde.net/) | Анонимный режим с низким приоритетом; для нормального доступа нужен API key | Ответы зависят от community-воркеров; нет гарантированного OpenAI-совместимого `/chat/completions` с тем же контрактом SSE/tool calls. | [API docs](https://aihorde.net/api/) описывают квоты и ключи; анонимный доступ не гарантирует даже демо-ответа. | **Not planned**: ключ/очередь и несовместимый контракт. |
+| [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/), [OpenRouter free](https://openrouter.ai/models?max_price=0), [HF Inference](https://huggingface.co/docs/inference-providers) | Нужен аккаунт и API key | Free tier есть, но «без авторизации» нет; лимиты привязаны к аккаунту. | Официальные ToS; ключ нельзя хранить в репозитории. | **Not planned**: не подходят под критерий «без секретов». |
+
+### Почему Pollinations Classic
+
+- Единственный кандидат с **документированным** OpenAI-совместимым endpoint'ом без ключа: `https://text.pollinations.ai/openai`.
+- Модель по умолчанию — `openai-fast` (алиас `openai`), из `GET https://text.pollinations.ai/models`.
+- В локальном конфиге мягкий предохранитель **60 запросов/мин и 1000 запросов/день**, `concurrency = 1`. Жёсткий лимит 1 запрос/мин давал OpenCode локальный `429`; реальный темп задаёт upstream (не чаще ~45 с).
+- Демо-лаунчеры ограничивают анонимного клиента 5 запросами/сутки (`FP_ANONYMOUS_DAILY_REQUESTS=5`); без лаунчера действует `1000`. Квоту клиентов с ключом лаунчеры не меняют.
+- При `402`/`429` шлюз сохраняет `Retry-After` и отдаёт ошибку в OpenAI-формате; `401` считается недоступностью провайдера и уходит в fallback. Клиентские `Authorization`/`X-API-Key` upstream не пересылаются; секретов в конфиге нет.
+
+### Ограничения и предупреждения
+
+- Сервис **best-effort**: нет SLA, модели и лимиты могут измениться; не основной провайдер.
+- Промпты уходят третьей стороне и могут сохраняться/кэшироваться. Не отправляйте секреты, пароли, ключи и персональные данные.
+- Локальный предохранитель не отменяет квоту upstream: при `402`/`429` запрос завершится ошибкой с подсказкой.
+- Новый API на `https://gen.pollinations.ai` требует ключ `sk_*` и в этом демо **не используется**.
+
+### Включение
+
+Провайдер поставляется с `"enabled": false`. Явный opt-in:
+
+```dotenv
+FP_DEMO_PROVIDER=true
+```
+
+Модель доступна как `pollinations/openai-fast`. Подробности: [providers.md](providers.md#pollinations-classic-демо-провайдер).
+
+## Новые провайдеры: исследование доступности в России
+
+Какие провайдеры подходят форку для работы из России без VPN и зарубежных платёжных инструментов. GigaChat и YandexGPT реализованы, Arena осталась experimental, остальные кандидаты — `not planned`.
+
+> **Дата:** 2026-12-07 · **Обновлено:** 2026-12-07
+> **Статус:** заморожено (историческое исследование)
+> **Решение:** GigaChat и YandexGPT реализованы, Arena — experimental; остальные кандидаты — `not planned`.
+
+Связано с issue #10 и трекером #2.
+
+### Задача: доступность из России
+
+Для #10 нужно было создать под-issues по кандидатам из трекера #2. Фильтр форка: провайдер должен работать из России без VPN и без зарубежных платёжных инструментов (или иметь рабочий бесплатный tier). Документ фиксирует, какие кандидаты проходят фильтр и почему.
+
+### Краткий вывод по кандидатам
+
+| Кандидат | Доступ из РФ | API | Решение |
+|---|---|---|---|
+| GigaChat | Да | Официальный, OpenAI-совместимый | Реализован (#4) |
+| YandexGPT | Да | Официальный, Chat Completions + Responses | Реализован HTTP (#129) |
+| Cloudflare Workers AI | Ограниченно | Официальный, OpenAI-совместимый | Not planned до стабильного доступа |
+| OpenRouter free | Нет | Официальный, OpenAI-совместимый | Not planned |
+| Hugging Face Inference | Нестабильно | Router, chat-only | Not planned |
+| DuckDuckGo AI Chat | Да (web) | Публичного API нет | Not planned (#15) |
+| Pollinations | Нестабильно | Demo, OpenAI-совместимый | Уже demo (#15), проверять вручную |
+| Arena.ai | Доступ есть, API нет | Нет | Experimental (#14) |
+
+### YandexGPT (Yandex AI Studio)
+
+#### Подтверждено
+
+- OpenAI-совместимые Chat Completions и Responses API; base URL из консоли AI Studio (`https://llm.api.cloud.yandex.net/v1`, в примерах — `YANDEX_AI_ENDPOINT + "/v1"`).
+- Auth: API-ключ (`Authorization: Api-Key <key>`), folder ID через заголовки `OpenAI-Project`/`x-project` (также встречаются `x-folder-id` или `project`); IAM-токен тоже поддерживается.
+- Модели: `gpt://<folder_id>/<model>`; примеры — `yandexgpt-5.1`, `yandexgpt-5`, `aliceai-llm`, `aliceai-llm-flash`. Актуальный список — в консоли; YandexGPT Lite 5 отключён 15.11.2026.
+- Streaming SSE, tools/function calling, `parallel_tool_calls`, `tool_choice`, `response_format`; `reasoning_effort` зависит от модели.
+- Данные в РФ, 152-ФЗ; логирование можно отключить (`x-data-logging-enabled: false`).
+- Платно: пробный грант новым аккаунтам (4000 ₽ / 60 дней), постоянного бесплатного тарифа нет; оплата картой РФ.
+
+#### Ограничения YandexGPT
+
+- YandexGPT — текстовая модель, изображения на вход не принимает. В AI Studio для image input есть отдельная Qwen3.6, для генерации — Alice AI ART; поэтому `supports_vision: false`.
+- Лимиты зависят от модели и аккаунта: sync concurrency 10, квоты токенов в минуту; сверх квоты — `429`. Нужны консервативные `max_rpm` и `max_concurrency`.
+- `auth_mode: api-key` добавлен в HTTP-слой; native adapter для `Api-Key` не нужен. Model URI требует folder ID; gateway подставляет его из env, клиент видит `yandex/<model>`.
+
+#### Интеграция
+
+- Реализован HTTP-провайдер `yandex` (namespace `yandex/...`) поверх OpenAI-совместимого endpoint; native adapter не требуется. Env: `YANDEX_API_KEY`, `YANDEX_FOLDER_ID`; в `config/providers.json` только `${ENV}`-подстановки.
+- Тесты: `httpx.MockTransport` — auth header, model URI, SSE, tools, `401`/`403`/`429`; реальные запросы только в ручном чек-листе.
+
+### Почему остальные not planned
+
+#### Cloudflare Workers AI
+
+OpenAI-совместимый endpoint и free tier 10 000 Neurons/день без карты — плюс. Но с 09.06.2025 российские ISP троттлят Cloudflare; Cloudflare официально сообщила, что не может восстановить надёжный доступ для пользователей из РФ ([blog](https://blog.cloudflare.com/russian-internet-users-are-unable-to-access-the-open-internet)). Платные тарифы оплачиваются только через посредников. Нестабильный транспорт; вернуться при изменении условий.
+
+#### OpenRouter free
+
+По сообщениям пользователей и проверкам из РФ, с 11.05.2026 OpenRouter остановил оплату для российских аккаунтов, а с 27.06.2026 запросы с российских IP получают `403`. Официального заявления нет, но риск повторяемости высокий. Not planned до официального восстановления доступа.
+
+#### Hugging Face Inference
+
+Доступ из РФ нестабилен, платные тарифы и Inference Providers требуют зарубежную карту; по данным на декабрь 2026 бесплатные аккаунты не получают ежемесячные кредиты. Not planned.
+
+#### DuckDuckGo AI Chat, Pollinations, Arena.ai
+
+- DuckDuckGo AI Chat доступен из РФ, но публичного API нет; внутренний web-протокол нестабилен и может нарушать ToS. Разобран в #15.
+- Pollinations уже используется как demo-провайдер (#15); доступ из РФ нестабилен/по отдельным сообщениям ограничен, поэтому не основной. Проверять вручную при каждом релизе.
+- Arena.ai не имеет официального API, а ToS запрещает автоматизированный доступ; остаётся experimental opt-in (#14), не стабильный провайдер.
+
+### Что это значит для #2
+
+Новый provider-issue — YandexGPT (#129). #3–#15 и #129 связаны с #2 как sub-issues; в #2 добавлен список ссылок. Cloudflare/OpenRouter/HF/DuckDuckGo/Pollinations/Arena зафиксированы как not planned/experimental; пересмотр — при изменении доступа или оплаты.
+
+### Источники
+
+- Yandex AI Studio: <https://yandex.cloud/ru/docs/ai-studio/> · [Chat Completions](https://yandex.cloud/ru/docs/ai-studio/chat) · [function calling](https://yandex.cloud/ru/docs/ai-studio/operations/generation/completions-function)
+- Yandex limits: <https://yandex.cloud/ru/docs/ai-studio/concepts/limits> · pricing: <https://yandex.cloud/ru/docs/ai-studio/pricing>
+- Cloudflare: [OpenAI-compatible](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/) · [о доступе из РФ](https://blog.cloudflare.com/russian-internet-users-are-unable-to-access-the-open-internet)
+- OpenRouter limits: <https://openrouter.ai/docs/api-reference/limits> · Hugging Face Inference Providers: <https://huggingface.co/docs/inference-providers>
+- DuckDuckGo AI Chat / Pollinations / Arena: #15, #14 и [demo-research](research.md#исследование-провайдер-без-авторизации-на-510-запросов), [arena-research](research.md#arenaai--исследование-провайдера).

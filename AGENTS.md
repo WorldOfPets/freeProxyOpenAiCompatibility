@@ -12,8 +12,7 @@ bypass.
 Read first:
 
 - `README.md` — architecture and quick start.
-- `docs/architecture.md` — request flow, streaming lifecycle, limits.
-- `docs/native-port.md` — migration from bridges to native providers.
+- `docs/architecture.md` — request flow, streaming lifecycle, limits, migration from bridges to native providers.
 - `docs/rate-limiting.md` and `docs/api.md`.
 - `config/providers.json` — the only provider registry.
 

@@ -149,3 +149,83 @@ The project uses the approach and materials from [affaan-m/ECC](https://github.c
 - [ ] Docs updated when behavior, env vars, endpoints or limits changed.
 - [ ] User-visible changes have a [CHANGELOG](CHANGELOG.md) entry under `[Unreleased]`.
 - [ ] No unrelated formatting or refactors.
+
+## Releases
+
+This section covers where the version lives, how the CHANGELOG is maintained and
+when the portable snapshot is rebuilt. Before a release, update the
+[agent support matrix](docs/agents.md#чек-лист-перед-релизом) and check the
+[portable build](docs/portable.md#ci-и-релизы).
+
+### Version source
+
+The canonical version is `project.version` in `pyproject.toml`. On release,
+update these four places together:
+
+1. `pyproject.toml` — `[project].version` (used by `packaging/build_portable.py`
+   for archive names);
+2. `src/freeproxy/__init__.py` — `__version__` (CLI `--version`, demo, init and
+   vault metadata);
+3. `src/freeproxy/config.py` — `Settings.version` (`/health`, `/admin/status`,
+   UI payloads);
+4. `uv.lock` — the `freeproxyapi` package version (after changing
+   `pyproject.toml`: run `uv lock` and commit the lockfile).
+
+`tests/test_release_metadata.py` fails when the version is out of sync or when
+`description`/`keywords` in `pyproject.toml` do not list the supported
+providers.
+
+### Versioning
+
+SemVer `MAJOR.MINOR.PATCH`:
+
+- `MAJOR` — an incompatible change to the public API or behavior;
+- `MINOR` — a new feature or provider without breaking changes;
+- `PATCH` — fixes, documentation and internal changes.
+
+Before `1.0.0`, breaking changes are allowed in `MINOR`, but they must be
+explicitly described in the CHANGELOG. Release tags use `vX.Y.Z` (for example,
+`v0.1.0`).
+
+### CHANGELOG
+
+[CHANGELOG.md](CHANGELOG.md) follows Keep a Changelog. Every user-facing PR adds
+an entry under `[Unreleased]`; on release, entries move to
+`[X.Y.Z] - YYYY-MM-DD`. Internal refactors without a user-visible effect may be
+omitted.
+
+### Release checklist
+
+1. Make sure `master` is green in CI.
+2. Update the version in the four places listed under "Version source"; after
+   changing `pyproject.toml`, run `uv lock` and commit `uv.lock`.
+3. Move `[Unreleased]` entries to `[X.Y.Z] - YYYY-MM-DD` and add version
+   comparison links (for the first release — right after publishing the tag).
+4. Go through the [agent matrix checklist](docs/agents.md#чек-лист-перед-релизом):
+   CLI versions, `auto`/`manual`/`incompatible` modes, owner and verification
+   date.
+5. Check that documentation examples do not pin an old version (`/health`,
+   OpenAPI, installation).
+6. Run `uv lock --check`, `uv run ruff check .`,
+   `uv run ruff format --check .`, `uv run python scripts/check_docs_links.py`
+   and `uv run pytest -q`.
+7. Commit `release: vX.Y.Z` together with `uv.lock`, tag it `vX.Y.Z` and push
+   the tag.
+8. Wait for `.github/workflows/release.yml`: it builds the core/browser archives,
+   smoke-tests core, generates `SHA256SUMS` and the CycloneDX SBOM and publishes
+   the GitHub Release.
+9. Verify the release assets and `SHA256SUMS`; after publishing, open a new
+   `[Unreleased]` section for the next cycle.
+
+### Portable snapshot
+
+The portable snapshot consists of the core/browser archives, `SHA256SUMS` and
+the SBOM attached to the GitHub Release. It is built only from a release tag
+(`vX.Y.Z`) by the `release.yml` workflow; archives from regular CI are smoke
+artifacts, not a release snapshot.
+
+The snapshot must be rebuilt for a new tag when changes affect code,
+dependencies, bundled assets, version or packaging. Docs-only changes that are
+not included in the archive do not require a new snapshot. Do not overwrite
+assets of an existing release: to ship a fix, create a new `PATCH` tag with an
+updated CHANGELOG and version.

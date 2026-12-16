@@ -76,15 +76,37 @@ uv run freeproxy-models --aliases
 
 ## YandexGPT (Yandex AI Studio)
 
-Официальный OpenAI-совместимый HTTP-провайдер `yandex` без native-адаптера и браузера: `auth_mode: "api-key"` → `Authorization: Api-Key`, folder ID в `gpt://<folder_id>/<model>` (`model_template`), `max_completion_tokens`, `supports_vision: false`, `discover_models: false`. Ключ и folder ID — через `freeproxy-auth login yandex` (или `login all`). Выключен по умолчанию; `auto_enable` включает при наличии кредов в token store или `YANDEX_*`; env/config важнее token store. Гайд: [providers/yandexgpt.md](providers/yandexgpt.md). Исследование: [research/new-providers-research.md](research/new-providers-research.md#yandexgpt-yandex-ai-studio).
+Официальный OpenAI-совместимый HTTP-провайдер `yandex` без native-адаптера и браузера: `auth_mode: "api-key"` → `Authorization: Api-Key`, folder ID в `gpt://<folder_id>/<model>` (`model_template`), `max_completion_tokens`, `supports_vision: false`, `discover_models: false`. Ключ и folder ID — через `freeproxy-auth login yandex` (или `login all`). Выключен по умолчанию; `auto_enable` включает при наличии кредов в token store или `YANDEX_*`; env/config важнее token store. Гайд: [providers/yandexgpt.md](providers/yandexgpt.md). Исследование: [research.md](research.md#yandexgpt-yandex-ai-studio).
 
 ## Pollinations Classic (демо-провайдер)
 
-Опциональный провайдер без авторизации для проверки установки. Включается `FP_DEMO_PROVIDER=true` или демо-лаунчерами (ставят `FP_DEMO_ONLY=1`). Модель `pollinations/openai-fast`, лимиты 60/мин, 1000/день, 1 одновременный запрос.
+Опциональный провайдер **без авторизации** для проверки установки: 60 запросов/мин, 1000/сутки, 1 одновременный запрос. В реестре `"enabled": false`; модель `pollinations/openai-fast`.
 
-> Промпты уходят третьей стороне: не передавайте секреты, ключи и персональные данные.
+> [!WARNING]
+> Публичный best-effort сервис без SLA: промпты уходят третьей стороне и могут логироваться/кэшироваться. **Не передавайте секреты, пароли, ключи и персональные данные**; не используйте как основной провайдер. ToS/privacy: https://pollinations.ai/terms и https://pollinations.ai/privacy.
 
-Включение, лаунчеры, ошибки: [providers/pollinations.md](providers/pollinations.md).
+Включение — явный opt-in в `.env`:
+
+```dotenv
+FP_DEMO_PROVIDER=true
+```
+
+Демо-лаунчеры (`Запустить_демо.cmd`/`./start-demo.sh`) для своего процесса: ставят `FP_ANONYMOUS_DAILY_REQUESTS=5`, очищают `FP_API_KEYS` и CORS, включают `FP_DEMO_ONLY=1` (реальные GLM/Qwen/DeepSeek/GigaChat отключены), требуют `FP_DEMO_PROVIDER` из `1`/`true`/`yes`/`on`/`t`/`y`, не переопределяют `FP_PORT` и `FP_PROVIDERS_FILE`. Без настройки анонимная квота — `1000`; `FP_DEMO_ONLY=1` оставляет только демо-провайдера.
+
+После перезапуска модель доступна как `pollinations/openai-fast`:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer <клиентский ключ>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"pollinations/openai-fast","messages":[{"role":"user","content":"ping"}]}'
+```
+
+Заголовок — **клиентский ключ шлюза** (`FP_API_KEYS`), на upstream не пересылается; upstream-секретов нет (`api_key` пуст, `auth_mode: none`, `auth_required: false`). Upstream: `POST https://text.pollinations.ai/openai`, каталог — `GET https://text.pollinations.ai/models`; модель по умолчанию — `openai-fast`. `tools` и принудительный `max_tokens` отключены; `pollinations/openai-fast` доступна напрямую и **не входит** в alias `auto`. Перед отправкой шлюз убирает `tools` и обрезает длинные системные промпты/историю (лимит публичного API 16 000 символов, иначе `413`).
+
+Ошибки: `402`/`429` приходят клиенту с `Retry-After` и OpenAI-совместимым телом; `401` upstream не утекает заголовками клиента и даёт недоступность с fallback. `freeproxy-doctor` предупреждает о демо, `/admin/status` содержит `"demo": true`.
+
+Исследование кандидатов (DuckDuckGo AI Chat, AI Horde и др.): [research.md](research.md).
 
 ## Исследованные кандидаты
 
@@ -93,7 +115,7 @@ uv run freeproxy-models --aliases
 Arena.ai — платформа сравнения моделей, а не официальный inference-провайдер; upstream issue #14 — `not planned` (ToS запрещают автоматизацию). В форке добавлен экспериментальный `native: "arena"`, но в `config/providers.json` и `config/providers.docker.json` он **выключен** (`"enabled": false`). Локальный opt-in — gitignored `config/providers.local.json` (`FP_PROVIDERS_FILE`), см. [providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in). С непустым `tools` Arena исключается из target'ов; пустой `tools: []` и `tool_choice` без `tools` фильтр не включают. `/health` и `/readyz` проверяют только наличие cookies, не валидность.
 
 - [providers/arena-experimental.md](providers/arena-experimental.md) — запуск, ограничения, ToS.
-- [research/arena-research.md](research/arena-research.md) — исследование и обоснование для upstream.
+- [research.md](research.md#оценка-риска-для-аккаунтов) — исследование, риск для аккаунтов и обоснование для upstream.
 
 ## Конфигурация
 
@@ -151,10 +173,10 @@ Arena.ai — платформа сравнения моделей, а не оф�
 
 ## Research
 
-- [Новые провайдеры: доступность в России](research/new-providers-research.md) — YandexGPT, Cloudflare Workers AI, OpenRouter, Hugging Face, DuckDuckGo, Pollinations, Arena: решения и причины.
+- [Новые провайдеры: доступность в России](research.md) — YandexGPT, Cloudflare Workers AI, OpenRouter, Hugging Face, DuckDuckGo, Pollinations, Arena: решения и причины.
 - [YandexGPT](providers/yandexgpt.md) — ключ/folder ID, model URI, `max_completion_tokens`, tools, лимиты, ошибки.
-- [arena.ai](research/arena-research.md) — upstream `not planned`; в форке экспериментальный opt-in (`native: "arena"`), ToS запрещают автоматизацию.
-- [Pollinations Classic](research/demo-research.md) — сравнение демо-провайдеров без авторизации.
+- [arena.ai](research.md#оценка-риска-для-аккаунтов) — upstream `not planned`; в форке экспериментальный opt-in (`native: "arena"`), ToS запрещают автоматизацию.
+- [Pollinations Classic](research.md) — сравнение демо-провайдеров без авторизации.
 
 ## Проверка
 

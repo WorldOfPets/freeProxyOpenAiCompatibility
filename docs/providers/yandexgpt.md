@@ -89,4 +89,4 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer <кли
 - API платный, постоянного бесплатного тарифа нет; список моделей статический, поддерживается вручную; unit-тесты не вызывают реальный API (`httpx.MockTransport`).
 - Изображения, `reasoning_effort` и др. зависят от модели; шлюз переписывает только `model` и `max_completion_tokens`.
 
-Исследование: [new-providers-research.md](../research/new-providers-research.md#yandexgpt-yandex-ai-studio).
+Исследование: [research.md](../research.md#yandexgpt-yandex-ai-studio).

@@ -127,4 +127,4 @@ Root не нужен. Логи: `journalctl --user -u freeproxy.service -f`.
 core- и browser-архивы, smoke core-архива, публикация архивов, `SHA256SUMS` и
 CycloneDX SBOM в GitHub Release. `ci.yml` прогоняет тесты и проверяет core-архивы
 на обеих ОС; POSIX-тесты помечены `requires_posix`. Версионирование, CHANGELOG и
-пересборка portable snapshot — [release.md](release.md).
+пересборка portable snapshot — [CONTRIBUTING.md](../CONTRIBUTING.md#releases).

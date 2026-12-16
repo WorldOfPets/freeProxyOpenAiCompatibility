@@ -103,19 +103,19 @@ login. GigaChat не в token store: `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/
 ## Sticky chat
 
 `429 chat_busy`, «диалог не продолжается», shared API key/trust domain и
-`502 stream_incomplete`: [troubleshooting/sticky-chat.md](troubleshooting/sticky-chat.md).
+`502 stream_incomplete`: [providers/sticky-chat.md](providers/sticky-chat.md).
 
 ## GigaChat
 
 TLS/CA, `401` после обновления токена, `429`, `provider_not_configured`, `2xx`
-с телом ошибки: [troubleshooting/gigachat.md](troubleshooting/gigachat.md);
+с телом ошибки: [gigachat.md](gigachat.md#8-troubleshooting);
 настройка — [gigachat.md](gigachat.md).
 
 ## OpenCode
 
 TUI в `freeproxy-up`, провайдер не появился, `Model unavailable`, tools,
 `finish_reason`, долгий/пустой ответ:
-[troubleshooting/opencode.md](troubleshooting/opencode.md).
+[opencode.md](opencode.md#11-частые-ошибки).
 
 ## Docker
 
