@@ -219,16 +219,95 @@ def test_export_cleans_plaintext_staging_and_sweeps_old(tmp_path):
     assert out.is_file()
 
 
-def test_fresh_staging_dirs_are_not_swept(tmp_path):
+def test_fresh_staging_dirs_are_swept_by_preflight_export(tmp_path):
     paths = _paths(tmp_path)
     _seed(paths)
-    fresh = paths.store.parent / f"{vault.EXPORT_STAGING_PREFIX}fresh"
-    fresh.mkdir(parents=True)
+    fresh_export = paths.store.parent / f"{vault.EXPORT_STAGING_PREFIX}fresh"
+    fresh_import = paths.store.parent / f"{vault.IMPORT_STAGING_PREFIX}fresh"
+    for directory in (fresh_export, fresh_import):
+        directory.mkdir(parents=True)
+        (directory / "payload").write_text("plaintext", encoding="utf-8")
 
     vault.preflight_export(paths, "qwen")
+
+    assert not fresh_export.exists()
+    assert not fresh_import.exists()
+
+
+def test_fresh_staging_dirs_are_swept_by_preflight_import(tmp_path):
+    paths = _paths(tmp_path)
+    archive = tmp_path / "dummy.vault"
+    archive.write_bytes(b"not decrypted during preflight")
+    fresh = paths.store.parent / f"{vault.IMPORT_STAGING_PREFIX}fresh"
+    fresh.mkdir(parents=True)
+    (fresh / "plaintext").write_text("payload", encoding="utf-8")
+
+    vault.preflight_import(paths, archive)
+
+    assert not fresh.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not enforced on Windows")
+def test_staging_dirs_are_created_with_private_mode(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    for prefix in (vault.EXPORT_STAGING_PREFIX, vault.IMPORT_STAGING_PREFIX):
+        staging = vault._new_staging(paths, prefix)
+        try:
+            assert staging.parent == paths.store.parent
+            assert stat.S_IMODE(os.lstat(staging).st_mode) == 0o700
+        finally:
+            vault._cleanup_staging(staging)
+
+    _seed(paths)
+    modes: list[int] = []
+    real_write = vault._write_zip
+
+    def _record_mode(zip_path, *args, **kwargs):
+        modes.append(stat.S_IMODE(os.lstat(zip_path.parent).st_mode))
+        return real_write(zip_path, *args, **kwargs)
+
+    monkeypatch.setattr(vault, "_write_zip", _record_mode)
+    vault.export_archive(paths, "qwen", tmp_path / "private.vault", PASSPHRASE)
+    assert modes == [0o700]
+
+
+def test_sweep_skips_symlinked_staging_and_preserves_target(tmp_path):
+    paths = _paths(tmp_path)
+    paths.store.parent.mkdir(parents=True)
+    target = tmp_path / "plaintext-target"
+    target.mkdir()
+    (target / "secret").write_text("keep", encoding="utf-8")
+    links = [
+        paths.store.parent / f"{vault.EXPORT_STAGING_PREFIX}link",
+        paths.store.parent / f"{vault.IMPORT_STAGING_PREFIX}link",
+    ]
+    for link in links:
+        _symlink_dir_or_skip(link, target)
+
     vault._sweep_stale_staging(paths)
 
-    assert fresh.is_dir()
+    for link in links:
+        assert link.is_symlink()
+        vault._cleanup_staging(link)
+        assert link.is_symlink()
+    assert (target / "secret").read_text(encoding="utf-8") == "keep"
+
+
+def test_sweep_ignores_regular_files_with_staging_prefix(tmp_path):
+    paths = _paths(tmp_path)
+    paths.store.parent.mkdir(parents=True)
+    files = [
+        paths.store.parent / f"{vault.EXPORT_STAGING_PREFIX}file",
+        paths.store.parent / f"{vault.IMPORT_STAGING_PREFIX}file",
+    ]
+    for item in files:
+        item.write_text("plaintext", encoding="utf-8")
+
+    vault._sweep_stale_staging(paths)
+
+    for item in files:
+        assert item.is_file()
+        assert item.read_text(encoding="utf-8") == "plaintext"
 
 
 def test_export_failure_cleans_staging(tmp_path, monkeypatch):
