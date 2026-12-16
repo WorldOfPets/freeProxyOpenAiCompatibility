@@ -31,6 +31,7 @@ uv run ruff check .
 uv run ruff format --check .
 uv run python scripts/check_docs_links.py
 uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
+uv run mypy src/freeproxy --platform win32 --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt
 uv run pytest -q
 uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 ```
@@ -39,31 +40,41 @@ CI runs the same commands.
 
 ## Type checking
 
-`mypy` runs over `src/freeproxy` and is enforced by a separate Linux-only
-`Type check` job. The known errors are frozen in `mypy-baseline.txt`, a
-`mypy-baseline` ratchet: locally and in CI run
+`mypy` runs over `src/freeproxy` under two platform targets, both enforced by
+the `Type check` CI job. The default Linux target (`platform = "linux"` in
+`pyproject.toml`) uses `mypy-baseline.txt`; `--platform win32` checks the
+Windows code paths and uses the separate `mypy-baseline-win32.txt`. Each file
+is a `mypy-baseline` ratchet: locally and in CI run
 
 ```bash
 uv run mypy src/freeproxy --no-color-output \
   | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
+uv run mypy src/freeproxy --platform win32 --no-color-output \
+  | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt
 ```
 
-`filter` hides the errors and notes recorded in the committed
-`mypy-baseline.txt` and fails when new ones appear (`new:` count above zero).
-Do not add new type errors and keep full type hints in new code.
+`filter` hides the errors and notes recorded in the committed baseline and
+fails when new ones appear (`new:` count above zero). The Linux target typeshed
+lacks Windows-only APIs (for example `msvcrt.locking`), while the win32
+typeshed lacks POSIX-only APIs (for example `fcntl.flock`, `os.fchmod`), so
+each target has its own baseline; keep each one resynced with its own platform
+command. Do not add new type errors and keep full type hints in new code.
 
-When you fix an error, resync the baseline in the same PR so it drops the fixed
-entry:
+When you fix an error, resync the affected baseline in the same PR so it drops
+the fixed entry:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output > /tmp/mypy.out || true
 uv run mypy-baseline sync --baseline-path mypy-baseline.txt < /tmp/mypy.out
+uv run mypy src/freeproxy --platform win32 --no-color-output > /tmp/mypy-win32.out || true
+uv run mypy-baseline sync --baseline-path mypy-baseline-win32.txt < /tmp/mypy-win32.out
 ```
 
 `sync` rewrites the whole baseline from the current output, so run it only when
 mypy reports normal type errors (not a fatal startup failure) and review the
-diff: it should only remove the errors you actually fixed. `filter` also fails
-while the baseline contains a resolved error (`fixed:` count above zero): its
+diff: it should only remove the errors you actually fixed in that platform
+target. `filter` also fails while the baseline contains a resolved error
+(`fixed:` count above zero): its
 exit code is the number of new plus fixed entries, capped at 100. A fatal mypy
 crash (exit code above 1, e.g. an unreadable file) is reported separately by the
 CI job. The default baseline format strips

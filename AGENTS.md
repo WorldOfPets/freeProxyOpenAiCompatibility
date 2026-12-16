@@ -24,6 +24,7 @@ uv sync
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
+uv run mypy src/freeproxy --platform win32 --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt
 uv run pytest -q
 uv run freeproxy
 uv run freeproxy-auth status
@@ -38,9 +39,11 @@ unit suite (CI may not have a browser).
 
 Use `uv add` / `uv remove` for dependencies and commit the updated `uv.lock`.
 
-Type checking is a baseline ratchet: `mypy-baseline.txt` freezes the known
-errors, so do not add new ones, and resync the baseline (`mypy-baseline sync`)
-in the same PR when you fix an error. Details: `CONTRIBUTING.md`.
+Type checking is a baseline ratchet with two platform baselines:
+`mypy-baseline.txt` freezes the known Linux-target errors and
+`mypy-baseline-win32.txt` freezes the `--platform win32` errors, so do not add
+new ones, and resync the matching baseline (`mypy-baseline sync` with the same
+platform flag) in the same PR when you fix an error. Details: `CONTRIBUTING.md`.
 
 ## Non-negotiable rules
 
@@ -125,7 +128,7 @@ OpenCode configuration.
 ## Definition of done
 
 - `uv run ruff check .` passes.
-- `uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt` passes (no new errors against the committed baseline).
+- `uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt` and `uv run mypy src/freeproxy --platform win32 --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt` pass (no new errors against the committed baselines).
 - `uv run pytest -q` passes.
 - New behavior is documented.
 - No secrets or real account data are added to the repo.
