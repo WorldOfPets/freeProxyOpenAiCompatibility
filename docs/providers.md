@@ -235,6 +235,12 @@ ToS запрещают автоматизированный доступ. В э�
 - `base_url`: синтетический хост для внутреннего `StreamingASGITransport`
   (`http://glm.native`, `http://qwen.native`, `http://deepseek.native`,
   `http://giga.native`, `http://arena.native`). Сетевых запросов на него нет.
+- `allow_insecure_http`: явный opt-in (`false` по умолчанию) для `http://` в
+  `base_url`/`health_url` при непустом `api_key`. Без него такой конфиг
+  отклоняется при загрузке; `https://`, пустой или placeholder-ключ и
+  синтетические `http://*.native` допустимы. Проверка действует и на
+  `base_url` из token store при `auto_enable`; ключ в тексте ошибки не
+  выводится.
 - `models_path`/`chat_path`: `/v1/models` и `/v1/chat/completions`.
 - `timeout_seconds`: таймаут чтения ответа; для нативных провайдеров это
   read-таймаут внутреннего клиента. `FP_REQUEST_CONNECT_TIMEOUT_SECONDS`
@@ -316,6 +322,7 @@ assistant echo, lease/`chat_busy`, хранилище, probe и ограниче
   "id": "local",
   "name": "My local model",
   "base_url": "http://127.0.0.1:9000/v1",
+  "allow_insecure_http": true,
   "api_key": "${LOCAL_UPSTREAM_KEY:-}",
   "auth_mode": "bearer",
   "prefix": "local",
@@ -330,7 +337,11 @@ assistant echo, lease/`chat_busy`, хранилище, probe и ограниче
 ```
 
 `auth_mode`: `bearer`, `x-api-key`, `api-key` или `none`. Секреты храните через
-`${ENV_VAR}` / `${ENV_VAR:-default}`, не в JSON.
+`${ENV_VAR}` / `${ENV_VAR:-default}`, не в JSON. `"allow_insecure_http": true`
+нужен для `http://` в `base_url`/`health_url`, если `api_key` непустой; для
+удалённого провайдера используйте `https://` вместо этого флага. Провайдер без
+ключа (`api_key: ""`, `auth_mode: "none"`) может использовать `http://` без
+флага.
 
 ## Research
 

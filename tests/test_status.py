@@ -762,9 +762,23 @@ def test_base_url_override(
         raise AssertionError(f"unexpected path {request.url.path}")
 
     monkeypatch.setattr(status, "_new_client", lambda: _client_for(handler))
-    assert status.main(["--base-url", "http://override.test:1234", "--json"]) == 0
-    output = json.loads(capsys.readouterr().out)
+    assert (
+        status.main(
+            [
+                "--base-url",
+                "http://override.test:1234",
+                "--allow-insecure-http",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    output = json.loads(captured.out)
     assert output["gateway"]["url"] == "http://override.test:1234"
+    assert "warning:" in captured.err
+    assert KEY not in captured.err
+    assert ADMIN not in captured.err
 
 
 def test_strict_fails_when_no_provider_is_enabled(

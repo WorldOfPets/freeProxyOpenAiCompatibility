@@ -23,6 +23,7 @@ from typing import Any
 import httpx
 
 from .cli_io import JsonErrorArgumentParser, emit_json_error, json_dumps, make_output_robust
+from .http_safety import InsecureHTTPError, check_http_key_safety
 
 # Reuse the same .env/settings resolution as `freeproxy-status` so the two CLIs
 # never disagree about which gateway or client key is configured.
@@ -390,6 +391,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip the real chat request and only probe health/readiness/models",
     )
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="allow sending the API key over plaintext HTTP to a non-loopback host",
+    )
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     return parser
 
@@ -404,6 +410,17 @@ def main(
     args = parser.parse_args(argv)
 
     base_url, api_key, settings_error = _resolve_target(args)
+    warning: str | None = None
+    try:
+        warning = check_http_key_safety(
+            base_url,
+            has_secret=bool(api_key.strip()),
+            allow_insecure_http=args.allow_insecure_http,
+        )
+    except InsecureHTTPError as exc:
+        parser.error(str(exc))
+    if warning:
+        print(warning, file=sys.stderr)
     try:
         report = run_checks(
             base_url,

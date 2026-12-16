@@ -401,6 +401,14 @@ uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 - Не публикуйте порты в интернет, держите их на loopback. Всегда задавайте
   `FP_API_KEYS`, если шлюз доступен не только с localhost;
   `FP_ALLOW_ANONYMOUS` действует только при пустом списке ключей.
+- Ключи не отправляются по plaintext HTTP на не-loopback хост без явного
+  согласия: `freeproxy-status`, `freeproxy-check`, `freeproxy-verify` и
+  `freeproxy-setup` требуют `--allow-insecure-http` для такого адреса (иначе
+  exit `2`, запрос не отправляется и конфиг не пишется), а провайдер с
+  непустым `api_key` и `http://` в `base_url`/`health_url` требует
+  `"allow_insecure_http": true` в `config/providers.json`. Loopback `http://`
+  работает с предупреждением в stderr; значения ключей в предупреждениях и
+  ошибках не печатаются.
 - За reverse proxy задавайте `FP_ADMIN_API_KEY` и не доверяйте
   `X-Forwarded-For` без очистки на прокси. `FP_TRUST_PROXY_HEADERS` включайте
   только для доверенного прокси и добавляйте его адрес/CIDR в

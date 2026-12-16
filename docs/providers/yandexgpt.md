@@ -84,7 +84,11 @@ YANDEX_BASE_URL=
 `${ENV}` и `${ENV:-default}` раскрываются по всему дереву реестра, поэтому
 `folder_id`, `extra_headers`, `base_url` и `health_url` можно задавать через
 окружение, не храня секреты в JSON. Хвостовой `/` в `YANDEX_BASE_URL`
-нормализуется: health-запрос не уходит на `/v1//models`.
+нормализуется: health-запрос не уходит на `/v1//models`. Если
+`YANDEX_BASE_URL` (или `base_url` из token store, подставляемый при
+`auto_enable`) использует `http://` при непустом ключе, загрузка конфига
+отклоняется: нужен `https://` или явный `"allow_insecure_http": true` в записи
+провайдера.
 
 ## Endpoint и модели
 

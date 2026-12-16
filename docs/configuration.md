@@ -221,6 +221,14 @@ upstream-ключей. GigaChat — официальный API, поэтому �
 `auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Authorization: Api-Key`)
 или `none`. `auth_required` (по умолчанию `true`) не даёт запуститься с пустым
 ключом; для нативных провайдеров используется `false` и `auth_mode: none`.
+`allow_insecure_http` (по умолчанию `false`) — явный opt-in для `http://` в
+`base_url` или `health_url`, когда `api_key` непустой и не является публичной
+заглушкой. Без него такой конфиг отклоняется при загрузке с ошибкой, где
+названы провайдер и поле URL. `https://`, пустой `api_key`, публичная заглушка
+ключа и синтетические `http://*.native` для нативных провайдеров остаются
+валидными. Проверка применяется и к `base_url`, подставленному из token store
+при `auto_enable`: для такого HTTP-адреса тоже нужен
+`"allow_insecure_http": true`. Значение ключа в тексте ошибки не выводится.
 Поле `"native": "glm" | "qwen" | "deepseek" | "giga"` включает встроенный
 провайдер; его `base_url` — только
 синтетический хост для внутреннего `StreamingASGITransport`, который отдаёт SSE

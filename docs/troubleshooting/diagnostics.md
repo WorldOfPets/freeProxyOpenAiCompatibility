@@ -66,7 +66,8 @@ uv run freeproxy-status --strict   # exit 1 при settings error или down/no
 `0`. Вывод содержит только длины токенов,
 флаги SET/MISSING, пути и HTTP-статусы, без значений секретов. Адрес можно
 переопределить через `--base-url http://host:port`; credentials, путь,
-query и fragment в нём отклоняются. Ошибки чтения `.env` или
+query и fragment в нём отклоняются. Для non-loopback `http://` нужен
+`--allow-insecure-http` (см. ниже). Ошибки чтения `.env` или
 `config/providers.json` (права доступа, не-UTF-8) выводятся как ERROR-секции
 `settings` / `config` и не прерывают остальные проверки.
 
@@ -92,11 +93,31 @@ uv run freeproxy-check --model auto --timeout 10
 Ключ берётся из `FP_API_KEYS` в `.env`; его можно передать через `--api-key`
 или через переменную, заданную в `--api-key-env` (по умолчанию
 `FREEPROXY_API_KEY`). Адрес берётся из `FP_HOST`/`FP_PORT` или `--base-url`.
+Для non-loopback `http://` нужен `--allow-insecure-http` (см. ниже).
 Секреты не печатаются: только наличие ключа и HTTP-статусы. Exit code `0` —
 все проверки прошли, `1` — есть `FAIL`. Если провайдеры ещё не авторизованы,
 `/readyz` вернёт `503`, и команда подскажет `freeproxy-auth login ...`. Когда
 гейтвей ответил ошибкой, в отчёт попадают его собственные `message` и `hint`
 (например, `glm=503, qwen=401`), поэтому не нужно отдельно читать лог.
+
+## HTTP и ключи в диагностических командах
+
+`freeproxy-status`, `freeproxy-check` и `freeproxy-verify` печатают
+предупреждение в stderr при `http://` на loopback (`127.0.0.1`, `::1`,
+`localhost`), когда отправляют ключ. При `http://` на не-loopback хосте без
+`--allow-insecure-http` команда завершается с кодом `2` и ничего не
+отправляет; с флагом печатает предупреждение и продолжает работу. Проверка
+действует, только когда ключ есть: клиентский или admin для
+`freeproxy-status`, клиентский для `freeproxy-check` и admin для
+`freeproxy-verify`.
+
+В `--json` режимах этих команд отказ для non-loopback `http://` оформляется
+как `{"ok": false, "error": ...}` в stdout, а stderr остаётся пустым.
+Предупреждения всегда пишутся в stderr и в JSON не попадают. `freeproxy-setup`
+проверяет `--base-url` всегда, даже с `--no-verify`: не-loopback `http://` без
+флага даёт exit `2` до записи конфига, а loopback или `--allow-insecure-http`
+— предупреждение в stderr. Значения ключей в предупреждениях и ошибках не
+выводятся.
 
 ## CA bundle для GigaChat
 

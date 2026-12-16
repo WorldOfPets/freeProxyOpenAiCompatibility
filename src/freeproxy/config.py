@@ -324,6 +324,11 @@ class ProviderConfig(BaseModel):
     # Opt-in to the managed egress proxy pool. Auth, captcha, login and
     # verification traffic never uses the pool even when this is true.
     egress_proxy: bool = False
+    # Explicit opt-in to sending this provider's API key over plaintext HTTP.
+    # The default refuses ``http://`` with a non-empty api_key so credentials
+    # never travel in clear text; https, keyless endpoints and native fake
+    # ``http://*.native`` URLs stay valid without it.
+    allow_insecure_http: bool = False
     # Opt-in to routing the Qwen/Arena Playwright context through the same
     # pool. It requires ``egress_proxy`` and only applies to browser natives:
     # with ``false`` the browser stays direct (``--no-proxy-server``) even when
@@ -543,6 +548,19 @@ class ProviderConfig(BaseModel):
             and is_placeholder_key(key)
         ):
             raise ValueError(f"provider '{self.id}': api_key is a public placeholder")
+        if not self.allow_insecure_http and key.strip() and not is_placeholder_key(key):
+            if urlsplit(self.base_url).scheme == "http":
+                raise ValueError(
+                    f"provider '{self.id}': base_url uses plaintext HTTP with a non-empty "
+                    "api_key; use an https:// URL or set allow_insecure_http=true to "
+                    "explicitly allow sending the key over HTTP"
+                )
+            if self.health_url and urlsplit(self.health_url).scheme == "http":
+                raise ValueError(
+                    f"provider '{self.id}': health_url uses plaintext HTTP with a non-empty "
+                    "api_key; use an https:// URL or set allow_insecure_http=true to "
+                    "explicitly allow sending the key over HTTP"
+                )
         if self.health_url:
             base = urlsplit(self.base_url)
             health = urlsplit(self.health_url)

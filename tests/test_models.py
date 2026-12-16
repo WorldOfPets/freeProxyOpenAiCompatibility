@@ -52,6 +52,7 @@ def _write_config(root: Path, *, enabled: bool = True) -> Path:
                 "id": "glm",
                 "name": "GLM",
                 "base_url": "http://glm.local",
+                "allow_insecure_http": True,
                 "auth_mode": "bearer",
                 "api_key": "${UPSTREAM_KEY}",
                 "models": ["glm-4.7"],
