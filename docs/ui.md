@@ -643,7 +643,16 @@ quoted-значения с пробелами (`{"token": "short secret"}`), `se
 `/admin/...`, `/health`, `/readyz`, `/docs`, `/openapi.json`, `/models`) и URL
 не затрагиваются. Поля `request_id` и `verification_id` не считаются «голыми»
 токенами и сохраняются для корреляции; сообщения и остальные extras
-редактируются полностью. `LogBuffer.page` возвращает entries, `next_after` и
+редактируются полностью.
+
+Те же правила применяются к stdout-форматтерам `JsonFormatter` и
+`TextFormatter`: message и extras, а также traceback (поле `exception` в JSON)
+проходят через `redact_text`; `TextFormatter` так же редактирует `stack_info`.
+`request_id`/`verification_id` и там сохраняются как структурированные ID;
+`TextFormatter` после редактирования по-прежнему экранирует управляющие символы
+в extras. `LogBuffer` по-прежнему хранит только `exception_type` без traceback.
+
+`LogBuffer.page` возвращает entries, `next_after` и
 `size` из одного locked snapshot, поэтому между ними не теряется свежая
 запись. Фильтрация API: `after` (строго больше `seq`), `limit`, `level`,
 `provider`.
@@ -710,8 +719,7 @@ access log при этом остаётся.
   поэтому кэширование может оставить stale JS после обновления. Хэширование
   ассетов и долгий cache — отдельная задача.
 - Redaction выполняется на записи (write-time), чтобы raw-секреты не попадали
-  в ring buffer. Read-time redaction — возможная оптимизация, но не текущее
-  поведение.
+  ни в ring buffer, ни в stdout. Read-time redaction — возможная оптимизация, но
+  не текущее поведение.
 - `FP_UI_ENABLED`/`FP_UI_ALLOW_INSECURE` не добавлены; есть только startup
   warning для non-loopback HTTP. Kill switch для UI — follow-up.
-- Pre-existing: stdout-форматтеры не редактируют секреты.

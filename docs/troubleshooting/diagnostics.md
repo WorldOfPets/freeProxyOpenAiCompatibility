@@ -158,7 +158,11 @@ uv run freeproxy-logs --follow
 `freeproxy-down` читает PID-файл из каталога состояния
 (`$XDG_STATE_HOME/freeproxy` или `~/.local/state/freeproxy` на Linux,
 `%LOCALAPPDATA%\FreeProxyAPI\state` на Windows, `$FP_HOME/state` в portable
-сборке), проверяет командную строку процесса через `/proc/<pid>/cmdline` или
+сборке). На POSIX `freeproxy-up` создаёт/приводит каталог состояния к `0700`, а
+`gateway.log` — к `0600`, и отклоняет symlink/не-каталог/не-обычный файл вместо
+перехода по ссылке; на Windows права задаёт ACL-слой portable-лаунчера.
+Подробнее: [installation.md](../installation.md). `freeproxy-down` проверяет
+командную строку процесса через `/proc/<pid>/cmdline` или
 `Win32_Process`, что это действительно freeproxy, и только затем завершает его
 (SIGTERM, при необходимости SIGKILL; на Windows — мягкий `taskkill`, затем
 `taskkill /F` только если процесс не завершился).
