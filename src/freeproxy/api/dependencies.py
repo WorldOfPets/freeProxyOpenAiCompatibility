@@ -5,7 +5,7 @@ import secrets
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Annotated
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import Depends, Request
 
@@ -132,12 +132,24 @@ _PROXY_MARKER_HEADERS = (
 )
 
 
+def _loopback_expected_origin(request: Request) -> str:
+    """Expected Origin for keyless loopback safe requests.
+
+    The scheme comes from the request scope (``base_url``), never from
+    ``X-Forwarded-Proto``: keyless loopback mode ignores proxy headers.
+    """
+    base = urlsplit(str(request.base_url))
+    return urlunsplit((base.scheme, base.netloc, "", "", "")).rstrip("/")
+
+
 def loopback_admin_violation(request: Request) -> str | None:
     """Return why this request is not a trusted loopback admin request.
 
     The check is shared by ``/admin`` and the local UI.  Any forwarding/proxy
     marker header is rejected because a reverse proxy without an admin key
-    must not turn the loopback-only mode into a network-exposed one.
+    must not turn the loopback-only mode into a network-exposed one.  Safe
+    methods must also come from the loopback origin itself: a foreign
+    ``Origin`` (including ``null``) is a cross-site browser request.
     """
     forwarded = any(request.headers.get(name) for name in _PROXY_MARKER_HEADERS)
     peer = request.client.host if request.client else ""
@@ -148,6 +160,15 @@ def loopback_admin_violation(request: Request) -> str | None:
             "Admin endpoints are loopback-only when FP_ADMIN_API_KEY is not set; "
             "set FP_ADMIN_API_KEY when using a reverse proxy or custom hostname"
         )
+    if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
+        origin = (request.headers.get("origin") or "").strip()
+        if origin and (
+            origin.lower() == "null" or origin.rstrip("/") != _loopback_expected_origin(request)
+        ):
+            return (
+                "Loopback admin requests must not come from a cross-site Origin; "
+                "open the UI directly on the loopback address"
+            )
     return None
 
 

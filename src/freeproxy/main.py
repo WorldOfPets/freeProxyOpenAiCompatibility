@@ -20,6 +20,7 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Receive, Scope, Send
 
 from . import __version__
 from .api import admin, chat, health, models, responses
@@ -163,6 +164,30 @@ def _require_https_egress_urls(provider: ProviderConfig) -> None:
                 "HTTPS; provider credentials must not cross a plaintext proxy. "
                 "Use https:// for the upstream."
             )
+
+
+class ClientAPICORSMiddleware(CORSMiddleware):
+    """Apply CORS only to the public client API surface.
+
+    ``/admin`` and ``/ui`` are same-origin operator surfaces: emitting CORS
+    headers (including preflight ``OPTIONS`` and early middleware responses)
+    for them would contradict the Origin checks enforced by those routes.
+    """
+
+    @staticmethod
+    def _is_operator_path(path: str) -> bool:
+        return (
+            path == "/admin"
+            or path.startswith("/admin/")
+            or path == "/ui"
+            or path.startswith("/ui/")
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and self._is_operator_path(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 def create_app(
@@ -591,12 +616,15 @@ def create_app(
             else settings.rate_limit_profile.value
         ),
     )
-    # Body limit must be inside CORS (added next) and inside the UI security
-    # middleware (added last), so its 413/408 responses keep CORS/UI headers.
+    # Body limit sits inside the client-API CORS middleware (added next) and
+    # inside the UI security middleware (added last). CORS is scoped to the
+    # client API only: operator paths (/admin, /ui) never get CORS headers,
+    # even on early 413/408 responses, while UI security headers still apply
+    # to /ui responses.
     app.add_middleware(BodyLimitMiddleware, settings_getter=lambda: app.state.settings)
     if settings.cors_origin_list:
         app.add_middleware(
-            CORSMiddleware,
+            ClientAPICORSMiddleware,
             allow_origins=settings.cors_origin_list,
             allow_credentials=False,
             allow_methods=["GET", "POST", "OPTIONS"],
