@@ -117,6 +117,55 @@ def _is_sse_content_type(value: str) -> bool:
     return value.split(";", 1)[0].strip().lower() == _SSE_MEDIA_TYPE
 
 
+class _StrictJSONError(ValueError):
+    """Upstream JSON contains a value ``JSONResponse`` cannot render safely."""
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise _StrictJSONError(f"unsupported JSON constant {value}")
+
+
+def _strict_json_loads(raw: bytes) -> Any:
+    """Parse upstream JSON, rejecting values that break response rendering.
+
+    ``NaN``/``Infinity`` constants, overflowing floats such as ``1e400`` and
+    strings (keys included) carrying lone UTF-16 surrogates all decode in
+    stdlib ``json`` but fail later in ``JSONResponse`` (``allow_nan=False`` /
+    UTF-8 encoding). Rejecting them here keeps the failure on the protocol
+    fallback path. Arbitrary-precision integers are preserved.
+    """
+    value = json.loads(raw, parse_constant=_reject_json_constant)
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise _StrictJSONError("string is not valid UTF-8") from None
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise _StrictJSONError("non-finite number")
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                stack.append(key)
+                stack.append(child)
+    return value
+
+
+def _has_completion_body(payload: dict[str, Any]) -> bool:
+    """True when a 2xx payload carries at least one chat/responses result."""
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices:
+        return True
+    output = payload.get("output")
+    if isinstance(output, list) and output:
+        return True
+    return isinstance(output, str) and bool(output)
+
+
 def _payload_from_bytes(raw: bytes) -> dict[str, Any] | None:
     try:
         payload = json.loads(raw[:_MAX_ERROR_BODY_BYTES])
@@ -1945,8 +1994,8 @@ class ProxyService:
             ) from exc
         latency_ms = (time.perf_counter() - started) * 1000
         try:
-            response_payload = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+            response_payload = _strict_json_loads(raw)
+        except (ValueError, RecursionError):
             raise _InlineProtocolFailure(
                 raw,
                 detail="invalid_json",
@@ -1970,9 +2019,14 @@ class ProxyService:
                 raw,
                 detail=f"inline error ({status_code})",
             )
-        runtime.record_success()
-        self.metrics.record_success(target.provider_id, latency_ms)
-        self._record_usage(target.provider_id, response_payload)
+        if not _has_completion_body(response_payload):
+            raise _InlineProtocolFailure(
+                raw,
+                detail="missing_completion",
+                client_code="upstream_error",
+                client_message="Upstream returned a response without a completion",
+            )
+        usage_payload = response_payload
         if transform_response is not None:
             response_payload = transform_response(response_payload)
         if rewrite_model or folder_id or api_key:
@@ -1983,19 +2037,27 @@ class ProxyService:
                 folder_id=folder_id,
                 api_key=api_key,
             )
-        return (
-            JSONResponse(
+        headers_out = {
+            **self._response_headers(target, request_id, limits, target_index, stream=False),
+            **self._native_chat_reused_headers(runtime, upstream, stream=False),
+        }
+        try:
+            rendered = JSONResponse(
                 content=response_payload,
                 status_code=upstream.status_code,
-                headers={
-                    **self._response_headers(
-                        target, request_id, limits, target_index, stream=False
-                    ),
-                    **self._native_chat_reused_headers(runtime, upstream, stream=False),
-                },
-            ),
-            False,
-        )
+                headers=headers_out,
+            )
+        except (TypeError, ValueError, RecursionError):
+            raise _InlineProtocolFailure(
+                raw,
+                detail="invalid_payload",
+                client_code="upstream_error",
+                client_message="Upstream returned an unexpected JSON payload",
+            ) from None
+        runtime.record_success()
+        self.metrics.record_success(target.provider_id, latency_ms)
+        self._record_usage(target.provider_id, usage_payload)
+        return rendered, False
 
     @staticmethod
     async def _read_response(response: httpx.Response) -> bytes:
@@ -2271,8 +2333,8 @@ class ProxyService:
     ) -> JSONResponse:
         payload: Any = None
         try:
-            payload = json.loads(raw[:65536])
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+            payload = _strict_json_loads(raw[:65536])
+        except (ValueError, RecursionError):
             payload = None
         if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
             content = payload
