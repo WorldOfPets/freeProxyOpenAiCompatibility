@@ -1,196 +1,116 @@
 # Команды диагностики
 
-Что запускать, когда что-то не работает: проверка окружения, статус шлюза,
-сквозной тест, CA для GigaChat, остановка и логи. Если сомневаетесь с чего
-начать — `uv run freeproxy-doctor`.
+Что запускать при сбое: `uv run freeproxy-doctor`, затем `freeproxy-init --check`, `freeproxy-status`, `freeproxy-check`. Секреты в вывод не попадают.
 
 ## `freeproxy-init --check`
 
-Самый быстрый вход: мастер проверяет окружение и, если ключ в порядке,
-выполняет read-only пробы `health`/`readyz`/`models`. Реальный запрос в чат не
-отправляется, временные файлы не создаются.
+Read-only проверка окружения и, при валидном ключе, `health`/`readyz`/`models`; чат не отправляется, временные файлы не создаются.
 
 ```bash
 uv run freeproxy-init --check
-# при необходимости добавить сквозной запрос в чат:
-uv run freeproxy-init --check --chat
+uv run freeproxy-init --check --chat  # + сквозной запрос в чат
 ```
 
-Публичный ключ-заглушка (`replace-with-...`, `sk-your-...` и т.п.) считается
-отсутствующим:
+Публичный ключ-заглушка (`replace-with-...`, `sk-your-...` и т.п.) считается отсутствующим:
 
-- `--check` завершается с кодом `1`;
-- первичная настройка `freeproxy-init` и `freeproxy-up` заменяют его с бэкапом
-  до запуска шлюза;
-- в recovery-режиме уже установленного окружения `freeproxy-init` только
-  показывает issue; `.env` исправляет `freeproxy-up --force-env`;
-- доктор считает публичный ключ блокирующей ошибкой, в том числе при
-  `FP_ALLOW_ANONYMOUS=true`, потому что шлюз не стартует.
+- `--check` → exit `1`;
+- первичные `freeproxy-init`/`freeproxy-up` заменяют его с бэкапом до запуска шлюза;
+- recovery-режим `freeproxy-init` только показывает issue; `.env` правит `freeproxy-up --force-env`;
+- doctor считает это блокирующей ошибкой и при `FP_ALLOW_ANONYMOUS=true`.
 
-Подробно:
-[`FP_API_KEYS contains a public placeholder`](http-errors.md#fp_api_keys-contains-a-public-placeholder)
-и [api.md](../api.md#авторизация).
+Подробно: [`FP_API_KEYS contains a public placeholder`](http-errors.md#fp_api_keys-contains-a-public-placeholder), [api.md](../api.md#авторизация).
 
 ## `freeproxy-doctor`: что проверяет
 
 ```bash
-uv run freeproxy-doctor          # человекочитаемые проверки и подсказки
-uv run freeproxy-doctor --json   # машиночитаемый вывод
+uv run freeproxy-doctor          # проверки и подсказки
+uv run freeproxy-doctor --json
 uv run freeproxy-doctor --no-network
 ```
 
-Что проверяется:
+Проверяет:
 
-- расположение и права `.env`, загрузка `Settings`;
-- клиентские и admin-ключи — только длины;
-- токены в auth store;
-- GigaChat CA bundle;
-- Playwright/Chromium;
-- `config/providers.json`;
-- egress-пул (`FP_PROXY_MODE` / `FP_PROXY_URLS`): пустой или невалидный URL,
-  private/loopback без `FP_PROXY_ALLOW_PRIVATE`, отсутствие opt-in,
-  несовместимость giga с `GIGA_VERIFY_SSL=false`;
+- `.env`, загрузку `Settings`;
+- длины клиентских/admin-ключей, токены auth store;
+- GigaChat CA bundle, Playwright/Chromium, `config/providers.json`;
+- egress-пул (`FP_PROXY_MODE`/`FP_PROXY_URLS`): пустой/невалидный URL, private/loopback без `FP_PROXY_ALLOW_PRIVATE`, отсутствие opt-in, несовместимость giga с `GIGA_VERIFY_SSL=false`;
 - запущенный шлюз: `/health`, `/readyz`, `/v1/models`.
 
-Exit code `0` — ERROR нет, `1` — есть хотя бы одна ERROR. Секреты в вывод не
-попадают. `FP_HOST` — это голое имя хоста или IP без схемы и порта; IPv6 можно
-писать как `::1` или `[::1]`.
+Exit code: `0` — без ERROR, `1` — есть ERROR. `FP_HOST` — имя хоста или IP без схемы/порта; IPv6: `::1` или `[::1]`.
 
 ## `freeproxy-status`
 
-Показывает, что реально запущено сейчас:
+Показывает адрес и `/health`, `/readyz`; здоровье провайдеров, breaker/RPM из `/admin/providers` (или число моделей из `/v1/models`); провайдеров из конфига, алиасы, egress-пул, auth store, лимиты.
 
-- адрес шлюза и `/health`, `/readyz`;
-- здоровье провайдеров, breaker/RPM из `/admin/providers` (или количество
-  моделей из `/v1/models`);
-- провайдеров из конфига, алиасы, egress-пул, auth store и лимиты.
-
-Секция `Egress proxy` показывает `mode`, количество валидных URL, провайдеров с
-`egress_proxy=true`, политику и region-map. URL с credentials/userinfo не
-печатается; `safe_url` (`scheme://host:port`) без credentials может
-отображаться в region-секции для диагностики.
+Секция `Egress proxy`: `mode`, число валидных URL, провайдеры с `egress_proxy=true`, политика, region-map. URL с credentials не печатается; `safe_url` (`scheme://host:port`) без credentials может быть в region-секции.
 
 ```bash
-uv run freeproxy-status            # человекочитаемый отчёт
-uv run freeproxy-status --json     # машиночитаемый вывод
+uv run freeproxy-status
+uv run freeproxy-status --json
 uv run freeproxy-status --no-network
 uv run freeproxy-status --strict   # exit 1 при settings error или down/not ready
 ```
 
-`--strict` возвращает `1`, если:
+`--strict` → `1`, если `Settings` не загрузились, не включён ни один провайдер, шлюз не ready/down или состояние неизвестно. `--strict --no-network` всегда `1`. Без `--strict` exit code всегда `0`.
 
-- не загрузились `Settings`;
-- не включён ни один провайдер;
-- шлюз не ready/down или его состояние осталось неизвестным.
-
-В частности, `--strict --no-network` всегда завершается с кодом `1`: без
-сетевого опроса нельзя подтвердить, что шлюз запущен и готов. Без `--strict`
-exit code всегда `0`.
-
-Вывод содержит только длины токенов, флаги SET/MISSING, пути и HTTP-статусы,
-без значений секретов. Адрес переопределяется через `--base-url http://host:port`;
-credentials, путь, query и fragment в нём отклоняются. Ошибки чтения `.env` или
-`config/providers.json` (права доступа, не-UTF-8) выводятся как ERROR-секции
-`settings` / `config` и не прерывают остальные проверки.
+Только длины токенов, SET/MISSING, пути и HTTP-статусы, без секретов. `--base-url http://host:port` переопределяет адрес; credentials, path, query и fragment отклоняются. Ошибки чтения `.env`/`config/providers.json` (права, не-UTF-8) выводятся как ERROR-секции `settings`/`config` и не прерывают проверки.
 
 ## `freeproxy-check`
 
-`freeproxy-status` показывает состояние, но не отправляет запрос.
-`freeproxy-check` проходит весь путь клиента:
-
-1. `/health`
-2. `/readyz`
-3. `/v1/models`
-4. реальный `POST /v1/chat/completions` — по умолчанию через alias `auto`
-
-Каждая строка `OK`/`FAIL`/`SKIP` сопровождается подсказкой с конкретной командой
-исправления.
+`freeproxy-status` только показывает состояние; `freeproxy-check` проходит весь путь клиента: `/health` → `/readyz` → `/v1/models` → реальный `POST /v1/chat/completions` (по умолчанию alias `auto`). Каждая строка `OK`/`FAIL`/`SKIP` идёт с подсказкой-командой исправления.
 
 ```bash
 uv run freeproxy-check              # health, readyz, models + короткий чат
-uv run freeproxy-check --no-chat    # без обращения к провайдеру
-uv run freeproxy-check --json       # машиночитаемый вывод
+uv run freeproxy-check --no-chat    # без запроса к провайдеру
+uv run freeproxy-check --json
 uv run freeproxy-check --model auto --timeout 10
 ```
 
-`--timeout` принимает только конечное число больше нуля; `nan`, `inf` и
-переполнение (например, `1e400`) дают ошибку аргумента с exit `2` до отправки
-probe-запросов.
+`--timeout` — конечное число > 0; `nan`, `inf`, `1e400` → ошибка аргумента, exit `2` до probe-запросов.
 
-Откуда берутся параметры:
+Параметры: ключ — `FP_API_KEYS` из `.env`, `--api-key` или переменная из `--api-key-env` (по умолчанию `FREEPROXY_API_KEY`); адрес — `FP_HOST`/`FP_PORT` или `--base-url`.
 
-- ключ — из `FP_API_KEYS` в `.env`, через `--api-key` или через переменную из
-  `--api-key-env` (по умолчанию `FREEPROXY_API_KEY`);
-- адрес — из `FP_HOST`/`FP_PORT` или `--base-url`.
-
-Секреты не печатаются: только наличие ключа и HTTP-статусы. Exit code `0` — все
-проверки прошли, `1` — есть `FAIL`. Если провайдеры ещё не авторизованы,
-`/readyz` вернёт `503`, и команда подскажет `freeproxy-auth login ...`. Когда
-гейтвей ответил ошибкой, в отчёт попадают его собственные `message` и `hint`
-(например, `glm=503, qwen=401`), поэтому отдельно читать лог не нужно.
+Exit code: `0` — всё прошло, `1` — есть `FAIL`. Если провайдеры не авторизованы, `/readyz` вернёт `503`, команда подскажет `freeproxy-auth login ...`. В отчёт попадают `message`/`hint` шлюза (например, `glm=503, qwen=401`).
 
 ## CA bundle для GigaChat
 
-GigaChat отдаёт TLS с цепочкой Russian Trusted Root/Sub CA, которой нет в
-стандартном trust store Python. Скачать и проверить bundle:
+GigaChat отдаёт TLS с цепочкой Russian Trusted Root/Sub CA, которой нет в стандартном trust store Python.
 
 ```bash
 uv run freeproxy-ca install                 # secrets/certs или каталог GIGA_CA_BUNDLE
 uv run freeproxy-ca install --dir secrets/certs --force
-uv run freeproxy-ca check                   # проверить существующий bundle
+uv run freeproxy-ca check
 uv run freeproxy-ca check --json
-uv run freeproxy-ca remove --dry-run        # показать, что будет удалено
-uv run freeproxy-ca remove --yes            # удалить bundle
+uv run freeproxy-ca remove --dry-run
+uv run freeproxy-ca remove --yes
 uv run freeproxy-ca remove --all --yes      # ещё root/sub в том же каталоге
 ```
 
-`remove` берёт путь так: `--path` → `GIGA_CA_BUNDLE` из `.env` → из окружения →
-`secrets/certs/giga-ca-bundle.pem`. Без `--yes` спрашивает `y/N`. Каталоги,
-`.env`, token store и auth-файлы не удаляются; отсутствующие файлы отмечаются как
-`not found` с кодом `0`. `--all` удаляет только три известных CA-файла, не
-каталог.
+Путь: `--path`/`--dir` → `GIGA_CA_BUNDLE` из `.env` в текущем каталоге (относительный путь от него) → окружение → `secrets/certs` (`giga-ca-bundle.pem`). Для `freeproxy-ca` `.env` важнее переменной процесса — историческое исключение; `freeproxy-up`, `freeproxy-status` и doctor используют обычный порядок (процесс важнее `.env`).
 
-`check` и `install` разрешают `GIGA_CA_BUNDLE` так же: сначала `.env` в текущем
-каталоге (относительный путь считается от него), затем окружение, иначе
-`secrets/certs`. Явные `--path`/`--dir` всегда важнее `.env`.
-
-Это историческое исключение только для `freeproxy-ca`: путь из `.env` здесь
-важнее переменной процесса. `freeproxy-up`, `freeproxy-status` и doctor
-используют обычный порядок, где переменная процесса важнее `.env`.
-
-Что делает `install`:
-
-- скачивает оба сертификата и валидирует их через `ssl`;
-- атомарно пишет `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem` и
-  `giga-ca-bundle.pem` с правами `600`;
-- печатает строку `GIGA_CA_BUNDLE=<путь>`.
-
-Существующие файлы не перезаписываются без `--force`; с ним рядом остаётся
-бэкап `.bak-YYYYmmdd-HHMMSS`.
+`install`: скачивает оба сертификата, валидирует через `ssl`, атомарно пишет `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem`, `giga-ca-bundle.pem` с правами `600`, печатает `GIGA_CA_BUNDLE=<путь>`. Существующие файлы не перезаписываются без `--force`; с ним рядом остаётся `.bak-YYYYmmdd-HHMMSS`.
 
 Симлинк в целевом пути (висячий или рабочий) считается существующим:
 
 - без `--force` `install` отказывается;
-- с `--force` сохраняет саму ссылку как `.bak-*`, не читает и не пишет её цель,
-  а на месте ссылки появляется обычный файл `600`;
-- занятое висячее имя `.bak-*` пропускается в пользу `-1`, `-2`, ...
+- с `--force` ссылка сохраняется как `.bak-*` (её цель не читается и не пишется), на месте появляется файл `600`;
+- занятое имя `.bak-*` пропускается (`-1`, `-2`, ...).
 
-`check` возвращает `0` для загружаемого bundle и `1` иначе. При успехе `--json`
-отдаёт `{ok, path, size}`, при ошибке — `{"ok": false, "error": ...}`.
+`check`: `0` для загружаемого bundle, `1` иначе; `--json` → `{ok, path, size}` или `{"ok": false, "error": ...}`. Если `gu-st.ru` не проходит проверку сертификата, загрузка один раз повторяется без проверки с предупреждением; остальные запросы и шлюз проверку не отключают.
 
-Если `gu-st.ru` не проходит проверку сертификата (сайт отдаёт ту же цепочку),
-загрузка один раз повторяется без проверки с явным предупреждением. Остальные
-запросы и сам шлюз проверку не отключают.
+`remove`:
 
-`remove --json` требует `--yes` или `--dry-run`, иначе завершается с кодом `2`.
-Успешный JSON содержит `ok: true`.
+- без `--yes` спрашивает `y/N`;
+- каталоги, `.env`, token store и auth-файлы не удаляются; отсутствующие файлы — `not found`, exit `0`;
+- `--all` удаляет только три известных CA-файла, не каталог;
+- `--json` требует `--yes` или `--dry-run`, иначе exit `2`; успешный JSON содержит `ok: true`.
 
 Exit code: `0` — успех, `1` — ошибка, `2` — неверные аргументы.
 
 ## Остановка и логи
 
 ```bash
-uv run freeproxy-down              # остановить gateway, запущенный freeproxy-up
+uv run freeproxy-down
 uv run freeproxy-down --dry-run
 uv run freeproxy-logs              # последние 100 строк
 uv run freeproxy-logs -n 200
@@ -205,19 +125,11 @@ uv run freeproxy-logs --follow
 | Windows | `%LOCALAPPDATA%\FreeProxyAPI\state` |
 | Portable | `$FP_HOME/state` |
 
-Перед остановкой проверяется командная строка процесса через `/proc/<pid>/cmdline`
-или `Win32_Process`, что это действительно freeproxy. Затем процесс завершается:
-SIGTERM, при необходимости SIGKILL; на Windows — мягкий `taskkill`, затем
-`taskkill /F` только если процесс не завершился. Чужие процессы не трогаются.
+Перед остановкой проверяет, что это freeproxy (`/proc/<pid>/cmdline` или `Win32_Process`); затем SIGTERM, при необходимости SIGKILL; Windows — `taskkill`, затем `taskkill /F`. Чужие процессы не трогаются.
 
-`--force` без PID-файла ищет слушателя порта: сначала проверяет, что `/health`
-отвечает payload'ом FreeProxyAPI, затем находит PID через `/proc/net/tcp` и
-fd-ссылки (Linux) или `netstat -ano` (Windows) и повторяет проверку командной
-строки перед завершением. Если порт занят чужим сервисом, сигнал не
-отправляется.
+`--force` без PID-файла ищет слушателя порта: проверяет `/health` (payload FreeProxyAPI), находит PID через `/proc/net/tcp` и fd-ссылки (Linux) или `netstat -ano` (Windows), повторяет проверку cmdline. Чужой сервис не завершается.
 
-`freeproxy-logs` читает `gateway.log` из того же каталога; `--path` задаёт другой
-файл.
+`freeproxy-logs` читает `gateway.log` из того же каталога; `--path` задаёт другой файл.
 
 Exit codes:
 
@@ -230,14 +142,6 @@ Exit codes:
 | | `1` | файла нет или его нельзя прочитать |
 | | `2` | неверные аргументы (argparse) |
 
-`--follow` повторяет поведение `tail -f`:
+`--follow` (как `tail -f`): при переименовании/создании файла переоткрывает с начала; при обрезании (`copytruncate`, `> gateway.log`) читает с 0; неполную строку показывает после `\n`.
 
-- при переименовании и создании нового файла переоткрывает его с начала;
-- при обрезании на месте (`copytruncate` или `> gateway.log`) возвращается к
-  смещению 0 и читает заново;
-- неполная строка показывается только после прихода `\n`.
-
-`freeproxy-down` и `freeproxy-logs` работают на Linux и Windows: на Linux
-используется `/proc`, на Windows — `netstat -ano` и Win32 API.
-`freeproxy-down --json` при успехе печатает `{running, pid, action, stopped}`, а
-при ошибке — `{"ok": false, "error": ...}`.
+Linux использует `/proc`, Windows — `netstat -ano` и Win32 API. `freeproxy-down --json` → `{running, pid, action, stopped}`, при ошибке — `{"ok": false, "error": ...}`.

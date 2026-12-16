@@ -1,14 +1,6 @@
 ## Summary
 
-<!-- One or two sentences: what changed and why? -->
-
-## Motivation
-
-<!-- Link the issue or describe the problem. -->
-
-## What changed
-
-<!-- Bullet list of the concrete changes. Keep it to one logical change. -->
+<!-- One or two sentences and concrete changes; keep it to one logical change. Link the issue or describe the problem. -->
 
 ## Tests run
 

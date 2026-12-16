@@ -1,16 +1,16 @@
 # Провайдеры
 
-Все провайдеры работают **внутри `uv run freeproxy`**. Отдельные bridge'и, Node.js и Go в runtime не нужны.
+Все провайдеры работают **внутри `uv run freeproxy`**; отдельные bridge'и, Node.js и Go в runtime не нужны.
 
-| Провайдер | Транспорт | Порт | Что требуется |
-|---|---|---:|---|
-| GLM / Z.AI | прямой HTTP + подпись; captcha не решается (fail-closed) | — | `freeproxy-auth login glm`, но запросы отвечают `captcha_failed`; нужен DeepSeek/Qwen |
-| Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
-| DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
-| GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
-| YandexGPT (Yandex AI Studio) | прямой HTTP, OpenAI-compatible | — | `YANDEX_API_KEY`, `YANDEX_FOLDER_ID`; выключен по умолчанию |
-| Arena.ai (эксперим.) | браузер Playwright + cookies | — | `freeproxy-auth login arena`; выключен по умолчанию, локальный opt-in, нарушает ToS |
-| Pollinations Classic | обычный HTTP-провайдер, OpenAI-compatible | — | **opt-in**: `FP_DEMO_PROVIDER=true`, без ключа; локальный лимит 60/мин, 1000/день |
+| Провайдер | Транспорт | Что требуется |
+|---|---|---|
+| GLM / Z.AI | прямой HTTP + подпись; captcha не решается (fail-closed) | `freeproxy-auth login glm`, но запросы отвечают `captcha_failed`; нужен DeepSeek/Qwen |
+| Qwen Chat | встроенный Playwright-сеанс | Chrome/Chromium и `freeproxy-auth login qwen` |
+| DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | `freeproxy-auth login deepseek` |
+| GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
+| YandexGPT (Yandex AI Studio) | прямой HTTP, OpenAI-compatible | `YANDEX_API_KEY`, `YANDEX_FOLDER_ID`; выключен по умолчанию |
+| Arena.ai (эксперим.) | браузер Playwright + cookies | `freeproxy-auth login arena`; выключен по умолчанию, локальный opt-in, нарушает ToS |
+| Pollinations Classic | обычный HTTP, OpenAI-compatible | **opt-in**: `FP_DEMO_PROVIDER=true`, без ключа; локальный лимит 60/мин, 1000/день |
 
 ## Быстрый старт
 
@@ -22,55 +22,22 @@ uv run python scripts/check_upstreams.py
 uv run freeproxy
 ```
 
-`freeproxy-auth` открывает обычный Chrome, ждёт вашего входа и **Enter** как подтверждения, затем сохраняет токены/cookies в `secrets/tokens.json`. Подробно: [auth.md](auth.md).
+`freeproxy-auth` открывает Chrome, ждёт вход и **Enter**, сохраняет токены/cookies в `secrets/tokens.json` ([auth.md](auth.md)).
 
-Что выбрать:
-
-- **DeepSeek / Qwen** — веб-чаты без собственных API-ключей, вход через `freeproxy-auth`. Qwen требует Chrome/Chromium.
-- **GigaChat / YandexGPT** — официальные API: нужны ключи провайдера (YandexGPT — ещё folder ID), для GigaChat дополнительно нужен российский CA bundle. YandexGPT включается сам при полных кредах.
-- **GLM** — с токеном отвечает fail-closed из-за captcha (`captcha_failed` / `captcha_required`).
-- **Pollinations** — демо без ключа, только явный opt-in и без приватных данных.
-- **Arena.ai** — экспериментальный opt-in с риском блокировки аккаунта по ToS.
+Выбор: **DeepSeek / Qwen** — веб-чаты без API-ключей (Qwen требует Chrome/Chromium); **GigaChat / YandexGPT** — официальные API с ключами (YandexGPT включается сам при полных кредах, GigaChat нужен российский CA bundle); **GLM** — fail-closed из-за captcha (`captcha_failed`/`captcha_required`); **Pollinations** — демо без ключа, только opt-in и без приватных данных; **Arena.ai** — экспериментальный opt-in с ToS-риском.
 
 ## Egress-прокси (opt-in)
 
-По умолчанию провайдеры работают напрямую, а `HTTP_PROXY`/`HTTPS_PROXY` из окружения игнорируются. Флаг `"egress_proxy": true` в записи провайдера отправляет его HTTP-трафик через доверенный пул HTTP(S)- или SOCKS5-прокси (`FP_PROXY_*`).
+По умолчанию провайдеры идут напрямую, `HTTP_PROXY`/`HTTPS_PROXY` игнорируются. `"egress_proxy": true` отправляет HTTP-трафик провайдера через пул `FP_PROXY_*`; без здоровых прокси direct-fallback нет. SOCKS5 (`socks5`/`socks5h`) — только для HTTP-транспортов, browser egress Playwright требует HTTP(S) endpoint.
 
-- SOCKS5 (`socks5`/`socks5h`) работает только для HTTP-транспортов; browser egress Playwright требует HTTP(S) endpoint.
-- GLM/DeepSeek/GigaChat проксируют chat-транспорт, Arena — ещё и catalog HTTP в режиме `all`.
-- Qwen/Arena chat выполняет Playwright-страница. Их браузер идёт через прокси только при `"egress_browser": true`: флаг требует `egress_proxy` и разрешён только для этих двух native-провайдеров. Без него браузер ходит напрямую с `--no-proxy-server`.
-- При `egress_browser: true` в пуле (и в регионе) должен быть HTTP(S) endpoint: socks-only пул — ошибка старта.
-- Login (`freeproxy-auth`), verification (`freeproxy-verify`), captcha, OAuth GigaChat и установка CA не используют управляемый пул. Auth/verification CLI запускают браузер с `--no-proxy-server`; `freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome вручную. Egress их не покрывает.
-- Если здоровых прокси нет, провайдер не переключается на direct.
-
-Необязательный `"egress_allow_hosts": ["chat.example.com"]` ограничивает назначения HTTP-трафика через пул: для непустого списка действует default deny, `null` или отсутствие поля разрешает всё, `[]` — ошибка. Запрос на хост вне allowlist получает `403 egress_destination_denied` без direct-fallback.
-
-- Комбинация с `egress_browser: true` запрещена: browser-трафик Qwen/Arena gateway не видит, для него нужен ACL на прокси.
-- Для `native: qwen` allowlist запрещён (chat browser-only).
-- Для `native: arena` allowlist действует только на catalog HTTP в `all`, browser chat остаётся direct.
-
-Регион задаётся операторской меткой:
-
-```json
-{
-  "id": "glm",
-  "egress_proxy": true,
-  "egress_region": "eu"
-}
-```
-
-Метки задаются в `FP_PROXY_REGIONS` как JSON `safe_url -> region` (не GeoIP). Провайдер с `egress_region` использует только прокси этого региона; без здорового endpoint'а в регионе запрос fail closed без кросс-регионального fallback. Регион сочетается с allowlist и `egress_browser`.
-
-Ограничения native-провайдеров:
-
-- **Qwen:** `egress_region` требует `egress_browser: true`; без browser egress чат полностью browser-only, и регион был бы no-op — шлюз не стартует.
-- **Arena:** без browser egress регион действует только на catalog HTTP в `FP_PROXY_MODE=all`; в `egress` он no-op, а browser chat всегда direct. Doctor предупреждает; при `egress_browser: true` регион применяется к браузеру.
+- GLM/DeepSeek/GigaChat проксируют chat; Arena — ещё catalog HTTP в `all`. Qwen/Arena chat — только при `"egress_browser": true` (требует `egress_proxy`, разрешён только им; socks-only пул без HTTP(S) в регионе — ошибка старта); без флага браузер ходит с `--no-proxy-server`.
+- Login/verification CLI, captcha, OAuth GigaChat и установка CA пул не используют (`--no-proxy-server`; `freeproxy-auth login <provider> --cdp-url` — внешний Chrome).
+- `"egress_allow_hosts": ["chat.example.com"]` — default deny для HTTP-трафика; хост вне списка → `403 egress_destination_denied`; `null`/нет поля — разрешить всё, `[]` — ошибка. Несовместим с `egress_browser: true`; для `native: qwen` запрещён; для `native: arena` — только catalog HTTP в `all`.
+- `"egress_region": "eu"` + `FP_PROXY_REGIONS` (JSON `safe_url -> region`, не GeoIP): только прокси региона, иначе fail closed без кросс-регионального fallback. Для Qwen требует `egress_browser: true` (иначе шлюз не стартует); для Arena без browser egress действует только на catalog HTTP в `all` (browser chat всегда direct, doctor предупреждает).
 
 Настройка, режимы и ограничения: [egress-proxy.md](egress-proxy.md#регионы).
 
 ## Модели и алиасы
-
-Список моделей, префиксов и алиасов без догадок:
 
 ```bash
 uv run freeproxy-models              # локальный конфиг + /v1/models шлюза
@@ -80,27 +47,17 @@ uv run freeproxy-models --provider glm
 uv run freeproxy-models --aliases
 ```
 
-Команда не печатает значения ключей. Если шлюз недоступен, она показывает локальный конфиг и примечание. Exit code: `0` — успех, `1` — ошибка настроек/`config/providers.json`, `2` — неверные аргументы. `--json` отдаёт `aliases`, `providers` (`id`, `prefix`, `enabled`, `models`, `default_model`), `advertised`, `source` (`gateway`/`local`) и `default_alias`.
+Команда не печатает значения ключей. Exit code: `0` — успех, `1` — ошибка настроек/`config/providers.json`, `2` — неверные аргументы. `--json` отдаёт `aliases`, `providers` (`id`, `prefix`, `enabled`, `models`, `default_model`), `advertised`, `source` (`gateway`/`local`) и `default_alias`; `--aliases` в `--json` игнорируется, `--provider` не фильтрует общие alias'ы. При ошибке с `--json`: `{"ok": false, "error": ...}`.
 
-- `--aliases` влияет только на человекочитаемый вывод; в `--json` игнорируется, потому что JSON уже содержит `aliases`.
-- `--provider` фильтрует секцию провайдеров, но не список alias'ов (alias'ы в конфиге общие).
-- При ошибке с `--json` команда печатает `{"ok": false, "error": ...}`.
-
-Список моделей обновляется из upstream'ов в фоне (`/models`), TTL задаётся `FP_MODEL_DISCOVERY_TTL_SECONDS`. После успешного discovery `/v1/models` показывает только модели upstream'а; если он недоступен, используются статически прописанные модели из конфига. Для Qwen список аккаунта появляется только после первого чата, который запускает браузер: до этого `/v1/models` отдаёт статический список. Подробнее: [README](../README.md#модели-и-алиасы).
+Модели обновляются из upstream в фоне (`/models`), TTL — `FP_MODEL_DISCOVERY_TTL_SECONDS`; после успешного discovery `/v1/models` показывает только модели upstream'а, иначе — статический список (Qwen — до первого чата). Подробнее: [README](../README.md#модели-и-алиасы).
 
 ## GLM / Z.AI
 
-Нативный провайдер (`native/glm.py`) ходит напрямую в `chat.z.ai`: HMAC-подпись и edit-SSE. Автоматическое решение captcha не поддерживается, и gateway не выдаёт `captcha_verify_param`.
-
-С настроенным токеном GLM отвечает нативно `503 captcha_failed`, а через шлюз тем же `503 captcha_required` (`error.verification.action=none`). С следующим target алиаса запрос уходит в fallback. Для работы используйте DeepSeek/Qwen/другого провайдера.
-
-Устройство адаптера, fail-closed и модели: [providers/glm.md](providers/glm.md).
+Нативный провайдер (`native/glm.py`) ходит напрямую в `chat.z.ai`: HMAC-подпись и edit-SSE. Автоматическое решение captcha не поддерживается, `captcha_verify_param` не выдаётся. С токеном GLM отвечает `503 captcha_failed`, через шлюз — `503 captcha_required` (`error.verification.action=none`); следующий target алиаса получает fallback. Устройство, fail-closed и модели: [providers/glm.md](providers/glm.md).
 
 ## Qwen Chat
 
-Нативный провайдер (`native/qwen.py`) держит один Playwright-page на процесс и выполняет запросы из реальной страницы `chat.qwen.ai`: Qwen WAF не пропускает обычный HTTP. Нужны Chrome/Chromium и `freeproxy-auth login qwen`; при WAF-challenge помогает `freeproxy-verify --provider qwen`.
-
-Транспорт, discovery моделей и cleanup чата: [providers/qwen.md](providers/qwen.md).
+Нативный провайдер (`native/qwen.py`) держит один Playwright-page на процесс и ходит из реальной страницы `chat.qwen.ai`: Qwen WAF не пропускает обычный HTTP. Нужны Chrome/Chromium и `freeproxy-auth login qwen`; при WAF-challenge помогает `freeproxy-verify --provider qwen`. Транспорт, discovery и cleanup: [providers/qwen.md](providers/qwen.md).
 
 ## DeepSeek Web
 
@@ -109,123 +66,94 @@ uv run freeproxy-models --aliases
 - PoW `DeepSeekHashV1` через официальный WASM и `wasmtime`;
 - `POST /api/v0/chat_session/create`, `POST /api/v0/chat_completion`;
 - разбор `THINK`/`REASONING`, `RESPONSE`/`SEARCH`, patch-операций;
-- tool-call prompt shim и разбор нативного DSML с полноширинными вертикальными чертами: блоки `invoke`/`parameter` превращаются в OpenAI `tool_calls`, несколько `invoke` в одном ответе поддерживаются, сломанная разметка возвращает `malformed_tool_call`.
+- tool-call prompt shim и разбор DSML с полноширинными вертикальными чертами: `invoke`/`parameter` → OpenAI `tool_calls`, несколько `invoke` поддерживаются, сломанная разметка — `malformed_tool_call`.
 
 Модели: `deepseek-chat`, `deepseek-default`, `deepseek-v4-flash`, `deepseek-v4.1-flash`, `deepseek-reasoner`, `deepseek-r1`, `deepseek-chat-search` и search/expert-варианты.
 
 ## GigaChat (Sber)
 
-Нативный провайдер (`native/giga.py`) с официальным OpenAI-совместимым API: OAuth по кредам `GIGA_*`, российский CA bundle, `tools` транслируются в legacy `functions`. Настройка доступа и CA: [gigachat.md](gigachat.md). OAuth, трансляция tools, потоки и лимиты, TLS и переменные адаптера: [providers/gigachat-adapter.md](providers/gigachat-adapter.md).
+Нативный провайдер (`native/giga.py`) с официальным OpenAI-совместимым API: OAuth по `GIGA_*`, российский CA bundle, `tools` → legacy `functions`. Доступ и CA: [gigachat.md](gigachat.md). OAuth, tools, потоки, лимиты, TLS и env: [providers/gigachat-adapter.md](providers/gigachat-adapter.md).
 
 ## YandexGPT (Yandex AI Studio)
 
-Официальный OpenAI-совместимый HTTP-провайдер `yandex`, без native-адаптера и браузера: `auth_mode: "api-key"` отправляет `Authorization: Api-Key`, folder ID уходит в `gpt://<folder_id>/<model>` (`model_template`), используется `max_completion_tokens`, `supports_vision: false`, `discover_models: false`.
-
-Ключ и folder ID храните через `freeproxy-auth login yandex` (или `login all`). Провайдер выключен по умолчанию: `auto_enable` включает его при старте, когда креды есть в token store или `YANDEX_*`; env/config важнее token store.
-
-Полный гайд: [providers/yandexgpt.md](providers/yandexgpt.md). Исследование: [research/new-providers-research.md](research/new-providers-research.md#yandexgpt-yandex-ai-studio).
+Официальный OpenAI-совместимый HTTP-провайдер `yandex` без native-адаптера и браузера: `auth_mode: "api-key"` → `Authorization: Api-Key`, folder ID в `gpt://<folder_id>/<model>` (`model_template`), `max_completion_tokens`, `supports_vision: false`, `discover_models: false`. Ключ и folder ID — через `freeproxy-auth login yandex` (или `login all`). Выключен по умолчанию; `auto_enable` включает при наличии кредов в token store или `YANDEX_*`; env/config важнее token store. Гайд: [providers/yandexgpt.md](providers/yandexgpt.md). Исследование: [research/new-providers-research.md](research/new-providers-research.md#yandexgpt-yandex-ai-studio).
 
 ## Pollinations Classic (демо-провайдер)
 
-Опциональный провайдер без авторизации для проверки установки. Включается явным `FP_DEMO_PROVIDER=true` или демо-лаунчерами, которые сами ставят `FP_DEMO_ONLY=1`. Модель `pollinations/openai-fast`, лимиты 60/мин, 1000/день и один одновременный запрос на уровне провайдера.
+Опциональный провайдер без авторизации для проверки установки. Включается `FP_DEMO_PROVIDER=true` или демо-лаунчерами (ставят `FP_DEMO_ONLY=1`). Модель `pollinations/openai-fast`, лимиты 60/мин, 1000/день, 1 одновременный запрос.
 
-> Промпты уходят третьей стороне: не передавайте через него секреты, ключи и персональные данные.
+> Промпты уходят третьей стороне: не передавайте секреты, ключи и персональные данные.
 
-Включение, демо-лаунчеры, ошибки и исследование кандидатов: [providers/pollinations.md](providers/pollinations.md).
+Включение, лаунчеры, ошибки: [providers/pollinations.md](providers/pollinations.md).
 
 ## Исследованные кандидаты
 
 ### Arena.ai — экспериментальный провайдер
 
-Arena.ai — платформа сравнения и рейтинга моделей, а не официальный inference-провайдер. В upstream-проекте решение по issue #14 — `not planned`: ToS запрещают автоматизированный доступ. В этом форке добавлен экспериментальный браузерный провайдер `native: "arena"`, но в `config/providers.json` и `config/providers.docker.json` он **выключен по умолчанию** (`"enabled": false`), поэтому репозиторий остаётся safe-by-default.
+Arena.ai — платформа сравнения моделей, а не официальный inference-провайдер; upstream issue #14 — `not planned` (ToS запрещают автоматизацию). В форке добавлен экспериментальный `native: "arena"`, но в `config/providers.json` и `config/providers.docker.json` он **выключен** (`"enabled": false`). Локальный opt-in — gitignored `config/providers.local.json` (`FP_PROVIDERS_FILE`), см. [providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in). С непустым `tools` Arena исключается из target'ов; пустой `tools: []` и `tool_choice` без `tools` фильтр не включают. `/health` и `/readyz` проверяют только наличие cookies, не валидность.
 
-Локальный opt-in — через gitignored `config/providers.local.json` (`FP_PROVIDERS_FILE`); подробности в [providers/arena-experimental.md](providers/arena-experimental.md#локальный-opt-in). При непустом `tools` Arena исключается из target'ов и не выбирается даже после opt-in; пустой `tools: []` и `tool_choice` без `tools` фильтр не включают. Демо-провайдер tools принимает и вычищает сам. `/health` и `/readyz` Arena проверяют только наличие cookies, без проверки валидности.
-
-- [providers/arena-experimental.md](providers/arena-experimental.md) — запуск, ограничения и предупреждение о ToS.
-- [research/arena-research.md](research/arena-research.md) — исследование, ссылки и обоснование решения для upstream.
+- [providers/arena-experimental.md](providers/arena-experimental.md) — запуск, ограничения, ToS.
+- [research/arena-research.md](research/arena-research.md) — исследование и обоснование для upstream.
 
 ## Конфигурация
 
 ```json
 {
-  "id": "glm",
-  "base_url": "http://glm.native",
-  "api_key": "",
-  "auth_mode": "none",
-  "auth_required": false,
-  "native": "glm",
-  "prefix": "glm",
-  "models": ["glm-5.3-flash"],
+  "id": "glm", "base_url": "http://glm.native", "api_key": "",
+  "auth_mode": "none", "auth_required": false, "native": "glm",
+  "prefix": "glm", "models": ["glm-5.3-flash"],
   "default_model": "glm-5.3-flash",
-  "models_path": "/v1/models",
-  "chat_path": "/v1/chat/completions",
-  "max_rpm": 6,
-  "max_requests_per_day": 300,
-  "max_concurrency": 1,
-  "timeout_seconds": 600
+  "models_path": "/v1/models", "chat_path": "/v1/chat/completions",
+  "max_rpm": 6, "max_requests_per_day": 300,
+  "max_concurrency": 1, "timeout_seconds": 600
 }
 ```
 
 - `native`: `glm`, `qwen`, `deepseek`, `giga` или `arena`.
-- `base_url`: синтетический хост для внутреннего `StreamingASGITransport` (`http://glm.native`, `http://qwen.native`, `http://deepseek.native`, `http://giga.native`, `http://arena.native`). Сетевых запросов на него нет.
-- `models_path`/`chat_path`: `/v1/models` и `/v1/chat/completions`.
-- `timeout_seconds`: таймаут чтения ответа; для нативных провайдеров это read-таймаут внутреннего клиента. `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` относится к сетевым клиентам; у in-process `StreamingASGITransport` нет фазы connect, поэтому действует только read-таймаут.
-- `max_concurrency`: для Qwen и Arena рекомендуется `1` (браузер/WAF); GLM — direct HTTP и по умолчанию fail-closed.
-- `health_url` не нужен: health нативного провайдера проверяет token store (для `giga` — наличие `GIGA_*` креденшелов).
-- `demo`: `true` только у демо-провайдера (Pollinations); такие провайдеры не считаются нативными и включаются только явным opt-in.
-- `verification`: `true` разрешает HITL-сессию при captcha/WAF/auth-ошибке. Включено для `glm`, `qwen`, `deepseek`, `arena`; для `giga`/`yandex`/`pollinations` — `false`. Даже с `false` GigaChat возвращает actionable `env_config`-ошибку. Подробно: [verification.md](verification.md).
+- `base_url`: синтетический хост для `StreamingASGITransport` (`http://glm.native` и т.п.), сетевых запросов нет; `models_path`/`chat_path` — `/v1/models` и `/v1/chat/completions`.
+- `timeout_seconds`: read-таймаут; для нативных — read-таймаут внутреннего клиента. `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` относится к сетевым клиентам; у in-process `StreamingASGITransport` фазы connect нет.
+- `max_concurrency`: для Qwen и Arena рекомендуется `1`; GLM — direct HTTP и fail-closed.
+- `health_url` для native не нужен: health проверяет token store (для `giga` — наличие `GIGA_*`).
+- `demo`: `true` только у Pollinations; такие провайдеры не нативные и включаются только opt-in.
+- `verification`: `true` разрешает HITL-сессию при captcha/WAF/auth-ошибке. Включено для `glm`, `qwen`, `deepseek`, `arena`; для `giga`/`yandex`/`pollinations` — `false`. GigaChat и с `false` возвращает actionable `env_config`-ошибку. Подробно: [verification.md](verification.md).
 - `auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Api-Key <key>`) или `none`.
-- `auto_enable`: `true` только у Yandex; при старте включает провайдера, если token store (или env/config) содержит API-ключ и folder ID. Неполные credentials оставляют провайдера disabled. Явный `"enabled": false` в JSON или local config важнее `auto_enable`; `"enabled": true` без credentials тоже не активирует его.
-- `folder_id`: ID каталога/проекта для `model_template`; не выводится в статусе, логах и ответах. Обязателен, если включённый провайдер использует `{folder}` в шаблоне.
-- `model_template`: шаблон upstream-модели, по умолчанию `"{model}"`. Поддерживаются только `{model}` (ровно один раз) и `{folder}`; подстановка идёт без `str.format`, поэтому имя модели не интерпретируется как форматная строка. Пробелы и control-символы запрещены. Если есть `{folder}`, `discover_models` должен быть `false`, а `rewrite_response_model` — `true`, иначе загрузка конфига падает.
-- `max_tokens_field`: `max_tokens` (по умолчанию) или `max_completion_tokens`; второй вариант переносит клиентский `max_tokens`.
-- `discover_models`: `true` по умолчанию; `false` отключает фоновый `GET /models` и оставляет статический список (Yandex).
-- `supports_vision`: `true` по умолчанию; `false` исключает провайдера из запросов с image-частями.
+- `auto_enable`: `true` только у Yandex; при старте включает при наличии API-ключа и folder ID в token store (или env/config). Неполные credentials оставляют disabled. Явный `"enabled": false` важнее `auto_enable`; `"enabled": true` без credentials не активирует.
+- `folder_id`: ID каталога/проекта для `model_template`; не выводится в статусе, логах и ответах. Обязателен, если включённый провайдер использует `{folder}`.
+- `model_template`: шаблон upstream-модели, по умолчанию `"{model}"`. Только `{model}` (ровно один раз) и `{folder}`; без `str.format`; пробелы и control-символы запрещены. С `{folder}` нужны `discover_models: false` и `rewrite_response_model: true`, иначе загрузка конфига падает.
+- `max_tokens_field`: `max_tokens` (по умолчанию) или `max_completion_tokens` (переносит клиентский `max_tokens`).
+- `discover_models`: `true` по умолчанию; `false` отключает фоновый `GET /models` и оставляет статический список.
+- `supports_vision`: `true` по умолчанию; `false` исключает провайдера из image-запросов.
 - `rewrite_response_model`: `true` заменяет upstream model URI на публичный ID в JSON, SSE и error body (Yandex, чтобы не утекал folder ID).
 
 ## Как шлюз общается с провайдерами
 
-Для нативного провайдера создаётся внутреннее FastAPI-приложение и подключается через `StreamingASGITransport` (`src/freeproxy/native/transport.py`). Снаружи порт не открывается, но сохраняются все преимущества `ProviderRuntime`: RPM, суточная квота, concurrency, circuit breaker и fallback до `http.response.start`.
-
-Транспорт возвращает ответ сразу после `http.response.start` и передаёт чанки тела по мере того, как native-приложение их создаёт, поэтому SSE-дельты доходят до клиента без ожидания полного ответа. Буферизация ограничена небольшой очередью, которая создаёт back-pressure. Read-таймаут на один запрос берётся из `timeout_seconds` провайдера. `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` относится к сетевым клиентам; у in-process ASGI-транспорта нет фазы connect, поэтому health/discovery передают собственный per-request таймаут.
-
-При отключении клиента задача native-приложения отменяется, а слоты и upstream-ресурсы освобождаются. `FP_MAX_UPSTREAM_BYTES` проверяется во время чтения потока, а не после полной буферизации: превышение завершает стрим событием `error` с кодом `stream_too_large`.
-
-Клиентский `Authorization`/`X-API-Key` **никогда** не пересылается провайдеру. Веб-адаптеры сами читают токены из `secrets/tokens.json`; GigaChat берёт OAuth-креденшелы из окружения (`GIGA_*`) и не использует token store.
+Нативный провайдер — внутреннее FastAPI-приложение через `StreamingASGITransport` (`src/freeproxy/native/transport.py`): порт снаружи закрыт, работают `ProviderRuntime` (RPM, суточная квота, concurrency, breaker, fallback до `http.response.start`). Ответ стримится по мере создания без полной буферизации; read-таймаут — `timeout_seconds`, `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` — для сетевых клиентов. Отключение клиента отменяет native-задачу и освобождает слоты; `FP_MAX_UPSTREAM_BYTES` проверяется во время чтения (`stream_too_large` → событие `error`). Клиентские `Authorization`/`X-API-Key` **никогда** не пересылаются; веб-адаптеры читают токены из `secrets/tokens.json`, GigaChat — OAuth из `GIGA_*`.
 
 ## Sticky chat (opt-in)
 
-`"chat_reuse": true` у native `deepseek`/`qwen`/`glm` закрепляет один upstream-чат за парой `(provider, conversation_key)`; по умолчанию выключено. Ключ диалога, assistant echo, lease/`chat_busy`, хранилище, probe и ограничения изоляции: [providers/sticky-chat.md](providers/sticky-chat.md).
+`"chat_reuse": true` у native `deepseek`/`qwen`/`glm` закрепляет upstream-чат за `(provider, conversation_key)`; по умолчанию выключено. Контракт, echo, lease/`chat_busy`, хранилище, probe, изоляция: [providers/sticky-chat.md](providers/sticky-chat.md).
 
 ## Добавить свой OpenAI-совместимый провайдер
 
-Можно добавить обычный HTTP-провайдер без `native`:
+Обычный HTTP-провайдер без `native`:
 
 ```json
 {
-  "id": "local",
-  "name": "My local model",
+  "id": "local", "name": "My local model",
   "base_url": "http://127.0.0.1:9000/v1",
-  "api_key": "${LOCAL_UPSTREAM_KEY:-}",
-  "auth_mode": "bearer",
-  "prefix": "local",
-  "models": ["my-coder"],
-  "default_model": "my-coder",
-  "health_url": "http://127.0.0.1:9000/health",
-  "max_rpm": 10,
-  "max_requests_per_day": 0,
-  "max_concurrency": 2,
-  "timeout_seconds": 300
+  "api_key": "${LOCAL_UPSTREAM_KEY:-}", "auth_mode": "bearer",
+  "prefix": "local", "models": ["my-coder"], "default_model": "my-coder",
+  "health_url": "http://127.0.0.1:9000/health", "timeout_seconds": 300
 }
 ```
 
-`auth_mode`: `bearer`, `x-api-key`, `api-key` или `none`. Секреты храните через `${ENV_VAR}` / `${ENV_VAR:-default}`, не в JSON.
+`auth_mode`: `bearer`, `x-api-key`, `api-key` или `none`. Секреты — через `${ENV_VAR}` / `${ENV_VAR:-default}`, не в JSON.
 
 ## Research
 
-- [Новые провайдеры: доступность в России](research/new-providers-research.md) — YandexGPT, Cloudflare Workers AI, OpenRouter, Hugging Face, DuckDuckGo, Pollinations и Arena: решения и причины.
-- [YandexGPT (Yandex AI Studio)](providers/yandexgpt.md) — HTTP-провайдер: ключ/folder ID, model URI, `max_completion_tokens`, tools, лимиты и ошибки.
-- [arena.ai](research/arena-research.md) — upstream `not planned`; в этом форке реализован экспериментальный opt-in (`native: "arena"`), но ToS по-прежнему запрещают автоматизацию и прокси-доступ третьих лиц.
+- [Новые провайдеры: доступность в России](research/new-providers-research.md) — YandexGPT, Cloudflare Workers AI, OpenRouter, Hugging Face, DuckDuckGo, Pollinations, Arena: решения и причины.
+- [YandexGPT](providers/yandexgpt.md) — ключ/folder ID, model URI, `max_completion_tokens`, tools, лимиты, ошибки.
+- [arena.ai](research/arena-research.md) — upstream `not planned`; в форке экспериментальный opt-in (`native: "arena"`), ToS запрещают автоматизацию.
 - [Pollinations Classic](research/demo-research.md) — сравнение демо-провайдеров без авторизации.
 
 ## Проверка
@@ -237,4 +165,4 @@ curl http://127.0.0.1:8080/health
 curl -H "Authorization: Bearer <ключ>" http://127.0.0.1:8080/v1/models
 ```
 
-`check_upstreams.py` проверяет веб-провайдеры по token store. Arena — по cookies `arena-auth-prod-v1` или числовым чанкам `arena-auth-prod-v1.0`, `.1`, ...; GigaChat — по наличию `GIGA_*` креденшелов; Yandex — по `GET /models` с `Api-Key` и project-заголовками; остальные внешние — по health URL. Ключи и токены не печатаются.
+`check_upstreams.py`: веб-провайдеры — по token store; Arena — по cookies `arena-auth-prod-v1` или чанкам `arena-auth-prod-v1.0`, `.1`, ...; GigaChat — по `GIGA_*`; Yandex — `GET /models` с `Api-Key` и project-заголовками; остальные внешние — по health URL. Ключи и токены не печатаются.

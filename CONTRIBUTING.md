@@ -1,29 +1,22 @@
 # Contributing to FreeProxyAPI
 
 FreeProxyAPI is a Python 3.12 / FastAPI proxy that exposes one OpenAI-compatible
-API over the GLM, Qwen and DeepSeek web chats. All three providers run natively
-in the same process. Here is how to set it up, run the checks and open a clean
-pull request.
+API over the GLM, Qwen and DeepSeek web chats; all three run natively in the
+same process.
 
 ## Prerequisites
 
-- Python **3.12+**
-- [uv](https://docs.astral.sh/uv/)
-- Google Chrome or Chromium for browser auth; if Chrome is not installed, run
-  `uv run playwright install chromium`. The unit test suite does not need a
-  browser and must not launch Playwright.
+- Python **3.12+** and [uv](https://docs.astral.sh/uv/).
+- Google Chrome or Chromium for browser auth; otherwise run `uv run playwright install chromium`. The unit test suite does not need a browser and must not launch Playwright.
 
 ## Setup
 
 ```bash
 uv sync
-# Optional — install Playwright's Chromium if Google Chrome is not available:
-uv run playwright install chromium
+uv run playwright install chromium  # optional if Google Chrome is not available
 ```
 
-Full install/run reference: [docs/installation.md](docs/installation.md).
-Environment variables and `config/providers.json`:
-[docs/configuration.md](docs/configuration.md).
+Full install/run reference: [docs/installation.md](docs/installation.md). Environment variables and `config/providers.json`: [docs/configuration.md](docs/configuration.md).
 
 ## Checks before opening a PR
 
@@ -40,50 +33,30 @@ CI runs the same commands.
 
 ## Type checking
 
-`mypy` runs over `src/freeproxy` in a separate Linux-only `Type check` CI job.
-Known errors are frozen in `mypy-baseline.txt`, and `mypy-baseline` works as a
-ratchet. Run this locally and in CI:
+`mypy` runs over `src/freeproxy` in a Linux-only `Type check` CI job. Known
+errors are frozen in `mypy-baseline.txt`; `mypy-baseline` is a ratchet. Run:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output \
   | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
 ```
 
-`filter` hides the errors and notes recorded in the committed
-`mypy-baseline.txt` and fails when new ones appear (`new:` count above zero).
-Do not add new type errors, and keep full type hints in new code.
-
-When you fix an error, resync the baseline in the same PR so it drops the fixed
-entry:
+`filter` hides recorded errors and fails when new ones appear (`new:` above zero). Do not add new type errors; keep full type hints. When you fix an error, resync the baseline in the same PR:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output > /tmp/mypy.out || true
 uv run mypy-baseline sync --baseline-path mypy-baseline.txt < /tmp/mypy.out
 ```
 
-`sync` rewrites the whole baseline from the current output. Run it only when
-mypy reports normal type errors (not a fatal startup failure), and review the
-diff: it should only remove the errors you actually fixed. `filter` also fails
-while the baseline contains a resolved error (`fixed:` count above zero); its
-exit code is the number of new plus fixed entries, capped at 100. A fatal mypy
-crash (exit code above 1, e.g. an unreadable file) is reported separately by the
-CI job. The default baseline format strips line numbers (`file.py:0`), so moving
-code does not force a resync; do not pass `--preserve-position`. A `mypy` or
-plugin upgrade can change the error set: resync the baseline in that dependency
-PR and note the new counts in the description.
+`sync` rewrites the whole baseline from current output; run it only on normal type errors (not a fatal startup failure) and review the diff: it should only remove fixed errors. `filter` also fails while resolved entries remain (`fixed:` above zero); exit code is new plus fixed entries, capped at 100. A fatal mypy crash (exit > 1) is reported separately by CI. The default format strips line numbers (`file.py:0`), so moving code does not force a resync; do not pass `--preserve-position`. After a `mypy`/plugin upgrade, resync the baseline in that dependency PR and note the new counts.
 
 ## Ground rules
 
-- One logical change per PR. Do not mix refactors, formatting churn or unrelated
-  fixes with behavior changes.
-- For bug fixes, write a failing test first, then the smallest fix that makes it
-  pass.
-- Update `README.md` and the relevant `docs/*.md` when behavior, environment
-  variables, endpoints or limits change.
-- Keep the OpenAI contract intact: request/response shapes, SSE framing,
-  `tool_calls`, `reasoning_content` and usage fields.
-- Do not add dependencies casually; use `uv add` / `uv remove` and commit the
-  updated `uv.lock`.
+- One logical change per PR. Do not mix refactors, formatting churn or unrelated fixes with behavior changes.
+- For bug fixes, write a failing test first, then the smallest fix that makes it pass.
+- Update `README.md` and the relevant `docs/*.md` when behavior, environment variables, endpoints or limits change.
+- Keep the OpenAI contract intact: request/response shapes, SSE framing, `tool_calls`, `reasoning_content` and usage fields.
+- Do not add dependencies casually; use `uv add` / `uv remove` and commit the updated `uv.lock`.
 
 ## Secrets
 
@@ -99,23 +72,15 @@ issue.
 
 ## Streaming and rate-limit invariants
 
-- Any slot, semaphore or upstream response acquired for a stream must be
-  released on normal completion, client disconnect and errors.
-  `ProxyStreamingResponse` is the reference pattern.
-- One client request is counted once by client limits; every alias attempt is
-  counted once by provider limits. See
-  [docs/rate-limiting.md](docs/rate-limiting.md).
-- Never forward the client's `Authorization` / `X-API-Key` upstream; only the
-  whitelisted provider headers are allowed.
+- Any slot, semaphore or upstream response acquired for a stream must be released on normal completion, client disconnect and errors. `ProxyStreamingResponse` is the reference pattern.
+- One client request is counted once by client limits; every alias attempt is counted once by provider limits. See [docs/rate-limiting.md](docs/rate-limiting.md).
+- Never forward the client's `Authorization` / `X-API-Key` upstream; only the whitelisted provider headers are allowed.
 
 ## Tests
 
-- Use `httpx.MockTransport` or fake native transports; tests must never call
-  real upstreams or real accounts.
-- Cover routing, auth, rate limits, streaming and error paths, not just the
-  happy path.
-- Do not run Playwright browser tests in the default unit suite (CI may not
-  have a browser).
+- Use `httpx.MockTransport` or fake native transports; tests must never call real upstreams or real accounts.
+- Cover routing, auth, rate limits, streaming and error paths, not just the happy path.
+- Do not run Playwright browser tests in the default unit suite (CI may not have a browser).
 
 ## Adding a provider or model
 
@@ -131,23 +96,15 @@ issue.
 
 ```text
 src/freeproxy/
-├── main.py              # create_app, lifespan, exception handlers
-├── config.py            # pydantic-settings + providers.json
-├── rate_limit.py        # sliding window, daily quota, client limiter
-├── middleware.py        # request id, security headers, access log
-├── metrics.py
-├── providers/           # HTTP adapter and provider runtime
-├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
-├── verification/        # HITL captcha/WAF/auth broker, CLI and profile handoff
-├── services/            # routing + proxy/streaming + shared admin operations
-├── auth/                # Playwright capture, token store, encrypted profile export/import
-├── ui/                  # /ui router, session/CSRF/CSP, payloads, SSE test chat
-├── templates/ui/        # Jinja2 pages (Russian UI)
-├── static/ui/           # local app.css/app.js without CDN
-└── api/                 # chat, models, health, admin
-tests/                   # pytest + mock upstream transport
-scripts/                 # smoke, check_upstreams, run_upstreams, check_docs_links
-config/                  # provider registry
+├── main.py, config.py, middleware.py, metrics.py  # app, settings, headers, metrics
+├── rate_limit.py                                  # sliding window, daily quota, client limiter
+├── providers/, native/, services/                 # HTTP/native providers, routing, streaming, admin ops
+├── verification/, auth/                           # HITL captcha/WAF/auth broker, Playwright capture, token store
+├── ui/, templates/ui/, static/ui/                 # /ui router, session/CSRF/CSP, Jinja2 pages, local assets
+└── api/                                           # chat, models, health, admin
+tests/                 # pytest + mock upstream transport
+scripts/               # smoke, check_upstreams, run_upstreams, check_docs_links
+config/                # provider registry
 examples/opencode.jsonc  # ready-to-use provider for OpenCode V2
 examples/opencode.demo.jsonc  # keyless demo config (Pollinations)
 examples/opencode-multi-agent.jsonc  # primary + subagents on different models
@@ -155,9 +112,7 @@ examples/opencode-multi-agent.jsonc  # primary + subagents on different models
 
 ## Original projects
 
-FreeProxyAPI grew from three proxy servers for web chats. Their protocols were
-ported into `src/freeproxy/native/`, but the original projects remain a useful
-reference and are updated when the web APIs change:
+FreeProxyAPI grew from three proxy servers for web chats; their protocols were ported into `src/freeproxy/native/`. The originals remain a reference:
 
 | Provider | Original proxy | License |
 |---|---|---|
@@ -165,31 +120,11 @@ reference and are updated when the web APIs change:
 | Qwen Chat | [y13sint/FreeQwenApi](https://github.com/y13sint/FreeQwenApi) | not specified |
 | GLM / Z.AI | [izaart95-jpg/GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) | MIT |
 
-You no longer need to run them alongside FreeProxyAPI: all providers work inside
-one process. The GLM HTTP signature/SSE path was ported from
-[GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) (MIT). Its legacy
-captcha/device-token code is no longer bundled: FreeProxyAPI does not solve
-captcha or mint `captcha_verify_param`, and native GLM fails closed. The MIT
-license text and copyright are preserved in
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+You no longer need to run them alongside FreeProxyAPI: all providers work in one process. The GLM HTTP signature/SSE path was ported from [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) (MIT). Its legacy captcha/device-token code is not bundled: FreeProxyAPI does not solve captcha or mint `captcha_verify_param`, and native GLM fails closed. The MIT license text and copyright are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## GitHub Wiki
 
-Docs from `docs/` are published automatically to the
-[GitHub Wiki](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/wiki)
-by [`.github/workflows/wiki.yml`](.github/workflows/wiki.yml) on pushes to
-`master` (and manually via `workflow_dispatch`).
-
-- `docs/*.md` is the source of truth; wiki pages are generated and must not be
-  edited by hand.
-- `Home.md` and `_Sidebar.md` are generated automatically.
-- Links between docs become wiki links; links to repository files become
-  absolute GitHub URLs.
-- Pages removed from `docs/` are removed from the wiki; manually created pages
-  are left alone.
-- Enable **Settings → Actions → General → Workflow permissions → Read and write
-  permissions** once, otherwise `GITHUB_TOKEN` cannot push the wiki. The first
-  wiki page must be created through the web UI (it already exists).
+Docs from `docs/` are published automatically to the [GitHub Wiki](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/wiki) by [`.github/workflows/wiki.yml`](.github/workflows/wiki.yml) on pushes to `master` (or `workflow_dispatch`). `docs/*.md` is the source of truth; edit `docs/`, not the wiki. `Home.md` and `_Sidebar.md` are generated; links between docs become wiki links and repo file links become absolute GitHub URLs. Removed `docs/` pages are removed from the wiki; manually created pages are left alone. Enable **Settings → Actions → General → Workflow permissions → Read and write permissions** once, otherwise `GITHUB_TOKEN` cannot push. The first wiki page must be created via the web UI (it already exists).
 
 Local check:
 
@@ -201,23 +136,7 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 
 ## ECC (skills / agents / plugins)
 
-The project uses the approach and materials from
-[affaan-m/ECC](https://github.com/affaan-m/ecc) (MIT):
-
-- `.opencode/skills/` contains adapted ECC skills: `fastapi-patterns`,
-  `python-patterns`, `api-design`, `security-review`, `error-handling`,
-  `verification-loop`.
-- `.opencode/agents/` contains read-only ECC subagents: `fastapi-reviewer`,
-  `python-reviewer`, `security-reviewer`. Their frontmatter is converted to
-  OpenCode V2, the model is inherited from the parent, and edit/shell access is
-  restricted.
-- `AGENTS.md` contains the project rules for agents.
-- The full ECC OpenCode plugin is not vendored: it pulls a Node/TypeScript
-  runtime and hooks that the Python service does not need. If you need full
-  ECC, install it from the upstream repository and do not duplicate the skills.
-
-Attribution and license: [.opencode/README.md](.opencode/README.md),
-`.opencode/ECC-LICENSE`.
+The project uses the approach and materials from [affaan-m/ECC](https://github.com/affaan-m/ecc) (MIT). `.opencode/skills/` contains adapted ECC skills (9): `fastapi-patterns`, `python-patterns`, `api-design`, `error-handling`, `security-review`, `verification-loop`, `coding-standards`, `python-testing`, `tdd-workflow`. `.opencode/agents/` contains `lead`, `programmer`, `verifier`, `docs-writer` and `security-reviewer` with restricted permissions (read-only verification, secret-path denies). `AGENTS.md` contains the project rules for agents. The full ECC OpenCode plugin is not vendored: it pulls a Node/TypeScript runtime and hooks the Python service does not need; install it from upstream and do not duplicate the skills. Attribution and license: [.opencode/README.md](.opencode/README.md), `.opencode/ECC-LICENSE`.
 
 ## Pull request checklist
 

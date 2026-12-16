@@ -1,51 +1,33 @@
 # Qwen Chat
 
-`src/freeproxy/native/qwen.py` держит один Playwright-page на процесс и ходит в `chat.qwen.ai` из реальной страницы: Qwen WAF (Baxia) не пропускает обычный HTTP и Node-streaming. Нужны Chrome/Chromium и `freeproxy-auth login qwen`.
+`src/freeproxy/native/qwen.py` держит один Playwright-page на процесс и ходит в `chat.qwen.ai` из реальной страницы: WAF (Baxia) не пропускает обычный HTTP и Node-streaming. Нужны Chrome/Chromium и `freeproxy-auth login qwen`.
 
-Как это работает:
+- страница загружается с cookies и `localStorage.token` из auth-store;
+- `POST /api/v2/chats/new` и `POST /api/v2/chat/completions?chat_id=...` идут через `page.evaluate` с `baxia_headers`;
+- SSE читается внутри страницы и стримится в Python; запросы сериализуются (`max_concurrency: 1`).
 
-- страница `https://chat.qwen.ai/` загружается с cookies и `localStorage.token` из auth-store;
-- `POST /api/v2/chats/new` и `POST /api/v2/chat/completions?chat_id=...` выполняются через `page.evaluate`;
-- `baxia_headers` из auth-store добавляются к запросу;
-- SSE читается внутри страницы и передаётся в Python через exposed function, поэтому ответ стримится в реальном времени;
-- запросы сериализуются; в конфиге `max_concurrency: 1`.
-
-Токен Qwen короткоживущий. Провайдер читает актуальный `localStorage.token` перед запросом; если сессия истекла — `401`, повторите:
+Токен короткоживущий; провайдер читает актуальный `localStorage.token` перед запросом. При истёкшей сессии — `401`, повторите:
 
 ```bash
 uv run freeproxy-auth login qwen
 ```
 
-Если Qwen показывает Access Verification внутри сервиса, запустите его с `FP_QWEN_HEADLESS=false`, пройдите проверку в открывшемся окне и повторите запрос; либо используйте профиль, авторизованный `freeproxy-auth`. WAF-challenge (`_____tmd_____`, `punish`, Cloudflare-подобные ответы) классифицируется как `upstream_waf_blocked` и может создать HITL-сессию (`reason=waf`, `action=browser_captcha`):
-
-```bash
-uv run freeproxy-verify --provider qwen
-```
-
-Команда освободит профиль Qwen и даст пройти проверку вручную.
+Access Verification внутри сервиса: запустите с `FP_QWEN_HEADLESS=false`, пройдите проверку вручную или используйте профиль после `freeproxy-auth`. WAF-challenge (`_____tmd_____`, `punish`, Cloudflare-подобные ответы) даёт `upstream_waf_blocked` и может создать HITL-сессию (`reason=waf`, `action=browser_captcha`); освободить профиль и пройти проверку: `uv run freeproxy-verify --provider qwen`.
 
 ## Модели
 
-Пока браузерная страница Qwen не запущена, `/v1/models` отдаёт статический список ниже. После первого чата (страница «прогрета») провайдер читает список моделей аккаунта из `GET /api/v2/models` и кэширует его на `FP_MODEL_DISCOVERY_TTL_SECONDS` секунд (по умолчанию 300).
+- До запуска браузерной страницы `/v1/models` отдаёт статический список: `qwen3.8-max`, `qwen3.7-max`, `qwen3.7-plus`.
+- После первого чата модели аккаунта читаются из `GET /api/v2/models` и кэшируются на `FP_MODEL_DISCOVERY_TTL_SECONDS` (по умолчанию 300); листинг браузер не запускает. Неудачное обновление сохраняет предыдущий список и повторяется через ~30 секунд.
+- После успешного discovery `/v1/models` показывает только модели аккаунта; статический список остаётся fallback'ом.
+- Явно запрошенная неизвестная модель уходит upstream как есть и проверяется после старта браузера; нет в списке аккаунта — `404 model_not_found` с именем модели (без подмены на `DEFAULT_MODEL`). Если discovery недоступен, запрос всё равно уходит upstream.
+- На холодном старте account-only модель сохраняется, алиасы разрешаются как обычно, пустое/отсутствующее имя даёт `DEFAULT_MODEL`.
 
-- Неудачное обновление сохраняет предыдущий список и повторяется примерно через 30 секунд; если discovery не удался ни разу, используется статический список.
-- Сам листинг браузер не запускает — `/v1/models` никогда не стартует Playwright.
-- Шлюз подхватывает обновлённый список фоновым discovery (`FP_MODEL_DISCOVERY_TTL_SECONDS`), после чего `/v1/models` показывает только модели аккаунта; статический список остаётся fallback'ом до успешного discovery.
+Без `chat_reuse` чат удаляется при штатном завершении, ошибке, таймауте и обрыве клиента; при активном sticky-turn успешный ход коммитится, новый чат без commit удаляется, переиспользованный чат транспорт не удаляет ([sticky-chat.md](sticky-chat.md)). Удаление bounded:
 
-Явно запрошенная модель, которой нет ни в статическом списке, ни в списке аккаунта, передаётся upstream как есть и проверяется уже после старта браузера. Если её нет в списке моделей аккаунта, возвращается `404 model_not_found` с именем модели в сообщении — без молчаливой подмены на `DEFAULT_MODEL`. Если discovery недоступен, запрос всё равно уходит upstream (best effort), и окончательное решение принимает Qwen.
+- create-chat не удался — удалять нечего;
+- ответ create-chat потерян по first-response таймауту — `chat_id` неизвестен;
+- DELETE non-2xx/сеть — чат может остаться.
 
-На холодном старте, пока список аккаунта ещё не получен, явно запрошенная account-only модель сохраняется и не заменяется дефолтной; алиасы при этом разрешаются как обычно, а пустое/отсутствующее имя даёт `DEFAULT_MODEL`.
+Оба проблемных случая best-effort: логируются, исходную ошибку не подменяют.
 
-Источник истины — список моделей аккаунта из discovery; он же наполняет `/v1/models` после первого успешного обновления. Статический fallback (только до discovery, для холодного старта): `qwen3.8-max`, `qwen3.7-max`, `qwen3.7-plus`.
-
-Без `chat_reuse` созданный на сервере чат удаляется при штатном завершении, ошибке, таймауте и обрыве соединения клиентом. При активном sticky-turn успешный ход коммитится и чат сохраняется; новый чат, не дошедший до commit, удаляется как обычно, а переиспользованный чат транспорт не удаляет ([sticky-chat.md](sticky-chat.md)).
-
-Удаление ограничено по времени (bounded cleanup), чтобы зависшая страница не блокировала освобождение слота:
-
-- если создать чат не удалось, удалять нечего;
-- если ответ create-chat потерян по first-response таймауту, `chat_id` неизвестен и удаление невозможно;
-- если DELETE вернул non-2xx/сетевую ошибку, чат может остаться.
-
-Оба проблемных случая — best-effort: они логируются, но не подменяют исходную ошибку запроса.
-
-Qwen присылает phase-scoped `status=finished` для `thinking_summary` и других не-answer фаз; провайдер не завершает на них весь стрим и продолжает ждать answer. Inline-ошибки в 200-кадре (`Unauthorized`, `Not_Found`, WAF, rate limit) маппятся в 401/404/503/429, а пустой SSE без content/reasoning/finish даёт `502 Qwen empty upstream response`. Если после summary-finish upstream держит соединение открытым и молчит, действует обычный idle timeout (до `timeout_seconds` провайдера): это ограничение upstream, а не отдельный десятиминутный дедлайн.
+Phase-scoped `status=finished` (`thinking_summary` и др.) не завершает весь стрим — провайдер ждёт answer. Inline-ошибки в 200-кадре (`Unauthorized`, `Not_Found`, WAF, rate limit) маппятся в `401`/`404`/`503`/`429`; пустой SSE без content/reasoning/finish — `502 Qwen empty upstream response`. Если upstream молчит после summary-finish, действует обычный idle timeout (до `timeout_seconds` провайдера).
