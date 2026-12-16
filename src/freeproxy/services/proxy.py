@@ -349,11 +349,6 @@ def _extract_text(content: Any, limit: int = 4000) -> str:
 
 
 _IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
-# A real chat has far fewer messages/parts; the cap bounds the routing scan
-# without silently missing an image in a long conversation. If the budget is
-# exhausted, the detector fails closed (reports an image) so a provider that
-# cannot handle images is never selected.
-_IMAGE_SCAN_MAX_NODES = 20_000
 _REWRITE_MAX_DEPTH = 32
 _REWRITE_MAX_NODES = 20_000
 
@@ -361,28 +356,20 @@ _REWRITE_MAX_NODES = 20_000
 def payload_has_image(payload: dict[str, Any]) -> bool:
     """Return True when any message carries an image part.
 
-    Every message and every content part is inspected under a shared node
-    budget. Exhausting the budget returns True (fail closed): skipping a
-    vision-capable provider is safer than sending image input to a text-only
-    upstream.
+    Every message and every content part is inspected. The request body is
+    already size-bounded, so a full scan is safe and a large text-only chat is
+    never misclassified as an image request.
     """
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return False
-    nodes = _IMAGE_SCAN_MAX_NODES
     for message in messages:
-        if nodes <= 0:
-            return True
-        nodes -= 1
         if not isinstance(message, dict):
             continue
         content = message.get("content")
         if not isinstance(content, list):
             continue
         for part in content:
-            if nodes <= 0:
-                return True
-            nodes -= 1
             if not isinstance(part, dict):
                 continue
             part_type = part.get("type")

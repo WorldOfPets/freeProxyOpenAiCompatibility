@@ -146,6 +146,23 @@ def test_invalid_pid_file_is_treated_as_stale(
     assert not pid_file.exists()
 
 
+@pytest.mark.parametrize("value", [str(2**40), str(2**100)])
+def test_huge_pid_file_is_treated_as_stale_without_traceback(
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    value: str,
+) -> None:
+    pid_file = _write_pid(isolated_state, value + "\n")
+    _no_signal(monkeypatch)
+
+    assert down.main([]) == 0
+    assert not pid_file.exists()
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "Traceback" not in captured.out
+
+
 def test_dry_run_keeps_stale_pid_file(
     isolated_state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
