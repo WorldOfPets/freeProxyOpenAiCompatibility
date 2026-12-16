@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import socket
 import threading
@@ -86,9 +87,8 @@ def _post_chunked(
     path: str,
     *,
     headers: list[str],
-    chunks: int,
 ) -> bytes:
-    """Send one HTTP/1.1 chunk per write so uvicorn yields ASGI messages."""
+    """Send a chunked request with one non-terminating chunk."""
     request = (
         f"POST {path} HTTP/1.1\r\n"
         f"Host: 127.0.0.1:{port}\r\n"
@@ -99,7 +99,9 @@ def _post_chunked(
     ).encode()
     with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.settimeout(5.0)
+        # Keep the socket timeout above the reader join timeout so a real
+        # connection-close regression fails with the clear message below.
+        sock.settimeout(10.0)
         chunks_out = bytearray()
 
         def read_response() -> None:
@@ -117,17 +119,12 @@ def _post_chunked(
         reader = threading.Thread(target=read_response, daemon=True)
         reader.start()
         sock.sendall(request)
-        try:
-            for _ in range(chunks):
-                sock.sendall(b"1\r\nx\r\n")
-                # httptools accumulates body fragments until the app reads;
-                # a tiny pause makes each chunk a separate ASGI message.
-                time.sleep(0.0001)
-            # Do not send the terminating chunk: read_limited_body rejects the
-            # 10_001st fragment and the server closes immediately.
-        except OSError:
-            # The server may close right after rejecting chunk 10_001.
-            pass
+        # Do not send the terminating chunk: read_limited_body rejects the
+        # fragment and the server closes immediately. One chunk only, so
+        # no unread request bytes are left to reset the closing socket.
+        # The server may close right after rejecting the fragment.
+        with contextlib.suppress(OSError):
+            sock.sendall(b"1\r\nx\r\n")
         reader.join(timeout=5.0)
         if reader.is_alive():
             pytest.fail("connection stayed open after chunk-limit 413 (no EOF)")
@@ -287,10 +284,13 @@ async def test_early_body_errors_close_http11_connection() -> None:
 
 @pytest.mark.asyncio
 async def test_chunk_limit_closes_http11_connection(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The unit test covers the real 10_001 threshold. Lower it here so the
-    # socket-level test can force early uvicorn responses without a 6s write
-    # loop and the Windows RST that a long chunk stream produces.
-    monkeypatch.setattr("freeproxy.api.utils.MAX_BODY_CHUNKS", 2)
+    # The real 10_001 threshold and multi-message counting for read_limited_body
+    # are covered by tests/test_body_limits.py; the middleware chunk counter is
+    # covered by tests/test_ui_hardening.py. 0 makes the first body fragment
+    # trigger TooManyChunks: uvicorn/httptools coalesces HTTP chunk writes into
+    # arbitrary ASGI body messages, so a positive small threshold cannot be
+    # forced reliably over a real socket.
+    monkeypatch.setattr("freeproxy.api.utils.MAX_BODY_CHUNKS", 0)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"no upstream call expected: {request.url}")
@@ -336,7 +336,6 @@ async def test_chunk_limit_closes_http11_connection(monkeypatch: pytest.MonkeyPa
                 "Content-Type: application/json",
                 "Transfer-Encoding: chunked",
             ],
-            chunks=3,
         )
         status, headers, body = _parse_response(response)
         assert status == 413
