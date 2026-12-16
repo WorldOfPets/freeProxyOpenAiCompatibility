@@ -698,6 +698,9 @@ async def test_admin_auth_status_redacts_token(tmp_path, monkeypatch):
     # ``FP_AUTH_STORE_PATH`` wins over the legacy name; set both so a local
     # .env cannot override the path selected by this test.
     monkeypatch.setenv("FP_AUTH_STORE_PATH", str(store.path))
+    monkeypatch.setenv("FP_DEEPSEEK_REPO", str(tmp_path / "deepseek-repo"))
+    monkeypatch.setenv("FP_QWEN_REPO", str(tmp_path / "qwen-repo"))
+    monkeypatch.setenv("FP_GLM_REPO", str(tmp_path / "glm-repo"))
 
     async def handler(request):
         raise AssertionError(f"unexpected upstream call: {request.url}")
@@ -708,7 +711,14 @@ async def test_admin_auth_status_redacts_token(tmp_path, monkeypatch):
             headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
         )
         assert response.status_code == 200
-        assert response.json()["providers"]["deepseek"]["configured"] is True
+        body = response.json()
+        assert body["providers"]["deepseek"]["configured"] is True
+        assert body["store"].endswith("tokens.json")
+        assert str(tmp_path) not in response.text
+        assert not body["store"].startswith("/")
+        for repo in body["repos"].values():
+            assert str(tmp_path) not in repo
+            assert not repo.startswith("/")
         assert "super-secret-token" not in response.text
 
 

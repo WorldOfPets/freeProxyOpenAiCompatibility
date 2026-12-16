@@ -42,7 +42,11 @@ UI не нужно включать отдельным флагом и он не
    `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`,
    `X-Client-IP` или не-loopback `Host` отклоняются с `403`;
    `X-Forwarded-Proto` не запрещён, но игнорируется (схема берётся из самого
-   запроса).
+   запроса). Для safe-запросов (`GET`/`HEAD`/`OPTIONS`) переданный `Origin`
+   должен совпадать с `scheme://Host[:port]` запроса (схема — из самого
+   запроса, без `X-Forwarded-Proto`); чужой `Origin` и `Origin: null`
+   отклоняются с `403`, запрос без `Origin` обрабатывается как раньше. Формы
+   `POST` (`login`/`logout`) используют прежнюю CSRF/`Origin`-политику.
 3. **`FP_ADMIN_API_KEY` пуст и `FP_LOCAL_UI` выключен.** UI и `/admin/*`
    отвечают `403`: без ключа эти поверхности закрыты, даже с loopback.
 
@@ -61,9 +65,9 @@ proxy не определяется и может подставить loopback 
 Все страницы `/ui/*` и все `/ui/api/*`, кроме `/ui/static/*`, используют
 серверную сессию. `/ui/static/*` отдаётся без сессии (только CSS/JS пакета),
 но в loopback-режиме подчиняется той же проверке `Host`, `Forwarded`,
-`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP` и
-`X-Client-IP`; при заданном admin key ассеты доступны до входа, чтобы
-загрузилась страница логина.
+`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`,
+`X-Client-IP` и `Origin` для safe-методов; при заданном admin key ассеты
+доступны до входа, чтобы загрузилась страница логина.
 
 ## Сессии, CSRF и cookie
 
@@ -83,16 +87,18 @@ proxy не определяется и может подставить loopback 
 - CSRF-токен хранится на сервере и рендерится в `<meta name="csrf-token">` и
   hidden input формы. Для изменяющих запросов нужен `X-CSRF-Token` (JSON/fetch)
   или поле `csrf_token` (HTML-форма). Сравнение — constant-time.
-- Дополнительно проверяются `Origin` (если передан) и `Sec-Fetch-Site`:
-  разрешены только same-origin и `none`. `cross-site`/`same-site` и чужой
-  `Origin` дают `403`. Литерал `Origin: null` считается отсутствием
-  проверяемого origin (нативный form POST при `no-referrer`, opaque/sandboxed
-  контексты), но CSRF-токен всё равно обязателен; произвольные значения
-  `Origin` запрещены. В режиме admin key `X-Forwarded-Proto` учитывается для
-  сверки схемы за TLS reverse proxy при loopback peer или при
-  `FP_TRUST_PROXY_HEADERS=true`; без admin key он игнорируется. В
-  loopback-режиме `X-Forwarded-Proto` игнорируется, а
-  `Forwarded`/`X-Forwarded-For`/proxy-marker заголовки запрещены.
+- Для изменяющих запросов дополнительно проверяются `Origin` (если передан) и
+  `Sec-Fetch-Site`: разрешены только same-origin и `none`.
+  `cross-site`/`same-site` и чужой `Origin` дают `403`. Литерал `Origin: null`
+  считается отсутствием проверяемого origin (нативный form POST при
+  `no-referrer`, opaque/sandboxed контексты), но CSRF-токен всё равно
+  обязателен; произвольные значения `Origin` запрещены. В режиме admin key
+  `X-Forwarded-Proto` учитывается для сверки схемы за TLS reverse proxy при
+  loopback peer или при `FP_TRUST_PROXY_HEADERS=true`; без admin key он
+  игнорируется. В loopback-режиме `X-Forwarded-Proto` игнорируется, а
+  `Forwarded`/`X-Forwarded-For`/proxy-marker заголовки запрещены. Проверка
+  `Origin` для safe-запросов в keyless loopback-режиме описана в разделе
+  «Доступ».
 - `POST /ui/logout` требует CSRF, удаляет серверную сессию и cookie.
 - Форма login/logout читается с лимитом 64 КБ и `FP_BODY_READ_TIMEOUT_SECONDS`;
   превышение — `413 payload_too_large`, таймаут — `408 request_timeout`.
@@ -416,8 +422,10 @@ CJK/эмодзи-символов может занимать больше 512 �
 позволяет вернуть контрактный `422 messages_too_long` из роутера, а не
 ранний `413` от middleware. Тело больше 4 MiB для `/ui/api/test-chat`
 по-прежнему получает `413 payload_too_large`. 413/408 для `/ui/api` получает
-CSP и `no-store`; для `/admin` — CORS-заголовки, если `FP_CORS_ORIGINS`
-разрешает origin, без UI CSP.
+CSP и `no-store`; для `/admin` — без UI CSP. `FP_CORS_ORIGINS` применяется
+только к клиентскому API (`/v1/*` и остальным не-operator путям): `/admin`,
+`/admin/*`, `/ui`, `/ui/*` CORS-заголовки не получают, включая preflight
+`OPTIONS` и ранние `413`/`408`.
 
 Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/v1`)
 отдают `Connection: close` для HTTP/1.x, чтобы uvicorn/httptools закрыл

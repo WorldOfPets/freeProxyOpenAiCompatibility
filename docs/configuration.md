@@ -84,7 +84,7 @@
 | `FP_GLM_REPO` | `../GLM-Free-API` | legacy-путь для admin-статуса и защиты путей в `freeproxy-auth profile export/import`; GLM export пишет `secrets/upstream.env` и этот путь не использует |
 | `FP_LOG_LEVEL` | `INFO` | уровень логов |
 | `FP_LOG_FORMAT` | `json` | `json` или `text` |
-| `FP_CORS_ORIGINS` | пусто | origins через запятую |
+| `FP_CORS_ORIGINS` | пусто | origins через запятую; CORS применяется только к клиентскому API (`/v1/*` и остальным не-operator путям), не к `/admin`, `/admin/*`, `/ui`, `/ui/*` (включая preflight `OPTIONS` и ранние `413`/`408`) |
 | `FP_SHUTDOWN_TIMEOUT_SECONDS` | `15` | сколько ждать корректного завершения при остановке шлюза |
 
 `FP_PROXY_*` управляют опциональным egress-прокси. Режимы, SOCKS5, регионы,

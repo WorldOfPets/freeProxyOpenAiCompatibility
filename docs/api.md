@@ -50,9 +50,14 @@ X-API-Key: <key>
 заданном `FP_ADMIN_API_KEY`. Без admin-ключа она отвечает `403`, пока не
 включён `FP_LOCAL_UI=1`; в этом режиме она доступна только с loopback.
 Запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
-сам пришёл с loopback. Один и тот же хост reverse proxy не определяется,
-поэтому за любым прокси или на общем хосте всегда задавайте
-`FP_ADMIN_API_KEY`.
+сам пришёл с loopback. В keyless loopback-режиме safe-запросы
+(`GET`/`HEAD`/`OPTIONS`) с чужим `Origin` или `Origin: null` получают `403`;
+`Origin` должен совпадать с `scheme://Host[:port]` запроса (схема берётся из
+самого запроса, `X-Forwarded-Proto` игнорируется). Один и тот же хост reverse
+proxy не определяется, поэтому за любым прокси или на общем хосте всегда
+задавайте `FP_ADMIN_API_KEY`. CORS (`FP_CORS_ORIGINS`) действует только на
+клиентский API: `/admin`, `/admin/*`, `/ui` и `/ui/*` CORS-заголовки не
+получают, включая preflight `OPTIONS` и ранние `413`/`408`.
 
 ## `POST /v1/chat/completions`
 
@@ -457,7 +462,7 @@ Endpoint требует UI-сессию и CSRF-заголовок: в режи�
 | `GET` | `/admin/stats` | счётчики запросов/ошибок/токенов |
 | `GET` | `/admin/limits` | использование клиентских лимитов (хэши ключей) |
 | `POST` | `/admin/rate-limit-profile` | временно переключить `safe`/`balanced`/`max`; отдаёт `restart_required` |
-| `GET` | `/admin/auth` | статус захваченных токенов без самих токенов |
+| `GET` | `/admin/auth` | статус захваченных токенов без самих токенов и безопасные пути `store`/`repos` |
 | `GET` | `/admin/verifications` | сессии ручной верификации (`status`, `provider`, `limit`) |
 | `GET` | `/admin/verifications/{id}` | детали сессии, инструкция и команда |
 | `POST` | `/admin/verifications/{id}/prepare` | `awaiting_human`, освободить профиль Qwen/Arena |
@@ -466,6 +471,12 @@ Endpoint требует UI-сессию и CSRF-заголовок: в режи�
 | `POST` | `/admin/auth/export` | повторный экспорт native-файлов |
 | `POST` | `/admin/providers/{id}/reset` | сброс breaker/RPM/суточной квоты провайдера и его записей sticky-chat |
 | `POST` | `/admin/limits/reset` | сброс клиентских лимитов |
+
+`GET /admin/auth` отдаёт `store` и `repos` (`deepseek`, `qwen`, `glm`) через
+`safe_path`: путь относительно CWD, `~/...` под домашним каталогом, иначе
+basename — без абсолютного префикса. `POST /admin/verifications/{id}/prepare`
+по-прежнему возвращает `profile_dir` и `store_path` (в `profile` и плоскими
+полями), нужные CLI верификации.
 
 `GET /admin/status` и `GET /admin/providers` содержат `egress_proxy`:
 
@@ -546,9 +557,13 @@ Playwright-контекст native Qwen/Arena. `egress_browser: true` требу
 [egress-proxy.md](egress-proxy.md#allowlist-назначений).
 
 Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) в режиме `FP_LOCAL_UI=1`
-дополнительно требуют `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить их простым
-cross-site POST с loopback. GET-запросы админки доступны только с loopback и
-только при loopback `Host`.
+дополнительно требуют `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить
+их простым cross-site POST с loopback. Safe-запросы (`GET`/`HEAD`/`OPTIONS`)
+доступны только с loopback и только при loopback `Host`; если передан
+`Origin`, он должен совпадать с `scheme://Host[:port]` запроса (схема — из
+самого запроса, `X-Forwarded-Proto` игнорируется), иначе `403`, включая
+`Origin: null`. CORS-заголовки к `/admin/*` и `/ui/*` не добавляются, даже при
+настроенном `FP_CORS_ORIGINS`.
 
 Пример:
 

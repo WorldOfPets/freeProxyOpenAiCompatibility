@@ -40,3 +40,65 @@ async def test_chat_reused_header_is_exposed_to_allowed_origin(auth_headers) -> 
     assert response.headers["access-control-allow-origin"] == "https://app.example"
     exposed = response.headers["access-control-expose-headers"]
     assert "X-FreeProxy-Chat-Reused" in exposed
+
+
+@pytest.mark.asyncio
+async def test_cors_is_not_applied_to_admin_or_ui_paths(auth_headers) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"ok": True})
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        cors_origins="http://other.test",
+        admin_api_key="admin-key-0123456789abcdef",
+    )
+    origin = {"Origin": "http://other.test"}
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        v1 = await client.get("/v1/models", headers={**auth_headers, **origin})
+        assert v1.status_code == 200
+        assert v1.headers["access-control-allow-origin"] == "http://other.test"
+
+        admin = await client.get(
+            "/admin/status",
+            headers={**origin, "X-Admin-Key": settings.admin_key},
+        )
+        assert admin.status_code == 200
+        assert "access-control-allow-origin" not in admin.headers
+
+        ui = await client.get("/ui", headers=origin)
+        assert ui.status_code == 200
+        assert "access-control-allow-origin" not in ui.headers
+
+        ui_api = await client.get("/ui/api/overview", headers=origin)
+        assert "access-control-allow-origin" not in ui_api.headers
+
+        for path in ("/admin/status", "/ui", "/ui/api/overview"):
+            preflight = await client.options(
+                path,
+                headers={
+                    **origin,
+                    "Access-Control-Request-Method": "GET",
+                },
+            )
+            assert "access-control-allow-origin" not in preflight.headers
+            assert "access-control-allow-methods" not in preflight.headers
+
+
+@pytest.mark.asyncio
+async def test_cors_is_not_applied_to_keyless_admin() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(cors_origins="http://other.test", admin_api_key="")
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        response = await client.get(
+            "/admin/status",
+            headers={"Origin": "http://other.test"},
+        )
+        assert response.status_code == 403
+        assert "access-control-allow-origin" not in response.headers
+
+        allowed = await client.get("/admin/status")
+        assert allowed.status_code == 200
+        assert "access-control-allow-origin" not in allowed.headers

@@ -1219,7 +1219,7 @@ async def test_admin_throttle_uses_forwarded_for_when_enabled() -> None:
 
 
 @pytest.mark.asyncio
-async def test_admin_413_keeps_cors_headers() -> None:
+async def test_admin_413_keeps_security_headers_without_cors() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
@@ -1238,7 +1238,66 @@ async def test_admin_413_keeps_cors_headers() -> None:
             },
         )
     assert response.status_code == 413
-    assert response.headers["access-control-allow-origin"] == "https://admin.example"
+    assert response.json()["error"]["code"] == "payload_too_large"
+    assert response.headers["connection"] == "close"
+    assert "access-control-allow-origin" not in response.headers
+    assert "access-control-allow-methods" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_keyless_loopback_safe_get_rejects_foreign_origin(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(tmp_path / "tokens.json"))
+    monkeypatch.setenv("FP_DEEPSEEK_REPO", str(tmp_path / "deepseek-repo"))
+    monkeypatch.setenv("FP_QWEN_REPO", str(tmp_path / "qwen-repo"))
+    monkeypatch.setenv("FP_GLM_REPO", str(tmp_path / "glm-repo"))
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, _client):
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 43210)),
+            base_url="http://127.0.0.1",
+        )
+        async with client:
+            for path in ("/admin/auth", "/ui"):
+                foreign = await client.get(path, headers={"Origin": "http://other.test"})
+                assert foreign.status_code == 403
+                null_origin = await client.get(path, headers={"Origin": "null"})
+                assert null_origin.status_code == 403
+                missing = await client.get(path)
+                assert missing.status_code == 200
+                same_origin = await client.get(path, headers={"Origin": "http://127.0.0.1"})
+                assert same_origin.status_code == 200
+                # Keyless loopback ignores X-Forwarded-Proto for the expected scheme.
+                spoofed = await client.get(
+                    path,
+                    headers={"Origin": "https://127.0.0.1", "X-Forwarded-Proto": "https"},
+                )
+                assert spoofed.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_keyless_loopback_origin_uses_host_header(tmp_path, monkeypatch) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(tmp_path / "tokens.json"))
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, _client):
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 43211)),
+            base_url="http://localhost:8000",
+        )
+        async with client:
+            same = await client.get("/ui", headers={"Origin": "http://localhost:8000"})
+            assert same.status_code == 200
+            wrong_port = await client.get("/ui", headers={"Origin": "http://localhost"})
+            assert wrong_port.status_code == 403
+            wrong_host = await client.get("/ui", headers={"Origin": "http://127.0.0.1:8000"})
+            assert wrong_host.status_code == 403
 
 
 @pytest.mark.asyncio
