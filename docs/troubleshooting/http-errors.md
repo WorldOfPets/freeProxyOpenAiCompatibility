@@ -1,5 +1,8 @@
 # HTTP-ошибки
 
+Что означают HTTP-коды шлюза и что делать. Общий формат ошибок и полный список
+кодов — в [api.md](../api.md#ошибки).
+
 ## 401 / 403
 
 ### `401 invalid_api_key`
@@ -28,22 +31,25 @@ uv run freeproxy
 Если `.env` в текущем каталоге отличается от того, с которым запущен старый
 процесс, `GET /v1/models` вернёт `401`. Убедитесь, что `.env` создан заново
 (например, `freeproxy-up`) и не остался старым файлом с placeholder из прежней
-документации; `uv run freeproxy-doctor` покажет ERROR (exit 1) про placeholder и
-подскажет про чужой/старый шлюз на порту. На Windows порт ищется через
+документации. `uv run freeproxy-doctor` покажет ERROR (exit `1`) про placeholder
+и подскажет про чужой/старый шлюз на порту. На Windows порт ищется через
 `Get-NetTCPConnection -LocalPort 8080`.
 
 ### `FP_API_KEYS contains a public placeholder`
 
 В старом `.env` осталось публичное значение (`replace-with-...`, `changeme`,
 `your-...`, `sk-your-...` и т.п.) или оно было вставлено из прежней
-документации/примера. `Settings` и шлюз не принимают такие ключи и при загрузке
-возвращают `FP_API_KEYS contains a public placeholder` без значения ключа.
-`freeproxy-doctor` считает это блокирующей ошибкой (exit 1), в том числе при
-`FP_ALLOW_ANONYMOUS=true`, потому что шлюз не стартует. Полный список
-запрещённых префиксов — в [api.md](../api.md#авторизация).
-`freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init` делает это
-при первичной настройке, а в recovery-режиме только показывает issue.
-Замените ключи или пересоздайте `.env`:
+документации/примера.
+
+`Settings` и шлюз не принимают такие ключи и при загрузке возвращают
+`FP_API_KEYS contains a public placeholder` без значения ключа.
+`freeproxy-doctor` считает это блокирующей ошибкой (exit `1`), в том числе при
+`FP_ALLOW_ANONYMOUS=true`, потому что шлюз не стартует. Полный список запрещённых
+префиксов — в [api.md](../api.md#авторизация).
+
+`freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init` делает это при
+первичной настройке, а в recovery-режиме только показывает issue. Замените ключи
+или пересоздайте `.env`:
 
 ```bash
 uv run freeproxy-up --force-env
@@ -51,8 +57,9 @@ uv run freeproxy-up --force-env
 
 Команда сохранит backup старого `.env` и сгенерирует новые клиентский и admin
 ключи. Публичная заглушка тоже заменяется новым ключом. Уже заданный admin key
-очищается отдельным флагом `--local-ui` (тоже с backup). Если
-placeholder экспортирован в process environment (`export FP_API_KEYS=...`),
+очищается отдельным флагом `--local-ui` (тоже с backup).
+
+Если placeholder экспортирован в process environment (`export FP_API_KEYS=...`),
 сначала удалите или замените переменную: `--force-env` правит только `.env`.
 `--force-env` также выставляет `FP_ALLOW_ANONYMOUS=false`; для анонимного
 loopback-режима исправьте `.env` вручную. Для анонимного loopback-режима
@@ -74,17 +81,19 @@ loopback-режима исправьте `.env` вручную. Для анон�
 аккаунта), но её нет у аккаунта: Qwen web отвечает `Not_Found` /
 `Model not found` на создание чата или completion. Сообщение содержит имя
 модели, а в ответе есть `X-FreeProxy-Upstream-Status: 404`.
+
 Для Qwen явно запрошенное имя, которого нет ни в статическом списке, ни в
 списке аккаунта, тоже даёт `404 model_not_found` — тихой подмены на
 `DEFAULT_MODEL` больше нет.
 
 Выберите модель из `GET /v1/models` (после первого чата там список именно
-вашего аккаунта) или запросите другого провайдера через `X-FreeProxy-Provider`.
-Это не лимит и не WAF: повторные попытки с тем же именем модели не помогут.
+вашего аккаунта) или запросите другого провайдера через
+`X-FreeProxy-Provider`. Это не лимит и не WAF: повторные попытки с тем же
+именем модели не помогут.
 
 ## 429
 
-Смотрите `Retry-After` и `X-RateLimit-Scope`.
+Смотрите `Retry-After` и `X-RateLimit-Scope`:
 
 ```bash
 curl -i -H "Authorization: Bearer <key>" \
@@ -93,13 +102,15 @@ curl -i -H "Authorization: Bearer <key>" \
   http://127.0.0.1:8080/v1/chat/completions
 ```
 
-- `client_rpm` — подождите или поднимите `FP_CLIENT_RPM`.
-- `client_daily` — сброс в 00:00 UTC; поднимите `FP_CLIENT_DAILY_REQUESTS`
-  для клиентов с ключом или `FP_ANONYMOUS_DAILY_REQUESTS` для анонимного демо.
+Что означает scope:
+
+- `client_rpm` — подождите или поднимите `FP_CLIENT_RPM`;
+- `client_daily` — сброс в 00:00 UTC; поднимите `FP_CLIENT_DAILY_REQUESTS` для
+  клиентов с ключом или `FP_ANONYMOUS_DAILY_REQUESTS` для анонимного демо;
 - `gateway_rpm` — конкурирующие клиенты; поднимите `FP_GLOBAL_RPM` или
-  уменьшите параллелизм.
+  уменьшите параллелизм;
 - `provider:*` — upstream-квота/`max_rpm`; подождите, выберите другую модель
-  или уменьшите `max_rpm`, чтобы не злить upstream.
+  или уменьшите `max_rpm`, чтобы не злить upstream;
 - `providers` — все кандидаты алиаса упёрлись в лимиты. Выберите конкретную
   модель другого провайдера.
 
@@ -142,12 +153,14 @@ uv run freeproxy-verify --provider qwen
 # или: uv run freeproxy-verify --session ver_abc123
 ```
 
-CLI откроет профиль только после подтверждения. `--dry-run`/`--no-open`
-браузер не открывают. Сессия живёт `FP_VERIFICATION_TTL_SECONDS`; после
-перезапуска шлюза она теряется. Если `verification.action=env_config` —
-исправьте `.env` и перезапустите шлюз; если `waf_ip`/`wait` — ждите или
-смените сеть, браузер не поможет. GigaChat всегда `env_config` и не создаёт
-сессию. Полная матрица: [verification.md](../verification.md).
+CLI откроет профиль только после подтверждения. `--dry-run`/`--no-open` браузер
+не открывают. Сессия живёт `FP_VERIFICATION_TTL_SECONDS`; после перезапуска
+шлюза она теряется.
+
+Если `verification.action=env_config` — исправьте `.env` и перезапустите шлюз.
+Если `waf_ip`/`wait` — ждите или смените сеть, браузер не поможет. GigaChat
+всегда `env_config` и не создаёт сессию. Полная матрица:
+[verification.md](../verification.md).
 
 `FP_VERIFICATION_MODE=off` возвращает legacy-поведение: вместо
 `verification_required` клиент увидит `provider_unavailable`/fallback.
@@ -161,18 +174,19 @@ curl http://127.0.0.1:8080/readyz
 uv run freeproxy-auth status
 ```
 
-- GLM: автоматическое решение captcha не поддерживается. При настроенном
+- **GLM:** автоматическое решение captcha не поддерживается. При настроенном
   GLM-токене native-приложение отвечает `503 captcha_failed` с
   `verification_action=none`, а через gateway приходит `503 captcha_required`
   (`captcha`/`none`): HITL не создаёт `captcha_verify_param`. Без GLM-токена
-  native отвечает `provider_not_configured` (`auth`/`none`); HITL-сессии для GLM
+  native отвечает `provider_not_configured` (`auth`/`none`). HITL-сессии для GLM
   не создаются, а `mode=off` даёт обычный `provider_unavailable`/fallback.
-  Non-parkable сигнал с
-  следующим target уходит в alias fallback, и ошибка может быть не видна
-  клиенту. Для работы используйте DeepSeek/Qwen/другого провайдера.
-- Qwen: `upstream_auth_error` — токен/сессия истекли; `uv run freeproxy-auth login qwen`.
-  Если браузер не стартует, установите Chrome или `uv run playwright install chromium`.
-- DeepSeek: `provider_not_configured` — нет токена в `secrets/tokens.json`;
+  Non-parkable сигнал с следующим target уходит в alias fallback, и ошибка может
+  быть не видна клиенту. Для работы используйте DeepSeek/Qwen/другого
+  провайдера.
+- **Qwen:** `upstream_auth_error` — токен/сессия истекли;
+  `uv run freeproxy-auth login qwen`. Если браузер не стартует, установите Chrome
+  или `uv run playwright install chromium`.
+- **DeepSeek:** `provider_not_configured` — нет токена в `secrets/tokens.json`;
   выполните `uv run freeproxy-auth login deepseek`.
 
 ### `provider_busy` / `gateway_busy`
@@ -186,39 +200,45 @@ uv run freeproxy-auth status
 Upstream вернул `200`, но не JSON (или сломанный JSON). Смотрите лог
 провайдера: часто это HTML captcha/WAF или страница логина.
 
-- Qwen: тело с `_____tmd_____/punish` — это Aliyun WAF Access Verification.
+- **Qwen:** тело с `_____tmd_____/punish` — это Aliyun WAF Access Verification.
   Теперь оно приходит как `503 upstream_waf_blocked` с
   `verification_reason=waf` (раньше было `502 upstream_error`). Запустите
   `uv run freeproxy-verify --provider qwen` или сервис с
   `FP_QWEN_HEADLESS=false`, пройдите слайдер вручную и повторите запрос.
   Первый round-trip (токен, создание чата и заголовки completion POST)
-  ограничен 90 секундами, поэтому challenge не ждёт полный `timeout_ms`.
-  Стрим без событий дольше `timeout_ms` падает с `503 upstream_unavailable`
+  ограничен 90 секундами, поэтому challenge не ждёт полный `timeout_ms`. Стрим
+  без событий дольше `timeout_ms` падает с `503 upstream_unavailable`
   (`Qwen stream stalled`), а не висит бесконечно. Очистка (снятие handle,
   удаление чата) ограничена 5 секундами на шаг и не блокирует завершение
   запроса или disconnect.
+
+`502 stream_incomplete` (clean EOF без терминального кадра в non-streaming
+запросе) — см. [Sticky chat](sticky-chat.md#502-stream_incomplete).
+Ошибки egress-прокси (`proxy_unavailable`, `egress_destination_denied`) —
+в [troubleshooting/egress.md](egress.md).
 
 ### Upstream вернул 401/403
 
 В HITL-режиме (`hybrid`/`async`) шлюз возвращает `503 verification_required` с
 `reason=auth` и предлагает `freeproxy-verify`; в `off` — прежний `503` с
-`provider_unavailable`, потому что клиент не может исправить авторизацию
-прокси. Проверьте:
+`provider_unavailable`, потому что клиент не может исправить авторизацию прокси.
 
-- GLM: `ZAI_TOKEN` читается из `secrets/tokens.json`; auth-ошибка приходит с
+Проверьте по провайдеру:
+
+- **GLM:** `ZAI_TOKEN` читается из `secrets/tokens.json`; auth-ошибка приходит с
   `verification_action=none`, HITL-сессия не создаётся. После удаления legacy
   solver вход сам по себе не делает native GLM chat-capable — используйте
   DeepSeek/Qwen/другого провайдера.
-- DeepSeek: веб-токен истёк — `uv run freeproxy-auth login deepseek`.
-- Qwen: токен короткоживущий — повторите `uv run freeproxy-auth login qwen`.
-  Провайдер различает истечение сессии (`unauthorized` / `Token has expired`)
-  и отдаёт `401 upstream_auth_error`.
-- Arena: `401`/`403` — истекли cookies или сработал Cloudflare/reCAPTCHA.
+- **DeepSeek:** веб-токен истёк — `uv run freeproxy-auth login deepseek`.
+- **Qwen:** токен короткоживущий — повторите `uv run freeproxy-auth login qwen`.
+  Провайдер различает истечение сессии (`unauthorized` / `Token has expired`) и
+  отдаёт `401 upstream_auth_error`.
+- **Arena:** `401`/`403` — истекли cookies или сработал Cloudflare/reCAPTCHA.
   `uv run freeproxy-verify --provider arena`, для запросов держите
-  `FP_ARENA_HEADLESS=false` и пройдите challenge вручную. `404 model_not_found`
-  (модели нет в каталоге) до первого байта фолбэкается на следующий target,
-  поэтому `arena-ai` уходит в Qwen/DeepSeek.
-- GigaChat: `401/403` — `verification_action=env_config`, `hint` просит
+  `FP_ARENA_HEADLESS=false` и пройдите challenge вручную.
+  `404 model_not_found` (модели нет в каталоге) до первого байта фолбэкается на
+  следующий target, поэтому `arena-ai` уходит в Qwen/DeepSeek.
+- **GigaChat:** `401/403` — `verification_action=env_config`, `hint` просит
   обновить `GIGA_*`; сессия не создаётся, перезапустите шлюз после правки
   `.env`.
 

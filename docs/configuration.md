@@ -1,7 +1,10 @@
 # Конфигурация
 
-Все настройки шлюза имеют префикс `FP_`, кроме `GIGA_*` и провайдерских
-`YANDEX_*`, и читаются из `.env`:
+Все настройки шлюза читаются из `.env` и окружения процесса. Префикс — `FP_*`,
+кроме `GIGA_*` и `YANDEX_*`. Переменная процесса важнее значения из `.env`;
+порядок приоритета и правила для `GIGA_*` — ниже.
+
+## Сеть и сервис
 
 | Переменная | По умолчанию | Описание |
 |---|---|---|
@@ -11,12 +14,22 @@
 | `FP_ENVIRONMENT` | `local` | произвольная метка окружения; показывается в `/health`, `/admin/status` и UI, на поведение не влияет |
 | `FP_APP_NAME` | `FreeProxyAPI` | имя сервиса в `/health` и `/admin/status` |
 | `FP_VERSION` | `0.1.0` | версия сервиса в `/health`, `/admin/status` и UI |
+
+## Доступ клиентов и админка
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
 | `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
 | `FP_ADMIN_API_KEY` | пусто | ключ для `/ui` и `/admin/*`. Новый `.env` создаётся с готовым ключом; в существующем `.env` пустое или отсутствующее значение не заполняется (задайте ключ вручную или используйте `--force-env`), а публичная заглушка заменяется автоматически. Пустое значение закрывает UI и админку (`403`), пока не включён `FP_LOCAL_UI` |
 | `FP_LOCAL_UI` | `false` | разрешить `/ui` и `/admin/*` без admin key только с loopback; включать вручную на одной машине, reverse proxy на том же хосте не определяется |
 | `FP_TRUST_PROXY_HEADERS` | `false` | доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` только если прямой peer входит в `FP_TRUSTED_PROXIES` (для UI/admin также нужен `FP_ADMIN_API_KEY`); включать только для доверенного прокси, очищающего клиентские заголовки. Без доверенного peer в списке флаг forwarding-доверия не даёт |
 | `FP_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | CSV IP/CIDR доверенных reverse proxy для `FP_TRUST_PROXY_HEADERS`; пустое значение — не доверять никому; невалидное значение — ошибка конфигурации на старте. Удалённый reverse proxy нужно добавить в список явно |
+
+## Лимиты и очередь
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`; см. [rate-limiting.md](rate-limiting.md) |
 | `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |
 | `FP_CLIENT_MAX_CONCURRENCY` | `2` | одновременных запросов на клиента |
@@ -25,9 +38,11 @@
 | `FP_GLOBAL_RPM` | `60` | запросов/мин на весь шлюз |
 | `FP_GLOBAL_MAX_CONCURRENCY` | `8` | одновременных запросов |
 | `FP_GLOBAL_QUEUE_TIMEOUT_SECONDS` | `10` | сколько ждать общий слот |
-| `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` | `10` | connect-таймаут сетевых клиентов провайдеров (read — `timeout_seconds`; у in-process ASGI-транспорта фазы connect нет) |
-| `FP_MODEL_DISCOVERY_TTL_SECONDS` | `300` | период обновления `/models` |
-| `FP_MODEL_DISCOVERY_TIMEOUT_SECONDS` | `5` | таймаут одного запроса обновления `/models` |
+
+## Тело запроса, ответ и генерация
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса `/v1` |
 | `FP_CONTROL_MAX_BODY_BYTES` | `524288` | максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`); у `/ui/api/test-chat` route-specific лимит 4 MiB с тем же общим cap, остальные `/ui/api` и `/admin` — 512 KiB |
 | `FP_BODY_READ_TIMEOUT_SECONDS` | `30` | таймаут чтения тела |
@@ -36,9 +51,22 @@
 | `FP_DEFAULT_MAX_TOKENS` | `4096` | подставляется, если клиент не указал |
 | `FP_STRICT_MODELS` | `false` | запрещать неизвестные bare-модели |
 | `FP_DEFAULT_ALIAS` | `auto` | алиас по умолчанию, если клиент не указал модель; должен существовать в `aliases` файла `config/providers.json`, иначе старт завершается ошибкой |
+
+## Провайдеры, discovery и таймауты
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `FP_PROVIDERS_FILE` | `config/providers.json` | реестр провайдеров |
+| `FP_MODEL_DISCOVERY_TTL_SECONDS` | `300` | период обновления `/models` |
+| `FP_MODEL_DISCOVERY_TIMEOUT_SECONDS` | `5` | таймаут одного запроса обновления `/models` |
+| `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` | `10` | connect-таймаут сетевых клиентов провайдеров (read — `timeout_seconds`; у in-process ASGI-транспорта фазы connect нет) |
 | `FP_DEMO_PROVIDER` | `false` | включает демо-провайдера Pollinations (без ключа; локальный лимит 60/мин, 1000/день) |
 | `FP_DEMO_ONLY` | `false` | отключает всех не-демо провайдеров; требует включённого демо-провайдера (демо-лаунчеры ставят `1`) |
+
+## Egress-прокси
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `FP_PROXY_URLS` | пусто | список HTTP(S)/SOCKS5-прокси через запятую; credentials в URL не логируются |
 | `FP_PROXY_MODE` | `off` | `off`, `egress` или `all`; при `egress`/`all` нужен непустой `FP_PROXY_URLS` |
 | `FP_PROXY_REGIONS` | пусто | JSON-объект `safe_url` → регион; пусто означает «регионов нет» |
@@ -49,15 +77,40 @@
 | `FP_PROXY_FAILURE_THRESHOLD` | `2` | сколько подряд неудач делают endpoint нездоровым |
 | `FP_PROXY_COOLDOWN_SECONDS` | `60` | пауза перед повторной проверкой нездорового endpoint |
 | `FP_PROXY_MAX_ATTEMPTS` | `2` | сколько endpoint'ов пробовать за запрос (только для replayable body) |
+
+`FP_PROXY_*` управляют опциональным egress-прокси. Режимы, SOCKS5, регионы,
+allowlist и health-проверки описаны в [egress-proxy.md](egress-proxy.md).
+
+## Авторизация и профили браузера
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище захваченных токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
-| `FP_CHAT_SESSIONS_FILE` | рядом с token store | JSON-хранилище sticky-chat записей (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); `~` раскрывается в домашний каталог; пишется атомарно с `0600` под cross-process lock, файл больше 8 MiB игнорируется; store process-local — запускайте один worker (`uvicorn --workers > 1` не поддерживается), запись коалесцируется в фоне и flush'ится на shutdown; пустое значение означает путь по умолчанию, сам файл появляется только после первого commit; проверяется эффективный путь — явный или выведенный из `FP_AUTH_STORE_PATH` — и сравнение регистронезависимое: он не может совпадать с token store, `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json` или `FP_GLM_TOKENS_DB` |
-| `FP_CHAT_LOCK_TIMEOUT_SECONDS` | `60` | сколько ждать lease диалога `(provider, conversation_key)`; при занятом последнем target — `429 chat_busy` с `Retry-After` не больше 30 с, при следующем target busy уходит в fallback |
-| `FP_CHAT_SESSION_MAX_ENTRIES` | `256` | максимум sticky-chat записей; самые старые вытесняются, активные lease не трогаются, upstream-чаты при вытеснении не удаляются |
 | `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
 | `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
 | `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
 | `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа в секундах, целое `> 0` |
 | `FP_AUTH_PASSPHRASE` | пусто | парольная фраза для `freeproxy-auth profile export/import` (окружение или `.env`); если не задана, CLI спросит скрыто. `clear --provider all` удаляет её из `.env`; лучше не держать фразу рядом с архивом |
+
+## Sticky chat
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `FP_CHAT_SESSIONS_FILE` | рядом с token store | JSON-хранилище sticky-chat записей (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); `~` раскрывается в домашний каталог; пишется атомарно с `0600` под cross-process lock, файл больше 8 MiB игнорируется; store process-local — запускайте один worker (`uvicorn --workers > 1` не поддерживается), запись коалесцируется в фоне и flush'ится на shutdown; пустое значение означает путь по умолчанию, сам файл появляется только после первого commit; проверяется эффективный путь — явный или выведенный из `FP_AUTH_STORE_PATH` — и сравнение регистронезависимое: он не может совпадать с token store, `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json` или `FP_GLM_TOKENS_DB` |
+| `FP_CHAT_LOCK_TIMEOUT_SECONDS` | `60` | сколько ждать lease диалога `(provider, conversation_key)`; при занятом последнем target — `429 chat_busy` с `Retry-After` не больше 30 с, при следующем target busy уходит в fallback |
+| `FP_CHAT_SESSION_MAX_ENTRIES` | `256` | максимум sticky-chat записей; самые старые вытесняются, активные lease не трогаются, upstream-чаты при вытеснении не удаляются |
+
+## Браузеры Qwen и Arena
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
+| `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
+
+## HITL-верификация
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `FP_VERIFICATION_MODE` | `hybrid` | `hybrid`, `async` или `off` для human-in-the-loop |
 | `FP_VERIFICATION_HOLD_SECONDS` | `90` | сколько держать запрос в `hybrid` (меньше TTL) |
 | `FP_VERIFICATION_MAX_PARKED_PER_CLIENT` | `2` | сколько удерживаемых запросов один ключ может держать одновременно |
@@ -65,8 +118,15 @@
 | `FP_VERIFICATION_MAX_ATTEMPTS` | `3` | максимум раундов проверки до `failed` |
 | `FP_VERIFICATION_RETRY_AFTER_SECONDS` | `5` | `Retry-After` для `503 verification_required` |
 | `FP_VERIFICATION_FALLBACK_ON_TIMEOUT` | `false` | продолжить alias fallback после hold-timeout |
-| `FP_QWEN_HEADLESS` | `true` | запускать внутренний браузер Qwen без окна |
-| `FP_ARENA_HEADLESS` | `true` | запускать экспериментальный браузер Arena без окна; в `.env.example` стоит `false` — видимый Chrome для Cloudflare/reCAPTCHA (headless можно вернуть вручную) |
+
+## GigaChat
+
+GLM, Qwen и DeepSeek работают в процессе и не требуют upstream-ключей.
+GigaChat и YandexGPT — официальные платные API: им нужны креденшелы, а квоты
+и биллинг определяет аккаунт.
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `GIGA_AUTH_KEY` | пусто | authorization key GigaChat; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается |
 | `GIGA_CLIENT_ID` | пусто | client id для Basic-авторизации (альтернатива ключу) |
 | `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
@@ -77,22 +137,41 @@
 | `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими Root+Sub CA |
 | `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
 | `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента GigaChat |
+
+Для всех переменных `GIGA_*` принимаются псевдонимы `FP_GIGA_*` во всех
+командах, включая `freeproxy-up`, `freeproxy-status` и doctor. Пошаговое
+подключение (Sber ID, scope, CA Минцифры, `.env`, проверка):
+[gigachat.md](gigachat.md).
+
+## YandexGPT
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `YANDEX_API_KEY` | пусто | API-ключ Yandex AI Studio (`Authorization: Api-Key`); альтернатива `freeproxy-auth login yandex`, env важнее token store |
 | `YANDEX_FOLDER_ID` | пусто | folder ID для model URI `gpt://<folder>/<model>` и project-заголовков; альтернатива token store |
 | `YANDEX_BASE_URL` | `https://llm.api.cloud.yandex.net/v1` | base URL Yandex AI Studio; в консоли может быть `ai.api.cloud.yandex.net` |
+
+YandexGPT по умолчанию выключен; включённому провайдеру нужны
+`YANDEX_API_KEY` и `YANDEX_FOLDER_ID`. Env/config важнее token store. Поля
+`auto_enable`, `folder_id`, `model_template` и лимиты описаны в
+[providers/yandexgpt.md](providers/yandexgpt.md).
+
+## Legacy-пути
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `FP_DEEPSEEK_REPO` | `../FreeDeepseekAPI` | только для `freeproxy-auth export` |
 | `FP_QWEN_REPO` | `../FreeQwenApi` | только для `freeproxy-auth export` |
 | `FP_GLM_REPO` | `../GLM-Free-API` | legacy-путь для admin-статуса и защиты путей в `freeproxy-auth profile export/import`; GLM export пишет `secrets/upstream.env` и этот путь не использует |
+
+## Логи, CORS и остановка
+
+| Переменная | По умолчанию | Описание |
+|---|---|---|
 | `FP_LOG_LEVEL` | `INFO` | уровень логов |
 | `FP_LOG_FORMAT` | `json` | `json` или `text` |
 | `FP_CORS_ORIGINS` | пусто | origins через запятую; CORS применяется только к клиентскому API (`/v1/*` и остальным не-operator путям), не к `/admin`, `/admin/*`, `/ui`, `/ui/*` (включая preflight `OPTIONS` и ранние `413`/`408`) |
 | `FP_SHUTDOWN_TIMEOUT_SECONDS` | `15` | сколько ждать корректного завершения при остановке шлюза |
-
-`FP_PROXY_*` управляют опциональным egress-прокси. Режимы, SOCKS5, регионы,
-allowlist и health-проверки описаны в [egress-proxy.md](egress-proxy.md).
-
-Для всех переменных `GIGA_*` выше принимаются псевдонимы `FP_GIGA_*` во всех
-командах, включая `freeproxy-up`, `freeproxy-status` и doctor.
 
 ## `FP_PORT` и fail-closed
 
@@ -138,12 +217,12 @@ allowlist и health-проверки описаны в [egress-proxy.md](egress-
 2. внутри одного источника каноническое `GIGA_*` важнее псевдонима `FP_GIGA_*`;
 3. пустое значение в `.env` означает «не задано»: поиск продолжается к
    псевдониму, затем к следующему источнику;
-4. пустое значение в окружении процесса это явное пустое значение, и оно
+4. пустое значение в окружении процесса — это явное пустое значение, и оно
    важнее `.env`. Пустые `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID` или
    `GIGA_CLIENT_SECRET` выключают GigaChat, например в systemd или Docker, без
    редактирования `.env`; пустой `GIGA_CA_BUNDLE` означает «без своего
    CA-бандла»; пустые `GIGA_VERIFY_SSL`, `GIGA_TIMEOUT_SECONDS` или `GIGA_MODEL`
-   это ошибка конфигурации, в которой названо имя переменной.
+   — ошибка конфигурации, в которой названо имя переменной.
 
 Для `FP_HOST`/`FP_PORT` CLI важнее env: `freeproxy --host HOST --port PORT`
 переопределяет их только для текущего процесса и ничего не пишет в `.env`.
@@ -151,9 +230,9 @@ allowlist и health-проверки описаны в [egress-proxy.md](egress-
 `uv run python -m freeproxy --help` эквивалентен `uv run freeproxy --help`.
 Подробнее: [installation.md](installation.md).
 
-Пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` теперь даёт значение по
-умолчанию `120`, а не ошибку валидации. Ошибкой остаются только нечисловые
-значения и значения вне диапазона.
+Пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` даёт значение по умолчанию
+`120`, а не ошибку валидации. Ошибкой остаются только нечисловые значения и
+значения вне диапазона.
 
 ## Коды выхода `freeproxy-init --check`
 
@@ -183,16 +262,6 @@ allowlist и health-проверки описаны в [egress-proxy.md](egress-
   он не записывается.
 - Без флагов используются `FP_HOST`/`FP_PORT` из `.env` и окружения процесса.
 
-Пошаговое подключение GigaChat (Sber ID, scope, CA Минцифры, `.env`, проверка):
-[gigachat.md](gigachat.md).
-
-Веб-провайдеры (GLM, Qwen, DeepSeek) работают в процессе и не требуют внешних
-upstream-ключей. GigaChat — официальный API, поэтому ему нужны креденшелы
-`GIGA_*` из окружения (см. выше). YandexGPT — официальный API Yandex AI Studio:
-включённому провайдеру нужны `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`; env/config
-важнее token store. Поля `auto_enable`, `folder_id`, `model_template` и лимиты
-описаны в [providers/yandexgpt.md](providers/yandexgpt.md).
-
 ## `config/providers.json`
 
 Для каждого провайдера задаются:
@@ -221,14 +290,14 @@ upstream-ключей. GigaChat — официальный API, поэтому �
 `auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Authorization: Api-Key`)
 или `none`. `auth_required` (по умолчанию `true`) не даёт запуститься с пустым
 ключом; для нативных провайдеров используется `false` и `auth_mode: none`.
-Поле `"native": "glm" | "qwen" | "deepseek" | "giga"` включает встроенный
-провайдер; его `base_url` — только
-синтетический хост для внутреннего `StreamingASGITransport`, который отдаёт SSE
-по мере генерации. `timeout_seconds` задаёт read-таймаут запроса;
-`FP_REQUEST_CONNECT_TIMEOUT_SECONDS` относится к сетевым клиентам, а у
-in-process ASGI-транспорта фазы connect нет. `health_url` для нативных
-провайдеров не нужен: health проверяет token store (для `giga` — наличие
-`GIGA_*` креденшелов). Алиасы находятся в конце файла в `aliases`.
+Поле `"native": "glm" | "qwen" | "deepseek" | "giga" | "arena"` включает
+встроенный провайдер; его `base_url` — только синтетический хост для
+внутреннего `StreamingASGITransport`, который отдаёт SSE по мере генерации.
+`timeout_seconds` задаёт read-таймаут запроса; `FP_REQUEST_CONNECT_TIMEOUT_SECONDS`
+относится к сетевым клиентам, а у in-process ASGI-транспорта фазы connect нет.
+`health_url` для нативных провайдеров не нужен: health проверяет token store
+(для `giga` — наличие `GIGA_*` креденшелов). Алиасы находятся в конце файла в
+`aliases`.
 
 Ключи в JSON можно не хранить: используйте `${ENV_VAR}` или
 `${ENV_VAR:-default}`. При отсутствии переменной без default старт завершится
@@ -237,5 +306,5 @@ in-process ASGI-транспорта фазы connect нет. `health_url` дл�
 Заголовки `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`,
 `x-freeproxy-request-id` и `x-freeproxy-chat-reused` зарезервированы шлюзом.
 Если раньше они были в `extra_headers` провайдера, удалите их: валидация
-конфига теперь отклоняет такого провайдера на старте с ошибкой `header '...'
+конфига отклоняет такого провайдера на старте с ошибкой `header '...'
 is reserved`.

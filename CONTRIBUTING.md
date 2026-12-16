@@ -1,22 +1,23 @@
 # Contributing to FreeProxyAPI
 
-Thanks for taking the time to contribute. This project is a Python 3.12 /
-FastAPI proxy that exposes one OpenAI-compatible API over the GLM, Qwen and
-DeepSeek web chats. All three providers run natively inside the same process.
+FreeProxyAPI is a Python 3.12 / FastAPI proxy that exposes one OpenAI-compatible
+API over the GLM, Qwen and DeepSeek web chats. All three providers run natively
+in the same process. Here is how to set it up, run the checks and open a clean
+pull request.
 
 ## Prerequisites
 
 - Python **3.12+**
 - [uv](https://docs.astral.sh/uv/)
-- Google Chrome or Chromium **only** for manual Qwen auth
-  (`uv run playwright install chromium`). The unit test suite does not need a
+- Google Chrome or Chromium for browser auth; if Chrome is not installed, run
+  `uv run playwright install chromium`. The unit test suite does not need a
   browser and must not launch Playwright.
 
 ## Setup
 
 ```bash
 uv sync
-# Optional, only if you plan to run `freeproxy-auth login` for Qwen:
+# Optional — install Playwright's Chromium if Google Chrome is not available:
 uv run playwright install chromium
 ```
 
@@ -39,9 +40,9 @@ CI runs the same commands.
 
 ## Type checking
 
-`mypy` runs over `src/freeproxy` and is enforced by a separate Linux-only
-`Type check` job. The known errors are frozen in `mypy-baseline.txt`, a
-`mypy-baseline` ratchet: locally and in CI run
+`mypy` runs over `src/freeproxy` in a separate Linux-only `Type check` CI job.
+Known errors are frozen in `mypy-baseline.txt`, and `mypy-baseline` works as a
+ratchet. Run this locally and in CI:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output \
@@ -50,7 +51,7 @@ uv run mypy src/freeproxy --no-color-output \
 
 `filter` hides the errors and notes recorded in the committed
 `mypy-baseline.txt` and fails when new ones appear (`new:` count above zero).
-Do not add new type errors and keep full type hints in new code.
+Do not add new type errors, and keep full type hints in new code.
 
 When you fix an error, resync the baseline in the same PR so it drops the fixed
 entry:
@@ -60,24 +61,23 @@ uv run mypy src/freeproxy --no-color-output > /tmp/mypy.out || true
 uv run mypy-baseline sync --baseline-path mypy-baseline.txt < /tmp/mypy.out
 ```
 
-`sync` rewrites the whole baseline from the current output, so run it only when
-mypy reports normal type errors (not a fatal startup failure) and review the
+`sync` rewrites the whole baseline from the current output. Run it only when
+mypy reports normal type errors (not a fatal startup failure), and review the
 diff: it should only remove the errors you actually fixed. `filter` also fails
-while the baseline contains a resolved error (`fixed:` count above zero): its
+while the baseline contains a resolved error (`fixed:` count above zero); its
 exit code is the number of new plus fixed entries, capped at 100. A fatal mypy
 crash (exit code above 1, e.g. an unreadable file) is reported separately by the
-CI job. The default baseline format strips
-line numbers (`file.py:0`), so moving code does not force a resync; do not pass
-`--preserve-position`. A `mypy` or plugin upgrade can change the error set:
-resync the baseline in that dependency PR and note the new counts in the
-description.
+CI job. The default baseline format strips line numbers (`file.py:0`), so moving
+code does not force a resync; do not pass `--preserve-position`. A `mypy` or
+plugin upgrade can change the error set: resync the baseline in that dependency
+PR and note the new counts in the description.
 
 ## Ground rules
 
-- One logical change per PR. Do not mix refactors, formatting churn or
-  unrelated fixes with behavior changes.
-- Write a failing test first for bug fixes, then the smallest fix that makes
-  it pass.
+- One logical change per PR. Do not mix refactors, formatting churn or unrelated
+  fixes with behavior changes.
+- For bug fixes, write a failing test first, then the smallest fix that makes it
+  pass.
 - Update `README.md` and the relevant `docs/*.md` when behavior, environment
   variables, endpoints or limits change.
 - Keep the OpenAI contract intact: request/response shapes, SSE framing,
@@ -93,9 +93,20 @@ Never commit or log:
 - `secrets/`, `tokens.sqlite`, cookies, captured auth files;
 - API keys, upstream tokens, prompts or request bodies.
 
-Use dummy values in tests and fixtures. When reporting a bug, redact logs.
-For vulnerabilities, follow [SECURITY.md](SECURITY.md) instead of opening a
-public issue.
+Use dummy values in tests and fixtures. Redact logs in bug reports. For
+vulnerabilities, follow [SECURITY.md](SECURITY.md) instead of opening a public
+issue.
+
+## Streaming and rate-limit invariants
+
+- Any slot, semaphore or upstream response acquired for a stream must be
+  released on normal completion, client disconnect and errors.
+  `ProxyStreamingResponse` is the reference pattern.
+- One client request is counted once by client limits; every alias attempt is
+  counted once by provider limits. See
+  [docs/rate-limiting.md](docs/rate-limiting.md).
+- Never forward the client's `Authorization` / `X-API-Key` upstream; only the
+  whitelisted provider headers are allowed.
 
 ## Tests
 
@@ -106,42 +117,6 @@ public issue.
 - Do not run Playwright browser tests in the default unit suite (CI may not
   have a browser).
 
-## Project map
-
-```text
-src/freeproxy/
-├── main.py              # create_app, lifespan, exception handlers
-├── config.py            # pydantic-settings + providers.json
-├── rate_limit.py        # sliding window, daily quota, client limiter
-├── middleware.py        # request id, security headers, access log
-├── metrics.py
-├── providers/           # HTTP-адаптер и runtime провайдера
-├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
-├── verification/        # HITL captcha/WAF/auth broker, CLI and profile handoff
-├── services/            # routing + proxy/streaming + shared admin operations
-├── auth/                # Playwright capture, token store, encrypted profile export/import
-├── ui/                  # /ui router, session/CSRF/CSP, payloads, SSE test chat
-├── templates/ui/        # Jinja2 pages (русский интерфейс)
-├── static/ui/           # локальные app.css/app.js без CDN
-└── api/                 # chat, models, health, admin
-tests/                   # pytest + mock upstream transport
-scripts/                 # smoke, check_upstreams, run_upstreams, check_docs_links
-config/                  # реестр провайдеров
-examples/opencode.jsonc  # готовый provider для OpenCode V2
-examples/opencode.demo.jsonc  # демо-конфиг без ключа (Pollinations)
-examples/opencode-multi-agent.jsonc  # primary + субагенты на разных моделях
-```
-
-## Streaming and rate-limit invariants
-
-- Any slot, semaphore or upstream response acquired for a stream must be
-  released on normal completion, client disconnect and errors.
-  `ProxyStreamingResponse` is the reference pattern.
-- One client request is counted once by client limits; every alias attempt is
-  counted once by provider limits. See [docs/rate-limiting.md](docs/rate-limiting.md).
-- Never forward the client's `Authorization` / `X-API-Key` upstream; only the
-  whitelisted provider headers are allowed.
-
 ## Adding a provider or model
 
 1. Add the provider or model to `config/providers.json` with safe defaults and
@@ -151,6 +126,32 @@ examples/opencode-multi-agent.jsonc  # primary + субагенты на раз�
 3. Update `README.md` and `docs/providers.md` (plus `docs/api.md` when the
    public surface changes).
 4. Keep the OpenAI-compatible request/response and SSE shapes unchanged.
+
+## Project map
+
+```text
+src/freeproxy/
+├── main.py              # create_app, lifespan, exception handlers
+├── config.py            # pydantic-settings + providers.json
+├── rate_limit.py        # sliding window, daily quota, client limiter
+├── middleware.py        # request id, security headers, access log
+├── metrics.py
+├── providers/           # HTTP adapter and provider runtime
+├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
+├── verification/        # HITL captcha/WAF/auth broker, CLI and profile handoff
+├── services/            # routing + proxy/streaming + shared admin operations
+├── auth/                # Playwright capture, token store, encrypted profile export/import
+├── ui/                  # /ui router, session/CSRF/CSP, payloads, SSE test chat
+├── templates/ui/        # Jinja2 pages (Russian UI)
+├── static/ui/           # local app.css/app.js without CDN
+└── api/                 # chat, models, health, admin
+tests/                   # pytest + mock upstream transport
+scripts/                 # smoke, check_upstreams, run_upstreams, check_docs_links
+config/                  # provider registry
+examples/opencode.jsonc  # ready-to-use provider for OpenCode V2
+examples/opencode.demo.jsonc  # keyless demo config (Pollinations)
+examples/opencode-multi-agent.jsonc  # primary + subagents on different models
+```
 
 ## Original projects
 
@@ -164,8 +165,8 @@ reference and are updated when the web APIs change:
 | Qwen Chat | [y13sint/FreeQwenApi](https://github.com/y13sint/FreeQwenApi) | not specified |
 | GLM / Z.AI | [izaart95-jpg/GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) | MIT |
 
-They no longer need to run alongside FreeProxyAPI: all providers work inside one
-process. The GLM HTTP signature/SSE path was ported from
+You no longer need to run them alongside FreeProxyAPI: all providers work inside
+one process. The GLM HTTP signature/SSE path was ported from
 [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) (MIT). Its legacy
 captcha/device-token code is no longer bundled: FreeProxyAPI does not solve
 captcha or mint `captcha_verify_param`, and native GLM fails closed. The MIT
@@ -223,7 +224,7 @@ Attribution and license: [.opencode/README.md](.opencode/README.md),
 - [ ] Diff is small and scoped to one change.
 - [ ] Tests added or updated and passing.
 - [ ] `ruff check` and `ruff format --check` pass.
-- [ ] `pytest -q` passes (and coverage gate, if affected).
+- [ ] `pytest -q` passes (and the coverage gate, if affected).
 - [ ] No secrets, tokens or unredacted logs in the diff.
 - [ ] Streaming and rate-limit cleanup considered.
 - [ ] Docs updated when behavior, env vars, endpoints or limits changed.

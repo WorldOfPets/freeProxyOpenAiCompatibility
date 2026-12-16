@@ -14,9 +14,9 @@ The release process is described in [docs/release.md](docs/release.md).
 
 - Provider metadata and release documentation now cover all supported providers
   and define the version, CHANGELOG and portable-snapshot process.
-- GigaChat and egress proxy TLS trust is now an `ssl.SSLContext` built from
+- GigaChat and egress proxy TLS trust now use an `ssl.SSLContext` built from
   `GIGA_CA_BUNDLE` (`ssl.create_default_context(cafile=...)`) instead of the
-  deprecated httpx `verify=<str>` path; a missing, unreadable or unloadable CA
+  deprecated httpx `verify=<str>` path. A missing, unreadable or unloadable CA
   bundle stays fail-closed with `verify=True`, and `scripts/check_upstreams.py`
   reports `native giga` as `FAIL` for an unloadable PEM (#154).
 
@@ -33,8 +33,8 @@ The release process is described in [docs/release.md](docs/release.md).
   the first provider (#193).
 - Non-stream 2xx responses containing `NaN`/`Infinity`, overflowing floats or
   lone surrogates, and bodies without a completion (such as `{"status":"ok"}` or
-  empty `choices`) now fall back to the next alias target and surface 502
-  instead of 500; unrenderable upstream error bodies keep the generic 4xx error
+  empty `choices`), now fall back to the next alias target and surface 502
+  instead of 500. Unrenderable upstream error bodies keep the generic 4xx error
   instead of crashing (#214).
 - Native Arena streams that end without a terminal frame (`[DONE]`, `ad:` or a
   finish_reason chunk) now fail with `stream_incomplete` instead of reporting a
@@ -43,8 +43,8 @@ The release process is described in [docs/release.md](docs/release.md).
   crash when a JWT expiry or a stored `expires_at` is non-finite, a millisecond
   timestamp or absurdly large (#196).
 - `scripts/smoke.py` now validates the chat reply (`gateway-ok`), the SSE
-  `data: [DONE]` marker and error frames instead of trusting HTTP 200 alone,
-  and exits 1 on wrong or truncated content (#186).
+  `data: [DONE]` marker and error frames instead of trusting HTTP 200 alone, and
+  exits 1 on wrong or truncated content (#186).
 - `Retry-After` parsing no longer raises on absurd HTTP-dates or huge
   delta-seconds, and an upstream 429 now opens the provider breaker for at most
   one hour instead of years (#192).

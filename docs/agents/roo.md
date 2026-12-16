@@ -1,14 +1,15 @@
 # Roo Code
 
-Статус: проверено вручную в UI (подтверждено пользователем) 2026-11-28. Roo
-Code — GUI-расширение VS Code; `freeproxy-setup` только печатает значения и
-никогда не пишет в его storage. Общие требования, ключ, модели и ошибки — в
+Roo Code — GUI-расширение VS Code; проверено вручную в UI (подтверждено
+пользователем) 2026-11-28. Файлового конфига CLI не пишет:
+`freeproxy-setup --agent roo` только печатает значения и никогда не трогает
+storage Roo. Общие требования, ключ, модели и ошибки — в
 [гайде](../agents.md).
 
 ## Настройка Roo Code
 
-`uv run freeproxy-setup --agent roo` печатает значения. В VS Code откройте
-Roo Code → **Settings** → **Providers**:
+Запустите `uv run freeproxy-setup --agent roo` и перенесите значения в
+VS Code: Roo Code → **Settings** → **Providers**:
 
 1. **Provider**: `OpenAI Compatible`.
 2. **Base URL**: `http://127.0.0.1:8080/v1`.

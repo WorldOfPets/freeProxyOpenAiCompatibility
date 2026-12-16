@@ -1,9 +1,9 @@
 # Continue
 
-Статус: проверено с Continue CLI 1.5.47 2026-11-28 (headless-вызов вернул
-`continue-ok`). Расширение VS Code/JetBrains использует тот же
-`~/.continue/config.yaml`, но отдельно не проверялось. Общие требования, ключ,
-модели и ошибки — в [гайде](../agents.md).
+Continue CLI 1.5.47 проверен (2026-11-28): headless-вызов вернул `continue-ok`.
+Расширение VS Code/JetBrains читает тот же `~/.continue/config.yaml`, но
+отдельно не проверялось. Общие требования, ключ, модели и ошибки — в
+[гайде](../agents.md).
 
 ## Настройка Continue
 

@@ -1,14 +1,15 @@
 # Cline
 
-Статус: проверено вручную в UI (подтверждено пользователем) 2026-11-28. Cline —
-GUI-расширение VS Code; `freeproxy-setup` только печатает значения и никогда не
-пишет в его storage. Общие требования, ключ, модели и ошибки — в
+Cline — GUI-расширение VS Code; проверено вручную в UI (подтверждено
+пользователем) 2026-11-28. Файлового конфига CLI не пишет:
+`freeproxy-setup --agent cline` только печатает значения и никогда не трогает
+storage Cline. Общие требования, ключ, модели и ошибки — в
 [гайде](../agents.md).
 
 ## Настройка Cline
 
-`uv run freeproxy-setup --agent cline` печатает значения. В VS Code откройте
-Cline → **Settings** → **API Configuration**:
+Запустите `uv run freeproxy-setup --agent cline` и перенесите значения в
+VS Code: Cline → **Settings** → **API Configuration**:
 
 1. **API Provider**: `OpenAI Compatible`.
 2. **Base URL**: `http://127.0.0.1:8080/v1`.

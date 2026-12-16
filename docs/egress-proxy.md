@@ -1,54 +1,55 @@
 # Egress-прокси (opt-in пул)
 
-FreeProxyAPI умеет направлять часть исходящего трафика через **управляемый пул
-доверенных HTTP(S)- и SOCKS5-прокси**. SOCKS5 поддерживается только для
-HTTP-транспортов. Browser-egress интеграция шлюза (Playwright) в phase 2
-использует только HTTP(S): Playwright умеет SOCKSv5, но SOCKS5 для browser
-сознательно не реализован (trusted-proxy/cookies policy). Пул выключен по
-умолчанию и включается только явным opt-in. У провайдера два независимых
-флага:
+FreeProxyAPI умеет направлять исходящий трафик выбранных провайдеров через
+**управляемый пул доверенных HTTP(S)- и SOCKS5-прокси**. Пул выключен по
+умолчанию (`FP_PROXY_MODE=off`) и включается только явным opt-in. SOCKS5
+поддерживается только для HTTP-транспортов. Browser-egress Playwright в
+phase 2 использует только HTTP(S): Playwright умеет SOCKSv5, но SOCKS5 для
+browser сознательно не реализован (trusted-proxy/cookies policy).
 
-- `"egress_proxy": true` — HTTP-транспорт: chat/completions, а в режиме `all`
-  ещё models/health/discovery и catalog HTTP Arena;
-- `"egress_browser": true` — только Playwright-контекст native Qwen/Arena:
-  загрузка страницы, in-page `fetch`, localStorage-токен и
-  WAF/Cloudflare-челлендж, который браузер проходит во время запроса.
+## TL;DR
 
-`egress_browser` требует `egress_proxy` и допускается только для
-`native: qwen` или `native: arena`; остальные комбинации — ошибка конфигурации.
-Если `egress_proxy=true`, а `egress_browser=false`, браузер Qwen/Arena идёт
-напрямую с `--no-proxy-server`, а HTTP control/catalog может идти через пул.
-Так cookies и localStorage не пересекают прокси, пока оператор явно этого не
-разрешил.
-
-Третий, необязательный параметр — `egress_allow_hosts`: allowlist назначений
-для HTTP-трафика через пул. Он ограничивает, **куда** провайдер может ходить
-через прокси, и включён по умолчанию в режим default deny, если список
-непустой. Подробности — в разделе
-[«Allowlist назначений»](#allowlist-назначений).
-
-Четвёртый — `egress_region`: выбор endpoints по операторской метке из
-`FP_PROXY_REGIONS` (не GeoIP). Подробности — в разделе
-[«Регионы»](#регионы).
-
-Интерактивный вход (`freeproxy-auth`), проверка (`freeproxy-verify`), OAuth
-token endpoint GigaChat и установка CA **не используют
-управляемый пул**. Когда auth/verification CLI сами запускают браузер, они
-передают `--no-proxy-server`; `freeproxy-auth login <provider> --cdp-url` —
-исключение: он подключается к уже запущенному внешнему Chrome. Gateway-браузер
-Qwen/Arena использует прокси только при `egress_browser=true`: Playwright не
-умеет выбирать прокси на отдельный запрос, поэтому это осознанный риск
-доверенного прокси.
-Если все прокси недоступны, запросы выбранного провайдера завершаются ошибкой,
-а не уходят напрямую: это fail closed.
-
-Пул не связан с `HTTP_PROXY`/`HTTPS_PROXY` из окружения. Внутренние
-HTTP-клиенты по-прежнему работают с `trust_env=False`, а браузеры без
-browser-opt-in — с `--no-proxy-server`. Поэтому случайная переменная в shell не
-может перехватить токены провайдеров.
+- **Когда включать:** прямой IP режется сетью/WAF, а аккаунт рабочий; нужен
+  стабильный egress с конкретного VPS или корпоративного прокси; разным
+  провайдерам нужны разные доверенные прокси; или нужен явный egress без
+  «магии» `HTTP_PROXY`/`HTTPS_PROXY`.
+- **Как включить:** задайте `FP_PROXY_URLS` и `FP_PROXY_MODE=egress|all` в
+  `.env`, добавьте `"egress_proxy": true` нужным провайдерам в
+  `config/providers.json` и перезапустите шлюз. Пошагово — в разделе
+  [«Быстрый старт»](#быстрый-старт).
+- **Флаги провайдера:**
+  - `"egress_proxy": true` — HTTP-транспорт: chat/completions, а в режиме
+    `all` ещё models/health/discovery и catalog HTTP Arena;
+  - `"egress_browser": true` — только Playwright-контекст native Qwen/Arena:
+    загрузка страницы, in-page `fetch`, localStorage-токен и
+    WAF/Cloudflare-челлендж. Требует `egress_proxy: true`, допускается только
+    для `native: qwen`/`native: arena` и требует HTTP(S)-endpoint в пуле.
+    Остальные комбинации — ошибка конфигурации. Без него браузер идёт
+    напрямую с `--no-proxy-server`, даже если HTTP control/catalog использует
+    пул — cookies и localStorage не пересекают прокси;
+  - `"egress_allow_hosts"` — необязательный allowlist назначений HTTP-трафика
+    через пул: непустой список включает default deny, `null`/отсутствие поля
+    разрешает всё, `[]` — ошибка; несовместим с `egress_browser: true` и
+    запрещён для Qwen. См. [«Allowlist назначений»](#allowlist-назначений);
+  - `"egress_region"` — необязательная операторская метка из
+    `FP_PROXY_REGIONS` (не GeoIP). См. [«Регионы»](#регионы).
+- **Fail closed:** если здоровых прокси нет, запрос выбранного провайдера
+  завершается ошибкой, а не уходит напрямую. Alias fallback на другого
+  провайдера всё ещё работает; если тот не opted-in, его трафик пойдёт
+  напрямую.
+- **Auth/verification вне пула:** `freeproxy-auth`, `freeproxy-verify`, OAuth
+  token endpoint GigaChat и установка CA не используют управляемый пул.
+  Когда auth/verification CLI сами запускают браузер, они передают
+  `--no-proxy-server`; `freeproxy-auth login <provider> --cdp-url` —
+  исключение: ручное подключение к уже запущенному внешнему Chrome.
+  Подробнее: [«Auth/verification: что покрывает egress»](#authverification-что-покрывает-egress).
+- **Окружение не перехватывает трафик:** пул не связан с
+  `HTTP_PROXY`/`HTTPS_PROXY` из окружения. Внутренние HTTP-клиенты работают с
+  `trust_env=False`, браузеры без browser-opt-in — с `--no-proxy-server`.
+  Случайная переменная в shell не может перехватить токены провайдеров.
 
 > [!CAUTION]
-> **Статус: экспериментальная функция, требует серьезной проверки.**
+> **Статус: экспериментальная функция, требует серьёзной проверки.**
 > Автотесты покрывают конфигурацию, fail closed, redaction и mock/local-proxy
 > сценарии, но не заменяют ручной e2e с реальным доверенным прокси,
 > Chrome/Chromium и реальными аккаунтами. Не включайте egress в production,
@@ -63,32 +64,28 @@ browser-opt-in — с `--no-proxy-server`. Поэтому случайная п�
 
 ## Auth/verification: что покрывает egress
 
-> [!IMPORTANT]
-> `freeproxy-auth` и `freeproxy-verify` — отдельные CLI-процессы и не
-> используют управляемый пул. Когда CLI сам запускает Chrome/Playwright, он
-> передаёт `--no-proxy-server`. Флаг `--cdp-url` у `freeproxy-auth login` —
-> ручное подключение к внешнему Chrome; `egress_browser` управляет только
-> gateway-браузером Qwen/Arena.
+`freeproxy-auth`, `freeproxy-verify`, OAuth token endpoint GigaChat и установка
+CA — не часть управляемого пула. Когда CLI сам запускает Chrome/Playwright, он
+передаёт `--no-proxy-server`; `egress_browser` управляет только
+gateway-браузером Qwen/Arena.
 
-**Если прямой IP работает**, отключите egress у провайдера (или
-`FP_PROXY_MODE=off`) — auth и chat будут direct.
+- **Если прямой IP работает**, отключите egress у провайдера (или
+  `FP_PROXY_MODE=off`) — auth и chat будут direct.
+- **Если login нужен через прокси**, автоматического режима нет: запустите
+  Chrome с прокси и CDP, затем подключитесь:
 
-**Если login нужен через прокси**, автоматического режима нет: запустите
-Chrome с прокси и CDP, затем подключитесь:
+  ```bash
+  chrome --proxy-server=http://proxy.example:3128 --remote-debugging-port=9222
+  uv run freeproxy-auth login <provider> --cdp-url http://127.0.0.1:9222
+  ```
 
-```bash
-chrome --proxy-server=http://proxy.example:3128 --remote-debugging-port=9222
-uv run freeproxy-auth login <provider> --cdp-url http://127.0.0.1:9222
-```
-
-У `freeproxy-verify` флага `--cdp-url` нет. Подробнее:
-[auth.md](auth.md#уже-запущенный-chrome).
-
-**Если включён `egress_browser=true`, а login direct**, возможен IP-mismatch:
-сессия/cookies привязаны к прямому IP, а chat выходит с IP прокси, что
-провоцирует WAF/Cloudflare. Для GLM/DeepSeek с `egress_proxy=true` login тоже
-direct (если не используется ручной `--cdp-url`), поэтому IP-mismatch возможен
-и у них.
+  У `freeproxy-verify` флага `--cdp-url` нет. Подробнее:
+  [auth.md](auth.md#уже-запущенный-chrome).
+- **Если включён `egress_browser=true`, а login direct**, возможен IP-mismatch:
+  сессия/cookies привязаны к прямому IP, а chat выходит с IP прокси, что
+  провоцирует WAF/Cloudflare. Для GLM/DeepSeek с `egress_proxy=true` login тоже
+  direct (если не используется ручной `--cdp-url`), поэтому IP-mismatch возможен
+  и у них.
 
 ## Зачем и когда использовать
 
@@ -114,8 +111,8 @@ Egress-прокси нужен, когда upstream важно видеть др
   объём запросов и может их блокировать. При корректной проверке TLS
   содержимое HTTPS остаётся зашифрованным, но chat-запросы GLM, DeepSeek,
   GigaChat и браузерные запросы Qwen/Arena сами содержат провайдерские
-  токены/cookies/access token в заголовках. Поэтому прокси — доверенный
-  элемент пути, а не «слепой туннель без секретов».
+  токены/cookies/access token в заголовках. Прокси — доверенный элемент пути, а
+  не «слепой туннель без секретов».
 - **Browser egress и cookies/localStorage.** При `egress_browser=true`
   доверенный прокси видит весь сетевой путь браузерной сессии Qwen/Arena:
   загрузку страницы, in-page `fetch`, WAF/Cloudflare-челлендж, запросы с
@@ -135,15 +132,12 @@ Egress-прокси нужен, когда upstream важно видеть др
   opt-in `GIGA_BASE_URL` тоже должен быть `https://` (OAuth token endpoint в
   любом случае идёт напрямую). Шлюз отказывается стартовать при нарушении.
 - **«Auth не через прокси» — это про CLI и OAuth.** `freeproxy-auth`,
-  `freeproxy-verify`, OAuth token endpoint GigaChat и
-  установка CA не используют управляемый пул. Когда auth/verification CLI
-  сами запускают браузер, они передают `--no-proxy-server`;
-  `freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome и
-  является ручным исключением. Gateway-браузер Qwen/Arena идёт через пул
-  только при `egress_browser=true`, включая in-page WAF/Cloudflare-челлендж и
-  localStorage-токен. Это осознанный риск доверенного прокси; если такая
-  модель не подходит, оставьте `egress_browser=false` (браузер будет direct)
-  или не включайте `egress_proxy` для Qwen/Arena.
+  `freeproxy-verify`, OAuth token endpoint GigaChat и установка CA работают
+  мимо пула; `--cdp-url` — ручное исключение ([детали](#authverification-что-покрывает-egress)).
+  Gateway-браузер Qwen/Arena идёт через пул только при `egress_browser=true`,
+  включая in-page WAF/Cloudflare-челлендж и localStorage-токен. Это осознанный
+  риск доверенного прокси; если не подходит — `egress_browser=false` или не
+  включайте `egress_proxy` для Qwen/Arena.
 - **Один пул для HTTP и browser.** `egress_proxy` и `egress_browser`
   используют один и тот же `ProxyPool` и `FP_PROXY_URLS`: отдельного
   browser-пула нет. HTTP-транспорт может выбрать HTTP(S) или SOCKS5, а
@@ -167,10 +161,9 @@ Egress-прокси нужен, когда upstream важно видеть др
 
 ## Статус и обязательная ручная проверка
 
-Egress-прокси — экспериментальная функция. Автотесты проверяют конфигурацию,
+Перед production пройдите чек-лист. Автотесты проверяют конфигурацию,
 fail closed, redaction и сценарии с mock/local-proxy, но не заменяют
-end-to-end проверку с реальной инфраструктурой. Перед production пройдите
-чек-лист:
+end-to-end проверку с реальной инфраструктурой.
 
 - [ ] **Реальный доверенный HTTP(S)- или SOCKS5-прокси.** TLS/авторизация
   включены, `CONNECT`/SOCKS5 handshake работают, на неверные credentials
@@ -291,17 +284,15 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
    }
    ```
 
-   - `egress_proxy` включает HTTP-транспорт (chat/completions, а в `all` —
-     models/health/discovery и catalog HTTP Arena).
-   - `egress_browser` включает только Playwright-контекст native Qwen/Arena и
-     требует `egress_proxy: true`. Без него браузер идёт напрямую
-     (`--no-proxy-server`), даже если HTTP control/catalog использует пул.
-   - `egress_browser` разрешён только для `native: qwen` и `native: arena`.
-     Остальные комбинации шлюз отвергает при старте.
-   - `egress_browser=true` требует HTTP(S) endpoint в пуле (и в регионе
-     провайдера). Browser-egress шлюза в phase 2 сознательно поддерживает
-     только HTTP(S): Playwright умеет SOCKSv5, но browser SOCKS5 не
-     реализован. Socks-only пул — ошибка старта.
+   - `egress_proxy` включает HTTP-транспорт: chat/completions, а в `all` ещё
+     models/health/discovery и catalog HTTP Arena.
+   - `egress_browser` включает только Playwright-контекст native `qwen`/`arena`;
+     требует `egress_proxy: true`, для остальных native-провайдеров — ошибка
+     старта. Без него браузер идёт напрямую (`--no-proxy-server`), даже если
+     HTTP control/catalog использует пул.
+   - `egress_browser=true` требует HTTP(S) endpoint в пуле и в регионе
+     провайдера. Browser SOCKS5 в phase 2 сознательно не реализован, поэтому
+     socks-only пул — ошибка старта.
 
    Флаги добавляются в существующую запись провайдера, а не создают новую.
    Провайдер без флагов остаётся direct.
@@ -337,23 +328,23 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 | GigaChat: OAuth token endpoint | напрямую | напрямую | напрямую |
 | `freeproxy-auth`, `freeproxy-verify`, captcha, login, CA | вне пула | вне пула | вне пула |
 
-- `freeproxy-auth`/`freeproxy-verify` не используют управляемый пул: свой
-  браузер CLI запускает с `--no-proxy-server`, а
-  `freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome;
-  у `freeproxy-verify` такого флага нет.
-- `off` — значение по умолчанию. Пул не создаётся, даже если
-  `FP_PROXY_URLS` заполнен; `egress_proxy`, `egress_browser` и
-  `egress_region` провайдеров не проверяются и не применяются. Синтаксис
-  `FP_PROXY_URLS` и `FP_PROXY_REGIONS` при этом всё равно проверяется
-  `Settings` при старте: невалидный URL, неизвестный регион-ключ или
-  невалидный тег завершают запуск ошибкой, даже когда пул выключен
-  (fail-fast). Stale/invalid значение нужно убрать, а не рассчитывать на
-  `off`.
+- `off` — значение по умолчанию. Пул не создаётся, даже если `FP_PROXY_URLS`
+  заполнен; `egress_proxy`, `egress_browser` и `egress_region` провайдеров не
+  проверяются и не применяются. Синтаксис `FP_PROXY_URLS` и `FP_PROXY_REGIONS`
+  при этом всё равно проверяется `Settings` при старте: невалидный URL,
+  неизвестный регион-ключ или невалидный тег завершают запуск ошибкой, даже
+  когда пул выключен (fail-fast). Stale/invalid значение нужно убрать, а не
+  рассчитывать на `off`.
 - `egress` — консервативный режим: проксируется только chat/completions
   (у Qwen/Arena — весь браузер при `egress_browser=true`, потому что Playwright
   не умеет выбирать прокси на отдельный запрос).
 - `all` — дополнительно проксируются служебные HTTP-запросы generic
   провайдеров: models, health, discovery и catalog Arena.
+- `freeproxy-auth`/`freeproxy-verify` идут мимо пула; при самостоятельном
+  запуске браузера CLI передаёт `--no-proxy-server`, `--cdp-url` у
+  `freeproxy-auth login` — ручное исключение, у `freeproxy-verify` такого
+  флага нет. Подробнее:
+  [«Auth/verification: что покрывает egress»](#authverification-что-покрывает-egress).
 
 Админские endpoints шлюза (`/admin/*`) локальные: пул к ним не применяется.
 `freeproxy-check` — клиент шлюза; его тестовый chat подчиняется обычной
@@ -475,11 +466,10 @@ Generic HTTP-провайдер с chat, models и health на одном хос
 }
 ```
 
-Если `models_url`/`health_check_url` указывают на другой хост (это возможно
-только для `health_url`, который обязан делить origin с `base_url`, поэтому на
-практике хост один), добавьте и его. В режиме `all` models/health/discovery
-тоже идут через пул и подчиняются allowlist; в режиме `egress` они идут
-напрямую.
+На практике хост один: `health_url` обязан делить origin с `base_url`. Если
+`models_url`/`health_check_url` всё же указывают на другой хост, добавьте и
+его. В режиме `all` models/health/discovery тоже идут через пул и подчиняются
+allowlist; в режиме `egress` они идут напрямую.
 
 Native-провайдер:
 
@@ -644,9 +634,9 @@ Arena allowlist в `all` покрывает только catalog HTTP; browser c
 и ERROR в doctor. HTTP-транспорт при этом может использовать SOCKS5; в
 mixed-пуле browser и HTTP могут получить разные endpoints/IP.
 
-Выбор конкретного endpoint'а внутри разрешённого режима дополнительно
-фильтруется по `egress_region`: region-bound провайдер видит только прокси с
-этой меткой. Health-check при этом остаётся общим для всех endpoints.
+Выбор конкретного endpoint'а дополнительно фильтруется по `egress_region`:
+region-bound провайдер видит только прокси с этой меткой, а health-check
+остаётся общим для всех endpoints. См. [«Регионы»](#регионы).
 
 У native-провайдеров health/models часто считаются локально по token store и
 не делают сетевой запрос. Поэтому `all` для GLM/DeepSeek/GigaChat почти не
@@ -694,7 +684,7 @@ mixed-пуле browser и HTTP могут получить разные endpoint
 умолчанию: `80` для HTTP, `443` для HTTPS, `1080` для обоих SOCKS5-вариантов.
 IPv6 записывается в скобках: `http://[2001:db8::1]:8080`.
 
-SOCKS5:
+**SOCKS5:**
 
 - используется только для HTTP-транспортов: chat/models/health/catalog,
   health-check, failover, region/allowlist;
@@ -854,6 +844,7 @@ credentials и URL с userinfo не выводятся.
 credentials/userinfo не выводятся; `safe_url` (`scheme://host:port`) без
 credentials может печататься в region-секции для диагностики. Хосты allowlist
 и region-метки — не секрет.
+
 `freeproxy-doctor` проверяет:
 
 - пустой `FP_PROXY_URLS` при `FP_PROXY_MODE != off`;
@@ -915,19 +906,16 @@ credentials может печататься в region-секции для диа
   только HTTP(S), HTTP-транспорт может закрепиться за SOCKS5. Sticky для
   browser и HTTP раздельный (`browser_only`), поэтому при mixed-пуле split IP
   ожидаем и не является ошибкой.
-- В текущем httpx/httpcore и `socks5`, и `socks5h` передают доменное имя
-  SOCKS5-прокси (DNS на стороне прокси). Локальный DNS для `socks5` не
-  выполняется; не полагайтесь на различие схем.
-- `egress_region` — операторская метка, не GeoIP. Шлюз не проверяет страну,
-  провайдера или физическое расположение прокси; неверная метка приведёт к
-  fail closed, а не к автоматическому выбору «правильного» региона.
-- Один endpoint имеет не более одного региона; провайдер выбирает ровно один
-  регион. Кросс-регионального fallback нет, endpoints без региона недоступны
-  region-bound провайдеру. HTTP и browser используют одну регион-метку, но
-  sticky scope включает `browser_only`, поэтому в mixed-пуле endpoint может
-  отличаться.
+- В текущем httpx/httpcore `socks5` и `socks5h` ведут себя одинаково: доменное
+  имя передаётся SOCKS5-прокси, DNS разрешается на его стороне. Локальный DNS
+  для `socks5` не выполняется — см. [«Переменные окружения»](#переменные-окружения).
+- `egress_region` — операторская метка, не GeoIP: шлюз не проверяет страну,
+  провайдера или расположение прокси. Один endpoint имеет не более одного
+  региона, провайдер выбирает ровно один; кросс-регионального fallback нет,
+  endpoints без региона region-bound провайдеру недоступны. Детали:
+  [«Регионы»](#регионы).
 - Playwright проксирует весь browser context; отдельный прокси на запрос
-  невозможен. Внутри одного браузерного запроса failover нет. Без
+  невозможен, failover внутри одного браузерного запроса нет. Без
   `egress_browser: true` браузер Qwen/Arena всегда стартует с
   `--no-proxy-server`, независимо от `egress_proxy`.
 - Смена IP может сама по себе вызвать WAF/Cloudflare, особенно у Qwen/Arena.
@@ -938,20 +926,19 @@ credentials может печататься в region-секции для диа
 - У Qwen/Arena `egress_proxy: true` без `egress_browser: true` даёт split IP:
   HTTP control/catalog может идти через пул, а браузер — напрямую. Для Arena
   это особенно заметно в `all`, где catalog HTTP проксируется, а chat — нет.
-- Отдельного browser-пула нет: HTTP и browser используют один `ProxyPool` и
-  один `FP_PROXY_URLS`. Browser может выбрать только HTTP(S) endpoint
-  (`select(browser_only=True)`), HTTP-транспорт — HTTP(S) или SOCKS5; sticky
-  scope у них раздельный (region + browser_only). В mixed-пуле возможны разные
-  endpoints/IP.
+- Отдельного browser-пула нет: HTTP и browser делят один `ProxyPool` и
+  `FP_PROXY_URLS`. Browser видит только HTTP(S) (`select(browser_only=True)`),
+  HTTP-транспорт — HTTP(S) или SOCKS5; sticky scope раздельный
+  (region + browser_only), поэтому в mixed-пуле возможны разные endpoints/IP.
 - `egress_allow_hosts` проверяет только хост из URL: без порта, path, query и
   scheme. Он не резолвит DNS и не сверяет peer IP, поэтому DNS rebinding и
   подмена ответа прокси/резолвера остаются вне модели угроз. Это фильтр
   назначений, а не сетевая изоляция.
-- Allowlist не применяется к browser-трафику Qwen/Arena: при
-  `egress_browser: true` его нельзя задать, а при `egress_browser: false`
-  браузер идёт напрямую. Для Qwen он вообще запрещён (chat browser-only). Для
-  Arena в `all` он покрывает только catalog HTTP, в `egress` — ничего. Для
-  browser egress нужен ACL на прокси.
+- Allowlist не применяется к browser-трафику Qwen/Arena: с
+  `egress_browser: true` его нельзя задать, при `false` браузер идёт напрямую;
+  для Qwen он запрещён, для Arena в `all` покрывает только catalog HTTP, в
+  `egress` — ничего. Подробности: [«Allowlist назначений»](#allowlist-назначений);
+  для browser egress нужен ACL на прокси.
 - Проверка приватных DNS-ответов выполняется при старте пула; последующая
   смена DNS (в том числе DNS rebinding) не перепроверяется, peer IP после
   подключения не сверяется. Используйте доверенные прокси и DNS.

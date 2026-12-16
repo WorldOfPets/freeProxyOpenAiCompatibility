@@ -1,5 +1,9 @@
 # API
 
+OpenAI-совместимый API FreeProxyAPI: `/v1/chat/completions` и stateless
+`/v1/responses` (JSON и SSE), `/v1/models`, операционные `/health` и `/readyz`,
+админка `/admin/*`.
+
 Base URL: `http://127.0.0.1:8080`
 
 Все `/v1/*` и `/admin/*` требуют авторизации. `/health` и `/readyz` — публичные.
@@ -9,16 +13,7 @@ Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`. Локальный HTML-ин
 ## Авторизация
 
 Клиент передаёт один из ключей `FP_API_KEYS` (каждый ключ — минимум 16
-символов). Публичные placeholder-значения запрещены: ключ не должен
-начинаться (без учёта регистра) с `replace-with`, `replace_with`, `replaceme`,
-`changeme`, `change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-` или
-`sk-placeholder-`. Проверка префиксная: например, `sk-your-...` отклоняется, а
-`sk-live-...` проходит. `FP_ADMIN_API_KEY`, если задан, подчиняется тем же
-правилам. `Settings` и шлюз проверяют это при загрузке: при найденной заглушке
-старт завершается ошибкой `FP_API_KEYS contains a public placeholder` без
-вывода значения ключа. `freeproxy-up --force-env` пересоздаёт `.env` с backup,
-но не исправляет placeholder в process environment; для явного анонимного
-loopback оставьте `FP_API_KEYS` пустым и задайте `FP_ALLOW_ANONYMOUS=true`:
+символов):
 
 ```http
 Authorization: Bearer <key>
@@ -30,9 +25,25 @@ Authorization: Bearer <key>
 X-API-Key: <key>
 ```
 
+Требования к ключам:
+
+- публичные placeholder-значения запрещены: ключ не должен начинаться (без
+  учёта регистра) с `replace-with`, `replace_with`, `replaceme`, `changeme`,
+  `change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-` или
+  `sk-placeholder-`;
+- проверка префиксная: например, `sk-your-...` отклоняется, а `sk-live-...`
+  проходит;
+- `FP_ADMIN_API_KEY`, если задан, подчиняется тем же правилам;
+- `Settings` и шлюз проверяют это при загрузке: при найденной заглушке старт
+  завершается ошибкой `FP_API_KEYS contains a public placeholder` без вывода
+  значения ключа;
+- `freeproxy-up --force-env` пересоздаёт `.env` с backup, но не исправляет
+  placeholder в process environment. Для явного анонимного loopback оставьте
+  `FP_API_KEYS` пустым и задайте `FP_ALLOW_ANONYMOUS=true`.
+
 Если `FP_API_KEYS` пуст и `FP_ALLOW_ANONYMOUS=true`, ключ не проверяется, но
-шлюз запустится только на loopback (`localhost`, `127.0.0.1` или `::1`).
-Для доступа из сети задайте `FP_API_KEYS`. Если ключи заданы, неверный или
+шлюз запустится только на loopback (`localhost`, `127.0.0.1` или `::1`). Для
+доступа из сети задайте `FP_API_KEYS`. Если ключи заданы, неверный или
 отсутствующий ключ даёт `401`:
 
 ```json
@@ -46,18 +57,27 @@ X-API-Key: <key>
 }
 ```
 
-Админка (`/admin/*`) дополнительно требует `X-Admin-Key` (или Bearer) при
-заданном `FP_ADMIN_API_KEY`. Без admin-ключа она отвечает `403`, пока не
-включён `FP_LOCAL_UI=1`; в этом режиме она доступна только с loopback.
-Запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
-сам пришёл с loopback. В keyless loopback-режиме safe-запросы
-(`GET`/`HEAD`/`OPTIONS`) с чужим `Origin` или `Origin: null` получают `403`;
-`Origin` должен совпадать с `scheme://Host[:port]` запроса (схема берётся из
-самого запроса, `X-Forwarded-Proto` игнорируется). Один и тот же хост reverse
-proxy не определяется, поэтому за любым прокси или на общем хосте всегда
-задавайте `FP_ADMIN_API_KEY`. CORS (`FP_CORS_ORIGINS`) действует только на
-клиентский API: `/admin`, `/admin/*`, `/ui` и `/ui/*` CORS-заголовки не
-получают, включая preflight `OPTIONS` и ранние `413`/`408`.
+Доступ к админке:
+
+- `/admin/*` дополнительно требует `X-Admin-Key` (или Bearer) при заданном
+  `FP_ADMIN_API_KEY`;
+- без admin-ключа она отвечает `403`, пока не включён `FP_LOCAL_UI=1`; в этом
+  режиме она доступна только с loopback;
+- без `FP_ADMIN_API_KEY` изменяющие запросы (POST) в режиме `FP_LOCAL_UI=1`
+  дополнительно требуют `X-FreeProxy-Admin: true`, чтобы браузер не мог
+  отправить их простым cross-site POST с loopback;
+- запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
+  сам пришёл с loopback;
+- в keyless loopback-режиме safe-запросы (`GET`/`HEAD`/`OPTIONS`) доступны
+  только с loopback и только при loopback `Host`; с чужим `Origin` или
+  `Origin: null` они получают `403`; `Origin` должен совпадать с
+  `scheme://Host[:port]` запроса (схема берётся из самого запроса,
+  `X-Forwarded-Proto` игнорируется);
+- один и тот же хост reverse proxy не определяется, поэтому за любым прокси или
+  на общем хосте всегда задавайте `FP_ADMIN_API_KEY`;
+- CORS (`FP_CORS_ORIGINS`) действует только на клиентский API: `/admin`,
+  `/admin/*`, `/ui` и `/ui/*` CORS-заголовки не получают, включая preflight
+  `OPTIONS` и ранние `413`/`408`.
 
 ## `POST /v1/chat/completions`
 
@@ -145,11 +165,15 @@ event: error
 data: {"error":{"message":"Upstream stream was interrupted","type":"upstream_error","code":"stream_interrupted","param":null,"provider":"glm"}}
 ```
 
-Терминальные коды стрима: `stream_interrupted` (обрыв чтения),
-`stream_too_large` (лимит `FP_MAX_UPSTREAM_BYTES`), `stream_empty` (200 SSE без
-данных), `stream_incomplete` (clean EOF без `[DONE]`/`finish_reason`) и
-`stream_error` (inline error-кадр). Валидный `finish_reason` без `[DONE]`
-считается нормальным завершением.
+Терминальные коды стрима:
+
+- `stream_interrupted` — обрыв чтения;
+- `stream_too_large` — лимит `FP_MAX_UPSTREAM_BYTES`;
+- `stream_empty` — 200 SSE без данных;
+- `stream_incomplete` — clean EOF без `[DONE]`/`finish_reason`;
+- `stream_error` — inline error-кадр.
+
+Валидный `finish_reason` без `[DONE]` считается нормальным завершением.
 
 ### Принудительный провайдер
 
@@ -369,11 +393,11 @@ Alias'ы и маршрутизация при этом продолжают пр
 Посмотреть алиасы, провайдеров и тот же список моделей без запуска клиента:
 `uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`;
 `--provider` и `--aliases` взаимоисключающие); подробнее —
-[README](../README.md#модели-и-алиасы). При ошибке команда с
-`--json` печатает в stdout `{"ok": false, "error": ...}` и сохраняет exit code;
-без `--json` остаётся человекочитаемый вывод. Вывод `--json` у CLI-команд
-ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. На не-UTF консоли обычный
-вывод продолжает работать: символы, которые не может закодировать её кодовая
+[README](../README.md#модели-и-алиасы). При ошибке команда с `--json` печатает в
+stdout `{"ok": false, "error": ...}` и сохраняет exit code; без `--json`
+остаётся человекочитаемый вывод. Вывод `--json` у CLI-команд ASCII-safe:
+не-ASCII символы экранируются как `\uXXXX`. На не-UTF консоли обычный вывод
+продолжает работать: символы, которые не может закодировать её кодовая
 страница, заменяются на `?` в stdout и на `\uXXXX` в stderr, а JSON остаётся
 валидным. Потоки UTF-16 и UTF-32 не трогаются. Для полного текста используйте
 `chcp 65001` или `PYTHONIOENCODING=utf-8`. Отдельно: поток UTF-8 с
@@ -453,7 +477,8 @@ Endpoint требует UI-сессию и CSRF-заголовок: в режи�
 
 ## Админка
 
-Требует admin-ключ/loopback.
+Требует admin-ключ или `FP_LOCAL_UI=1` с loopback; правила доступа, CSRF и
+`Origin` — в разделе [Авторизация](#авторизация).
 
 | Метод | Путь | Что возвращает |
 |---|---|---|
@@ -556,15 +581,6 @@ Playwright-контекст native Qwen/Arena. `egress_browser: true` требу
 может перейти к следующему target. Подробности:
 [egress-proxy.md](egress-proxy.md#allowlist-назначений).
 
-Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) в режиме `FP_LOCAL_UI=1`
-дополнительно требуют `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить
-их простым cross-site POST с loopback. Safe-запросы (`GET`/`HEAD`/`OPTIONS`)
-доступны только с loopback и только при loopback `Host`; если передан
-`Origin`, он должен совпадать с `scheme://Host[:port]` запроса (схема — из
-самого запроса, `X-Forwarded-Proto` игнорируется), иначе `403`, включая
-`Origin: null`. CORS-заголовки к `/admin/*` и `/ui/*` не добавляются, даже при
-настроенном `FP_CORS_ORIGINS`.
-
 Пример:
 
 ```bash
@@ -636,8 +652,8 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 400 | `invalid_request_error` | пустые `messages`, неверный JSON, `Content-Type` не JSON, конфликт provider-заголовка |
 | 400 | `max_tokens_too_large` | `max_tokens` выше лимита шлюза |
 | 401 | `invalid_api_key` | ключ отсутствует/неверен |
-| 403 | `admin_forbidden` | нет доступа к `/admin/*` |
 | 402 | `quota_exhausted` | исчерпана бесплатная квота upstream (код upstream'а, обычно `quota_exhausted`) |
+| 403 | `admin_forbidden` | нет доступа к `/admin/*` |
 | 404 | `model_not_found` | неизвестный namespace/model |
 | 404 | `provider_not_found` | неизвестный provider в admin reset |
 | 408 | `request_timeout` | истёк `FP_BODY_READ_TIMEOUT_SECONDS` при чтении тела |
@@ -645,13 +661,13 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 422 | `validation_error` | ошибка FastAPI-валидации служебных endpoint'ов |
 | 429 | `rate_limit_exceeded` | клиентский/провайдерский лимит |
 | 429 | `chat_busy` | диалог `(provider, conversation_key)` занят другим запросом; `Retry-After` до 30 с, busy не считается ошибкой upstream |
+| 500 | `internal_error` | непредвиденная ошибка (детали только в логе) |
 | 502 | `upstream_error` | upstream вернул не-JSON/сломанный ответ |
 | 503 | `verification_required` | нужна ручная captcha/WAF/auth-проверка (`code`: `captcha_required`, `waf_challenge`, `auth_required`) |
 | 503 | `provider_unavailable` | все кандидаты недоступны/в cooldown |
 | 503 | `provider_busy` | не дождались слота concurrency |
 | 503 | `gateway_busy` | не дождались общего слота |
 | 503 | `gateway_paused` | оператор поставил шлюз на паузу; новые клиентские запросы отклоняются |
-| 500 | `internal_error` | непредвиденная ошибка (детали только в логе) |
 
 `408 request_timeout` возвращается только при таймауте чтения тела запроса;
 для HTTP/1.x ответ закрывает соединение (`Connection: close`), чтобы клиент не

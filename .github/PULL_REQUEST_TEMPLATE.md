@@ -1,6 +1,6 @@
 ## Summary
 
-<!-- One or two sentences: what does this PR change and why? -->
+<!-- One or two sentences: what changed and why? -->
 
 ## Motivation
 
@@ -8,7 +8,7 @@
 
 ## What changed
 
-<!-- Bullet list of the concrete changes. Keep it scoped to one logical change. -->
+<!-- Bullet list of the concrete changes. Keep it to one logical change. -->
 
 ## Tests run
 

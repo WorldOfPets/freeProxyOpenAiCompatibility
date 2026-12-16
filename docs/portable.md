@@ -1,8 +1,30 @@
 # Portable-релизы (Windows и Linux)
 
-Задача: пользователь скачивает архив, распаковывает его и запускает шлюз без
-прав администратора, без `sudo` и без отдельной установки Python, Node.js или
-Go. Всё изменяемое состояние остаётся в домашнем каталоге пользователя.
+Portable-архив — готовый набор с бинарным `uv`, лаунчером и wheel-пакетом
+FreeProxyAPI. Скачали, распаковали, запустили — без прав администратора, без
+`sudo` и без отдельной установки Python, Node.js или Go. Всё изменяемое
+состояние остаётся в домашнем каталоге пользователя.
+
+## Запуск
+
+1. Скачайте из Releases архив `freeproxyapi-<version>-windows-x64-core.zip`
+   (Windows) или `freeproxyapi-<version>-linux-x64-core.tar.gz` (Linux) и файл
+   `SHA256SUMS`.
+2. Проверьте checksum:
+   - Windows: `Get-FileHash -Algorithm SHA256 <файл>`;
+   - Linux: `sha256sum -c SHA256SUMS`.
+3. Распакуйте в каталог, доступный на запись, и запустите:
+   - Windows: `freeproxy-up.cmd`;
+   - Linux: `./freeproxy-up`.
+4. Данные появятся в `%LOCALAPPDATA%\FreeProxyAPI` (Windows) или
+   `~/.local/share/freeproxy` (Linux). `secrets/` пуст до первого логина:
+   токены появляются только после `freeproxy-auth login <provider>`.
+5. Проверьте шлюз через `/health` и отправьте тестовое сообщение (команда — в
+   чек-листе ниже). Остановка и логи: `freeproxy-down`, `freeproxy-logs`.
+
+`core` не содержит Chromium: Qwen доустановит его командой `./install-browser`
+(Windows: `install-browser.cmd`) или использует системный Chrome. `browser`
+содержит Chromium и подходит для машин без интернета.
 
 ## Почему uv-bootstrap + wheel
 
@@ -76,10 +98,6 @@ freeproxyapi-<version>-linux-x64-core.tar.gz
 freeproxyapi-<version>-linux-x64-browser.tar.gz
 ```
 
-`core` не содержит Chromium: Qwen доустановит его командой `./install-browser`
-(Windows: `install-browser.cmd`) или использует системный Chrome. `browser`
-содержит Chromium и подходит для машин без интернета.
-
 ## Проверка архива
 
 ```bash
@@ -114,7 +132,7 @@ first-run путь: запуск bundled `uv`, создание venv, прове
         http://127.0.0.1:8080/v1/chat/completions
    ```
 8. Проверить, что `freeproxy-down` останавливает шлюз, а `freeproxy-logs`
-    показывает лог.
+   показывает лог.
 9. Для Linux дополнительно: `./install-systemd.sh` и
    `systemctl --user status freeproxy.service`.
 

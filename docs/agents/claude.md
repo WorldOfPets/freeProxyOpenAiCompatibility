@@ -1,18 +1,17 @@
 # Claude Code
 
 Статус: **нативно Claude Code не поддерживается.** Claude Code говорит на
-Anthropic Messages API (`POST /v1/messages`), а шлюз отдаёт
-OpenAI-совместимые `/v1/chat/completions` и `/v1/responses`; прямого
-подключения без переводчика нет. Проверенный workaround — мост LiteLLM
-1.112.2: чат, streaming и tool use работают на DeepSeek. Мост — внешняя
-зависимость, он не входит в гарантии проекта и может сломаться при обновлении
-LiteLLM.
+Anthropic Messages API (`POST /v1/messages`), а шлюз отдаёт OpenAI-совместимые
+`/v1/chat/completions` и `/v1/responses`; без переводчика напрямую не
+подключить. Проверенный workaround — мост LiteLLM 1.112.2: чат, streaming и
+tool use работают на DeepSeek. Мост — внешняя зависимость, в гарантии проекта
+не входит и может сломаться при обновлении LiteLLM.
 
 Проверка 2026-12-12: macOS 26.7.1, Claude Code 2.1.304, LiteLLM 1.112.2,
 FreeProxyAPI 0.1.0, upstream DeepSeek. Ранее, 2026-12-05, на Windows 11 Pro
 проверялись Claude Code 2.1.337 и LiteLLM 1.112.2: чат и streaming работали,
-tool use на 2.1.337 не проверялся. Общие требования, ключ, модели и
-ошибки — в [гайде](../agents.md).
+tool use на 2.1.337 не проверялся. Общие требования, ключ, модели и ошибки — в
+[гайде](../agents.md).
 
 История проверки — [#41](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/issues/41).
 
@@ -57,11 +56,11 @@ general_settings:
   master_key: sk-bridge-local-change-me
 ```
 
-`master_key` — пароль самого моста; Claude Code ходит с ним, а не с ключом
+`master_key` — пароль самого моста: Claude Code ходит с ним, а не с ключом
 шлюза. Смените значение и не коммитьте `bridge.yaml`: корневой файл и его
 backup-файлы (`/bridge.yaml`, `/bridge.yaml.bak*`) уже исключены в
-`.gitignore`. То же значение указывается в `ANTHROPIC_AUTH_TOKEN`, меняйте оба
-места.
+`.gitignore`. То же значение указывается в `ANTHROPIC_AUTH_TOKEN` — меняйте
+оба места.
 
 ```bash
 export FREEPROXY_API_KEY="<client key>"
@@ -102,7 +101,7 @@ Claude Code  ──POST /v1/messages?beta=true──▶  LiteLLM
              ──POST /v1/responses (JSON/SSE)──▶  FreeProxyAPI  ──▶  native provider
 ```
 
-LiteLLM 1.112.2 в этой связке выбирает Responses API. Логи шлюза в проверке
+LiteLLM 1.112.2 в этой связке выбирает Responses API: логи шлюза в проверке
 показывали `path=/v1/responses`, в том числе при `stream=true`. Шлюз
 поддерживает Responses API в stateless-режиме: история передаётся в `input`,
 `store` и `previous_response_id` не нужны. Блоки `tool_use`/`tool_result`

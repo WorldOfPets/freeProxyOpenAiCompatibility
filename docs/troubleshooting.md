@@ -1,7 +1,8 @@
 # Troubleshooting
 
-Диагностика разбита по темам: начните с `freeproxy-doctor`, а подробности
-по каждой команде и коду ошибки ищите на подстраницах.
+Если что-то не работает, начните с `freeproxy-doctor`: он проверит окружение,
+подскажет, что сломано, и какую команду запустить. Ниже — быстрые проверки и
+типовые поломки; подробности по командам и ошибкам — на подстраницах.
 
 ## Сначала диагностика
 
@@ -9,26 +10,33 @@
 uv run freeproxy-doctor
 ```
 
-Read-only проверка покажет, что именно сломано (`.env`, ключи, auth store,
-CA bundle, провайдеры, шлюз), и подскажет команду для исправления. Для
-машиночитаемого вывода добавьте `--json`, для проверки без сети —
-`--no-network`. Exit code `1` означает хотя бы одну ERROR.
+Read-only проверка покажет состояние `.env`, ключей, auth store, CA bundle,
+провайдеров и шлюза, а также подскажет команду для исправления. Флаги:
 
-Что именно запущено (шлюз, провайдеры, readiness, лимиты, auth store),
-показывает `uv run freeproxy-status`; добавьте `--json` для скриптов,
-`--no-network` для вывода без обращения к шлюзу и `--strict`, чтобы получить
-exit code `1` при невалидных Settings или недоступном/неготовом шлюзе. Если
-`.env` или
-`config/providers.json` не читаются (права доступа, не-UTF-8), статус
-покажет ERROR в секциях `settings` / `config` и продолжит остальные
-проверки. `--base-url` принимает только `http(s)://host[:port]` без
-credentials и пути.
+- `--json` — машиночитаемый вывод;
+- `--no-network` — без обращения к сети;
+- exit code `1` — есть хотя бы одна ERROR.
+
+`uv run freeproxy-status` показывает, что реально запущено: шлюз, провайдеры,
+readiness, лимиты и auth store.
+
+- `--json` — для скриптов;
+- `--no-network` — без обращения к шлюзу;
+- `--strict` — exit code `1` при невалидных Settings или недоступном/неготовом
+  шлюзе;
+- `--base-url` — только `http(s)://host[:port]`, без credentials и пути.
+
+Если `.env` или `config/providers.json` не читаются (права доступа, не-UTF-8),
+статус покажет ERROR в секциях `settings` / `config` и продолжит остальные
+проверки.
 
 Ответы шлюза на ошибки содержат необязательное поле `error.hint` с готовой
-подсказкой (какой ключ отправить, где смотреть модели, когда повторить,
-какие команды auth/doctor запустить). Если шлюз запускал `freeproxy-up`,
-его PID и лог лежат в `~/.local/state/freeproxy`; `uv run freeproxy-logs`
-показывает хвост, `uv run freeproxy-down` останавливает процесс.
+подсказкой: какой ключ отправить, где смотреть модели, когда повторить, какие
+команды auth/doctor запустить.
+
+Если шлюз запускал `freeproxy-up`, его PID и лог лежат в
+`~/.local/state/freeproxy`. Хвост лога показывает `uv run freeproxy-logs`,
+останавливает процесс `uv run freeproxy-down`.
 
 ## Команды диагностики
 
@@ -40,15 +48,16 @@ credentials и пути.
 
 Внутренние HTTP-клиенты провайдеров, auth/captcha и браузеры запускаются с
 `trust_env=False` / `--no-proxy-server` и **намеренно не используют**
-`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` из окружения. Так токены и cookies не
-уходят в чужой прокси. Если egress-прокси действительно нужен, включайте его
-явно через `FP_PROXY_*`: см. [egress-proxy.md](egress-proxy.md).
+`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`. Так токены и cookies не уходят в чужой
+прокси. Нужен egress-прокси — включайте его явно через `FP_PROXY_*`, см.
+[egress-proxy.md](egress-proxy.md).
 
 ## Egress-прокси
 
-Разбор `proxy_unavailable`, allowlist, регионов, SOCKS5, `407` и WAF после смены
-IP — в [troubleshooting/egress.md](troubleshooting/egress.md); чек-лист перед
-production — в [egress-proxy.md](egress-proxy.md#статус-и-обязательная-ручная-проверка).
+`proxy_unavailable`, allowlist, регионы, SOCKS5, `407` и WAF после смены IP —
+в [troubleshooting/egress.md](troubleshooting/egress.md). Чек-лист перед
+production — в
+[egress-proxy.md](egress-proxy.md#статус-и-обязательная-ручная-проверка).
 
 ## Дальше три проверки
 
@@ -58,11 +67,13 @@ curl http://127.0.0.1:8080/readyz
 uv run python scripts/check_upstreams.py
 ```
 
-- `/health` — жив ли шлюз.
-- `/readyz` — проверяет token store нативных провайдеров.
-- `check_upstreams.py` — показывает статус каждого провайдера без ключей.
+| Команда | Что проверяет |
+|---|---|
+| `/health` | жив ли шлюз |
+| `/readyz` | token store нативных провайдеров |
+| `check_upstreams.py` | статус каждого провайдера без ключей |
 
-Дальше:
+Если шлюз жив, проверьте авторизацию и модели:
 
 ```bash
 curl -H "Authorization: Bearer <key>" http://127.0.0.1:8080/v1/models
@@ -73,19 +84,22 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/status
 
 ### `Configuration error: FP_API_KEYS is empty ...`
 
-Это **клиентский** ключ, который OpenCode/curl отправляет в `Authorization`, а не
-токен провайдера. Без него сервис не стартует при
-`FP_ALLOW_ANONYMOUS=false`. Для локальной проверки можно либо задать
-`FP_API_KEYS=<длинный-ключ>`, либо поставить `FP_ALLOW_ANONYMOUS=true`.
+Это **клиентский** ключ, который OpenCode/curl отправляет в `Authorization`, а
+не токен провайдера. Без него сервис не стартует при `FP_ALLOW_ANONYMOUS=false`.
+
+Для локальной проверки:
+
+- задайте `FP_API_KEYS=<длинный-ключ>`, или
+- поставьте `FP_ALLOW_ANONYMOUS=true`.
+
 Наличие одного или нескольких провайдерских токенов на это не влияет: сервис
-работает и с одним провайдером, `/readyz` станет `200`, если хотя бы один
+работает и с одним провайдером, а `/readyz` станет `200`, если хотя бы один
 провайдер здоров.
 
 ### `Missing environment variables referenced by providers config`
 
 В `providers.json` есть `${VAR}` без default, а переменная не задана. Добавьте
-её в `.env` (например `SOME_UPSTREAM_KEY=`) или используйте
-`${VAR:-default}`.
+её в `.env` (например, `SOME_UPSTREAM_KEY=`) или используйте `${VAR:-default}`.
 
 ### `Providers config not found`
 
@@ -97,7 +111,7 @@ FP_PROVIDERS_FILE=config/providers.json uv run freeproxy
 
 ### `Invalid JSON in ...`
 
-В `config/providers.json` синтаксическая ошибка. Проверьте запятые/кавычки;
+В `config/providers.json` синтаксическая ошибка. Проверьте запятые и кавычки:
 сообщение содержит строку и колонку.
 
 ### Порт занят
@@ -106,18 +120,27 @@ FP_PROVIDERS_FILE=config/providers.json uv run freeproxy
 Get-NetTCPConnection -LocalPort 8080
 ```
 
-Или задайте `FP_PORT=8081` и обновите `settings.baseURL` в OpenCode.
+Либо задайте `FP_PORT=8081` и обновите `settings.baseURL` в OpenCode.
 
 ### `FP_PORT must be an integer between 1 and 65535`
 
 `FP_PORT` содержит `0`, значение больше `65535`, не число или неканонические
 цифры вроде `+1`/`1_000`. Пустое значение (`FP_PORT=`) ошибкой не является:
-launcher и Settings используют `8080`. `freeproxy-up` и `freeproxy-init` теперь
-fail-closed: ошибка появляется до записи `.env`, бэкапа и запуска, включая
-`--force-env`. Эффективный порт: `--port` или порт из `--base-url` (флаги
-взаимоисключающие), иначе `FP_PORT` из process environment, иначе из `.env`,
-иначе `8080`; `--force-env` записывает валидный эффективный порт. Исправьте
-`.env`/окружение или передайте `--port <1..65535>`.
+launcher и Settings используют `8080`.
+
+`freeproxy-up` и `freeproxy-init` работают fail-closed: ошибка появляется до
+записи `.env`, бэкапа и запуска, включая `--force-env`.
+
+Эффективный порт выбирается так:
+
+1. `--port` или порт из `--base-url` (флаги взаимоисключающие);
+2. `FP_PORT` из process environment;
+3. `FP_PORT` из `.env`;
+4. `8080`.
+
+`--force-env` записывает валидный эффективный порт. Исправьте `.env`/окружение
+или передайте `--port <1..65535>`.
+
 `freeproxy-status`, `freeproxy-check` (display/probe) и `freeproxy-down`
 (best-effort stop) могут показать/использовать default `8080`, но шлюз с таким
 `.env` не стартует.
@@ -131,15 +154,16 @@ uv run freeproxy-auth status
 ```
 
 Если провайдер `not configured`/`EXPIRED`, повторите
-`uv run freeproxy-auth login <provider>`; перезапуск `freeproxy` обычно не нужен,
-потому что нативные провайдеры читают store при каждом запросе. Полная
-инструкция — [auth.md](auth.md).
+`uv run freeproxy-auth login <provider>`. Перезапуск `freeproxy` обычно не нужен:
+нативные провайдеры читают store при каждом запросе. Полная инструкция —
+[auth.md](auth.md).
 
-Arena использует cookies, а не token: `SKIP arena: disabled` в checker означает,
-что провайдер выключен в `config/providers.json`, а
-``FAIL arena: native (Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`)``
-— cookies не найдены или неполные, нужен повторный
-`uv run freeproxy-auth login arena`.
+Arena использует cookies, а не token:
+
+- `SKIP arena: disabled` — провайдер выключен в `config/providers.json`;
+- ``FAIL arena: native (Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`)``
+  — cookies не найдены или неполные, нужен повторный
+  `uv run freeproxy-auth login arena`.
 
 GigaChat не использует token store и браузерный вход: задайте `GIGA_AUTH_KEY`
 или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET` в окружении и перезапустите
@@ -147,7 +171,7 @@ GigaChat не использует token store и браузерный вход:
 
 ## HTTP-ошибки
 
-`401`/`403`, `404`, `429` и `502`/`503`: `verification_required`,
+`401`/`403`, `404`, `429`, `502`/`503`, `verification_required`,
 `provider_unavailable`, `provider_busy`, `upstream_error`, ошибки upstream и
 Arena: [troubleshooting/http-errors.md](troubleshooting/http-errors.md).
 
@@ -177,11 +201,12 @@ TUI в `freeproxy-up`, провайдер не появился, `Model unavaila
 - Arena в Docker-конфиге выключена (`"enabled": false`). Не включайте её в
   контейнере по умолчанию: без видимого Chrome Cloudflare/reCAPTCHA, скорее
   всего, заблокирует запросы; local opt-in рассчитан на видимый браузер.
-- Образ содержит Chromium для Qwen; `secrets/` монтируется writable для
-  token store; `.env` читается compose, а не образом.
+- Образ содержит Chromium для Qwen; `secrets/` монтируется writable для token
+  store; `.env` читается compose, а не образом.
 - Native GLM не решает captcha и по умолчанию отвечает fail-closed:
   используйте DeepSeek/Qwen или другого провайдера.
-- Проверка:
+
+Проверка:
 
 ```bash
 docker compose ps
@@ -224,8 +249,8 @@ curl -X POST http://127.0.0.1:8080/admin/limits/reset \
   -H "X-Admin-Key: <admin-key>"
 ```
 
-Если `FP_ADMIN_API_KEY` не задан, `/admin/*` закрыт полностью; при
-`FP_LOCAL_UI=1` локальный POST дополнительно требует
-`X-FreeProxy-Admin: true` (защита от CSRF). Лучше просто задать admin key.
+Без `FP_ADMIN_API_KEY` админка закрыта. При `FP_LOCAL_UI=1` локальный POST
+дополнительно требует `X-FreeProxy-Admin: true` (защита от CSRF). Лучше просто
+задать admin key.
 
 Перезапуск шлюза сбрасывает все in-memory лимиты и breaker'ы.
