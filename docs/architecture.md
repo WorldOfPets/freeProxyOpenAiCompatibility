@@ -139,7 +139,7 @@ POST /v1/chat/completions   (или /v1/responses)
 | `native/giga.py` | GigaChat: OAuth-токен, tools→legacy functions, JSON/SSE translation, маппинг ошибок |
 | `native/arena.py` | Arena.ai experimental: cookie-сессия, Playwright page fetch, Vercel-поток |
 | `verification/` | детектор captcha/WAF/auth, single-flight broker, профили, CLI, audit |
-| `middleware.py`, `logging.py`, `sanitize.py`, `metrics.py` | request ID, security headers, structured access log; JSON/text formatters + redacted `LogBuffer`; `safe_url`/`safe_path`/`redact_text`; счётчики попыток/ошибок/токенов |
+| `middleware.py`, `logging.py`, `sanitize.py`, `metrics.py` | request ID, security headers, structured access log; redacted JSON/text formatters + bounded redacted `LogBuffer` для UI; `safe_url`/`safe_path`/`redact_text`; счётчики попыток/ошибок/токенов |
 | `api/admin.py`, `services/admin_ops.py` | состояние, статистика, сброс, статус auth; общие операции `/admin` и `/ui` |
 | `ui/`, `templates/ui/`, `static/ui/` | `/ui` роутер (сессии/CSRF/CSP, SSE test-chat), Jinja2-страницы и локальные CSS/JS без CDN и сборки |
 | `auth/` | Playwright-захват токенов, token store, native export, encrypted profile export/import и audit log |
@@ -163,9 +163,11 @@ HITL: native возвращает `verification_reason/action`, `verification/br
 throttling — в памяти процесса; cookie `fp_ui_session` (`HttpOnly`, `SameSite=Lax`, `Path=/ui`, `Secure` на HTTPS) несёт
 случайный ID, авторизация и CSRF-токен — на сервере. Playground вызывает `POST /v1/chat/completions` через
 `StreamingASGITransport` с первым клиентским ключом, нормализует SSE в `meta/delta/reasoning/usage/done/error`,
-закрывает upstream/client в `finally`; ключи в браузер не попадают. `configure_logging` создаёт ring buffer
-(`deque(maxlen=500)`) для страницы логов; записи редактируются `sanitize.redact_text`, traceback и тела запросов не
-сохраняются. Детали: [ui.md](ui.md).
+закрывает upstream/client в `finally`; ключи в браузер не попадают. `configure_logging` создаёт ограниченный ring buffer
+(`deque(maxlen=500)`) для страницы логов: записи редактируются `sanitize.redact_text`, хранится только
+`exception_type` без traceback, тела запросов не сохраняются. Stdout-форматтеры `JsonFormatter`/`TextFormatter` тоже
+редактируют message, extras и traceback (`stack_info` — в `TextFormatter`) через `redact_text`; структурированные
+`request_id`/`verification_id` сохраняются. Детали: [ui.md](ui.md).
 
 ## Слоты и streaming
 

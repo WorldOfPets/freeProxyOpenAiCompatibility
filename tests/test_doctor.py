@@ -459,7 +459,7 @@ def test_gigachat_credentials_without_ca_is_error(
     errors = [item for item in findings if item.level == ERROR and item.check == "gigachat"]
     assert errors
     assert "GIGA_CA_BUNDLE" in errors[0].message
-    assert "ca install" in (errors[0].hint or "")
+    assert "uv run freeproxy-ca install" in (errors[0].hint or "")
 
 
 def test_gigachat_loadable_ca_is_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1372,6 +1372,21 @@ def test_busy_port_warns_without_crash(tmp_path: Path, monkeypatch: pytest.Monke
     warnings = _messages(findings, WARN)
     assert "already in use" in warnings
     assert not [item for item in findings if item.level == ERROR]
+
+
+def test_port_is_free_detects_real_loopback_listener() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        assert doctor._port_is_free("127.0.0.1", port) is False
+    assert doctor._port_is_free("127.0.0.1", port) is True
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1\x00", "::1\x00"])
+def test_port_is_free_rejects_embedded_nul(host: str) -> None:
+    assert doctor._port_is_free(host, 8080) is False
 
 
 def test_missing_auth_store_emits_single_warn(tmp_path: Path) -> None:

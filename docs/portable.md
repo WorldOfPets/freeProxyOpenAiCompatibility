@@ -11,7 +11,9 @@ Portable-архив — готовый набор с бинарным `uv`, ла
 3. Распакуйте в доступный на запись каталог и запустите `freeproxy-up.cmd` (Windows) / `./freeproxy-up` (Linux).
 4. Данные — в `%LOCALAPPDATA%\FreeProxyAPI` (Windows) или `~/.local/share/freeproxy` (Linux); `secrets/` пуст до `freeproxy-auth login <provider>`. Проверьте `/health` и тестовое сообщение (чек-лист ниже); остановка и логи — `freeproxy-down`, `freeproxy-logs`.
 
-`core` не содержит Chromium: `./install-browser` (`install-browser.cmd`) или системный Chrome. `browser` содержит Chromium для машин без интернета.
+`core` не содержит Chromium: `./install-browser` (`install-browser.cmd`) ставит его в `$FP_HOME/ms-playwright` (или используется системный Chrome). `browser` содержит Chromium для машин без интернета в корне архива `ms-playwright/`.
+
+Chromium из `browser`-архива лежит в корне архива (`$ROOT/ms-playwright`): лаунчеры предпочитают его и не копируют в `FP_HOME`. В `core`-архиве `./install-browser` ставит Chromium в `$FP_HOME/ms-playwright`.
 
 ## Почему uv-bootstrap + wheel
 
@@ -44,10 +46,15 @@ state/gateway.log        лог шлюза
 venv/                    приватное Python-окружение
 python/                  управляемая версия Python
 uv-cache/                кэш uv и wheel-файлов
-ms-playwright/           Chromium для Qwen (browser-архив или после установки)
+ms-playwright/           Chromium для Qwen после ./install-browser (core-архив)
 ```
 
 `FP_STATE_DIR` переопределяет только `state/`; `XDG_STATE_HOME` на Linux продолжает работать.
+
+Лаунчер не экспортирует `FP_PROVIDERS_FILE`, `FP_AUTH_STORE_PATH`, `FP_AUTH_BROWSER_DIR` — пути берутся из
+`$FP_HOME/.env` или дефолтов Python от `FP_HOME`. `PLAYWRIGHT_BROWSERS_PATH`: непустая переменная процесса → непустое
+значение из `$FP_HOME/.env` (простой разбор строки `KEY=value`, без выполнения shell-кода и раскрытия переменных) →
+встроенный `ms-playwright` или `$FP_HOME/ms-playwright`.
 
 ## Сборка
 
@@ -67,8 +74,8 @@ uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
 
 Скрипт распаковывает архив во временный каталог, задаёт `FP_HOME` и запускает
 `freeproxy-doctor --help` через штатный лаунчер — проверяет first-run путь
-(bundled `uv`, venv, хэши, wheel, импорт). Ошибки путей — `error: ...` в stderr с
-кодом 1, неверные аргументы — код 2, без traceback.
+(bundled `uv`, venv, хэши, wheel, импорт). Ошибки путей, path traversal/небезопасных членов и повреждённых архивов —
+`error: ...` в stderr с кодом `1`, неверные аргументы — код `2`, без traceback.
 
 ### Чек-лист на чистой виртуальной машине
 
@@ -98,9 +105,10 @@ PowerShell/ACL заблокированы политикой, лаунчер о�
 ## Безопасность
 
 - В архивах нет `.env`, токенов и ключей; `secrets/` создаётся при первом логине; в `config/providers.json` пустые `api_key`.
-- `freeproxy-up` создаёт `.env` и бэкапы с правами `0600` (POSIX). Windows launcher
-  защищает ACL корня `FP_HOME` и рекурсивно нормализует ACL дочерних файлов при
-  первом запуске; reparse points отклоняются.
+- `freeproxy-up` создаёт `.env`/бэкапы с правами `0600` (POSIX); каталог состояния создаётся/приводится к `0700`,
+  `gateway.log` — к `0600`, без следования symlink (symlink, не-каталог и не-обычный файл отклоняются). Windows mode
+  bits не применяет; portable launcher защищает ACL корня `FP_HOME` и рекурсивно нормализует ACL дочерних файлов
+  при первом запуске; reparse points отклоняются.
 - Команды завершения процессов проверяют командную строку (`/proc/<pid>/cmdline` или `Win32_Process`), чужие процессы не затрагиваются.
 
 ## CI и релизы

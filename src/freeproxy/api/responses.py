@@ -90,10 +90,16 @@ def _make_stream_translator(requested_model: str, custom_tools: frozenset[str]):
         for event in converter.created_events():
             yield adapter.sse_bytes(event)
         async for chunk in source:
+            if converter.failed:
+                # Drain the rest of the upstream stream without translating:
+                # the proxy stream wrapper records provider errors and breaker
+                # state only after it reaches EOF, and its synthetic error
+                # frame must not emit a second Responses error pair.
+                continue
             for event in converter.feed(chunk):
                 yield adapter.sse_bytes(event)
-            if converter.failed:
-                return
+        if converter.failed:
+            return
         for event in converter.finish():
             yield adapter.sse_bytes(event)
 

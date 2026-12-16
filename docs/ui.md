@@ -276,6 +276,10 @@ cleanup — 10 с. Заголовки: `text/event-stream`, `Cache-Control: no-s
 (`request_id`, `provider`, `status_code`, `route`, `duration_ms`, `event`, `verification_id`, `reason`, `action`, `status`, `actor`, `attempt`, `rate_limit_profile` и др.)
 и `exception_type` **без traceback**; тела, промпты и `exc_info` не сохраняются.
 
+Stdout-форматтеры `JsonFormatter`/`TextFormatter` также редактируют `message`, extras и traceback (`exception` в JSON) через
+`redact_text`; `TextFormatter` — ещё и `stack_info` и сохраняет control-escaping extras. Структурированные
+`request_id`/`verification_id` сохраняются как ID; `LogBuffer` по-прежнему хранит только `exception_type` без traceback.
+
 `redact_text` вырезает `Authorization`/`Cookie`, `Bearer ...`, токены, секреты, пароли, `sk-...` и длинные токены; абсолютные пути → `[path]` (`/tmpfoo`, `/homepage` не пути), API-пути и URL не затрагиваются.
 
 Self-poll `GET /ui/api/logs` не пишется в ring buffer (polling раз в 2 с), но остаётся в stdout. Access log `/v1/chat/completions`: метод, путь, статус, длительность, `request_id`, `client`, `provider`, `model`, `route`, `rate_limit_profile`, `provider_rate_limit_profile` — без prompt/ответа/тела.
@@ -315,4 +319,4 @@ Self-poll `GET /ui/api/logs` не пишется в ring buffer (polling раз 
 ## Известные ограничения / follow-up
 
 - `app.css`/`app.js` не хэшированы (`Cache-Control: no-store`), возможен stale JS; хэширование и долгий cache — follow-up.
-- Redaction только write-time; `FP_UI_ENABLED`/`FP_UI_ALLOW_INSECURE` и kill switch не добавлены (только startup warning); stdout-форматтеры не редактируют секреты.
+- Redaction выполняется write-time и для ring buffer, и для stdout; read-time redaction — возможная оптимизация. `FP_UI_ENABLED`/`FP_UI_ALLOW_INSECURE` и kill switch не добавлены (только startup warning).

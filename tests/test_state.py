@@ -17,11 +17,20 @@ def test_read_pid_accepts_a_positive_integer(tmp_path: Path) -> None:
     assert state.read_pid(path) == 4321
 
 
-@pytest.mark.parametrize("text", ["", "   \n", "abc", "0", "-5", "12x"])
+@pytest.mark.parametrize(
+    "text",
+    ["", "   \n", "abc", "0", "-5", "12x", str(2**31), str(2**40), str(2**100)],
+)
 def test_read_pid_rejects_invalid_contents(tmp_path: Path, text: str) -> None:
     path = tmp_path / "gateway.pid"
     path.write_text(text, encoding="utf-8")
     assert state.read_pid(path) is None
+
+
+def test_read_pid_accepts_the_platform_maximum(tmp_path: Path) -> None:
+    path = tmp_path / "gateway.pid"
+    path.write_text(f"{state.MAX_PID}\n", encoding="utf-8")
+    assert state.read_pid(path) == state.MAX_PID
 
 
 def test_read_pid_returns_none_for_missing_or_undecodable_files(tmp_path: Path) -> None:
@@ -70,6 +79,32 @@ def test_remove_pid_file_removes_a_matching_file(tmp_path: Path) -> None:
 def test_pid_alive_rejects_non_positive_pids() -> None:
     assert state.pid_alive(0) is False
     assert state.pid_alive(-1) is False
+
+
+def test_pid_alive_rejects_pids_above_max_without_os_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_kill(pid: int, sig: int) -> None:
+        raise AssertionError("os.kill must not receive an out-of-range PID")
+
+    def fail_windows(pid: int) -> bool:
+        raise AssertionError("_pid_alive_windows must not receive an out-of-range PID")
+
+    monkeypatch.setattr(state, "os", SimpleNamespace(kill=fail_kill))
+    monkeypatch.setattr(state, "_pid_alive_windows", fail_windows)
+    assert state.pid_alive(state.MAX_PID + 1) is False
+    assert state.pid_alive(2**40) is False
+    assert state.pid_alive(2**100) is False
+
+
+def test_pid_alive_posix_overflow_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_kill(pid: int, sig: int) -> None:
+        raise OverflowError("Python int too large to convert to C int")
+
+    monkeypatch.setattr(state, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(state, "os", SimpleNamespace(kill=fake_kill))
+
+    assert state.pid_alive(123) is False
 
 
 @pytest.mark.parametrize(

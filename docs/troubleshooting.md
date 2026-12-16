@@ -21,6 +21,7 @@ uv run freeproxy-doctor
 ### `freeproxy-init --check`
 
 Read-only проверка окружения и при валидном ключе `health`/`readyz`/`models`; чат не отправляется, временные файлы не создаются.
+На Windows `--check`/`--dry-run` не создают файлов, поэтому проверка записи в существующие каталоги даёт WARN «не проверены» (ACL нельзя надёжно узнать без пробы) вместо ложного OK; полный `freeproxy-init` проверяет запись временным файлом и удаляет его.
 
 ```bash
 uv run freeproxy-init --check
@@ -118,8 +119,8 @@ uv run freeproxy-ca remove --all --yes      # ещё root/sub в том же к�
 
 `remove`: без `--yes` спрашивает `y/N`; каталоги, `.env`, token store и auth-файлы не удаляются, отсутствующие файлы —
 `not found`, exit `0`; `--all` удаляет только три известных CA-файла, не каталог; `--json` требует `--yes` или
-`--dry-run`, иначе exit `2`, успешный JSON содержит `ok: true`. Exit code: `0` — успех, `1` — ошибка, `2` — неверные
-аргументы.
+`--dry-run`, иначе exit `2`, успешный JSON содержит `ok: true`; при `--dry-run` JSON содержит `would_remove` со списком
+путей, `removed` остаётся пустым, файлы не трогаются. Exit code: `0` — успех, `1` — ошибка, `2` — неверные аргументы.
 
 ### Остановка и логи
 
@@ -144,6 +145,10 @@ uv run freeproxy-logs --follow
 ищет слушателя порта: проверяет `/health` (payload FreeProxyAPI), находит PID через `/proc/net/tcp` и fd-ссылки (Linux)
 или `netstat -ano` (Windows), повторяет проверку cmdline; чужой сервис не завершается. `freeproxy-logs` читает
 `gateway.log` из того же каталога; `--path` задаёт другой файл.
+
+`freeproxy-up` на POSIX создаёт/приводит каталог состояния к `0700`, а `gateway.log` — к `0600`; symlink, не-каталог и
+не-обычный файл отклоняются ошибкой с подсказкой (подробнее — [installation.md](installation.md)). На Windows mode bits
+не применяются — права задаёт ACL-слой portable-лаунчера.
 
 Exit codes:
 

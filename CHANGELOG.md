@@ -22,6 +22,20 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Fixed
 
+- `/v1/responses` streaming now flushes a final `data:` frame that arrives
+  without a trailing newline, preserves the upstream message/code of a final
+  unterminated error frame, stops at the first error in a multi-frame chunk,
+  and treats flat `event: error` SSE frames as provider failures for metrics
+  and the breaker instead of leaving them at zero or duplicating error events
+  (#216).
+- Portable launchers no longer export `FP_PROVIDERS_FILE`,
+  `FP_AUTH_STORE_PATH` or `FP_AUTH_BROWSER_DIR` defaults that shadow the
+  portable `.env`, `PLAYWRIGHT_BROWSERS_PATH` from `.env` is honored instead of
+  being replaced by the bundled default, and a blank `FP_PROVIDERS_FILE` now
+  resolves to the default registry path (#223).
+- `freeproxy-doctor` now uses the same Windows-safe port probe as
+  `freeproxy-up` and the initializer, so a held port is no longer reported as
+  free (#224).
 - `freeproxy-check --timeout` now rejects `nan`, `inf` and overflowing values
   such as `1e400` with exit 2 instead of running an unbounded or undefined
   probe (#187).
@@ -54,6 +68,25 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 - `scripts/sync_wiki.py` now reports a missing `--source` directory or a
   reserved wiki page name as `error: ...` with exit code 1 instead of a
   traceback (#189).
+- Image detection now scans every message and content part instead of failing
+  closed after 20,000 nodes, so large text-only chats reach text providers while
+  images later in the payload are still detected (#217).
+- PIDs read from `gateway.pid` are bounded to 2**31-1 (POSIX pid_t maximum,
+  safe Windows DWORD value) and `freeproxy-down` treats corrupt or huge values
+  as stale instead of crashing with `OverflowError` or wrapping the Windows PID
+  argument (#225).
+- `freeproxy-doctor` now points to the real `uv run freeproxy-ca install`
+  command instead of `freeproxy ca install` (#226).
+- `freeproxy-ca remove --dry-run --json` now includes the planned `would_remove`
+  paths while keeping `removed` empty and files untouched (#227).
+- `freeproxy-init --check` on Windows no longer reports OK from the unreliable
+  `os.access` write check; write access is reported as unverified (WARN)
+  because `--check` must not create probe files (#228).
+- `packaging/smoke_portable.py` now reports ZIP path traversal and unsafe tar
+  members as `error: ...` with exit code 1 instead of a traceback (#229).
+- Portable documentation and the browser archive README now match the shipped
+  layout: the browser archive keeps `ms-playwright/` at the archive root, while
+  `install-browser` on the core archive installs it under `FP_HOME` (#230).
 
 ### Security
 

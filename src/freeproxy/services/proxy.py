@@ -221,7 +221,9 @@ def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
     return obj.get("type") == "response.completed"
 
 
-def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None, str | None]:
+def _scan_sse_line(
+    line: bytes, *, event_name: str = ""
+) -> tuple[bool, bool, int | None, str | None]:
     """Return ``(has_data, is_terminal, error_status, error_code)`` for one SSE line."""
     stripped = line.strip()
     if not stripped.startswith(b"data:"):
@@ -242,6 +244,12 @@ def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None, str | None]:
         return True, False, _inline_error_status(error), _inline_error_code(error)
     if error and not isinstance(error, dict):
         return True, False, 502, None
+    if event_name == "error" and "choices" not in obj:
+        # Flat ``event: error`` frames carry the error fields at top level.
+        error_code = _inline_error_code(obj)
+        if error_code in {None, "error"}:
+            error_code = "upstream_error"
+        return True, False, _inline_error_status(obj), error_code
     return True, _stream_terminal_frame(obj), None, None
 
 
@@ -349,11 +357,6 @@ def _extract_text(content: Any, limit: int = 4000) -> str:
 
 
 _IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
-# A real chat has far fewer messages/parts; the cap bounds the routing scan
-# without silently missing an image in a long conversation. If the budget is
-# exhausted, the detector fails closed (reports an image) so a provider that
-# cannot handle images is never selected.
-_IMAGE_SCAN_MAX_NODES = 20_000
 _REWRITE_MAX_DEPTH = 32
 _REWRITE_MAX_NODES = 20_000
 
@@ -361,28 +364,20 @@ _REWRITE_MAX_NODES = 20_000
 def payload_has_image(payload: dict[str, Any]) -> bool:
     """Return True when any message carries an image part.
 
-    Every message and every content part is inspected under a shared node
-    budget. Exhausting the budget returns True (fail closed): skipping a
-    vision-capable provider is safer than sending image input to a text-only
-    upstream.
+    Every message and every content part is inspected. The request body is
+    already size-bounded, so a full scan is safe and a large text-only chat is
+    never misclassified as an image request.
     """
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return False
-    nodes = _IMAGE_SCAN_MAX_NODES
     for message in messages:
-        if nodes <= 0:
-            return True
-        nodes -= 1
         if not isinstance(message, dict):
             continue
         content = message.get("content")
         if not isinstance(content, list):
             continue
         for part in content:
-            if nodes <= 0:
-                return True
-            nodes -= 1
             if not isinstance(part, dict):
                 continue
             part_type = part.get("type")
@@ -2121,11 +2116,23 @@ class ProxyService:
         saw_terminal = False
         saw_error_status: int | None = None
         saw_error_code: str | None = None
+        sse_event_name = ""
         buffer = b""
 
         def consume(line: bytes) -> None:
-            nonlocal saw_data, saw_terminal, saw_error_status, saw_error_code
-            has_data, is_terminal, error_status, error_code = _scan_sse_line(line)
+            nonlocal saw_data, saw_terminal, saw_error_status, saw_error_code, sse_event_name
+            stripped = line.strip()
+            if not stripped:
+                sse_event_name = ""
+                return
+            if stripped.startswith(b"event:"):
+                sse_event_name = (
+                    stripped[len(b"event:") :].strip().decode("utf-8", "replace").lower()
+                )
+                return
+            has_data, is_terminal, error_status, error_code = _scan_sse_line(
+                line, event_name=sse_event_name
+            )
             saw_data = saw_data or has_data
             saw_terminal = saw_terminal or is_terminal
             if error_status is not None:
@@ -2156,8 +2163,11 @@ class ProxyService:
                     line, _, buffer = buffer.partition(b"\n")
                     consume(line)
                 yield chunk
+            had_unterminated = False
             if buffer.strip():
                 consume(buffer)
+                buffer = b""
+                had_unterminated = True
             if saw_error_status is not None:
                 # An SSE error frame is terminal even if the provider appends
                 # [DONE]/finish_reason after it. Never record success for a
@@ -2177,6 +2187,8 @@ class ProxyService:
                             "provider": target.provider_id,
                         }
                     }
+                    if had_unterminated:
+                        yield b"\n\n"
                     yield (b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n")
                     return
                 runtime.record_failure(status_code=saw_error_status, detail="stream_error")
@@ -2190,6 +2202,11 @@ class ProxyService:
                         "provider": target.provider_id,
                     }
                 }
+                if had_unterminated:
+                    # Terminate the buffered final SSE line so a translating
+                    # downstream can parse its upstream message before this
+                    # synthetic frame is appended to the same buffer.
+                    yield b"\n\n"
                 yield b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n"
                 return
             if not saw_data or not saw_terminal:
@@ -2212,6 +2229,8 @@ class ProxyService:
                         "provider": target.provider_id,
                     }
                 }
+                if had_unterminated:
+                    yield b"\n\n"
                 yield b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n"
                 return
             ok = True

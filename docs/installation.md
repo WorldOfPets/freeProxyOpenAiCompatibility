@@ -22,6 +22,9 @@ DeepSeek/Qwen/GLM в браузере (captcha вручную); настраив
 (без вопросов, браузерного входа, клиентов и chat; для CI). Коды: пропущенный chat не ошибка; без готового `/readyz`
 автопроверка выходит с кодом `1` и подсказкой `uv run freeproxy-auth login <provider>`; после входа —
 `uv run freeproxy-init --check --chat` или `uv run freeproxy-check`.
+На Windows `--check`/`--dry-run` не создают файлов, поэтому проверка записи в существующие каталоги даёт WARN
+«не проверены» (ACL нельзя надёжно узнать без пробы) вместо ложного OK; полный `freeproxy-init` проверяет запись
+временным файлом и удаляет его.
 
 Повторный запуск — меню восстановления. Публичные заглушки (`replace-with-...`, `sk-your-...`) считаются отсутствующими (`--check` — код `1`); в recovery `.env` правит `uv run freeproxy-up --force-env`. Диагностика: [troubleshooting.md](troubleshooting.md).
 
@@ -44,6 +47,10 @@ UI и `/admin/*` защищены admin key; OpenCode сам не запуска
 (продолжить при ERROR doctor и разрешить `--local-ui` вне loopback/с proxy headers).
 
 `.env` — только обычный файл: симлинк отклоняется без `--force-env` (сохраняется как `.env.bak-*`, цель не читается); бэкап `0600`, висячее `.env.bak-*` пропускается (`-1`, `-2`, ...); при ошибке бэкапа `.env` не перезаписывается. В не-TTY OpenCode не запускается даже с `--opencode`.
+
+На POSIX каталог состояния (`gateway.log`/`gateway.pid`) создаётся/приводится к `0700`, а `gateway.log` создаётся/приводится
+к `0600` (обычный файл); symlink вместо каталога/лога, не-каталог или не-обычный файл отклоняются ошибкой с подсказкой
+без перехода по ссылке и без изменения цели. Windows mode bits не применяет.
 
 `--force-env` заменяет заглушку в `.env`, но не process environment; оба ключа генерируются заново; ставит
 `FP_ALLOW_ANONYMOUS=false`. Анонимный loopback: пустой `FP_API_KEYS` + `FP_ALLOW_ANONYMOUS=true` вручную; существующий

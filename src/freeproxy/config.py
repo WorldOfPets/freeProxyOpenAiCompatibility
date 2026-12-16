@@ -954,6 +954,16 @@ class Settings(BaseSettings):
             raise ValueError(f"FP_PORT={value!r} is out of range; use an integer from 1 to 65535")
         return port
 
+    @field_validator("providers_file", mode="before")
+    @classmethod
+    def _blank_providers_file(cls, value: object) -> object:
+        # Pydantic parses an empty string as ``Path('.')``; treat a blank
+        # override as "use the documented default" instead of the CWD.
+        if isinstance(value, str):
+            stripped = value.strip()
+            return Path(stripped) if stripped else Path("config/providers.json")
+        return value
+
     @field_validator("auth_store_path", mode="before")
     @classmethod
     def _blank_auth_store_path(cls, value: object) -> object:
