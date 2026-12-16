@@ -777,9 +777,7 @@ class ArenaBrowserTransport:
                         # the nearby context_options can contain proxy
                         # credentials. Only the type is safe.
                         logger.warning(
-                            "Arena: persistent profile %s is unusable (%s); "
-                            "using an isolated context",
-                            self.profile_dir,
+                            "Arena: persistent profile is unusable (%s); using an isolated context",
                             type(exc).__name__,
                         )
                         await self._close_context()

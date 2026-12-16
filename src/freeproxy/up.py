@@ -25,6 +25,7 @@ CA download, no processes, no OpenCode launch.
 from __future__ import annotations
 
 import argparse
+import errno
 import math
 import os
 import re
@@ -43,7 +44,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -999,6 +1000,127 @@ def _interactive_popen_kwargs() -> dict[str, object]:
     return {"start_new_session": True}
 
 
+def _prepare_log_dir(directory: Path) -> None:
+    """Create the state directory as 0700 or tighten an existing one.
+
+    POSIX only: refuse symlinks and non-directories instead of following them,
+    so a planted link cannot redirect the log directory or chmod its target.
+    Windows uses ACLs, not mode bits, and keeps the previous mkdir behaviour.
+    """
+    if os.name == "nt":
+        directory.mkdir(parents=True, exist_ok=True)
+        return
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            info = directory.lstat()
+        except OSError as exc:
+            raise UpError(
+                f"cannot create the state directory {directory} "
+                f"({exc.strerror or type(exc).__name__}).",
+                "Check that the parent directory is writable and not a symlink.",
+            ) from None
+    except OSError as exc:
+        raise UpError(
+            f"cannot inspect the state directory {directory} "
+            f"({exc.strerror or type(exc).__name__}).",
+            "Check that the state path is accessible.",
+        ) from None
+    if stat.S_ISLNK(info.st_mode):
+        raise UpError(
+            f"refusing to use the symlinked state directory {directory}.",
+            f"Remove the symlink {directory} or choose another state directory.",
+        )
+    if not stat.S_ISDIR(info.st_mode):
+        raise UpError(
+            f"the state directory {directory} is not a directory.",
+            f"Remove or rename {directory}, then re-run.",
+        )
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(directory, flags)
+    except OSError as exc:
+        raise UpError(
+            f"cannot open the state directory {directory} ({exc.strerror or type(exc).__name__}).",
+            "Check that the state directory is accessible and not a symlink.",
+        ) from None
+    try:
+        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        if mode & 0o077:
+            os.fchmod(fd, 0o700)
+    except OSError as exc:
+        raise UpError(
+            f"cannot restrict permissions on the state directory {directory} "
+            f"({exc.strerror or type(exc).__name__}).",
+            f"Run `chmod 700 {directory}`, then re-run.",
+        ) from None
+    finally:
+        os.close(fd)
+
+
+def _open_gateway_log(log_file: Path) -> BinaryIO:
+    """Open *log_file* for append as a private 0600 regular file.
+
+    POSIX only: never follow a symlink (``lstat`` plus ``O_NOFOLLOW``), refuse
+    non-regular files and tighten an existing file through its fd so the chmod
+    cannot be redirected to a link target.
+    """
+    if os.name == "nt":
+        return log_file.open("ab")
+    try:
+        info = log_file.lstat()
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise UpError(
+            f"cannot inspect the gateway log {log_file} ({exc.strerror or type(exc).__name__}).",
+            "Check that the state directory is accessible.",
+        ) from None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            raise UpError(
+                f"refusing to open the gateway log {log_file}: it is a symlink.",
+                f"Remove {log_file} or choose another state directory, then re-run.",
+            )
+        if not stat.S_ISREG(info.st_mode):
+            raise UpError(
+                f"refusing to open the gateway log {log_file}: it is not a regular file.",
+                f"Remove {log_file} or choose another state directory, then re-run.",
+            )
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(log_file, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UpError(
+                f"refusing to open the gateway log {log_file}: it is a symlink.",
+                f"Remove {log_file} or choose another state directory, then re-run.",
+            ) from None
+        raise UpError(
+            f"cannot open the gateway log {log_file} ({exc.strerror or type(exc).__name__}).",
+            "Check that the state directory is writable.",
+        ) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise UpError(
+                f"refusing to open the gateway log {log_file}: it is not a regular file.",
+                f"Remove {log_file} or choose another state directory, then re-run.",
+            )
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "ab")
+
+
 def start_gateway(
     *,
     cwd: Path,
@@ -1015,9 +1137,9 @@ def start_gateway(
             f"If PID {existing} is a stale gateway, stop it; if the PID file is "
             f"wrong, remove {pid_file}. Then re-run.",
         )
-    log_file.parent.mkdir(parents=True, exist_ok=True)
+    _prepare_log_dir(log_file.parent)
     try:
-        with log_file.open("ab") as handle:
+        with _open_gateway_log(log_file) as handle:
             process = subprocess.Popen(
                 [sys.executable, "-m", "freeproxy"],
                 cwd=str(cwd),
