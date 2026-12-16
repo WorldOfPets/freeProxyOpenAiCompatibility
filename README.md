@@ -403,7 +403,10 @@ uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
   `FP_ALLOW_ANONYMOUS` действует только при пустом списке ключей.
 - За reverse proxy задавайте `FP_ADMIN_API_KEY` и не доверяйте
   `X-Forwarded-For` без очистки на прокси. `FP_TRUST_PROXY_HEADERS` включайте
-  только для доверенного прокси.
+  только для доверенного прокси и добавляйте его адрес/CIDR в
+  `FP_TRUSTED_PROXIES` (по умолчанию доверен только loopback:
+  `127.0.0.0/8,::1/128`); без доверенного peer в списке forwarding-заголовки не
+  используются.
 - Не логируйте `.env`, `secrets/tokens.json`, `deepseek-auth.json`, `session/`
   и browser-профили; `secrets/` исключён через `.gitignore`.
 
