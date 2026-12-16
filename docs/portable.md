@@ -6,29 +6,22 @@ Portable-архив — готовый набор с бинарным `uv`, ла
 
 ## Запуск
 
-1. Скачайте из Releases `freeproxyapi-<version>-windows-x64-core.zip` (Windows) или
-   `freeproxyapi-<version>-linux-x64-core.tar.gz` (Linux) и `SHA256SUMS`.
-2. Проверьте checksum: `Get-FileHash -Algorithm SHA256 <файл>` (Windows) или
-   `sha256sum -c SHA256SUMS` (Linux).
-3. Распакуйте в доступный на запись каталог и запустите `freeproxy-up.cmd`
-   (Windows) / `./freeproxy-up` (Linux).
-4. Данные — в `%LOCALAPPDATA%\FreeProxyAPI` (Windows) или `~/.local/share/freeproxy`
-   (Linux). `secrets/` пуст до `freeproxy-auth login <provider>`.
-5. Проверьте `/health` и тестовое сообщение (чек-лист ниже); остановка и логи —
-   `freeproxy-down`, `freeproxy-logs`.
+1. Скачайте из Releases `freeproxyapi-<version>-windows-x64-core.zip` (Windows) или `freeproxyapi-<version>-linux-x64-core.tar.gz` (Linux) и `SHA256SUMS`.
+2. Проверьте checksum: `Get-FileHash -Algorithm SHA256 <файл>` (Windows) или `sha256sum -c SHA256SUMS` (Linux).
+3. Распакуйте в доступный на запись каталог и запустите `freeproxy-up.cmd` (Windows) / `./freeproxy-up` (Linux).
+4. Данные — в `%LOCALAPPDATA%\FreeProxyAPI` (Windows) или `~/.local/share/freeproxy` (Linux); `secrets/` пуст до `freeproxy-auth login <provider>`. Проверьте `/health` и тестовое сообщение (чек-лист ниже); остановка и логи — `freeproxy-down`, `freeproxy-logs`.
 
-`core` не содержит Chromium: `./install-browser` (`install-browser.cmd`) или
-системный Chrome. `browser` содержит Chromium для машин без интернета.
+`core` не содержит Chromium: `./install-browser` (`install-browser.cmd`) или системный Chrome. `browser` содержит Chromium для машин без интернета.
 
 ## Почему uv-bootstrap + wheel
 
 Рассматривались PyInstaller one-folder, Nuitka и Briefcase; выбран uv-bootstrap +
 wheel: одинаковый код на Windows/Linux, hash-locked зависимости. Лаунчер при
-первом запуске запускает закреплённый `uv` из архива (или `FP_UV`), создаёт venv и
+первом запуске берёт закреплённый `uv` из архива (или `FP_UV`), создаёт venv и
 установку Python в `FP_HOME`, ставит wheel и зависимости из `requirements.txt` с
 проверкой SHA-256 и запускает нужный модуль (`python -m freeproxy...`). `uv`,
-Python и кэш — в `FP_HOME`; повторные запуски используют готовый venv и не требуют
-сети.
+Python и кэш — в `FP_HOME`; повторные запуски используют готовый venv и не
+требуют сети.
 
 ## Где лежат данные
 
@@ -54,8 +47,7 @@ uv-cache/                кэш uv и wheel-файлов
 ms-playwright/           Chromium для Qwen (browser-архив или после установки)
 ```
 
-`FP_STATE_DIR` переопределяет только `state/`; `XDG_STATE_HOME` на Linux
-продолжает работать.
+`FP_STATE_DIR` переопределяет только `state/`; `XDG_STATE_HOME` на Linux продолжает работать.
 
 ## Сборка
 
@@ -65,8 +57,7 @@ uv run python packaging/build_portable.py             # core + browser
 uv run python packaging/build_portable.py --browser   # только browser
 ```
 
-Архивы в `dist/portable/`: `freeproxyapi-<version>-{windows-x64,linux-x64}-{core,browser}.zip|.tar.gz`
-(Windows — zip, Linux — tar.gz).
+Архивы в `dist/portable/`: `freeproxyapi-<version>-{windows-x64,linux-x64}-{core,browser}.zip|.tar.gz` (Windows — zip, Linux — tar.gz).
 
 ## Проверка архива
 
@@ -83,10 +74,8 @@ uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
 
 1. Чистая VM без Python/uv/Node.js и без прав администратора.
 2. Скачать `*-core.zip`/`*-core.tar.gz` и `SHA256SUMS`, проверить checksum.
-3. Распаковать в доступный на запись каталог, запустить `freeproxy-up.cmd` /
-   `./freeproxy-up`.
-4. Убедиться, что создан `%LOCALAPPDATA%\FreeProxyAPI` или
-   `~/.local/share/freeproxy`, а `secrets/` пуст до `freeproxy-auth login <provider>`.
+3. Распаковать в доступный на запись каталог, запустить `freeproxy-up.cmd` / `./freeproxy-up`.
+4. Убедиться, что создан `%LOCALAPPDATA%\FreeProxyAPI` или `~/.local/share/freeproxy`, а `secrets/` пуст до `freeproxy-auth login <provider>`.
 5. Отправить тестовое сообщение:
 
    ```bash
@@ -96,35 +85,22 @@ uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
         http://127.0.0.1:8080/v1/chat/completions
    ```
 
-6. Проверить `freeproxy-down` и `freeproxy-logs`; на Linux — `./install-systemd.sh`
-   и `systemctl --user status freeproxy.service`.
+6. Проверить `freeproxy-down` и `freeproxy-logs`; на Linux — `./install-systemd.sh` и `systemctl --user status freeproxy.service`.
 
-На Windows PowerShell нужен для запуска и защиты данных. `FP_HOME` (по умолчанию
-`%LOCALAPPDATA%\FreeProxyAPI`) должен быть на NTFS: exFAT/FAT32 не поддерживают
-нужные ACL. При нестандартном `FP_HOME` выберите NTFS-путь; если PowerShell/ACL
-заблокированы политикой, лаунчер остановится, а не запустит приложение с
-незащищёнными секретами.
+На Windows PowerShell нужен для запуска и защиты данных. `FP_HOME` (по умолчанию `%LOCALAPPDATA%\FreeProxyAPI`) должен быть на NTFS: exFAT/FAT32 не поддерживают нужные ACL. При нестандартном `FP_HOME` выберите NTFS-путь; если PowerShell/ACL заблокированы политикой, лаунчер остановится, а не запустит приложение с незащищёнными секретами.
 
 ## Systemd --user (Linux)
 
-`install-systemd.sh` пишет unit в `~/.config/systemd/user/freeproxy.service`
-(абсолютный путь к лаунчеру и `FP_HOME`), затем `systemctl --user enable --now`.
-Root не нужен. Логи: `journalctl --user -u freeproxy.service -f`.
+`install-systemd.sh` пишет unit в `~/.config/systemd/user/freeproxy.service` (абсолютный путь к лаунчеру и `FP_HOME`), затем `systemctl --user enable --now`. Root не нужен. Логи: `journalctl --user -u freeproxy.service -f`.
 
 ## Безопасность
 
-- В архивах нет `.env`, токенов и ключей; `secrets/` создаётся при первом логине;
-  в `config/providers.json` пустые `api_key`.
+- В архивах нет `.env`, токенов и ключей; `secrets/` создаётся при первом логине; в `config/providers.json` пустые `api_key`.
 - `freeproxy-up` создаёт `.env` и бэкапы с правами `0600` (POSIX). Windows launcher
   защищает ACL корня `FP_HOME` и рекурсивно нормализует ACL дочерних файлов при
   первом запуске; reparse points отклоняются.
-- Команды завершения процессов проверяют командную строку (`/proc/<pid>/cmdline`
-  или `Win32_Process`), чужие процессы не затрагиваются.
+- Команды завершения процессов проверяют командную строку (`/proc/<pid>/cmdline` или `Win32_Process`), чужие процессы не затрагиваются.
 
 ## CI и релизы
 
-`.github/workflows/release.yml` на тег `v*` (Windows + Linux): lint/format/тесты,
-core- и browser-архивы, smoke core-архива, публикация архивов, `SHA256SUMS` и
-CycloneDX SBOM в GitHub Release. `ci.yml` прогоняет тесты и проверяет core-архивы
-на обеих ОС; POSIX-тесты помечены `requires_posix`. Версионирование, CHANGELOG и
-пересборка portable snapshot — [CONTRIBUTING.md](../CONTRIBUTING.md#releases).
+`.github/workflows/release.yml` на тег `v*` (Windows + Linux): lint/format/тесты, core- и browser-архивы, smoke core-архива, публикация архивов, `SHA256SUMS` и CycloneDX SBOM в GitHub Release. `ci.yml` прогоняет тесты и проверяет core-архивы на обеих ОС; POSIX-тесты помечены `requires_posix`. Версионирование, CHANGELOG и пересборка portable snapshot — [CONTRIBUTING.md](../CONTRIBUTING.md#releases).

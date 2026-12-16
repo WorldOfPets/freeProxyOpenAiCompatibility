@@ -93,27 +93,11 @@ ToS (обновление **2026-02-23**) запрещают программн�
 
 #### 2. Условия использования запрещают автоматизацию
 
-ToS (Arena Intelligence, Inc.; обновление **2026-02-23**) запрещают: «access the
-Services through programmatic or automated means or automatically query the
-Services»; использование «spiders, robots, scrapers, crawlers, avatars, data
-mining tools, or the like» для извлечения данных; «license, sell, rent, lease,
-transfer, assign, reproduce, mirror, distribute, host, otherwise commercially
-exploit, or cause, authorize, or pay others to access the Service, the Output, or
-any portion of the foregoing». Раздел 1 ограничивает использование «solely to
-personal or internal business use».
-
-ToS также устанавливают один аккаунт на пользователя, запрещают делиться
-аккаунтом и паролем, создавать новый аккаунт после блокировки, и разрешают
-компании немедленно приостановить или прекратить доступ при нарушении без
-предварительного уведомления.
+ToS (Arena Intelligence, Inc.; обновление **2026-02-23**) запрещают программный/автоматизированный доступ («access the Services through programmatic or automated means or automatically query the Services»), scraping (`spiders, robots, scrapers, crawlers, avatars, data mining tools, or the like`), commercial exploitation, mirror/distribute/host, передачу доступа и Output третьим лицам и ограничивают использование «solely to personal or internal business use». Также: один аккаунт на пользователя, запрет делиться паролем и создавать аккаунт после блокировки; при нарушении доступ могут немедленно приостановить без уведомления.
 
 #### 3. Arena не является поставщиком моделей
 
-ToS указывают, что Arena отдаёт «the raw output of third-party AI Services for
-comparison purposes only» и не является поставщиком этих AI-сервисов или их
-ответов. ToS допускают мониторинг Content и передачу Inputs сторонним
-AI-сервисам с неясной конфиденциальностью; ответственность за их условия и
-отправленные данные лежит на пользователе.
+ToS указывают, что Arena отдаёт «the raw output of third-party AI Services for comparison purposes only» и не является поставщиком этих AI-сервисов; Inputs уходят сторонним AI-сервисам с неясной конфиденциальностью, ответственность за их условия лежит на пользователе.
 
 #### 4. Ключевые риски
 
@@ -135,45 +119,32 @@ AI-сервисам с неясной конфиденциальностью; о
 
 #### 6. Неофициальные мосты: технически это работает
 
-На 2026-12-03 существуют [CloudWaddie/LMArenaBridge](https://github.com/CloudWaddie/LMArenaBridge), [deanxv/lmarena2api](https://github.com/deanxv/lmarena2api) и [dongjuthedeveloper/LMArena-Api](https://github.com/dongjuthedeveloper/LMArena-Api) — OpenAI/Anthropic-совместимые фасады над evaluation API Arena. Типовая схема: вход в реальный аккаунт в браузере; мост забирает cookies `arena-auth-prod-v1.0`/`.1` (иногда `__cf_bm`, `_vcrr_*`), использует Playwright/Camoufox для Cloudflare Turnstile/reCAPTCHA и вызывает внутренний API.
-
-Ограничения подхода:
-
-- нет нативных `tools`, `tool_choice` и стриминга tool-calls; `max_tokens` и `reasoning_effort` не передаются;
-- system prompt идёт обычным текстом, история привязана к диалогу Arena;
-- новые диалоги жёстко лимитируются (`Retry-After` до десятков минут);
-- мосты ломаются при изменениях Cloudflare, авторизации и внутреннего API; аккаунт может быть заблокирован.
-
-Поэтому upstream выбрал `not planned`: код, который автоматически обходит защиты и нарушает ToS, в upstream не добавляется. В этом форке реализации — осознанный experimental opt-in с принятием риска.
+На 2026-12-03 существуют [CloudWaddie/LMArenaBridge](https://github.com/CloudWaddie/LMArenaBridge), [deanxv/lmarena2api](https://github.com/deanxv/lmarena2api) и [dongjuthedeveloper/LMArena-Api](https://github.com/dongjuthedeveloper/LMArena-Api) — OpenAI/Anthropic-совместимые фасады над evaluation API Arena: вход в реальный аккаунт, cookies `arena-auth-prod-v1.0`/`.1` (иногда `__cf_bm`, `_vcrr_*`), Playwright/Camoufox для Cloudflare Turnstile/reCAPTCHA и вызов внутреннего API. Ограничения: нет нативных `tools`/стриминга tool-calls, `max_tokens` и `reasoning_effort` не передаются; system prompt обычным текстом, история привязана к диалогу; новые диалоги жёстко лимитируются (`Retry-After` до десятков минут); мосты ломаются при изменениях Cloudflare/API, аккаунт могут заблокировать. Поэтому upstream выбрал `not planned`: код, обходящий защиты и нарушающий ToS, не добавляется; в этом форке — осознанный experimental opt-in с принятием риска.
 
 #### 7. Реализованный вариант «как Qwen»
 
-Код — [`src/freeproxy/native/arena.py`](../src/freeproxy/native/arena.py), тесты — [`tests/test_native_arena.py`](../tests/test_native_arena.py) и [`tests/test_arena_cookies.py`](../tests/test_arena_cookies.py). Playwright держит страницу `arena.ai`, запросы идут через `page.evaluate`. Отличия от Qwen:
+Код — [`src/freeproxy/native/arena.py`](../src/freeproxy/native/arena.py), тесты — [`tests/test_native_arena.py`](../tests/test_native_arena.py) и [`tests/test_arena_cookies.py`](../tests/test_arena_cookies.py). Playwright держит страницу `arena.ai`, запросы идут через `page.evaluate`; отличия от Qwen:
 
 - авторизация **только на cookies**: `arena-auth-prod-v1.0` и `arena-auth-prod-v1.1` (допускается точное имя `arena-auth-prod-v1`); токена в `localStorage` нет;
 - reCAPTCHA-токен `chat_submit` через `grecaptcha.enterprise.execute` запрашивается на каждый вызов и может быть пустым, если `grecaptcha` не загрузился;
-- каждый запрос создаёт новый диалог через `POST /nextjs-api/stream/create-evaluation`; продолжение не используется;
-- payload: UUIDv7 сессии и сообщений, `modelAId` из `/nextjs-api/model-catalog`, текст сообщения, `modality: "chat"`;
-- ответ — Vercel AI SDK (`a0:"текст"`, `ag:"рассуждение"` и служебные чанки), адаптер переупаковывает его в OpenAI JSON/SSE;
-- новые диалоги лимитируются агрессивнее обычных сообщений; в headless Cloudflare может отдавать `Just a moment...`, а `grecaptcha` — `undefined`; для challenge нужен видимый браузер.
+- каждый запрос создаёт новый диалог через `POST /nextjs-api/stream/create-evaluation`, продолжение не используется; payload — UUIDv7 сессии и сообщений, `modelAId` из `/nextjs-api/model-catalog`, текст сообщения, `modality: "chat"`;
+- ответ — Vercel AI SDK (`a0:"текст"`, `ag:"рассуждение"` и служебные чанки), адаптер переупаковывает его в OpenAI JSON/SSE; новые диалоги лимитируются агрессивнее обычных сообщений;
+- в headless Cloudflare может отдавать `Just a moment...`, а `grecaptcha` — `undefined`; для challenge нужен видимый браузер.
 
-Нужен отдельный адаптер с cookie-авторизацией, reCAPTCHA-токеном, парсером Arena и управлением сессиями. Реализация работает, но остаётся экспериментальной, не поддерживает tools и нарушает ToS.
+Реализация работает, но остаётся экспериментальной, не поддерживает tools и нарушает ToS.
 
 ### Реализация в этом форке
 
 #### Что именно реализовано
 
-- **Транспорт.**
-  [`src/freeproxy/native/arena.py`](../src/freeproxy/native/arena.py)
-  запускает Playwright (Chrome/Chromium), держит страницу `arena.ai` и
-  выполняет `fetch` через `page.evaluate`.
+- **Транспорт.** [`src/freeproxy/native/arena.py`](../src/freeproxy/native/arena.py)
+  запускает Playwright (Chrome/Chromium), держит страницу `arena.ai` и выполняет
+  `fetch` через `page.evaluate`.
 - **Авторизация.** Cookies `arena-auth-prod-v1.*` из `secrets/tokens.json`;
   `has_arena_cookies` требует точное имя `arena-auth-prod-v1` или минимум два
   числовых чанка (`*.0`, `*.1`, ...).
-- **reCAPTCHA.** Токен `chat_submit` через `grecaptcha.enterprise.execute`; при
-  неудаче — пустой токен, upstream может ответить `401`/`403`.
-- **Стриминг.** Поток Vercel AI SDK; парсер собирает content, reasoning и
-  finish reason; фасад отдаёт OpenAI JSON или SSE с `[DONE]`.
+- **reCAPTCHA.** Токен `chat_submit` через `grecaptcha.enterprise.execute`; при неудаче — пустой токен, upstream может ответить `401`/`403`.
+- **Стриминг.** Поток Vercel AI SDK; парсер собирает content, reasoning и finish reason; фасад отдаёт OpenAI JSON или SSE с `[DONE]`.
 - **Модели.** `GET /nextjs-api/model-catalog` кэшируется на 300 с, неудачный
   запрос — на 10 с. Пока каталог недоступен, `/v1/models` отдаёт статический
   список из 25 моделей, чат с публичным именем получает `503
@@ -187,8 +158,7 @@ AI-сервисам с неясной конфиденциальностью; о
   Alias `arena-ai`: `arena/gemini-3.8-flash-high` → `qwen/qwen3.7-max` →
   `deepseek/deepseek-chat` (fallback до первого байта). Arena последняя в
   `auto`, `fast`, `coding`; в `reasoning` и `vision` её нет.
-- **Лимиты.** `max_rpm: 2`, `max_concurrency: 1`, `max_requests_per_day: 100`,
-  `max_retries: 0`, `timeout_seconds: 600`, `queue_timeout_seconds: 120`.
+- **Лимиты.** `max_rpm: 2`, `max_concurrency: 1`, `max_requests_per_day: 100`, `max_retries: 0`, `timeout_seconds: 600`, `queue_timeout_seconds: 120`.
 
 #### Ограничения
 
@@ -218,20 +188,10 @@ AI-сервисам с неясной конфиденциальностью; о
 
 #### Тесты и проверки
 
-- [`tests/test_native_arena.py`](../tests/test_native_arena.py) — парсер
-  Vercel-потока, OpenAI-чанки, ошибки, каталог, payload, non-stream, stream,
-  `503` без cookies, `404` для неизвестной модели, `/v1/models`. Используются
-  `httpx.MockTransport`, `httpx.ASGITransport` и fake transport; сети нет.
-- [`tests/test_arena_cookies.py`](../tests/test_arena_cookies.py) — detection
-  cookies, точное имя и числовые чанки, статус checker'а, stale token без
-  cookies.
-- [`tests/test_units.py`](../tests/test_units.py) — alias `arena-ai`, порядок
-  fallback, отсутствие Arena в `reasoning`/`vision`.
-- [`tests/test_doctor.py`](../tests/test_doctor.py) — платформа и браузерные
-  зависимости.
-- Полный suite: `uv run python -m pytest -q`. Ручная проверка: non-stream
-  `HTTP 200`, `content="pong"`; stream `HTTP 200` с OpenAI chunks и `[DONE]` на
-  `arena/gemini-3.8-flash-high`.
+- [`tests/test_native_arena.py`](../tests/test_native_arena.py) — парсер Vercel-потока, OpenAI-чанки, ошибки, каталог, payload, non-stream, stream, `503` без cookies, `404` для неизвестной модели, `/v1/models`; `httpx.MockTransport`, `httpx.ASGITransport` и fake transport, сети нет.
+- [`tests/test_arena_cookies.py`](../tests/test_arena_cookies.py) — detection cookies, точное имя и числовые чанки, статус checker'а, stale token без cookies.
+- [`tests/test_units.py`](../tests/test_units.py) — alias `arena-ai`, порядок fallback, отсутствие Arena в `reasoning`/`vision`; [`tests/test_doctor.py`](../tests/test_doctor.py) — платформа и браузерные зависимости.
+- Полный suite: `uv run python -m pytest -q`. Ручная проверка: non-stream `HTTP 200`, `content="pong"`; stream `HTTP 200` с OpenAI chunks и `[DONE]` на `arena/gemini-3.8-flash-high`.
 
 #### Соответствие acceptance criteria issue #14
 
@@ -246,16 +206,17 @@ AI-сервисам с неясной конфиденциальностью; о
 ### Решение
 
 **`implemented (experimental, opt-in)` в этом форке. Upstream остаётся `not planned`.**
+Issue #14 закрыт PR #50 с research-документом и решением `not planned` для upstream.
+Экспериментальная реализация добавлена поверх и не меняет upstream-политику.
 
-Issue #14 закрыт PR #50 с research-документом и решением `not planned` для upstream. Экспериментальная реализация добавлена поверх и не меняет upstream-политику.
-
-Условия эксплуатации:
-
-- не публиковать как production и не полагаться на SLA; не выставлять шлюз в интернет и не подключать к публичному сервису; поставлять `enabled: false`, включение — локальный opt-in через `config/providers.local.json`;
-- не использовать для commercial/resale, зеркалирования и передачи Output третьим лицам; не отправлять секреты, PII и конфиденциальные данные;
-- ответственность за ToS и риск для аккаунта несёт пользователь; реализация **не является ToS-compliant**; при изменении ToS, Cloudflare или внутреннего API провайдер выключить и пересмотреть решение.
-
-Меры снижения риска — [Рекомендации](#рекомендации).
+Условия эксплуатации: не публиковать как production и не полагаться на SLA; не
+выставлять шлюз в интернет и не подключать к публичному сервису; поставлять
+`enabled: false`, включение — локальный opt-in через `config/providers.local.json`.
+Не использовать для commercial/resale, зеркалирования и передачи Output третьим
+лицам; не отправлять секреты, PII и конфиденциальные данные. Ответственность за
+ToS и риск для аккаунта несёт пользователь; реализация **не является
+ToS-compliant**; при изменении ToS, Cloudflare или внутреннего API провайдер
+выключить и пересмотреть решение. Меры снижения риска — [Рекомендации](#рекомендации).
 
 #### Альтернатива без кода Arena в репозитории
 

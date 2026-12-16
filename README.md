@@ -17,9 +17,7 @@
   <a href="#документация">Документация</a> · <a href="#ограничения-и-безопасность">Безопасность</a>
 </p>
 
-**FreeProxyAPI** — локальный OpenAI-совместимый шлюз к веб-чатам GLM, Qwen,
-DeepSeek и официальным API GigaChat/YandexGPT (плюс Arena), без bridge-портов и
-Node.js/Go. Qwen требует Chrome/Chromium; GLM работает fail-closed (captcha вручную).
+**FreeProxyAPI** — локальный OpenAI-совместимый шлюз к веб-чатам GLM, Qwen, DeepSeek и официальным API GigaChat/YandexGPT (плюс Arena), без bridge-портов и Node.js/Go. Qwen требует Chrome/Chromium; GLM работает fail-closed (captcha вручную). Термины — [глоссарий](docs/getting-started.md#глоссарий).
 
 ## Быстрый старт
 
@@ -50,22 +48,15 @@ uv run freeproxy-up
 uv run freeproxy-opencode
 ```
 
-`freeproxy-auth login` открывает Chrome: войдите, отправьте тестовое сообщение и
-нажмите Enter. `freeproxy-up` создаёт `.env` с ключами (не печатает значения,
-права `0600`) и поднимает шлюз в фоне (`uv run freeproxy-down` остановит). Мастер:
-`uv run freeproxy-init`; Windows — [docs/getting-started.md](docs/getting-started.md).
+`freeproxy-auth login` открывает Chrome: войдите, отправьте тестовое сообщение и нажмите Enter. `freeproxy-up` создаёт `.env` с ключами (не печатает значения, права `0600`) и поднимает шлюз в фоне (`uv run freeproxy-down` остановит). Мастер: `uv run freeproxy-init`; Windows — [docs/getting-started.md](docs/getting-started.md).
 
 ## Установка
 
-Python 3.12+, [uv](https://docs.astral.sh/uv/) и Chrome/Chromium для Qwen. Portable и
-Docker — [docs/portable.md](docs/portable.md), [docker-compose.yml](docker-compose.yml);
-справочник — [docs/installation.md](docs/installation.md).
+Python 3.12+, [uv](https://docs.astral.sh/uv/) и Chrome/Chromium для Qwen. Portable и Docker — [docs/portable.md](docs/portable.md), [docker-compose.yml](docker-compose.yml); справочник — [docs/installation.md](docs/installation.md).
 
 ## Возможности
 
-- OpenAI-compatible `/v1/chat/completions` и `/v1/responses` (JSON/SSE, `tools`, `reasoning_content`, `usage`); провайдеры `glm/`, `qwen/`, `deepseek/`, `giga/`, `yandex/`, `arena/` и алиасы `auto`/`fast`/`coding`/`reasoning`/`vision`/`arena-ai` с fallback ([docs/providers.md](docs/providers.md)).
-- Ключи `Bearer`/`X-API-Key`, лимиты RPM/сутки/concurrency, очередь, circuit breaker, `Retry-After` ([docs/rate-limiting.md](docs/rate-limiting.md)); авторизация и HITL ([docs/auth.md](docs/auth.md), [docs/verification.md](docs/verification.md)).
-- `/ui` ([docs/ui.md](docs/ui.md)), egress-прокси ([docs/egress-proxy.md](docs/egress-proxy.md)), конфиги OpenCode включая `examples/opencode-multi-agent.jsonc` ([docs/opencode.md](docs/opencode.md)) и `freeproxy-setup` для других агентов.
+- OpenAI-compatible `/v1/chat/completions` и `/v1/responses` (JSON/SSE, `tools`, `reasoning_content`, `usage`); провайдеры `glm/`, `qwen/`, `deepseek/`, `giga/`, `yandex/`, `arena/` и алиасы `auto`/`fast`/`coding`/`reasoning`/`vision`/`arena-ai` с fallback ([docs/providers.md](docs/providers.md)); ключи `Bearer`/`X-API-Key`, лимиты RPM/сутки/concurrency, очередь, circuit breaker, `Retry-After` ([docs/rate-limiting.md](docs/rate-limiting.md)); авторизация и HITL ([docs/auth.md](docs/auth.md), [docs/verification.md](docs/verification.md)); `/ui` ([docs/ui.md](docs/ui.md)), egress-прокси ([docs/egress-proxy.md](docs/egress-proxy.md)), конфиги OpenCode включая `examples/opencode-multi-agent.jsonc` ([docs/opencode.md](docs/opencode.md)) и `freeproxy-setup` для других агентов.
 
 ## Использование
 
@@ -79,17 +70,6 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 OpenCode: `uv run freeproxy-opencode` (быстрый старт) или вручную — `cp examples/opencode.jsonc .`, `export FREEPROXY_API_KEY="<ваш-ключ>"`, `opencode`. Затем `/models` → `FreeProxyAPI` → `auto`/`coding`; мульти-агентный пример: `examples/opencode-multi-agent.jsonc`. Другие агенты: `uv run freeproxy-setup --agent <name>` ([docs/agents.md](docs/agents.md), [docs/agents/opencode.md](docs/agents/opencode.md)).
-
-### Проверка
-
-```bash
-uv run freeproxy-init --check
-curl http://127.0.0.1:8080/health
-uv run python scripts/smoke.py --api-key <ваш-ключ>
-```
-
-Swagger: `http://127.0.0.1:8080/docs` · UI: `http://127.0.0.1:8080/ui` (admin key
-или `--local-ui`; [docs/ui.md](docs/ui.md)).
 
 ## Модели и алиасы
 
@@ -113,9 +93,10 @@ uv run freeproxy-init --check
 uv run freeproxy-doctor
 uv run freeproxy-status
 uv run freeproxy-check
+uv run python scripts/smoke.py --api-key <ваш-ключ>
 ```
 
-`uv run freeproxy-ca install|check|remove` управляет CA GigaChat; `freeproxy-down`/`freeproxy-logs` — остановка и логи. Подробно: [docs/troubleshooting.md](docs/troubleshooting.md), [docs/troubleshooting/diagnostics.md](docs/troubleshooting/diagnostics.md).
+Swagger — `http://127.0.0.1:8080/docs`, UI — `http://127.0.0.1:8080/ui` (admin key или `--local-ui`; [docs/ui.md](docs/ui.md)). `uv run freeproxy-ca install|check|remove` управляет CA GigaChat; `freeproxy-down`/`freeproxy-logs` — остановка и логи. Подробно: [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Ограничения и безопасность
 
@@ -126,24 +107,14 @@ uv run freeproxy-check
 ## Документация
 
 | | | | |
-|---|---|---|---|
+|---|---|---|
 | [С нуля](docs/getting-started.md) | [Установка](docs/installation.md) | [Конфигурация](docs/configuration.md) | [API](docs/api.md) |
 | [Авторизация](docs/auth.md) | [Верификация](docs/verification.md) | [Провайдеры](docs/providers.md) | [UI](docs/ui.md) |
 | [Sticky chat](docs/providers/sticky-chat.md) | [YandexGPT](docs/providers/yandexgpt.md) | [Arena](docs/providers/arena-experimental.md) | [GigaChat](docs/gigachat.md) |
 | [Лимиты](docs/rate-limiting.md) | [Архитектура](docs/architecture.md) | [Egress-прокси](docs/egress-proxy.md) | [Portable](docs/portable.md) |
-| [Диагностика](docs/troubleshooting.md) | [Агенты](docs/agents.md) | [OpenCode](docs/opencode.md) | [Глоссарий](docs/glossary.md) |
+| [Диагностика](docs/troubleshooting.md) | [Агенты](docs/agents.md) | [OpenCode](docs/opencode.md) | [Глоссарий](docs/getting-started.md#глоссарий) |
 | [Release](CONTRIBUTING.md#releases) | [CHANGELOG](CHANGELOG.md) | [Contributing](CONTRIBUTING.md) | [Security](SECURITY.md) |
 
 ## Разработка
 
-```bash
-uv sync
-uv run ruff check .
-uv run pytest -q
-```
-
-[CONTRIBUTING.md](CONTRIBUTING.md) — правила и проверки PR; об уязвимостях — приватно по [SECURITY.md](SECURITY.md).
-
-## Лицензия
-
-MIT. Сторонние проекты и ECC-материалы сохраняют свои лицензии: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [.opencode/ECC-LICENSE](.opencode/ECC-LICENSE).
+`uv sync`; `uv run ruff check .`; `uv run pytest -q`. [CONTRIBUTING.md](CONTRIBUTING.md) — правила и проверки PR; об уязвимостях — приватно по [SECURITY.md](SECURITY.md). Лицензия — MIT: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [.opencode/ECC-LICENSE](.opencode/ECC-LICENSE).

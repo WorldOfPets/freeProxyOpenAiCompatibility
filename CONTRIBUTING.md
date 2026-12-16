@@ -33,22 +33,21 @@ CI runs the same commands.
 
 ## Type checking
 
-`mypy` runs over `src/freeproxy` in a Linux-only `Type check` CI job. Known
-errors are frozen in `mypy-baseline.txt`; `mypy-baseline` is a ratchet. Run:
+`mypy` runs over `src/freeproxy` in a Linux-only `Type check` CI job. Known errors are frozen in `mypy-baseline.txt`; `mypy-baseline` is a ratchet. Run:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output \
   | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
 ```
 
-`filter` hides recorded errors and fails when new ones appear (`new:` above zero). Do not add new type errors; keep full type hints. When you fix an error, resync the baseline in the same PR:
+`filter` hides recorded errors and fails when new ones appear (`new:` above zero) or resolved entries remain (`fixed:` above zero); exit code is new plus fixed entries, capped at 100. Do not add new type errors; keep full type hints. When you fix an error, resync the baseline in the same PR:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output > /tmp/mypy.out || true
 uv run mypy-baseline sync --baseline-path mypy-baseline.txt < /tmp/mypy.out
 ```
 
-`sync` rewrites the whole baseline from current output; run it only on normal type errors (not a fatal startup failure) and review the diff: it should only remove fixed errors. `filter` also fails while resolved entries remain (`fixed:` above zero); exit code is new plus fixed entries, capped at 100. A fatal mypy crash (exit > 1) is reported separately by CI. The default format strips line numbers (`file.py:0`), so moving code does not force a resync; do not pass `--preserve-position`. After a `mypy`/plugin upgrade, resync the baseline in that dependency PR and note the new counts.
+`sync` rewrites the whole baseline from current output; run it only on normal type errors (not a fatal startup failure) and review the diff (it should only remove fixed errors). A fatal mypy crash (exit > 1) is reported separately by CI. The default format strips line numbers (`file.py:0`), so moving code does not force a resync; do not pass `--preserve-position`. After a `mypy`/plugin upgrade, resync the baseline in that dependency PR and note the new counts.
 
 ## Ground rules
 
@@ -120,7 +119,7 @@ FreeProxyAPI grew from three proxy servers for web chats; their protocols were p
 | Qwen Chat | [y13sint/FreeQwenApi](https://github.com/y13sint/FreeQwenApi) | not specified |
 | GLM / Z.AI | [izaart95-jpg/GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) | MIT |
 
-You no longer need to run them alongside FreeProxyAPI: all providers work in one process. The GLM HTTP signature/SSE path was ported from [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) (MIT). Its legacy captcha/device-token code is not bundled: FreeProxyAPI does not solve captcha or mint `captcha_verify_param`, and native GLM fails closed. The MIT license text and copyright are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+All providers work in one process; you no longer need to run the originals alongside FreeProxyAPI. The GLM HTTP signature/SSE path was ported from [GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) (MIT); its legacy captcha/device-token code is not bundled: FreeProxyAPI does not solve captcha or mint `captcha_verify_param`, and native GLM fails closed. The MIT license text and copyright are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## GitHub Wiki
 
@@ -177,15 +176,11 @@ providers.
 
 ### Versioning
 
-SemVer `MAJOR.MINOR.PATCH`:
-
-- `MAJOR` — an incompatible change to the public API or behavior;
-- `MINOR` — a new feature or provider without breaking changes;
-- `PATCH` — fixes, documentation and internal changes.
-
-Before `1.0.0`, breaking changes are allowed in `MINOR`, but they must be
-explicitly described in the CHANGELOG. Release tags use `vX.Y.Z` (for example,
-`v0.1.0`).
+SemVer `MAJOR.MINOR.PATCH`: `MAJOR` — incompatible change to the public API or
+behavior; `MINOR` — new feature or provider without breaking changes; `PATCH` —
+fixes, documentation and internal changes. Before `1.0.0`, breaking changes are
+allowed in `MINOR`, but must be explicitly described in the CHANGELOG. Release
+tags use `vX.Y.Z` (for example `v0.1.0`).
 
 ### CHANGELOG
 
@@ -197,35 +192,15 @@ omitted.
 ### Release checklist
 
 1. Make sure `master` is green in CI.
-2. Update the version in the four places listed under "Version source"; after
-   changing `pyproject.toml`, run `uv lock` and commit `uv.lock`.
-3. Move `[Unreleased]` entries to `[X.Y.Z] - YYYY-MM-DD` and add version
-   comparison links (for the first release — right after publishing the tag).
-4. Go through the [agent matrix checklist](docs/agents.md#чек-лист-перед-релизом):
-   CLI versions, `auto`/`manual`/`incompatible` modes, owner and verification
-   date.
-5. Check that documentation examples do not pin an old version (`/health`,
-   OpenAPI, installation).
-6. Run `uv lock --check`, `uv run ruff check .`,
-   `uv run ruff format --check .`, `uv run python scripts/check_docs_links.py`
-   and `uv run pytest -q`.
-7. Commit `release: vX.Y.Z` together with `uv.lock`, tag it `vX.Y.Z` and push
-   the tag.
-8. Wait for `.github/workflows/release.yml`: it builds the core/browser archives,
-   smoke-tests core, generates `SHA256SUMS` and the CycloneDX SBOM and publishes
-   the GitHub Release.
-9. Verify the release assets and `SHA256SUMS`; after publishing, open a new
-   `[Unreleased]` section for the next cycle.
+2. Update the version in the four places listed under "Version source"; after changing `pyproject.toml`, run `uv lock` and commit `uv.lock`.
+3. Move `[Unreleased]` entries to `[X.Y.Z] - YYYY-MM-DD` and add version comparison links (for the first release — right after publishing the tag).
+4. Go through the [agent matrix checklist](docs/agents.md#чек-лист-перед-релизом): CLI versions, `auto`/`manual`/`incompatible` modes, owner and verification date.
+5. Check that documentation examples do not pin an old version (`/health`, OpenAPI, installation).
+6. Run `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run python scripts/check_docs_links.py` and `uv run pytest -q`.
+7. Commit `release: vX.Y.Z` together with `uv.lock`, tag it `vX.Y.Z` and push the tag.
+8. Wait for `.github/workflows/release.yml`: it builds the core/browser archives, smoke-tests core, generates `SHA256SUMS` and the CycloneDX SBOM and publishes the GitHub Release.
+9. Verify the release assets and `SHA256SUMS`; after publishing, open a new `[Unreleased]` section for the next cycle.
 
 ### Portable snapshot
 
-The portable snapshot consists of the core/browser archives, `SHA256SUMS` and
-the SBOM attached to the GitHub Release. It is built only from a release tag
-(`vX.Y.Z`) by the `release.yml` workflow; archives from regular CI are smoke
-artifacts, not a release snapshot.
-
-The snapshot must be rebuilt for a new tag when changes affect code,
-dependencies, bundled assets, version or packaging. Docs-only changes that are
-not included in the archive do not require a new snapshot. Do not overwrite
-assets of an existing release: to ship a fix, create a new `PATCH` tag with an
-updated CHANGELOG and version.
+The portable snapshot is the core/browser archives, `SHA256SUMS` and SBOM attached to the GitHub Release; only a release tag (`vX.Y.Z`) builds it via `release.yml` (archives from regular CI are smoke artifacts). Rebuild the snapshot for a new tag when changes affect code, dependencies, bundled assets, version or packaging; docs-only changes not included in the archive do not require one. Do not overwrite assets of an existing release: to ship a fix, create a new `PATCH` tag with an updated CHANGELOG and version.

@@ -11,28 +11,21 @@ uv run freeproxy-setup --agent opencode --dry-run
 uv run freeproxy-setup --agent opencode
 ```
 
-Существующий файл не трогается без `--force`; `--force` делает backup и заменяет файл целиком с комментариями. Другой путь — `--path`.
-Минимальный конфиг (CLI также добавляет `fast`, `coding`, `reasoning`, `vision`, `arena-ai` и их `capabilities`; полный блок — `--print`):
+Существующий файл не трогается без `--force`; `--force` делает backup и заменяет файл целиком с комментариями. Другой путь — `--path`. Минимальный конфиг (CLI также добавляет `fast`, `coding`, `reasoning`, `vision`, `arena-ai` и их `capabilities`; полный блок — `--print`):
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "freeproxy/auto",
-  "providers": {
-    "freeproxy": {
-      "name": "FreeProxyAPI",
-      "env": ["FREEPROXY_API_KEY"],
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "http://127.0.0.1:8080/v1", "headerTimeout": 660000, "chunkTimeout": 660000 },
-      "compatibility": { "maxTokensField": "max_tokens", "streamUsage": false },
-      "models": { "auto": {
-        "name": "Auto (GLM → Qwen → DeepSeek → Arena)", "modelID": "auto",
-        "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
-        "limit": { "context": 128000, "output": 8192 }
-      } }
-    }
-  }
-}
+  "providers": { "freeproxy": {
+    "name": "FreeProxyAPI", "env": ["FREEPROXY_API_KEY"],
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": { "baseURL": "http://127.0.0.1:8080/v1", "headerTimeout": 660000, "chunkTimeout": 660000 },
+    "compatibility": { "maxTokensField": "max_tokens", "streamUsage": false },
+    "models": { "auto": { "name": "Auto (GLM → Qwen → DeepSeek → Arena)", "modelID": "auto",
+      "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
+      "limit": { "context": 128000, "output": 8192 } } }
+  } } }
 ```
 
 Поля, которые CLI добавляет к моделям:
@@ -50,10 +43,8 @@ uv run freeproxy-setup --agent opencode
 Готовый пример — `examples/opencode-multi-agent.jsonc`; скопируйте его в корень проекта как `opencode.jsonc`. Primary `build` работает на `freeproxy/auto`, а `explore`, `review`, `docs` получают свои модели через `agents`.
 
 - `model` у субагента обязателен, иначе наследуется модель родителя.
-- `review` и `docs` не вызывают субагентов, иначе через `general` можно обойти запрет `edit`/`shell`; `docs` редактирует только `docs/**`.
-- `docs` использует `glm-flash` напрямую и не переезжает на Qwen при недоступности GLM.
-- Поле верхнего уровня `model` задаёт модель для новой сессии; в существующей переключитесь через `/models`.
-- Плагина выбора провайдера по агенту/задаче в примере нет (issue #6).
+- `review` и `docs` не вызывают субагентов, иначе через `general` можно обойти запрет `edit`/`shell`; `docs` редактирует только `docs/**`, использует `glm-flash` напрямую и не переезжает на Qwen при недоступности GLM.
+- Поле верхнего уровня `model` задаёт модель для новой сессии; в существующей переключитесь через `/models`. Плагина выбора провайдера по агенту/задаче в примере нет (issue #6).
 
 ## Проверка OpenCode
 

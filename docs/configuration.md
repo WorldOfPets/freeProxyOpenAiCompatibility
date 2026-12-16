@@ -1,12 +1,11 @@
 # Конфигурация
 
-Секции — переменные из `.env` и окружения процесса (префикс `FP_*`, кроме `GIGA_*`/`YANDEX_*`). Порядок источников — [ниже](#порядок-приоритета).
+Переменные `.env` и окружения процесса (префикс `FP_*`, кроме `GIGA_*`/`YANDEX_*`). Приоритет источников — [ниже](#порядок-приоритета).
 
 ## Сеть и сервис
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
-| `FP_HOST` | `127.0.0.1` | hostname, IPv4, `*`/`0.0.0.0` или IPv6 (`[::1]`, `::1`); bind нормализует `*` → `0.0.0.0` и `[::1]` → `::1`, в URL скобки остаются; порт для IPv6 только через `FP_PORT`/`--port`; порт, схема, пустое значение или битые скобки — ошибка на старте |
+| `FP_HOST` | `127.0.0.1` | hostname, IPv4, `*`/`0.0.0.0` или IPv6 (`[::1]`, `::1`); bind нормализует `*` → `0.0.0.0` и `[::1]` → `::1` (в URL скобки остаются); порт IPv6 только через `FP_PORT`/`--port`; порт в значении, схема, пусто или битые скобки — ошибка на старте |
 | `FP_PORT` | `8080` | `1..65535`, только цифры (пусто = `8080`); невалидное значение — ошибка с именем `FP_PORT`; fail-closed для `freeproxy-up`/`freeproxy-init` (см. ниже) |
 | `FP_SERVER_LIMIT_CONCURRENCY` | `128` | лимит соединений uvicorn |
 | `FP_ENVIRONMENT` | `local` | метка окружения в `/health`, `/admin/status` и UI |
@@ -14,7 +13,6 @@
 | `FP_VERSION` | `0.1.0` | версия в `/health`, `/admin/status` и UI |
 
 ## Доступ клиентов и админка
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
@@ -25,7 +23,6 @@
 | `FP_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | CSV IP/CIDR доверенных proxy для `FP_TRUST_PROXY_HEADERS`; пусто — никому; невалидное значение — ошибка на старте; удалённый proxy нужно указать явно |
 
 ## Лимиты и очередь
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`, см. [rate-limiting.md](rate-limiting.md) |
@@ -38,7 +35,6 @@
 | `FP_GLOBAL_QUEUE_TIMEOUT_SECONDS` | `10` | сколько ждать общий слот |
 
 ## Тело запроса, ответ и генерация
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса `/v1` |
@@ -51,7 +47,6 @@
 | `FP_DEFAULT_ALIAS` | `auto` | алиас, если клиент не указал модель; должен быть в `aliases` файла `config/providers.json`, иначе ошибка на старте |
 
 ## Провайдеры, discovery и таймауты
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_PROVIDERS_FILE` | `config/providers.json` | реестр провайдеров |
@@ -62,7 +57,6 @@
 | `FP_DEMO_ONLY` | `false` | отключает не-демо провайдеров; требует включённого демо (демо-лаунчеры ставят `1`) |
 
 ## Egress-прокси
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_PROXY_URLS` | пусто | CSV HTTP(S)/SOCKS5-прокси; credentials в URL не логируются |
@@ -79,7 +73,6 @@
 Режимы, SOCKS5, регионы и health — [egress-proxy.md](egress-proxy.md).
 
 ## Авторизация и профили браузера
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
@@ -90,7 +83,6 @@
 | `FP_AUTH_PASSPHRASE` | пусто | фраза для `freeproxy-auth profile export/import` (окружение/`.env`; иначе скрытый ввод); `clear --provider all` удаляет её из `.env`; не держите рядом с архивом |
 
 ## Sticky chat
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_CHAT_SESSIONS_FILE` | рядом с token store | JSON sticky-chat (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); `~` раскрывается; атомарная запись `0600` под cross-process lock; файл создаётся после первого commit; >8 MiB игнорируется; process-local — один worker; flush на shutdown; пусто — путь по умолчанию; не может совпадать с token store, `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json`, `FP_GLM_TOKENS_DB` (регистронезависимо) |
@@ -98,14 +90,12 @@
 | `FP_CHAT_SESSION_MAX_ENTRIES` | `256` | максимум записей; старые вытесняются без активных lease; upstream-чаты не удаляются |
 
 ## Браузеры Qwen и Arena
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_QWEN_HEADLESS` | `true` | браузер Qwen без окна |
 | `FP_ARENA_HEADLESS` | `true` | экспериментальный браузер Arena без окна; в `.env.example` — `false` (видимый Chrome для Cloudflare/reCAPTCHA) |
 
 ## HITL-верификация
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_VERIFICATION_MODE` | `hybrid` | `hybrid`, `async` или `off`, см. [verification.md](verification.md) |
@@ -117,9 +107,6 @@
 | `FP_VERIFICATION_FALLBACK_ON_TIMEOUT` | `false` | продолжить alias fallback после hold-timeout |
 
 ## GigaChat
-
-GLM, Qwen и DeepSeek работают в процессе без upstream-ключей. GigaChat и YandexGPT — официальные платные API (креденшелы, квоты и биллинг аккаунта).
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `GIGA_AUTH_KEY` | пусто | authorization key; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается |
@@ -133,10 +120,9 @@ GLM, Qwen и DeepSeek работают в процессе без upstream-кл�
 | `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
 | `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента |
 
-Все `GIGA_*` принимают псевдонимы `FP_GIGA_*` во всех командах, включая `freeproxy-up`, `freeproxy-status` и doctor. Подключение (Sber ID, scope, CA, `.env`, проверка): [gigachat.md](gigachat.md).
+GigaChat — платный API (креденшелы, квоты, биллинг). Все `GIGA_*` принимают псевдонимы `FP_GIGA_*` во всех командах, включая `freeproxy-up`, `freeproxy-status` и doctor; подключение (Sber ID, scope, CA, `.env`, проверка) — [gigachat.md](gigachat.md).
 
 ## YandexGPT
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `YANDEX_API_KEY` | пусто | API-ключ (`Authorization: Api-Key`); альтернатива `login yandex`, env важнее token store |
@@ -146,7 +132,6 @@ GLM, Qwen и DeepSeek работают в процессе без upstream-кл�
 По умолчанию провайдер выключен; включённому нужны `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`; env/config важнее token store. `auto_enable`, `folder_id`, `model_template` и лимиты: [providers/yandexgpt.md](providers/yandexgpt.md).
 
 ## Legacy-пути
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_DEEPSEEK_REPO` | `../FreeDeepseekAPI` | только для `freeproxy-auth export` |
@@ -154,7 +139,6 @@ GLM, Qwen и DeepSeek работают в процессе без upstream-кл�
 | `FP_GLM_REPO` | `../GLM-Free-API` | legacy-путь для admin-статуса и защиты путей vault; GLM export пишет `secrets/upstream.env` и путь не использует |
 
 ## Логи, CORS и остановка
-
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FP_LOG_LEVEL` | `INFO` | уровень логов |
@@ -163,16 +147,12 @@ GLM, Qwen и DeepSeek работают в процессе без upstream-кл�
 | `FP_SHUTDOWN_TIMEOUT_SECONDS` | `15` | ожидание корректного завершения при остановке |
 
 ## `FP_PORT` и fail-closed
-
-- Допустимо целое из десятичных цифр `1..65535`; пусто = `8080`; `+1`, `1_000` отклоняются.
-- `freeproxy-up`/`freeproxy-init` отклоняют `0`, `>65535` и нечисловые значения **до** записи `.env`, бэкапа и запуска.
-- Приоритет: `--port` → порт из `--base-url` → `FP_PORT` процесса → `FP_PORT` из `.env` → `8080`. `--port` и `--base-url` взаимоисключающие.
-- Без порта в `--base-url` эффективный порт — `80` (`http`) или `443` (`https`).
+- Допустимо целое из десятичных цифр `1..65535`; пусто = `8080`; `+1`, `1_000` отклоняются; `freeproxy-up`/`freeproxy-init` отклоняют `0`, `>65535` и нечисловые значения **до** записи `.env`, бэкапа и запуска.
+- Приоритет: `--port` → порт из `--base-url` → `FP_PORT` процесса → `FP_PORT` из `.env` → `8080`; `--port` и `--base-url` взаимоисключающие; без порта в `--base-url` эффективный порт — `80` (`http`) или `443` (`https`).
 - `--force-env` валидирует эффективный порт (включая `--base-url` и env процесса) до генерации ключей; невалидный `FP_PORT` в `.env` перекрывается валидным из env/`--base-url`.
 - `freeproxy-status`, `freeproxy-check` и `freeproxy-down` могут использовать `8080` при невалидном значении (display/probe/best-effort stop), но `.env` остаётся невалидным для запуска.
 
 ## `FP_ADMIN_API_KEY` в новом и существующем `.env`
-
 | Ситуация | Что делает `freeproxy-up` |
 |---|---|
 | `.env` отсутствует | создаёт файл и генерирует клиентский и admin ключи |
@@ -183,18 +163,14 @@ GLM, Qwen и DeepSeek работают в процессе без upstream-кл�
 `--local-ui` — явный режим: очищает `FP_ADMIN_API_KEY` и пишет `FP_LOCAL_UI=1` (UI без ключа только с loopback).
 
 ## Порядок приоритета
-
 1. переменная процесса важнее `.env`;
 2. внутри источника `GIGA_*` важнее `FP_GIGA_*`;
-3. пустое значение в `.env` = «не задано»: далее псевдоним, затем следующий источник;
+3. пустое значение в `.env` = «не задано»: далее псевдоним, затем следующий источник; пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` даёт `120`, ошибка — только нечисловое значение или вне диапазона;
 4. пустое значение в окружении процесса — явное и важнее `.env`: пустые `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET` выключают GigaChat; пустой `GIGA_CA_BUNDLE` = без своего CA; пустые `GIGA_VERIFY_SSL`, `GIGA_TIMEOUT_SECONDS`, `GIGA_MODEL` — ошибка конфигурации с именем переменной.
 
 Для `FP_HOST`/`FP_PORT` CLI важнее env: `freeproxy --host HOST --port PORT` действует только для процесса и не пишет `.env`. `--help`/`--version` завершаются без запуска; `uv run python -m freeproxy --help` = `uv run freeproxy --help`. Подробнее: [installation.md](installation.md).
 
-Пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` даёт `120`; ошибка — только нечисловое значение или вне диапазона.
-
 ## Коды выхода `freeproxy-init --check`
-
 | Код | Когда |
 |---|---|
 | `0` | нет ERROR в preflight и сквозная проверка прошла; пропущенный chat не ошибка |
@@ -205,15 +181,9 @@ GLM, Qwen и DeepSeek работают в процессе без upstream-кл�
 `--check` без `--chat` даёт chat `SKIP`; `/readyz` всё равно проверяется (FAIL → `1`). С `--chat` запрос уходит даже при неготовом `/readyz`. `--help`/`--version` дают `0` без проверок; `InitializerError` мастера → `1`.
 
 ## `freeproxy-up`: `--base-url` и `--port`
-
-`--port` и `--base-url` взаимоисключающие: вместе — ошибка argparse и код `2`.
-
-- `--port` (1..65535) переопределяет `FP_PORT` на запуск; при создании `.env` или `--force-env` пишется в `FP_PORT`.
-- `--base-url` задаёт origin `http(s)://host[:port]` и переопределяет `FP_HOST`/`FP_PORT` для запуска; в существующий `.env` не пишется.
-- Без флагов берутся `FP_HOST`/`FP_PORT` из `.env` и env процесса.
+`--port` и `--base-url` взаимоисключающие: вместе — ошибка argparse и код `2`. `--port` (1..65535) переопределяет `FP_PORT` на запуск и пишется в `FP_PORT` при создании `.env` или `--force-env`; `--base-url` задаёт origin `http(s)://host[:port]`, переопределяет `FP_HOST`/`FP_PORT` на запуск и в существующий `.env` не пишется; без флагов берутся `FP_HOST`/`FP_PORT` из `.env` и env процесса.
 
 ## `config/providers.json`
-
 ```json
 {
   "id": "glm", "base_url": "http://glm.native", "api_key": "",
@@ -225,8 +195,6 @@ GLM, Qwen и DeepSeek работают в процессе без upstream-кл�
 }
 ```
 
-`auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Authorization: Api-Key`) или `none`. `auth_required` (по умолчанию `true`) не даёт стартовать с пустым ключом; у нативных — `false` и `auth_mode: none`. `"native": "glm" | "qwen" | "deepseek" | "giga" | "arena"` включает встроенный провайдер; `base_url` — синтетический хост для `StreamingASGITransport`. `timeout_seconds` — read-таймаут; `health_url` нативным не нужен (health проверяет token store, для `giga` — `GIGA_*`). Алиасы — в `aliases` в конце файла.
-
-Ключи можно задавать как `${ENV_VAR}` или `${ENV_VAR:-default}`; отсутствие переменной без default — понятная ошибка на старте.
+`auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Authorization: Api-Key`) или `none`. `auth_required` (по умолчанию `true`) не даёт стартовать с пустым ключом; у нативных — `false` и `auth_mode: none`. `"native": "glm" | "qwen" | "deepseek" | "giga" | "arena"` включает встроенный провайдер; `base_url` — синтетический хост для `StreamingASGITransport`. `timeout_seconds` — read-таймаут; `health_url` нативным не нужен (health проверяет token store, для `giga` — `GIGA_*`). Алиасы — в `aliases` в конце файла. Ключи можно задавать как `${ENV_VAR}` или `${ENV_VAR:-default}`; отсутствие переменной без default — понятная ошибка на старте.
 
 Заголовки `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`, `x-freeproxy-request-id`, `x-freeproxy-chat-reused` зарезервированы; в `extra_headers` их быть не должно — иначе старт с ошибкой `header '...' is reserved`.

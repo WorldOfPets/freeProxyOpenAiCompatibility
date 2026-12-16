@@ -95,6 +95,8 @@ verification_required` (`code=auth_required`,
 `freeproxy-up` проверяет непустой `GIGA_CA_BUNDLE`/`FP_GIGA_CA_BUNDLE` из
 процесса до установки и записи CA-пути: невалидный PEM — ошибка и выход
 (включая `--dry-run`); валидный — как есть; пустой — «своего CA bundle нет».
+При наличии `GIGA_*` и отсутствующем/незагружаемом bundle `freeproxy-up`
+ставит CA автоматически (при `GIGA_VERIFY_SSL=false` пропускается).
 
 ## 4. Запуск и проверка
 
@@ -165,34 +167,47 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   `max_concurrency` можно поднять вручную.
 - `max_rpm: 30`, `max_requests_per_day: 400` — клиентские предохранители;
   фактические квоты определяет тариф.
-- OAuth-токен живёт ~30 минут (`expires_at` в мс epoch, fallback — 1800 с);
-  адаптер обновляет его за **60 секунд** до истечения и один раз
-  принудительно после `401` от chat; параллельные запросы делят один токен,
-  обновление сериализовано.
+- OAuth-токен живёт ~30 минут; адаптер обновляет его за 60 секунд до истечения
+  и один раз после `401` (детали — [GigaChat: адаптер](#gigachat-адаптер)).
 
 ## 7. Tools
 
 OpenAI-совместимый endpoint GigaChat **не** понимает `tools` (возвращает
-XML-текст с `finish_reason="stop"`). Legacy `functions`/`function_call`
-работают, адаптер переводит их в обе стороны; запросы без tool-полей идут
-байт-в-байт.
+XML-текст с `finish_reason="stop"`); legacy `functions`/`function_call`
+работают, адаптер переводит обе стороны. Трансляция, ограничения и ошибки:
+[GigaChat: адаптер](#gigachat-адаптер).
 
-- Запрос: `tools` → `functions` (`name`, `description`, `parameters`);
-  `tool_choice` → `function_call` (`"auto"`/`"none"` как есть,
-  `{"type":"function","function":{"name":X}}` → `{"name":X}`); assistant
-  `tool_calls` → `function_call` (`arguments` из JSON-строки в объект,
-  `tool_call_id` ищет имя); `role:"tool"` → `role:"function"`, `content`
-  всегда валидный JSON (`null` → `""`, текст в JSON-строку).
-- Ответ: `message.function_call` → `message.tool_calls` (`id`,
-  `type:"function"`, `name`, `arguments` JSON-строкой) и
-  `finish_reason:"tool_calls"`; в SSE `delta.function_call` →
-  `delta.tool_calls` (`index: 0`). Без `name` в JSON-ответе —
-  `502 upstream_error`, в открытом потоке чанк остаётся legacy с warning.
-- Ограничения: один вызов на assistant-сообщение; `tool_choice: "required"`
-  приближается через `{"name":X}` или `"auto"`; `function_call` приходит
-  одним чанком; `functions_state_id` не пробрасывается.
+## GigaChat: адаптер
 
-Полная трансляция: [providers/gigachat-adapter.md](providers/gigachat-adapter.md).
+`src/freeproxy/native/giga.py` — единственный провайдер с официальным OpenAI-совместимым API: валидный OpenAI JSON/SSE пересылается без изменений; адаптер валидирует `2xx` (non-SSE, HTML/пустое тело, inline-конверты ошибок) и маппит в ошибки. Браузер не нужен: креды в окружении.
+
+**OAuth.**
+
+- `POST https://ngw.devices.sberbank.ru:9443/api/v2/oauth` (`GIGA_TOKEN_URL`), заголовок `RqUID` — новый UUID на запрос; `Authorization: Bearer <GIGA_AUTH_KEY>` или `Basic base64(<GIGA_CLIENT_ID>:<GIGA_CLIENT_SECRET>)`; тело `scope=<GIGA_SCOPE>` (`GIGACHAT_API_PERS`, `GIGACHAT_API_B2B`, `GIGACHAT_API_CORP`).
+- Токен ~30 минут (`expires_at` в мс epoch, fallback — 1800 с); обновление за **60 секунд** до истечения и один раз принудительно после `401` от chat с повтором; обновления сериализованы, параллельные запросы делят один токен.
+
+**Chat.**
+
+- `POST https://api.giga.chat/v1/chat/completions` (`GIGA_BASE_URL` + `/chat/completions`); без tool-полей запрос идёт байт-в-байт; `tools`/`tool_calls` → legacy `functions`; `reasoning_content` и usage не переписываются.
+- `stream: true`: валидный SSE без изменений, кроме `function_call` → `tool_calls`; не-SSE `2xx`/`204` отклоняется до старта; SSE без `data:` завершается OpenAI-shaped error event и `[DONE]`, как и сетевая ошибка в середине.
+- Модели: список статический (discovery возвращает его же), неизвестное имя уходит как есть. Официальный API платный и квотируется аккаунтом, лимиты в `providers.json` — локальные предохранители; vision/файлы не конвертируются (тело как есть).
+
+**Tools → legacy functions.** GigaChat **не** понимает `tools`: возвращает XML-текст с `finish_reason="stop"`. Legacy `functions`/`function_call` работают, адаптер переводит обе стороны.
+
+- **Запрос:** непустой `tools` → `functions` (`name`, `description`, `parameters`), `tools` удаляется; невалидные записи (не объект, нет `function.name`) отбрасываются; если функций не осталось — удаляются оба поля (пустой `functions` GigaChat не принимает; `tools: []` так же).
+- `tool_choice` → `function_call`: `"auto"`/`"none"` без изменений, `{"type":"function","function":{"name":X}}` → `{"name":X}`, `"required"` → `{"name":X}` при одной функции, иначе `"auto"` + warning.
+- assistant `tool_calls` → `function_call`: `arguments` из JSON-строки в объект, `tool_call_id` запоминается; пустой `tool_calls: []` удаляется (`content` сохраняется, `function_call` не добавляется); `role:"tool"` → `role:"function"`, `name` восстанавливается по `tool_call_id` (иначе warning и без `name`), `tool_call_id` удаляется.
+- `content` функции обязан быть валидным JSON (`422 INVALID_PARAMS: invalid function result`): не-JSON оборачивается в JSON-строку, валидный JSON как есть, `null` → `""`, dict/list сериализуются, `content` не удаляется; legacy `function`-сообщения так же; остальные роли не меняются; запросы без tools идут байт-в-байт.
+- **Ответ:** `message.function_call` → `message.tool_calls` (`id`, `type:"function"`, `name`, `arguments` JSON-строкой), `finish_reason:"tool_calls"`; `function_call` и `functions_state_id` удаляются; `function_call` без `name` в JSON → `502 upstream_error` («GigaChat returned a function_call without a name»).
+- SSE: `delta.function_call` → `delta.tool_calls` (`index: 0`), `finish_reason:"tool_calls"`; прочие чанки, `[DONE]` и рамки сохраняются, не-JSON `data:` проходит как есть; без `name` чанк остаётся legacy с warning (заголовки уже отправлены).
+- Ограничения: один вызов на assistant-сообщение (остальные отбрасываются с warning); `"required"` приближается; `function_call` приходит одним чанком (фрагментированные `tool_calls` не поддерживаются); `functions_state_id` клиенту не пробрасывается; непарсящийся `arguments` идёт строкой (warning).
+
+**Ошибки.**
+
+- `401`/`403` после обновления токена → `upstream_auth_error` с исходным статусом (`verification_reason=auth`, `verification_action=env_config`, без HITL): проверьте ключ, client id/secret и scope.
+- `429` от OAuth/chat → `upstream_rate_limited` с `Retry-After`, без verification-полей; `5xx`: OAuth → `upstream_unavailable`, chat → `upstream_error` (fallback/breaker, не `auth_required`); через gateway `5xx` → `502 upstream_error`; сеть/таймаут → `503 upstream_unavailable`.
+- Без кредов/валидного CA native chat/health → `503 provider_not_configured`/`503`; через gateway → `503 verification_required` (`code=auth_required`).
+- TLS/CA и env — разделы 2–3; лимиты — раздел 6.
 
 ## 8. Troubleshooting
 

@@ -8,37 +8,30 @@
 
 - Ключ в `Authorization: Bearer ...` не совпадает с `FP_API_KEYS`.
 - Пробелы/кавычки в ключе. PowerShell: `curl.exe -H "Authorization: Bearer $env:FP_KEY" ...`.
-- OpenCode: `FREEPROXY_API_KEY` не задан в окружении процесса — перезапустите OpenCode после установки.
+- OpenCode: `FREEPROXY_API_KEY` не задан в окружении процесса — перезапустите OpenCode.
 
 ### `401` на `/v1/models`, но ключ верный
 
-На порту старый шлюз из другого чекаута или процесс, запущенный до изменения `.env`. Проверьте, кто слушает порт:
+На порту старый шлюз из другого чекаута или процесс, запущенный до изменения `.env`. Проверьте и остановите его, затем запустите `uv run freeproxy` из текущего каталога:
 
 ```bash
-lsof -i :8080        # macOS/Linux
-```
-
-Остановите его и запустите шлюз из текущего каталога:
-
-```bash
+lsof -i :8080        # macOS/Linux; Windows: Get-NetTCPConnection -LocalPort 8080
 uv run freeproxy
 ```
 
-Если `.env` отличается от старого процесса, `GET /v1/models` вернёт `401`. Убедитесь, что `.env` пересоздан (например, `freeproxy-up`) и не остался старым placeholder. `uv run freeproxy-doctor` покажет ERROR (exit `1`) про placeholder и подсказку про чужой/старый шлюз. Windows: `Get-NetTCPConnection -LocalPort 8080`.
+Если `.env` отличается от старого процесса, `GET /v1/models` вернёт `401`. Убедитесь, что `.env` пересоздан (`freeproxy-up`) и не остался старым placeholder; `uv run freeproxy-doctor` покажет ERROR (exit `1`) и подсказку про чужой/старый шлюз.
 
 ### `FP_API_KEYS contains a public placeholder`
 
 В `.env` осталось публичное значение (`replace-with-...`, `changeme`, `your-...`, `sk-your-...` и т.п.). `Settings` и шлюз возвращают `FP_API_KEYS contains a public placeholder` без значения ключа. Doctor — блокирующая ошибка (exit `1`) даже при `FP_ALLOW_ANONYMOUS=true`: шлюз не стартует. Список префиксов — [api.md](../api.md#авторизация).
 
-`freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init` делает это при первичной настройке, в recovery только показывает issue. Замените ключи или пересоздайте `.env`:
+`freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init` делает это при первичной настройке, в recovery только показывает issue. Сохраняется backup, генерируются новые клиентский и admin ключи; уже заданный admin key очищается отдельным `--local-ui` (тоже с backup).
 
 ```bash
 uv run freeproxy-up --force-env
 ```
 
-Сохраняется backup старого `.env`, генерируются новые клиентский и admin ключи; placeholder заменяется. Уже заданный admin key очищается отдельным `--local-ui` (тоже с backup).
-
-Если placeholder экспортирован в процесс (`export FP_API_KEYS=...`), удалите/замените переменную: `--force-env` правит только `.env`. Он также ставит `FP_ALLOW_ANONYMOUS=false`; для анонимного loopback оставьте `FP_API_KEYS` пустым, `FP_ALLOW_ANONYMOUS=true` — заглушка вместо пустого значения не подходит.
+Если placeholder экспортирован в процесс (`export FP_API_KEYS=...`), замените переменную: `--force-env` правит только `.env`. Он также ставит `FP_ALLOW_ANONYMOUS=false`; для анонимного loopback оставьте `FP_API_KEYS` пустым, `FP_ALLOW_ANONYMOUS=true` — заглушка вместо пустого значения не подходит.
 
 ### `403 admin_forbidden`
 
@@ -50,7 +43,7 @@ uv run freeproxy-up --force-env
 
 Модель известна провайдеру (статический список или список аккаунта), но её нет у аккаунта: Qwen web отвечает `Not_Found`/`Model not found` на чат/completion. Сообщение содержит имя модели; ответ — `X-FreeProxy-Upstream-Status: 404`. Для Qwen имя вне обоих списков тоже даёт `404 model_not_found` — подмены на `DEFAULT_MODEL` нет.
 
-Это не лимит и не WAF: повторные попытки с тем же именем модели не помогут. Выберите модель из `GET /v1/models` (после первого чата — список аккаунта) или другого провайдера через `X-FreeProxy-Provider`.
+Это не лимит и не WAF: повторные попытки с тем же именем не помогут. Выберите модель из `GET /v1/models` (после первого чата — список аккаунта) или другого провайдера через `X-FreeProxy-Provider`.
 
 ## 429
 
@@ -78,29 +71,17 @@ curl -i -H "Authorization: Bearer <key>" \
 Шлюз распознал captcha/WAF/истёкшую авторизацию и (в `hybrid`/`async`) создал сессию ручной проверки. Это не сбой шлюза: клиент не может исправить это ключом прокси.
 
 ```json
-{
-  "error": {
-    "type": "verification_required",
-    "code": "captcha_required",
-    "provider": "qwen",
-    "hint": "Run `uv run freeproxy-verify --provider qwen` and complete the challenge manually in the opened browser profile.",
-    "verification": {
-      "id": "ver_abc123",
-      "reason": "captcha",
-      "action": "browser_captcha",
-      "status": "pending",
-      "command": "uv run freeproxy-verify --session ver_abc123"
-    }
-  }
-}
+{"error": {"type": "verification_required", "code": "captcha_required", "provider": "qwen",
+  "hint": "Run `uv run freeproxy-verify --provider qwen` and complete the challenge manually in the opened browser profile.",
+  "verification": {"id": "ver_abc123", "reason": "captcha", "action": "browser_captcha",
+    "status": "pending", "command": "uv run freeproxy-verify --session ver_abc123"}}}
 ```
 
 Для GLM сессия не создаётся: captcha/auth с `verification.action=none`, `id`/`command` = `null` — после удаления legacy solver login не делает native GLM chat-capable. Используйте DeepSeek/Qwen/другого провайдера.
 
 ```bash
 uv run freeproxy-verify --list
-uv run freeproxy-verify --provider qwen
-# или: uv run freeproxy-verify --session ver_abc123
+uv run freeproxy-verify --provider qwen   # или --session ver_abc123
 ```
 
 CLI откроет профиль только после подтверждения; `--dry-run`/`--no-open` браузер не открывают. Сессия живёт `FP_VERIFICATION_TTL_SECONDS`; после перезапуска шлюза теряется.
@@ -109,12 +90,7 @@ CLI откроет профиль только после подтвержден
 
 ### `provider_unavailable`
 
-Upstream не отвечает, в cooldown или health не `ok`.
-
-```bash
-curl http://127.0.0.1:8080/readyz
-uv run freeproxy-auth status
-```
+Upstream не отвечает, в cooldown или health не `ok`: `curl http://127.0.0.1:8080/readyz`; `uv run freeproxy-auth status`.
 
 - **GLM:** авто-решение captcha не поддерживается. С токеном native отвечает `503 captcha_failed` с `verification_action=none`, через gateway — `503 captcha_required` (`captcha`/`none`): HITL не создаёт `captcha_verify_param`. Без токена native — `provider_not_configured` (`auth`/`none`). HITL-сессии для GLM не создаются; `mode=off` → `provider_unavailable`/fallback. Non-parkable сигнал с следующим target уходит в alias fallback, ошибка может быть не видна. Используйте DeepSeek/Qwen/другого провайдера.
 - **Qwen:** `upstream_auth_error` — токен/сессия истекли; `uv run freeproxy-auth login qwen`. Если браузер не стартует — Chrome или `uv run playwright install chromium`.

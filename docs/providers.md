@@ -51,13 +51,27 @@ uv run freeproxy-models --aliases
 
 Модели обновляются из upstream в фоне (`/models`), TTL — `FP_MODEL_DISCOVERY_TTL_SECONDS`; после успешного discovery `/v1/models` показывает только модели upstream'а, иначе — статический список (Qwen — до первого чата). Подробнее: [README](../README.md#модели-и-алиасы).
 
-## GLM / Z.AI
+## GLM
 
-Нативный провайдер (`native/glm.py`) ходит напрямую в `chat.z.ai`: HMAC-подпись и edit-SSE. Автоматическое решение captcha не поддерживается, `captcha_verify_param` не выдаётся. С токеном GLM отвечает `503 captcha_failed`, через шлюз — `503 captcha_required` (`error.verification.action=none`); следующий target алиаса получает fallback. Устройство, fail-closed и модели: [providers/glm.md](providers/glm.md).
+Нативный провайдер `src/freeproxy/native/glm.py` ходит в `chat.z.ai` напрямую, но в gateway остаётся fail-closed из-за captcha; для реальной работы выбирайте DeepSeek, Qwen или другого провайдера.
 
-## Qwen Chat
+- Читает `ZAI_TOKEN` из `secrets/tokens.json` и `user_id` из JWT; подписывает запрос HMAC-SHA256 с salt key; `POST https://chat.z.ai/api/v2/chat/completions`; разбирает edit-based SSE (`content`, `delta_content`, `edit_content`, `<details>` → reasoning).
+- Без `chat_reuse` удаляет одноразовый chat после ответа; при активном sticky-turn успешный commit оставляет его ([sticky-chat.md](providers/sticky-chat.md)).
+- HITL не выдаёт `captcha_verify_param`; автоматическое решение captcha не поддерживается. С токеном native — `503` `error.code=captcha_failed` (`verification_reason=captcha`, `verification_action=none`), через gateway — `503 captcha_required` (`error.verification.action=none`); следующий target алиаса получает fallback.
+- Без токена native — `provider_not_configured` (`auth`/`none`), в `mode=off` gateway — обычный `provider_unavailable`/fallback; WAF (`verification_reason=waf`) тоже non-parkable (`none`); non-parkable сигнал с следующим target уходит в alias fallback, ошибка GLM может не дойти до клиента.
+- GLM остаётся в реестре, `/readyz` показывает его неготовым. `GlmHttpTransport` сохраняет HTTP/signature/SSE-путь для embedders и тестов: явный `captcha_param` передаётся только программно, gateway его не задаёт; `/health` `healthy=true` означает только наличие токена и chat-capable transport, не гарантию успешного запроса.
 
-Нативный провайдер (`native/qwen.py`) держит один Playwright-page на процесс и ходит из реальной страницы `chat.qwen.ai`: Qwen WAF не пропускает обычный HTTP. Нужны Chrome/Chromium и `freeproxy-auth login qwen`; при WAF-challenge помогает `freeproxy-verify --provider qwen`. Транспорт, discovery и cleanup: [providers/qwen.md](providers/qwen.md).
+Модели: `glm-5.3-flash`, `glm-5.3`, `glm-5.2`, `GLM-5.1`, `GLM-5-Turbo`, `GLM-5v-Turbo`, `glm-4.7`; неизвестное имя передаётся upstream как есть.
+
+## Qwen
+
+Нативный провайдер `src/freeproxy/native/qwen.py` держит один Playwright-page на процесс и ходит в `chat.qwen.ai` из реальной страницы: WAF (Baxia) не пропускает обычный HTTP и Node-streaming. Нужны Chrome/Chromium и `freeproxy-auth login qwen`.
+
+- Страница загружается с cookies и `localStorage.token` из auth-store; `POST /api/v2/chats/new` и `POST /api/v2/chat/completions?chat_id=...` идут через `page.evaluate` с `baxia_headers`; SSE читается внутри страницы и стримится в Python; запросы сериализуются (`max_concurrency: 1`).
+- Токен короткоживущий и читается перед запросом; истёкшая сессия — `401`, повторите `uv run freeproxy-auth login qwen`. Access Verification: запустите с `FP_QWEN_HEADLESS=false` и пройдите проверку вручную (или используйте профиль после `freeproxy-auth`). WAF-challenge (`_____tmd_____`, `punish`, Cloudflare-подобные ответы) даёт `upstream_waf_blocked` и может создать HITL-сессию (`reason=waf`, `action=browser_captcha`); пройти: `uv run freeproxy-verify --provider qwen`.
+- Модели: до запуска браузерной страницы `/v1/models` отдаёт статический список `qwen3.8-max`, `qwen3.7-max`, `qwen3.7-plus`; после первого чата — `GET /api/v2/models`, кэш `FP_MODEL_DISCOVERY_TTL_SECONDS` (по умолчанию 300), неудачное обновление сохраняет предыдущий список и повторяется через ~30 с; листинг браузер не запускает. После discovery показываются только модели аккаунта, статический список остаётся fallback'ом. Неизвестная модель уходит upstream как есть и проверяется после старта браузера; нет в списке аккаунта — `404 model_not_found` с именем модели (без подмены на `DEFAULT_MODEL`); при недоступном discovery запрос всё равно уходит upstream. На холодном старте account-only модель сохраняется, алиасы разрешаются как обычно, пустое/отсутствующее имя даёт `DEFAULT_MODEL`.
+- Без `chat_reuse` чат удаляется при штатном завершении, ошибке, таймауте и обрыве клиента; при активном sticky-turn успешный ход коммитится, новый чат без commit удаляется, переиспользованный чат транспорт не удаляет ([sticky-chat.md](providers/sticky-chat.md)). Удаление bounded: create-chat не удался — удалять нечего; ответ create-chat потерян по first-response таймауту — `chat_id` неизвестен; DELETE non-2xx/сеть — чат может остаться; оба проблемных случая best-effort (логируются, исходную ошибку не подменяют).
+- Phase-scoped `status=finished` (`thinking_summary` и др.) не завершает весь стрим — провайдер ждёт answer. Inline-ошибки в 200-кадре (`Unauthorized`, `Not_Found`, WAF, rate limit) маппятся в `401`/`404`/`503`/`429`; пустой SSE без content/reasoning/finish — `502 Qwen empty upstream response`. Если upstream молчит после summary-finish, действует обычный idle timeout (до `timeout_seconds` провайдера).
 
 ## DeepSeek Web
 
@@ -72,7 +86,7 @@ uv run freeproxy-models --aliases
 
 ## GigaChat (Sber)
 
-Нативный провайдер (`native/giga.py`) с официальным OpenAI-совместимым API: OAuth по `GIGA_*`, российский CA bundle, `tools` → legacy `functions`. Доступ и CA: [gigachat.md](gigachat.md). OAuth, tools, потоки, лимиты, TLS и env: [providers/gigachat-adapter.md](providers/gigachat-adapter.md).
+Нативный провайдер (`native/giga.py`) с официальным OpenAI-совместимым API: OAuth по `GIGA_*`, российский CA bundle, `tools` → legacy `functions`. Доступ и CA: [gigachat.md](gigachat.md). OAuth, tools, потоки, лимиты, TLS и env: [gigachat.md#gigachat-адаптер](gigachat.md#gigachat-адаптер).
 
 ## YandexGPT (Yandex AI Studio)
 
