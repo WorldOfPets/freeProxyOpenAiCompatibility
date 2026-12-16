@@ -112,6 +112,7 @@ Layout
   .env.example                      configuration template
   config/providers.json             provider catalogue
   examples/                         sample OpenCode configs (incl. demo)
+  ms-playwright/                    Chromium for Qwen (browser archive only)
   VERIFY.txt                        checksum and install notes
 
 What happens on first run

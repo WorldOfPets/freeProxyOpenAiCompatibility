@@ -51,8 +51,13 @@ state/gateway.log        лог шлюза
 venv/                    приватное Python-окружение
 python/                  управляемая версия Python
 uv-cache/                кэш uv и загруженных wheel-файлов
-ms-playwright/           Chromium для Qwen (browser-архив или после установки)
+ms-playwright/           Chromium для Qwen после ./install-browser (core-архив)
 ```
+
+Chromium из `browser`-архива лежит в самом архиве рядом с лаунчерами
+(`$ROOT/ms-playwright`): лаунчеры предпочитают его, если каталог существует, и
+не копируют браузер в `FP_HOME`. `./install-browser` для `core`-архива ставит
+Chromium в `$FP_HOME/ms-playwright`.
 
 `FP_STATE_DIR` переопределяет только каталог `state/`. `XDG_STATE_HOME`
 продолжает работать на Linux, поэтому существующие установки не ломаются.
@@ -77,8 +82,9 @@ freeproxyapi-<version>-linux-x64-browser.tar.gz
 ```
 
 `core` не содержит Chromium: Qwen доустановит его командой `./install-browser`
-(Windows: `install-browser.cmd`) или использует системный Chrome. `browser`
-содержит Chromium и подходит для машин без интернета.
+(Windows: `install-browser.cmd`) в `FP_HOME/ms-playwright` или использует
+системный Chrome. `browser` содержит Chromium в корне архива (`ms-playwright/`)
+и подходит для машин без интернета.
 
 ## Проверка архива
 
@@ -91,8 +97,9 @@ uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
 first-run путь: запуск bundled `uv`, создание venv, проверку хэшей зависимостей,
 установку wheel и импорт пакета.
 
-Ошибки в путях (нет архива или каталога, файл вместо каталога) выводятся в stderr
-как `error: ...` с кодом 1, а неверные аргументы — с кодом 2, без traceback.
+Ошибки в путях (нет архива или каталога, файл вместо каталога), небезопасные
+члены архива (path traversal) и повреждённые архивы выводятся в stderr как
+`error: ...` с кодом 1, а неверные аргументы — с кодом 2, без traceback.
 
 ### Чек-лист на чистой виртуальной машине
 

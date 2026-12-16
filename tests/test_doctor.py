@@ -459,7 +459,7 @@ def test_gigachat_credentials_without_ca_is_error(
     errors = [item for item in findings if item.level == ERROR and item.check == "gigachat"]
     assert errors
     assert "GIGA_CA_BUNDLE" in errors[0].message
-    assert "ca install" in (errors[0].hint or "")
+    assert "uv run freeproxy-ca install" in (errors[0].hint or "")
 
 
 def test_gigachat_loadable_ca_is_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

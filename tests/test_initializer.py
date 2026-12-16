@@ -21,7 +21,7 @@ from freeproxy import up
 from freeproxy.auth.store import TokenStore
 from freeproxy.check import CheckReport, CheckResult
 from freeproxy.config import DEFAULT_AUTH_STORE_PATH, Settings
-from freeproxy.doctor import ERROR, OK, Finding
+from freeproxy.doctor import ERROR, OK, WARN, Finding
 from freeproxy.initializer import (
     checks,
     clients,
@@ -219,6 +219,8 @@ def test_check_write_access_without_probe_creates_no_files(
 ) -> None:
     (tmp_path / "secrets").mkdir()
     (tmp_path / "config").mkdir()
+    monkeypatch.setattr(checks.os, "name", "posix")
+    monkeypatch.setattr(checks.os, "access", lambda *a: True)
     monkeypatch.setattr(
         checks.tempfile,
         "mkstemp",
@@ -226,6 +228,27 @@ def test_check_write_access_without_probe_creates_no_files(
     )
     findings = checks.check_write_access(tmp_path, probe_writes=False)
     assert all(item.level == OK for item in findings)
+    assert not list(tmp_path.rglob(".fp-write-*"))
+
+
+def test_check_write_access_windows_without_probe_does_not_claim_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "config").mkdir()
+    monkeypatch.setattr(checks.os, "name", "nt")
+    monkeypatch.setattr(checks.os, "access", lambda *a: True)
+    monkeypatch.setattr(
+        checks.tempfile,
+        "mkstemp",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("probe file created")),
+    )
+    findings = checks.check_write_access(tmp_path, probe_writes=False)
+    write_findings = [item for item in findings if item.check == "write"]
+    assert len(write_findings) == 3
+    assert all(item.level == WARN for item in write_findings)
+    assert all("не проверены" in item.message for item in write_findings)
+    assert not any(item.level == OK for item in write_findings)
     assert not list(tmp_path.rglob(".fp-write-*"))
 
 

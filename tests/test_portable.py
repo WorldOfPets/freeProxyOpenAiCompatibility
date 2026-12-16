@@ -434,7 +434,7 @@ def test_smoke_tar_extraction_rejects_path_traversal(tmp_path: Path) -> None:
         member.size = len(content)
         bundle.addfile(member, io.BytesIO(content))
 
-    with pytest.raises(tarfile.FilterError):
+    with pytest.raises(smoke.SmokeError, match="unsafe archive"):
         smoke._extract(archive, destination)
     assert not outside.exists()
 
@@ -447,9 +447,57 @@ def test_smoke_zip_extraction_rejects_path_traversal(tmp_path: Path) -> None:
     with zipfile.ZipFile(archive, "w") as bundle:
         bundle.writestr("../escape.txt", "must not be written")
 
-    with pytest.raises(ValueError, match="escapes"):
+    with pytest.raises(smoke.SmokeError, match="escapes"):
         smoke._extract(archive, destination)
     assert not outside.exists()
+
+
+def test_smoke_cli_reports_zip_path_traversal_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    archive = tmp_path / "malicious.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("../escape.txt", "must not be written")
+
+    assert _run_smoke_cli(monkeypatch, str(archive)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"error: unsafe archive: {archive}: ")
+    assert "escapes" in captured.err
+    assert "Traceback" not in captured.err
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_smoke_cli_reports_tar_path_traversal_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    archive = tmp_path / "malicious.tar.gz"
+    content = b"must not be written"
+    with tarfile.open(archive, "w:gz") as bundle:
+        member = tarfile.TarInfo("../escape.txt")
+        member.size = len(content)
+        bundle.addfile(member, io.BytesIO(content))
+
+    assert _run_smoke_cli(monkeypatch, str(archive)) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"error: unsafe archive: {archive}: ")
+    assert "Traceback" not in captured.err
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_portable_readme_layout_mentions_browser_directory() -> None:
+    build_portable = _load_packaging_module("portable_build", "build_portable.py")
+    layout_lines = [
+        line for line in build_portable.README_TEMPLATE.splitlines() if "ms-playwright/" in line
+    ]
+    assert any("browser archive only" in line for line in layout_lines)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="systemd installer is POSIX-only")

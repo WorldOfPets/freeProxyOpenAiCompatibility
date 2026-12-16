@@ -1002,7 +1002,7 @@ def _gigachat_findings(
 def _ca_hint() -> str:
     return (
         "Export the Sber root CA to a PEM bundle and set GIGA_CA_BUNDLE to it "
-        "(for example via `freeproxy ca install` where supported). "
+        "(for example via `uv run freeproxy-ca install`). "
         "Do not disable TLS verification for production traffic."
     )
 
