@@ -145,6 +145,7 @@ def _run_bootstrap_probe(
     env = dict(os.environ)
     for name in list(env):
         if name.startswith(("FP_", "GIGA_", "UV_")) or name in {
+            "FREEPROXY_BROWSER",
             "PLAYWRIGHT_BROWSERS_PATH",
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",

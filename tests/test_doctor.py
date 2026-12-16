@@ -1384,6 +1384,11 @@ def test_port_is_free_detects_real_loopback_listener() -> None:
     assert doctor._port_is_free("127.0.0.1", port) is True
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1\x00", "::1\x00"])
+def test_port_is_free_rejects_embedded_nul(host: str) -> None:
+    assert doctor._port_is_free(host, 8080) is False
+
+
 def test_missing_auth_store_emits_single_warn(tmp_path: Path) -> None:
     _setup(tmp_path, store=False)
     findings = _run(tmp_path)

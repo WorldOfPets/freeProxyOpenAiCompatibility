@@ -695,16 +695,23 @@ class ResponsesStreamConverter:
         ]
 
     def feed(self, data: bytes) -> list[dict[str, Any]]:
+        if self._failed:
+            return []
         self._buffer += data
         events: list[dict[str, Any]] = []
         while b"\n" in self._buffer:
             raw_line, _, self._buffer = self._buffer.partition(b"\n")
             events.extend(self._handle_line(raw_line.rstrip(b"\r")))
+            if self._failed:
+                # The upstream error frame is terminal: ignore any later
+                # delta or second error frame in the same chunk.
+                self._buffer = b""
+                break
         return events
 
     def _flush_buffer(self) -> list[dict[str, Any]]:
         """Process a final line that reached EOF without a trailing newline."""
-        if not self._buffer:
+        if not self._buffer or self._failed:
             return []
         line, self._buffer = self._buffer, b""
         return self._handle_line(line.rstrip(b"\r"))

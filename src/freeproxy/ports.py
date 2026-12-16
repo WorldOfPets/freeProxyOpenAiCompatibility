@@ -51,7 +51,7 @@ def _windows_listener_active(host: str, port: int, family: int) -> bool | None:
             if result == 10061:  # WSAECONNREFUSED: no active listener
                 return False
             return None
-    except (OSError, OverflowError, ValueError, UnicodeError):
+    except (OSError, OverflowError, TypeError, ValueError, UnicodeError):
         return None
 
 
@@ -76,6 +76,6 @@ def port_is_free(host: str, port: int) -> bool:
             # collision without a listening service. Unknown results fail closed.
             return _windows_listener_active(raw_host, port, family) is False
         return False
-    except (OverflowError, ValueError, UnicodeError):
+    except (OverflowError, TypeError, ValueError, UnicodeError):
         return False
     return True

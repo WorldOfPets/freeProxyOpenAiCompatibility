@@ -476,6 +476,22 @@ def test_stream_converter_finish_flushes_final_error_without_newline():
     assert events[0]["message"] == "boom"
 
 
+def test_stream_converter_stops_after_first_error_in_chunk():
+    converter = adapter.ResponsesStreamConverter(requested_model="auto")
+    chunk = (
+        b'event: error\ndata: {"error":{"message":"first","code":"overloaded"}}\n\n'
+        b'data: {"choices":[{"index":0,"delta":{"content":"after"}}]}\n\n'
+        b'event: error\ndata: {"error":{"message":"second","code":"overloaded"}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    events = converter.feed(chunk)
+
+    assert [event["type"] for event in events] == ["error", "response.failed"]
+    assert events[0]["message"] == "first"
+    assert converter.feed(b'data: {"choices":[{"delta":{"content":"later"}}]}\n\n') == []
+    assert converter.finish() == []
+
+
 def test_stream_converter_tool_calls():
     converter = adapter.ResponsesStreamConverter(requested_model="auto")
     chunks = [
@@ -1402,6 +1418,162 @@ async def test_responses_stream_error_frame_records_provider_failure(auth_header
         assert len(failed) == 1
         assert errors[0]["message"] == "upstream boom"
         assert failed[0]["response"]["status"] == "failed"
+        assert "response.completed" not in raw.decode()
+
+        provider = app.state.metrics.for_provider("glm")
+        assert provider.successes == 0
+        assert provider.errors == 1
+        assert app.state.runtimes["glm"].breaker.status()["consecutive_failures"] == 1
+        assert app.state.runtimes["glm"].active_requests == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "trailer",
+    [
+        b"",
+        b"data: [DONE]\n\n",
+        b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+    ],
+)
+async def test_responses_flat_event_error_records_provider_failure(auth_headers, trailer: bytes):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'event: error\ndata: {"type":"error","code":"overloaded","message":"later"}\n\n'
+                + trailer
+            ),
+        )
+
+    payload = {"model": "glm/glm-4.7", "input": "hello", "stream": True}
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        async with client.stream(
+            "POST", "/v1/responses", json=payload, headers=auth_headers
+        ) as response:
+            assert response.status_code == 200
+            raw = b"".join([chunk async for chunk in response.aiter_bytes()])
+
+        events = _sse_events(raw)
+        errors = [event for event in events if event["type"] == "error"]
+        failed = [event for event in events if event["type"] == "response.failed"]
+        assert len(errors) == 1
+        assert len(failed) == 1
+        assert errors[0]["message"] == "later"
+        assert errors[0]["code"] == "overloaded"
+        assert failed[0]["response"]["status"] == "failed"
+        assert "response.completed" not in raw.decode()
+
+        provider = app.state.metrics.for_provider("glm")
+        assert provider.successes == 0
+        assert provider.errors == 1
+        breaker = app.state.runtimes["glm"].breaker.status()
+        assert breaker["consecutive_failures"] == 1
+        assert breaker["last_status"] == 502
+        assert app.state.runtimes["glm"].active_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_responses_final_unterminated_error_frame_preserves_message(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+                b'data: {"error":{"message":"upstream boom","code":"overloaded"}}'
+            ),
+        )
+
+    payload = {"model": "glm/glm-4.7", "input": "hello", "stream": True}
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        async with client.stream(
+            "POST", "/v1/responses", json=payload, headers=auth_headers
+        ) as response:
+            assert response.status_code == 200
+            raw = b"".join([chunk async for chunk in response.aiter_bytes()])
+
+        events = _sse_events(raw)
+        errors = [event for event in events if event["type"] == "error"]
+        failed = [event for event in events if event["type"] == "response.failed"]
+        assert len(errors) == 1
+        assert len(failed) == 1
+        assert errors[0]["message"] == "upstream boom"
+        assert errors[0]["code"] == "overloaded"
+        assert failed[0]["response"]["error"]["message"] == "upstream boom"
+        assert "response.completed" not in raw.decode()
+
+        provider = app.state.metrics.for_provider("glm")
+        assert provider.successes == 0
+        assert provider.errors == 1
+        assert app.state.runtimes["glm"].breaker.status()["consecutive_failures"] == 1
+        assert app.state.runtimes["glm"].active_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_responses_final_unterminated_content_frame_is_preserved(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"choices":[{"index":0,"delta":{"content":"final"},'
+                b'"finish_reason":"stop"}]}'
+            ),
+        )
+
+    payload = {"model": "glm/glm-4.7", "input": "hello", "stream": True}
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        async with client.stream(
+            "POST", "/v1/responses", json=payload, headers=auth_headers
+        ) as response:
+            assert response.status_code == 200
+            raw = b"".join([chunk async for chunk in response.aiter_bytes()])
+
+        events = _sse_events(raw)
+        deltas = [
+            event["delta"] for event in events if event["type"] == "response.output_text.delta"
+        ]
+        assert deltas == ["final"]
+        assert events[-1]["type"] == "response.completed"
+        assert events[-1]["response"]["output"][0]["content"][0]["text"] == "final"
+        assert "response.failed" not in raw.decode()
+        provider = app.state.metrics.for_provider("glm")
+        assert provider.successes == 1
+        assert provider.errors == 0
+        assert app.state.runtimes["glm"].active_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_responses_multiple_error_frames_in_one_chunk_emit_single_error(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"error":{"message":"first","code":"overloaded"}}\n\n'
+                b'data: {"choices":[{"index":0,"delta":{"content":"after"}}]}\n\n'
+                b'data: {"error":{"message":"second","code":"overloaded"}}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+        )
+
+    payload = {"model": "glm/glm-4.7", "input": "hello", "stream": True}
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        async with client.stream(
+            "POST", "/v1/responses", json=payload, headers=auth_headers
+        ) as response:
+            assert response.status_code == 200
+            raw = b"".join([chunk async for chunk in response.aiter_bytes()])
+
+        events = _sse_events(raw)
+        errors = [event for event in events if event["type"] == "error"]
+        failed = [event for event in events if event["type"] == "response.failed"]
+        assert len(errors) == 1
+        assert len(failed) == 1
+        assert errors[0]["message"] == "first"
+        assert not [event for event in events if event["type"] == "response.output_text.delta"]
         assert "response.completed" not in raw.decode()
 
         provider = app.state.metrics.for_provider("glm")
