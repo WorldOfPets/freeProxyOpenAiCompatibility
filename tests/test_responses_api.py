@@ -445,6 +445,37 @@ def test_stream_converter_handles_arbitrary_chunk_splits():
     assert events[-1]["type"] == "response.completed"
 
 
+def test_stream_converter_flushes_final_frame_without_newline():
+    converter = adapter.ResponsesStreamConverter(requested_model="auto")
+    events = list(converter.created_events())
+    events.extend(
+        converter.feed(
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Hel"}}]}\n\n'
+            b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"lo"},'
+            b'"finish_reason":"stop"}]}'
+        )
+    )
+    assert converter.failed is False
+    events.extend(converter.finish())
+
+    deltas = [e["delta"] for e in events if e["type"] == "response.output_text.delta"]
+    assert deltas == ["Hel", "lo"]
+    assert events[-1]["type"] == "response.completed"
+    assert events[-1]["response"]["output"][0]["content"][0]["text"] == "Hello"
+
+
+def test_stream_converter_finish_flushes_final_error_without_newline():
+    converter = adapter.ResponsesStreamConverter(requested_model="auto")
+    events = converter.feed(b'data: {"error":{"message":"boom","code":"upstream_error"}}')
+    assert events == []
+    assert converter.failed is False
+
+    events = converter.finish()
+    assert converter.failed is True
+    assert [event["type"] for event in events] == ["error", "response.failed"]
+    assert events[0]["message"] == "boom"
+
+
 def test_stream_converter_tool_calls():
     converter = adapter.ResponsesStreamConverter(requested_model="auto")
     chunks = [
@@ -1341,6 +1372,43 @@ async def test_responses_empty_stream_is_not_completed(auth_headers):
     text = raw.decode()
     assert "response.completed" not in text
     assert "response.failed" in text or "event: error" in text
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_error_frame_records_provider_failure(auth_headers):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+                b'data: {"error":{"message":"upstream boom","code":"upstream_error"}}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+        )
+
+    payload = {"model": "glm/glm-4.7", "input": "hello", "stream": True}
+    async with gateway(make_settings(), make_config(), handler) as (app, client):
+        async with client.stream(
+            "POST", "/v1/responses", json=payload, headers=auth_headers
+        ) as response:
+            assert response.status_code == 200
+            raw = b"".join([chunk async for chunk in response.aiter_bytes()])
+
+        events = _sse_events(raw)
+        errors = [event for event in events if event["type"] == "error"]
+        failed = [event for event in events if event["type"] == "response.failed"]
+        assert len(errors) == 1
+        assert len(failed) == 1
+        assert errors[0]["message"] == "upstream boom"
+        assert failed[0]["response"]["status"] == "failed"
+        assert "response.completed" not in raw.decode()
+
+        provider = app.state.metrics.for_provider("glm")
+        assert provider.successes == 0
+        assert provider.errors == 1
+        assert app.state.runtimes["glm"].breaker.status()["consecutive_failures"] == 1
+        assert app.state.runtimes["glm"].active_requests == 0
 
 
 @pytest.mark.asyncio

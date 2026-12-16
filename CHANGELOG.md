@@ -22,6 +22,17 @@ The release process is described in [docs/release.md](docs/release.md).
 
 ### Fixed
 
+- `/v1/responses` streaming now flushes a final `data:` frame that arrives
+  without a trailing newline, and an upstream SSE error frame now records
+  provider errors and breaker state instead of leaving metrics at zero when the
+  translated stream ends early (#216).
+- Portable launchers no longer export `FP_PROVIDERS_FILE`,
+  `FP_AUTH_STORE_PATH` or `FP_AUTH_BROWSER_DIR` defaults that shadow the
+  portable `.env`, and `PLAYWRIGHT_BROWSERS_PATH` from `.env` is honored
+  instead of being replaced by the bundled default (#223).
+- `freeproxy-doctor` now uses the same Windows-safe port probe as
+  `freeproxy-up` and the initializer, so a held port is no longer reported as
+  free (#224).
 - `freeproxy-check --timeout` now rejects `nan`, `inf` and overflowing values
   such as `1e400` with exit 2 instead of running an unbounded or undefined
   probe (#187).

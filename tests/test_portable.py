@@ -87,6 +87,147 @@ def test_portable_launchers_cover_pyproject_scripts(tmp_path: Path) -> None:
     assert not unresolvable, f"launchers point at unimportable modules: {unresolvable}"
 
 
+def _run_bootstrap_probe(
+    tmp_path: Path,
+    *,
+    dotenv_values: dict[str, str] | None,
+    bundled_playwright: bool,
+) -> dict[str, Any]:
+    """Run the real bootstrap script with a minimal venv and capture its env."""
+    root = tmp_path / "root"
+    home = tmp_path / "home"
+    root.mkdir()
+    home.mkdir()
+    windows = sys.platform == "win32"
+    script_name = "_bootstrap.cmd" if windows else "_bootstrap.sh"
+    shutil.copy2(ROOT / "packaging" / "portable" / script_name, root / script_name)
+    (root / "freeproxyapi-0.1.0-py3-none-any.whl").write_bytes(b"wheel")
+    (root / "requirements.txt").write_text(
+        "./freeproxyapi-0.1.0-py3-none-any.whl\n", encoding="utf-8"
+    )
+    if bundled_playwright:
+        (root / "ms-playwright").mkdir()
+    if windows:
+        (root / "restrict-acl.ps1").write_text("exit 0\n", encoding="utf-8")
+    # ``uv pip sync`` runs the probe executable with the first argument ``pip``;
+    # a local no-op script lets the real interpreter act as the stub uv.
+    (root / "pip").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(home / "venv")],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (home / "probe_env.py").write_text(
+        "import json, os\n"
+        "from freeproxy import paths\n"
+        "names = (\n"
+        "    'FP_PROVIDERS_FILE',\n"
+        "    'FP_AUTH_STORE_PATH',\n"
+        "    'FP_AUTH_BROWSER_DIR',\n"
+        "    'PLAYWRIGHT_BROWSERS_PATH',\n"
+        ")\n"
+        "data = {name: os.environ.get(name) for name in names}\n"
+        "data['effective'] = {\n"
+        "    'providers_file': str(paths.working_dir() / 'config' / 'providers.json'),\n"
+        "    'auth_store_path': str(paths.auth_store_path()),\n"
+        "    'auth_browser_dir': str(paths.auth_browser_dir()),\n"
+        "}\n"
+        "print(json.dumps(data))\n",
+        encoding="utf-8",
+    )
+    if dotenv_values is not None:
+        (home / ".env").write_text(
+            "".join(f"{key}={value}\n" for key, value in dotenv_values.items()),
+            encoding="utf-8",
+        )
+
+    env = dict(os.environ)
+    for name in list(env):
+        if name.startswith(("FP_", "GIGA_", "UV_")) or name in {
+            "PLAYWRIGHT_BROWSERS_PATH",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+        }:
+            env.pop(name)
+    env["FP_HOME"] = str(home)
+    env["FP_UV"] = sys.executable
+    env["FREEPROXY_MODULE"] = "probe_env"
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(ROOT / "src") + (
+        os.pathsep + existing_pythonpath if existing_pythonpath else ""
+    )
+
+    command = ["cmd", "/c", str(root / script_name)] if windows else ["sh", str(root / script_name)]
+    completed = subprocess.run(
+        command,
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    payload_lines = [line for line in completed.stdout.splitlines() if line.startswith("{")]
+    assert payload_lines, completed.stdout + completed.stderr
+    return json.loads(payload_lines[-1])
+
+
+def test_portable_bootstrap_honors_dotenv_paths(tmp_path: Path) -> None:
+    alternate = tmp_path / "alternate"
+    alternate.mkdir()
+    values = {
+        "FP_PROVIDERS_FILE": str(alternate / "providers.json"),
+        "FP_AUTH_STORE_PATH": str(alternate / "tokens.json"),
+        "FP_AUTH_BROWSER_DIR": str(alternate / "browser"),
+        "PLAYWRIGHT_BROWSERS_PATH": str(alternate / "ms-playwright"),
+    }
+
+    result = _run_bootstrap_probe(
+        tmp_path,
+        dotenv_values=values,
+        bundled_playwright=True,
+    )
+
+    # Python reads these three from $FP_HOME/.env; exporting defaults would
+    # shadow them in the child process.
+    assert result["FP_PROVIDERS_FILE"] is None
+    assert result["FP_AUTH_STORE_PATH"] is None
+    assert result["FP_AUTH_BROWSER_DIR"] is None
+    assert result["PLAYWRIGHT_BROWSERS_PATH"] == values["PLAYWRIGHT_BROWSERS_PATH"]
+    assert result["effective"] == {
+        "providers_file": str(tmp_path / "home" / "config" / "providers.json"),
+        "auth_store_path": str(tmp_path / "home" / "secrets" / "tokens.json"),
+        "auth_browser_dir": str(tmp_path / "home" / "secrets" / "browser"),
+    }
+
+
+@pytest.mark.parametrize("bundled_playwright", [True, False])
+def test_portable_bootstrap_defaults_without_dotenv(
+    tmp_path: Path, bundled_playwright: bool
+) -> None:
+    result = _run_bootstrap_probe(
+        tmp_path,
+        dotenv_values=None,
+        bundled_playwright=bundled_playwright,
+    )
+
+    assert result["FP_PROVIDERS_FILE"] is None
+    assert result["FP_AUTH_STORE_PATH"] is None
+    assert result["FP_AUTH_BROWSER_DIR"] is None
+    expected_playwright = (
+        tmp_path / "root" / "ms-playwright"
+        if bundled_playwright
+        else tmp_path / "home" / "ms-playwright"
+    )
+    assert result["PLAYWRIGHT_BROWSERS_PATH"] == str(expected_playwright)
+    assert result["effective"] == {
+        "providers_file": str(tmp_path / "home" / "config" / "providers.json"),
+        "auth_store_path": str(tmp_path / "home" / "secrets" / "tokens.json"),
+        "auth_browser_dir": str(tmp_path / "home" / "secrets" / "browser"),
+    }
+
+
 def _minimal_bom() -> dict[str, Any]:
     return {
         "bomFormat": "CycloneDX",

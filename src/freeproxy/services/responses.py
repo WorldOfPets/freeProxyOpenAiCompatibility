@@ -590,9 +590,10 @@ class ResponsesStreamConverter:
     """Translate Chat Completions SSE bytes into Responses SSE events.
 
     ``feed`` accepts arbitrarily split network chunks (the internal line buffer
-    handles events that span multiple chunks).  ``finish`` must be called once
-    the upstream stream ends so the terminal ``response.completed`` event is
-    always emitted, even for empty responses.
+    handles events that span multiple chunks).  ``finish`` flushes a final
+    unterminated line and must be called once the upstream stream ends so the
+    terminal ``response.completed`` event is always emitted, even for empty
+    responses.
     """
 
     def __init__(
@@ -700,6 +701,13 @@ class ResponsesStreamConverter:
             raw_line, _, self._buffer = self._buffer.partition(b"\n")
             events.extend(self._handle_line(raw_line.rstrip(b"\r")))
         return events
+
+    def _flush_buffer(self) -> list[dict[str, Any]]:
+        """Process a final line that reached EOF without a trailing newline."""
+        if not self._buffer:
+            return []
+        line, self._buffer = self._buffer, b""
+        return self._handle_line(line.rstrip(b"\r"))
 
     def _handle_line(self, line: bytes) -> list[dict[str, Any]]:
         if not line:
@@ -882,7 +890,9 @@ class ResponsesStreamConverter:
     def finish(self) -> list[dict[str, Any]]:
         if self._failed:
             return []
-        events: list[dict[str, Any]] = []
+        events = self._flush_buffer()
+        if self._failed:
+            return events
 
         # A tool whose name never arrived still needs a terminal item; emit its
         # deferred ``output_item.added`` before any finish events. We keep the

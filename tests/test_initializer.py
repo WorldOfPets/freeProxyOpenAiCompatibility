@@ -17,7 +17,7 @@ from unittest import mock
 import httpx
 import pytest
 
-from freeproxy import up
+from freeproxy import ports, up
 from freeproxy.auth.store import TokenStore
 from freeproxy.check import CheckReport, CheckResult
 from freeproxy.config import DEFAULT_AUTH_STORE_PATH, Settings
@@ -907,8 +907,8 @@ def test_port_free_uses_up_windows_listener_probe(
         def connect_ex(self, _address: tuple[str, int]) -> int:
             return connect_result
 
-    monkeypatch.setattr(up.os, "name", "nt")
-    monkeypatch.setattr(up.socket, "socket", ProbeSocket)
+    monkeypatch.setattr(ports.os, "name", "nt")
+    monkeypatch.setattr(ports.socket, "socket", ProbeSocket)
 
     assert launch._port_free("127.0.0.1", 8080) is expected
 

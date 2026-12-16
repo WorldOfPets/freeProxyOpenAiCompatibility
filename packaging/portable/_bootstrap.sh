@@ -53,9 +53,63 @@ if [ ! -f "$FP_HOME/.env.example" ] && [ -f "$ROOT/.env.example" ]; then
     cp "$ROOT/.env.example" "$FP_HOME/.env.example"
 fi
 
-export FP_PROVIDERS_FILE="${FP_PROVIDERS_FILE:-$FP_HOME/config/providers.json}"
-export FP_AUTH_STORE_PATH="${FP_AUTH_STORE_PATH:-$FP_HOME/secrets/tokens.json}"
-export FP_AUTH_BROWSER_DIR="${FP_AUTH_BROWSER_DIR:-$FP_HOME/secrets/browser}"
+# Python derives the providers file and auth paths from FP_HOME when they are
+# unset, so do not export portable defaults here: process variables win over
+# $FP_HOME/.env and would make values configured there silently ignored.
+#
+# Playwright itself reads only the process environment. Honour an explicit
+# process override first, then a non-blank PLAYWRIGHT_BROWSERS_PATH from
+# $FP_HOME/.env (parsed as one key=value line, never sourced), and only then
+# fall back to the bundled or per-home browser directory.
+if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -f "$FP_HOME/.env" ]; then
+    CR=$(printf '\r')
+    TAB=$(printf '\t')
+    while IFS= read -r dotenv_line || [ -n "$dotenv_line" ]; do
+        dotenv_line=${dotenv_line%"$CR"}
+        while :; do
+            case "$dotenv_line" in
+                " "*|"$TAB"*) dotenv_line=${dotenv_line#?} ;;
+                *) break ;;
+            esac
+        done
+        case "$dotenv_line" in
+            export\ *) dotenv_line=${dotenv_line#export} ;;
+        esac
+        while :; do
+            case "$dotenv_line" in
+                " "*|"$TAB"*) dotenv_line=${dotenv_line#?} ;;
+                *) break ;;
+            esac
+        done
+        case "$dotenv_line" in
+            PLAYWRIGHT_BROWSERS_PATH=*)
+                dotenv_value=${dotenv_line#PLAYWRIGHT_BROWSERS_PATH=}
+                while :; do
+                    case "$dotenv_value" in
+                        " "*|"$TAB"*) dotenv_value=${dotenv_value#?} ;;
+                        *) break ;;
+                    esac
+                done
+                while :; do
+                    case "$dotenv_value" in
+                        *" "|*"$TAB") dotenv_value=${dotenv_value%?} ;;
+                        *) break ;;
+                    esac
+                done
+                case "$dotenv_value" in
+                    \"*\"|\'*\')
+                        dotenv_value=${dotenv_value#?}
+                        dotenv_value=${dotenv_value%?}
+                        ;;
+                esac
+                if [ -n "$dotenv_value" ]; then
+                    PLAYWRIGHT_BROWSERS_PATH="$dotenv_value"
+                    break
+                fi
+                ;;
+        esac
+    done <"$FP_HOME/.env"
+fi
 if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
     if [ -d "$ROOT/ms-playwright" ]; then
         PLAYWRIGHT_BROWSERS_PATH="$ROOT/ms-playwright"

@@ -13,7 +13,7 @@ import pytest
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
-from freeproxy import up
+from freeproxy import ports, up
 from freeproxy.config import Settings
 from freeproxy.doctor import ERROR, WARN, Finding
 from tests.test_doctor import TEST_CA_PEM
@@ -2340,8 +2340,8 @@ def test_windows_port_collision_checks_for_live_listener(
         def connect_ex(self, _address: tuple[str, int]) -> int:
             return 0 if listener_active else 10061
 
-    monkeypatch.setattr(up.os, "name", "nt")
-    monkeypatch.setattr(up.socket, "socket", ProbeSocket)
+    monkeypatch.setattr(ports.os, "name", "nt")
+    monkeypatch.setattr(ports.socket, "socket", ProbeSocket)
 
     assert up._port_is_free("127.0.0.1", 8080) is not listener_active
 
