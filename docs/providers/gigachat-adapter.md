@@ -142,9 +142,11 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
 шлюз всё равно стартует: native-приложение GigaChat отдаёт `/health` `503` с
 detail про `GIGA_CA_BUNDLE`, chat — `503 provider_not_configured`, а
 OAuth-запросы не отправляются. TLS-проверка при этом **не** отключается молча.
-Через gateway (когда следующего кандидата в алиасе нет) та же ошибка с
+Через gateway это non-parkable `provider_not_configured`: запрос не ждёт 90
+секунд и не создаёт HITL-сессию; при следующем кандидате alias он сразу уходит
+в fallback, а без него ошибка с
 `verification_reason=auth`/`verification_action=env_config` приходит как
-`503 verification_required` (`code=auth_required`), а
+`503 verification_required` (`code=auth_required`, `id=null`), а
 `verification.instruction` подсказывает проверить
 `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` и `GIGA_CA_BUNDLE`.
 
@@ -198,8 +200,10 @@ OAuth-запросы не отправляются. TLS-проверка при 
 - `5xx` → `502 upstream_error`; сетевые ошибки и таймауты → `503
   upstream_unavailable`.
 - Без креденшелов native chat отвечает `503 provider_not_configured`, native
-  health — `503`; через gateway — `503 verification_required`
-  (`code=auth_required`).
+  health — `503`. `provider_not_configured` — non-parkable: запрос не ждёт
+  90 секунд и не создаёт HITL-сессию; через gateway это fallback к следующему
+  кандидату alias или `503 verification_required` (`code=auth_required`) без
+  `verification.id`.
 
 ## Ограничения
 

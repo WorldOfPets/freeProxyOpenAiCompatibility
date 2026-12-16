@@ -39,11 +39,12 @@ export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"
   `uv run python scripts/check_upstreams.py`) → `FAIL`/`503` с detail про
   `GIGA_CA_BUNDLE`;
 - native chat → `503 provider_not_configured`;
-- через gateway (когда следующего кандидата в алиасе нет) клиент получает
-  `503 verification_required` (`code=auth_required`,
-  `verification_action=env_config`); `verification.instruction` подсказывает
-  проверить `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` и
-  `GIGA_CA_BUNDLE`;
+- через gateway ошибка non-parkable: запрос не ждёт 90 секунд и не создаёт
+  HITL-сессию; при следующем кандидате alias он сразу уходит в fallback, а без
+  него клиент получает `503 verification_required` (`code=auth_required`,
+  `verification_action=env_config`, `id=null`); `verification.instruction`
+  подсказывает проверить `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET`
+  и `GIGA_CA_BUNDLE`;
 - OAuth-запрос не отправляется.
 
 Исправьте путь, пересоберите bundle (`uv run freeproxy-ca install --force`)
@@ -70,8 +71,10 @@ upstream_rate_limited`. Физлицам доступен один поток �
 ## `provider_not_configured`
 
 Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`.
-Native chat отвечает `503`, native health — `503`; через gateway — `503
-verification_required` (`code=auth_required`).
+Native chat отвечает `503`, native health — `503`. Ошибка non-parkable: запрос
+не ждёт 90 секунд и не создаёт HITL-сессию; через gateway это fallback к
+следующему кандидату alias или `503 verification_required`
+(`code=auth_required`) без `verification.id`.
 `uv run python scripts/check_upstreams.py` показывает строку `native giga` с
 detail об отсутствующих креденшелах.
 

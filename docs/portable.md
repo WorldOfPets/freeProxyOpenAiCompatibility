@@ -146,8 +146,8 @@ journalctl --user -u freeproxy.service -f
   reparse points в data tree отклоняются. `doctor` не выдаёт бессмысленное
   предупреждение про `chmod`.
 - Все команды завершения процессов сначала проверяют командную строку
-  (`/proc/<pid>/cmdline` или `Win32_Process`), поэтому чужие процессы не
-  затрагиваются.
+  (`/proc/<pid>/cmdline`, `ps` на macOS/без `/proc` или `Win32_Process`),
+  поэтому чужие процессы не затрагиваются.
 
 ## CI и релизы
 
@@ -159,9 +159,12 @@ journalctl --user -u freeproxy.service -f
 3. smoke-тест core-архива;
 4. публикация архивов, `SHA256SUMS` и CycloneDX SBOM в GitHub Release.
 
-`.github/workflows/ci.yml` прогоняет тесты и собирает/проверяет core-архивы
-на обеих ОС; POSIX-специфичные тесты помечены `requires_posix` и пропускаются
-на Windows.
+`.github/workflows/ci.yml` прогоняет тесты на `ubuntu-latest`,
+`windows-latest` и `macos-latest` (отдельный job `test-macos`), а
+собирает/проверяет portable core-архивы только на Windows и Linux;
+POSIX-специфичные тесты помечены `requires_posix` и пропускаются на Windows.
+macOS в CI проверяется только тестами — portable-сборка для macOS не
+выпускается.
 
 Версионирование, CHANGELOG и правила пересборки portable snapshot после
 релиза описаны в [release.md](release.md).

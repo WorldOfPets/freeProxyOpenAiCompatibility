@@ -1531,7 +1531,8 @@ def load_proxy_config(
     except FileNotFoundError:
         raise ConfigurationError(
             f"Providers config not found: {config_path}. "
-            "Copy config/providers.json or set FP_PROVIDERS_FILE."
+            "Run from the project root (where .env and config/providers.json "
+            "live) or set FP_PROVIDERS_FILE."
         ) from None
     except OSError as exc:
         raise ConfigurationError(

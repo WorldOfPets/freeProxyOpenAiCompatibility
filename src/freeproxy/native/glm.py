@@ -858,7 +858,7 @@ class GlmService:
                 f"GLM auth store is unreadable: {exc}",
                 "provider_not_configured",
                 verification_reason="auth",
-                verification_action="browser_login",
+                verification_action="none",
             ) from exc
         return data or {}
 

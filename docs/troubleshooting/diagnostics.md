@@ -37,7 +37,12 @@ Playwright/Chromium, `config/providers.json`, egress-пул (`FP_PROXY_MODE` /
 `FP_PROXY_URLS`: пустой или невалидный URL, private/loopback без
 `FP_PROXY_ALLOW_PRIVATE`, отсутствие opt-in, несовместимость giga с
 `GIGA_VERIFY_SSL=false`) и запущенный шлюз (`/health`, `/readyz`,
-`/v1/models`). Exit code `0` — нет ERROR, `1` — есть хотя бы одна ERROR.
+`/v1/models`). Проверка браузера не ограничивается кэшем или наличием файла:
+для найденного Chrome/Chromium doctor делает короткий реальный probe запуска
+(headless, временный профиль). Если бинарник есть, но не стартует, или в
+каталоге Chromium нет исполняемого файла, выводится WARN с подсказкой
+`uv run playwright install chromium`. Exit code `0` — нет ERROR, `1` — есть
+хотя бы одна ERROR.
 Секреты в вывод не попадают. `FP_HOST` — это голое имя хоста или IP
 без схемы и порта; IPv6 можно писать как `::1` или `[::1]`.
 
@@ -156,16 +161,18 @@ uv run freeproxy-logs --follow
 ```
 
 `freeproxy-down` читает PID-файл из каталога состояния
-(`$XDG_STATE_HOME/freeproxy` или `~/.local/state/freeproxy` на Linux,
+(`$XDG_STATE_HOME/freeproxy` или `~/.local/state/freeproxy` на Linux и macOS,
 `%LOCALAPPDATA%\FreeProxyAPI\state` на Windows, `$FP_HOME/state` в portable
-сборке), проверяет командную строку процесса через `/proc/<pid>/cmdline` или
-`Win32_Process`, что это действительно freeproxy, и только затем завершает его
+сборке), проверяет командную строку процесса через `/proc/<pid>/cmdline`
+(Linux), `ps` (macOS и POSIX без `/proc`) или `Win32_Process` (Windows), что
+это действительно freeproxy, и только затем завершает его
 (SIGTERM, при необходимости SIGKILL; на Windows — мягкий `taskkill`, затем
 `taskkill /F` только если процесс не завершился).
 Чужие процессы не трогаются. `--force` без PID-файла ищет слушателя порта:
 сначала проверяет, что `/health` отвечает payload'ом FreeProxyAPI, затем
-находит PID через `/proc/net/tcp` и fd-ссылки (Linux) или `netstat -ano`
-(Windows) и повторяет проверку командной строки перед завершением; если порт
+находит PID через `/proc/net/tcp` и fd-ссылки (Linux), `lsof`
+(macOS/POSIX без `/proc`) или `netstat -ano` (Windows) и повторяет проверку
+командной строки перед завершением; если порт
 занят чужим сервисом, сигнал не отправляется. `freeproxy-logs` читает
 `gateway.log` оттуда же; `--path` задаёт другой файл.
 
@@ -185,7 +192,9 @@ Exit codes:
 `> gateway.log`) возвращается к смещению 0 и читает заново; неполная строка
 показывается только после прихода `\n`.
 
-`freeproxy-down` и `freeproxy-logs` работают на Linux и Windows: на Linux
-используется `/proc`, на Windows — `netstat -ano` и Win32 API.
+`freeproxy-down` и `freeproxy-logs` работают на Linux, macOS и Windows: на Linux
+используется `/proc`, на macOS и других POSIX-системах без `/proc` — `ps` и
+`lsof`, на Windows — `netstat -ano` и Win32 API. Portable-сборка по-прежнему
+поддерживается только на Windows и Linux.
 `freeproxy-down --json` при успехе печатает `{running, pid, action, stopped}`,
 а при ошибке — `{"ok": false, "error": ...}`.

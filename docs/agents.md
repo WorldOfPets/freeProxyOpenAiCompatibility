@@ -84,15 +84,15 @@ $env:FREEPROXY_API_KEY = "<client key>"
 
 | Алиас | Маршрут |
 | --- | --- |
-| `auto` | GLM Flash → Qwen Max → DeepSeek Chat → Arena |
-| `fast` | GLM Flash → Qwen Plus → DeepSeek Chat → Arena |
-| `coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena |
-| `reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max |
+| `auto` | DeepSeek Chat → Qwen Max → GLM 5.3 Flash → Arena |
+| `fast` | DeepSeek Chat → Qwen Plus → GLM 5.3 Flash → Arena |
+| `coding` | DeepSeek Chat → Qwen 3.7 Plus → GLM 4.7 → Arena |
+| `reasoning` | DeepSeek Reasoner → Qwen Max → GLM 5.3 |
 | `vision` | Qwen 3.8 Max → GLM-5v |
 | `arena-ai` | Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat |
 
 Arena в цепочках `auto`/`fast`/`coding` — local opt-in. Пока она выключена, эти
-алиасы идут в GLM/Qwen/DeepSeek, а `arena-ai` начинается с Qwen. `arena-ai` —
+алиасы идут в DeepSeek/Qwen/GLM, а `arena-ai` начинается с Qwen. `arena-ai` —
 experimental (ToS/аккаунт risk), `tools: false`.
 
 Namespaced ID, например `glm/glm-4.7`, `qwen/qwen3.7-plus` и

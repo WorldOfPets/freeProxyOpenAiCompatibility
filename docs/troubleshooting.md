@@ -89,7 +89,10 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/status
 
 ### `Providers config not found`
 
-`FP_PROVIDERS_FILE` указывает не туда. Из корня проекта:
+В текущем каталоге нет `config/providers.json` или `FP_PROVIDERS_FILE`
+указывает не туда. Сообщение теперь прямо подсказывает запустить команду из
+корня проекта (где лежат `.env` и `config/providers.json`). Перейдите в корень
+проекта (`cd freeProxyOpenAiCompatibility`) или явно задайте файл:
 
 ```bash
 FP_PROVIDERS_FILE=config/providers.json uv run freeproxy
@@ -124,15 +127,28 @@ fail-closed: ошибка появляется до записи `.env`, бэк�
 
 ## Токены провайдеров
 
+Если `freeproxy-up` напечатал `FreeProxyAPI started, but no provider is
+authorized yet`, шлюз запущен, но ни один провайдер ещё не авторизован:
+выполните `uv run freeproxy-auth login deepseek` (или `login qwen`) и снова
+запустите `uv run freeproxy-up`. `login all` авторизует DeepSeek, Qwen и GLM;
+Arena и YandexGPT подключаются только явными `login arena` и `login yandex`.
+GLM после логина отвечает fail-closed (`captcha_failed`).
+
 Сначала:
 
 ```bash
 uv run freeproxy-auth status
 ```
 
-Если провайдер `not configured`/`EXPIRED`, повторите
+Для первого входа достаточно одного провайдера — начните с
+`uv run freeproxy-auth login deepseek` (или `qwen`). Если провайдер
+`not configured`/`EXPIRED`, повторите
 `uv run freeproxy-auth login <provider>`; перезапуск `freeproxy` обычно не нужен,
-потому что нативные провайдеры читают store при каждом запросе. Полная
+потому что нативные провайдеры читают store при каждом запросе. Ошибка
+`provider_not_configured` non-parkable: запрос не ждёт 90 секунд и не создаёт
+HITL-сессию, а сразу уходит в fallback к следующему кандидату alias или
+получает `503`. Если Qwen отвечает `503 browser_unavailable`, установите Google
+Chrome или выполните `uv run playwright install chromium`. Полная
 инструкция — [auth.md](auth.md).
 
 Arena использует cookies, а не token: `SKIP arena: disabled` в checker означает,

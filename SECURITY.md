@@ -15,8 +15,8 @@ captured auth files. Redact logs before attaching them.
 ## If a token leaked
 
 1. Revoke the leaked credential and log in again:
-   `uv run freeproxy-auth login <provider>` (or `login all`), then confirm with
-   `uv run freeproxy-auth status`.
+   `uv run freeproxy-auth login <provider>` (or `login all` for DeepSeek, Qwen
+   and GLM), then confirm with `uv run freeproxy-auth status`.
 2. Rotate client keys in `FP_API_KEYS` and restart the proxy.
 3. Check access logs and `/admin/*` state for unexpected usage.
 4. If the leak came from this repository, report it through the private

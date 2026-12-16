@@ -50,6 +50,7 @@ import httpx
 from dotenv import dotenv_values
 
 from . import opencode, paths, state
+from .auth.store import AuthStoreError, TokenStore
 from .ca import CAError, resolve_install_dir
 from .ca import install as install_ca
 from .cli_io import make_output_robust
@@ -61,7 +62,7 @@ from .config import (
     is_placeholder_key,
     load_proxy_config,
     parse_env_bool,
-    resolve_auth_store_path,
+    resolve_auth_store_path_layers,
     resolve_giga_env,
 )
 from .doctor import ERROR, Finding, render, run_checks
@@ -730,16 +731,30 @@ def _set_last_env_value(text: str, key: str, value: str) -> str:
 # Doctor / CA
 
 
+def _plausible_api_key(value: str) -> bool:
+    key = value.strip()
+    return (
+        bool(key)
+        and "${" not in key
+        and not any(char in key for char in "\r\n")
+        and not is_placeholder_key(key)
+    )
+
+
 def _giga_credentials(raw: Mapping[str, str], env_file: Mapping[str, str] | None = None) -> bool:
     """True when GIGA_AUTH_KEY or a complete client pair is configured.
 
     Process environment wins over *env_file*, and inside each source the
-    canonical ``GIGA_*`` name wins over ``FP_GIGA_*``.
+    canonical ``GIGA_*`` name wins over ``FP_GIGA_*``. Placeholder and
+    unexpanded values are rejected so a copied ``.env.example`` cannot make
+    the provider look ready (or trigger the CA install) by accident.
     """
     auth_key = resolve_giga_env(raw, "GIGA_AUTH_KEY", env_file) or ""
     client_id = resolve_giga_env(raw, "GIGA_CLIENT_ID", env_file) or ""
     client_secret = resolve_giga_env(raw, "GIGA_CLIENT_SECRET", env_file) or ""
-    return bool(auth_key) or bool(client_id and client_secret)
+    return _plausible_api_key(auth_key) or (
+        _plausible_api_key(client_id) and _plausible_api_key(client_secret)
+    )
 
 
 def _bundle_loads(path: Path) -> bool:
@@ -1179,19 +1194,94 @@ def check_models(client: httpx.Client, origin: str, key: str) -> None:
         )
 
 
-def _provider_count(cwd: Path, raw: Mapping[str, str]) -> int | None:
+def _configured_provider_names(
+    cwd: Path,
+    raw: Mapping[str, str],
+    *,
+    process_env: Mapping[str, str] | None = None,
+    env_file: Mapping[str, str] | None = None,
+) -> list[str] | None:
+    """Return enabled providers that have usable credentials (no secrets).
+
+    DeepSeek/Qwen/GLM/Arena need a non-expired token or cookies in the auth
+    store; GigaChat needs ``GIGA_AUTH_KEY`` or a complete client pair; Yandex
+    needs an API key + folder ID from env, config or the store. Returns
+    ``None`` when the providers registry cannot be read.
+    """
     providers_file = Path((env_value(raw, "FP_PROVIDERS_FILE") or "config/providers.json").strip())
     if not providers_file.is_absolute():
         providers_file = cwd / providers_file
-    try:
-        config = load_proxy_config(
-            providers_file,
-            env=raw,
-            auth_store=resolve_auth_store_path(raw),
+    # Match Settings / initializer.providers.store_path layer precedence:
+    # process environment wins over .env, and a blank process value means the
+    # default store instead of falling through to .env.
+    if process_env is None and env_file is None:
+        store_path = resolve_auth_store_path_layers(process_env=raw)
+    else:
+        process_layer = raw if process_env is None else process_env
+        store_path = resolve_auth_store_path_layers(
+            dotenv_values=env_file,
+            process_env=process_layer,
         )
+    if not store_path.is_absolute():
+        store_path = cwd / store_path
+    try:
+        config = load_proxy_config(providers_file, env=raw, auth_store=store_path)
     except (ConfigurationError, OSError, UnicodeError):
         return None
-    return sum(1 for provider in config.providers if provider.enabled)
+    try:
+        store_status = TokenStore(store_path).status()
+    except (AuthStoreError, OSError, OverflowError, UnicodeError):
+        store_status = {}
+    if process_env is not None:
+        giga_ready = _giga_credentials(process_env, env_file)
+    else:
+        giga_ready = _giga_credentials(raw)
+
+    ready: list[str] = []
+    for provider in config.providers:
+        if not provider.enabled:
+            continue
+        key = provider.native or provider.id
+        if key in {"deepseek", "qwen", "glm", "arena"}:
+            state_info = store_status.get(key)
+            ok = (
+                isinstance(state_info, Mapping)
+                and bool(state_info.get("configured"))
+                and not bool(state_info.get("expired"))
+            )
+        elif key == "giga":
+            ok = giga_ready
+        elif key == "yandex":
+            state_info = store_status.get("yandex")
+            store_ok = isinstance(state_info, Mapping) and bool(state_info.get("configured"))
+            env_key = (env_value(raw, "YANDEX_API_KEY") or "").strip()
+            env_folder = (env_value(raw, "YANDEX_FOLDER_ID") or "").strip()
+            env_ok = _plausible_api_key(env_key) and bool(
+                re.fullmatch(r"[A-Za-z0-9_-]{1,64}", env_folder)
+            )
+            config_key = provider.api_key.get_secret_value().strip()
+            config_folder = provider.folder_id.strip()
+            config_ok = _plausible_api_key(config_key) and bool(
+                re.fullmatch(r"[A-Za-z0-9_-]{1,64}", config_folder)
+            )
+            ok = store_ok or env_ok or config_ok
+        else:
+            api_key = provider.api_key.get_secret_value().strip()
+            ok = not provider.auth_required or _plausible_api_key(api_key)
+        if ok:
+            ready.append(provider.id)
+    return ready
+
+
+def _provider_count(
+    cwd: Path,
+    raw: Mapping[str, str],
+    *,
+    process_env: Mapping[str, str] | None = None,
+    env_file: Mapping[str, str] | None = None,
+) -> int | None:
+    names = _configured_provider_names(cwd, raw, process_env=process_env, env_file=env_file)
+    return None if names is None else len(names)
 
 
 # ---------------------------------------------------------------------------
@@ -1585,7 +1675,10 @@ def _run(args: argparse.Namespace) -> UpResult:
     finally:
         client.close()
 
-    provider_count = _provider_count(cwd, merged_env(cwd))
+    ready_providers = _configured_provider_names(
+        cwd, raw, process_env=process_env, env_file=env_file
+    )
+    provider_count = None if ready_providers is None else len(ready_providers)
 
     # 5. OpenCode decision --------------------------------------------------
     print()
@@ -1609,16 +1702,32 @@ def _run(args: argparse.Namespace) -> UpResult:
 
     # 6. Summary (before any launch, so captured output stays readable) ------
     print()
-    print("FreeProxyAPI ready")
-    print(f"  gateway   {origin}")
-    print(f"  log       {gateway_log or 'not started by freeproxy-up'}")
-    if not key:
-        print("  auth      anonymous (FP_ALLOW_ANONYMOUS=true)")
-    if provider_count is None:
-        print("  providers unknown")
+    if ready_providers:
+        print("FreeProxyAPI ready")
+        print(f"  gateway   {origin}")
+        print(f"  log       {gateway_log or 'not started by freeproxy-up'}")
+        if not key:
+            print("  auth      anonymous (FP_ALLOW_ANONYMOUS=true)")
+        print(f"  providers {len(ready_providers)} configured: {', '.join(ready_providers)}")
+        print(f"  opencode  {opencode_state}")
     else:
-        print(f"  providers {provider_count}")
-    print(f"  opencode  {opencode_state}")
+        if ready_providers is None:
+            print("FreeProxyAPI started, but provider authorization could not be determined")
+        else:
+            print("FreeProxyAPI started, but no provider is authorized yet")
+        print(f"  gateway   {origin}")
+        print(f"  log       {gateway_log or 'not started by freeproxy-up'}")
+        if not key:
+            print("  auth      anonymous (FP_ALLOW_ANONYMOUS=true)")
+        if ready_providers is None:
+            print("  providers unknown")
+        else:
+            print("  providers 0 configured")
+        print("  next: uv run freeproxy-auth login deepseek")
+        print("        (or qwen / giga, then re-run `uv run freeproxy-up`)")
+        if key:
+            print("  client key: FP_API_KEYS in .env (value not printed)")
+        print(f"  opencode  {opencode_state}")
 
     # 7. OpenCode launch ----------------------------------------------------
     if opencode_state == "launched":

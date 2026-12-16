@@ -193,6 +193,23 @@ def _auth_expired_error() -> NativeError:
     )
 
 
+BROWSER_UNAVAILABLE_MESSAGE = (
+    "Qwen browser could not start. Run `uv run playwright install chromium` "
+    "(or install Google Chrome and set FP_AUTH_BROWSER_CHANNEL / "
+    "FP_AUTH_CHROME_PATH; profile directory: FP_AUTH_BROWSER_DIR)."
+)
+
+
+def _browser_unavailable_error() -> NativeError:
+    """Return a safe 503 for local Playwright/Chromium startup failures.
+
+    The code is not a verification signal, so the gateway never opens a HITL
+    session or parks the request for a browser it cannot launch. Raw Chromium
+    text is intentionally omitted: it can contain proxy credentials or paths.
+    """
+    return NativeError(503, BROWSER_UNAVAILABLE_MESSAGE, "browser_unavailable")
+
+
 def _parse_models_payload(payload: Any) -> list[str] | None:
     """Parse both observed ``/api/v2/models`` shapes, preserving order.
 
@@ -1072,9 +1089,10 @@ class QwenBrowserTransport:
             token = str(auth.get("token") or "")
             proxy_index, proxy = self._select_proxy()
             self._proxy_index = proxy_index
-            from playwright.async_api import async_playwright
 
             try:
+                from playwright.async_api import async_playwright
+
                 self._playwright = await async_playwright().start()
                 launch_args = ["--disable-blink-features=AutomationControlled"]
                 context_options: dict[str, Any] = {}
@@ -1126,9 +1144,7 @@ class QwenBrowserTransport:
                         # the nearby context_options can contain proxy
                         # credentials. Only the type is safe.
                         logger.warning(
-                            "Qwen: persistent profile %s is unusable (%s); "
-                            "using an isolated context",
-                            self.profile_dir,
+                            "Qwen: persistent profile is unusable (%s); using an isolated context",
                             type(exc).__name__,
                         )
                         await self._close_context()
@@ -1179,7 +1195,12 @@ class QwenBrowserTransport:
                     self._mark_proxy_failure(proxy_index, type(exc).__name__)
                 self._invalidate_models_cache()
                 await self._close_browser()
-                raise
+                if not isinstance(exc, Exception) or isinstance(exc, NativeError):
+                    raise
+                # Never log the exception text or a traceback here: Chromium
+                # launch errors can embed proxy credentials and profile paths.
+                logger.warning("Qwen: browser start failed (%s)", type(exc).__name__)
+                raise _browser_unavailable_error() from exc
 
     @staticmethod
     def _normalize_cookies(raw: Any) -> list[dict[str, Any]]:
@@ -2420,12 +2441,12 @@ def create_qwen_app(
                 content=native_error_body(failure),
             )
         except Exception as exc:
-            logger.exception("native Qwen error")
+            logger.warning("native Qwen error: %s", type(exc).__name__)
             return JSONResponse(
                 status_code=502,
                 content={
                     "error": {
-                        "message": f"Native Qwen error: {exc}",
+                        "message": "Native Qwen error; check gateway logs",
                         "type": "upstream_error",
                         "code": "native_error",
                         "param": None,

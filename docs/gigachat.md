@@ -156,9 +156,11 @@ GIGA_TIMEOUT_SECONDS=120
 
 - native `/health` → `503` с detail про `GIGA_CA_BUNDLE`;
 - native chat → `503 provider_not_configured`;
-- через gateway (когда следующего кандидата в алиасе нет) клиент получает
-  `503 verification_required` (`code=auth_required`,
-  `verification_action=env_config`); `verification.instruction` подсказывает
+- через gateway `provider_not_configured` — non-parkable: запрос не ждёт 90
+  секунд и не создаёт HITL-сессию; при следующем кандидате alias он сразу
+  уходит в fallback, а без него клиент получает `503 verification_required`
+  (`code=auth_required`, `verification_action=env_config`, `id=null`);
+  `verification.instruction` подсказывает
   проверить `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` и
   `GIGA_CA_BUNDLE`;
 - OAuth-запрос не отправляется.
@@ -379,7 +381,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `2xx`, но стрим не начинается или пустой | Ответ не с `text/event-stream` или `204` даёт обычную JSON-ошибку до старта потока; SSE без кадров `data:` отдаёт data-кадр с `error` (`upstream_error`) и `data: [DONE]`. Upstream-ответ закрывается. |
 | `5xx upstream_unavailable`/`upstream_error` | Временная ошибка OAuth/chat; verification-полей нет. Работает обычный fallback/breaker. |
 | `404 model_not_found` / ошибка модели | Возьмите имя из `GET /v1/models` (`giga/...`) или проверьте `GIGA_MODEL`. |
-| `503 provider_not_configured` | Native-ответ. Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`; либо при `GIGA_VERIFY_SSL=true` CA bundle отсутствует, не читается или не загружается как PEM. Через gateway (когда следующего кандидата в алиасе нет) клиент видит `503 verification_required` с `code=auth_required`. |
+| `503 provider_not_configured` | Native-ответ. Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`; либо при `GIGA_VERIFY_SSL=true` CA bundle отсутствует, не читается или не загружается как PEM. Non-parkable: запрос не ждёт 90 c и не создаёт HITL-сессию; через gateway это fallback к следующему кандидату alias или `503 verification_required` с `code=auth_required` без `verification.id`. |
 | `502 upstream_error` про `function_call without a name` | GigaChat вернул legacy-вызов без имени; OpenAI-клиент такую форму использовать не может. Повторите запрос; если повторяется — проверьте описание функции. |
 
 Подробнее по остальным ошибкам: [providers/gigachat-adapter.md](providers/gigachat-adapter.md).

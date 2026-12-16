@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -45,8 +48,37 @@ TERM_TIMEOUT_SECONDS = 10.0
 KILL_TIMEOUT_SECONDS = 2.0
 POLL_INTERVAL_SECONDS = 0.1
 _NETWORK_TIMEOUT_SECONDS = 3.0
+_PROCESS_PROBE_TIMEOUT_SECONDS = 5.0
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
-PROC_ROOT = Path("/proc")
+_DEFAULT_PROC_ROOT = Path("/proc")
+PROC_ROOT = _DEFAULT_PROC_ROOT
+_LSOF_FALLBACKS = ("/usr/sbin/lsof", "/usr/bin/lsof")
+
+# Flat `ps -o command=` text has no quoting, so paths with spaces cannot be
+# split reliably with shlex. These anchored patterns accept a python/pythonX.Y
+# executable (or console script / python script) whose path may contain spaces,
+# while rejecting unrelated commands that only mention the marker in arguments.
+_COMMAND_FREEPROXY = r"freeproxy(?:\.exe)?"
+_COMMAND_PYTHON = r"python(?:[0-9]+(?:\.[0-9]+)*)?"
+_COMMAND_PATH_PREFIX = r"(?:/|\.{1,2}/)(?:(?!\s/)[^\n])*?/"
+_GATEWAY_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern)
+    for pattern in (
+        rf"^{_COMMAND_FREEPROXY}(?:\s|$)",
+        rf"^{_COMMAND_PATH_PREFIX}{_COMMAND_FREEPROXY}(?:\s|$)",
+        rf"^{_COMMAND_PYTHON}\s+-m\s+freeproxy(?:\.__main__)?(?:\s|$)",
+        rf"^{_COMMAND_PATH_PREFIX}{_COMMAND_PYTHON}\s+-m\s+"
+        r"freeproxy(?:\.__main__)?(?:\s|$)",
+        rf"^{_COMMAND_PYTHON}\s+-m\s+uvicorn\s+[^\n]*?"
+        r"(?<!\S)freeproxy\.main:app(?:\s|$)",
+        rf"^{_COMMAND_PATH_PREFIX}{_COMMAND_PYTHON}\s+-m\s+uvicorn\s+[^\n]*?"
+        r"(?<!\S)freeproxy\.main:app(?:\s|$)",
+        rf"^{_COMMAND_PYTHON}\s+(?:{_COMMAND_PATH_PREFIX})?"
+        rf"{_COMMAND_FREEPROXY}(?:\s|$)",
+        rf"^{_COMMAND_PATH_PREFIX}{_COMMAND_PYTHON}\s+(?:{_COMMAND_PATH_PREFIX})?"
+        rf"{_COMMAND_FREEPROXY}(?:\s|$)",
+    )
+)
 _TERM_SIGNAL = getattr(signal, "SIGTERM", 15)
 if sys.platform == "win32":
     # Internal selector: Windows has no SIGKILL and os.kill maps both common
@@ -156,8 +188,57 @@ def _cmdline_windows(pid: int) -> list[str] | None:
         local_free(ctypes.cast(argv, ctypes.c_void_p))
 
 
-def _cmdline(pid: int, proc_root: Path | None = None) -> list[str] | None:
-    """Return ``argv`` for *pid* or ``None`` when it cannot be inspected."""
+def _ps_fallback_enabled(root: Path) -> bool:
+    """Whether POSIX ``ps``/``lsof`` fallbacks should be used.
+
+    macOS has no ``/proc``; other non-Windows POSIX systems without it get
+    the same best-effort fallback.
+    """
+    if sys.platform == "win32":
+        return False
+    return sys.platform == "darwin" or not root.exists()
+
+
+def _ps_command_line(pid: int) -> str | None:
+    """Return the flat ``ps`` command line for *pid* (macOS fallback)."""
+    try:
+        completed = subprocess.run(
+            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_PROCESS_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if getattr(completed, "returncode", 0) != 0:
+        return None
+    text = completed.stdout.strip()
+    return text or None
+
+
+def _split_ps_command(text: str) -> list[str]:
+    try:
+        argv = shlex.split(text)
+    except ValueError:
+        argv = text.split()
+    return argv
+
+
+def _cmdline_ps(pid: int) -> list[str] | None:
+    """Return ``argv`` for *pid* through ``ps`` (macOS / non-``/proc``)."""
+    text = _ps_command_line(pid)
+    if not text:
+        return None
+    return _split_ps_command(text) or None
+
+
+def _cmdline_with_text(
+    pid: int, proc_root: Path | None = None
+) -> tuple[list[str] | None, str | None]:
+    """Return ``(argv, flat_ps_text)``; only the ps fallback has text."""
     root = PROC_ROOT if proc_root is None else proc_root
     try:
         raw = (root / str(pid) / "cmdline").read_bytes()
@@ -165,11 +246,22 @@ def _cmdline(pid: int, proc_root: Path | None = None) -> list[str] | None:
         raw = None
     if raw is not None:
         if not raw:
-            return []
-        return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
-    if proc_root is None and sys.platform == "win32":
-        return _cmdline_windows(pid)
-    return None
+            return [], None
+        return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part], None
+    if proc_root is None:
+        if sys.platform == "win32":
+            return _cmdline_windows(pid), None
+        if _ps_fallback_enabled(root):
+            text = _ps_command_line(pid)
+            if not text:
+                return None, None
+            return _split_ps_command(text) or None, text
+    return None, None
+
+
+def _cmdline(pid: int, proc_root: Path | None = None) -> list[str] | None:
+    """Return ``argv`` for *pid* or ``None`` when it cannot be inspected."""
+    return _cmdline_with_text(pid, proc_root)[0]
 
 
 def _looks_like_gateway(argv: Sequence[str]) -> bool:
@@ -203,9 +295,39 @@ def _looks_like_gateway(argv: Sequence[str]) -> bool:
     return module == "uvicorn" and "freeproxy.main:app" in argv[3:]
 
 
+def _looks_like_gateway_command(text: str) -> bool:
+    """Recognise a flat ps command line, including paths with spaces."""
+    stripped = text.strip()
+    if not stripped or any(char in stripped for char in "\r\n\0"):
+        return False
+    return any(pattern.match(stripped) for pattern in _GATEWAY_COMMAND_PATTERNS)
+
+
 def _is_gateway_process(pid: int) -> bool:
-    argv = _cmdline(pid)
-    return bool(argv) and _looks_like_gateway(argv)
+    argv, ps_text = _cmdline_with_text(pid)
+    if argv and _looks_like_gateway(argv):
+        return True
+    return ps_text is not None and _looks_like_gateway_command(ps_text)
+
+
+def _ps_state(pid: int) -> str | None:
+    """Return the first ``ps`` STAT column character for *pid*, if available."""
+    try:
+        completed = subprocess.run(
+            ["ps", "-ww", "-p", str(pid), "-o", "stat="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_PROCESS_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if getattr(completed, "returncode", 0) != 0:
+        return None
+    text = completed.stdout.strip()
+    return text.split()[0] if text else None
 
 
 def _exited(pid: int) -> bool:
@@ -216,11 +338,18 @@ def _exited(pid: int) -> bool:
         # Windows has no zombies: a live handle means a live process.
         return False
     try:
-        stat = (PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        stat_text = (PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
     except OSError:
+        # Existing fake /proc trees in tests stop here; real macOS has no
+        # /proc at all, so consult `ps` for the zombie state there.
+        if (PROC_ROOT == _DEFAULT_PROC_ROOT or not PROC_ROOT.exists()) and _ps_fallback_enabled(
+            PROC_ROOT
+        ):
+            status = _ps_state(pid)
+            return status is not None and status.startswith("Z")
         return False
-    close = stat.rfind(")")
-    fields = stat[close + 1 :].split()
+    close = stat_text.rfind(")")
+    fields = stat_text[close + 1 :].split()
     return bool(fields) and fields[0] == "Z"
 
 
@@ -432,11 +561,52 @@ def _listener_pid_windows(port: int) -> int | None:
     return None
 
 
+def _lsof_command() -> str | None:
+    found = shutil.which("lsof")
+    if found:
+        return found
+    for candidate in _LSOF_FALLBACKS:
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _listener_pid_lsof(port: int) -> int | None:
+    """Return the listening PID for *port* through ``lsof`` (macOS fallback)."""
+    command = _lsof_command()
+    if command is None:
+        return None
+    try:
+        completed = subprocess.run(
+            [command, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_PROCESS_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if getattr(completed, "returncode", 0) != 0:
+        return None
+    for line in completed.stdout.splitlines():
+        text = line.strip()
+        if not text.startswith("p"):
+            continue
+        value = text[1:]
+        if value.isdigit():
+            pid = int(value)
+            if pid > 0:
+                return pid
+    return None
+
+
 def _listener_pid(port: int, proc_root: Path | None = None) -> int | None:
     """Best-effort PID owning the listening socket for *port*."""
+    root = PROC_ROOT if proc_root is None else proc_root
     targets = {f"socket:[{inode}]" for inode in _listener_inodes(port, proc_root)}
     if targets:
-        root = PROC_ROOT if proc_root is None else proc_root
         try:
             entries = list(root.iterdir())
         except OSError:
@@ -455,8 +625,11 @@ def _listener_pid(port: int, proc_root: Path | None = None) -> int | None:
                     continue
                 if link in targets:
                     return int(entry.name)
-    if proc_root is None and sys.platform == "win32":
-        return _listener_pid_windows(port)
+    if proc_root is None:
+        if sys.platform == "win32":
+            return _listener_pid_windows(port)
+        if _ps_fallback_enabled(root):
+            return _listener_pid_lsof(port)
     return None
 
 

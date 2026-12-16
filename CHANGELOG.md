@@ -19,9 +19,37 @@ The release process is described in [docs/release.md](docs/release.md).
   deprecated httpx `verify=<str>` path; a missing, unreadable or unloadable CA
   bundle stays fail-closed with `verify=True`, and `scripts/check_upstreams.py`
   reports `native giga` as `FAIL` for an unloadable PEM (#154).
+- Shipped aliases now start with DeepSeek (`auto`/`fast`/`coding`) and put Qwen
+  before GLM in `reasoning`; OpenCode model labels, examples and docs follow
+  the new order (issue #212).
+- `freeproxy-auth login all` now authorizes only DeepSeek, Qwen and GLM (also
+  with `--headless`); Arena and Yandex require explicit `login arena` /
+  `login yandex`, and first-login hints suggest `login deepseek` (#212).
+- `docs/getting-started.md` is rewritten around a five-minute first run
+  (`uv sync`, one provider login, `freeproxy-up`, check, agent setup) with
+  manual Windows/Linux steps moved to an appendix (#212).
+- CI now runs the test suite on macOS in a separate `test-macos` job; portable
+  archives are still built only for Windows and Linux (#212).
 
 ### Fixed
 
+- `provider_not_configured` (missing or unreadable token/credentials) is now
+  non-parkable: the request does not wait `FP_VERIFICATION_HOLD_SECONDS` (90 s)
+  or open a HITL session, but immediately falls back to the next alias target
+  or returns `503` without a session (#212).
+- Qwen browser/Playwright startup failures now return `503
+  browser_unavailable` with the `uv run playwright install chromium` hint
+  instead of a raw exception, without leaking exception text or profile paths
+  and without parking the request (#212).
+- `freeproxy-up` no longer reports `FreeProxyAPI ready` without an authorized
+  provider: it prints `FreeProxyAPI started, but no provider is authorized
+  yet`, `next: uv run freeproxy-auth login deepseek` and the `FP_API_KEYS in
+  .env` reminder (#212).
+- `freeproxy-down` process and port-owner lookup now also works on macOS
+  through `ps`/`lsof` fallbacks; `freeproxy-doctor` performs a real short
+  browser startup probe instead of only checking browser paths/cache, and the
+  missing `config/providers.json` error suggests running from the project root
+  (#212).
 - `freeproxy-check --timeout` now rejects `nan`, `inf` and overflowing values
   such as `1e400` with exit 2 instead of running an unbounded or undefined
   probe (#187).

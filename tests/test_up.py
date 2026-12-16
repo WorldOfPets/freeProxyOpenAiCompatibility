@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
@@ -16,6 +17,7 @@ from pydantic import ValidationError
 from freeproxy import up
 from freeproxy.config import Settings
 from freeproxy.doctor import ERROR, WARN, Finding
+from freeproxy.initializer import providers as initializer_providers
 from tests.test_doctor import TEST_CA_PEM
 
 from ._platform import (
@@ -27,6 +29,7 @@ from ._platform import (
 
 KEY = "client-key-0123456789abcdef"
 ADMIN_KEY = "admin-key-0123456789abcdef"
+REPO_PROVIDERS = Path(__file__).resolve().parents[1] / "config" / "providers.json"
 
 # Captured before the autouse fixture replaces the module attribute.
 _REAL_PORT_IS_FREE = up._port_is_free
@@ -61,6 +64,35 @@ def _write_env(root: Path, *, extra: str = "") -> Path:
     path = root / ".env"
     path.write_text(
         f"FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n" + extra,
+        encoding="utf-8",
+    )
+    return path
+
+
+def _write_providers_config(root: Path) -> Path:
+    target = root / "config" / "providers.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(REPO_PROVIDERS.read_text(encoding="utf-8"), encoding="utf-8")
+    return target
+
+
+def _write_auth_store(
+    root: Path, provider: str = "deepseek", *, relative: str = "secrets/tokens.json"
+) -> Path:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": {
+                    provider: {
+                        "token": "t" * 40,
+                        "updated_at": "2026-01-01T00:00:00Z",
+                    }
+                },
+            }
+        ),
         encoding="utf-8",
     )
     return path
@@ -174,6 +206,7 @@ def test_dry_run_without_env_changes_nothing(
     output = capsys.readouterr().out
     assert "FreeProxyAPI up (dry run)" in output
     assert "No changes were made." in output
+    assert "FreeProxyAPI ready" not in output
 
 
 def test_creates_env_with_private_mode_and_keys(
@@ -283,6 +316,7 @@ def test_existing_anonymous_env_stays_keyless(
         "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n",
         encoding="utf-8",
     )
+    _write_providers_config(tmp_path)
     before = env_file.read_bytes()
     _serve(monkeypatch, _handler(anonymous=True))
 
@@ -294,6 +328,8 @@ def test_existing_anonymous_env_stays_keyless(
     output = capsys.readouterr().out
     assert "anonymous access accepted" in output
     assert "auth      anonymous" in output
+    assert "FreeProxyAPI ready" not in output
+    assert "FreeProxyAPI started, but no provider is authorized yet" in output
 
 
 def test_anonymous_env_rejected_by_gateway_fails(
@@ -1255,18 +1291,209 @@ def test_secrets_never_appear_in_output(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _write_providers_config(tmp_path)
     _serve(monkeypatch, _handler(expected_key=None))
 
     up.main(["--no-opencode"])
 
     captured = capsys.readouterr()
     text = captured.out + captured.err
+    assert "FreeProxyAPI ready" not in text
+    assert "FP_API_KEYS in .env" in text
     content = (tmp_path / ".env").read_text(encoding="utf-8")
     for line in content.splitlines():
         if line.startswith(("FP_API_KEYS=", "FP_ADMIN_API_KEY=")):
             value = line.split("=", 1)[1]
             if value:
                 assert value not in text
+
+
+def test_up_without_authorized_provider_does_not_claim_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _write_providers_config(tmp_path)
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" not in output
+    assert "FreeProxyAPI started, but no provider is authorized yet" in output
+    assert "uv run freeproxy-auth login deepseek" in output
+    assert "FP_API_KEYS" in output and ".env" in output
+    assert KEY not in output
+
+
+def test_up_ready_with_authorized_deepseek_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _write_providers_config(tmp_path)
+    _write_auth_store(tmp_path, "deepseek")
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" in output
+    assert "providers 1 configured: deepseek" in output
+    assert KEY not in output
+
+
+def test_up_ready_with_authorized_giga_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _write_providers_config(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setenv("GIGA_AUTH_KEY", "fake-giga-auth-key")
+    monkeypatch.setenv("GIGA_VERIFY_SSL", "false")
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" in output
+    assert "providers 1 configured: giga" in output
+    assert "fake-giga-auth-key" not in output
+
+
+def test_up_placeholder_giga_env_is_not_ready_and_does_not_need_ca(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path, extra="GIGA_AUTH_KEY=replace-with-a-real-key\n")
+    _write_providers_config(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(
+        up, "install_ca", lambda target, **kwargs: pytest.fail("CA install must not run")
+    )
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" not in output
+    assert "FreeProxyAPI started, but no provider is authorized yet" in output
+    assert "replace-with-a-real-key" not in output
+
+
+def test_up_placeholder_giga_process_env_overrides_real_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path, extra="GIGA_AUTH_KEY=real-looking-giga-key\n")
+    _write_providers_config(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setenv("GIGA_AUTH_KEY", "replace-with-a-real-key")
+    monkeypatch.setenv("GIGA_VERIFY_SSL", "false")
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" not in output
+    assert "FreeProxyAPI started, but no provider is authorized yet" in output
+    assert "replace-with-a-real-key" not in output
+
+
+@pytest.mark.parametrize(
+    ("dotenv_lines", "process_env", "expected", "expected_store"),
+    [
+        (
+            {"FP_AUTH_STORE_PATH": "secrets/dotenv-canonical.json"},
+            {"FP_AUTH_STORE": ""},
+            "qwen",
+            "secrets/tokens.json",
+        ),
+        (
+            {"FP_AUTH_STORE_PATH": "secrets/dotenv-canonical.json"},
+            {"FP_AUTH_STORE": "secrets/process-alias.json"},
+            "qwen",
+            "secrets/process-alias.json",
+        ),
+        (
+            {
+                "FP_AUTH_STORE_PATH": "secrets/dotenv-canonical.json",
+                "FP_AUTH_STORE": "secrets/dotenv-alias.json",
+            },
+            {},
+            "deepseek",
+            "secrets/dotenv-canonical.json",
+        ),
+        (
+            {"FP_AUTH_STORE": "secrets/dotenv-alias.json"},
+            {
+                "FP_AUTH_STORE_PATH": "secrets/process-canonical.json",
+                "FP_AUTH_STORE": "secrets/process-alias.json",
+            },
+            "deepseek",
+            "secrets/process-canonical.json",
+        ),
+    ],
+)
+def test_configured_providers_match_settings_auth_store_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dotenv_lines: dict[str, str],
+    process_env: dict[str, str],
+    expected: str,
+    expected_store: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_providers_config(tmp_path)
+    _write_auth_store(tmp_path, "qwen")
+    _write_auth_store(tmp_path, "qwen", relative="secrets/dotenv-alias.json")
+    _write_auth_store(tmp_path, "qwen", relative="secrets/process-alias.json")
+    _write_auth_store(tmp_path, "deepseek", relative="secrets/dotenv-canonical.json")
+    _write_auth_store(tmp_path, "deepseek", relative="secrets/process-canonical.json")
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"FP_API_KEYS={KEY}\n"
+        + "".join(f"{name}={value}\n" for name, value in dotenv_lines.items()),
+        encoding="utf-8",
+    )
+    for name, value in process_env.items():
+        monkeypatch.setenv(name, value)
+
+    dotenv = up._read_dotenv(env_file)
+    raw = {**dotenv, **dict(os.environ)}
+    names = up._configured_provider_names(
+        tmp_path, raw, process_env=dict(os.environ), env_file=dotenv
+    )
+
+    assert names == [expected]
+    settings = Settings(_env_file=str(env_file), api_keys=KEY)
+    settings_store = tmp_path / settings.auth_store_path
+    assert settings_store == tmp_path / expected_store
+    statuses = {
+        item.name: item.configured
+        for item in initializer_providers.provider_statuses(tmp_path, dict(os.environ), dotenv)
+    }
+    assert statuses[expected] is True
+    assert statuses["deepseek" if expected == "qwen" else "qwen"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -1612,6 +1839,23 @@ def test_giga_credentials_accept_canonical_and_fp_aliases() -> None:
     assert up._giga_credentials({"FP_GIGA_CLIENT_ID": "id", "FP_GIGA_CLIENT_SECRET": "secret"})
     assert up._giga_credentials({"FP_GIGA_CLIENT_ID": "id"}) is False
     assert up._giga_credentials({"FP_GIGA_CLIENT_SECRET": "secret"}) is False
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"GIGA_AUTH_KEY": "replace-with-a-real-key"},
+        {"GIGA_AUTH_KEY": "${GIGA_AUTH_KEY}"},
+        {"GIGA_AUTH_KEY": "   "},
+        {"GIGA_CLIENT_ID": "replace-with-a-client-id", "GIGA_CLIENT_SECRET": "secret"},
+        {"GIGA_CLIENT_ID": "client-id", "GIGA_CLIENT_SECRET": "replace-with-a-secret"},
+        {"GIGA_CLIENT_ID": "client-id", "GIGA_CLIENT_SECRET": "${GIGA_CLIENT_SECRET}"},
+    ],
+)
+def test_giga_credentials_reject_placeholders_and_unexpanded_values(
+    values: dict[str, str],
+) -> None:
+    assert up._giga_credentials(values) is False
 
 
 def test_giga_ca_bundle_accepts_fp_alias(tmp_path: Path) -> None:
@@ -2684,6 +2928,8 @@ def test_summary_printed_before_opencode_launch(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     _write_env(tmp_path)
+    _write_providers_config(tmp_path)
+    _write_auth_store(tmp_path, "deepseek")
     _serve(monkeypatch, _handler())
     monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
     monkeypatch.setattr(up, "launch_opencode", lambda **kwargs: print("LAUNCH-MARKER"))
@@ -2693,6 +2939,7 @@ def test_summary_printed_before_opencode_launch(
     assert code == 0
     output = capsys.readouterr().out
     assert "FreeProxyAPI ready" in output
+    assert "providers 1 configured: deepseek" in output
     assert "LAUNCH-MARKER" in output
     assert output.index("FreeProxyAPI ready") < output.index("LAUNCH-MARKER")
 

@@ -66,7 +66,6 @@ src/freeproxy/native/giga.py:0: error: Item "None" of "Any | dict[Any, Any] | No
 src/freeproxy/native/giga.py:0: error: Argument 1 to "_legacy_function_definitions" has incompatible type "Any | None"; expected "list[Any]"  [arg-type]
 src/freeproxy/down.py:0: error: Module has no attribute "WinDLL"  [attr-defined]
 src/freeproxy/down.py:0: error: Module has no attribute "WinDLL"  [attr-defined]
-src/freeproxy/down.py:0: error: Argument 1 to "_looks_like_gateway" has incompatible type "list[str] | None"; expected "Sequence[str]"  [arg-type]
 src/freeproxy/doctor.py:0: error: Argument 1 to "parse_proxy_regions" has incompatible type "object"; expected "str | Mapping[str, str] | None"  [arg-type]
 src/freeproxy/services/responses.py:0: error: Item "None" of "Any | dict[Any, Any] | None" has no attribute "get"  [union-attr]
 src/freeproxy/services/responses.py:0: error: Item "None" of "Any | dict[Any, Any] | None" has no attribute "get"  [union-attr]

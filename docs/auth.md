@@ -35,7 +35,11 @@ FP_AUTH_CHROME_PATH=D:/Apps/Chrome/chrome.exe
 `freeproxy-doctor` ищет Chrome по стандартным путям macOS/Windows/Linux и в
 `FP_AUTH_CHROME_PATH`; кэш bundled Chromium он берёт из
 `PLAYWRIGHT_BROWSERS_PATH`, а по умолчанию — из `~/Library/Caches/ms-playwright`
-(macOS) или `~/.cache/ms-playwright` (Linux).
+(macOS) или `~/.cache/ms-playwright` (Linux). Это не только проверка файлов:
+для найденного Chrome/Chromium doctor выполняет короткий headless-запуск с
+временным профилем, поэтому неработающий бинарник или отсутствующий
+исполняемый файл в кэше дают WARN с подсказкой `uv run playwright install
+chromium`.
 
 Оба пути читает общий `AuthPaths` из `.env` и окружения процесса: для
 `freeproxy-auth` найденный `PLAYWRIGHT_BROWSERS_PATH` экспортируется в процесс
@@ -48,10 +52,10 @@ FP_AUTH_CHROME_PATH=D:/Apps/Chrome/chrome.exe
 ```bash
 uv run freeproxy-auth login deepseek
 uv run freeproxy-auth login qwen
-uv run freeproxy-auth login glm
+uv run freeproxy-auth login glm     # fail-closed на captcha, для работы нужен DeepSeek/Qwen
 uv run freeproxy-auth login arena   # экспериментальный Arena.ai
 uv run freeproxy-auth login yandex  # API-ключ + folder ID, без браузерной сессии
-# или все провайдеры сразу:
+# или DeepSeek, Qwen и GLM сразу:
 uv run freeproxy-auth login all
 ```
 
@@ -59,15 +63,16 @@ uv run freeproxy-auth login all
 `--timeout` должен быть целым числом больше нуля; иначе команда завершается
 с ошибкой аргументов (exit code `2`).
 
-`login all` включает DeepSeek, Qwen, GLM, Arena и Yandex. Для Arena нужны только
-cookies `arena-auth-prod-v1.0`/`.1`; токена в `localStorage` нет. Cloudflare/
-reCAPTCHA проходится вручную в открытом окне; после входа отправьте тестовое
-сообщение и нажмите Enter в терминале. При `login all --headless` Arena
-пропускается: для Cloudflare/reCAPTCHA нужен видимый Chrome (одиночный
-`login arena --headless` не блокируется). Yandex в headless-режиме не
-пропускается: браузер не открывается, но ключ и folder ID по-прежнему вводятся
-в терминале. Подробности:
-[providers/arena-experimental.md](providers/arena-experimental.md).
+`login all` авторизует DeepSeek, Qwen и GLM. Arena и YandexGPT в него не
+входят и подключаются только явными командами `login arena` и `login yandex`.
+Для Arena нужны только cookies `arena-auth-prod-v1.0`/`.1`; токена в
+`localStorage` нет. Cloudflare/reCAPTCHA проходится вручную в открытом окне;
+после входа отправьте тестовое сообщение и нажмите Enter в терминале.
+`login all --headless` идёт по тем же трём провайдерам без спец-пропусков;
+явный `login arena --headless` работает как раньше (не блокируется, но для
+Cloudflare/reCAPTCHA всё равно нужен видимый Chrome). Yandex в headless-режиме
+не открывает браузер, но ключ и folder ID по-прежнему вводятся в терминале.
+Подробности: [providers/arena-experimental.md](providers/arena-experimental.md).
 
 Что происходит:
 
@@ -85,9 +90,9 @@ reCAPTCHA проходится вручную в открытом окне; по
 YandexGPT не использует browser-сессию: `login yandex` открывает
 `https://console.yandex.cloud/` для ручного входа, затем скрыто спрашивает
 API-ключ (`getpass`) и folder ID (`input`). Ключ и folder ID сохраняются в
-token store только как `api_key`/`folder_id`; значения не печатаются. Пустой
-ввод в `login all` пропускает Yandex без ошибки, явный `login yandex` с пустым
-ключом завершается ошибкой.
+token store только как `api_key`/`folder_id`; значения не печатаются. `login
+all` Yandex не затрагивает; явный `login yandex` с пустым ключом завершается
+ошибкой.
 
 Автоматический режим без Enter (для уже авторизованного профиля):
 
@@ -223,6 +228,11 @@ CLI вызовет `/admin/verifications/{id}/prepare`, покажет инст�
 Для GLM HITL-сессия не создаётся: captcha и auth приходят с
 `verification_action=none`, потому что login не делает native GLM
 chat-capable после удаления legacy solver.
+
+`provider_not_configured` (нет токена/кредов) — non-parkable: запрос не ждёт
+`FP_VERIFICATION_HOLD_SECONDS` и не создаёт HITL-сессию; при следующем
+кандидате alias он сразу уходит в fallback, а на последнем получает `503`
+без `verification.id`.
 
 `--dry-run`/`--no-open` не открывают браузер. `FP_VERIFICATION_MODE=off`
 возвращает старое поведение (fallback/breaker), `async` сразу возвращает

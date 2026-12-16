@@ -14,8 +14,10 @@ import os
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -60,7 +62,7 @@ ERROR: Level = "error"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
-PROVIDERS = ("glm", "qwen", "deepseek", "arena")
+PROVIDERS = ("deepseek", "qwen", "glm", "arena")
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
@@ -778,7 +780,7 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
                 WARN,
                 "auth-store",
                 f"Auth store not found: {store.path}.",
-                "Run `uv run freeproxy-auth login glm` (or qwen / deepseek / arena) "
+                "Run `uv run freeproxy-auth login deepseek` (or qwen / glm / arena) "
                 "from the project root.",
             )
         )
@@ -1011,6 +1013,129 @@ def _playwright_available() -> bool:
     return importlib.util.find_spec("playwright") is not None
 
 
+_BROWSER_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+def _is_executable_file(path: Path) -> bool:
+    """True when *path* is a regular executable file for the current OS."""
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if os.name == "nt":
+        return path.suffix.lower() in {".exe", ".bat", ".cmd"}
+    return bool(info.st_mode & 0o111)
+
+
+def _probe_browser_executable(executable: str | Path) -> bool:
+    """Run a short headless smoke test of *executable* without raising.
+
+    Returns ``False`` without spawning anything when the path is missing or
+    not executable (unit tests often use plain temporary files). The probe is
+    bounded by a short timeout and always uses a throwaway profile directory.
+    """
+    path = Path(executable)
+    if not _is_executable_file(path):
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="freeproxy-browser-probe-") as profile:
+            completed = subprocess.run(
+                [
+                    str(path),
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    f"--user-data-dir={profile}",
+                    "--dump-dom",
+                    "about:blank",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_BROWSER_PROBE_TIMEOUT_SECONDS,
+                check=False,
+            )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    if getattr(completed, "returncode", 0) != 0:
+        return False
+    stdout = getattr(completed, "stdout", "") or ""
+    return bool(stdout.strip())
+
+
+def _bundled_chromium_candidates(chromium_dir: Path) -> list[Path]:
+    """Known Playwright bundled Chromium executable layouts."""
+    candidates = [
+        chromium_dir / "chrome-linux" / "chrome",
+        chromium_dir / "chrome-linux64" / "chrome",
+        chromium_dir / "chrome-win" / "chrome.exe",
+        chromium_dir / "chrome-win64" / "chrome.exe",
+    ]
+    try:
+        mac_roots = sorted(chromium_dir.glob("chrome-mac*"))
+    except OSError:
+        mac_roots = []
+    for mac_root in mac_roots:
+        candidates.extend(
+            [
+                mac_root / "Chromium.app" / "Contents" / "MacOS" / "Chromium",
+                mac_root
+                / "Google Chrome for Testing.app"
+                / "Contents"
+                / "MacOS"
+                / "Google Chrome for Testing",
+                mac_root / "Chromium.app" / "Contents" / "MacOS" / "Google Chrome for Testing",
+            ]
+        )
+    return candidates
+
+
+def _bundled_chromium_executable(
+    chromium_dirs: Sequence[Path],
+) -> Path | None:
+    for directory in chromium_dirs:
+        for candidate in _bundled_chromium_candidates(directory):
+            if _is_executable_file(candidate):
+                return candidate
+    return None
+
+
+def _browser_probe_findings(executable: Path, *, label: str) -> list[Finding]:
+    if not _is_executable_file(executable):
+        return [
+            Finding(
+                WARN,
+                "browser",
+                f"{label} is present but is not executable: {executable}.",
+                "Make it executable with `chmod +x`, set FP_AUTH_CHROME_PATH / "
+                "FP_AUTH_BROWSER_CHANNEL to a working browser, or run "
+                "`uv run playwright install chromium`.",
+            )
+        ]
+    if _probe_browser_executable(executable):
+        return [
+            Finding(
+                OK,
+                "browser",
+                f"{label} startup check passed: {executable}.",
+            )
+        ]
+    return [
+        Finding(
+            WARN,
+            "browser",
+            f"{label} is present but could not be launched: {executable}.",
+            "Check the browser installation or permissions (`chmod +x`), run "
+            "`uv run playwright install chromium`, or set "
+            "FP_AUTH_CHROME_PATH / FP_AUTH_BROWSER_CHANNEL.",
+        )
+    ]
+
+
 def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     findings: list[Finding] = []
     if not _playwright_available():
@@ -1029,17 +1154,30 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     chromium_dirs = sorted(cache_dir.glob("chromium-*")) if cache_dir.is_dir() else []
     chrome_candidates = _chrome_candidates(env=raw)
     chrome_path = next((path for path in chrome_candidates if path.is_file()), None)
+    chrome_executable = next(
+        (path for path in chrome_candidates if path.is_file() and _is_executable_file(path)),
+        None,
+    )
+    bundled_executable = _bundled_chromium_executable(chromium_dirs)
     channel = (env_value(raw, "FP_AUTH_BROWSER_CHANNEL") or "").strip().lower() or "chrome"
 
     if channel == "chrome":
-        if chrome_path is not None:
-            findings.append(
-                Finding(
-                    OK,
-                    "browser",
-                    f"Browser channel=chrome; Chrome-compatible browser found at {chrome_path}.",
+        if chrome_executable is not None:
+            probe_findings = _browser_probe_findings(chrome_executable, label="Chrome")
+            if not any(item.level == WARN for item in probe_findings):
+                findings.append(
+                    Finding(
+                        OK,
+                        "browser",
+                        f"Browser channel=chrome; Chrome-compatible browser found at "
+                        f"{chrome_executable}.",
+                    )
                 )
-            )
+            findings.extend(probe_findings)
+        elif chrome_path is not None:
+            # A found file that is not executable is not a working browser:
+            # report the WARN instead of printing a misleading OK line.
+            findings.extend(_browser_probe_findings(chrome_path, label="Chrome"))
         elif chromium_dirs:
             checked = ", ".join(str(path) for path in chrome_candidates) or "no candidates"
             findings.append(
@@ -1053,6 +1191,22 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                     "to use the bundled Chromium.",
                 )
             )
+            if bundled_executable is None:
+                findings.append(
+                    Finding(
+                        WARN,
+                        "browser",
+                        f"Bundled Chromium directory found in {cache_dir} "
+                        f"({chromium_dirs[0].name}) but its executable is missing or "
+                        "not executable.",
+                        "Run `uv run playwright install chromium`, or make the "
+                        "existing binary executable with `chmod +x`.",
+                    )
+                )
+            else:
+                findings.extend(
+                    _browser_probe_findings(bundled_executable, label="Bundled Chromium")
+                )
         else:
             checked = ", ".join(str(path) for path in chrome_candidates) or "no candidates"
             findings.append(
@@ -1066,13 +1220,38 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                 )
             )
     elif chromium_dirs:
-        findings.append(
-            Finding(
-                OK,
-                "browser",
-                f"Bundled Chromium found: {cache_dir} ({chromium_dirs[0].name}).",
+        if bundled_executable is None:
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"Bundled Chromium directory found in {cache_dir} "
+                    f"({chromium_dirs[0].name}) but its executable is missing or "
+                    "not executable.",
+                    "Run `uv run playwright install chromium`, make the existing "
+                    "binary executable with `chmod +x`, or set "
+                    "FP_AUTH_CHROME_PATH / FP_AUTH_BROWSER_CHANNEL.",
+                )
             )
-        )
+        else:
+            source_dir = next(
+                (
+                    directory
+                    for directory in chromium_dirs
+                    if directory == bundled_executable or directory in bundled_executable.parents
+                ),
+                chromium_dirs[0],
+            )
+            probe_findings = _browser_probe_findings(bundled_executable, label="Bundled Chromium")
+            if not any(item.level == WARN for item in probe_findings):
+                findings.append(
+                    Finding(
+                        OK,
+                        "browser",
+                        f"Bundled Chromium found: {cache_dir} ({source_dir.name}).",
+                    )
+                )
+            findings.extend(probe_findings)
     else:
         findings.append(
             Finding(

@@ -147,7 +147,11 @@ CLI откроет профиль только после подтвержден
 перезапуска шлюза она теряется. Если `verification.action=env_config` —
 исправьте `.env` и перезапустите шлюз; если `waf_ip`/`wait` — ждите или
 смените сеть, браузер не поможет. GigaChat всегда `env_config` и не создаёт
-сессию. Полная матрица: [verification.md](../verification.md).
+сессию. `provider_not_configured` (нет токена/кредов) — non-parkable: запрос
+не ждёт 90 секунд и не создаёт HITL-сессию, а сразу уходит в fallback или
+получает `503` без `verification.id`. Qwen `browser_unavailable` — тоже не
+verification-сигнал: `503 browser_unavailable` с подсказкой `uv run playwright
+install chromium`. Полная матрица: [verification.md](../verification.md).
 
 `FP_VERIFICATION_MODE=off` возвращает legacy-поведение: вместо
 `verification_required` клиент увидит `provider_unavailable`/fallback.
@@ -165,15 +169,21 @@ uv run freeproxy-auth status
   GLM-токене native-приложение отвечает `503 captcha_failed` с
   `verification_action=none`, а через gateway приходит `503 captcha_required`
   (`captcha`/`none`): HITL не создаёт `captcha_verify_param`. Без GLM-токена
-  native отвечает `provider_not_configured` (`auth`/`none`); HITL-сессии для GLM
+  native отвечает `provider_not_configured` (`auth`/`none`) — non-parkable без
+  ожидания 90 c; HITL-сессии для GLM
   не создаются, а `mode=off` даёт обычный `provider_unavailable`/fallback.
   Non-parkable сигнал с
   следующим target уходит в alias fallback, и ошибка может быть не видна
   клиенту. Для работы используйте DeepSeek/Qwen/другого провайдера.
 - Qwen: `upstream_auth_error` — токен/сессия истекли; `uv run freeproxy-auth login qwen`.
-  Если браузер не стартует, установите Chrome или `uv run playwright install chromium`.
+  Если браузер не стартует, native отвечает `503 browser_unavailable` с
+  подсказкой `uv run playwright install chromium` (или установите Chrome).
+  Это не HITL-сигнал, сессия не создаётся. `provider_not_configured` — нет
+  токена; non-parkable: запрос не ждёт 90 c и сразу идёт в fallback/`503`.
 - DeepSeek: `provider_not_configured` — нет токена в `secrets/tokens.json`;
-  выполните `uv run freeproxy-auth login deepseek`.
+  выполните `uv run freeproxy-auth login deepseek`. Ошибка non-parkable: без
+  HITL-сессии и 90-секундного ожидания, сразу fallback к следующему кандидату
+  alias или `503` на последнем target.
 
 ### `provider_busy` / `gateway_busy`
 

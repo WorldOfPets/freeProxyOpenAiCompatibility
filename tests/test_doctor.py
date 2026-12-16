@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -44,6 +46,21 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         if name.startswith(("FP_", "GIGA_")):
             monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+
+
+_REAL_SUBPROCESS_RUN = doctor.subprocess.run
+
+
+@pytest.fixture(autouse=True)
+def _no_real_browser_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit tests never start a real Chrome/Chromium process."""
+
+    def guarded_run(command: list[str], *args: object, **kwargs: object) -> object:
+        if command and "--headless=new" in command:
+            return SimpleNamespace(stdout="<html></html>\n", stderr="", returncode=0)
+        return _REAL_SUBPROCESS_RUN(command, *args, **kwargs)
+
+    monkeypatch.setattr(doctor.subprocess, "run", guarded_run)
 
 
 def _write_env(root: Path, values: dict[str, str]) -> Path:
@@ -438,7 +455,8 @@ def test_missing_auth_store_warns_with_login_hint(tmp_path: Path) -> None:
     findings = _run(tmp_path)
     warnings = _messages(findings, WARN)
     assert "Auth store not found" in warnings
-    assert "uv run freeproxy-auth login" in warnings
+    assert "uv run freeproxy-auth login deepseek" in warnings
+    assert "uv run freeproxy-auth login glm" not in warnings
 
 
 def test_expired_token_warns_with_login_hint(tmp_path: Path) -> None:
@@ -861,6 +879,253 @@ def test_browser_missing_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert "playwright install chromium" in warnings
 
 
+def _bundled_chromium_exe(cache: Path, build: str = "chromium-1234") -> Path:
+    if os.name == "nt":
+        exe = cache / build / "chrome-win" / "chrome.exe"
+    else:
+        exe = cache / build / "chrome-linux" / "chrome"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        exe.chmod(0o755)
+    return exe
+
+
+def _executable_file(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        path.chmod(0o755)
+    return path
+
+
+def _chrome_exe_path(root: Path, name: str = "Google Chrome") -> Path:
+    return root / (f"{name}.exe" if os.name == "nt" else name)
+
+
+def _non_executable_file(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        path.chmod(0o644)
+    return path
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "chromium-1/chrome-linux/chrome",
+        "chromium-1/chrome-linux64/chrome",
+        "chromium-1/chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+        "chromium-1/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/"
+        "Google Chrome for Testing",
+        "chromium-1/chrome-win/chrome.exe",
+        "chromium-1/chrome-win64/chrome.exe",
+    ],
+)
+def test_bundled_chromium_executable_layouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
+) -> None:
+    chromium_dir = tmp_path / "chromium-1"
+    exe = chromium_dir / relative.split("/", 1)[1]
+    _executable_file(exe)
+    # Layout discovery is platform-independent; the executable bit is only
+    # enforced for the real host platform in _is_executable_file.
+    monkeypatch.setattr(doctor, "_is_executable_file", lambda path: path.is_file())
+
+    assert doctor._bundled_chromium_executable([chromium_dir]) == exe
+
+
+def test_bundled_chromium_executable_missing_returns_none(tmp_path: Path) -> None:
+    chromium_dir = tmp_path / "chromium-1"
+    chromium_dir.mkdir()
+
+    assert doctor._bundled_chromium_executable([chromium_dir]) is None
+
+
+@pytest.mark.parametrize("mode", ["exit", "empty", "oserror", "timeout"])
+def test_browser_probe_failure_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    chrome = _executable_file(_chrome_exe_path(tmp_path))
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        assert command[0] == str(chrome)
+        assert "--headless=new" in command and "--dump-dom" in command
+        assert kwargs["timeout"] == doctor._BROWSER_PROBE_TIMEOUT_SECONDS
+        if mode == "oserror":
+            raise OSError("cannot execute")
+        if mode == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if mode == "empty":
+            return SimpleNamespace(stdout="  \n", stderr="", returncode=0)
+        return SimpleNamespace(stdout="", stderr="error", returncode=1)
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+
+    assert doctor._probe_browser_executable(chrome) is False
+
+
+def test_browser_probe_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    chrome = _executable_file(_chrome_exe_path(tmp_path))
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append(command)
+        return SimpleNamespace(stdout="<html></html>\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+
+    assert doctor._probe_browser_executable(chrome) is True
+    assert len(calls) == 1
+    assert "--headless=new" in calls[0]
+    assert any(arg.startswith("--user-data-dir=") for arg in calls[0])
+
+
+def test_browser_probe_skips_non_executable_file_without_spawning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = _non_executable_file(tmp_path / "Google Chrome")
+    monkeypatch.setattr(
+        doctor.subprocess, "run", lambda *args, **kwargs: pytest.fail("must not spawn")
+    )
+
+    assert doctor._probe_browser_executable(chrome) is False
+
+
+def test_browser_probe_missing_file_returns_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        doctor.subprocess, "run", lambda *args, **kwargs: pytest.fail("must not spawn")
+    )
+
+    assert doctor._probe_browser_executable(tmp_path / "missing") is False
+
+
+def test_browser_findings_reports_probe_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = _executable_file(_chrome_exe_path(tmp_path))
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
+    monkeypatch.setattr(doctor, "_probe_browser_executable", lambda executable: True)
+
+    findings = doctor._browser_findings({})
+
+    assert not [item for item in findings if item.level == WARN]
+    assert any(
+        item.level == OK and item.check == "browser" and "startup check passed" in item.message
+        for item in findings
+    )
+
+
+def test_browser_findings_reports_probe_failure_as_warn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = _executable_file(_chrome_exe_path(tmp_path, "broken-chrome"))
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
+    monkeypatch.setattr(doctor, "_probe_browser_executable", lambda executable: False)
+
+    findings = doctor._browser_findings({})
+
+    warnings = [item for item in findings if item.level == WARN and item.check == "browser"]
+    assert warnings
+    assert "could not be launched" in warnings[0].message
+    hint = warnings[0].hint or ""
+    assert "chmod +x" in hint
+    assert "uv run playwright install chromium" in hint
+    assert "FP_AUTH_CHROME_PATH" in hint
+    assert "FP_AUTH_BROWSER_CHANNEL" in hint
+    assert not [item for item in findings if item.level == ERROR]
+    assert not any(
+        item.level == OK and "Chrome-compatible browser found" in item.message for item in findings
+    )
+
+
+def test_browser_findings_non_executable_chrome_path_warns_not_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = _non_executable_file(tmp_path / "Google Chrome")
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
+    monkeypatch.setattr(
+        doctor,
+        "_probe_browser_executable",
+        lambda executable: pytest.fail("must not probe a non-executable file"),
+    )
+
+    findings = doctor._browser_findings({"FP_AUTH_CHROME_PATH": str(chrome)})
+
+    warnings = [item for item in findings if item.level == WARN and item.check == "browser"]
+    assert warnings
+    assert "not executable" in warnings[0].message
+    hint = warnings[0].hint or ""
+    assert "chmod +x" in hint
+    assert "FP_AUTH_CHROME_PATH" in hint
+    assert "FP_AUTH_BROWSER_CHANNEL" in hint
+    assert "uv run playwright install chromium" in hint
+    messages = "\n".join(item.message for item in findings)
+    assert "Chrome-compatible browser found" not in messages
+    assert "startup check passed" not in messages
+    assert not any(item.level == OK and str(chrome) in item.message for item in findings)
+
+
+def test_browser_findings_prefers_executable_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = _non_executable_file(tmp_path / "bad-chrome")
+    good = _executable_file(_chrome_exe_path(tmp_path, "good-chrome"))
+    probed: list[Path] = []
+
+    def fake_probe(executable: Path) -> bool:
+        probed.append(Path(executable))
+        return True
+
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [bad, good])
+    monkeypatch.setattr(doctor, "_probe_browser_executable", fake_probe)
+
+    findings = doctor._browser_findings({})
+
+    assert probed == [good]
+    assert any(
+        item.level == OK
+        and item.check == "browser"
+        and "Chrome-compatible browser found" in item.message
+        and str(good) in item.message
+        for item in findings
+    )
+    assert not [item for item in findings if item.level == WARN]
+
+
+def test_browser_findings_warns_when_bundled_executable_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "pw-cache"
+    (cache / "chromium-1234").mkdir(parents=True)
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: cache)
+    monkeypatch.setattr(
+        doctor, "_chrome_candidates", lambda *, env=None: [tmp_path / "missing-chrome"]
+    )
+    monkeypatch.setattr(
+        doctor.subprocess, "run", lambda *args, **kwargs: pytest.fail("must not spawn")
+    )
+
+    findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": "chromium"})
+
+    warnings = [item for item in findings if item.level == WARN and item.check == "browser"]
+    assert warnings
+    assert any("executable is missing" in item.message for item in warnings)
+    assert any("playwright install chromium" in (item.hint or "") for item in warnings)
+
+
 def test_chrome_channel_missing_warns_about_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -885,11 +1150,11 @@ def test_chrome_channel_with_chrome_and_no_chromium_does_not_warn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _setup(tmp_path, extra={"FP_AUTH_BROWSER_CHANNEL": "chrome"})
-    chrome = tmp_path / "Google Chrome"
-    chrome.write_text("", encoding="utf-8")
+    chrome = _executable_file(_chrome_exe_path(tmp_path))
     monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
     monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_probe_browser_executable", lambda executable: True)
 
     findings = _run(tmp_path)
     browser_warnings = [item for item in findings if item.check == "browser" and item.level == WARN]
@@ -906,11 +1171,11 @@ def test_chrome_channel_with_chrome_and_no_chromium_does_not_warn(
 def test_whitespace_browser_channel_falls_back_to_chrome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    chrome = tmp_path / "Google Chrome"
-    chrome.write_text("", encoding="utf-8")
+    chrome = _executable_file(_chrome_exe_path(tmp_path))
     monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
     monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_probe_browser_executable", lambda executable: True)
 
     findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": "   "})
 
@@ -922,11 +1187,11 @@ def test_whitespace_browser_channel_falls_back_to_chrome(
 
 
 def test_default_browser_channel_is_chrome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    chrome = tmp_path / "Google Chrome"
-    chrome.write_text("", encoding="utf-8")
+    chrome = _executable_file(_chrome_exe_path(tmp_path))
     monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "pw-cache")
     monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [chrome])
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_probe_browser_executable", lambda executable: True)
 
     findings = doctor._browser_findings({})
 
@@ -941,25 +1206,28 @@ def test_explicit_chromium_channel_uses_bundled_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cache = tmp_path / "pw-cache"
-    (cache / "chromium-1234").mkdir(parents=True)
+    _bundled_chromium_exe(cache)
     monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: cache)
     monkeypatch.setattr(
         doctor, "_chrome_candidates", lambda *, env=None: [tmp_path / "missing-chrome"]
     )
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_probe_browser_executable", lambda executable: True)
 
     findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": "chromium"})
 
     assert any(item.level == OK and "Bundled Chromium found" in item.message for item in findings)
+    assert any(item.level == OK and "startup check passed" in item.message for item in findings)
     assert not [item for item in findings if item.level == WARN]
 
 
 def test_browser_findings_honours_chrome_path_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    chrome = tmp_path / "custom-chrome"
-    chrome.write_text("", encoding="utf-8")
+    chrome = _executable_file(_chrome_exe_path(tmp_path, "custom-chrome"))
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "cache")
+    monkeypatch.setattr(doctor, "_probe_browser_executable", lambda executable: True)
 
     findings = doctor._browser_findings({"FP_AUTH_CHROME_PATH": str(chrome)})
 
@@ -973,8 +1241,9 @@ def test_browser_findings_honours_playwright_cache_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cache = tmp_path / "custom-cache"
-    (cache / "chromium-9999").mkdir(parents=True)
+    _bundled_chromium_exe(cache, "chromium-9999")
     monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_probe_browser_executable", lambda executable: True)
 
     findings = doctor._browser_findings(
         {

@@ -16,6 +16,14 @@
 перед запросом; если сессия истекла — `401`, повторите
 `uv run freeproxy-auth login qwen`.
 
+Если Playwright/Chromium/Chrome не запускается (не установлен браузер или
+сломан профиль), запрос получает `503 browser_unavailable` с подсказкой
+`uv run playwright install chromium` (можно также установить Google Chrome или
+задать `FP_AUTH_BROWSER_CHANNEL`/`FP_AUTH_CHROME_PATH`). Это не
+verification-сигнал: HITL-сессия не создаётся, сырой текст ошибки браузера и
+пути профиля в ответ не попадают. `provider_not_configured` (нет токена) тоже
+non-parkable: без 90-секундного ожидания и HITL-сессии.
+
 Если Qwen показывает Access Verification внутри сервиса, запустите его с
 `FP_QWEN_HEADLESS=false`, пройдите проверку в открывшемся окне и повторите
 запрос; либо используйте профиль, авторизованный `freeproxy-auth`. WAF-challenge

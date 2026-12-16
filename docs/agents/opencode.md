@@ -40,7 +40,7 @@ uv run freeproxy-setup --agent opencode
       },
       "models": {
         "auto": {
-          "name": "Auto (GLM → Qwen → DeepSeek → Arena)",
+          "name": "Auto (DeepSeek → Qwen → GLM → Arena)",
           "modelID": "auto",
           "capabilities": {
             "tools": true,

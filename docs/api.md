@@ -340,7 +340,7 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:8080/v1/models
       "created": 0,
       "owned_by": "freeproxy",
       "provider": "auto",
-      "routing": ["glm/glm-5.3-flash", "qwen/qwen3.7-max", "deepseek/deepseek-chat"]
+      "routing": ["deepseek/deepseek-chat", "qwen/qwen3.7-max", "glm/glm-5.3-flash"]
     },
     {
       "id": "glm/glm-4.7",
@@ -632,6 +632,7 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 | 429 | `chat_busy` | диалог `(provider, conversation_key)` занят другим запросом; `Retry-After` до 30 с, busy не считается ошибкой upstream |
 | 502 | `upstream_error` | upstream вернул не-JSON/сломанный ответ |
 | 503 | `verification_required` | нужна ручная captcha/WAF/auth-проверка (`code`: `captcha_required`, `waf_challenge`, `auth_required`) |
+| 503 | `browser_unavailable` | локальный браузер/Playwright не запустился (Qwen); подсказка `uv run playwright install chromium`, без HITL-сессии |
 | 503 | `provider_unavailable` | все кандидаты недоступны/в cooldown |
 | 503 | `provider_busy` | не дождались слота concurrency |
 | 503 | `gateway_busy` | не дождались общего слота |
@@ -650,13 +651,18 @@ auth и запустить `freeproxy-doctor`. Клиенты, не знающи
 `verification.id` и заголовками `X-FreeProxy-Verification*`; в режиме `off`
 остаётся legacy-`provider_unavailable`/fallback.
 
-Non-parkable сигналы (`waf_ip`, `env_config`, `wait`, `none`) не создают сессию.
+Non-parkable сигналы (`provider_not_configured`, `waf_ip`, `env_config`, `wait`,
+`none`) не создают сессию и не удерживают запрос на
+`FP_VERIFICATION_HOLD_SECONDS`. `provider_not_configured` (нет токена/кредов)
+сразу даёт fallback или `503` без HITL-сессии и без 90-секундного ожидания.
 Если у alias есть следующий target, шлюз записывает реальный upstream-статус в
 breaker/metrics и продолжает fallback; для `429` cooldown считается по
 `Retry-After`. Поэтому 401/403/captcha/WAF с non-parkable action и следующим
 target могут не попасть в ответ и раствориться в успешном ответе другого
 провайдера. Только на последнем target возвращается `503 verification_required`
-без `verification.id`.
+без `verification.id`. `browser_unavailable` (Qwen) — не verification-сигнал:
+запрос не паркуется, возвращается `503` с подсказкой
+`uv run playwright install chromium` или выполняется fallback.
 
 Пример `verification_required`:
 
@@ -683,9 +689,9 @@ target могут не попасть в ответ и раствориться 
 ```
 
 Клиент должен повторить запрос после завершения сессии. `Retry-After` задаёт
-минимальную паузу. Для `waf_ip` и GigaChat `command`/`id` могут быть `null`:
-сессия не создаётся, действие невозможно в браузере. Подробно:
-[verification.md](verification.md).
+минимальную паузу. Для `waf_ip`, `provider_not_configured` и GigaChat
+`command`/`id` могут быть `null`: сессия не создаётся, действие невозможно в
+браузере. Подробно: [verification.md](verification.md).
 
 ## OpenAI SDK
 

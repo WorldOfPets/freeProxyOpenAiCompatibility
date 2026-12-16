@@ -248,6 +248,34 @@ def _error_code_from_body(raw: bytes) -> str | None:
     return _error_facts_from_body(raw)[0]
 
 
+_BROWSER_UNAVAILABLE_CODE = "browser_unavailable"
+_BROWSER_UNAVAILABLE_FALLBACK_MESSAGE = (
+    "Qwen browser could not start. Run `uv run playwright install chromium` "
+    "(or install Google Chrome and set FP_AUTH_BROWSER_CHANNEL / "
+    "FP_AUTH_CHROME_PATH; profile directory: FP_AUTH_BROWSER_DIR)."
+)
+
+
+def _error_message_from_body(raw: bytes) -> str | None:
+    """Extract a bounded ``error.message`` from a JSON error body, if safe."""
+    if not raw:
+        return None
+    text = raw[:_MAX_ERROR_BODY_BYTES].decode("utf-8", "replace")
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    source = error if isinstance(error, dict) else payload
+    message = source.get("message")
+    if not isinstance(message, str):
+        return None
+    cleaned = " ".join(message.split())
+    return cleaned[:500] if cleaned else None
+
+
 def _error_facts_from_body(
     raw: bytes,
 ) -> tuple[str | None, str | None, str | None, bool | None, str]:
@@ -1284,6 +1312,22 @@ class ProxyService:
                                     provider=target.provider_id,
                                     code=failure.client_code,
                                 )
+                            if (
+                                target_index + 1 >= len(targets)
+                                and _error_code_from_body(raw) == _BROWSER_UNAVAILABLE_CODE
+                            ):
+                                # Native Qwen startup/permission failures are
+                                # already sanitized there; keep the dedicated
+                                # 503 code + hint on the last target instead of
+                                # collapsing it into provider_unavailable. No
+                                # human verification session is involved.
+                                raise UpstreamError(
+                                    _error_message_from_body(raw)
+                                    or _BROWSER_UNAVAILABLE_FALLBACK_MESSAGE,
+                                    provider=target.provider_id,
+                                    status_code=503,
+                                    code=_BROWSER_UNAVAILABLE_CODE,
+                                )
                             if status_code == 429:
                                 had_rate_limit = True
                             else:
@@ -1400,14 +1444,22 @@ class ProxyService:
     def _is_non_parkable(self, signal: VerificationSignal) -> bool:
         """Signals a human browser step cannot solve, so no session is opened.
 
-        An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
-        must never create a PENDING session or a second hold.
+        An IP-level WAF block, an env-only fix (GigaChat), a plain "wait" or a
+        missing/unreadable credential store (``provider_not_configured``) must
+        never create a PENDING session or a second hold. Even when a native
+        provider labels the latter as ``auth``/``browser_login``, the request
+        must fall through to the next alias target immediately.
         """
-        return signal.reason is VerificationReason.WAF_IP or signal.action in {
-            VerificationAction.ENV_CONFIG,
-            VerificationAction.WAIT,
-            VerificationAction.NONE,
-        }
+        return (
+            signal.code == "provider_not_configured"
+            or signal.reason is VerificationReason.WAF_IP
+            or signal.action
+            in {
+                VerificationAction.ENV_CONFIG,
+                VerificationAction.WAIT,
+                VerificationAction.NONE,
+            }
+        )
 
     def _verification_error(self, session: Any) -> VerificationRequired:
         payload = session.to_dict()

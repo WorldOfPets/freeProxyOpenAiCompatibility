@@ -31,8 +31,8 @@ uv run freeproxy-auth login yandex
 cookies и captcha не используются: это официальный API-ключ сервисного
 аккаунта, а не login в веб-чат.
 
-`login all` тоже включает Yandex; пустой ввод в `login all` пропускает
-провайдера без ошибки. `login yandex --headless` не открывает браузер, но
+Yandex не входит в `login all` (там только DeepSeek, Qwen и GLM) — нужен
+явный `login yandex`. `login yandex --headless` не открывает браузер, но
 ключ/folder ID всё равно запрашивает.
 
 В реестре у Yandex стоит `"auto_enable": true`: при старте шлюз читает

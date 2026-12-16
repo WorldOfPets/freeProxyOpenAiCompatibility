@@ -12,7 +12,8 @@
 
 - Python **3.12+**
 - [uv](https://docs.astral.sh/uv/)
-- Google Chrome или Chromium для Qwen (`uv run playwright install chromium`)
+- Google Chrome (используется автоматически) или Chromium для Qwen и входа:
+  `uv run playwright install chromium`, если Chrome/Chromium не установлен
 - Node.js и Go больше не нужны
 
 ## Мастер `freeproxy-init`
@@ -102,8 +103,13 @@ uv run freeproxy-up
 ```
 
 `freeproxy-up` на новом `.env` создаёт клиентский и admin ключи (0600, значения
-не печатаются), прогоняет `freeproxy-doctor`, при необходимости ставит CA
-Минцифры для GigaChat и запускает gateway. По умолчанию UI и `/admin/*`
+не печатаются), прогоняет `freeproxy-doctor` (включая реальный пробный запуск
+браузера), при необходимости ставит CA
+Минцифры для GigaChat и запускает gateway. Если ни один провайдер ещё не
+авторизован, итоговая сводка не пишет `FreeProxyAPI ready`, а печатает
+`FreeProxyAPI started, but no provider is authorized yet` и
+`next: uv run freeproxy-auth login deepseek` (плюс напоминание про
+`FP_API_KEYS in .env`). По умолчанию UI и `/admin/*`
 защищены admin ключом. OpenCode по умолчанию **не**
 запускается: добавьте `--opencode` или стартуйте `opencode` отдельно. Если у
 уже существующего обычного `.env` были права шире `0600`, `up` ужимает их до
@@ -193,22 +199,29 @@ uv run playwright install chromium   # не нужно, если установ�
 uv run freeproxy-auth login all
 ```
 
-CLI откроет обычный Chrome (без automation-флагов Playwright) для DeepSeek,
-Qwen, GLM и Arena. Войдите в аккаунт, при необходимости пройдите слайдер Access
-Verification вручную, отправьте тестовое сообщение и **вернитесь в терминал —
-нажмите Enter** как подтверждение авторизации. Для Arena нужен ручной проход
-Cloudflare/reCAPTCHA и тестовое сообщение в чате; `login all --headless`
-пропускает Arena, потому что для проверки нужен видимый Chrome. Только после
-этого CLI забирает креденшелы (токен, cookies, заголовки). YandexGPT
-авторизуется отдельно: `uv run freeproxy-auth login yandex` спрашивает
-API-ключ и folder ID без браузерной сессии; `login all` включает Yandex, если
-он настроен. Подробно: [auth.md](auth.md).
+`login all` открывает обычный Chrome (без automation-флагов Playwright) для
+DeepSeek, Qwen и GLM. Войдите в аккаунт, при необходимости пройдите слайдер
+Access Verification вручную, отправьте тестовое сообщение и **вернитесь в
+терминал — нажмите Enter** как подтверждение авторизации. `login all
+--headless` идёт по тем же трём провайдерам без спец-пропусков. Для первого
+запуска достаточно одного провайдера: `uv run freeproxy-auth login deepseek`
+(или `qwen`). GLM после логина всё равно отвечает fail-closed
+(`captcha_failed`). Arena и YandexGPT в `login all` не входят: Arena —
+только явный `uv run freeproxy-auth login arena` (нужен видимый Chrome для
+Cloudflare/reCAPTCHA и тестовое сообщение в чате); YandexGPT — только явный
+`uv run freeproxy-auth login yandex`, который спрашивает API-ключ и folder ID
+без браузерной сессии. Только после подтверждения Enter CLI забирает
+креденшелы (токен, cookies, заголовки). Подробно: [auth.md](auth.md).
 
 Проверить захват:
 
 ```bash
 uv run freeproxy-auth status
 ```
+
+Если Qwen не может запустить браузер, native отвечает `503
+browser_unavailable` с подсказкой `uv run playwright install chromium`. Эта
+ошибка не verification-сигнал: HITL-сессия не создаётся.
 
 Если шлюз вернул `503 captcha_required`/`waf_challenge`/`auth_required`,
 пройдите проверку вручную по сессии:
@@ -268,7 +281,9 @@ captcha, не выдаёт `captcha_verify_param` и не читает captcha-�
 ошибка выглядит как `503 captcha_required` с
 `error.verification.action=none`. Без GLM-токена native отвечает
 `provider_not_configured` (`auth`/`none`), а в `mode=off` gateway
-возвращает обычный `provider_unavailable`/fallback. Если у alias есть следующий
+возвращает обычный `provider_unavailable`/fallback. `provider_not_configured`
+(нет токена/кредов) — non-parkable: запрос не ждёт 90 секунд и не создаёт
+HITL-сессию. Если у alias есть следующий
 target, non-parkable GLM-сигнал уходит в fallback, и ошибка может быть не видна
 клиенту.
 
@@ -276,7 +291,8 @@ GLM остаётся в реестре, но `/readyz` честно показы
 умолчанию. Для работы используйте DeepSeek, Qwen или другого провайдера.
 `FP_VERIFICATION_MODE` управляет HITL отдельно и GLM не включает.
 
-Достаточно авторизовать **один** провайдер: `/readyz` вернёт `200`, если хотя бы
+Достаточно авторизовать **один** провайдер (например,
+`uv run freeproxy-auth login deepseek`): `/readyz` вернёт `200`, если хотя бы
 один провайдер здоров, а алиасы с fallback обойдут недоступные. `FP_API_KEYS`
 при этом — клиентский ключ для OpenCode/curl, а не токен провайдера.
 

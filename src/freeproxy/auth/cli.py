@@ -53,19 +53,20 @@ def _paths(args: argparse.Namespace) -> AuthPaths:
     )
 
 
+LOGIN_ALL_PROVIDERS = ("deepseek", "qwen", "glm")
+
+
 def _login_providers(provider: str, *, headless: bool = False) -> tuple[str, ...]:
     """Return providers for `login <provider>`.
 
-    ``all`` includes every store provider. Arena is skipped in headless mode
-    because it needs a visible Chrome for the Cloudflare/reCAPTCHA challenge;
-    Yandex is manual API-key input only, so headless still includes it.
+    ``all`` covers only the browser-login providers DeepSeek, Qwen and GLM.
+    Arena (visible Chrome for Cloudflare/reCAPTCHA) and Yandex (manual API-key
+    input) are intentionally excluded and require an explicit provider name,
+    including in headless mode.
     """
-    if provider != "all":
-        return (provider,)
-    providers = AuthPaths.providers()
-    if headless:
-        return tuple(item for item in providers if item != "arena")
-    return providers
+    if provider == "all":
+        return LOGIN_ALL_PROVIDERS
+    return (provider,)
 
 
 def _audit(
@@ -362,7 +363,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    login = sub.add_parser("login", help="Authorize one provider")
+    login = sub.add_parser(
+        "login",
+        help="Authorize one provider (`all` = deepseek, qwen, glm)",
+    )
     login.add_argument("provider", choices=(*AuthPaths.providers(), "all"))
     login.add_argument(
         "--headless",
@@ -446,11 +450,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def _run_login(args: argparse.Namespace, paths: AuthPaths, store: TokenStore) -> int:
     providers = _login_providers(args.provider, headless=args.headless)
-    if args.provider == "all" and args.headless and "arena" not in providers:
-        print(
-            "[arena] Пропущено в headless-режиме: требуется видимый Chrome "
-            "для Cloudflare/reCAPTCHA."
-        )
     failures = 0
     for provider in providers:
         cdp_url = (args.cdp_url or "").strip() or None

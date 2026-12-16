@@ -160,13 +160,17 @@ concurrency:
    включён) и удерживается до конца его ответа, а provider slot предыдущего
    target уже освобождён; сессия остаётся открытой.
 
-Non-parkable сигналы (`waf_ip`, GigaChat `env_config`, `wait`, `none`) HITL-сессию
-не создают. Если у alias есть следующий target, это **обычный сбой для
+Non-parkable сигналы (`provider_not_configured`, `waf_ip`, GigaChat
+`env_config`, `wait`, `none`) HITL-сессию не создают и не удерживают запрос на
+`FP_VERIFICATION_HOLD_SECONDS`. Если у alias есть следующий target, это
+**обычный сбой для
 breaker/metrics**: шлюз записывает реальный upstream-статус в
 `record_failure`/`metrics.record_error`, для `429` открывает cooldown по
 `Retry-After` и продолжает alias. `failures` и итоговая классификация тоже
 видят настоящий статус, поэтому 429 не превращается в `503`. Только на
 последнем target возвращается `503 verification_required` без `verification.id`.
+`browser_unavailable` (Qwen) тоже не паркуется: запрос сразу получает `503`
+или уходит в fallback.
 
 В `mode=async` шлюз не ждёт: слоты освобождаются сразу, клиент получает `503`
 с `verification_id`. В `mode=off` действует прежняя логика breaker + fallback.

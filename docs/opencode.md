@@ -66,17 +66,20 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 
 ## 1. Что должно работать
 
-1. Все четыре browser store-провайдера авторизованы:
-   `uv run freeproxy-auth login all` (Arena — только при локальном opt-in;
-   `login all --headless` её пропускает). Yandex при необходимости добавляется
-   через `uv run freeproxy-auth login yandex` (API key + folder ID).
+1. Авторизован хотя бы один провайдер, например DeepSeek:
+   `uv run freeproxy-auth login deepseek` (или `qwen`). `uv run
+   freeproxy-auth login all` авторизует DeepSeek, Qwen и GLM;
+   `login all --headless` идёт по тем же трём провайдерам без спец-пропусков.
+   Arena подключается только явным `uv run freeproxy-auth login arena` при
+   локальном opt-in (нужен видимый Chrome для Cloudflare/reCAPTCHA), Yandex —
+   явным `uv run freeproxy-auth login yandex` (API key + folder ID).
 2. Запущен FreeProxyAPI на `http://127.0.0.1:8080`.
 3. Есть клиентский ключ из `FP_API_KEYS`.
 
 Если токены ещё не захвачены:
 
 ```bash
-uv run freeproxy-auth login all
+uv run freeproxy-auth login deepseek
 uv run freeproxy
 ```
 
@@ -123,7 +126,7 @@ cp examples/opencode.jsonc ./opencode.jsonc
       },
       "models": {
         "auto": {
-          "name": "Auto (GLM → Qwen → DeepSeek)",
+          "name": "Auto (DeepSeek → Qwen → GLM → Arena)",
           "modelID": "auto",
           "capabilities": {
             "tools": true,
@@ -134,7 +137,7 @@ cp examples/opencode.jsonc ./opencode.jsonc
           "limit": { "context": 128000, "output": 8192 }
         },
         "coding": {
-          "name": "Coding (Qwen 3.7 Plus → GLM → DeepSeek)",
+          "name": "Coding (DeepSeek → Qwen Plus → GLM → Arena)",
           "modelID": "coding",
           "capabilities": {
             "tools": true,
@@ -229,18 +232,18 @@ opencode run --model freeproxy/coding "Напиши тест для rate limiter
 
 | Задача | Модель OpenCode | Что внутри |
 |---|---|---|
-| Обычный чат | `freeproxy/auto` | GLM Flash → Qwen Max → DeepSeek Chat → Arena |
-| Быстрые ответы | `freeproxy/fast` | GLM Flash → Qwen Plus → DeepSeek Chat → Arena |
-| Код, tool calling | `freeproxy/coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena |
-| Сложные рассуждения | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max |
+| Обычный чат | `freeproxy/auto` | DeepSeek Chat → Qwen Max → GLM 5.3 Flash → Arena |
+| Быстрые ответы | `freeproxy/fast` | DeepSeek Chat → Qwen Plus → GLM 5.3 Flash → Arena |
+| Код, tool calling | `freeproxy/coding` | DeepSeek Chat → Qwen 3.7 Plus → GLM 4.7 → Arena |
+| Сложные рассуждения | `freeproxy/reasoning` | DeepSeek Reasoner → Qwen Max → GLM 5.3 |
 | Картинки | `freeproxy/vision` | Qwen 3.8 Max → GLM-5v |
 | Arena (эксперим., local opt-in) | `freeproxy/arena-ai` | Arena → Qwen Max → DeepSeek Chat; tools не поддерживаются, Arena выключена по умолчанию |
 | GigaChat (Сбер) | `freeproxy/giga-ultra` | GigaChat 3 Ultra (есть также `giga-3-pro`, `giga-2`) |
 | Конкретный провайдер | `freeproxy/glm` и т.п. | без fallback |
 | Демо без входа | `freeproxy-demo/pollinations-demo` | Pollinations Classic, только при `FP_DEMO_PROVIDER=true` |
 
-Для агентной работы (Build) начните с `coding`. Если Qwen 3.7 Plus перегружен,
-alias автоматически уйдёт в GLM 4.7 или DeepSeek Chat. В примере заголовок
+Для агентной работы (Build) начните с `coding`. Если DeepSeek Chat перегружен
+или недоступен, alias автоматически уйдёт в Qwen 3.7 Plus или GLM 4.7. В примере заголовок
 `X-FreeProxy-Provider` не задан; для принудительного провайдера выбирайте
 конкретную модель, например `glm`.
 

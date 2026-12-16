@@ -19,8 +19,8 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
 - **YandexGPT (Yandex AI Studio)** — официальный OpenAI-совместимый HTTP API:
   `Authorization: Api-Key`, model URI `gpt://<folder>/<model>`,
   `max_completion_tokens` и tools. Провайдер выключен по умолчанию; после
-  `freeproxy-auth login yandex` (или `login all`) `auto_enable` включает его при
-  старте. Гайд:
+  `freeproxy-auth login yandex` (Yandex не входит в `login all`) `auto_enable`
+  включает его при старте. Гайд:
   [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md).
 
 Прокси написан на **Python 3.12 / FastAPI / httpx** и управляется через **uv**.
@@ -71,7 +71,8 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
   [docs/egress-proxy.md](docs/egress-proxy.md#статус-и-обязательная-ручная-проверка).
 - Браузерная авторизация `freeproxy-auth login deepseek|qwen|glm|arena` и
   ручной `freeproxy-auth login yandex` (API-ключ и folder ID в token store);
-  `login all` включает Yandex, если он настроен. Шифрованный
+  `login all` авторизует DeepSeek, Qwen и GLM, а Arena и Yandex подключаются
+  только явными командами. Шифрованный
   `profile export/import` (AES-256-GCM + scrypt) и журнал `secrets/audit.log`.
 - YandexGPT выключен по умолчанию: `auto_enable` включает его при старте,
   когда API-ключ и folder ID есть в token store или в `YANDEX_*`; UI
@@ -104,7 +105,8 @@ OpenCode / OpenAI SDK / curl
 ```
 
 Один клиентский запрос может породить несколько upstream-попыток (например,
-`auto` сначала идёт в GLM, затем в Qwen). Это учитывается в лимитах
+`auto` сначала идёт в DeepSeek, затем в Qwen, GLM и Arena). Это учитывается в
+лимитах
 провайдеров, но клиентский лимит считает запрос один раз. Подробнее:
 [docs/architecture.md](docs/architecture.md).
 
@@ -117,7 +119,8 @@ OpenCode / OpenAI SDK / curl
 ### Требования
 
 - Python **3.12+**, [uv](https://docs.astral.sh/uv/)
-- Google Chrome или Chromium для Qwen (`uv run playwright install chromium`)
+- Google Chrome (используется автоматически) или Chromium для Qwen и входа:
+  `uv run playwright install chromium`, если Chrome/Chromium не установлен
 - Node.js и Go больше не нужны
 
 ### Установка
@@ -130,14 +133,18 @@ uv run playwright install chromium   # не нужно при установле
 ### Вход в провайдеры
 
 ```bash
-uv run freeproxy-auth login all
+uv run freeproxy-auth login deepseek   # достаточно одного; или qwen / login all
 uv run freeproxy-auth status
 ```
 
 CLI откроет обычный Chrome. Войдите в аккаунт, при необходимости пройдите
 слайдер Access Verification вручную, отправьте тестовое сообщение и нажмите
-Enter в терминале. Для Arena нужен ручной проход Cloudflare/reCAPTCHA;
-`login all --headless` пропускает Arena. Если шлюз вернул `503
+Enter в терминале. `login all` авторизует DeepSeek, Qwen и GLM;
+`login all --headless` идёт по тем же трём провайдерам без спец-пропусков.
+Arena и YandexGPT подключаются только явными командами: `login arena` (нужен
+ручной проход Cloudflare/reCAPTCHA в видимом Chrome) и `login yandex`
+(API-ключ и folder ID). GLM после логина отвечает fail-closed на captcha.
+Если шлюз вернул `503
 captcha_required`/`waf_challenge`/`auth_required`, используйте
 `uv run freeproxy-verify --list`, затем `--provider qwen` или `--session ver_...`.
 Подробно: [docs/auth.md](docs/auth.md) и
@@ -163,7 +170,11 @@ GigaChat и запускает gateway. По умолчанию UI и `/admin/*`
 `FP_TRUST_PROXY_HEADERS=true`. Один и тот же хост reverse proxy не
 определяется: он может подставить loopback `Host` и открыть `/admin` без
 ключа, поэтому на общем или проксируемом хосте admin key обязателен.
-OpenCode по умолчанию не запускается (`--opencode` включает
+Если ни один провайдер ещё не авторизован, сводка не пишет `ready`, а
+сообщает `FreeProxyAPI started, but no provider is authorized yet` и
+следующую команду `uv run freeproxy-auth login deepseek` (клиентский ключ
+остаётся в `FP_API_KEYS` в `.env`). OpenCode по умолчанию не запускается
+(`--opencode` включает
 его). Полезные флаги: `--dry-run`, `--yes` (без вопроса об установке CA),
 `--no-start`, `--force-env`, `--local-ui`. Для ручного запуска задайте в `.env`
 длинный `FP_API_KEYS` и
@@ -235,8 +246,8 @@ opencode
 | `pollinations/openai-fast` | Pollinations Classic (только при `FP_DEMO_PROVIDER=true`) |
 
 YandexGPT выключен по умолчанию и не входит в алиасы. Основной путь —
-`uv run freeproxy-auth login yandex` (или `login all`): ключ и folder ID
-попадают в token store, а `auto_enable: true` включает провайдера при старте.
+`uv run freeproxy-auth login yandex` (Yandex не входит в `login all`): ключ и
+folder ID попадают в token store, а `auto_enable: true` включает провайдера при старте.
 `YANDEX_API_KEY`/`YANDEX_FOLDER_ID` в env — альтернатива с приоритетом над
 store. Без этих credentials `yandex/...` отвечает `404 model_not_found`.
 `config/providers.local.json` нужен только чтобы переопределить поля/лимиты.
@@ -246,10 +257,10 @@ store. Без этих credentials `yandex/...` отвечает `404 model_not_
 
 | Алиас | Порядок fallback | Когда использовать |
 |---|---|---|
-| `auto` | GLM Flash → Qwen Max → DeepSeek Chat → Arena | обычный чат по умолчанию |
-| `fast` | GLM Flash → Qwen Plus → DeepSeek Chat → Arena | короткие ответы |
-| `coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena | код и tool calling |
-| `reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max | сложные рассуждения |
+| `auto` | DeepSeek Chat → Qwen Max → GLM 5.3 Flash → Arena | обычный чат по умолчанию |
+| `fast` | DeepSeek Chat → Qwen 3.7 Plus → GLM 5.3 Flash → Arena | короткие ответы |
+| `coding` | DeepSeek Chat → Qwen 3.7 Plus → GLM 4.7 → Arena | код и tool calling |
+| `reasoning` | DeepSeek Reasoner → Qwen Max → GLM 5.3 | сложные рассуждения |
 | `vision` | Qwen 3.8 Max → GLM-5v | изображения |
 | `arena-ai` | Arena → Qwen Max → DeepSeek Chat | экспериментальный Arena; ToS и риск блокировки аккаунта |
 
@@ -300,7 +311,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   добавляет явный сквозной запрос, а `--yes` в мастере установки автоматический
   chat-запрос не отправляет (он идёт только при готовом `/readyz`).
 - `uv run freeproxy-doctor` — проверки `.env`, ключей, auth store, CA,
-  Playwright, провайдеров, egress и шлюза; `--json`, `--no-network`.
+  Playwright/Chromium (включая реальный пробный запуск браузера), провайдеров,
+  egress и шлюза; `--json`, `--no-network`.
 - `uv run freeproxy-status` — что реально запущено; `--json`, `--no-network`,
   `--strict`.
 - `uv run freeproxy-check` — весь путь клиента, включая короткий чат;
@@ -349,7 +361,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```bash
 cp .env.example .env
 # отредактируйте .env
-uv run freeproxy-auth login all   # токены/cookies; Yandex — API key + folder ID
+uv run freeproxy-auth login all   # DeepSeek, Qwen, GLM; Arena/Yandex — отдельно
 docker compose up --build -d
 docker compose logs -f gateway
 ```

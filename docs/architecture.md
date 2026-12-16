@@ -33,7 +33,7 @@ POST /v1/chat/completions   (или /v1/responses)
   ├─ read_limited_body + JSON validation
   ├─ [/v1/responses] adapter: Responses → chat payload (input, tools, text.format)
   ├─ ModelRouter.resolve(model, forced_provider)
-  │    ├─ alias → [glm/..., qwen/..., deepseek/...]
+  │    ├─ alias → [deepseek/..., qwen/..., glm/..., arena/...]
   │    ├─ namespace → provider + model
   │    └─ bare → known model / default provider
   ├─ global concurrency slot

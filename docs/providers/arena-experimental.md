@@ -61,7 +61,8 @@ Headless можно вернуть вручную, но тогда Cloudflare м
    ```
 
 2. Войдите в Arena в обычном окне (CLI открывает видимое окно по умолчанию;
-   не передавайте `--headless`):
+   не передавайте `--headless`). Arena не входит в `login all` — нужна только
+   явная команда:
 
    ```bash
    uv run freeproxy-auth login arena
@@ -181,6 +182,9 @@ checker проверяет cookies (точное имя `arena-auth-prod-v1` и�
 - `404 model_not_found` — публичной модели нет в каталоге; alias до первого
   байта уходит на следующий target (Qwen/DeepSeek).
 - `503 provider_not_configured` — в `secrets/tokens.json` нет cookies Arena.
+  Ошибка non-parkable: запрос не ждёт 90 секунд и не создаёт HITL-сессию, а
+  сразу уходит в fallback к следующему target alias или возвращает `503`;
+  выполните `uv run freeproxy-auth login arena`.
 - `503 upstream_unavailable` — каталог недоступен для публичного имени или
   стрим молчал 90 секунд.
 - Пустой/HTML-ответ `200` — SSE-событие `error`; «Arena stream failed» —

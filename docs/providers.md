@@ -5,7 +5,7 @@ Node.js и Go в runtime не нужны.
 
 | Провайдер | Транспорт | Порт | Что требуется |
 |---|---|---:|---|
-| GLM / Z.AI | прямой HTTP + подпись; captcha не решается (fail-closed) | — | `freeproxy-auth login glm`, но запросы отвечают `captcha_failed`; нужен DeepSeek/Qwen |
+| GLM / Z.AI | прямой HTTP + подпись; captcha не решается (fail-closed) | — | логин не делает его chat-capable: запросы отвечают `captcha_failed`; нужен DeepSeek/Qwen |
 | Qwen Chat | встроенный Playwright-сеанс | — | Chrome/Chromium и `freeproxy-auth login qwen` |
 | DeepSeek Web | прямой HTTP + PoW (`wasmtime`) | — | `freeproxy-auth login deepseek` |
 | GigaChat (Sber) | прямой HTTP + OAuth, OpenAI-compatible | — | `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE` |
@@ -18,11 +18,14 @@ Node.js и Go в runtime не нужны.
 ```bash
 uv sync
 uv run playwright install chromium   # если нет Google Chrome
-uv run freeproxy-auth login all
+uv run freeproxy-auth login deepseek
 uv run python scripts/check_upstreams.py
 uv run freeproxy
 ```
 
+`freeproxy-auth login all` авторизует DeepSeek, Qwen и GLM; для первого
+запуска достаточно одного `login deepseek` (или `login qwen`). Arena и
+YandexGPT подключаются только явными `login arena` и `login yandex`.
 `freeproxy-auth` открывает обычный Chrome, ждёт вашего входа и **Enter** как
 подтверждения, затем сохраняет токены/cookies в `secrets/tokens.json`. Подробно:
 [auth.md](auth.md).
@@ -122,7 +125,9 @@ uv run freeproxy-models --aliases
 выдаёт `captcha_verify_param`. С настроенным токеном GLM отвечает нативно
 `503 captcha_failed`, а через шлюз тем же `503 captcha_required`
 (`error.verification.action=none`); с следующим target алиаса запрос уходит в
-fallback. Для работы используйте DeepSeek/Qwen/другого провайдера.
+fallback. Без токена `provider_not_configured` тоже non-parkable: запрос не
+ждёт 90 секунд и не создаёт HITL-сессию. Для работы используйте
+DeepSeek/Qwen/другого провайдера.
 
 Устройство адаптера, fail-closed и модели:
 [providers/glm.md](providers/glm.md).
@@ -132,7 +137,10 @@ fallback. Для работы используйте DeepSeek/Qwen/другог�
 Нативный провайдер (`native/qwen.py`) держит один Playwright-page на процесс и
 выполняет запросы из реальной страницы `chat.qwen.ai`: Qwen WAF не пропускает
 обычный HTTP. Нужны Chrome/Chromium и `freeproxy-auth login qwen`; при
-WAF-challenge помогает `freeproxy-verify --provider qwen`.
+WAF-challenge помогает `freeproxy-verify --provider qwen`. Если браузер не
+удалось запустить, native отвечает `503 browser_unavailable` с подсказкой
+`uv run playwright install chromium` — это не verification-сигнал и HITL-сессия
+не создаётся.
 
 Транспорт, discovery моделей и cleanup чата:
 [providers/qwen.md](providers/qwen.md).
@@ -168,8 +176,8 @@ OAuth, трансляция tools, потоки и лимиты, TLS и пере
 браузера: `auth_mode: "api-key"` отправляет `Authorization: Api-Key`, folder ID
 уходит в `gpt://<folder_id>/<model>` (`model_template`), используется
 `max_completion_tokens`, `supports_vision: false`, `discover_models: false`.
-Ключ и folder ID храните через `freeproxy-auth login yandex` (или `login all`).
-Провайдер выключен по умолчанию: `auto_enable` включает его при старте, когда
+Ключ и folder ID храните через `freeproxy-auth login yandex` (Yandex не входит
+в `login all`). Провайдер выключен по умолчанию: `auto_enable` включает его при старте, когда
 креды есть в token store или `YANDEX_*`; env/config важнее token store.
 
 Полный гайд: [providers/yandexgpt.md](providers/yandexgpt.md).

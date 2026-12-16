@@ -12,26 +12,28 @@ from freeproxy.auth.manual import MANUAL_LOGIN_SPECS
 from freeproxy.auth.paths import AuthPaths
 
 
-def test_login_all_includes_every_store_provider():
-    assert _login_providers("all") == ("deepseek", "qwen", "glm", "arena", "yandex")
+def test_login_all_includes_only_browser_login_providers():
+    assert _login_providers("all") == ("deepseek", "qwen", "glm")
     assert _login_providers("arena") == ("arena",)
+    assert _login_providers("yandex") == ("yandex",)
 
 
-def test_login_all_matches_store_and_specs():
+def test_login_all_matches_browser_specs_only():
     providers = _login_providers("all")
-    assert providers == AuthPaths.providers()
-    assert set(providers) == set(SPECS) | set(MANUAL_LOGIN_SPECS)
-
-
-def test_login_all_skips_arena_in_headless_mode():
-    providers = _login_providers("all", headless=True)
-    assert providers == ("deepseek", "qwen", "glm", "yandex")
+    assert set(providers) == {"deepseek", "qwen", "glm"}
+    assert set(providers) <= set(SPECS)
     assert "arena" not in providers
-    assert "yandex" in providers
+    assert "yandex" not in providers
+    assert not set(providers) & set(MANUAL_LOGIN_SPECS)
+
+
+def test_login_all_is_the_same_in_headless_mode():
+    assert _login_providers("all", headless=True) == ("deepseek", "qwen", "glm")
 
 
 def test_single_arena_login_is_not_skipped_in_headless_mode():
     assert _login_providers("arena", headless=True) == ("arena",)
+    assert _login_providers("yandex", headless=True) == ("yandex",)
 
 
 @pytest.mark.parametrize("provider", ["deepseek", "qwen", "glm", "arena"])

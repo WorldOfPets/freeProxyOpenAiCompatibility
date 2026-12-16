@@ -8,15 +8,16 @@ DeepSeek web chats. All three providers run natively inside the same process.
 
 - Python **3.12+**
 - [uv](https://docs.astral.sh/uv/)
-- Google Chrome or Chromium **only** for manual Qwen auth
-  (`uv run playwright install chromium`). The unit test suite does not need a
-  browser and must not launch Playwright.
+- Google Chrome (used automatically) or Chromium **only** for manual Qwen auth
+  and `freeproxy-auth login` (`uv run playwright install chromium` when no
+  Chrome/Chromium is installed). The unit test suite does not need a browser
+  and must not launch Playwright.
 
 ## Setup
 
 ```bash
 uv sync
-# Optional, only if you plan to run `freeproxy-auth login` for Qwen:
+# Optional, only if Chrome/Chromium is not installed:
 uv run playwright install chromium
 ```
 
@@ -35,7 +36,9 @@ uv run pytest -q
 uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 ```
 
-CI runs the same commands.
+CI runs the same commands: lint, format, docs links and coverage on Linux,
+tests on Windows, and a dedicated `test-macos` job runs `pytest -q` on macOS.
+Portable archives are built and smoke-tested on Linux/Windows only.
 
 ## Type checking
 

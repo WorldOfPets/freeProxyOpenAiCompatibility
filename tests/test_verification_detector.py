@@ -192,3 +192,30 @@ def test_ordinary_errors_are_not_verification(status, code, body):
 
 def test_empty_body_and_unknown_code_returns_none():
     assert classify_error("deepseek", status_code=500, code=None, body="") is None
+
+
+def test_browser_unavailable_is_not_a_verification_signal():
+    result = classify_error(
+        "qwen",
+        status_code=503,
+        code="browser_unavailable",
+        body=(
+            '{"error":{"message":"Qwen browser could not start. '
+            'Run `uv run playwright install chromium`."}}'
+        ),
+    )
+    assert result is None
+
+
+def test_provider_not_configured_preserves_code_and_explicit_browser_login():
+    result = classify_error(
+        "qwen",
+        status_code=503,
+        code="provider_not_configured",
+        verification_reason="auth",
+        verification_action="browser_login",
+    )
+    assert result is not None
+    assert result.code == "provider_not_configured"
+    assert result.reason is VerificationReason.AUTH
+    assert result.action is VerificationAction.BROWSER_LOGIN

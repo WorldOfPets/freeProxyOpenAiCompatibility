@@ -4,6 +4,7 @@ import json
 import os
 import signal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -319,6 +320,11 @@ def test_unverifiable_process_is_refused(
     pid_file = _write_pid(isolated_state, f"{PID}\n")
     monkeypatch.setattr(state, "pid_alive", lambda pid: True)
     monkeypatch.setattr(down, "PROC_ROOT", tmp_path / "empty-proc")
+    monkeypatch.setattr(
+        down.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="", stderr="", returncode=1),
+    )
     _no_signal(monkeypatch)
 
     code = down.main([])
@@ -596,6 +602,319 @@ def test_send_signal_ignores_vanished_process(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(down.os, "kill", gone)
 
     down._send_signal(PID, signal.SIGTERM)
+
+
+# ---------------------------------------------------------------------------
+# macOS / non-/proc fallback
+
+
+def _darwin_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(down.sys, "platform", "darwin")
+    monkeypatch.setattr(down, "PROC_ROOT", tmp_path / "missing-proc")
+
+
+@pytest.mark.parametrize(
+    "ps_output",
+    [
+        "/usr/bin/python3 -m freeproxy\n",
+        "/path/My Project/.venv/bin/python -m freeproxy\n",
+        "/path/My Project/bin/freeproxy\n",
+    ],
+)
+def test_darwin_ps_cmdline_stops_gateway(
+    tmp_path: Path,
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    ps_output: str,
+) -> None:
+    pid_file = _write_pid(isolated_state, f"{PID}\n")
+    alive = {PID}
+    recorded: list[tuple[int, int]] = []
+
+    def fake_alive(value: int) -> bool:
+        return value in alive
+
+    def fake_signal(value: int, sig: int) -> None:
+        recorded.append((value, sig))
+        alive.discard(value)
+
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        commands.append(command)
+        assert command[0] == "ps"
+        assert "-ww" in command and str(PID) in command
+        return SimpleNamespace(stdout=ps_output, stderr="", returncode=0)
+
+    _darwin_fallback(monkeypatch, tmp_path)
+    monkeypatch.setattr(state, "pid_alive", fake_alive)
+    monkeypatch.setattr(down, "_send_signal", fake_signal)
+    monkeypatch.setattr(down.subprocess, "run", fake_run)
+
+    code = down.main([])
+
+    assert code == 0
+    assert recorded == [(PID, signal.SIGTERM)]
+    assert commands
+    assert not pid_file.exists()
+    assert f"Stopped gateway PID {PID}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "command_text",
+    [
+        "python /tmp/evil.py -m freeproxy",
+        "/usr/bin/python3 /tmp/evil.py -m freeproxy",
+        "/path/My Project/bin/freeproxy-helper",
+        "cat freeproxy",
+        "/bin/cat freeproxy",
+        "/bin/cat /path/freeproxy",
+        "/usr/bin/python3 -m freeproxy-helper",
+        "/usr/bin/python3 -m http.server --directory /tmp/freeproxy",
+    ],
+)
+def test_darwin_ps_misleading_commands_are_refused(
+    tmp_path: Path,
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command_text: str,
+) -> None:
+    pid_file = _write_pid(isolated_state, f"{PID}\n")
+    _darwin_fallback(monkeypatch, tmp_path)
+    monkeypatch.setattr(state, "pid_alive", lambda value: True)
+    monkeypatch.setattr(
+        down.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            stdout=command_text + "\n", stderr="", returncode=0
+        ),
+    )
+    _no_signal(monkeypatch)
+
+    code = down.main([])
+
+    assert code == 1
+    assert pid_file.exists()
+    assert "refusing" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "command_text",
+    [
+        "/path/My Project/.venv/bin/python -m freeproxy",
+        "/path/My Project/.venv/bin/python3.12 -m freeproxy.__main__",
+        "/path/My Project/bin/freeproxy",
+        "/path/My Project/bin/freeproxy --port 8080",
+        "freeproxy",
+        "/usr/bin/python3 -m freeproxy",
+        "/path/My Project/.venv/bin/python /path/My Project/bin/freeproxy",
+        "/usr/bin/python3 -m uvicorn freeproxy.main:app",
+    ],
+)
+def test_gateway_command_text_accepts_spaces_and_markers(command_text: str) -> None:
+    assert down._looks_like_gateway_command(command_text)
+
+
+@pytest.mark.parametrize(
+    "command_text",
+    [
+        "python /tmp/evil.py -m freeproxy",
+        "/usr/bin/python3 /tmp/evil.py -m freeproxy",
+        "/path/My Project/bin/freeproxy-helper",
+        "cat freeproxy",
+        "/bin/cat freeproxy",
+        "/bin/cat /path/freeproxy",
+        "cat /path/My Project/bin/freeproxy",
+        "/usr/bin/python3 -m freeproxy-helper",
+        "/usr/bin/python3 -m http.server --directory /tmp/freeproxy",
+        "python -c print('not a gateway') -m freeproxy",
+    ],
+)
+def test_gateway_command_text_rejects_foreign_processes(command_text: str) -> None:
+    assert not down._looks_like_gateway_command(command_text)
+
+
+def test_darwin_ps_foreign_process_is_refused(
+    tmp_path: Path,
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid_file = _write_pid(isolated_state, f"{PID}\n")
+    _darwin_fallback(monkeypatch, tmp_path)
+    monkeypatch.setattr(state, "pid_alive", lambda value: True)
+    monkeypatch.setattr(
+        down.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            stdout="/usr/bin/python3 -m http.server\n", stderr="", returncode=0
+        ),
+    )
+    _no_signal(monkeypatch)
+
+    code = down.main([])
+
+    assert code == 1
+    assert pid_file.exists()
+    assert "refusing" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure", ["empty", "error"])
+def test_darwin_ps_unavailable_is_refused(
+    tmp_path: Path,
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    pid_file = _write_pid(isolated_state, f"{PID}\n")
+    _darwin_fallback(monkeypatch, tmp_path)
+    monkeypatch.setattr(state, "pid_alive", lambda value: True)
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        if failure == "error":
+            raise OSError("ps missing")
+        return SimpleNamespace(stdout="", stderr="", returncode=1)
+
+    monkeypatch.setattr(down.subprocess, "run", fake_run)
+    _no_signal(monkeypatch)
+
+    code = down.main([])
+
+    assert code == 1
+    assert pid_file.exists()
+    assert "refusing" in capsys.readouterr().err
+
+
+def test_darwin_lsof_listener_pid_is_used_by_force(
+    tmp_path: Path,
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    alive = {PID}
+    recorded: list[tuple[int, int]] = []
+    seen: list[list[str]] = []
+
+    def fake_alive(value: int) -> bool:
+        return value in alive
+
+    def fake_signal(value: int, sig: int) -> None:
+        recorded.append((value, sig))
+        alive.discard(value)
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        seen.append(command)
+        if command[0] == "ps":
+            return SimpleNamespace(
+                stdout="/path/My Project/.venv/bin/python -m freeproxy\n",
+                stderr="",
+                returncode=0,
+            )
+        assert command[0].endswith("lsof")
+        assert "-nP" in command and "-Fp" in command and "-sTCP:LISTEN" in command
+        return SimpleNamespace(stdout="pnot-a-pid\np900001\n", stderr="", returncode=0)
+
+    _darwin_fallback(monkeypatch, tmp_path)
+    monkeypatch.setattr(state, "pid_alive", fake_alive)
+    monkeypatch.setattr(down, "_send_signal", fake_signal)
+    monkeypatch.setattr(down.shutil, "which", lambda name: "/usr/sbin/lsof")
+    monkeypatch.setattr(down.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        down,
+        "_health_payload",
+        lambda origin: {"status": "ok", "service": "FreeProxyAPI", "providers": 0},
+    )
+
+    code = down.main(["--force"])
+
+    assert code == 0
+    assert recorded == [(PID, signal.SIGTERM)]
+    assert any(command[0].endswith("lsof") for command in seen)
+    assert not (isolated_state / "gateway.pid").exists()
+    assert f"Stopped gateway PID {PID}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (None, None),
+        (SimpleNamespace(stdout="", stderr="", returncode=1), None),
+        (SimpleNamespace(stdout="pnot-a-pid\nnfoo\n", stderr="", returncode=0), None),
+        (SimpleNamespace(stdout="p111\np222\n", stderr="", returncode=0), 111),
+    ],
+)
+def test_darwin_lsof_executable_parser(
+    monkeypatch: pytest.MonkeyPatch,
+    result: SimpleNamespace | None,
+    expected: int | None,
+) -> None:
+    monkeypatch.setattr(down.shutil, "which", lambda name: "/usr/sbin/lsof")
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        if result is None:
+            raise OSError("lsof failed")
+        return result
+
+    monkeypatch.setattr(down.subprocess, "run", fake_run)
+
+    assert down._listener_pid_lsof(8080) == expected
+
+
+def test_darwin_lsof_missing_is_none_without_spawning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(down.shutil, "which", lambda name: None)
+    monkeypatch.setattr(down, "_LSOF_FALLBACKS", ())
+    monkeypatch.setattr(
+        down.subprocess, "run", lambda *args, **kwargs: pytest.fail("must not spawn")
+    )
+
+    assert down._listener_pid_lsof(8080) is None
+
+
+def test_darwin_force_without_lsof_reports_manual_hint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    _darwin_fallback(monkeypatch, tmp_path)
+    monkeypatch.setattr(down.shutil, "which", lambda name: None)
+    monkeypatch.setattr(down, "_LSOF_FALLBACKS", ())
+    monkeypatch.setattr(
+        down,
+        "_health_payload",
+        lambda origin: {"status": "ok", "service": "FreeProxyAPI", "providers": 0},
+    )
+    _no_signal(monkeypatch)
+
+    code = down.main(["--force"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "could not be determined" in error
+    assert "lsof" in error
+
+
+def test_darwin_exited_detects_zombie_via_ps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _darwin_fallback(monkeypatch, tmp_path)
+    monkeypatch.setattr(state, "pid_alive", lambda value: True)
+    monkeypatch.setattr(
+        down.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="Z+\n", stderr="", returncode=0),
+    )
+
+    assert down._exited(PID) is True
+
+    monkeypatch.setattr(
+        down.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="S\n", stderr="", returncode=0),
+    )
+    assert down._exited(PID) is False
 
 
 # ---------------------------------------------------------------------------
