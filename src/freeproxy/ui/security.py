@@ -14,7 +14,14 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..api.dependencies import loopback_admin_violation
-from ..auth_throttle import LOGIN_MAX_FAILURES, LOGIN_WINDOW_SECONDS, AuthThrottle
+from ..auth_throttle import (
+    LOGIN_MAX_FAILURES,
+    LOGIN_WINDOW_SECONDS,
+    AuthThrottle,
+    direct_peer,
+    forwarded_hops,
+    is_trusted_proxy,
+)
 from .errors import UIError
 
 SESSION_COOKIE = "fp_ui_session"
@@ -38,7 +45,6 @@ UI_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("cache-control", "no-store"),
 )
 _SAFE_FETCH_SITES = frozenset({"same-origin", "none"})
-_TRUSTED_PROXY_PEERS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
 
 class UISessionCapacityError(RuntimeError):
@@ -163,7 +169,7 @@ LoginThrottle = AuthThrottle
 
 
 def peer_address(request: Request) -> str:
-    return request.client.host if request.client else "unknown"
+    return direct_peer(request)
 
 
 def session_from_request(request: Request) -> UISession | None:
@@ -174,7 +180,7 @@ def session_from_request(request: Request) -> UISession | None:
 
 
 def request_is_https(request: Request) -> bool:
-    """True for direct TLS or a trusted loopback TLS proxy in admin-key mode."""
+    """True for direct TLS or a trusted proxy's forwarded HTTPS scheme."""
     if request.url.scheme == "https":
         return True
     return _forwarded_proto(request) == "https"
@@ -183,17 +189,22 @@ def request_is_https(request: Request) -> bool:
 def _forwarded_proto(request: Request) -> str | None:
     """Return a trusted ``X-Forwarded-Proto`` value, or ``None``.
 
-    The header is trusted only when an admin key is configured and either the
-    direct peer is loopback (a local reverse proxy) or the operator explicitly
-    enabled ``FP_TRUST_PROXY_HEADERS``. A bare client cannot influence Origin
-    validation or cookie security by sending the header itself.
+    The header is trusted only when an admin key is configured, the operator
+    enabled ``FP_TRUST_PROXY_HEADERS`` and the direct peer is in
+    ``FP_TRUSTED_PROXIES``. Without that explicit opt-in the header is ignored
+    even from loopback, so a bare client cannot influence Origin validation or
+    cookie security by sending it. The rightmost non-empty hop is used because
+    it was added by the nearest trusted proxy.
     """
     settings = request.app.state.settings
-    if not settings.admin_key:
+    if not settings.admin_key or not settings.trust_proxy_headers:
         return None
-    if not settings.trust_proxy_headers and peer_address(request) not in _TRUSTED_PROXY_PEERS:
+    if not is_trusted_proxy(peer_address(request), settings.trusted_proxy_networks):
         return None
-    forwarded = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    hops = [hop.lower() for hop in forwarded_hops(request, "x-forwarded-proto")]
+    if not hops:
+        return None
+    forwarded = hops[-1]
     return forwarded if forwarded in {"http", "https"} else None
 
 
@@ -273,9 +284,10 @@ def _expected_origin(request: Request) -> str:
 
     ``uvicorn`` is started with ``proxy_headers=False``, so a TLS reverse proxy
     that terminates HTTPS before the gateway is seen as ``http``. The
-    ``X-Forwarded-Proto`` header is consulted only for a loopback proxy peer or
-    when ``FP_TRUST_PROXY_HEADERS`` is explicitly enabled, and only in
-    admin-key mode: a cross-site form cannot set a custom header anyway.
+    ``X-Forwarded-Proto`` header is consulted only when ``FP_TRUST_PROXY_HEADERS``
+    is explicitly enabled, the direct peer is in ``FP_TRUSTED_PROXIES``, and an
+    admin key is configured: a cross-site form cannot set a custom header
+    anyway.
     """
     base = urlsplit(str(request.base_url))
     scheme = _forwarded_proto(request) or base.scheme

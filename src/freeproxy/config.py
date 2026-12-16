@@ -30,6 +30,7 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
+from .auth_throttle import ProxyNetwork, parse_trusted_proxies
 from .egress import (
     DEFAULT_PROXY_HEALTH_URL,
     EgressProxyMode,
@@ -796,6 +797,10 @@ class Settings(BaseSettings):
     allow_anonymous: bool = False
     admin_api_key: SecretStr = SecretStr("")
     trust_proxy_headers: bool = False
+    # CSV of IP addresses or CIDR networks whose forwarding headers are
+    # trusted when FP_TRUST_PROXY_HEADERS is enabled. Local reverse proxies
+    # work out of the box; remote proxies must be listed explicitly.
+    trusted_proxies: str = "127.0.0.0/8,::1/128"
     # Opt-in keyless loopback mode for /ui and /admin/*. Off by default: without
     # an admin key both surfaces stay closed, because a same-host reverse proxy
     # can present loopback peer/Host and bypass the loopback checks.
@@ -958,6 +963,15 @@ class Settings(BaseSettings):
             stripped = value.strip()
             return Path(stripped) if stripped else DEFAULT_AUTH_STORE_PATH
         return value
+
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _validate_trusted_proxies(cls, value: str) -> str:
+        try:
+            parse_trusted_proxies(value)
+        except ValueError as exc:
+            raise ValueError(f"invalid FP_TRUSTED_PROXIES: {exc}") from None
+        return value.strip()
 
     @field_validator("log_level")
     @classmethod
@@ -1264,6 +1278,10 @@ class Settings(BaseSettings):
     @property
     def admin_key(self) -> str:
         return self.admin_api_key.get_secret_value().strip()
+
+    @property
+    def trusted_proxy_networks(self) -> tuple[ProxyNetwork, ...]:
+        return parse_trusted_proxies(self.trusted_proxies)
 
     @property
     def cors_origin_list(self) -> list[str]:
