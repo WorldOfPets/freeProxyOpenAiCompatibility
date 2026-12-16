@@ -1,24 +1,14 @@
 <h2 align="center">
-  <a href="https://github.com/WorldOfPets/freeProxyOpenAiCompatibility">
-    <img height="100" alt="FreeProxyAPI" src="docs/images/logo.svg" />
-  </a>
+  <a href="https://github.com/WorldOfPets/freeProxyOpenAiCompatibility"><img height="100" alt="FreeProxyAPI" src="docs/images/logo.svg" /></a>
   <br>
   Локальный OpenAI-совместимый шлюз к веб-чатам и официальным API
 </h2>
 
 <p align="center">
-  <a href="https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/actions/workflows/ci.yml">
-    <img alt="CI" src="https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/actions/workflows/ci.yml/badge.svg">
-  </a>
-  <a href="pyproject.toml">
-    <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB">
-  </a>
-  <a href="docs/api.md">
-    <img alt="OpenAI-compatible" src="https://img.shields.io/badge/OpenAI-compatible-10a37f">
-  </a>
-  <a href="LICENSE">
-    <img alt="License MIT" src="https://img.shields.io/badge/license-MIT-green">
-  </a>
+  <a href="https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB"></a>
+  <a href="docs/api.md"><img alt="OpenAI-compatible" src="https://img.shields.io/badge/OpenAI-compatible-10a37f"></a>
+  <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
 </p>
 
 <p align="center">
