@@ -31,6 +31,14 @@ The release process is described in [docs/release.md](docs/release.md).
 - Non-stream 2xx responses with invalid JSON, a non-object payload or an
   oversized body now fall back to the next alias target instead of failing on
   the first provider (#193).
+- Non-stream 2xx responses containing `NaN`/`Infinity`, overflowing floats or
+  lone surrogates, and bodies without a completion (such as `{"status":"ok"}` or
+  empty `choices`) now fall back to the next alias target and surface 502
+  instead of 500; unrenderable upstream error bodies keep the generic 4xx error
+  instead of crashing (#214).
+- Native Arena streams that end without a terminal frame (`[DONE]`, `ad:` or a
+  finish_reason chunk) now fail with `stream_incomplete` instead of reporting a
+  normal `stop` completion (#215).
 - `freeproxy-auth status`, `freeproxy-status` and `freeproxy-doctor` no longer
   crash when a JWT expiry or a stored `expires_at` is non-finite, a millisecond
   timestamp or absurdly large (#196).
