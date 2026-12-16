@@ -166,6 +166,7 @@ async def require_admin(request: Request) -> None:
             request,
             trust_proxy_headers=settings.trust_proxy_headers,
             admin_key=settings.admin_key,
+            trusted_proxies=settings.trusted_proxy_networks,
         )
         throttle = _admin_throttle(request)
         if not throttle.consume(peer):

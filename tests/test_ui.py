@@ -1468,7 +1468,10 @@ async def test_origin_accepts_tls_proxy_scheme_but_not_foreign_host() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
-    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+    async with gateway(make_settings(trust_proxy_headers=True), make_config(), handler) as (
+        _app,
+        client,
+    ):
         csrf = await _login(client)
         proxied = await client.post(
             "/ui/api/rate-limit",
@@ -1499,7 +1502,10 @@ async def test_secure_cookie_behind_trusted_tls_proxy() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
-    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+    async with gateway(make_settings(trust_proxy_headers=True), make_config(), handler) as (
+        _app,
+        client,
+    ):
         page = await client.get("/ui", headers={"X-Forwarded-Proto": "https"})
         assert page.status_code == 200
         assert "secure" in page.headers["set-cookie"].lower()

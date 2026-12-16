@@ -246,6 +246,7 @@ async def login_submit(request: Request) -> Any:
         request,
         trust_proxy_headers=settings.trust_proxy_headers,
         admin_key=settings.admin_key,
+        trusted_proxies=settings.trusted_proxy_networks,
     )
     if not throttle.consume(peer):
         _audit(request, "ui.login", status="blocked")
