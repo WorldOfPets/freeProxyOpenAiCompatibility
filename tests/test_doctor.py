@@ -1374,6 +1374,21 @@ def test_busy_port_warns_without_crash(tmp_path: Path, monkeypatch: pytest.Monke
     assert not [item for item in findings if item.level == ERROR]
 
 
+def test_port_is_free_detects_real_loopback_listener() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        assert doctor._port_is_free("127.0.0.1", port) is False
+    assert doctor._port_is_free("127.0.0.1", port) is True
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1\x00", "::1\x00"])
+def test_port_is_free_rejects_embedded_nul(host: str) -> None:
+    assert doctor._port_is_free(host, 8080) is False
+
+
 def test_missing_auth_store_emits_single_warn(tmp_path: Path) -> None:
     _setup(tmp_path, store=False)
     findings = _run(tmp_path)

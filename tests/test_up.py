@@ -13,7 +13,7 @@ import pytest
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
-from freeproxy import up
+from freeproxy import ports, up
 from freeproxy.config import Settings
 from freeproxy.doctor import ERROR, WARN, Finding
 from tests.test_doctor import TEST_CA_PEM
@@ -2131,6 +2131,29 @@ def test_settings_blank_process_port_overrides_dotenv(
     assert settings.port == 8080
 
 
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_settings_blank_providers_file_uses_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank: str
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("FP_PROVIDERS_FILE=custom/providers.json\n", encoding="utf-8")
+    monkeypatch.setenv("FP_PROVIDERS_FILE", blank)
+
+    settings = Settings(_env_file=env_file, api_keys=KEY)
+
+    assert settings.providers_file == Path("config/providers.json")
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_settings_blank_dotenv_providers_file_uses_default(tmp_path: Path, blank: str) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"FP_PROVIDERS_FILE={blank}\n", encoding="utf-8")
+
+    settings = Settings(_env_file=env_file, api_keys=KEY)
+
+    assert settings.providers_file == Path("config/providers.json")
+
+
 def test_up_dry_run_accepts_blank_dotenv_port(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2340,8 +2363,8 @@ def test_windows_port_collision_checks_for_live_listener(
         def connect_ex(self, _address: tuple[str, int]) -> int:
             return 0 if listener_active else 10061
 
-    monkeypatch.setattr(up.os, "name", "nt")
-    monkeypatch.setattr(up.socket, "socket", ProbeSocket)
+    monkeypatch.setattr(ports.os, "name", "nt")
+    monkeypatch.setattr(ports.socket, "socket", ProbeSocket)
 
     assert up._port_is_free("127.0.0.1", 8080) is not listener_active
 
