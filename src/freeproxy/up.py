@@ -44,7 +44,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import Any, BinaryIO, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -978,7 +978,7 @@ def _foreign_gateway_pid(pid_file: Path) -> int | None:
     return pid if pid is not None and _pid_alive(pid) else None
 
 
-def _detached_popen_kwargs() -> dict[str, object]:
+def _detached_popen_kwargs() -> dict[str, Any]:
     """Return platform flags that detach a child from the launcher.
 
     POSIX uses a new session.  Windows ignores ``start_new_session``, so the
