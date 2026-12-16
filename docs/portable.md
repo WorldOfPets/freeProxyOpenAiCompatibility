@@ -87,7 +87,9 @@ uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
 
 6. Проверить `freeproxy-down` и `freeproxy-logs`; на Linux — `./install-systemd.sh` и `systemctl --user status freeproxy.service`.
 
-На Windows PowerShell нужен для запуска и защиты данных. `FP_HOME` (по умолчанию `%LOCALAPPDATA%\FreeProxyAPI`) должен быть на NTFS: exFAT/FAT32 не поддерживают нужные ACL. При нестандартном `FP_HOME` выберите NTFS-путь; если PowerShell/ACL заблокированы политикой, лаунчер остановится, а не запустит приложение с незащищёнными секретами.
+На Windows PowerShell нужен для запуска и защиты данных. `FP_HOME` (по умолчанию `%LOCALAPPDATA%\FreeProxyAPI`) должен
+быть на NTFS: exFAT/FAT32 не поддерживают нужные ACL. При нестандартном `FP_HOME` выберите NTFS-путь; если
+PowerShell/ACL заблокированы политикой, лаунчер остановится, а не запустит приложение с незащищёнными секретами.
 
 ## Systemd --user (Linux)
 
@@ -103,4 +105,7 @@ uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
 
 ## CI и релизы
 
-`.github/workflows/release.yml` на тег `v*` (Windows + Linux): lint/format/тесты, core- и browser-архивы, smoke core-архива, публикация архивов, `SHA256SUMS` и CycloneDX SBOM в GitHub Release. `ci.yml` прогоняет тесты и проверяет core-архивы на обеих ОС; POSIX-тесты помечены `requires_posix`. Версионирование, CHANGELOG и пересборка portable snapshot — [CONTRIBUTING.md](../CONTRIBUTING.md#releases).
+`.github/workflows/release.yml` на тег `v*` (Windows + Linux): lint/format/тесты, core- и browser-архивы, smoke
+core-архива, публикация архивов, `SHA256SUMS` и CycloneDX SBOM в GitHub Release. `ci.yml` прогоняет тесты и проверяет
+core-архивы на обеих ОС; POSIX-тесты помечены `requires_posix`. Версионирование, CHANGELOG и пересборка portable
+snapshot — [CONTRIBUTING.md](../CONTRIBUTING.md#releases).

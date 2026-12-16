@@ -95,13 +95,20 @@ Arena в `auto`/`fast`/`coding` — local opt-in; пока выключена, �
 ### Существующие файлы
 
 - **OpenCode и Continue.** Без `--force` файл не трогается; JSONC/YAML-мержа нет.
-- **Codex.** Слияние по `[model_providers.freeproxy]` и `[profiles.freeproxy]` независимо: добавляется только отсутствующая; обе есть — no-op (exit 0). `--force` переписывает обе таблицы целиком, остальной файл сохраняется (комментарии и пустые строки внутри теряются, backup хранит исходник). Inline-таблицы и dotted keys `--force` не переписывает: отказ без записи и backup. При отличии таблицы вывод перечисляет только имена ключей (без значений), без `--force` таблица не перезаписывается.
+- **Codex.** Слияние по `[model_providers.freeproxy]` и `[profiles.freeproxy]` независимо: добавляется только
+  отсутствующая; обе есть — no-op (exit 0). `--force` переписывает обе таблицы целиком, остальной файл сохраняется
+  (комментарии и пустые строки внутри теряются, backup хранит исходник). Inline-таблицы и dotted keys `--force` не
+  переписывает: отказ без записи и backup. При отличии таблицы вывод перечисляет только имена ключей (без значений), без
+  `--force` таблица не перезаписывается.
 
 ### TOML, backup и симлинки
 
 - **Валидация TOML.** Итог Codex-конфига проверяется `tomllib.loads` **до** записи и backup; невалидный текст — exit 1, файл и backup не создаются. Невалидный исходный `config.toml` не меняется даже с `--force`.
 - **Backup.** `<path>.bak-YYYYmmdd-HHMMSS` создаётся только при реальной перезаписи (не при создании, no-op, `--dry-run`, `--print`). POSIX сохраняет права файла; Windows mode не переносит. Для симлинка backup хранит саму ссылку, путь заменяется обычным файлом (режим по умолчанию), цель не меняется.
-- **Симлинки.** Симлинк (висячий или рабочий) считается существующим и не разыменовывается. OpenCode/Continue без `--force` отказывают (`refused`/`would-refuse`), даже для висячей ссылки. Codex читает файл для мержа: без `--force` no-op или добавление таблиц, с `--force` — перезапись таблиц; висячую ссылку создаёт заново в обоих режимах. Занятое висячее имя `.bak-*` пропускается в пользу `-1`, `-2`, ...
+- **Симлинки.** Симлинк (висячий или рабочий) считается существующим и не разыменовывается. OpenCode/Continue без
+  `--force` отказывают (`refused`/`would-refuse`), даже для висячей ссылки. Codex читает файл для мержа: без `--force`
+  no-op или добавление таблиц, с `--force` — перезапись таблиц; висячую ссылку создаёт заново в обоих режимах. Занятое
+  висячее имя `.bak-*` пропускается в пользу `-1`, `-2`, ...
 
 ### Режимы и проверки
 
@@ -127,7 +134,10 @@ Arena в `auto`/`fast`/`coding` — local opt-in; пока выключена, �
 
 Предупреждение печатается только для старых версий с `chat` (советует обновиться до 0.84+), код выхода не меняется; проверяется только `codex` из `PATH`, для `npx` ориентируйтесь на реальную версию.
 
-Stateless-подмножество Responses API: `input` (строка/items), `instructions`, `tools` (`function`/`custom`), `tool_choice`, `max_output_tokens`, `text.format`, `stream: true`. `include` — advisory (`reasoning.encrypted_content` и неизвестные значения игнорируются). Не поддерживаются `store`, `previous_response_id`, `conversation`, `background`, встроенные инструменты, image/audio input — `400`.
+Stateless-подмножество Responses API: `input` (строка/items), `instructions`, `tools` (`function`/`custom`),
+`tool_choice`, `max_output_tokens`, `text.format`, `stream: true`. `include` — advisory
+(`reasoning.encrypted_content` и неизвестные значения игнорируются). Не поддерживаются `store`, `previous_response_id`,
+`conversation`, `background`, встроенные инструменты, image/audio input — `400`.
 
 ## Общие ограничения
 
@@ -154,7 +164,9 @@ Stateless-подмножество Responses API: `input` (строка/items), 
 ## Continue
 
 Continue CLI 1.5.47 проверен (2026-11-28): headless-вызов вернул `continue-ok`. Расширение VS Code/JetBrains читает тот же `~/.continue/config.yaml`, но отдельно не проверялось. Общие требования и модели — в [матрице поддержки](#матрица-поддержки).
-CLI пишет `~/.continue/config.yaml`. YAML-мержа нет: существующий файл отклоняется без `--force`, а `--force` делает backup и заменяет его одним блоком. С другими моделями используйте `--print` и добавьте запись вручную. `apiKey` — ссылка на секрет из окружения; `apiBase` содержит `/v1` (Continue сам дописывает `/chat/completions`).
+CLI пишет `~/.continue/config.yaml`. YAML-мержа нет: существующий файл отклоняется без `--force`, а `--force` делает
+backup и заменяет его одним блоком. С другими моделями используйте `--print` и добавьте запись вручную. `apiKey` —
+ссылка на секрет из окружения; `apiBase` содержит `/v1` (Continue сам дописывает `/chat/completions`).
 
 ```yaml
 name: FreeProxyAPI
@@ -182,13 +194,20 @@ cn --config ~/.continue/config.yaml -p "Reply with exactly: continue-ok" --reado
 
 Cline — GUI-расширение VS Code; проверено вручную в UI 2026-11-28. Файлового конфига нет: `freeproxy-setup --agent cline` только печатает значения и не трогает storage Cline. Общие требования и модели — в [матрице поддержки](#матрица-поддержки).
 
-Запустите `uv run freeproxy-setup --agent cline` и перенесите значения в VS Code: Cline → **Settings** → **API Configuration**. **API Provider** — `OpenAI Compatible`; **Base URL** — `http://127.0.0.1:8080/v1` (Cline сам дописывает `/chat/completions`); **API Key** — клиентский ключ из `FP_API_KEYS` (хранится настройками Cline); **Model ID** — `coding` (или другой алиас из общей таблицы).
+Запустите `uv run freeproxy-setup --agent cline` и перенесите значения в VS Code: Cline → **Settings** → **API
+Configuration**. **API Provider** — `OpenAI Compatible`; **Base URL** — `http://127.0.0.1:8080/v1`
+(Cline сам дописывает `/chat/completions`); **API Key** — клиентский ключ из `FP_API_KEYS` (хранится настройками Cline);
+**Model ID** — `coding` (или другой алиас из общей таблицы).
 
 Проверка: в чате выберите модель и отправьте `Reply with exactly: cline-ok`. Ожидаемый ответ: `cline-ok`. Проверка ручная, в среде проверки не выполнялась.
 
 ## Cursor
 
-Cursor 3.32.10 **несовместим** с FreeProxyAPI (проверено 2026-11-28). Файлового конфига нет: `freeproxy-setup --agent cursor` только печатает справку и не настраивает ни IDE, ни CLI; в 3.32.10 нет **Override OpenAI Base URL**, применить значения нельзя. Значения для старых сборок, где override ещё был: Base URL `http://127.0.0.1:8080/v1`; API key — клиентский ключ из `FP_API_KEYS` (не вставляйте в файл репозитория); Model ID — алиас или namespaced ID, например `deepseek/deepseek-chat`.
+Cursor 3.32.10 **несовместим** с FreeProxyAPI (проверено 2026-11-28). Файлового конфига нет:
+`freeproxy-setup --agent cursor` только печатает справку и не настраивает ни IDE, ни CLI; в 3.32.10 нет **Override
+OpenAI Base URL**, применить значения нельзя. Значения для старых сборок, где override ещё был: Base URL
+`http://127.0.0.1:8080/v1`; API key — клиентский ключ из `FP_API_KEYS` (не вставляйте в файл репозитория); Model ID —
+алиас или namespaced ID, например `deepseek/deepseek-chat`.
 
 Проверка: `uv run freeproxy-setup --agent cursor`.
 
@@ -196,7 +215,10 @@ Cursor 3.32.10 **несовместим** с FreeProxyAPI (проверено 20
 
 Roo Code — GUI-расширение VS Code; проверено вручную в UI 2026-11-28. Файлового конфига нет: `freeproxy-setup --agent roo` только печатает значения и не трогает storage Roo. Общие требования и модели — в [матрице поддержки](#матрица-поддержки).
 
-Запустите `uv run freeproxy-setup --agent roo` и перенесите значения в VS Code: Roo Code → **Settings** → **Providers**. **Provider** — `OpenAI Compatible`; **Base URL** — `http://127.0.0.1:8080/v1` (Roo сам дописывает `/chat/completions`); **API Key** — клиентский ключ из `FP_API_KEYS` (хранится самим Roo); **Model ID** — `coding` (или другой алиас из общей таблицы).
+Запустите `uv run freeproxy-setup --agent roo` и перенесите значения в VS Code: Roo Code → **Settings** → **Providers**.
+**Provider** — `OpenAI Compatible`; **Base URL** — `http://127.0.0.1:8080/v1` (Roo сам дописывает `/chat/completions`);
+**API Key** — клиентский ключ из `FP_API_KEYS` (хранится самим Roo); **Model ID** — `coding`
+(или другой алиас из общей таблицы).
 
 Проверка: в чате выберите модель и отправьте `Reply with exactly: roo-ok`. Ожидаемый ответ: `roo-ok`. Проверка ручная, в среде проверки не выполнялась.
 

@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from scripts.check_docs_structure import (
+    DEFAULT_ROOT,
+    build_parser,
+    check_root,
+    check_structure,
+    main,
+)
+
+VALID_DOC = "# Title\n\nIntro paragraph.\n\n## Section\n\nBody.\n"
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _repo(tmp_path: Path, docs: dict[str, str], readme: str | None = None) -> Path:
+    if readme is None:
+        links = " ".join(f"[{name}](docs/{name})" for name in sorted(docs))
+        readme = f"# Root\n\n{links}\n"
+    _write(tmp_path / "README.md", readme)
+    for name, text in docs.items():
+        _write(tmp_path / "docs" / name, text)
+    return tmp_path
+
+
+def test_valid_docs_pass(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "a.md": VALID_DOC,
+            "nested/b.md": "# Nested\n\nIntro [a](../a.md#section).\n\n## Next\n",
+        },
+        readme="# Root\n\nSee [A](docs/a.md) and [B](docs/nested/b.md#next).\n",
+    )
+
+    assert main([str(root)]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_missing_h1_is_reported(tmp_path: Path) -> None:
+    path = _write(tmp_path / "doc.md", "Intro only.\n")
+
+    assert check_structure(path) == [(1, "expected exactly one H1 heading, found none")]
+
+
+def test_multiple_h1_headings_are_reported(tmp_path: Path) -> None:
+    path = _write(tmp_path / "doc.md", "# One\n\nIntro.\n\n# Two\n")
+
+    assert check_structure(path) == [
+        (5, "expected exactly one H1 heading, found 2"),
+    ]
+
+
+def test_h1_and_long_line_inside_fence_are_ignored(tmp_path: Path) -> None:
+    long_line = "x" * 400
+    path = _write(
+        tmp_path / "doc.md",
+        "# Title\n\nIntro.\n\n```md\n# Fake H1\n" + long_line + "\n```\n",
+    )
+
+    assert check_structure(path) == []
+
+
+def test_missing_intro_is_reported(tmp_path: Path) -> None:
+    path = _write(tmp_path / "doc.md", "# Title\n\n## Section\n\nBody.\n")
+
+    assert check_structure(path) == [
+        (1, "missing intro paragraph after H1 before the first H2"),
+    ]
+
+
+def test_html_tag_does_not_count_as_intro(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "doc.md",
+        '<h1 align="center">Title</h1>\n\n# Title\n\n<p align="center">\n</p>\n\n## Section\n',
+    )
+
+    assert check_structure(path) == [
+        (3, "missing intro paragraph after H1 before the first H2"),
+    ]
+
+
+def test_long_prose_line_is_reported(tmp_path: Path) -> None:
+    long_line = "word " * 80
+    path = _write(tmp_path / "doc.md", f"# Title\n\n{long_line}\n")
+
+    errors = check_structure(path)
+    assert len(errors) == 1
+    assert errors[0][0] == 3
+    assert "characters (max 300)" in errors[0][1]
+
+
+def test_long_table_and_code_lines_are_allowed(tmp_path: Path) -> None:
+    table_row = "| " + "cell " * 80 + "|"
+    fence_content = "f" * 400
+    path = _write(
+        tmp_path / "doc.md",
+        f"# Title\n\nIntro.\n\n{table_row}\n\n```text\n{fence_content}\n```\n",
+    )
+
+    assert check_structure(path) == []
+
+
+def test_orphan_document_is_reported(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {
+            "a.md": VALID_DOC,
+            "orphan.md": VALID_DOC,
+        },
+        readme="# Root\n\nSee [A](docs/a.md).\n",
+    )
+
+    findings = check_root(root)
+    assert [(p.name, line, message) for p, line, message in findings] == [
+        ("orphan.md", 1, "orphan document: not reachable from README.md")
+    ]
+
+
+def test_links_in_fences_and_external_links_do_not_reach_docs(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {"orphan.md": VALID_DOC},
+        readme=(
+            "# Root\n\n"
+            "```md\n[hidden](docs/orphan.md)\n```\n\n"
+            "[external](https://example.com/docs/orphan.md)\n"
+        ),
+    )
+
+    assert main([str(root)]) == 1
+
+
+def test_anchor_suffix_resolves_link(tmp_path: Path) -> None:
+    _write(tmp_path / "docs" / "a.md", "# Title\n\nIntro.\n\n## Section\n")
+    _write(tmp_path / "README.md", "# Root\n\n[A](docs/a.md#section)\n")
+
+    assert check_root(tmp_path) == []
+
+
+def test_main_rejects_missing_and_non_directory_root(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "missing"
+    file_path = _write(tmp_path / "file.md", "# Doc\n")
+
+    assert main([str(missing)]) == 2
+    assert capsys.readouterr().err.startswith("error: root does not exist:")
+
+    assert main([str(file_path)]) == 2
+    assert capsys.readouterr().err.startswith("error: root is not a directory:")
+
+
+def test_main_returns_one_and_prints_findings(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _repo(
+        tmp_path,
+        {"bad.md": "# Title\n\n## Section\n\n" + "x" * 301 + "\n"},
+        readme="# Root\n\n[Bad](docs/bad.md)\n",
+    )
+
+    assert main([str(root)]) == 1
+    out = capsys.readouterr().out
+    assert "docs/bad.md:" in out
+    assert "missing intro" in out
+    assert "line is 301 characters" in out
+
+
+def test_default_root_is_repository_root() -> None:
+    assert build_parser().parse_args([]).root == DEFAULT_ROOT

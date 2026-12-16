@@ -167,13 +167,21 @@ uv run playwright install chromium  # один раз
 uv run python scripts/check_ui_layout.py
 ```
 
-Скрипт падает при сдвиге контролов/колонок или высоты строк статуса; проверяет тему, паузу, лимиты, фильтр провайдеров, сброс breaker, экспорт auth и счётчик логов на 360, 600, 768, 1440 px (`--viewport 1440 --scheme light`), без `.env`. Workflow `UI layout` (`.github/workflows/ui-layout.yml`), не в PR CI; перед релизом — `workflow_dispatch`; без браузера — код 1.
+Скрипт падает при сдвиге контролов/колонок или высоты строк статуса; проверяет тему, паузу, лимиты, фильтр провайдеров,
+сброс breaker, экспорт auth и счётчик логов на 360, 600, 768, 1440 px (`--viewport 1440 --scheme light`), без `.env`.
+Workflow `UI layout` (`.github/workflows/ui-layout.yml`), не в PR CI; перед релизом — `workflow_dispatch`; без браузера
+— код 1.
 
 ## JSON API
 
 JSON API отвечает JSON; исключение — `POST /ui/api/test-chat` (SSE). Ошибки: `{"error": {"message": "Текст для оператора", "code": "machine_code"}}`.
 
-`POST`/`PUT`/`PATCH` на `/ui/api/*` и `/admin/*` — body-limit `min(FP_CONTROL_MAX_BODY_BYTES, FP_MAX_BODY_BYTES)` (512 КБ): `413 payload_too_large`, таймаут — `408 request_timeout`; `/v1/*` — `FP_MAX_BODY_BYTES`/`read_limited_body`. `/ui/api/test-chat` — 4 MiB (не больше `FP_MAX_BODY_BYTES`), чтобы 256 000 CJK/эмодзи (до ~1 МБ UTF-8) вернули `422 messages_too_long`, а не `413`; больше 4 MiB — `413`. 413/408 `/ui/api` — CSP и `no-store`, `/admin` — без UI CSP. `FP_CORS_ORIGINS` — только клиентский API; `/admin`, `/admin/*`, `/ui`, `/ui/*` CORS не получают (включая `OPTIONS` и ранние 413/408). Early 413/408 — `Connection: close` для HTTP/1.x; HTTP/2 терминируется на proxy.
+`POST`/`PUT`/`PATCH` на `/ui/api/*` и `/admin/*` — body-limit `min(FP_CONTROL_MAX_BODY_BYTES, FP_MAX_BODY_BYTES)`
+(512 КБ): `413 payload_too_large`, таймаут — `408 request_timeout`; `/v1/*` — `FP_MAX_BODY_BYTES`/`read_limited_body`.
+`/ui/api/test-chat` — 4 MiB (не больше `FP_MAX_BODY_BYTES`), чтобы 256 000 CJK/эмодзи (до ~1 МБ UTF-8) вернули
+`422 messages_too_long`, а не `413`; больше 4 MiB — `413`. 413/408 `/ui/api` — CSP и `no-store`, `/admin` — без UI CSP.
+`FP_CORS_ORIGINS` — только клиентский API; `/admin`, `/admin/*`, `/ui`, `/ui/*` CORS не получают
+(включая `OPTIONS` и ранние 413/408). Early 413/408 — `Connection: close` для HTTP/1.x; HTTP/2 терминируется на proxy.
 
 | Метод | Путь | Назначение |
 |---|---|---|
@@ -190,9 +198,16 @@ JSON API отвечает JSON; исключение — `POST /ui/api/test-chat
 | `POST` | `/ui/api/test-chat` | SSE-тест многоходового чата |
 | `GET` | `/ui/api/opencode-config` | готовый `opencode.jsonc` |
 
-`providers` не отдают `health.detail`, `breaker.last_error`, ключи и cookies; `base_url` проходит `safe_url`. Auth API скрывает абсолютный путь store (относительный под CWD, `~/...` под home, иначе basename). GigaChat — только `SET|INCOMPLETE|MISSING` и CA bundle; Yandex — `has_api_key`/`has_folder_id`, `profile_present: false`, `source` (`env`/`config`/`store`), без значений. `/ui/api/models` показывает все enabled-модели, включая `yandex/...`; `/readyz` список не фильтрует.
+`providers` не отдают `health.detail`, `breaker.last_error`, ключи и cookies; `base_url` проходит `safe_url`. Auth API
+скрывает абсолютный путь store (относительный под CWD, `~/...` под home, иначе basename). GigaChat — только
+`SET|INCOMPLETE|MISSING` и CA bundle; Yandex — `has_api_key`/`has_folder_id`, `profile_present: false`, `source`
+(`env`/`config`/`store`), без значений. `/ui/api/models` показывает все enabled-модели, включая `yandex/...`; `/readyz`
+список не фильтрует.
 
-`/ui/api/providers` содержит `egress`: `enabled`, `mode`, `endpoints_count`, `healthy_count`, `cooldown_count`, `unchecked_count`, `regions`, `endpoints` (`index`, `safe_url`, `scheme`, `region`, `healthy`, `latency_ms`, `failures`, `cooldown_remaining`, `last_error`); `safe_url` без userinfo, `last_error` санитизирован пулом; `egress_auth: "direct"` ([egress-proxy.md](egress-proxy.md)).
+`/ui/api/providers` содержит `egress`: `enabled`, `mode`, `endpoints_count`, `healthy_count`, `cooldown_count`,
+`unchecked_count`, `regions`, `endpoints`
+(`index`, `safe_url`, `scheme`, `region`, `healthy`, `latency_ms`, `failures`, `cooldown_remaining`, `last_error`);
+`safe_url` без userinfo, `last_error` санитизирован пулом; `egress_auth: "direct"` ([egress-proxy.md](egress-proxy.md)).
 
 ## SSE-тест чата (Playground)
 
@@ -216,7 +231,10 @@ Playground шлёт историю и стабильный `conversation_id`:
 - `conversation_id` — 1–128 символов `[A-Za-z0-9._:-]`, во внутренний `/v1/chat/completions` идёт как `X-FreeProxy-Session` (sticky-chat).
 - `max_tokens` — 1..`min(FP_MAX_OUTPUT_TOKENS, 1024)`, по умолчанию `min(256, лимит)`; превышение — `422 invalid_max_tokens` (без clamp).
 
-Лимиты 256 000/100 — транспортные, не окно контекста; native-провайдеры могут компактить prompt (~80 000 символов). Сервер вызывает `/v1/chat/completions` с `stream: true` первым ключом `FP_API_KEYS` (без ключей при `FP_ALLOW_ANONYMOUS` — без заголовка); admin key клиентским ключом не служит, все операторы делят `client_id` и лимиты ключа.
+Лимиты 256 000/100 — транспортные, не окно контекста; native-провайдеры могут компактить prompt (~80 000 символов).
+Сервер вызывает `/v1/chat/completions` с `stream: true` первым ключом `FP_API_KEYS`
+(без ключей при `FP_ALLOW_ANONYMOUS` — без заголовка); admin key клиентским ключом не служит, все операторы делят
+`client_id` и лимиты ключа.
 
 Нормализованный SSE:
 
@@ -240,13 +258,23 @@ event: error
 data: {"message":"Безопасный текст","code":"rate_limit_exceeded"}
 ```
 
-`meta.chat_reused`: `true`/`false`/`null` (продолжен/новый/нет статуса). Sticky — только у провайдеров с `chat_reuse`; для DeepSeek — `deepseek/deepseek-chat`, не `auto`. История и настройки — в `sessionStorage` (`freeproxy.playground.*`), очищаются при login/logout/истечении сессии; это не tenant-граница. «Новый диалог» очищает transcript и даёт `ui-<uuid>`; при ошибке/отмене assistant-реплика удаляется, последняя user возвращается в ввод.
+`meta.chat_reused`: `true`/`false`/`null` (продолжен/новый/нет статуса). Sticky — только у провайдеров с `chat_reuse`;
+для DeepSeek — `deepseek/deepseek-chat`, не `auto`. История и настройки — в `sessionStorage` (`freeproxy.playground.*`),
+очищаются при login/logout/истечении сессии; это не tenant-граница. «Новый диалог» очищает transcript и даёт
+`ui-<uuid>`; при ошибке/отмене assistant-реплика удаляется, последняя user возвращается в ввод.
 
-Ровно одно терминальное событие: `done` или `error`. Ошибка upstream → `error` безопасным текстом; пустой поток — `upstream_stream_empty`, без `[DONE]`/`finish_reason` — `upstream_stream_incomplete`, таймаут — `upstream_timeout`, сеть — `upstream_unavailable`. Таймаут после полного ответа не меняет `done`. Таймауты: connect 5 с, read 120 с, cap 180 с; cleanup — 10 с. Заголовки: `text/event-stream`, `Cache-Control: no-store`, `X-Accel-Buffering: no`; запрос не логируется.
+Ровно одно терминальное событие: `done` или `error`. Ошибка upstream → `error` безопасным текстом; пустой поток —
+`upstream_stream_empty`, без `[DONE]`/`finish_reason` — `upstream_stream_incomplete`, таймаут — `upstream_timeout`, сеть
+— `upstream_unavailable`. Таймаут после полного ответа не меняет `done`. Таймауты: connect 5 с, read 120 с, cap 180 с;
+cleanup — 10 с. Заголовки: `text/event-stream`, `Cache-Control: no-store`, `X-Accel-Buffering: no`; запрос не
+логируется.
 
 ## Логи
 
-`LogBuffer` в памяти: `deque(maxlen=500)`, монотонный `seq`; запись — `ts`, `level`, `logger`, redacted `message`, `seq`, allowlisted extras (`request_id`, `provider`, `status_code`, `route`, `duration_ms`, `event`, `verification_id`, `reason`, `action`, `status`, `actor`, `attempt`, `rate_limit_profile` и др.) и `exception_type` **без traceback**; тела, промпты и `exc_info` не сохраняются.
+`LogBuffer` в памяти: `deque(maxlen=500)`, монотонный `seq`; запись — `ts`, `level`, `logger`, redacted `message`,
+`seq`, allowlisted extras
+(`request_id`, `provider`, `status_code`, `route`, `duration_ms`, `event`, `verification_id`, `reason`, `action`, `status`, `actor`, `attempt`, `rate_limit_profile` и др.)
+и `exception_type` **без traceback**; тела, промпты и `exc_info` не сохраняются.
 
 `redact_text` вырезает `Authorization`/`Cookie`, `Bearer ...`, токены, секреты, пароли, `sk-...` и длинные токены; абсолютные пути → `[path]` (`/tmpfoo`, `/homepage` не пути), API-пути и URL не затрагиваются.
 
@@ -254,7 +282,10 @@ Self-poll `GET /ui/api/logs` не пишется в ring buffer (polling раз 
 
 ## OpenCode-конфиг
 
-`GET /ui/api/opencode-config` возвращает `opencode.jsonc` с комментарием, что ключ не включён: `model: "freeproxy/<default_alias>"` (обычно `freeproxy/auto`), `env: ["FREEPROXY_API_KEY"]`, `settings.baseURL` из `FP_HOST/FP_PORT` (`0.0.0.0`/`::` → `127.0.0.1`), `compatibility.maxTokensField = "max_tokens"`, `streamUsage: false`, `models` по текущим alias'ам.
+`GET /ui/api/opencode-config` возвращает `opencode.jsonc` с комментарием, что ключ не включён:
+`model: "freeproxy/<default_alias>"` (обычно `freeproxy/auto`), `env: ["FREEPROXY_API_KEY"]`, `settings.baseURL` из
+`FP_HOST/FP_PORT` (`0.0.0.0`/`::` → `127.0.0.1`), `compatibility.maxTokensField = "max_tokens"`, `streamUsage: false`,
+`models` по текущим alias'ам.
 
 В анонимном режиме — комментарий про `FREEPROXY_API_KEY=local` (ключ не вставляется) и `anonymous_mode: true` при пустом `FP_API_KEYS` и `FP_ALLOW_ANONYMOUS=true`. `.env` не читается.
 

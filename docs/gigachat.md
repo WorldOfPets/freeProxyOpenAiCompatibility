@@ -68,7 +68,7 @@ bundle игнорируется). Только для локальной отл�
 | `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
 | `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope |
 | `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию; применяется, только если есть в `models` провайдера |
-| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-compatible base URL |
+| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-совместимый base URL |
 | `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
 | `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими CA |
 | `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
@@ -88,7 +88,7 @@ systemd/Docker): для `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`
 Если `GIGA_CA_BUNDLE` отсутствует, не читается или не грузится как PEM,
 шлюз стартует без молчаливого отключения TLS: native `/health` → `503`
 (detail про `GIGA_CA_BUNDLE`), native chat → `503 provider_not_configured`,
-gateway (если нет следующего кандидата в алиасе) → `503
+шлюз (если нет следующего кандидата в алиасе) → `503
 verification_required` (`code=auth_required`,
 `verification_action=env_config`); OAuth не отправляется.
 
@@ -183,7 +183,9 @@ XML-текст с `finish_reason="stop"`); legacy `functions`/`function_call`
 
 **OAuth.**
 
-- `POST https://ngw.devices.sberbank.ru:9443/api/v2/oauth` (`GIGA_TOKEN_URL`), заголовок `RqUID` — новый UUID на запрос; `Authorization: Bearer <GIGA_AUTH_KEY>` или `Basic base64(<GIGA_CLIENT_ID>:<GIGA_CLIENT_SECRET>)`; тело `scope=<GIGA_SCOPE>` (`GIGACHAT_API_PERS`, `GIGACHAT_API_B2B`, `GIGACHAT_API_CORP`).
+- `POST https://ngw.devices.sberbank.ru:9443/api/v2/oauth` (`GIGA_TOKEN_URL`), заголовок `RqUID` — новый UUID на запрос;
+  `Authorization: Bearer <GIGA_AUTH_KEY>` или `Basic base64(<GIGA_CLIENT_ID>:<GIGA_CLIENT_SECRET>)`; тело
+  `scope=<GIGA_SCOPE>` (`GIGACHAT_API_PERS`, `GIGACHAT_API_B2B`, `GIGACHAT_API_CORP`).
 - Токен ~30 минут (`expires_at` в мс epoch, fallback — 1800 с); обновление за **60 секунд** до истечения и один раз принудительно после `401` от chat с повтором; обновления сериализованы, параллельные запросы делят один токен.
 
 **Chat.**
@@ -196,32 +198,38 @@ XML-текст с `finish_reason="stop"`); legacy `functions`/`function_call`
 
 - **Запрос:** непустой `tools` → `functions` (`name`, `description`, `parameters`), `tools` удаляется; невалидные записи (не объект, нет `function.name`) отбрасываются; если функций не осталось — удаляются оба поля (пустой `functions` GigaChat не принимает; `tools: []` так же).
 - `tool_choice` → `function_call`: `"auto"`/`"none"` без изменений, `{"type":"function","function":{"name":X}}` → `{"name":X}`, `"required"` → `{"name":X}` при одной функции, иначе `"auto"` + warning.
-- assistant `tool_calls` → `function_call`: `arguments` из JSON-строки в объект, `tool_call_id` запоминается; пустой `tool_calls: []` удаляется (`content` сохраняется, `function_call` не добавляется); `role:"tool"` → `role:"function"`, `name` восстанавливается по `tool_call_id` (иначе warning и без `name`), `tool_call_id` удаляется.
-- `content` функции обязан быть валидным JSON (`422 INVALID_PARAMS: invalid function result`): не-JSON оборачивается в JSON-строку, валидный JSON как есть, `null` → `""`, dict/list сериализуются, `content` не удаляется; legacy `function`-сообщения так же; остальные роли не меняются; запросы без tools идут байт-в-байт.
-- **Ответ:** `message.function_call` → `message.tool_calls` (`id`, `type:"function"`, `name`, `arguments` JSON-строкой), `finish_reason:"tool_calls"`; `function_call` и `functions_state_id` удаляются; `function_call` без `name` в JSON → `502 upstream_error` («GigaChat returned a function_call without a name»).
+- assistant `tool_calls` → `function_call`: `arguments` из JSON-строки в объект, `tool_call_id` запоминается; пустой
+  `tool_calls: []` удаляется (`content` сохраняется, `function_call` не добавляется); `role:"tool"` → `role:"function"`,
+  `name` восстанавливается по `tool_call_id` (иначе warning и без `name`), `tool_call_id` удаляется.
+- `content` функции обязан быть валидным JSON (`422 INVALID_PARAMS: invalid function result`): не-JSON оборачивается в
+  JSON-строку, валидный JSON как есть, `null` → `""`, dict/list сериализуются, `content` не удаляется; legacy
+  `function`-сообщения так же; остальные роли не меняются; запросы без tools идут байт-в-байт.
+- **Ответ:** `message.function_call` → `message.tool_calls` (`id`, `type:"function"`, `name`, `arguments` JSON-строкой),
+  `finish_reason:"tool_calls"`; `function_call` и `functions_state_id` удаляются; `function_call` без `name` в JSON →
+  `502 upstream_error` («GigaChat returned a function_call without a name»).
 - SSE: `delta.function_call` → `delta.tool_calls` (`index: 0`), `finish_reason:"tool_calls"`; прочие чанки, `[DONE]` и рамки сохраняются, не-JSON `data:` проходит как есть; без `name` чанк остаётся legacy с warning (заголовки уже отправлены).
 - Ограничения: один вызов на assistant-сообщение (остальные отбрасываются с warning); `"required"` приближается; `function_call` приходит одним чанком (фрагментированные `tool_calls` не поддерживаются); `functions_state_id` клиенту не пробрасывается; непарсящийся `arguments` идёт строкой (warning).
 
 **Ошибки.**
 
 - `401`/`403` после обновления токена → `upstream_auth_error` с исходным статусом (`verification_reason=auth`, `verification_action=env_config`, без HITL): проверьте ключ, client id/secret и scope.
-- `429` от OAuth/chat → `upstream_rate_limited` с `Retry-After`, без verification-полей; `5xx`: OAuth → `upstream_unavailable`, chat → `upstream_error` (fallback/breaker, не `auth_required`); через gateway `5xx` → `502 upstream_error`; сеть/таймаут → `503 upstream_unavailable`.
-- Без кредов/валидного CA native chat/health → `503 provider_not_configured`/`503`; через gateway → `503 verification_required` (`code=auth_required`).
+- `429` от OAuth/chat → `upstream_rate_limited` с `Retry-After`, без verification-полей; `5xx`: OAuth → `upstream_unavailable`, chat → `upstream_error` (fallback/breaker, не `auth_required`); через шлюз `5xx` → `502 upstream_error`; сеть/таймаут → `503 upstream_unavailable`.
+- Без кредов/валидного CA native chat/health → `503 provider_not_configured`/`503`; через шлюз → `503 verification_required` (`code=auth_required`).
 - TLS/CA и env — разделы 2–3; лимиты — раздел 6.
 
-## 8. Troubleshooting
+## 8. Ошибки
 
 | Симптом | Причина и действие |
 |---|---|
 | `CERTIFICATE_VERIFY_FAILED`, `unable to get local issuer certificate`, `self-signed certificate in certificate chain` | Нет российского корневого УЦ. Быстро: `uv run freeproxy-ca install`, `uv run freeproxy-ca check --json`, `export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"` (или в `.env`), перезапуск шлюза. Сертификат на <https://gu-st.ru> обновился — `install --force` (бэкап `.bak-YYYYmmdd-HHMMSS`). `freeproxy-doctor` тоже проверяет `GIGA_CA_BUNDLE`; ручной PEM — [CA Минцифры](#2-ca-минцифры); `GIGA_VERIFY_SSL=false` снимает ошибку, но отключает TLS-проверку — только локально. |
-| `GIGA_CA_BUNDLE` не найден или невалиден | Путь отсутствует, файл не читается или не грузится как PEM (пустой/повреждён). Шлюз не падает и не отключает TLS молча: native `/health` и `native giga` в `uv run python scripts/check_upstreams.py` → `FAIL`/`503` с detail про `GIGA_CA_BUNDLE`; native chat → `503 provider_not_configured`; через gateway (если следующего кандидата в алиасе нет) → `503 verification_required` (`code=auth_required`, `verification_action=env_config`), `verification.instruction` просит проверить `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` и `GIGA_CA_BUNDLE`; OAuth-запрос не отправляется. Исправьте путь, выполните `uv run freeproxy-ca install --force` или соберите PEM из Root CA и Sub CA. `GIGA_VERIFY_SSL=false` (предупреждение в лог; CA bundle игнорируется) — только локально; подробнее — [`.env`](#3-env). |
+| `GIGA_CA_BUNDLE` не найден или невалиден | Путь отсутствует, файл не читается или не грузится как PEM (пустой/повреждён). Шлюз не падает и не отключает TLS молча: native `/health` и `native giga` в `uv run python scripts/check_upstreams.py` → `FAIL`/`503` с detail про `GIGA_CA_BUNDLE`; native chat → `503 provider_not_configured`; через шлюз (если следующего кандидата в алиасе нет) → `503 verification_required` (`code=auth_required`, `verification_action=env_config`), `verification.instruction` просит проверить `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` и `GIGA_CA_BUNDLE`; OAuth-запрос не отправляется. Исправьте путь, выполните `uv run freeproxy-ca install --force` или соберите PEM из Root CA и Sub CA. `GIGA_VERIFY_SSL=false` (предупреждение в лог; CA bundle игнорируется) — только локально; подробнее — [`.env`](#3-env). |
 | `.env` или CA-путь — симлинк | `freeproxy-up` без `--force-env` и `freeproxy-ca install` без `--force` отказываются; с флагом ссылка сохраняется как `.bak-*`, пишется обычный файл. |
 | `401` после обновления токена | Адаптер уже обновил OAuth-токен → отклонены креденшелы или scope. Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и `GIGA_SCOPE` (`GIGACHAT_API_PERS`, `GIGACHAT_API_B2B`, `GIGACHAT_API_CORP`), перевыпустите authorization key в консоли и перезапустите шлюз. HITL-сессия не создаётся; подробнее — [`.env`](#3-env). |
 | `429 upstream_rate_limited` | Квота аккаунта, не клиентский лимит. Шлюз пробрасывает `Retry-After`; уменьшите `max_rpm`/параллелизм в `config/providers.json`, для `GIGACHAT_API_PERS` держите один поток — [Потоки и лимиты](#6-потоки-и-лимиты). |
 | `2xx` с inline-ошибкой или пустым/HTML телом | См. [Ответы `2xx` и ошибки стриминга](#ответы-2xx-и-ошибки-стриминга). |
 | `5xx upstream_unavailable`/`upstream_error` | Временная ошибка OAuth/chat; verification-полей нет, работают fallback/breaker. |
 | `404 model_not_found` / ошибка модели | Возьмите имя из `GET /v1/models` (`giga/...`) или проверьте `GIGA_MODEL`. |
-| `503 provider_not_configured` | Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET` (или при `GIGA_VERIFY_SSL=true` нет валидного CA bundle). native chat и native health → `503`; через gateway → `503 verification_required` (`code=auth_required`); `uv run python scripts/check_upstreams.py` — `native giga` с detail. |
+| `503 provider_not_configured` | Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET` (или при `GIGA_VERIFY_SSL=true` нет валидного CA bundle). native chat и native health → `503`; через шлюз → `503 verification_required` (`code=auth_required`); `uv run python scripts/check_upstreams.py` — `native giga` с detail. |
 | `502 upstream_error` про `function_call without a name` | Legacy-вызов без имени. Повторите запрос; если повторяется — проверьте описание функции. |
 
 ## 9. Безопасность

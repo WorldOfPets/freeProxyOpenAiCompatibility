@@ -1,5 +1,8 @@
 # Исследования провайдеров
 
+Исторические исследования кандидатов в провайдеры: Arena.ai, демо-провайдер без авторизации и доступность из России.
+Разделы заморожены; актуальное состояние — в [providers.md](providers.md).
+
 ## Arena.ai — исследование провайдера
 
 Arena.ai — платформа сравнения и рейтинга AI-моделей, а не поставщик
@@ -21,7 +24,11 @@ inference-доступа. Публичного API нет, ToS запрещаю�
 
 `arena.ai` — чат «модель против модели», голосование и таблицы лидеров. Публичного self-serve API, API-ключей и документации нет; early-access Max Router API не является публичным документированным API для автоматизированных клиентов.
 
-ToS (обновление **2026-02-23**) запрещают программный и автоматизированный доступ, автозапросы, scraping и коммерческое использование ответов (Output), а также передачу доступа третьим лицам. Технически подключение **возможно** через неофициальные мосты и браузерные адаптеры с реальным аккаунтом и cookies сессии; в этом форке такой адаптер реализован как experimental opt-in. Это обратный инжиниринг приватных endpoint'ов, поэтому доступ **не становится ToS-compliant** от того, что технически работает.
+ToS (обновление **2026-02-23**) запрещают программный и автоматизированный доступ, автозапросы, scraping и коммерческое
+использование ответов (Output), а также передачу доступа третьим лицам. Технически подключение **возможно** через
+неофициальные мосты и браузерные адаптеры с реальным аккаунтом и cookies сессии; в этом форке такой адаптер реализован
+как experimental opt-in. Это обратный инжиниринг приватных endpoint'ов, поэтому доступ **не становится ToS-compliant**
+от того, что технически работает.
 
 **Итог:** upstream — `not planned`; в этом форке — `implemented (experimental, opt-in)`. Остаточный риск для аккаунта — **высокий**, см. [Оценку риска для аккаунтов](#оценка-риска-для-аккаунтов).
 
@@ -63,7 +70,9 @@ ToS (обновление **2026-02-23**) запрещают программн�
 
 #### Остаточный риск
 
-**Высокий.** Автоматизированный доступ нельзя сделать ToS-compliant без официального разрешения Arena. Лимиты, выделенный аккаунт, local-only и ручной challenge уменьшают вероятность обнаружения и масштаб последствий, но не дают разрешения и не снимают юридический риск. Снизить его может только официальный API и изменение условий.
+**Высокий.** Автоматизированный доступ нельзя сделать ToS-compliant без официального разрешения Arena. Лимиты,
+выделенный аккаунт, local-only и ручной challenge уменьшают вероятность обнаружения и масштаб последствий, но не дают
+разрешения и не снимают юридический риск. Снизить его может только официальный API и изменение условий.
 
 #### Рекомендации
 
@@ -89,11 +98,18 @@ ToS (обновление **2026-02-23**) запрещают программн�
 
 #### 1. Официального публичного API нет
 
-На сайте нет документации API, ключей, OAuth или SDK; `/docs` отдаёт клиентское приложение. Endpoint'ы `/api/` и `/nextjs-api/` закрыты в `robots.txt`. В FAQ работа с предприятиями и разработчиками упоминается только в контексте оценки моделей (evaluations), а не публичного API генерации. Early access Max Router API вывод не меняет.
+На сайте нет документации API, ключей, OAuth или SDK; `/docs` отдаёт клиентское приложение. Endpoint'ы `/api/` и
+`/nextjs-api/` закрыты в `robots.txt`. В FAQ работа с предприятиями и разработчиками упоминается только в контексте
+оценки моделей (evaluations), а не публичного API генерации. Early access Max Router API вывод не меняет.
 
 #### 2. Условия использования запрещают автоматизацию
 
-ToS (Arena Intelligence, Inc.; обновление **2026-02-23**) запрещают программный/автоматизированный доступ («access the Services through programmatic or automated means or automatically query the Services»), scraping (`spiders, robots, scrapers, crawlers, avatars, data mining tools, or the like`), commercial exploitation, mirror/distribute/host, передачу доступа и Output третьим лицам и ограничивают использование «solely to personal or internal business use». Также: один аккаунт на пользователя, запрет делиться паролем и создавать аккаунт после блокировки; при нарушении доступ могут немедленно приостановить без уведомления.
+ToS (Arena Intelligence, Inc.; обновление **2026-02-23**) запрещают программный/автоматизированный доступ
+(«access the Services through programmatic or automated means or automatically query the Services»), scraping
+(`spiders, robots, scrapers, crawlers, avatars, data mining tools, or the like`), commercial exploitation,
+mirror/distribute/host, передачу доступа и Output третьим лицам и ограничивают использование «solely to personal or
+internal business use». Также: один аккаунт на пользователя, запрет делиться паролем и создавать аккаунт после
+блокировки; при нарушении доступ могут немедленно приостановить без уведомления.
 
 #### 3. Arena не является поставщиком моделей
 
@@ -119,11 +135,22 @@ ToS указывают, что Arena отдаёт «the raw output of third-part
 
 #### 6. Неофициальные мосты: технически это работает
 
-На 2026-12-03 существуют [CloudWaddie/LMArenaBridge](https://github.com/CloudWaddie/LMArenaBridge), [deanxv/lmarena2api](https://github.com/deanxv/lmarena2api) и [dongjuthedeveloper/LMArena-Api](https://github.com/dongjuthedeveloper/LMArena-Api) — OpenAI/Anthropic-совместимые фасады над evaluation API Arena: вход в реальный аккаунт, cookies `arena-auth-prod-v1.0`/`.1` (иногда `__cf_bm`, `_vcrr_*`), Playwright/Camoufox для Cloudflare Turnstile/reCAPTCHA и вызов внутреннего API. Ограничения: нет нативных `tools`/стриминга tool-calls, `max_tokens` и `reasoning_effort` не передаются; system prompt обычным текстом, история привязана к диалогу; новые диалоги жёстко лимитируются (`Retry-After` до десятков минут); мосты ломаются при изменениях Cloudflare/API, аккаунт могут заблокировать. Поэтому upstream выбрал `not planned`: код, обходящий защиты и нарушающий ToS, не добавляется; в этом форке — осознанный experimental opt-in с принятием риска.
+На 2026-12-03 существуют [CloudWaddie/LMArenaBridge](https://github.com/CloudWaddie/LMArenaBridge),
+[deanxv/lmarena2api](https://github.com/deanxv/lmarena2api) и
+[dongjuthedeveloper/LMArena-Api](https://github.com/dongjuthedeveloper/LMArena-Api) — OpenAI/Anthropic-совместимые
+фасады над evaluation API Arena: вход в реальный аккаунт, cookies `arena-auth-prod-v1.0`/`.1`
+(иногда `__cf_bm`, `_vcrr_*`), Playwright/Camoufox для Cloudflare Turnstile/reCAPTCHA и вызов внутреннего API.
+Ограничения: нет нативных `tools`/стриминга tool-calls, `max_tokens` и `reasoning_effort` не передаются; system prompt
+обычным текстом, история привязана к диалогу; новые диалоги жёстко лимитируются (`Retry-After` до десятков минут); мосты
+ломаются при изменениях Cloudflare/API, аккаунт могут заблокировать. Поэтому upstream выбрал `not planned`: код,
+обходящий защиты и нарушающий ToS, не добавляется; в этом форке — осознанный experimental opt-in с принятием риска.
 
 #### 7. Реализованный вариант «как Qwen»
 
-Код — [`src/freeproxy/native/arena.py`](../src/freeproxy/native/arena.py), тесты — [`tests/test_native_arena.py`](../tests/test_native_arena.py) и [`tests/test_arena_cookies.py`](../tests/test_arena_cookies.py). Playwright держит страницу `arena.ai`, запросы идут через `page.evaluate`; отличия от Qwen:
+Код — [`src/freeproxy/native/arena.py`](../src/freeproxy/native/arena.py), тесты —
+[`tests/test_native_arena.py`](../tests/test_native_arena.py) и
+[`tests/test_arena_cookies.py`](../tests/test_arena_cookies.py). Playwright держит страницу `arena.ai`, запросы идут
+через `page.evaluate`; отличия от Qwen:
 
 - авторизация **только на cookies**: `arena-auth-prod-v1.0` и `arena-auth-prod-v1.1` (допускается точное имя `arena-auth-prod-v1`); токена в `localStorage` нет;
 - reCAPTCHA-токен `chat_submit` через `grecaptcha.enterprise.execute` запрашивается на каждый вызов и может быть пустым, если `grecaptcha` не загрузился;
@@ -169,7 +196,7 @@ ToS указывают, что Arena отдаёт «the raw output of third-part
 - **Лимиты upstream.** Создание диалогов лимитируется агрессивно; `429` и
   `Retry-After` (до десятков минут) — обычный сценарий. Локальные лимиты не
   дают квоты.
-- **Нет tools.** `supports_tools: false`; gateway исключает Arena из target'ов
+- **Нет tools.** `supports_tools: false`; шлюз исключает Arena из target'ов
   при непустом `tools`; prompt-shim в Arena не отправляется. Демо-провайдер,
   наоборот, вычищает tools сам.
 - **Нет `max_tokens`/`reasoning_effort`.** Sampling-параметры не передаются.
@@ -224,7 +251,12 @@ ToS-compliant**; при изменении ToS, Cloudflare или внутрен
 
 ### Альтернативы
 
-Уже поддерживаются нативные GLM, Qwen и DeepSeek, GigaChat — по официальному OpenAI-совместимому API ([providers.md](providers.md)). Разумнее расширяться провайдерами с публичным OpenAI-совместимым API и документированными лимитами: OpenRouter, Groq, Google AI Studio / Gemini OpenAI-compat, Mistral, Cerebras. Они добавляются как обычный HTTP-провайдер в `config/providers.json` (`base_url`, `api_key` через `${ENV_VAR}`, `auth_mode`, `models`, `max_rpm`) и тестируются через `httpx.MockTransport`. В репозитории они **не** интегрированы; это кандидаты.
+Уже поддерживаются нативные GLM, Qwen и DeepSeek, GigaChat — по официальному OpenAI-совместимому API
+([providers.md](providers.md)). Разумнее расширяться провайдерами с публичным OpenAI-совместимым API и
+документированными лимитами: OpenRouter, Groq, Google AI Studio / Gemini OpenAI-compat, Mistral, Cerebras. Они
+добавляются как обычный HTTP-провайдер в `config/providers.json`
+(`base_url`, `api_key` через `${ENV_VAR}`, `auth_mode`, `models`, `max_rpm`) и тестируются через `httpx.MockTransport`.
+В репозитории они **не** интегрированы; это кандидаты.
 
 ### Условия пересмотра
 
@@ -235,7 +267,10 @@ ToS-compliant**; при изменении ToS, Cloudflare или внутрен
 3. ToS явно разрешают автоматизированные запросы и проксирование/передачу ответов третьим лицам.
 4. Опубликованы лимиты, streaming и поддержка вызова инструментов.
 
-Текущая реализация **не ждёт** официального API: это risk-accepted experiment. Если API появится, адаптер заменить обычным HTTP-провайдером или выключить. Для upstream: OpenAI-совместимый API — обычный HTTP-провайдер в `config/providers.json` (по образцу `local` из [providers.md](providers.md)); несовместимый — нативный адаптер по образцу `native/giga.py`; тесты с `httpx.MockTransport`, обновление `docs/providers.md` и `README.md`.
+Текущая реализация **не ждёт** официального API: это risk-accepted experiment. Если API появится, адаптер заменить
+обычным HTTP-провайдером или выключить. Для upstream: OpenAI-совместимый API — обычный HTTP-провайдер в
+`config/providers.json` (по образцу `local` из [providers.md](providers.md)); несовместимый — нативный адаптер по
+образцу `native/giga.py`; тесты с `httpx.MockTransport`, обновление `docs/providers.md` и `README.md`.
 
 ### Ссылки
 
@@ -358,7 +393,10 @@ FP_DEMO_PROVIDER=true
 
 #### Cloudflare Workers AI
 
-OpenAI-совместимый endpoint и free tier 10 000 Neurons/день без карты — плюс. Но с 09.06.2025 российские ISP троттлят Cloudflare; Cloudflare официально сообщила, что не может восстановить надёжный доступ для пользователей из РФ ([blog](https://blog.cloudflare.com/russian-internet-users-are-unable-to-access-the-open-internet)). Платные тарифы оплачиваются только через посредников. Нестабильный транспорт; вернуться при изменении условий.
+OpenAI-совместимый endpoint и free tier 10 000 Neurons/день без карты — плюс. Но с 09.06.2025 российские ISP троттлят
+Cloudflare; Cloudflare официально сообщила, что не может восстановить надёжный доступ для пользователей из РФ
+([blog](https://blog.cloudflare.com/russian-internet-users-are-unable-to-access-the-open-internet)). Платные тарифы
+оплачиваются только через посредников. Нестабильный транспорт; вернуться при изменении условий.
 
 #### OpenRouter free
 

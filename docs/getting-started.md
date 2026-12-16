@@ -86,7 +86,11 @@ fail-closed (`captcha_failed`), Arena экспериментальная. Отд
 uv run freeproxy-up
 ```
 
-Команда создаёт `.env` с ключами, проверяет окружение, поднимает шлюз в фоне (`http://127.0.0.1:8080`; лог и PID — в `~/.local/state/freeproxy`) и проверяет `/v1/models`. По умолчанию UI и `/admin/*` защищены admin key; остановка — `uv run freeproxy-down`, логи — `uv run freeproxy-logs`, передний план — `uv run freeproxy` (`Ctrl+C`). Ожидаемый результат: `Gateway is up at http://127.0.0.1:8080` или `Uvicorn running on http://127.0.0.1:8080`.
+Команда создаёт `.env` с ключами, проверяет окружение, поднимает шлюз в фоне
+(`http://127.0.0.1:8080`; лог и PID — в `~/.local/state/freeproxy`) и проверяет `/v1/models`. По умолчанию UI и
+`/admin/*` защищены admin key; остановка — `uv run freeproxy-down`, логи — `uv run freeproxy-logs`, передний план —
+`uv run freeproxy` (`Ctrl+C`). Ожидаемый результат: `Gateway is up at http://127.0.0.1:8080` или
+`Uvicorn running on http://127.0.0.1:8080`.
 
 ### 6. Проверьте шлюз
 
@@ -146,7 +150,12 @@ export PATH="$HOME/.opencode/bin:$PATH"
 opencode --version
 ```
 
-В корне репозитория уже есть `opencode.jsonc`. `uv run freeproxy-opencode` проверит шлюз, подставит `FREEPROXY_API_KEY` из `.env` и запустит OpenCode (нужен интерактивный терминал; существующий `opencode.jsonc` не перезаписывает, новый создаёт из `examples/opencode.jsonc`). Вручную — `export FREEPROXY_API_KEY="<ваш-ключ>"` и `opencode`. В TUI наберите `/models`; в веб-интерфейсе нажмите на название модели над полем ввода → **FreeProxyAPI** → **auto** (`coding`/`reasoning` — для кодинга и reasoning). Для другого проекта — `uv run freeproxy-setup --agent opencode`. Подробно: [opencode.md](opencode.md).
+В корне репозитория уже есть `opencode.jsonc`. `uv run freeproxy-opencode` проверит шлюз, подставит `FREEPROXY_API_KEY`
+из `.env` и запустит OpenCode
+(нужен интерактивный терминал; существующий `opencode.jsonc` не перезаписывает, новый создаёт из `examples/opencode.jsonc`).
+Вручную — `export FREEPROXY_API_KEY="<ваш-ключ>"` и `opencode`. В TUI наберите `/models`; в веб-интерфейсе нажмите на
+название модели над полем ввода → **FreeProxyAPI** → **auto** (`coding`/`reasoning` — для кодинга и reasoning). Для
+другого проекта — `uv run freeproxy-setup --agent opencode`. Подробно: [opencode.md](opencode.md).
 
 ![Выбор модели в OpenCode (веб-интерфейс): провайдер FreeProxyAPI и модель Auto (GLM → Qwen → DeepSeek → Arena)](images/getting-started/opencode-model-selection.png)
 

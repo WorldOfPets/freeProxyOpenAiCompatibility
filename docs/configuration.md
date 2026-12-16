@@ -85,7 +85,7 @@
 ## Sticky chat
 | Переменная | По умолчанию | Описание |
 |---|---|---|
-| `FP_CHAT_SESSIONS_FILE` | рядом с token store | JSON sticky-chat (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); `~` раскрывается; атомарная запись `0600` под cross-process lock; файл создаётся после первого commit; >8 MiB игнорируется; process-local — один worker; flush на shutdown; пусто — путь по умолчанию; не может совпадать с token store, `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json`, `FP_GLM_TOKENS_DB` (регистронезависимо) |
+| `FP_CHAT_SESSIONS_FILE` | рядом с token store | JSON для Sticky chat (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); `~` раскрывается; атомарная запись `0600` под cross-process lock; файл создаётся после первого commit; >8 MiB игнорируется; process-local — один worker; flush на shutdown; пусто — путь по умолчанию; не может совпадать с token store, `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json`, `FP_GLM_TOKENS_DB` (регистронезависимо) |
 | `FP_CHAT_LOCK_TIMEOUT_SECONDS` | `60` | ожидание lease `(provider, conversation_key)`; последний target — `429 chat_busy` с `Retry-After` ≤ 30 с, следующий target busy уходит в fallback |
 | `FP_CHAT_SESSION_MAX_ENTRIES` | `256` | максимум записей; старые вытесняются без активных lease; upstream-чаты не удаляются |
 
@@ -114,7 +114,7 @@
 | `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
 | `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope (`..._PERS`, `..._B2B`, `..._CORP`) |
 | `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию (если есть в `models` провайдера) |
-| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-compatible base URL |
+| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-совместимый base URL |
 | `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
 | `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими Root+Sub CA |
 | `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
@@ -181,7 +181,10 @@ GigaChat — платный API (креденшелы, квоты, биллин�
 `--check` без `--chat` даёт chat `SKIP`; `/readyz` всё равно проверяется (FAIL → `1`). С `--chat` запрос уходит даже при неготовом `/readyz`. `--help`/`--version` дают `0` без проверок; `InitializerError` мастера → `1`.
 
 ## `freeproxy-up`: `--base-url` и `--port`
-`--port` и `--base-url` взаимоисключающие: вместе — ошибка argparse и код `2`. `--port` (1..65535) переопределяет `FP_PORT` на запуск и пишется в `FP_PORT` при создании `.env` или `--force-env`; `--base-url` задаёт origin `http(s)://host[:port]`, переопределяет `FP_HOST`/`FP_PORT` на запуск и в существующий `.env` не пишется; без флагов берутся `FP_HOST`/`FP_PORT` из `.env` и env процесса.
+`--port` и `--base-url` взаимоисключающие: вместе — ошибка argparse и код `2`. `--port` (1..65535) переопределяет
+`FP_PORT` на запуск и пишется в `FP_PORT` при создании `.env` или `--force-env`; `--base-url` задаёт origin
+`http(s)://host[:port]`, переопределяет `FP_HOST`/`FP_PORT` на запуск и в существующий `.env` не пишется; без флагов
+берутся `FP_HOST`/`FP_PORT` из `.env` и env процесса.
 
 ## `config/providers.json`
 ```json
@@ -195,6 +198,11 @@ GigaChat — платный API (креденшелы, квоты, биллин�
 }
 ```
 
-`auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Authorization: Api-Key`) или `none`. `auth_required` (по умолчанию `true`) не даёт стартовать с пустым ключом; у нативных — `false` и `auth_mode: none`. `"native": "glm" | "qwen" | "deepseek" | "giga" | "arena"` включает встроенный провайдер; `base_url` — синтетический хост для `StreamingASGITransport`. `timeout_seconds` — read-таймаут; `health_url` нативным не нужен (health проверяет token store, для `giga` — `GIGA_*`). Алиасы — в `aliases` в конце файла. Ключи можно задавать как `${ENV_VAR}` или `${ENV_VAR:-default}`; отсутствие переменной без default — понятная ошибка на старте.
+`auth_mode`: `bearer`, `x-api-key`, `api-key` (Yandex: `Authorization: Api-Key`) или `none`. `auth_required`
+(по умолчанию `true`) не даёт стартовать с пустым ключом; у нативных — `false` и `auth_mode: none`.
+`"native": "glm" | "qwen" | "deepseek" | "giga" | "arena"` включает встроенный провайдер; `base_url` — синтетический
+хост для `StreamingASGITransport`. `timeout_seconds` — read-таймаут; `health_url` нативным не нужен
+(health проверяет token store, для `giga` — `GIGA_*`). Алиасы — в `aliases` в конце файла. Ключи можно задавать как
+`${ENV_VAR}` или `${ENV_VAR:-default}`; отсутствие переменной без default — понятная ошибка на старте.
 
 Заголовки `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`, `x-freeproxy-request-id`, `x-freeproxy-chat-reused` зарезервированы; в `extra_headers` их быть не должно — иначе старт с ошибкой `header '...' is reserved`.

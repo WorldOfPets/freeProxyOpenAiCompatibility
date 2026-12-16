@@ -1,10 +1,16 @@
 # Arena.ai — экспериментальный провайдер
 
 > **Статус:** экспериментальный, opt-in, только для этого форка. В upstream issue #14 — `not planned`.
-> **Риск:** высокий — Arena.ai запрещает автоматизацию в ToS; реальная браузерная сессия и внутренний evaluation API могут нарушать ToS и привести к блокировке аккаунта. Только локально, на свой риск, не в публичном сервисе. Risk register: [research.md#оценка-риска-для-аккаунтов](../research.md#оценка-риска-для-аккаунтов).
+> **Риск:** высокий — Arena.ai запрещает автоматизацию в ToS; реальная браузерная сессия и внутренний evaluation API
+> могут нарушать ToS и привести к блокировке аккаунта. Только локально, на свой риск, не в публичном сервисе. Risk
+> register: [research.md#оценка-риска-для-аккаунтов](../research.md#оценка-риска-для-аккаунтов).
 
 ## Что это
-`native/arena.py` повторяет подход Qwen: Playwright держит профиль `secrets/browser/arena`; запросы идут через `page.evaluate(fetch(...))` внутри `arena.ai`; cookies `arena-auth-prod-v1.0`/`.1` хранятся в `secrets/tokens.json`; ответ читается из `POST /nextjs-api/stream/create-evaluation` как Vercel AI SDK (`a0:`, `ag:`, `ad:`); каталог — `GET /nextjs-api/model-catalog`. В `config/providers.json` и `config/providers.docker.json` провайдер **выключен** (`"enabled": false`). Default-модель — `arena/gemini-3.8-flash-high`; в конфиге и статическом fallback 25 моделей.
+`native/arena.py` повторяет подход Qwen: Playwright держит профиль `secrets/browser/arena`; запросы идут через
+`page.evaluate(fetch(...))` внутри `arena.ai`; cookies `arena-auth-prod-v1.0`/`.1` хранятся в `secrets/tokens.json`;
+ответ читается из `POST /nextjs-api/stream/create-evaluation` как Vercel AI SDK (`a0:`, `ag:`, `ad:`); каталог —
+`GET /nextjs-api/model-catalog`. В `config/providers.json` и `config/providers.docker.json` провайдер **выключен**
+(`"enabled": false`). Default-модель — `arena/gemini-3.8-flash-high`; в конфиге и статическом fallback 25 моделей.
 
 ## Локальный opt-in
 Arena не включается в общих конфигах. Локально: `cp config/providers.json config/providers.local.json`, поставьте `"enabled": true` у `arena` (остальные не меняйте). В `.env`:
@@ -44,7 +50,10 @@ uv run freeproxy-auth status
 uv run python scripts/check_upstreams.py --config config/providers.local.json
 ```
 
-`freeproxy-auth status` показывает `arena: ok, session cookies=True`; checker проверяет cookies (`arena-auth-prod-v1` или чанки `.0`, `.1`, ...) и печатает `OK arena: native (session cookies configured)`. Валидность сессии не проверяется (`validity not checked`); JWT нет, `expires_at` = `None`, stale cookies не показываются как `expired`.
+`freeproxy-auth status` показывает `arena: ok, session cookies=True`; checker проверяет cookies
+(`arena-auth-prod-v1` или чанки `.0`, `.1`, ...) и печатает `OK arena: native (session cookies configured)`. Валидность
+сессии не проверяется (`validity not checked`); JWT нет, `expires_at` = `None`, stale cookies не показываются как
+`expired`.
 
 ## Ограничения
 - **ToS/аккаунт:** автоматизация запрещена, возможна блокировка; риск высокий ([оценка](../research.md#оценка-риска-для-аккаунтов)).

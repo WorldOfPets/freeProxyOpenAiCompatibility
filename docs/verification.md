@@ -1,6 +1,8 @@
 # Human-in-the-loop верификация
 
-FreeProxyAPI не обходит captcha/WAF и не подменяет вход. При требовании действия человека шлюз **ставит запрос на паузу**, создаёт in-memory сессию и возвращает структурированную ошибку с командой для оператора. Браузер открывает только `freeproxy-verify` после явного подтверждения; пароль, слайдер, Cloudflare/reCAPTCHA проходит человек.
+FreeProxyAPI не обходит captcha/WAF и не подменяет вход. При требовании действия человека шлюз **ставит запрос на
+паузу**, создаёт in-memory сессию и возвращает структурированную ошибку с командой для оператора. Браузер открывает
+только `freeproxy-verify` после явного подтверждения; пароль, слайдер, Cloudflare/reCAPTCHA проходит человек.
 
 Автоматическое решение captcha не поддерживается, включая GLM: `captcha_verify_param` не выдаётся, native GLM отвечает fail-closed. HITL — компромисс между молчаливым fallback (скрывает причину) и автобходом captcha (не поддерживается).
 
@@ -44,10 +46,19 @@ POST /v1/chat/completions
   └─ успех → JSON/SSE; иначе снова 503 или новая попытка
 ```
 
-- **Single-flight.** Повторный запрос другого клиента attach'ится к активной сессии: в `hybrid` ждёт как waiter, в `async` сразу получает `503` с тем же `verification_id`. `verification_paused` профиля Qwen/Arena — тоже verification-сигнал (attach, breaker не открывается). Поздний `verification_paused` после `completed`/`failed`/`cancelled`/`expired` возвращает терминальную сессию как есть (без нового раунда и `attempts`), клиент получает `503` с текущим статусом. `expired` терминальна до TTL; после TTL broker может создать новую сессию.
+- **Single-flight.** Повторный запрос другого клиента attach'ится к активной сессии: в `hybrid` ждёт как waiter, в
+  `async` сразу получает `503` с тем же `verification_id`. `verification_paused` профиля Qwen/Arena — тоже
+  verification-сигнал (attach, breaker не открывается). Поздний `verification_paused` после
+  `completed`/`failed`/`cancelled`/`expired` возвращает терминальную сессию как есть (без нового раунда и `attempts`),
+  клиент получает `503` с текущим статусом. `expired` терминальна до TTL; после TTL broker может создать новую сессию.
 - **Проверка и попытки.** Для `captcha`/`waf` объективной проверки нет — истина в следующем upstream-запросе; только для `reason=auth` шлюз проверяет наличие и срок токена в auth store (без сети). `FP_VERIFICATION_MAX_ATTEMPTS` исчерпан → сессия `failed`, новые запросы получают `503` до TTL.
-- **Fallback после таймаута.** `FP_VERIFICATION_FALLBACK_ON_TIMEOUT=true` продолжает alias fallback после hold-timeout; сессия остаётся `pending`, клиент получает ответ другого провайдера. Следующий target заново берёт global semaphore (после conversation lease sticky chat); provider slot предыдущего уже освобождён.
-- **Non-parkable** (`waf_ip`, `env_config`, `wait`, `none`) не создают сессию. При следующем target шлюз пишет реальный статус в `runtime.record_failure` и `metrics.record_error` (для `429` — cooldown по `Retry-After`), добавляет в `failures`/`retry_afters` и продолжает alias. Так же после `complete`: non-parkable уходит на следующий target; на последнем target — `503 verification_required` без `verification.id`. Причина может быть не видна клиенту.
+- **Fallback после таймаута.** `FP_VERIFICATION_FALLBACK_ON_TIMEOUT=true` продолжает alias fallback после hold-timeout;
+  сессия остаётся `pending`, клиент получает ответ другого провайдера. Следующий target заново берёт global semaphore
+  (после conversation lease Sticky chat); provider slot предыдущего уже освобождён.
+- **Non-parkable** (`waf_ip`, `env_config`, `wait`, `none`) не создают сессию. При следующем target шлюз пишет реальный
+  статус в `runtime.record_failure` и `metrics.record_error` (для `429` — cooldown по `Retry-After`), добавляет в
+  `failures`/`retry_afters` и продолжает alias. Так же после `complete`: non-parkable уходит на следующий target; на
+  последнем target — `503 verification_required` без `verification.id`. Причина может быть не видна клиенту.
 - **Повтор после `complete`** может получить `429 RateLimitExceeded` (RPM/квота) или `503 provider_busy`/`gateway_busy`; верификация остаётся завершённой. Клиентская concurrency на время hold освобождается; перед повтором слот берётся заново, занят — `429 client_concurrency` с `Retry-After`.
 - **Parked-лимит.** Каждый удерживаемый запрос держит тело в памяти; при достижении `FP_VERIFICATION_MAX_PARKED_PER_CLIENT` новый запрос сразу получает `503 provider_busy` с `Retry-After` без создания сессии (сообщение ссылается на настройку).
 
@@ -74,11 +85,18 @@ uv run freeproxy-verify --list --json
 | `--admin-key` | admin-ключ; иначе `FP_ADMIN_API_KEY` из env/`.env` |
 | `--timeout` | HTTP-таймаут CLI; конечное число `> 0` |
 
-Сценарий: клиент получает `503 captcha_required` и `verification.id` → оператор запускает `freeproxy-verify --session ver_...` (или `--provider qwen`) → CLI вызывает `prepare`, показывает провайдера, причину, профиль и инструкцию → после `y` открывается **обычный Chrome** с профилем `secrets/browser/<provider>`, человек входит/проходит проверку → Enter, CLI забирает токен/cookies в `secrets/tokens.json` (не печатает) и вызывает `complete` → ожидающий запрос повторяется.
+Сценарий: клиент получает `503 captcha_required` и `verification.id` → оператор запускает
+`freeproxy-verify --session ver_...` (или `--provider qwen`) → CLI вызывает `prepare`, показывает провайдера, причину,
+профиль и инструкцию → после `y` открывается **обычный Chrome** с профилем `secrets/browser/<provider>`, человек
+входит/проходит проверку → Enter, CLI забирает токен/cookies в `secrets/tokens.json` (не печатает) и вызывает `complete`
+→ ожидающий запрос повторяется.
 
 `--no-open` — для Docker/remote: проверка на машине с браузером, копирование `secrets/tokens.json`, затем завершение сессии. `--dry-run` и `--no-open` Playwright не запускают.
 
-После `prepare` при Ctrl+C, EOF, ошибке браузера или отказе CLI вызывает `cancel` (сессия не остаётся `awaiting_human`, профиль Qwen/Arena возобновляется). Прерывание HTTP-запроса `prepare` — тоже best-effort `cancel`. Неудачный `complete` отменяет сессию и просит новый запрос (кроме случая, когда `complete` уже успешно вернулся).
+После `prepare` при Ctrl+C, EOF, ошибке браузера или отказе CLI вызывает `cancel`
+(сессия не остаётся `awaiting_human`, профиль Qwen/Arena возобновляется). Прерывание HTTP-запроса `prepare` — тоже
+best-effort `cancel`. Неудачный `complete` отменяет сессию и просит новый запрос
+(кроме случая, когда `complete` уже успешно вернулся).
 
 Коды выхода: `0` успех/отмена, `1` ошибка или терминальная сессия, `2` неверные аргументы.
 
@@ -130,7 +148,14 @@ Content-Type: application/json
 | Arena | 401 / нет cookies | `auth` / `browser_login` | войти заново |
 | GigaChat | 401/403 / нет `GIGA_*` | `auth` / `env_config` | обновить `GIGA_*` и перезапустить шлюз; **сессии нет** |
 
-С настроенным GLM-токеном native GLM отвечает `503 captcha_failed` с `verification_action=none`, gateway — `503 captcha_required`. Без токена native — `provider_not_configured` (`auth`/`none`); в `mode=off` gateway отдаёт обычный `provider_unavailable`/fallback. HITL-сессии для GLM не создаются (ни captcha, ни auth, ни WAF): login и профиль не делают провайдера chat-capable. Для других провайдеров сессии создаются для parkable-сигналов (WAF/401); при следующем target non-parkable (`none`, `env_config`, `wait`, `waf_ip`) уходит в fallback, и ошибка может быть не видна. `create_glm_app(...)` без `transport` создаёт fail-closed HTTP-транспорт: `/health` → `503` с `chat_available=false`. `GlmHttpTransport` без `captcha_param` тоже неготов. Embedders могут передать свой `transport` или `GlmHttpTransport` с явным `captcha_param`; gateway его никогда не задаёт.
+С настроенным GLM-токеном native GLM отвечает `503 captcha_failed` с `verification_action=none`, шлюз —
+`503 captcha_required`. Без токена native — `provider_not_configured` (`auth`/`none`); в `mode=off` шлюз отдаёт обычный
+`provider_unavailable`/fallback. HITL-сессии для GLM не создаются (ни captcha, ни auth, ни WAF): login и профиль не
+делают провайдера chat-capable. Для других провайдеров сессии создаются для parkable-сигналов (WAF/401); при следующем
+target non-parkable (`none`, `env_config`, `wait`, `waf_ip`) уходит в fallback, и ошибка может быть не видна.
+`create_glm_app(...)` без `transport` создаёт fail-closed HTTP-транспорт: `/health` → `503` с `chat_available=false`.
+`GlmHttpTransport` без `captcha_param` тоже неготов. Embedders могут передать свой `transport` или `GlmHttpTransport` с
+явным `captcha_param`; шлюз его никогда не задаёт.
 
 ## Admin API
 Все endpoints защищены `require_admin`: при `FP_ADMIN_API_KEY` нужен `X-Admin-Key` (или Bearer); без ключа — `403`, пока не включён `FP_LOCAL_UI=1` (только loopback, для POST нужен `X-FreeProxy-Admin: true`).
@@ -143,10 +168,18 @@ Content-Type: application/json
 | `POST` | `/admin/verifications/{id}/complete` | завершить, разбудить waiters, resume профиля |
 | `POST` | `/admin/verifications/{id}/cancel` | отменить, разбудить waiters, resume профиля |
 
-`prepare` транзакционен: проверка сессии → освобождение профиля → `awaiting_human` с audit `verification.opened`. Ошибка release оставляет `pending`; ошибка после release возобновляет профиль. Ответ содержит абсолютные `store_path` и `profile_dir` (только admin); CLI перепроверяет пути по разрешённым корням. `/admin/status` содержит `verifications` (`pending`, `awaiting_human`, `active`, `oldest_pending_seconds`, `mode`). `/admin/stats` — счётчики verification.
+`prepare` транзакционен: проверка сессии → освобождение профиля → `awaiting_human` с audit `verification.opened`. Ошибка
+release оставляет `pending`; ошибка после release возобновляет профиль. Ответ содержит абсолютные `store_path` и
+`profile_dir` (только admin); CLI перепроверяет пути по разрешённым корням. `/admin/status` содержит `verifications`
+(`pending`, `awaiting_human`, `active`, `oldest_pending_seconds`, `mode`). `/admin/stats` — счётчики verification.
 
 ## Audit
-Пишется в structured log через logger `freeproxy.audit` (INFO, переживает `FP_LOG_LEVEL=WARNING`); отдельного файла/SQLite нет. События: `verification.requested`, `verification.waiter_added`, `verification.opened`, `verification.completed`, `verification.failed`, `verification.expired`, `verification.cancelled`, `verification.hold_timeout`, `verification.detached`, `verification.retried`, `verification.fallback`. Поля: `event`, `verification_id`, `provider`, `reason`, `action`, `status`, `request_id`, `model`, `route`, `duration_ms`, `actor`, `attempt`. Токены, cookies, промпты, тела ошибок и пути профилей не логируются.
+Пишется в structured log через logger `freeproxy.audit` (INFO, переживает `FP_LOG_LEVEL=WARNING`); отдельного
+файла/SQLite нет. События: `verification.requested`, `verification.waiter_added`, `verification.opened`,
+`verification.completed`, `verification.failed`, `verification.expired`, `verification.cancelled`,
+`verification.hold_timeout`, `verification.detached`, `verification.retried`, `verification.fallback`. Поля: `event`,
+`verification_id`, `provider`, `reason`, `action`, `status`, `request_id`, `model`, `route`, `duration_ms`, `actor`,
+`attempt`. Токены, cookies, промпты, тела ошибок и пути профилей не логируются.
 
 ```json
 {"ts":"2026-12-04T19:00:00.000Z","level":"info","logger":"freeproxy.audit","message":"verification.requested","event":"verification.requested","verification_id":"ver_abc123","provider":"qwen","reason":"captcha","action":"browser_captcha","status":"pending","request_id":"5f0c...","model":"qwen3.7-max","route":"qwen/qwen3.7-max","attempt":1}
@@ -164,8 +197,19 @@ Content-Type: application/json
 
 ## Безопасность и ToS
 - Шлюз **не решает** captcha, не обходит Cloudflare и не подменяет авторизацию (включая GLM). `prepare` освобождает профиль, `complete` подтверждает ручное завершение (для `auth` проверяется store); для captcha/WAF истина — следующий upstream-запрос ([Поток](#поток)).
-- **Egress-прокси и HITL.** `freeproxy-auth` и `freeproxy-verify` — отдельные CLI-процессы и не используют пул. При запуске браузера CLI передаёт `--no-proxy-server`; `freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome (можно с `--proxy-server`), у `freeproxy-verify` такого флага нет. `egress_browser` относится только к gateway-браузеру Qwen/Arena. При `egress_browser: true` chat идёт через пул, а login/verification по умолчанию с прямого IP — возможен конфликт IP-сессии и повторный WAF/Cloudflare. Если прямой IP работает, уберите egress у провайдера (или `FP_PROXY_MODE=off`) и перезапустите шлюз. Для входа через прокси автоматики нет: запустите Chrome с `--proxy-server` и используйте `--cdp-url` у `freeproxy-auth`. Подробно: [egress-proxy.md](egress-proxy.md#authverification-что-покрывает-egress).
-- `prepare`/`complete`/`cancel` — admin-only; путь профиля только в admin-ответе, не в клиентской ошибке. CLI принимает `store_path`/`profile_dir` из admin-ответа только если они строго внутри `secrets/`/`FP_AUTH_STORE_PATH`/`FP_AUTH_BROWSER_DIR`; иначе берёт `AuthPaths`. На Windows POSIX `0700` не применяется (наследуется ACL). Путь к Chrome из admin-ответа **не** берётся: CLI использует `FP_AUTH_CHROME_PATH`/`CHROME_PATH`. `browser_channel` — только `chrome`/`chromium`, `timeout_seconds` — целое `30..3600`; остальное игнорируется.
+- **Egress-прокси и HITL.** `freeproxy-auth` и `freeproxy-verify` — отдельные CLI-процессы и не используют пул. При
+  запуске браузера CLI передаёт `--no-proxy-server`; `freeproxy-auth login <provider> --cdp-url` подключается к внешнему
+  Chrome (можно с `--proxy-server`), у `freeproxy-verify` такого флага нет. `egress_browser` относится только к браузеру
+  шлюза Qwen/Arena. При `egress_browser: true` chat идёт через пул, а login/verification по умолчанию с прямого IP —
+  возможен конфликт IP-сессии и повторный WAF/Cloudflare. Если прямой IP работает, уберите egress у провайдера
+  (или `FP_PROXY_MODE=off`) и перезапустите шлюз. Для входа через прокси автоматики нет: запустите Chrome с
+  `--proxy-server` и используйте `--cdp-url` у `freeproxy-auth`. Подробно:
+  [egress-proxy.md](egress-proxy.md#authverification-что-покрывает-egress).
+- `prepare`/`complete`/`cancel` — admin-only; путь профиля только в admin-ответе, не в клиентской ошибке. CLI принимает
+  `store_path`/`profile_dir` из admin-ответа только если они строго внутри
+  `secrets/`/`FP_AUTH_STORE_PATH`/`FP_AUTH_BROWSER_DIR`; иначе берёт `AuthPaths`. На Windows POSIX `0700` не применяется
+  (наследуется ACL). Путь к Chrome из admin-ответа **не** берётся: CLI использует `FP_AUTH_CHROME_PATH`/`CHROME_PATH`.
+  `browser_channel` — только `chrome`/`chromium`, `timeout_seconds` — целое `30..3600`; остальное игнорируется.
 - Профиль Qwen/Arena блокируется на время верификации: активный запрос должен завершиться, иначе `prepare` → `503 provider_unavailable` с просьбой повторить позже. `--yes` отключает только терминальное подтверждение; без человека в браузере сессия не завершится.
 - Клиентский `Authorization`/`X-API-Key` в native-Apps не пересылается; внутренний `X-FreeProxy-Request-ID` содержит только request id. Для GigaChat браузерного профиля нет: HITL-сессия не создаётся; исправьте `GIGA_*` и перезапустите шлюз.
 
@@ -184,7 +228,7 @@ Content-Type: application/json
 - **GigaChat.** Ошибки `GIGA_*` не создают сессию; после правки `.env` нужен перезапуск шлюза.
 
 ## Ручная проверка
-Без реального аккаунта нельзя проверить только браузерный шаг. Юнит-тесты покрывают детектор, broker, admin, gateway hold/async/off, CLI с monkeypatched `capture_provider`, profile controller и audit.
+Без реального аккаунта нельзя проверить только браузерный шаг. Юнит-тесты покрывают детектор, broker, admin, hold/async/off шлюза, CLI с monkeypatched `capture_provider`, profile controller и audit.
 
 Ручной smoke на машине с Chrome:
 ```bash
