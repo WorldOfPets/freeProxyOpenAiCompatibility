@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 from pathlib import Path
 
 import httpx
@@ -56,6 +57,18 @@ class FakeGlmTransport:
     async def open_completion(self, prompt, model, tools, **kwargs):
         assert "User: hi" in prompt
         return FakeGlmCompletion(self.lines)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class ExplodingGlmTransport:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.closed = False
+
+    async def open_completion(self, prompt, model, tools, **kwargs):
+        raise self.error
 
     async def aclose(self) -> None:
         self.closed = True
@@ -204,6 +217,38 @@ async def test_glm_native_app_nonstream(tmp_path):
         )
     assert response.status_code == 200
     assert response.json()["choices"][0]["message"]["content"] == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_glm_native_app_unexpected_error_does_not_leak_exception(tmp_path, caplog):
+    app = create_glm_app(
+        _store(tmp_path),
+        transport=ExplodingGlmTransport(RuntimeError("secret upstream path /secret/profile")),
+    )
+    with caplog.at_level(logging.WARNING, logger="freeproxy.native.glm"):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://native"
+        ) as client:
+            response = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "glm-5.3",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+    assert response.status_code == 502
+    assert response.json()["error"] == {
+        "message": "Native GLM error; check gateway logs",
+        "type": "upstream_error",
+        "code": "native_error",
+        "param": None,
+    }
+    assert "secret" not in response.text
+    assert "/secret/profile" not in response.text
+    assert "secret" not in caplog.text
+    assert "/secret/profile" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 @pytest.mark.asyncio

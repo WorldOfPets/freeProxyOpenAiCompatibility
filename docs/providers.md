@@ -4,7 +4,7 @@
 
 |Провайдер|Транспорт|Что требуется|
 |---|---|---|
-|GLM / Z.AI|HTTP + подпись, fail-closed (captcha)|`freeproxy-auth login glm`; запросы → `captcha_failed`; нужен DeepSeek/Qwen|
+|GLM / Z.AI|HTTP + подпись, fail-closed (captcha)|логин не делает chat-capable; запросы → `captcha_failed`; нужен DeepSeek/Qwen|
 |Qwen Chat|Playwright-сеанс|Chrome/Chromium + `freeproxy-auth login qwen`|
 |DeepSeek Web|HTTP + PoW (`wasmtime`)|`freeproxy-auth login deepseek`|
 |GigaChat (Sber)|HTTP + OAuth, OpenAI-совместимый|`GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE`|
@@ -16,13 +16,20 @@
 
 ```bash
 uv sync
-uv run playwright install chromium   # если нет Google Chrome
-uv run freeproxy-auth login all
+uv run playwright install chromium   # если нет Google Chrome; нужен и для --browser playwright
+uv run freeproxy-auth login deepseek
 uv run python scripts/check_upstreams.py
 uv run freeproxy
 ```
 
-`freeproxy-auth`: Chrome, вход + **Enter**, токены/cookies → `secrets/tokens.json` ([auth.md](auth.md)).
+`freeproxy-auth login all` авторизует DeepSeek, Qwen и GLM; для первого запуска достаточно одного `login deepseek` (или `login qwen`).
+Arena и YandexGPT подключаются только явными `login arena` и `login yandex`. `freeproxy-auth`: Chrome (по умолчанию), вход + **Enter**,
+токены/cookies → `secrets/tokens.json` ([auth.md](auth.md)). `--browser playwright` или `FP_AUTH_BROWSER_CHANNEL=playwright` (env-алиас
+`bundled`) запускает bundled Chromium через Playwright, пропуская системный Google Chrome (нужен `uv run playwright install chromium`);
+`--browser chromium` лишь предпочитает системный Chromium. Automation-браузер Playwright может не пройти Qwen Access Verification/капчу.
+`FP_AUTH_BROWSER_CHANNEL` валидируется runtime (`chrome`/`chromium`/`playwright`/`bundled`, иначе ошибка значения; doctor предупреждает о
+неизвестном канале); отсутствующий/неисполняемый `FP_AUTH_CHROME_PATH` (включая каталог) игнорируется с откатом на автоопределение/Chromium
+(doctor: WARN `ignored, runtime falls back to auto-detected browsers`).
 
 Выбор: **DeepSeek/Qwen** — веб-чаты без API-ключей (Qwen — Chrome/Chromium); **GigaChat/YandexGPT** — API с ключами
 (YandexGPT — авто при полных кредах, GigaChat — российский CA bundle); **GLM** — fail-closed
@@ -58,7 +65,8 @@ uv run freeproxy-models --provider glm
 uv run freeproxy-models --aliases
 ```
 
-Ключи не печатаются. Exit code: `0` — успех, `1` — ошибка настроек/`config/providers.json`, `2` — неверные
+Ключи не печатаются. Для не-loopback `http://` с ключом нужен
+`--allow-insecure-http` ([troubleshooting.md](troubleshooting.md#http-и-ключи-в-диагностике)). Exit code: `0` — успех, `1` — ошибка настроек/`config/providers.json`, `2` — неверные
 аргументы. `--json`: `aliases`, `providers` (`id`, `prefix`, `enabled`, `models`, `default_model`), `advertised`,
 `source` (`gateway`/`local`), `default_alias`; `--aliases` в `--json` игнорируется; `--provider` не фильтрует общие
 alias'ы. Ошибка с `--json`: `{"ok": false, "error": ...}`.
@@ -77,7 +85,8 @@ upstream-модели, иначе статический список (Qwen — 
 - HITL не выдаёт `captcha_verify_param`; авторешение captcha — нет. Native с токеном: `503`
   `error.code=captcha_failed` (`verification_reason=captcha`, `verification_action=none`), шлюз: `503 captcha_required`
   (`error.verification.action=none`); следующий target: fallback.
-- Без токена native: `provider_not_configured` (`auth`/`none`); `mode=off` в шлюзе — `provider_unavailable`/fallback.
+- Без токена native: `provider_not_configured` (`auth`/`none`, non-parkable: запрос не ждёт 90 секунд и не создаёт HITL-сессию; следующий
+  target → fallback, иначе `503` без `verification.id`); `mode=off` в шлюзе — `provider_unavailable`/fallback.
   WAF (`verification_reason=waf`) — non-parkable (`none`); такой сигнал + следующий target → alias fallback
   (ошибка GLM может не дойти до клиента).
 - GLM в реестре, `/readyz` — неготов; `GlmHttpTransport` — HTTP/signature/SSE-путь для embedders/тестов:
@@ -98,6 +107,20 @@ upstream-модели, иначе статический список (Qwen — 
   `FP_QWEN_HEADLESS=false`, вручную/профиль после `freeproxy-auth`. WAF-challenge (`_____tmd_____`, `punish`,
   Cloudflare-подобные) → `upstream_waf_blocked`, HITL-сессия возможна (`reason=waf`, `action=browser_captcha`);
   `uv run freeproxy-verify --provider qwen`.
+- Профиль `secrets/browser/qwen` общий с gateway: если он уже запущен и использовал Qwen-браузер (или открыто другое окно Chrome с этим
+  профилем), `login qwen` выдаёт понятную ошибку с PID вместо сырого `ProcessSingleton`/`SingletonLock: File exists`. CLI различает
+  gateway/Playwright и окно Chrome/Chromium; остановите шлюз (`uv run freeproxy-down`), повторите вход и запустите `uv run freeproxy-up`
+  (окно Chrome/Chromium закройте). Для HITL — `freeproxy-verify --provider qwen` (сам освобождает и возвращает профиль). Устаревший,
+  zombie, огромный или переиспользованный чужой PID lock CLI очищает сам с перепроверкой PID перед удалением; битый/нечитаемый lock
+  не блокирует вход и не удаляется ([auth.md#занятый-профиль-qwen](auth.md#занятый-профиль-qwen)).
+- Если браузер не запускается (нет Chrome/Chromium/Playwright или сломан профиль), native отвечает `503 browser_unavailable` с подсказкой
+  `uv run playwright install chromium` (или установите Google Chrome/задайте `FP_AUTH_CHROME_PATH`); это не verification-сигнал, HITL-сессии
+  нет. Неверный `FP_AUTH_BROWSER_CHANNEL` — ошибка значения, не `browser_unavailable`; отсутствующий/неисполняемый `FP_AUTH_CHROME_PATH`
+  игнорируется с откатом на автоопределение. `provider_not_configured` (нет токена) тоже non-parkable: без 90-секундного ожидания,
+  fallback или `503`.
+- Вход через bundled Chromium: `uv run freeproxy-auth --browser playwright login qwen` или `FP_AUTH_BROWSER_CHANNEL=playwright` (env-алиас
+  `bundled`; нужен `uv run playwright install chromium`, системный Chrome пропускается). Для Access Verification/капчи обычный Chrome
+  (режим по умолчанию) обычно надёжнее; `--browser chromium` лишь предпочитает системный Chromium.
 
 Модели: до браузера `/v1/models` — `qwen3.8-max`, `qwen3.7-max`, `qwen3.7-plus`; после первого чата
 `GET /api/v2/models`, кэш `FP_MODEL_DISCOVERY_TTL_SECONDS` (300); сбой обновления — прежний список, повтор ~30 с;
@@ -135,7 +158,8 @@ legacy `functions`. Доступ/CA: [gigachat.md](gigachat.md); OAuth, tools, �
 
 HTTP-провайдер `yandex` без native-адаптера/браузера, OpenAI-совместимый: `auth_mode: "api-key"` →
 `Authorization: Api-Key`, folder ID в `gpt://<folder_id>/<model>` (`model_template`), `max_completion_tokens`,
-`supports_vision: false`, `discover_models: false`. Ключ и folder ID — `freeproxy-auth login yandex` (или `login all`);
+`supports_vision: false`, `discover_models: false`. Ключ и folder ID — только явный `freeproxy-auth login yandex` (Yandex не входит в
+`login all`);
 выключен по умолчанию; `auto_enable` включает при кредах в token store или `YANDEX_*`; env/config важнее token
 store. Гайд: [providers/yandexgpt.md](providers/yandexgpt.md); исследование:
 [research.md](research.md#yandexgpt-yandex-ai-studio).
@@ -206,6 +230,9 @@ Arena.ai — платформа сравнения, не официальный 
 - `native`: `glm`, `qwen`, `deepseek`, `giga`, `arena`.
 - `base_url`: синтетический хост `StreamingASGITransport` (`http://glm.native`), без сети;
   `models_path`/`chat_path` — `/v1/models`, `/v1/chat/completions`.
+- `allow_insecure_http`: opt-in (`false`) для `http://` в `base_url`/`health_url` включённого
+  провайдера с `auth_mode != "none"` и непустым `api_key`; `https://`, выключенный/`auth_mode: "none"` и
+  пустой/placeholder-ключ — без него (синтетические `http://*.native` допустимы без opt-in только при пустом/placeholder `api_key`).
 - `timeout_seconds`: read-таймаут; нативные — внутренний клиент; `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` — сетевые
   клиенты; `StreamingASGITransport` in-process — без connect-фазы; `max_concurrency`: Qwen/Arena — `1`, GLM — direct
   HTTP, fail-closed.
@@ -246,6 +273,7 @@ OAuth из `GIGA_*`.
 ```json
 {
 "id":"local","name":"My local model","base_url":"http://127.0.0.1:9000/v1",
+"allow_insecure_http":true,
 "api_key":"${LOCAL_UPSTREAM_KEY:-}","auth_mode":"bearer","prefix":"local",
 "models":["my-coder"],"default_model":"my-coder",
 "health_url":"http://127.0.0.1:9000/health","timeout_seconds":300
@@ -253,7 +281,8 @@ OAuth из `GIGA_*`.
 ```
 
 `auth_mode`: `bearer`, `x-api-key`, `api-key` или `none`. Секреты — через `${ENV_VAR}` / `${ENV_VAR:-default}`, не в
-JSON.
+JSON. `"allow_insecure_http": true` нужен только для `http://` включённого провайдера с `auth_mode != "none"` и
+непустым `api_key`; секреты в `extra_headers` не детектируются — для них только `https://`.
 
 ## Проверка
 

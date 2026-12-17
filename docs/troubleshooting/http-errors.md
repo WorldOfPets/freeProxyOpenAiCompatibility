@@ -27,8 +27,14 @@ uv run freeproxy
 `FP_API_KEYS contains a public placeholder` (без ключа). Doctor: блокирующая ошибка (exit `1`) даже при `FP_ALLOW_ANONYMOUS=true`: шлюз не стартует.
 Префиксы: [api.md](../api.md#авторизация).
 
-`freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init`: при первичной настройке, в recovery только показывает issue; ключи новые;
-`--local-ui` очищает заданный admin key (с бэкапом существующего `.env`; без `--force` только loopback).
+`freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init`: при первичной настройке, в recovery только показывает issue; ключи новые.
+На свежем `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback `freeproxy-up` по умолчанию очищает сгенерированный/пустой
+`FP_ADMIN_API_KEY` (при изменении существующего `.env` — бэкап), пишет `FP_LOCAL_UI=1` и после запуска открывает `http://127.0.0.1:8080/ui` в
+браузере (если не открылся — откройте URL вручную). Существующий реальный `FP_ADMIN_API_KEY` сохраняется (без бэкапа, keyless не
+включается) до явного `freeproxy-up --keyless-ui`, который очищает ключ с бэкапом; `--force-env` с существующим реальным admin key
+ротирует его и сохраняет admin-защиту (keyless не включает). На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true`
+keyless по умолчанию не включается (WARNING, admin-настройки сохраняются); для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и
+`FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую.
 
 ```bash
 uv run freeproxy-up --force-env
@@ -40,6 +46,10 @@ Placeholder в окружении процесса (`export FP_API_KEYS=...`) з
 ### `403 admin_forbidden`
 
 `FP_ADMIN_API_KEY` задан, `X-Admin-Key` неверный; или ключ не задан: `/admin/*` закрыт без `FP_LOCAL_UI=1` (с ним только loopback).
+`freeproxy-up` по умолчанию оставляет `.env` без admin key и пишет `FP_LOCAL_UI=1` только на свежем `.env`/пустом `FP_ADMIN_API_KEY` на
+безопасном loopback; существующий реальный `FP_ADMIN_API_KEY` сохраняется (а `--force-env` ротирует его, сохраняя admin-защиту;
+для keyless — `--keyless-ui`), на небезопасном хосте — WARNING без keyless. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и
+`FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую.
 Проверяйте `http://127.0.0.1:8080`, не имя машины/внешний IP.
 
 ## 404
@@ -96,8 +106,10 @@ CLI откроет профиль только после подтвержден
 перезапуск шлюза её теряет.
 
 `verification.action=env_config`: исправить `.env`, перезапустить шлюз. `waf_ip`/`wait`: ждать или сменить сеть, браузер не поможет. GigaChat
-всегда `env_config`, без сессий. Матрица: [verification.md](../verification.md). `FP_VERIFICATION_MODE=off`: legacy, вместо
-`verification_required` `provider_unavailable`/fallback.
+всегда `env_config`, без сессий. `provider_not_configured` (нет токена/кредов) — non-parkable: запрос не ждёт 90 секунд и не создаёт
+HITL-сессию, сразу уходит в fallback или получает `503` без `verification.id`. Qwen `browser_unavailable` — не verification-сигнал: `503
+browser_unavailable` с подсказкой `uv run playwright install chromium`. Матрица: [verification.md](../verification.md).
+`FP_VERIFICATION_MODE=off`: legacy, вместо `verification_required` `provider_unavailable`/fallback.
 
 ### `provider_unavailable`
 
@@ -105,11 +117,17 @@ Upstream не отвечает, cooldown или health не `ok`: `curl http://1
 
 - **GLM:** авто-решение captcha не поддерживается. С токеном native: `503 captcha_failed` (`verification_action=none`), через шлюз:
   `503 captcha_required` (`captcha`/`none`); HITL не создаёт `captcha_verify_param`. Без токена native: `provider_not_configured`
-  (`auth`/`none`). HITL-сессий нет; `mode=off`: `provider_unavailable`/fallback. Non-parkable сигнал со следующим target уходит в alias
-  fallback: ошибка может быть не видна. DeepSeek/Qwen.
-- **Qwen:** `upstream_auth_error`: токен/сессия истекли; `uv run freeproxy-auth login qwen`. Браузер не стартует: Chrome или
-  `uv run playwright install chromium`.
-- **DeepSeek:** `provider_not_configured`: нет токена в `secrets/tokens.json`; `uv run freeproxy-auth login deepseek`.
+  (`auth`/`none`) — non-parkable: без ожидания 90 c и HITL-сессии. HITL-сессий нет; `mode=off`: `provider_unavailable`/fallback.
+  Non-parkable сигнал со следующим target уходит в alias fallback: ошибка может быть не видна. DeepSeek/Qwen.
+- **Qwen:** `upstream_auth_error`: токен/сессия истекли; `uv run freeproxy-auth login qwen`. Браузер не стартует: native отвечает `503
+  browser_unavailable` с подсказкой `uv run playwright install chromium` (или Chrome); это не HITL-сигнал. Для входа через bundled
+  Chromium — `--browser playwright` (глобально до `login`) или `FP_AUTH_BROWSER_CHANNEL=playwright`; automation-браузер может не пройти
+  Access Verification/капчу, обычный Chrome обычно надёжнее. Неверный `FP_AUTH_BROWSER_CHANNEL` — ошибка значения (допустимы
+  `chrome`/`chromium`/`playwright`/`bundled`), не `browser_unavailable`; отсутствующий/неисполняемый `FP_AUTH_CHROME_PATH` игнорируется с
+  откатом на автоопределение/bundled, doctor выводит WARN `ignored, runtime falls back to auto-detected browsers`. `provider_not_configured` —
+  non-parkable: без 90 c, сразу fallback/`503`.
+- **DeepSeek:** `provider_not_configured`: нет токена в `secrets/tokens.json`; `uv run freeproxy-auth login deepseek`. Ошибка
+  non-parkable: без HITL-сессии и 90-секундного ожидания, сразу fallback к следующему кандидату alias или `503` на последнем target.
 
 ### `provider_busy` / `gateway_busy`
 
@@ -149,3 +167,18 @@ Egress (`proxy_unavailable`, `egress_destination_denied`): [egress.md](egress.md
 - `freeproxy-doctor` предупреждает при `FP_ARENA_HEADLESS=true`: headless-Chrome часто получает Cloudflare challenge.
 - `/health` и `/readyz` проверяют наличие cookies `arena-auth-prod-v1.*`, не валидность; просроченные: `401` на запросе.
 - Тишина SSE > 90 с: `503 upstream_unavailable`; пустой/HTML-ответ `200` приходит SSE-событием `error`, не успешным пустым ответом.
+
+## Профиль браузера уже используется (`login qwen`)
+
+Если `uv run freeproxy-auth login qwen` сообщает о занятом профиле (раньше Playwright отдавал сырой `Failed to create a ProcessSingleton`
+или `SingletonLock: File exists`), профиль `secrets/browser/qwen` уже держит другой процесс — запущенный gateway/Playwright или открытое
+окно Chrome/Chromium с тем же профилем. CLI различает владельца по команде (gateway или Chrome/Chromium) и показывает PID с подсказкой.
+
+1. Для gateway/Playwright остановите gateway: `uv run freeproxy-down`; для окна Chrome/Chromium закройте это окно.
+2. Повторите вход: `uv run freeproxy-auth login qwen`.
+3. Если останавливали gateway — снова запустите его: `uv run freeproxy-up`.
+
+Для HITL-сессии остановка не нужна: `uv run freeproxy-verify --provider qwen` сам освобождает и возвращает профиль. Lock с
+несуществующим, zombie или переиспользованным посторонним PID либо огромным PID CLI считает устаревшим и очищает автоматически;
+некорректный/нечитаемый `SingletonLock` не блокирует вход и не удаляется. Перед удалением PID перепроверяется, чтобы не снять lock
+только что запущенного браузера (TOCTOU). Удалять профиль или lock вручную не нужно.

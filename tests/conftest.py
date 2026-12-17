@@ -67,12 +67,17 @@ def make_provider(
     chat_reuse: bool = False,
     chat_path: str = "/chat/completions",
     models_path: str = "/models",
+    # Existing mock fixtures use http://host + api_key. The production default
+    # stays False (see tests/test_units.py for direct ProviderConfig coverage
+    # of the opt-in).
+    allow_insecure_http: bool = True,
 ) -> ProviderConfig:
     return ProviderConfig(
         id=provider_id,
         name=provider_id.title(),
         base_url=base_url,
         api_key=api_key,
+        allow_insecure_http=allow_insecure_http,
         auth_mode=auth_mode,
         prefix=prefix,
         models=models,

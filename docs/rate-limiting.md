@@ -103,8 +103,9 @@ Captcha/WAF/auth-ошибка в HITL — не сбой: breaker **не откр
    lease при Sticky chat) и до конца ответа; provider slot предыдущего target свободен,
    сессия открыта.
 
-Non-parkable (`waf_ip`, GigaChat `env_config`, `wait`, `none`) HITL не создают:
-следующий target — **обычный сбой breaker/metrics** (настоящий upstream-статус в
+Non-parkable (`provider_not_configured`, `waf_ip`, GigaChat `env_config`, `wait`, `none`) HITL не создают и не удерживают
+запрос на `FP_VERIFICATION_HOLD_SECONDS`: `provider_not_configured` (нет токена/кредов) сразу даёт fallback или `503` без
+сессии. `browser_unavailable` (Qwen) тоже не паркуется. Следующий target — **обычный сбой breaker/metrics** (настоящий upstream-статус в
 `record_failure`/`metrics.record_error`; `429` → cooldown по `Retry-After`, затем
 alias). `failures`/классификация видят настоящий статус (429 не → `503`); последний
 target — `503 verification_required` без `verification.id`. `mode=async` не ждёт: слоты

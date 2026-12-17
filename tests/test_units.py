@@ -7,12 +7,13 @@ from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
-from freeproxy import doctor, up
+from freeproxy import check, doctor, status, up
 from freeproxy.auth import fslinks
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import (
@@ -28,10 +29,13 @@ from freeproxy.config import (
     resolve_giga_env,
 )
 from freeproxy.errors import InvalidRequest, ModelNotFound, RateLimitExceeded
+from freeproxy.http_safety import InsecureHTTPError, check_http_key_safety
 from freeproxy.providers.http import ProviderHTTP
 from freeproxy.rate_limit import ClientLimiter, DailyQuota, SlidingWindowLimiter
 from freeproxy.services.proxy import derive_session_id
 from freeproxy.services.routing import ModelRouter
+from freeproxy.setup import cli as setup_cli
+from freeproxy.verification import cli as verify_cli
 
 from .conftest import gateway, make_config, make_provider, make_settings
 
@@ -157,22 +161,27 @@ def test_default_provider_config_is_native_and_valid():
         for alias in ("reasoning", "vision"):
             assert all(not target.startswith("arena/") for target in config.aliases[alias]), alias
         assert config.aliases["auto"] == [
-            "glm/glm-5.3-flash",
-            "qwen/qwen3.7-max",
             "deepseek/deepseek-chat",
+            "qwen/qwen3.7-max",
+            "glm/glm-5.3-flash",
             "arena/gemini-3.8-flash-high",
         ]
         assert config.aliases["fast"] == [
-            "glm/glm-5.3-flash",
-            "qwen/qwen3.7-plus",
             "deepseek/deepseek-chat",
+            "qwen/qwen3.7-plus",
+            "glm/glm-5.3-flash",
             "arena/gemini-3.8-flash-high",
         ]
         assert config.aliases["coding"] == [
+            "deepseek/deepseek-chat",
             "qwen/qwen3.7-plus",
             "glm/glm-4.7",
-            "deepseek/deepseek-chat",
             "arena/gemini-3.8-flash-high",
+        ]
+        assert config.aliases["reasoning"] == [
+            "deepseek/deepseek-reasoner",
+            "qwen/qwen3.7-max",
+            "glm/glm-5.3",
         ]
 
 
@@ -263,6 +272,7 @@ def test_env_expansion_and_missing_variable(tmp_path, monkeypatch):
                         "id": "glm",
                         "name": "GLM",
                         "base_url": "http://127.0.0.1:3001/v1",
+                        "allow_insecure_http": True,
                         "api_key": "${TEST_UPSTREAM_KEY}",
                         "models": ["glm-4.7"],
                         "default_model": "glm-4.7",
@@ -1337,6 +1347,7 @@ def test_dotenv_values_expand_provider_secrets(tmp_path, monkeypatch):
                         "id": "glm",
                         "name": "GLM",
                         "base_url": "http://127.0.0.1:3001/v1",
+                        "allow_insecure_http": True,
                         "api_key": "${TEST_DOTENV_KEY}",
                         "models": ["glm-4.7"],
                         "default_model": "glm-4.7",
@@ -1468,3 +1479,616 @@ def test_ensure_private_dir_fails_closed_when_mode_not_applied(tmp_path, monkeyp
 
     with pytest.raises(PermissionError, match="expected 700"):
         fslinks.ensure_private_dir(target)
+
+
+# --- plaintext HTTP API key safety (issue #222) ------------------------------
+
+KEY = "client-key-0123456789abcdef"
+ADMIN = "admin-key-0123456789abcdefgh"
+REMOTE = "http://remote.test:1234"
+LOOPBACK = "http://127.0.0.1:18080"
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.startswith(("FP_", "FREEPROXY_")):
+            monkeypatch.delenv(name, raising=False)
+
+
+def _write_env(root: Path, values: dict[str, str]) -> Path:
+    path = root / ".env"
+    path.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+    return path
+
+
+# --- ProviderConfig / auth-store overlay -------------------------------------
+
+
+def _provider(**overrides: Any) -> ProviderConfig:
+    values: dict[str, Any] = {
+        "id": "custom",
+        "name": "Custom",
+        "base_url": "https://api.example/v1",
+        "api_key": "secret-upstream-key",
+        "default_model": "m",
+    }
+    values.update(overrides)
+    return ProviderConfig(**values)
+
+
+def test_allow_insecure_http_defaults_to_false() -> None:
+    assert _provider().allow_insecure_http is False
+
+
+def test_http_base_url_with_api_key_is_rejected_by_default() -> None:
+    with pytest.raises(ValidationError, match="allow_insecure_http"):
+        _provider(base_url="http://api.example/v1", api_key="secret")
+
+
+def test_http_base_url_with_api_key_is_allowed_by_explicit_opt_in() -> None:
+    provider = _provider(
+        base_url="http://api.example/v1",
+        api_key="secret",
+        allow_insecure_http=True,
+    )
+    assert provider.allow_insecure_http is True
+    assert provider.base_url == "http://api.example/v1"
+
+
+def test_https_base_url_with_api_key_is_always_allowed() -> None:
+    provider = _provider(base_url="https://api.example/v1", api_key="secret")
+    assert provider.base_url == "https://api.example/v1"
+
+
+def test_http_base_url_without_api_key_is_allowed() -> None:
+    provider = ProviderConfig(
+        id="native",
+        name="Native",
+        base_url="http://native.test",
+        api_key="",
+        auth_mode="none",
+        auth_required=False,
+        default_model="m",
+    )
+    assert provider.base_url == "http://native.test"
+    assert provider.allow_insecure_http is False
+
+
+def test_disabled_http_provider_with_api_key_is_allowed() -> None:
+    provider = _provider(
+        base_url="http://api.example/v1",
+        api_key="secret",
+        enabled=False,
+    )
+    assert provider.enabled is False
+    assert provider.allow_insecure_http is False
+    assert provider.base_url == "http://api.example/v1"
+
+
+def test_auth_mode_none_http_provider_with_api_key_is_allowed() -> None:
+    provider = _provider(
+        base_url="http://api.example/v1",
+        api_key="secret",
+        auth_mode="none",
+    )
+    assert provider.auth_mode == "none"
+    assert provider.allow_insecure_http is False
+    assert provider.base_url == "http://api.example/v1"
+
+
+@pytest.mark.parametrize("auth_mode", ["bearer", "x-api-key", "api-key"])
+def test_enabled_http_provider_with_auth_and_key_requires_opt_in(auth_mode: str) -> None:
+    with pytest.raises(ValidationError, match="allow_insecure_http"):
+        _provider(
+            base_url="http://api.example/v1",
+            api_key="secret",
+            auth_mode=auth_mode,
+        )
+
+
+def test_auth_store_overlay_http_base_url_requires_opt_in(tmp_path: Path) -> None:
+    store_path = tmp_path / "tokens.json"
+    TokenStore(store_path).upsert(
+        "yandex",
+        {
+            "api_key": "test-yandex-key",
+            "folder_id": "folder-1",
+            "base_url": "http://store.example/v1",
+        },
+    )
+    provider: dict[str, Any] = {
+        "id": "yandex",
+        "name": "Yandex",
+        "auth_mode": "api-key",
+        "auth_required": True,
+        "auto_enable": True,
+        "model_template": "gpt://{folder}/{model}",
+        "rewrite_response_model": True,
+        "discover_models": False,
+        "models": ["yandexgpt-5.1"],
+        "default_model": "yandexgpt-5.1",
+    }
+    config_path = tmp_path / "providers.json"
+    config_path.write_text(
+        json.dumps({"version": 1, "providers": [provider]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigurationError, match="allow_insecure_http"):
+        load_proxy_config(config_path, env={}, auth_store=store_path)
+
+    provider["allow_insecure_http"] = True
+    config_path.write_text(
+        json.dumps({"version": 1, "providers": [provider]}),
+        encoding="utf-8",
+    )
+    config = load_proxy_config(config_path, env={}, auth_store=store_path)
+    yandex = config.provider_map["yandex"]
+    assert yandex.base_url == "http://store.example/v1"
+    assert yandex.enabled is True
+    assert yandex.allow_insecure_http is True
+
+
+# --- Shared helper ------------------------------------------------------------
+
+
+def test_helper_loopback_with_secret_warns_and_non_loopback_raises() -> None:
+    warning = check_http_key_safety(LOOPBACK, has_secret=True)
+    assert warning is not None
+    assert "warning:" in warning
+    assert KEY not in warning
+
+    assert check_http_key_safety(LOOPBACK, has_secret=False) is None
+    assert check_http_key_safety("https://remote.test", has_secret=True) is None
+
+    with pytest.raises(InsecureHTTPError, match="allow-insecure-http"):
+        check_http_key_safety(REMOTE, has_secret=True)
+
+    override = check_http_key_safety(
+        REMOTE,
+        has_secret=True,
+        allow_insecure_http=True,
+    )
+    assert override is not None
+    assert "--allow-insecure-http" in override
+
+
+# --- freeproxy-status ---------------------------------------------------------
+
+
+def _status_handler(seen: list[str]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        if request.url.path == "/admin/providers":
+            assert request.headers["x-admin-key"] == ADMIN
+            return httpx.Response(200, json={"providers": []})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    return handler
+
+
+def _status_client(handler) -> httpx.Client:
+    return httpx.Client(
+        transport=httpx.MockTransport(handler),
+        timeout=1.0,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def test_status_loopback_http_warns_and_sends_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_env(
+        tmp_path,
+        {
+            "FP_API_KEYS": KEY,
+            "FP_ADMIN_API_KEY": ADMIN,
+            "FP_HOST": "127.0.0.1",
+            "FP_PORT": "18080",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    seen: list[str] = []
+    monkeypatch.setattr(status, "_new_client", lambda: _status_client(_status_handler(seen)))
+
+    assert status.main(["--json"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["gateway"]["up"] is True
+    assert "/admin/providers" in seen
+    assert "warning:" in captured.err
+    assert "plaintext HTTP" in captured.err
+    assert KEY not in captured.out + captured.err
+    assert ADMIN not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_status_non_loopback_http_without_flag_sends_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    as_json: bool,
+) -> None:
+    _write_env(
+        tmp_path,
+        {
+            "FP_API_KEYS": KEY,
+            "FP_ADMIN_API_KEY": ADMIN,
+            "FP_HOST": "127.0.0.1",
+            "FP_PORT": "18080",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+
+    def fail() -> httpx.Client:
+        raise AssertionError("unsafe target must not create an HTTP client")
+
+    monkeypatch.setattr(status, "_new_client", fail)
+    argv = ["--base-url", REMOTE] + (["--json"] if as_json else [])
+    with pytest.raises(SystemExit) as excinfo:
+        status.main(argv)
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert "allow-insecure-http" in payload["error"]
+        assert captured.err == ""
+    else:
+        assert "allow-insecure-http" in captured.err
+
+
+def test_status_non_loopback_http_with_flag_warns_and_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_env(
+        tmp_path,
+        {
+            "FP_API_KEYS": KEY,
+            "FP_ADMIN_API_KEY": ADMIN,
+            "FP_HOST": "127.0.0.1",
+            "FP_PORT": "18080",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    seen: list[str] = []
+    monkeypatch.setattr(status, "_new_client", lambda: _status_client(_status_handler(seen)))
+
+    assert status.main(["--base-url", REMOTE, "--allow-insecure-http", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["gateway"]["up"] is True
+    assert seen
+    assert "warning:" in captured.err
+
+
+def test_status_non_loopback_http_without_keys_is_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_env(
+        tmp_path,
+        {
+            "FP_ALLOW_ANONYMOUS": "true",
+            "FP_HOST": "127.0.0.1",
+            "FP_PORT": "18080",
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    monkeypatch.setattr(status, "_new_client", lambda: _status_client(handler))
+    assert status.main(["--base-url", REMOTE, "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["gateway"]["up"] is True
+    assert "warning:" not in captured.err
+
+
+# --- freeproxy-check ----------------------------------------------------------
+
+
+def _check_transport(seen: list[httpx.Request]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"providers": {}})
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "auto"}]})
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    return httpx.MockTransport(handler)
+
+
+def test_check_loopback_http_warns_and_sends_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    seen: list[httpx.Request] = []
+    code = check.main(
+        ["--base-url", "http://127.0.0.1:8080", "--api-key", KEY, "--no-chat"],
+        transport=_check_transport(seen),
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert seen
+    assert any(req.headers.get("authorization") == f"Bearer {KEY}" for req in seen)
+    assert "warning:" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_check_non_loopback_http_without_flag_sends_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    as_json: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("unsafe target must not send a request")
+
+    argv = ["--base-url", REMOTE, "--api-key", KEY, "--no-chat"]
+    if as_json:
+        argv.append("--json")
+    with pytest.raises(SystemExit) as excinfo:
+        check.main(argv, transport=httpx.MockTransport(handler))
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert "allow-insecure-http" in payload["error"]
+        assert captured.err == ""
+    else:
+        assert "allow-insecure-http" in captured.err
+    assert seen == []
+
+
+def test_check_non_loopback_http_with_flag_warns_and_sends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    seen: list[httpx.Request] = []
+    code = check.main(
+        [
+            "--base-url",
+            REMOTE,
+            "--api-key",
+            KEY,
+            "--no-chat",
+            "--allow-insecure-http",
+        ],
+        transport=_check_transport(seen),
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert any(req.headers.get("authorization") == f"Bearer {KEY}" for req in seen)
+    assert "warning:" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_check_non_loopback_http_without_key_is_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    seen: list[httpx.Request] = []
+    code = check.main(
+        ["--base-url", REMOTE, "--no-chat"],
+        transport=_check_transport(seen),
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert seen
+    assert all(req.headers.get("authorization") is None for req in seen)
+    assert "warning:" not in captured.err
+
+
+# --- freeproxy-verify ---------------------------------------------------------
+
+
+class _FakeAdminClient:
+    instances: list[_FakeAdminClient] = []
+
+    def __init__(self, base_url: str, admin_key: str, timeout: float) -> None:
+        self.base_url = base_url
+        self.admin_key = admin_key
+        self.timeout = timeout
+        self.__class__.instances.append(self)
+
+    async def aclose(self) -> None:
+        return None
+
+    async def list(self, provider: str | None = None) -> list[dict[str, Any]]:
+        return []
+
+
+@pytest.fixture
+def fake_admin(monkeypatch: pytest.MonkeyPatch) -> type[_FakeAdminClient]:
+    _FakeAdminClient.instances = []
+    monkeypatch.setattr(verify_cli, "AdminClient", _FakeAdminClient)
+    monkeypatch.setattr(verify_cli, "_dotenv_config", lambda: {})
+    return _FakeAdminClient
+
+
+def _run_verify(argv: list[str]) -> int:
+    with pytest.raises(SystemExit) as excinfo:
+        verify_cli.main(argv)
+    return int(excinfo.value.code)
+
+
+def test_verify_loopback_http_with_admin_key_warns_and_runs(
+    fake_admin: type[_FakeAdminClient],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = _run_verify(["--list", "--admin-key", ADMIN, "--base-url", "http://127.0.0.1:8080"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert fake_admin.instances
+    assert fake_admin.instances[0].admin_key == ADMIN
+    assert "warning:" in captured.err
+    assert ADMIN not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_verify_non_loopback_http_without_flag_sends_nothing(
+    fake_admin: type[_FakeAdminClient],
+    capsys: pytest.CaptureFixture[str],
+    as_json: bool,
+) -> None:
+    argv = ["--list", "--admin-key", ADMIN, "--base-url", REMOTE]
+    if as_json:
+        argv.append("--json")
+    with pytest.raises(SystemExit) as excinfo:
+        verify_cli.main(argv)
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert "allow-insecure-http" in payload["error"]
+        assert captured.err == ""
+    else:
+        assert "allow-insecure-http" in captured.err
+    assert fake_admin.instances == []
+
+
+def test_verify_non_loopback_http_with_flag_warns_and_runs(
+    fake_admin: type[_FakeAdminClient],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = _run_verify(
+        [
+            "--list",
+            "--admin-key",
+            ADMIN,
+            "--base-url",
+            REMOTE,
+            "--allow-insecure-http",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert fake_admin.instances
+    assert fake_admin.instances[0].base_url == REMOTE
+    assert "warning:" in captured.err
+    assert ADMIN not in captured.out + captured.err
+
+
+def test_verify_non_loopback_http_without_admin_key_is_allowed(
+    fake_admin: type[_FakeAdminClient],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = _run_verify(["--list", "--base-url", REMOTE])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert fake_admin.instances
+    assert "warning:" not in captured.err
+
+
+# --- freeproxy-setup ----------------------------------------------------------
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home_path = tmp_path / "home"
+    home_path.mkdir()
+    monkeypatch.setenv("HOME", str(home_path))
+    monkeypatch.setenv("USERPROFILE", str(home_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home_path / ".config"))
+    monkeypatch.setattr("freeproxy.setup.agents.codex.detect_codex_version", lambda **kwargs: None)
+    return home_path
+
+
+def test_setup_loopback_http_warns(
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert setup_cli.main(["--agent", "opencode", "--print", "--no-verify"]) == 0
+    captured = capsys.readouterr()
+    assert "warning:" in captured.err
+    assert "plaintext HTTP" in captured.err
+    assert not (home / ".config" / "opencode" / "opencode.jsonc").exists()
+
+
+@pytest.mark.parametrize("extra", [["--print"], []])
+def test_setup_non_loopback_http_without_flag_refuses(
+    tmp_path: Path,
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+    extra: list[str],
+) -> None:
+    target = tmp_path / "opencode.jsonc"
+    argv = [
+        "--agent",
+        "opencode",
+        "--path",
+        str(target),
+        "--base-url",
+        "http://remote.test:8080/v1",
+        "--no-verify",
+        *extra,
+    ]
+    with pytest.raises(SystemExit) as excinfo:
+        setup_cli.main(argv)
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "allow-insecure-http" in captured.err
+    assert "plaintext HTTP" in captured.err
+    assert captured.out == ""
+    assert not target.exists()
+
+
+def test_setup_non_loopback_http_with_flag_warns_and_prints(
+    tmp_path: Path,
+    home: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "opencode.jsonc"
+    assert (
+        setup_cli.main(
+            [
+                "--agent",
+                "opencode",
+                "--path",
+                str(target),
+                "--base-url",
+                "http://remote.test:8080/v1",
+                "--no-verify",
+                "--print",
+                "--allow-insecure-http",
+            ]
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert "http://remote.test:8080/v1" in captured.out
+    assert "warning:" in captured.err
+    assert not target.exists()

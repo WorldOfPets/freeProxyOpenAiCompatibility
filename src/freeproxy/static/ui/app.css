@@ -466,6 +466,36 @@ strong {
   color: var(--accent);
 }
 
+.nav__link--chat {
+  gap: 5px;
+  padding: 5px 10px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-ink) 16%, transparent);
+}
+
+.nav__link--chat:hover {
+  background: var(--accent-strong);
+  color: var(--accent-ink);
+}
+
+.nav__link--chat:active {
+  box-shadow: inset 0 1px 3px rgb(0 0 0 / 0.25);
+}
+
+.nav__link--chat[aria-current="page"] {
+  background: var(--accent-strong);
+  color: var(--accent-ink);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--accent-ink) 24%, transparent),
+    0 0 0 2px var(--accent-weak);
+}
+
+.nav__link--chat:focus-visible {
+  outline-color: var(--ink);
+}
+
 .topbar__side {
   display: flex;
   align-items: center;
@@ -2746,6 +2776,22 @@ progress.meter--bad::-moz-progress-bar {
   min-width: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.chat-turn__text strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.chat-turn__text em {
+  font-style: italic;
+}
+
+.chat-turn__text strong em,
+.chat-turn__text em strong {
+  color: var(--ink);
+  font-weight: 600;
+  font-style: italic;
 }
 
 .chat-turn__note {

@@ -24,6 +24,7 @@
   <link rel="preload" href="/ui/static/fonts/IBMPlexSans-Variable-latin.woff2"
         as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/ui/static/app.css">
+  <script src="/ui/static/chat-format.js" defer></script>
   <script src="/ui/static/app.js" defer></script>
 </head>
 <body data-page="{{ page|default('error') }}">
@@ -51,17 +52,21 @@
       </button>
 
       {% set nav_items = [
+        {"key": "playground", "href": "/ui/playground", "label": "Чат", "primary": true},
         {"key": "dashboard", "href": "/ui", "label": "Обзор"},
         {"key": "providers", "href": "/ui/providers", "label": "Провайдеры"},
         {"key": "models", "href": "/ui/models", "label": "Модели"},
         {"key": "auth", "href": "/ui/auth", "label": "Авторизация"},
         {"key": "logs", "href": "/ui/logs", "label": "Логи"},
-        {"key": "playground", "href": "/ui/playground", "label": "Playground"},
         {"key": "opencode", "href": "/ui/opencode", "label": "OpenCode"}
       ] %}
       <nav class="nav" id="main-nav" aria-label="Основная навигация">
         {% for item in nav_items %}
+        {% if item.primary %}
+        <a class="nav__link nav__link--chat" href="{{ item.href }}"{% if page == item.key %} aria-current="page"{% endif %}>{{ icon("chat", 16) }}<span>{{ item.label }}</span></a>
+        {% else %}
         <a class="nav__link" href="{{ item.href }}"{% if page == item.key %} aria-current="page"{% endif %}>{{ item.label }}</a>
+        {% endif %}
         {% endfor %}
       </nav>
 

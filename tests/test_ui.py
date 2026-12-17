@@ -144,11 +144,15 @@ async def test_login_page_hints_how_to_open_localhost_without_admin_key() -> Non
         assert 'action="/ui/login"' in page.text
         assert "Ключ администратора" in page.text
         assert "FP_ADMIN_API_KEY" in page.text
-        assert "uv run freeproxy-up --local-ui" in page.text
+        assert "По умолчанию установка создаёт admin key" not in page.text
+        assert "uv run freeproxy-up" in page.text
+        assert "--keyless-ui" in page.text
+        assert "--local-ui" not in page.text
         assert "127.0.0.1" in page.text
         assert "окружении процесса" in page.text
         assert "reverse proxy" in page.text
         assert "перезапустите gateway" in page.text
+        assert "с бэкапом" in page.text
         # A hint only: no loopback bypass button, form or query flag.
         assert "local=1" not in page.text
         assert 'name="local"' not in page.text
@@ -163,7 +167,9 @@ async def test_loopback_ui_has_no_login_hint_or_bypass() -> None:
         page = await client.get("/ui")
 
         assert page.status_code == 200
-        assert "uv run freeproxy-up --local-ui" not in page.text
+        assert "uv run freeproxy-up" not in page.text
+        assert "--keyless-ui" not in page.text
+        assert "--local-ui" not in page.text
         assert "local=1" not in page.text
         assert 'name="local"' not in page.text
 
@@ -397,6 +403,12 @@ async def test_static_asset_and_traversal() -> None:
         media_type = theme.headers["content-type"].split(";", 1)[0].strip().lower()
         assert media_type in {"text/javascript", "application/javascript"}
         assert "fp-ui-theme" in theme.text
+
+        chat_format = await client.get("/ui/static/chat-format.js")
+        assert chat_format.status_code == 200
+        media_type = chat_format.headers["content-type"].split(";", 1)[0].strip().lower()
+        assert media_type in {"text/javascript", "application/javascript"}
+        assert "FreeProxyChatFormat" in chat_format.text
 
         assert (await client.get("/ui/static/missing.js")).status_code == 404
         assert (await client.get("/ui/static/../app.css")).status_code == 404
@@ -973,8 +985,12 @@ def test_packaged_templates_and_static_assets() -> None:
     assert static.is_file()
     assert theme_init.is_file()
     text = template.read_text(encoding="utf-8")
+    chat_format = package / "static" / "ui" / "chat-format.js"
+    assert chat_format.is_file()
+    assert "FreeProxyChatFormat" in chat_format.read_text(encoding="utf-8")
     assert "csrf-token" in text
     assert "/ui/static/app.js" in text
+    assert "/ui/static/chat-format.js" in text
     assert "/ui/static/theme-init.js" in text
     assert "fp-ui-theme" in theme_init.read_text(encoding="utf-8")
 
@@ -1244,6 +1260,35 @@ def test_theme_bootstrap_precedes_stylesheet_and_css_supports_explicit_themes() 
     assert ':root[data-theme="dark"]' in css
     assert "@media (prefers-color-scheme: dark)" in css
     assert ':root[data-theme="system"]' in css
+
+
+@pytest.mark.asyncio
+async def test_chat_nav_is_first_and_playground_page_is_renamed() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (
+        _app,
+        client,
+    ):
+        dashboard = await client.get("/ui")
+        assert dashboard.status_code == 200
+        nav_start = dashboard.text.index('<nav class="nav" id="main-nav"')
+        nav = dashboard.text[nav_start : dashboard.text.index("</nav>", nav_start)]
+        assert 'class="nav__link nav__link--chat" href="/ui/playground"' in nav
+        assert "<span>Чат</span>" in nav
+        assert nav.index('href="/ui/playground"') < nav.index('href="/ui"')
+        assert nav.index('href="/ui/playground"') < nav.index('href="/ui/providers"')
+
+        chat = await client.get("/ui/playground")
+        assert chat.status_code == 200
+        assert "<title>Чат — FreeProxyAPI</title>" in chat.text
+        assert "<h1>Чат</h1>" in chat.text
+        assert "Тестовый чат" not in chat.text
+        assert (
+            'class="nav__link nav__link--chat" href="/ui/playground" aria-current="page"'
+            in chat.text
+        )
 
 
 @pytest.mark.asyncio

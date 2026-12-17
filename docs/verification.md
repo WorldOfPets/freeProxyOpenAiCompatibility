@@ -37,7 +37,7 @@ POST /v1/chat/completions
   ├─ native JSON: error.verification_reason / verification_action
   ├─ detector: captcha | waf | auth | waf_ip
   ├─ parkable: breaker НЕ открывается, metrics.record_error НЕ вызывается
-  ├─ non-parkable + next target: реальный статус→breaker/metrics→alias fallback
+  ├─ non-parkable (включая provider_not_configured) + next target: статус→breaker/metrics→fallback
   ├─ broker (single-flight на провайдера): async→503 сразу;
   │  hybrid→provider slot и global semaphore освобождены, wait(hold), проверка disconnect
   ├─ freeproxy-verify --session ver_...: prepare→подтверждение→Chrome + ручной вход + TokenStore→complete
@@ -52,7 +52,11 @@ POST /v1/chat/completions
   статусом. `expired` терминальна до TTL; после TTL broker может создать новую.
 - **Проверка/попытки.** Для `captcha`/`waf` объективной проверки нет: истина в следующем upstream-запросе; только `reason=auth` проверяет наличие/срок токена в auth store (без сети). `FP_VERIFICATION_MAX_ATTEMPTS` исчерпан→сессия `failed`, новые запросы `503` до TTL.
 - **Fallback после таймаута.** `FP_VERIFICATION_FALLBACK_ON_TIMEOUT=true`: alias fallback после hold-timeout; сессия `pending`, клиент получает другого провайдера. Следующий target заново берёт global semaphore (после conversation lease Sticky chat); provider slot предыдущего уже освобождён.
-- **Non-parkable** (`waf_ip`/`env_config`/`wait`/`none`) сессию не создают. На следующем target реальный
+- **Non-parkable** (`provider_not_configured`/`waf_ip`/`env_config`/`wait`/`none`) сессию не создают и не удерживают запрос на
+  `FP_VERIFICATION_HOLD_SECONDS`. `provider_not_configured` (нет токена/кредов, даже если native помечает `auth`/`browser_login`) сразу
+  уходит в fallback или на последнем target даёт `503 verification_required` без `verification.id` (`status=failed`), без 90-секундного
+  ожидания и HITL-сессии. `browser_unavailable` (Qwen не смог запустить Playwright/Chromium) — тоже не verification-сигнал: `503
+  browser_unavailable` с подсказкой `uv run playwright install chromium`, запрос не паркуется. На следующем target реальный
   статус→`runtime.record_failure`/`metrics.record_error` (`429`: cooldown по `Retry-After`), в `failures`/`retry_afters`, далее alias. Так
   же после `complete`: non-parkable→следующий target; на последнем: `503 verification_required` без `verification.id`. Причина может быть не
   видна клиенту.
@@ -115,27 +119,31 @@ Content-Type: application/json
 |`waf_challenge`|`waf_ip`|ждать/сменить сеть; браузер не поможет|
 |`auth_required`|`auth`|войти заново (или обновить `GIGA_*`)|
 
-Для `waf_ip` и GigaChat `env_config` `verification.command` = `null`, `id` может быть `null` (сессия не создаётся). Пути профилей в клиентский ответ **не попадают**.
+Для `waf_ip`, `provider_not_configured` и GigaChat `env_config` `verification.command` = `null`, `id` может быть `null` (сессия не создаётся). Пути профилей в клиентский ответ **не попадают**.
 
 ## Матрица провайдеров
 |Провайдер|Сигнал|Reason/action|Что делает человек|
 |---|---|---|---|
 |GLM|native captcha (`captcha_failed`)|`captcha`/`none`|автобход не поддерживается (`captcha_verify_param` не выдаётся), сессии нет; нужен DeepSeek/Qwen/другой|
-|GLM|нет токена (`provider_not_configured`)|`auth`/`none`|login не делает native GLM chat-capable; сессии нет, нужен другой|
+|GLM|нет токена (`provider_not_configured`)|`auth`/`none`|non-parkable: без 90 c и HITL-сессии; login не делает native GLM chat-capable, нужен DeepSeek/Qwen/другой|
 |GLM|`upstream_auth_error`|`auth`/`none`|login не помогает; сессии нет, нужен другой|
 |GLM|WAF/Cloudflare (`upstream_waf_blocked`, `Just a moment`)|`waf`/`none`|сессии нет; нужен DeepSeek/Qwen/другой|
 |GLM|405/«blocked as it may cause potential»|`waf_ip`/`wait`|ждать/сменить IP; браузер не помогает|
+|Qwen|нет токена (`provider_not_configured`)|`auth`/`browser_login`|non-parkable: сессии нет, сразу fallback или `503`; выполните `login qwen`|
+|Qwen|`browser_unavailable`|—|не verification-сигнал: `503 browser_unavailable` с `uv run playwright install chromium`, сессии нет|
 |Qwen|`_____tmd_____`/`punish`/WAF|`waf`/`browser_captcha`|проверка в профиле Qwen|
 |Qwen|401/403/`Token has expired`|`auth`/`browser_login`|войти заново|
-|DeepSeek|401/403/нет токена|`auth`/`browser_login`|войти заново; PoW-ошибки не captcha|
-|Arena|403/Cloudflare/reCAPTCHA|`waf`/`browser_captcha`|Cloudflare/reCAPTCHA в видимом Chrome|
-|Arena|401/нет cookies|`auth`/`browser_login`|войти заново|
+|DeepSeek|нет токена (`provider_not_configured`)|`auth`/`browser_login`|non-parkable: сессии нет, сразу fallback или `503`; выполните `login deepseek`|
+|DeepSeek|401/403/истёкшая сессия|`auth`/`browser_login`|войти заново; PoW-ошибки не captcha|
+|Arena|нет cookies (`provider_not_configured`)|`auth`/`browser_login`|non-parkable: сессии нет, сразу fallback или `503`; выполните `login arena`|
+|Arena|401/403/Cloudflare/reCAPTCHA|`waf`/`browser_captcha`|Cloudflare/reCAPTCHA в видимом Chrome; истёкшую сессию обновляет `login arena`|
 |GigaChat|401/403/нет `GIGA_*`|`auth`/`env_config`|обновить `GIGA_*` + перезапуск шлюза; **сессии нет**|
 
 С настроенным GLM-токеном native GLM отвечает `503 captcha_failed` с `verification_action=none`, шлюз: `503 captcha_required`. Без токена
-native: `provider_not_configured` (`auth`/`none`); в `mode=off` шлюз: обычный `provider_unavailable`/fallback. HITL-сессии для GLM не
-создаются (ни captcha/auth/WAF): login/профиль не делают провайдера chat-capable. У других провайдеров сессии: для parkable-сигналов
-(WAF/401); на следующем target non-parkable (`none`/`env_config`/`wait`/`waf_ip`) уходит в fallback, ошибка может быть не видна.
+native: `provider_not_configured` (`auth`/`none`, non-parkable: без 90 c и HITL-сессии); в `mode=off` шлюз: обычный
+`provider_unavailable`/fallback. HITL-сессии для GLM не создаются (ни captcha/auth/WAF): login/профиль не делают провайдера chat-capable.
+У других провайдеров сессии: для parkable-сигналов (WAF/401); на следующем target non-parkable
+(`provider_not_configured`/`none`/`env_config`/`wait`/`waf_ip`) уходит в fallback, ошибка может быть не видна.
 `create_glm_app(...)` без `transport` создаёт fail-closed HTTP-транспорт: `/health`→`503` с `chat_available=false`. `GlmHttpTransport` без
 `captcha_param` тоже неготов. Embedders могут передать свой `transport`/`GlmHttpTransport` с явным `captcha_param`; шлюз его никогда не
 задаёт.
@@ -203,7 +211,9 @@ native: `provider_not_configured` (`auth`/`none`); в `mode=off` шлюз: об�
 - **Профиль занят.** `prepare` ждёт до 10 с освобождения `_request_lock`, затем `_start_lock`. Второй Chrome не открывается (`_ensure_started`/`open_completion` перепроверяют паузу). Долгий стрим/медленный запуск: повторите `prepare` позже.
 - **Mid-stream и таймауты.** Проверка только до первого байта ответа; после начала SSE challenge даёт terminal error event без fallback. `hybrid` держит до `FP_VERIFICATION_HOLD_SECONDS`; более короткий таймаут клиента оборвёт запрос: увеличьте таймаут или `async`.
 - **Один процесс и перезапуск.** Сессии/single-flight в памяти; несколько uvicorn-воркеров увидят разные сессии и могут открыть два профиля. Незавершённые сессии теряются при перезапуске; клиент повторит запрос и получит новую.
-- **Reverse proxy.** Задайте `FP_ADMIN_API_KEY` (`FP_LOCAL_UI` на прокси небезопасен) и не режьте `X-FreeProxy-Verification*`.
+- **Reverse proxy.** Задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` (`FP_LOCAL_UI` на прокси небезопасен: `freeproxy-up` включает keyless
+  loopback UI только для свежего/пустого `.env` на безопасном loopback, а существующий реальный admin key сохраняет — на общем/проксируемом
+  хосте оставьте ключ и запускайте `uv run freeproxy` напрямую; `--keyless-ui` там требует `--force`) и не режьте `X-FreeProxy-Verification*`.
 - **GigaChat.** Ошибки `GIGA_*` не создают сессию; после правки `.env` нужен перезапуск шлюза.
 
 ## Ручная проверка

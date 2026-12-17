@@ -602,6 +602,7 @@ async def test_giga_egress_proxy_requires_https_base_url() -> None:
         make_settings(
             giga_auth_key="auth-key",
             giga_base_url="http://api.giga.test/v1",
+            giga_allow_insecure_http=True,
         ),
         _giga_config(),
         egress_pool=pool,

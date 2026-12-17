@@ -19,6 +19,44 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   deprecated httpx `verify=<str>` path. A missing, unreadable or unloadable CA
   bundle stays fail-closed with `verify=True`, and `scripts/check_upstreams.py`
   reports `native giga` as `FAIL` for an unloadable PEM (#154).
+- Shipped aliases now start with DeepSeek (`auto`/`fast`/`coding`) and put Qwen
+  before GLM in `reasoning`; OpenCode model labels, examples and docs follow
+  the new order (issue #212).
+- `freeproxy-auth login all` now authorizes only DeepSeek, Qwen and GLM (also
+  with `--headless`); Arena and Yandex require explicit `login arena` /
+  `login yandex`, and first-login hints suggest `login deepseek` (#212).
+- `docs/getting-started.md` is rewritten around a five-minute first run
+  (`uv sync`, one provider login, `freeproxy-up`, check, agent setup) with
+  manual Windows/Linux steps moved to an appendix (#212).
+- CI now runs the test suite on macOS in a separate `test-macos` job; portable
+  archives are still built only for Windows and Linux (#212).
+- `freeproxy-up` keeps fresh and empty-admin loopback installs keyless by
+  default (clearing a just-generated `FP_ADMIN_API_KEY`, setting
+  `FP_LOCAL_UI=1`, and opening `http://127.0.0.1:8080/ui` after a successful
+  start). An existing real `FP_ADMIN_API_KEY` is preserved unless the explicit
+  `--keyless-ui` flag is passed, which clears it with a backup, sets
+  `FP_LOCAL_UI=1`, and still enforces the loopback/process-environment safety
+  refusals and `--force` rules; `--force-env` with an existing real admin key
+  rotates it to a new generated key and keeps admin protection (keyless UI is
+  not enabled), so clearing still requires `--keyless-ui`. The former
+  `--local-ui` flag is no longer accepted. On a non-loopback/trusted-proxy host
+  the default run warns and leaves admin settings unchanged instead of enabling
+  keyless UI, a non-empty process-environment `FP_ADMIN_API_KEY` keeps the
+  gateway protected without changing `.env` admin settings, and an explicitly
+  false process `FP_LOCAL_UI` prevents enabling keyless UI (#212).
+- `freeproxy-auth` now accepts `--browser playwright` (and
+  `FP_AUTH_BROWSER_CHANNEL=playwright`, with `bundled` as an env alias) to
+  launch the bundled Chromium through Playwright and skip the system Google
+  Chrome (`uv run playwright install chromium` is required); `--browser
+  chromium` still only prefers a system Chromium. The automation browser may
+  not pass Qwen Access Verification or captcha, so use this mode deliberately
+  (#212).
+- UI navigation now puts the **«Чат»** item (formerly Playground) first as an
+  accented icon button; the `/ui/playground` URL and internal names are
+  unchanged. Assistant replies in the chat render safe basic markdown (`**`/
+  `__` bold and `*`/`_` italic, including nested/`***` combinations) without
+  interpreting HTML or links; user text is not formatted, and copy/history keep
+  the original text (#212).
 - CI now also type-checks the Windows code paths with `mypy --platform win32`
   against a dedicated `mypy-baseline-win32.txt`, and the Linux baseline no
   longer records the Windows-only `ctypes.WinDLL`/`get_last_error` errors after
@@ -26,6 +64,47 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Fixed
 
+- `provider_not_configured` (missing or unreadable token/credentials) is now
+  non-parkable: the request does not wait `FP_VERIFICATION_HOLD_SECONDS` (90 s)
+  or open a HITL session, but immediately falls back to the next alias target
+  or returns `503` without a session (#212).
+- Qwen browser/Playwright startup failures now return `503
+  browser_unavailable` with the `uv run playwright install chromium` hint
+  instead of a raw exception, without leaking exception text or profile paths
+  and without parking the request (#212).
+- `freeproxy-auth login qwen` now reports a clear occupied-profile error with
+  the holding PID and a `freeproxy-down`/`login`/`freeproxy-up` hint instead of
+  a raw `ProcessSingleton`/`SingletonLock: File exists` failure, and stale lock
+  files left by a dead process are cleaned automatically (#212).
+- `freeproxy-up` no longer reports `FreeProxyAPI ready` without an authorized
+  provider: it prints `FreeProxyAPI started, but no provider is authorized
+  yet`, `next: uv run freeproxy-auth login deepseek` and the `FP_API_KEYS in
+  .env` reminder (#212).
+- Second review of the first-run UX fixes: `freeproxy-down` verifies `ps comm`
+  before signalling a macOS fallback PID and refuses foreign processes,
+  `browser_lock` distinguishes Chrome from the gateway profile, `auth.capture`
+  falls back when the configured browser is not executable, browser channel
+  validation covers `--browser playwright` values, Windows symlink checks
+  skip unsupported probes, the browser probe uses a sanitized environment,
+  chat markdown formatting is recursion-limited, and login/doctor hints
+  recommend DeepSeek instead of GLM. Follow-up: `freeproxy-down` checks the
+  real macOS executable via `ps -o comm=` (`python*`/`freeproxy`) so
+  `tail`/`git`/`cat` arguments mentioning `freeproxy` are not killed;
+  `browser_lock` classifies Chrome/Chromium versus gateway owners and cleans
+  stale dead/huge-PID/zombie/reused-PID locks with a TOCTOU PID re-check
+  (malformed locks are ignored without deletion);
+  `auth.capture` ignores missing/non-executable directory overrides and falls
+  back; `FP_AUTH_BROWSER_CHANNEL` is validated at runtime
+  (`chrome`/`chromium`/`playwright`/`bundled`, otherwise a value error) and
+  doctor warns about unknown channels and invalid `FP_AUTH_CHROME_PATH`
+  overrides (`ignored, runtime falls back...`); the browser probe uses an
+  allowlisted environment without inherited `FP_*`/`GIGA_*`/proxy secrets and
+  kills its process tree on timeout or `KeyboardInterrupt` (#212, #235).
+- `freeproxy-down` process and port-owner lookup now also works on macOS
+  through `ps`/`lsof` fallbacks; `freeproxy-doctor` performs a real short
+  browser startup probe instead of only checking browser paths/cache, and the
+  missing `config/providers.json` error suggests running from the project root
+  (#212).
 - `/v1/responses` streaming now flushes a final `data:` frame that arrives
   without a trailing newline, preserves the upstream message/code of a final
   unterminated error frame, stops at the first error in a multi-frame chunk,
@@ -94,6 +173,10 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Security
 
+- Plaintext HTTP key transport is refused unless explicitly allowed:
+  `--allow-insecure-http` in CLIs, `allow_insecure_http: true` in provider
+  configs, and `GIGA_ALLOW_INSECURE_HTTP=true` for GigaChat `http://` URLs;
+  loopback HTTP warns without printing keys (#222).
 - `freeproxy-auth export` now validates Qwen account IDs from the untrusted
   `FreeQwenApi/session/tokens.json`, regenerates unsafe IDs while preserving
   their records, drops non-object records with a `tokens.json.bak-*` backup, and

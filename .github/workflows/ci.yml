@@ -74,6 +74,25 @@ jobs:
           $archive = Get-ChildItem dist/portable/*-windows-x64-core.zip | Select-Object -First 1
           uv run python packaging/smoke_portable.py $archive.FullName
 
+  test-macos:
+    name: Test (macOS)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Tests
+        run: uv run pytest -q
+
   typecheck:
     name: Type check
     runs-on: ubuntu-latest

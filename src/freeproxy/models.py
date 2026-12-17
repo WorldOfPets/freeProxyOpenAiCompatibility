@@ -39,6 +39,7 @@ from .config import (
     load_proxy_config,
     validation_errors,
 )
+from .http_safety import InsecureHTTPError, check_http_key_safety
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -159,6 +160,7 @@ def collect(
     include_network: bool = True,
     cwd: Path | None = None,
     provider: str | None = None,
+    allow_insecure_http: bool = False,
 ) -> dict[str, Any]:
     """Build the report payload. Raises :class:`ModelsError` on bad config."""
     root = (cwd if cwd is not None else Path.cwd()).resolve()
@@ -197,6 +199,13 @@ def collect(
     if include_network:
         base_url = _gateway_base(settings.host, settings.port)
         api_key = settings.api_key_list[0] if settings.api_key_list else ""
+        warning = check_http_key_safety(
+            base_url,
+            has_secret=bool(api_key.strip()),
+            allow_insecure_http=allow_insecure_http,
+        )
+        if warning:
+            print(warning, file=sys.stderr)
         advertised, note = _fetch_advertised(base_url, api_key)
         if note is None:
             source = "gateway"
@@ -273,6 +282,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="local configuration only; do not call /v1/models",
     )
     parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="allow sending the API key over plaintext HTTP to a non-loopback host",
+    )
+    parser.add_argument(
         "--provider",
         metavar="ID",
         help="show one provider by id or route prefix",
@@ -293,8 +307,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--provider and --aliases are mutually exclusive")
 
     try:
-        data = collect(include_network=not args.no_network, provider=args.provider)
-    except UsageError as exc:
+        data = collect(
+            include_network=not args.no_network,
+            provider=args.provider,
+            allow_insecure_http=args.allow_insecure_http,
+        )
+    except (UsageError, InsecureHTTPError) as exc:
         if args.json:
             return emit_json_error(str(exc), code=2)
         print(f"freeproxy-models: {exc}", file=sys.stderr)

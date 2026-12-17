@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 
 from ..cli_io import make_output_robust
+from ..http_safety import InsecureHTTPError, check_http_key_safety
 from ..opencode import normalise_base_url
 from .agents import AGENTS, AGENTS_BY_NAME, AgentSpec
 from .agents.base import ApplyResult, SetupContext
@@ -100,6 +101,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip gateway verification.",
     )
     parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help=(
+            "allow configuring an agent to send the API key over plaintext HTTP "
+            "to a non-loopback host"
+        ),
+    )
+    parser.add_argument(
         "--list",
         action="store_true",
         help="List supported agents and their support level.",
@@ -186,6 +195,20 @@ def main(
             parser.error(f"--path is not supported for the '{selected[0].name}' agent")
 
     base_url = args.base_url
+    warning: str | None = None
+    try:
+        # The generated agent config makes the agent send its key later, so an
+        # HTTP base URL is gated even when verification is skipped or the env
+        # var is not set in this process yet.
+        warning = check_http_key_safety(
+            base_url,
+            has_secret=True,
+            allow_insecure_http=args.allow_insecure_http,
+        )
+    except InsecureHTTPError as exc:
+        parser.error(str(exc))
+    if warning:
+        print(warning, file=sys.stderr)
     ctx = SetupContext(
         base_url=base_url,
         api_key_env=args.api_key_env,
