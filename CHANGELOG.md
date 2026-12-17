@@ -30,12 +30,14 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   manual Windows/Linux steps moved to an appendix (#212).
 - CI now runs the test suite on macOS in a separate `test-macos` job; portable
   archives are still built only for Windows and Linux (#212).
-- `freeproxy-up` now prepares a keyless loopback UI by default: it clears
-  `FP_ADMIN_API_KEY` in `.env` (with a backup for an existing file), writes
-  `FP_LOCAL_UI=1` and opens `http://127.0.0.1:8080/ui` in the browser after a
-  successful start; the formerly explicit opt-in flag was removed. The
-  loopback/process-environment safety refusals still apply, and shared or
-  proxied hosts must keep an admin key (#212).
+- `freeproxy-up` keeps fresh and empty-admin loopback installs keyless by
+  default (clearing a just-generated `FP_ADMIN_API_KEY`, setting
+  `FP_LOCAL_UI=1`, and opening `http://127.0.0.1:8080/ui` after a successful
+  start). An existing real `FP_ADMIN_API_KEY` is preserved unless the explicit
+  `--keyless-ui` flag is passed, which clears it with a backup, sets
+  `FP_LOCAL_UI=1`, and still enforces the loopback/process-environment safety
+  refusals and `--force` rules; the former `--local-ui` flag is no longer
+  accepted (#212).
 - `freeproxy-auth` now accepts `--browser playwright` (and
   `FP_AUTH_BROWSER_CHANNEL=playwright`, with `bundled` as an env alias) to
   launch the bundled Chromium through Playwright and skip the system Google
@@ -49,6 +51,10 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   `__` bold and `*`/`_` italic, including nested/`***` combinations) without
   interpreting HTML or links; user text is not formatted, and copy/history keep
   the original text (#212).
+- CI now also type-checks the Windows code paths with `mypy --platform win32`
+  against a dedicated `mypy-baseline-win32.txt`, and the Linux baseline no
+  longer records the Windows-only `ctypes.WinDLL`/`get_last_error` errors after
+  those lookups became platform-neutral (#231).
 
 ### Fixed
 
@@ -68,6 +74,14 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   provider: it prints `FreeProxyAPI started, but no provider is authorized
   yet`, `next: uv run freeproxy-auth login deepseek` and the `FP_API_KEYS in
   .env` reminder (#212).
+- Second review of the first-run UX fixes: `freeproxy-down` verifies `ps comm`
+  before signalling a macOS fallback PID and refuses foreign processes,
+  `browser_lock` distinguishes Chrome from the gateway profile, `auth.capture`
+  falls back when the configured browser is not executable, browser channel
+  validation covers `--browser playwright` values, Windows symlink checks
+  skip unsupported probes, the browser probe uses a sanitized environment,
+  chat markdown formatting is recursion-limited, and login/doctor hints
+  recommend DeepSeek instead of GLM (#212, #235).
 - `freeproxy-down` process and port-owner lookup now also works on macOS
   through `ps`/`lsof` fallbacks; `freeproxy-doctor` performs a real short
   browser startup probe instead of only checking browser paths/cache, and the

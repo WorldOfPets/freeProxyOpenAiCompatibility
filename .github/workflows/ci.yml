@@ -115,3 +115,14 @@ jobs:
             exit "$status"
           fi
           uv run mypy-baseline filter --baseline-path mypy-baseline.txt < /tmp/mypy.out
+
+      - name: Type check (win32)
+        run: |
+          status=0
+          uv run mypy src/freeproxy --platform win32 --no-color-output > /tmp/mypy-win32.out || status=$?
+          if [ "$status" -gt 1 ]; then
+            cat /tmp/mypy-win32.out
+            echo "::error::mypy (win32) failed to run (exit $status)"
+            exit "$status"
+          fi
+          uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt < /tmp/mypy-win32.out
