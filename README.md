@@ -25,7 +25,7 @@
 
 ## Быстрый старт
 
-Linux, демо без входа, браузера и ключей (5 запросов в сутки; Windows и подробности - [docs/getting-started.md](docs/getting-started.md)):
+Linux, DeepSeek (нужны Chrome/Chromium и аккаунт DeepSeek; Windows и подробности - [docs/getting-started.md](docs/getting-started.md)):
 
 Установить `uv`:
 
@@ -57,27 +57,43 @@ cd freeProxyOpenAiCompatibility-master
 uv sync
 ```
 
-Запустить демо (терминал оставить открытым, остановить - `Ctrl+C`):
+Установить Chromium (если нет Google Chrome):
 
 ```bash
-uv run freeproxy-demo
+uv run playwright install chromium
 ```
 
-Демо слушает только `127.0.0.1` и даёт 5 анонимных запросов в сутки; запросы уходят в публичный Pollinations, не отправляйте
-секреты и личные данные. Ожидается `Starting FreeProxyAPI in demo mode (loopback only):`.
-
-Проверить шлюз и чат во втором терминале:
+Войти в DeepSeek (откроется Chrome: войдите, отправьте тестовое сообщение и нажмите Enter в терминале):
 
 ```bash
-cd freeProxyOpenAiCompatibility-master
-FP_ALLOW_ANONYMOUS=true uv run freeproxy-check --model pollinations/openai-fast
+uv run freeproxy-auth login deepseek
+```
+
+Создать `.env`, запустить шлюз и открыть UI в браузере:
+
+```bash
+uv run freeproxy-up
+```
+
+Ожидается `Gateway is up at http://127.0.0.1:8080.`. На свежем loopback `.env` откроется «Чат» (`http://127.0.0.1:8080/ui`) без
+admin-ключа; существующий реальный `FP_ADMIN_API_KEY` сохраняется, подробности - [docs/ui.md](docs/ui.md). Остановить шлюз -
+`uv run freeproxy-down`, посмотреть логи - `uv run freeproxy-logs`.
+
+Проверить шлюз и чат:
+
+```bash
+uv run freeproxy-check --model deepseek/deepseek-chat
 ```
 
 Ожидается `Result: gateway answered all checked endpoints.`
 
-Настоящая нейронка (DeepSeek с Chrome и ручным входом), OpenCode и Windows - [docs/getting-started.md](docs/getting-started.md); ручная
-установка - [docs/installation.md](docs/installation.md). Локальный UI (`/ui`) без admin-ключа: `uv run freeproxy-up` на свежем loopback
-`.env` поднимает его и открывает браузер; подробности - [docs/ui.md](docs/ui.md).
+Запустить OpenCode (если установлен):
+
+```bash
+uv run freeproxy-opencode --model freeproxy/deepseek-chat
+```
+
+Windows - [docs/getting-started.md](docs/getting-started.md); ручная установка - [docs/installation.md](docs/installation.md).
 
 ## Установка
 

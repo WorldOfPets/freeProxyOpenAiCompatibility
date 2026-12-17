@@ -1,14 +1,15 @@
 # Быстрый старт: первый запуск за пару минут
 
-FreeProxyAPI - локальная программа (шлюз) на вашем компьютере: даёт один API, совместимый с OpenAI. Сначала попробуйте без входа,
-браузера и ключей: демо-режим даёт 5 запросов в сутки. Настоящая нейронка (DeepSeek) подключается ниже отдельно.
+FreeProxyAPI - локальная программа (шлюз) на вашем компьютере: даёт один API, совместимый с OpenAI. Эта страница за 4 шага
+доведёт вас до первого чата с настоящей нейросетью DeepSeek. Понадобятся Chrome или Chromium и аккаунт DeepSeek.
 
-> Секреты не публикуйте: `.env` и `secrets/` остаются на вашем компьютере. Демо-запросы уходят в публичный Pollinations, не
-> отправляйте туда пароли, ключи и личные данные. Подробная ручная установка и глоссарий - [installation.md](installation.md#глоссарий).
+> Секреты не публикуйте: `.env` и `secrets/` остаются на вашем компьютере. Подробная ручная установка и глоссарий -
+> [installation.md](installation.md#глоссарий).
 
 ## Linux
 
-Нужны только терминал и интернет: права администратора, Chrome и аккаунты не требуются. Команды выполняйте в терминале (`Ctrl+Alt+T`).
+Нужны терминал, интернет и Chrome/Chromium. Команды выполняйте в терминале (`Ctrl+Alt+T`). Права администратора нужны только для
+системных библиотек Playwright на минимальном Linux, если Chrome не установлен.
 
 ### 1. Установите `uv`
 
@@ -27,31 +28,46 @@ cd freeProxyOpenAiCompatibility-master
 uv sync
 ```
 
-### 3. Запустите демо
+### 3. Войдите в DeepSeek
+
+Если Google Chrome уже установлен, сразу запустите вход:
 
 ```bash
-uv run freeproxy-demo
+uv run freeproxy-auth login deepseek
 ```
 
-Терминал не закрывайте. Ожидается `Starting FreeProxyAPI in demo mode (loopback only):` и строка
-`Uvicorn running on http://127.0.0.1:8080`. Демо слушает только `127.0.0.1`, пускает анонимные запросы и даёт 5 запросов в день.
-Запросы идут в публичный Pollinations: не отправляйте секреты и личные данные. Остановить демо - `Ctrl+C`.
-
-### 4. Проверьте запрос во втором терминале
-
-Откройте второй терминал (`Ctrl+Alt+T`) и выполните:
+Если Chrome нет, сначала поставьте Chromium:
 
 ```bash
-cd freeProxyOpenAiCompatibility-master
-FP_ALLOW_ANONYMOUS=true uv run freeproxy-check --model pollinations/openai-fast
+uv run playwright install chromium
 ```
 
-Ожидается `Result: gateway answered all checked endpoints.` и четыре `OK` (health, readyz, models, chat). Как открыть чат в OpenCode -
-[opencode.md](opencode.md#демо-без-входа-и-ключа-десктопный-opencode).
+На минимальном Linux может понадобиться `uv run playwright install-deps chromium` ([auth.md](auth.md), [troubleshooting.md](troubleshooting.md)).
+Откроется Chrome. Войдите в DeepSeek, откройте чат и отправьте тестовое сообщение (например, `ok`), затем вернитесь в терминал и
+нажмите Enter. Токен и cookies сохранятся в `secrets/`.
+
+### 4. Запустите шлюз и напишите в чат
+
+```bash
+uv run freeproxy-up
+```
+
+Ожидается `Gateway is up at http://127.0.0.1:8080.`. На свежем `.env` на безопасном loopback команда включает локальный UI без
+admin-ключа и открывает `http://127.0.0.1:8080/ui` в браузере (если браузер не открылся, откройте адрес сами); существующий
+реальный `FP_ADMIN_API_KEY` в `.env` сохраняется. Откроется «Чат»: напишите сообщение и получите ответ. Остановить шлюз -
+`uv run freeproxy-down`, посмотреть логи - `uv run freeproxy-logs`. Подробности - [ui.md](ui.md).
+
+Проверить шлюз и модель можно так:
+
+```bash
+uv run freeproxy-check --model deepseek/deepseek-chat
+```
+
+Ожидается `Result: gateway answered all checked endpoints.`.
 
 ## Windows
 
-Нужны только PowerShell и интернет: права администратора, Chrome и аккаунты не требуются. Откройте PowerShell из меню «Пуск».
+Нужны PowerShell, интернет и Chrome/Chromium; права администратора не нужны. Откройте PowerShell из меню «Пуск».
 
 ### 1. Установите `uv`
 
@@ -71,72 +87,53 @@ cd "$env:USERPROFILE\freeProxyOpenAiCompatibility-master"
 uv sync
 ```
 
-### 3. Запустите демо
+### 3. Войдите в DeepSeek
+
+Если Google Chrome уже установлен, сразу запустите вход:
 
 ```powershell
-uv run freeproxy-demo
+uv run freeproxy-auth login deepseek
 ```
 
-Окно не закрывайте. Ожидается `Starting FreeProxyAPI in demo mode (loopback only):` и строка
-`Uvicorn running on http://127.0.0.1:8080`. Демо слушает только `127.0.0.1`, пускает анонимные запросы и даёт 5 запросов в день.
-Запросы идут в публичный Pollinations: не отправляйте секреты и личные данные. Остановить демо - `Ctrl+C`.
-
-### 4. Проверьте запрос во втором окне PowerShell
-
-Откройте второе окно PowerShell и выполните:
+Если Chrome нет, сначала поставьте Chromium:
 
 ```powershell
-cd "$env:USERPROFILE\freeProxyOpenAiCompatibility-master"
-$env:FP_ALLOW_ANONYMOUS="true"
-uv run freeproxy-check --model pollinations/openai-fast
+uv run playwright install chromium
 ```
 
-Ожидается `Result: gateway answered all checked endpoints.` и четыре `OK` (health, readyz, models, chat). Это второе окно нужно
-только для проверки: перед разделом о DeepSeek закройте его или очистите переменную (`Remove-Item Env:FP_ALLOW_ANONYMOUS`), чтобы
-`FP_ALLOW_ANONYMOUS=true` не остался в окружении. Как открыть чат в OpenCode -
-[opencode.md](opencode.md#демо-без-входа-и-ключа-десктопный-opencode).
+Откроется Chrome. Войдите в DeepSeek, откройте чат и отправьте тестовое сообщение (например, `ok`), затем вернитесь в терминал и
+нажмите Enter. Токен и cookies сохранятся в `secrets/`.
+
+### 4. Запустите шлюз и напишите в чат
+
+```powershell
+uv run freeproxy-up
+```
+
+Ожидается `Gateway is up at http://127.0.0.1:8080.`. На свежем `.env` на безопасном loopback команда включает локальный UI без
+admin-ключа и открывает `http://127.0.0.1:8080/ui` в браузере (если браузер не открылся, откройте адрес сами); существующий
+реальный `FP_ADMIN_API_KEY` в `.env` сохраняется. Откроется «Чат»: напишите сообщение и получите ответ. Остановить шлюз -
+`uv run freeproxy-down`, посмотреть логи - `uv run freeproxy-logs`. Подробности - [ui.md](ui.md).
+
+Проверить шлюз и модель можно так:
+
+```powershell
+uv run freeproxy-check --model deepseek/deepseek-chat
+```
+
+Ожидается `Result: gateway answered all checked endpoints.`.
 
 ## Если что-то пошло не так
 
 | Что вы видите | Что сделать |
 |---|---|
 | `uv: command not found` (Linux) или `The term 'uv' is not recognized` (Windows) | Добавьте PATH: Linux - `export PATH="$HOME/.local/bin:$PATH"`; Windows - `$env:Path = "$env:USERPROFILE\.local\bin;$env:Path"`, затем откройте новый терминал ([troubleshooting.md](troubleshooting.md)). |
-| Порт 8080 занят | Linux: `FP_PORT=8081 uv run freeproxy-demo`, затем `FP_ALLOW_ANONYMOUS=true uv run freeproxy-check --base-url http://127.0.0.1:8081 --model pollinations/openai-fast`; Windows: `$env:FP_PORT=8081; uv run freeproxy-demo`, затем `$env:FP_ALLOW_ANONYMOUS="true"; uv run freeproxy-check --base-url http://127.0.0.1:8081 --model pollinations/openai-fast` ([troubleshooting.md](troubleshooting.md)). |
-| `429` или закончилась квота | Демо даёт 5 запросов в UTC-сутки на анонимного клиента. Перезапустите `uv run freeproxy-demo` или подождите следующий день; для постоянной работы подключите DeepSeek ниже ([troubleshooting.md](troubleshooting.md)). |
-| `FreeProxyAPI started, but no provider is authorized yet` или `not configured`/`401` | Это про настоящий шлюз: выполните `uv run freeproxy-auth login deepseek`, затем `uv run freeproxy-up` ([auth.md](auth.md), [troubleshooting.md](troubleshooting.md)). |
+| Порт 8080 занят | Запустите `uv run freeproxy-up --port 8081` и проверьте `uv run freeproxy-check --base-url http://127.0.0.1:8081 --model deepseek/deepseek-chat` ([troubleshooting.md](troubleshooting.md)). |
+| `FreeProxyAPI started, but no provider is authorized yet` или `not configured`/`401` | Выполните `uv run freeproxy-auth login deepseek`, затем `uv run freeproxy-up` ([auth.md](auth.md), [troubleshooting.md](troubleshooting.md)). |
 | Chrome не открылся или `browser_unavailable` | `uv run playwright install chromium`; на минимальном Linux ещё `uv run playwright install-deps chromium`, затем повторите вход ([auth.md](auth.md), [troubleshooting.md](troubleshooting.md)). |
+| `503` или `not_ready` | `uv run freeproxy-doctor` и `uv run freeproxy-auth status` ([troubleshooting.md](troubleshooting.md)). |
 
 Больше ошибок и диагностика - [troubleshooting.md](troubleshooting.md), вход и токены - [auth.md](auth.md).
-
-## Подключить настоящую нейронку (DeepSeek)
-
-Сначала остановите демо: `Ctrl+C` в первом терминале. Понадобятся Chrome или Chromium (если Chrome нет:
-`uv run playwright install chromium`) и аккаунт DeepSeek. Вход ручной: откроется Chrome, войдите в DeepSeek, откройте чат и
-отправьте тестовое сообщение (например, `ok`), затем вернитесь в терминал и нажмите Enter. Токен и cookies сохранятся в `secrets/`.
-
-```bash
-uv run freeproxy-auth login deepseek
-uv run freeproxy-up
-```
-
-`freeproxy-up` поднимает шлюз в фоне. На свежем `.env` он по умолчанию включает локальный UI без admin-ключа на loopback и
-открывает `http://127.0.0.1:8080/ui` (если браузер не открылся, откройте адрес сами); существующий реальный `FP_ADMIN_API_KEY` в
-`.env` сохраняется. Остановить шлюз - `uv run freeproxy-down`, посмотреть логи - `uv run freeproxy-logs`. Подробности - [ui.md](ui.md).
-
-```bash
-uv run freeproxy-check --model deepseek/deepseek-chat
-uv run freeproxy-opencode --model freeproxy/deepseek-chat
-```
-
-Ожидается `Result: gateway answered all checked endpoints.` Для `freeproxy-opencode` нужен установленный OpenCode V2: установка и
-настройка - [opencode.md](opencode.md).
-
-Демо ставит корневой `opencode.jsonc` на демо-конфиг. Если раньше у вас был свой `opencode.jsonc`, демо сохранило его в
-`opencode.jsonc.normal-backup-*`: верните самый свежий бэкап на место `opencode.jsonc`. Иначе запустите
-`uv run freeproxy-opencode --force --model freeproxy/deepseek-chat`: без `--force` лаунчер существующий конфиг не перезаписывает, с
-`--force` копирует `examples/opencode.jsonc` и сохраняет старый файл в бэкап.
-Вход, ручная установка и частые ошибки - [auth.md](auth.md), [installation.md](installation.md), [opencode.md](opencode.md),
-[troubleshooting.md](troubleshooting.md).
 
 ## Если нужен Qwen
 
@@ -150,6 +147,17 @@ uv run freeproxy-auth login qwen
 
 Если шлюз уже запущен и профиль занят, остановите его (`uv run freeproxy-down`), повторите вход и снова запустите `uv run freeproxy-up`.
 Подробности - [auth.md](auth.md), [troubleshooting.md](troubleshooting.md).
+
+## Подключить OpenCode
+
+Если нужен OpenCode, установите OpenCode V2 (команды установки - [opencode.md](opencode.md#быстрый-запуск)) и запустите:
+
+```bash
+uv run freeproxy-opencode --model freeproxy/deepseek-chat
+```
+
+Ключ клиента подставляется автоматически: лаунчер передаёт его процессу, а `opencode.jsonc` хранит только имя переменной
+`FREEPROXY_API_KEY`, не значение. Установка, конфиг и частые ошибки - [opencode.md](opencode.md).
 
 ## Продвинутое
 
