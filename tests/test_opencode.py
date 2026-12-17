@@ -260,6 +260,136 @@ def test_module_entrypoint_refuses_without_tty(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# HTTP key safety
+
+
+def test_remote_http_with_key_refuses_before_request_or_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return _gateway_handler()(request)
+
+    calls = _prepare(tmp_path, monkeypatch, handler=handler)
+
+    code = main(["--base-url", "http://gateway.test"])
+
+    assert code == 1
+    assert requested == []
+    assert "args" not in calls
+    assert not (tmp_path / "opencode.jsonc").exists()
+    captured = capsys.readouterr()
+    assert "--allow-insecure-http" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_remote_http_with_flag_warns_and_launches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        return _gateway_handler()(request)
+
+    calls = _prepare(tmp_path, monkeypatch, handler=handler)
+
+    code = main(["--base-url", "http://gateway.test", "--allow-insecure-http"])
+
+    assert code == 0
+    assert "/health" in requested and "/v1/models" in requested
+    assert calls["file"] == "/usr/bin/opencode"
+    assert (tmp_path / "opencode.jsonc").exists()
+    captured = capsys.readouterr()
+    assert "warning" in captured.err
+    assert "--allow-insecure-http" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_loopback_http_with_key_warns_and_launches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch)
+
+    code = main([])
+
+    assert code == 0
+    assert calls["file"] == "/usr/bin/opencode"
+    captured = capsys.readouterr()
+    assert "warning" in captured.err
+    assert "loopback" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_https_remote_has_no_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch)
+
+    code = main(["--base-url", "https://gateway.test"])
+
+    assert code == 0
+    assert calls["file"] == "/usr/bin/opencode"
+    captured = capsys.readouterr()
+    assert "warning" not in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_dry_run_remote_http_without_flag_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return _gateway_handler()(request)
+
+    calls = _prepare(tmp_path, monkeypatch, handler=handler)
+
+    code = main(["--base-url", "http://gateway.test", "--dry-run"])
+
+    assert code == 1
+    assert requested == []
+    assert "args" not in calls
+    assert not (tmp_path / "opencode.jsonc").exists()
+    captured = capsys.readouterr()
+    assert "--allow-insecure-http" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_anonymous_remote_http_is_not_refused_or_warned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch, handler=_gateway_handler(expected_key="local"))
+    monkeypatch.delenv("FP_API_KEYS")
+    monkeypatch.setenv("FP_ALLOW_ANONYMOUS", "true")
+
+    code = main(["--base-url", "http://gateway.test", "--dry-run"])
+
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "anonymous" in captured.out
+    assert "warning" not in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_malformed_base_url_does_not_suggest_insecure_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+
+    with pytest.raises(opencode.OpenCodeError) as excinfo:
+        opencode.prepare(base_url="not-a-url", dry_run=True)
+
+    error = excinfo.value
+    assert "malformed base URL" in error.message
+    assert error.hint is None
+    assert "--allow-insecure-http" not in error.message + (error.hint or "")
+
+
+# ---------------------------------------------------------------------------
 # Config
 
 

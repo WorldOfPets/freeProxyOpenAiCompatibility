@@ -27,6 +27,7 @@ from pydantic import ValidationError
 
 from .cli_io import make_output_robust
 from .config import Settings, validation_errors
+from .http_safety import InsecureHTTPError, check_http_key_safety
 from .setup.backup import atomic_write_bytes
 from .tty import can_launch_tui
 
@@ -380,6 +381,7 @@ class LaunchPlan:
     env: dict[str, str]
     base_url: str
     is_client_key: bool
+    warning: str | None = None
 
 
 def prepare(
@@ -391,6 +393,7 @@ def prepare(
     force_config: bool = False,
     dry_run: bool = False,
     cwd: Path | None = None,
+    allow_insecure_http: bool = False,
 ) -> tuple[LaunchPlan, list[str]]:
     """Validate settings/gateway/binary and return a launch plan plus notes.
 
@@ -407,6 +410,26 @@ def prepare(
         # any future bind-host form from printing a traceback.
         raise OpenCodeError(f"invalid gateway URL: {exc}") from None
     api_key, is_client_key = _client_key(settings)
+    # Gate before the gateway probe, binary lookup and config write: never send
+    # the client key over plaintext HTTP to a non-loopback host without opt-in.
+    try:
+        warning = check_http_key_safety(
+            resolved,
+            has_secret=is_client_key,
+            allow_insecure_http=allow_insecure_http,
+        )
+    except InsecureHTTPError as exc:
+        message = str(exc)
+        # A malformed URL is never overridable, so do not suggest the flag there.
+        hint = (
+            None
+            if "malformed base URL" in message
+            else (
+                "Use an https:// gateway URL or pass --allow-insecure-http to explicitly "
+                "allow sending the client key over plaintext HTTP."
+            )
+        )
+        raise OpenCodeError(message, hint) from None
 
     problem = _gateway_problem(resolved, api_key)
     if problem is not None:
@@ -421,7 +444,11 @@ def prepare(
     env = os.environ.copy()
     env[KEY_ENV_NAME] = api_key
     return LaunchPlan(
-        command=command, env=env, base_url=resolved, is_client_key=is_client_key
+        command=command,
+        env=env,
+        base_url=resolved,
+        is_client_key=is_client_key,
+        warning=warning,
     ), notes
 
 
@@ -474,6 +501,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not pass --standalone to OpenCode",
     )
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="allow sending the client API key over plaintext HTTP to a non-loopback host",
+    )
     return parser
 
 
@@ -502,7 +534,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             passthrough=passthrough,
             force_config=args.force,
             dry_run=args.dry_run,
+            allow_insecure_http=args.allow_insecure_http,
         )
+        if plan.warning:
+            print(plan.warning, file=sys.stderr)
         for note in notes:
             print(note)
 

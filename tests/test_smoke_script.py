@@ -16,7 +16,23 @@ import pytest
 
 from scripts import smoke
 
-ARGS = ["--base-url", "http://gateway.test", "--api-key", "test-key", "--model", "auto"]
+ARGS = ["--base-url", "https://gateway.test", "--api-key", "test-key", "--model", "auto"]
+REMOTE_HTTP_ARGS = [
+    "--base-url",
+    "http://gateway.test",
+    "--api-key",
+    "test-key",
+    "--model",
+    "auto",
+]
+LOOPBACK_HTTP_ARGS = [
+    "--base-url",
+    "http://127.0.0.1:8080",
+    "--api-key",
+    "test-key",
+    "--model",
+    "auto",
+]
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -324,3 +340,59 @@ def test_help_exits_zero() -> None:
         smoke.main(["--help"])
 
     assert excinfo.value.code == 0
+
+
+def test_remote_http_with_key_without_flag_fails_before_request(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    called: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request)
+        return _make_handler()(request)
+
+    with pytest.raises(SystemExit) as excinfo:
+        smoke.main(REMOTE_HTTP_ARGS, transport=httpx.MockTransport(handler))
+
+    assert excinfo.value.code == 1
+    assert called == []
+    captured = capsys.readouterr()
+    assert "FAIL" in captured.out
+    assert "--allow-insecure-http" in captured.out
+    assert "test-key" not in captured.out + captured.err
+
+
+def test_remote_http_with_flag_warns_and_prints_ok(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smoke.main(
+        [*REMOTE_HTTP_ARGS, "--allow-insecure-http"],
+        transport=httpx.MockTransport(_make_handler()),
+    )
+
+    captured = capsys.readouterr()
+    assert "warning" in captured.err
+    assert "--allow-insecure-http" in captured.err
+    assert captured.out.rstrip().endswith("OK")
+    assert "test-key" not in captured.out + captured.err
+
+
+def test_loopback_http_with_key_warns_and_prints_ok(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smoke.main(LOOPBACK_HTTP_ARGS, transport=httpx.MockTransport(_make_handler()))
+
+    captured = capsys.readouterr()
+    assert "warning" in captured.err
+    assert "loopback" in captured.err
+    assert captured.out.rstrip().endswith("OK")
+    assert "test-key" not in captured.out + captured.err
+
+
+def test_https_has_no_warning(capsys: pytest.CaptureFixture[str]) -> None:
+    smoke.main(ARGS, transport=httpx.MockTransport(_make_handler()))
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out.rstrip().endswith("OK")
+    assert "test-key" not in captured.out + captured.err

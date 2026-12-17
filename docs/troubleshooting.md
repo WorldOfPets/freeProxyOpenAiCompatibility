@@ -85,15 +85,19 @@ uv run freeproxy-check --model auto --timeout 10
 
 ### HTTP и ключи в диагностике
 
-`--allow-insecure-http` есть у `status`/`check`/`verify`/`setup`/`init`/`models`/`doctor`/`up`.
+`--allow-insecure-http` есть у `status`/`check`/`verify`/`setup`/`init`/`models`/`doctor`/`up`,
+`freeproxy-opencode` и `scripts/smoke.py`.
 Loopback `http://` — предупреждение в stderr, кроме `doctor`. Не-loopback
 `http://` без флага: `status`/`check`/`verify`/`models`/`setup` — exit `2` без
 запроса/записи (`--json` у первых четырёх — `{"ok": false, "error": ...}` в
 stdout); `init` — exit `1` до запроса; `doctor` пропускает `/v1/models` с WARN;
-`up` отказывается до запросов/записи. С флагом — предупреждение и продолжение
-(у `doctor` — без него). Ключи: `status` (клиентский/admin), `verify` (admin),
-остальные — клиентский; `setup` всегда, кроме `--list`; `status --no-network` не
-проверяет. Значения ключей не печатаются.
+`up` отказывается до запросов/записи; `freeproxy-opencode` — ошибка и exit `1`
+до запроса/записи (включая `--dry-run`); `scripts/smoke.py` — `FAIL` и exit `1`
+до запроса. С флагом — предупреждение и продолжение (у `doctor` — без него).
+Ключи: `status` (клиентский/admin), `verify` (admin), остальные — клиентский;
+`setup` всегда, кроме `--list`; `status --no-network` не проверяет; у
+`freeproxy-opencode` анонимный placeholder ключом не считается. Значения ключей
+не печатаются.
 
 ### CA bundle для GigaChat
 
