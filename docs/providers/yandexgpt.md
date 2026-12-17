@@ -38,7 +38,8 @@ Yandex не входит в `login all` (там только DeepSeek, Qwen и G
 В реестре у Yandex стоит `"auto_enable": true`: при старте шлюз читает
 `secrets/tokens.json` и включает провайдера, если есть и API-ключ, и folder ID.
 После `login yandex` перезапустите работающий шлюз. UI покажет
-`yandex/...` в `/ui/models` и playground сразу после включения; `/ui/auth`
+`yandex/...` в `/ui/models` и разделе «Чат» (бывший Playground) сразу после
+включения; `/ui/auth`
 показывает `API key: есть/нет`, `Folder ID: есть/нет` и `Источник`
 (`env`/`config`/`store`).
 Явный `"enabled": false` в JSON/local config перебивает `auto_enable`; без
@@ -108,7 +109,7 @@ discovery дополнительно отбрасывает ID, содержащ
 
 `/readyz` проверяет `GET /models` с `Api-Key` и project-заголовками. Если у
 сервисного аккаунта нет роли `ai.models.viewer`/`yc.ai.models.viewer`,
-readiness может вернуть `503`; `/v1/models` и playground при этом не скрывают
+readiness может вернуть `503`; `/v1/models` и раздел «Чат» при этом не скрывают
 Yandex, а chat-запрос покажет реальную ошибку upstream. Результат health
 кэшируется на 30 секунд, поэтому повторные `/readyz` не дёргают `/models`
 каждый раз.

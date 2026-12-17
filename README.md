@@ -75,8 +75,8 @@ GigaChat и YandexGPT. Все провайдеры работают **внутр
   только явными командами. Шифрованный
   `profile export/import` (AES-256-GCM + scrypt) и журнал `secrets/audit.log`.
 - YandexGPT выключен по умолчанию: `auto_enable` включает его при старте,
-  когда API-ключ и folder ID есть в token store или в `YANDEX_*`; UI
-  playground сразу показывает `yandex/...`.
+  когда API-ключ и folder ID есть в token store или в `YANDEX_*`; раздел
+  «Чат» в UI сразу показывает `yandex/...`.
 - Human-in-the-loop верификация (`freeproxy-verify`): `hybrid`/`async`/`off`,
   `503` с `verification_id`, ручной проход в браузерном профиле, captcha не
   обходится автоматически. Подробно: [docs/verification.md](docs/verification.md).

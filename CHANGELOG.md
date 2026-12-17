@@ -43,6 +43,12 @@ The release process is described in [docs/release.md](docs/release.md).
   chromium` still only prefers a system Chromium. The automation browser may
   not pass Qwen Access Verification or captcha, so use this mode deliberately
   (#212).
+- UI navigation now puts the **«Чат»** item (formerly Playground) first as an
+  accented icon button; the `/ui/playground` URL and internal names are
+  unchanged. Assistant replies in the chat render safe basic markdown (`**`/
+  `__` bold and `*`/`_` italic, including nested/`***` combinations) without
+  interpreting HTML or links; user text is not formatted, and copy/history keep
+  the original text (#212).
 
 ### Fixed
 
