@@ -28,7 +28,7 @@ uv run freeproxy
 Префиксы: [api.md](../api.md#авторизация).
 
 `freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init`: при первичной настройке, в recovery только показывает issue; ключи новые;
-`--local-ui` очищает заданный admin key (с бэкапом, только loopback).
+`--local-ui` очищает заданный admin key (с бэкапом существующего `.env`; без `--force` только loopback).
 
 ```bash
 uv run freeproxy-up --force-env

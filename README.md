@@ -104,7 +104,7 @@ Windows — [docs/getting-started.md](docs/getting-started.md); ручная у�
 Если на Linux Playwright не запускается из-за системных библиотек:
 
 ```bash
-sudo uv run playwright install-deps chromium
+uv run playwright install-deps chromium
 ```
 
 ## Установка
