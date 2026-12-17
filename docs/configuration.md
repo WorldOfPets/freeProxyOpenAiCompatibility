@@ -15,7 +15,8 @@
 | `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
 | `FP_ADMIN_API_KEY` | пусто | ключ для `/ui` и `/admin/*`. Новый `.env` создаётся с готовым ключом; в существующем `.env` пустое или отсутствующее значение не заполняется (задайте ключ вручную или используйте `--force-env`), а публичная заглушка заменяется автоматически. Пустое значение закрывает UI и админку (`403`), пока не включён `FP_LOCAL_UI` |
 | `FP_LOCAL_UI` | `false` | разрешить `/ui` и `/admin/*` без admin key только с loopback; включать вручную на одной машине, reverse proxy на том же хосте не определяется |
-| `FP_TRUST_PROXY_HEADERS` | `false` | доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` от reverse proxy; включать только для доверенного прокси, очищающего клиентские заголовки |
+| `FP_TRUST_PROXY_HEADERS` | `false` | доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` только если прямой peer входит в `FP_TRUSTED_PROXIES` (для UI/admin также нужен `FP_ADMIN_API_KEY`); включать только для доверенного прокси, очищающего клиентские заголовки. Без доверенного peer в списке флаг forwarding-доверия не даёт |
+| `FP_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | CSV IP/CIDR доверенных reverse proxy для `FP_TRUST_PROXY_HEADERS`; пустое значение — не доверять никому; невалидное значение — ошибка конфигурации на старте. Удалённый reverse proxy нужно добавить в список явно |
 | `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`; см. [rate-limiting.md](rate-limiting.md) |
 | `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |
 | `FP_CLIENT_MAX_CONCURRENCY` | `2` | одновременных запросов на клиента |
@@ -84,7 +85,7 @@
 | `FP_GLM_REPO` | `../GLM-Free-API` | legacy-путь для admin-статуса и защиты путей в `freeproxy-auth profile export/import`; GLM export пишет `secrets/upstream.env` и этот путь не использует |
 | `FP_LOG_LEVEL` | `INFO` | уровень логов |
 | `FP_LOG_FORMAT` | `json` | `json` или `text` |
-| `FP_CORS_ORIGINS` | пусто | origins через запятую |
+| `FP_CORS_ORIGINS` | пусто | origins через запятую; CORS применяется только к клиентскому API (`/v1/*` и остальным не-operator путям), не к `/admin`, `/admin/*`, `/ui`, `/ui/*` (включая preflight `OPTIONS` и ранние `413`/`408`) |
 | `FP_SHUTDOWN_TIMEOUT_SECONDS` | `15` | сколько ждать корректного завершения при остановке шлюза |
 
 `FP_PROXY_*` управляют опциональным egress-прокси. Режимы, SOCKS5, регионы,

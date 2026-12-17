@@ -51,11 +51,24 @@ state/gateway.log        лог шлюза
 venv/                    приватное Python-окружение
 python/                  управляемая версия Python
 uv-cache/                кэш uv и загруженных wheel-файлов
-ms-playwright/           Chromium для Qwen (browser-архив или после установки)
+ms-playwright/           Chromium для Qwen после ./install-browser (core-архив)
 ```
+
+Chromium из `browser`-архива лежит в самом архиве рядом с лаунчерами
+(`$ROOT/ms-playwright`): лаунчеры предпочитают его, если каталог существует, и
+не копируют браузер в `FP_HOME`. `./install-browser` для `core`-архива ставит
+Chromium в `$FP_HOME/ms-playwright`.
 
 `FP_STATE_DIR` переопределяет только каталог `state/`. `XDG_STATE_HOME`
 продолжает работать на Linux, поэтому существующие установки не ломаются.
+
+Лаунчер не экспортирует `FP_PROVIDERS_FILE`, `FP_AUTH_STORE_PATH` и
+`FP_AUTH_BROWSER_DIR`: эти пути берутся из `$FP_HOME/.env` или из значений по
+умолчанию, которые Python выводит из `FP_HOME` и рабочего каталога. Для
+`PLAYWRIGHT_BROWSERS_PATH` непустая переменная процесса имеет приоритет, затем
+используется непустое значение из `$FP_HOME/.env` (простой разбор строки
+`KEY=value`, без выполнения shell-кода и без раскрытия переменных), иначе —
+встроенный `ms-playwright` или `$FP_HOME/ms-playwright`.
 
 ## Сборка
 
@@ -77,8 +90,9 @@ freeproxyapi-<version>-linux-x64-browser.tar.gz
 ```
 
 `core` не содержит Chromium: Qwen доустановит его командой `./install-browser`
-(Windows: `install-browser.cmd`) или использует системный Chrome. `browser`
-содержит Chromium и подходит для машин без интернета.
+(Windows: `install-browser.cmd`) в `FP_HOME/ms-playwright` или использует
+системный Chrome. `browser` содержит Chromium в корне архива (`ms-playwright/`)
+и подходит для машин без интернета.
 
 ## Проверка архива
 
@@ -91,8 +105,9 @@ uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
 first-run путь: запуск bundled `uv`, создание venv, проверку хэшей зависимостей,
 установку wheel и импорт пакета.
 
-Ошибки в путях (нет архива или каталога, файл вместо каталога) выводятся в stderr
-как `error: ...` с кодом 1, а неверные аргументы — с кодом 2, без traceback.
+Ошибки в путях (нет архива или каталога, файл вместо каталога), небезопасные
+члены архива (path traversal) и повреждённые архивы выводятся в stderr как
+`error: ...` с кодом 1, а неверные аргументы — с кодом 2, без traceback.
 
 ### Чек-лист на чистой виртуальной машине
 
@@ -140,11 +155,13 @@ journalctl --user -u freeproxy.service -f
 - В архивах нет `.env`, токенов или ключей; `secrets/` создаётся при первом
   логине.
 - `config/providers.json` содержит пустые `api_key`.
-- `freeproxy-up` создаёт `.env` и backup-файлы с правами `0600` на POSIX. На
-  Windows portable launcher защищает ACL корня `FP_HOME` и рекурсивно
-  нормализует ACL существующих дочерних файлов/каталогов при первом запуске;
-  reparse points в data tree отклоняются. `doctor` не выдаёт бессмысленное
-  предупреждение про `chmod`.
+- `freeproxy-up` создаёт `.env` и backup-файлы с правами `0600` на POSIX; там же
+  каталог состояния создаётся/приводится к `0700`, а `gateway.log` — к `0600`,
+  без следования symlink (symlink/не-каталог/не-обычный файл отклоняются).
+  Windows mode bits не применяет: portable launcher защищает ACL корня
+  `FP_HOME` и рекурсивно нормализует ACL существующих дочерних
+  файлов/каталогов при первом запуске; reparse points в data tree отклоняются.
+  `doctor` не выдаёт бессмысленное предупреждение про `chmod`.
 - Все команды завершения процессов сначала проверяют командную строку
   (`/proc/<pid>/cmdline`, `ps` на macOS/без `/proc` или `Win32_Process`),
   поэтому чужие процессы не затрагиваются.

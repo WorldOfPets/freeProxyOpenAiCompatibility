@@ -110,7 +110,7 @@ SOCKS5. Если в регионе нет здорового endpoint'а (или
 | `native/arena.py` | Arena.ai experimental: cookie-сессия, Playwright page fetch, Vercel-поток |
 | `verification/` | детектор captcha/WAF/auth, single-flight broker, профили, CLI, audit |
 | `middleware.py` | request ID, security headers, structured access log |
-| `logging.py` | JSON/text formatters + bounded redacted `LogBuffer` для UI |
+| `logging.py` | redacted JSON/text formatters + bounded redacted `LogBuffer` для UI |
 | `sanitize.py` | `safe_url`, `safe_path`, `redact_text` для логов и UI-ответов |
 | `metrics.py` | счётчики попыток/ошибок/токенов |
 | `api/admin.py` | состояние, статистика, сброс, статус auth |
@@ -163,8 +163,12 @@ native-провайдер возвращает структурированны�
   в `finally`. Admin key и client key в браузер не попадают.
 
 `configure_logging` создаёт ring buffer (`deque(maxlen=500)`) для страницы
-логов; записи редактируются `sanitize.redact_text`, traceback и тела запросов
-не сохраняются. Детали и ограничения: [ui.md](ui.md).
+логов; записи редактируются `sanitize.redact_text`, в буфере хранится только
+тип исключения (`exception_type`) без traceback, тела запросов не сохраняются.
+Stdout-форматтеры (`JsonFormatter`/`TextFormatter`) также редактируют message,
+extras и traceback (`stack_info` — в `TextFormatter`) через `redact_text`;
+структурированные `request_id`/`verification_id` сохраняются. Детали и
+ограничения: [ui.md](ui.md).
 
 ## Слоты и streaming
 

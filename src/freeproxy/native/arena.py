@@ -199,6 +199,7 @@ class ArenaStreamParser:
         self.reasoning = ""
         self.finish_reason = "stop"
         self.error: str | None = None
+        self.saw_terminal = False
 
     def handle_line(self, line: Any) -> tuple[str, str]:
         text = str(line or "").strip()
@@ -207,6 +208,7 @@ class ArenaStreamParser:
         if not text:
             return "", ""
         if text == "[DONE]":
+            self.saw_terminal = True
             return "", ""
 
         try:
@@ -223,6 +225,7 @@ class ArenaStreamParser:
             elif text.startswith("ad:"):
                 value = json.loads(text[3:])
                 if isinstance(value, dict):
+                    self.saw_terminal = True
                     self.finish_reason = _finish_reason(value.get("finishReason"))
             elif text.startswith("a3:"):
                 value = json.loads(text[3:])
@@ -244,6 +247,7 @@ class ArenaStreamParser:
                         if reasoning:
                             self.reasoning += reasoning
                         if choice.get("finish_reason"):
+                            self.saw_terminal = True
                             self.finish_reason = _finish_reason(choice["finish_reason"])
                         return content, reasoning
         except (json.JSONDecodeError, TypeError, ValueError):
@@ -777,9 +781,7 @@ class ArenaBrowserTransport:
                         # the nearby context_options can contain proxy
                         # credentials. Only the type is safe.
                         logger.warning(
-                            "Arena: persistent profile %s is unusable (%s); "
-                            "using an isolated context",
-                            self.profile_dir,
+                            "Arena: persistent profile is unusable (%s); using an isolated context",
                             type(exc).__name__,
                         )
                         await self._close_context()
@@ -1305,6 +1307,10 @@ class ArenaService:
             raise NativeError(502, f"Arena error: {parser.error[:300]}", "upstream_error")
         if not parser.content.strip() and not parser.reasoning.strip():
             raise NativeError(502, "Arena returned an empty response", "upstream_error")
+        if not parser.saw_terminal:
+            raise NativeError(
+                502, "Arena stream ended before a terminal frame", "stream_incomplete"
+            )
         return openai_response(
             model,
             parser.content,
@@ -1349,6 +1355,12 @@ class ArenaService:
         reasoning = parser.reasoning
         if not content.strip() and not reasoning.strip():
             yield openai_error_event("Arena returned an empty response", "upstream_error")
+            yield b"data: [DONE]\n\n"
+            return
+        if not parser.saw_terminal:
+            yield openai_error_event(
+                "Arena stream ended before a terminal frame", "stream_incomplete"
+            )
             yield b"data: [DONE]\n\n"
             return
         finish_reason = parser.finalize()

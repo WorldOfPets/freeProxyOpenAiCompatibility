@@ -32,17 +32,25 @@ UI не нужно включать отдельным флагом и он не
    **ротируется** (старая pre-auth сессия удаляется), а cookie `fp_ui_session`
    выдаётся заново. Неверный ключ возвращает `401` с общим сообщением без эха
    введённого значения. Неудачные попытки ограничены: 5 ошибок за 60 секунд на
-   peer IP. При `FP_TRUST_PROXY_HEADERS=true` и заданном admin key ключом
-   throttle становится первый `X-Forwarded-For` (fallback `X-Real-IP`);
-   без этого флага forwarding-заголовки для throttle не используются. Тот же
-   throttle применяется к `/admin/*` (5 неверных `X-Admin-Key` → `429`,
+   peer IP. При `FP_TRUST_PROXY_HEADERS=true`, заданном admin key и прямом
+   peer из `FP_TRUSTED_PROXIES` ключом throttle становится правый непустой хоп
+   `X-Forwarded-For` (добавленный ближайшим прокси); `X-Real-IP` используется
+   только если `X-Forwarded-For` отсутствует или пуст. Значения проверяются
+   как IP, невалидный `X-Forwarded-For` даёт fallback на прямой peer (без
+   перехода к `X-Real-IP`). Без флага, без admin key или если peer не входит
+   в `FP_TRUSTED_PROXIES` forwarding-заголовки для throttle не используются.
+   Тот же throttle применяется к `/admin/*` (5 неверных `X-Admin-Key` → `429`,
    scope `admin`); успешный ключ очищает счётчик.
 2. **`FP_ADMIN_API_KEY` пуст и `FP_LOCAL_UI=1`.** UI и `/admin/*` доступны
    только с loopback (`127.0.0.1`, `::1`, `localhost`). Запросы с `Forwarded`,
    `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`,
    `X-Client-IP` или не-loopback `Host` отклоняются с `403`;
    `X-Forwarded-Proto` не запрещён, но игнорируется (схема берётся из самого
-   запроса).
+   запроса). Для safe-запросов (`GET`/`HEAD`/`OPTIONS`) переданный `Origin`
+   должен совпадать с `scheme://Host[:port]` запроса (схема — из самого
+   запроса, без `X-Forwarded-Proto`); чужой `Origin` и `Origin: null`
+   отклоняются с `403`, запрос без `Origin` обрабатывается как раньше. Формы
+   `POST` (`login`/`logout`) используют прежнюю CSRF/`Origin`-политику.
 3. **`FP_ADMIN_API_KEY` пуст и `FP_LOCAL_UI` выключен.** UI и `/admin/*`
    отвечают `403`: без ключа эти поверхности закрыты, даже с loopback.
 
@@ -61,9 +69,9 @@ proxy не определяется и может подставить loopback 
 Все страницы `/ui/*` и все `/ui/api/*`, кроме `/ui/static/*`, используют
 серверную сессию. `/ui/static/*` отдаётся без сессии (только CSS/JS пакета),
 но в loopback-режиме подчиняется той же проверке `Host`, `Forwarded`,
-`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP` и
-`X-Client-IP`; при заданном admin key ассеты доступны до входа, чтобы
-загрузилась страница логина.
+`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`,
+`X-Client-IP` и `Origin` для safe-методов; при заданном admin key ассеты
+доступны до входа, чтобы загрузилась страница логина.
 
 ## Сессии, CSRF и cookie
 
@@ -76,23 +84,30 @@ proxy не определяется и может подставить loopback 
   логов, запускайте один процесс.
 - Cookie: `fp_ui_session`, `HttpOnly`, `SameSite=Lax`, `Path=/ui`,
   `Max-Age=28800`, `Secure` при HTTPS. В admin-key режиме
-  `X-Forwarded-Proto: https` учитывается при loopback peer **или** при явном
-  `FP_TRUST_PROXY_HEADERS=true`; иначе заголовок от удалённого клиента
-  игнорируется. Флаг включайте только для доверенного reverse proxy, который
-  сам вычищает клиентские `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP`.
+  `X-Forwarded-Proto: https` учитывается только при
+  `FP_TRUST_PROXY_HEADERS=true` и прямом peer из `FP_TRUSTED_PROXIES`; без
+  флага он игнорируется даже от loopback. Берётся правый непустой хоп
+  `http|https`. Включение `FP_TRUST_PROXY_HEADERS=true` без доверенного peer в
+  списке forwarding-доверия не даёт: удалённый reverse proxy нужно добавить в
+  `FP_TRUSTED_PROXIES` (CIDR), локальный loopback-прокси входит в default
+  `127.0.0.0/8,::1/128`. Флаг включайте только для доверенного reverse proxy,
+  который сам вычищает клиентские
+  `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP`.
 - CSRF-токен хранится на сервере и рендерится в `<meta name="csrf-token">` и
   hidden input формы. Для изменяющих запросов нужен `X-CSRF-Token` (JSON/fetch)
   или поле `csrf_token` (HTML-форма). Сравнение — constant-time.
-- Дополнительно проверяются `Origin` (если передан) и `Sec-Fetch-Site`:
-  разрешены только same-origin и `none`. `cross-site`/`same-site` и чужой
-  `Origin` дают `403`. Литерал `Origin: null` считается отсутствием
-  проверяемого origin (нативный form POST при `no-referrer`, opaque/sandboxed
-  контексты), но CSRF-токен всё равно обязателен; произвольные значения
-  `Origin` запрещены. В режиме admin key `X-Forwarded-Proto` учитывается для
-  сверки схемы за TLS reverse proxy при loopback peer или при
-  `FP_TRUST_PROXY_HEADERS=true`; без admin key он игнорируется. В
-  loopback-режиме `X-Forwarded-Proto` игнорируется, а
-  `Forwarded`/`X-Forwarded-For`/proxy-marker заголовки запрещены.
+- Для изменяющих запросов дополнительно проверяются `Origin` (если передан) и
+  `Sec-Fetch-Site`: разрешены только same-origin и `none`.
+  `cross-site`/`same-site` и чужой `Origin` дают `403`. Литерал `Origin: null`
+  считается отсутствием проверяемого origin (нативный form POST при
+  `no-referrer`, opaque/sandboxed контексты), но CSRF-токен всё равно
+  обязателен; произвольные значения `Origin` запрещены. В режиме admin key
+  `X-Forwarded-Proto` учитывается для сверки схемы за TLS reverse proxy только
+  при `FP_TRUST_PROXY_HEADERS=true` и прямом peer из `FP_TRUSTED_PROXIES`; без
+  admin key или флага он игнорируется. В loopback-режиме `X-Forwarded-Proto`
+  игнорируется, а `Forwarded`/`X-Forwarded-For`/proxy-marker заголовки
+  запрещены. Проверка `Origin` для safe-запросов в keyless loopback-режиме
+  описана в разделе «Доступ».
 - `POST /ui/logout` требует CSRF, удаляет серверную сессию и cookie.
 - Форма login/logout читается с лимитом 64 КБ и `FP_BODY_READ_TIMEOUT_SECONDS`;
   превышение — `413 payload_too_large`, таймаут — `408 request_timeout`.
@@ -416,8 +431,10 @@ CJK/эмодзи-символов может занимать больше 512 �
 позволяет вернуть контрактный `422 messages_too_long` из роутера, а не
 ранний `413` от middleware. Тело больше 4 MiB для `/ui/api/test-chat`
 по-прежнему получает `413 payload_too_large`. 413/408 для `/ui/api` получает
-CSP и `no-store`; для `/admin` — CORS-заголовки, если `FP_CORS_ORIGINS`
-разрешает origin, без UI CSP.
+CSP и `no-store`; для `/admin` — без UI CSP. `FP_CORS_ORIGINS` применяется
+только к клиентскому API (`/v1/*` и остальным не-operator путям): `/admin`,
+`/admin/*`, `/ui`, `/ui/*` CORS-заголовки не получают, включая preflight
+`OPTIONS` и ранние `413`/`408`.
 
 Early `413`/`408` (включая форму `/ui/login` и body-read timeout `/v1`)
 отдают `Connection: close` для HTTP/1.x, чтобы uvicorn/httptools закрыл
@@ -626,7 +643,16 @@ quoted-значения с пробелами (`{"token": "short secret"}`), `se
 `/admin/...`, `/health`, `/readyz`, `/docs`, `/openapi.json`, `/models`) и URL
 не затрагиваются. Поля `request_id` и `verification_id` не считаются «голыми»
 токенами и сохраняются для корреляции; сообщения и остальные extras
-редактируются полностью. `LogBuffer.page` возвращает entries, `next_after` и
+редактируются полностью.
+
+Те же правила применяются к stdout-форматтерам `JsonFormatter` и
+`TextFormatter`: message и extras, а также traceback (поле `exception` в JSON)
+проходят через `redact_text`; `TextFormatter` так же редактирует `stack_info`.
+`request_id`/`verification_id` и там сохраняются как структурированные ID;
+`TextFormatter` после редактирования по-прежнему экранирует управляющие символы
+в extras. `LogBuffer` по-прежнему хранит только `exception_type` без traceback.
+
+`LogBuffer.page` возвращает entries, `next_after` и
 `size` из одного locked snapshot, поэтому между ними не теряется свежая
 запись. Фильтрация API: `after` (строго больше `seq`), `limit`, `level`,
 `provider`.
@@ -676,8 +702,11 @@ access log при этом остаётся.
   `/ui` на сетевом уровне: по умолчанию in-memory throttle считает peer IP и не
   доверяет `Forwarded`/`X-Forwarded-For`/proxy-marker заголовкам (за прокси все
   клиенты могут выглядеть одним IP). `FP_TRUST_PROXY_HEADERS=true` переключает
-  ключ на первый `X-Forwarded-For`/`X-Real-IP`, но только при заданном admin key
-  и только если прокси сам очищает клиентские заголовки.
+  ключ на правый непустой хоп `X-Forwarded-For` (fallback `X-Real-IP`, только
+  если `X-Forwarded-For` отсутствует или пуст), но только при заданном admin
+  key и прямом peer из `FP_TRUSTED_PROXIES`; включение флага без доверенного
+  peer в списке forwarding-доверия не даёт, удалённый reverse proxy нужно
+  добавить в CIDR. Прокси должен сам очищать клиентские заголовки.
 - Если admin key задан, а `FP_HOST` не loopback, gateway при старте пишет
   warning: UI/admin доступны по HTTP, нужен TLS reverse proxy.
 - UI не делает destructive clear-all авторизации: только статус и экспорт.
@@ -690,8 +719,7 @@ access log при этом остаётся.
   поэтому кэширование может оставить stale JS после обновления. Хэширование
   ассетов и долгий cache — отдельная задача.
 - Redaction выполняется на записи (write-time), чтобы raw-секреты не попадали
-  в ring buffer. Read-time redaction — возможная оптимизация, но не текущее
-  поведение.
+  ни в ring buffer, ни в stdout. Read-time redaction — возможная оптимизация, но
+  не текущее поведение.
 - `FP_UI_ENABLED`/`FP_UI_ALLOW_INSECURE` не добавлены; есть только startup
   warning для non-loopback HTTP. Kill switch для UI — follow-up.
-- Pre-existing: stdout-форматтеры не редактируют секреты.

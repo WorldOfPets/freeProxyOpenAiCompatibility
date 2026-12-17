@@ -28,6 +28,10 @@ class SmokeError(SystemExit):
     """A user-facing portable smoke-test failure."""
 
 
+class _UnsafeArchiveError(ValueError):
+    """An archive member would escape the extraction directory."""
+
+
 def _check_archive(archive: Path) -> None:
     """Fail fast with a clean message before opening the archive."""
     if not archive.exists():
@@ -50,16 +54,19 @@ def _extract(archive: Path, dest: Path) -> Path:
         try:
             with zipfile.ZipFile(archive) as bundle:
                 _safe_extract_zip(bundle, dest)
-        except (zipfile.BadZipFile, EOFError, OSError) as exc:
+        except _UnsafeArchiveError as exc:
+            # Unsafe member paths are a security refusal, reported cleanly.
+            raise SmokeError(f"unsafe archive: {archive}: {exc}") from None
+        except (ValueError, zipfile.BadZipFile, EOFError, OSError) as exc:
             raise SmokeError(f"invalid archive: {archive}: {exc}") from None
     elif archive.name.endswith(".tar.gz"):
-        dest.mkdir(parents=True, exist_ok=True)
         try:
+            dest.mkdir(parents=True, exist_ok=True)
             with tarfile.open(archive) as bundle:
                 bundle.extractall(dest, filter="data")
-        except tarfile.FilterError:
-            # Unsafe member paths are a security failure, not a broken archive.
-            raise
+        except tarfile.FilterError as exc:
+            # Unsafe member paths are a security refusal, reported cleanly.
+            raise SmokeError(f"unsafe archive: {archive}: {exc}") from None
         except (tarfile.TarError, EOFError, OSError) as exc:
             raise SmokeError(f"invalid archive: {archive}: {exc}") from None
     else:
@@ -76,7 +83,7 @@ def _safe_extract_zip(bundle: zipfile.ZipFile, dest: Path) -> None:
         try:
             target.relative_to(root)
         except ValueError:
-            raise ValueError(
+            raise _UnsafeArchiveError(
                 f"ZIP member escapes extraction directory: {member.filename!r}"
             ) from None
     bundle.extractall(dest)

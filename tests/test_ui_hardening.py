@@ -13,6 +13,11 @@ import pytest
 from starlette.requests import Request
 
 from freeproxy.api.body_limit import BodyLimitMiddleware, connection_close_headers
+from freeproxy.auth_throttle import (
+    is_trusted_proxy,
+    parse_trusted_proxies,
+    throttle_peer,
+)
 from freeproxy.config import Settings
 from freeproxy.egress import EgressProxyMode, ProxyPool, parse_proxy_urls
 from freeproxy.logging import LogBuffer
@@ -530,28 +535,29 @@ def test_loopback_mode_rejects_proxy_marker_headers(header: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_x_forwarded_proto_only_trusted_for_loopback_peer() -> None:
+async def test_x_forwarded_proto_ignored_without_opt_in_even_from_loopback() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
     async with gateway(make_settings(), make_config(), handler) as (app, client):
-        page = await client.get("/ui")
+        page = await client.get("/ui", headers={"X-Forwarded-Proto": "https"})
+        assert page.status_code == 200
+        assert "secure" not in page.headers["set-cookie"].lower()
         csrf = _input_csrf(page.text)
-        trusted = await client.post(
+        loopback_login = await client.post(
             "/ui/login",
             data={"admin_key": ADMIN_KEY, "csrf_token": csrf},
             headers={"Origin": "https://127.0.0.1", "X-Forwarded-Proto": "https"},
         )
-        assert trusted.status_code == 303
-        trusted_cookie = trusted.headers["set-cookie"].lower()
-        assert "secure" in trusted_cookie
+        assert loopback_login.status_code == 403
+        assert "origin_rejected" in loopback_login.text
 
         remote = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, client=("10.0.0.5", 1234)),
             base_url="http://127.0.0.1",
         )
         async with remote:
-            remote_page = await remote.get("/ui")
+            remote_page = await remote.get("/ui", headers={"X-Forwarded-Proto": "https"})
             remote_csrf = _input_csrf(remote_page.text)
             remote_login = await remote.post(
                 "/ui/login",
@@ -561,6 +567,27 @@ async def test_x_forwarded_proto_only_trusted_for_loopback_peer() -> None:
         assert "secure" not in remote_page.headers["set-cookie"].lower()
         assert remote_login.status_code == 403
         assert "origin_rejected" in remote_login.text
+
+
+@pytest.mark.asyncio
+async def test_x_forwarded_proto_uses_rightmost_hop_for_trusted_proxy() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(trust_proxy_headers=True)
+    async with gateway(settings, make_config(), handler) as (app, client):
+        right_http = await client.get("/ui", headers={"X-Forwarded-Proto": "https, http"})
+        assert right_http.status_code == 200
+        assert "secure" not in right_http.headers["set-cookie"].lower()
+
+        other = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+        )
+        async with other:
+            right_https = await other.get("/ui", headers={"X-Forwarded-Proto": "http, https"})
+        assert right_https.status_code == 200
+        assert "secure" in right_https.headers["set-cookie"].lower()
 
 
 @pytest.mark.asyncio
@@ -1068,6 +1095,7 @@ async def test_trust_proxy_headers_allows_remote_tls_proxy() -> None:
     settings = make_settings(
         admin_api_key=ADMIN_KEY,
         trust_proxy_headers=True,
+        trusted_proxies="10.0.0.0/8",
     )
     async with gateway(settings, make_config(), handler) as (app, _client):
         remote = httpx.AsyncClient(
@@ -1111,6 +1139,7 @@ async def test_throttle_key_uses_forwarded_for_when_enabled() -> None:
     settings = make_settings(
         admin_api_key=ADMIN_KEY,
         trust_proxy_headers=True,
+        trusted_proxies="10.0.0.0/8",
     )
     async with gateway(settings, make_config(), handler) as (app, _client):
         remote = httpx.AsyncClient(
@@ -1118,26 +1147,33 @@ async def test_throttle_key_uses_forwarded_for_when_enabled() -> None:
             base_url="http://127.0.0.1",
         )
         async with remote:
-            page = await remote.get("/ui", headers={"X-Forwarded-For": "198.51.100.7"})
+            page = await remote.get("/ui", headers={"X-Forwarded-For": "203.0.113.9"})
             csrf = _input_csrf(page.text)
-            for _ in range(5):
+            for left in ("203.0.113.9", "203.0.113.10", "203.0.113.11"):
                 failed = await remote.post(
                     "/ui/login",
                     data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
-                    headers={"X-Forwarded-For": "198.51.100.7"},
+                    headers={"X-Forwarded-For": f"{left}, 198.51.100.7"},
+                )
+                assert failed.status_code == 401
+            for _ in range(2):
+                failed = await remote.post(
+                    "/ui/login",
+                    data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                    headers={"X-Forwarded-For": "203.0.113.12, 198.51.100.7"},
                 )
                 assert failed.status_code == 401
             blocked = await remote.post(
                 "/ui/login",
                 data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
-                headers={"X-Forwarded-For": "198.51.100.7"},
+                headers={"X-Forwarded-For": "203.0.113.9, 198.51.100.7"},
             )
             assert blocked.status_code == 429
 
             other_peer = await remote.post(
                 "/ui/login",
                 data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
-                headers={"X-Forwarded-For": "198.51.100.8"},
+                headers={"X-Forwarded-For": "203.0.113.9, 198.51.100.8"},
             )
             assert other_peer.status_code == 401
 
@@ -1177,6 +1213,499 @@ async def test_admin_key_throttle_is_atomic_and_clears_on_success() -> None:
 
 
 @pytest.mark.asyncio
+async def test_trust_proxy_disabled_ignores_forwarding_for_throttle_even_loopback() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        page = await client.get("/ui")
+        csrf = _input_csrf(page.text)
+        for index in range(5):
+            failed = await client.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={
+                    "X-Forwarded-For": f"203.0.113.{index}",
+                    "X-Real-IP": f"198.51.100.{index}",
+                },
+            )
+            assert failed.status_code == 401
+        blocked = await client.post(
+            "/ui/login",
+            data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+            headers={
+                "X-Forwarded-For": "203.0.113.99",
+                "X-Real-IP": "198.51.100.99",
+            },
+        )
+        assert blocked.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_trust_proxy_enabled_ignores_forwarding_from_unlisted_peer() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(trust_proxy_headers=True)
+    async with gateway(settings, make_config(), handler) as (app, _client):
+        remote = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("10.0.0.5", 2348)),
+            base_url="http://127.0.0.1",
+        )
+        async with remote:
+            page = await remote.get("/ui", headers={"X-Forwarded-Proto": "https"})
+            assert page.status_code == 200
+            assert "secure" not in page.headers["set-cookie"].lower()
+            csrf = _input_csrf(page.text)
+            for index in range(5):
+                failed = await remote.post(
+                    "/ui/login",
+                    data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                    headers={
+                        "X-Forwarded-For": f"203.0.113.{index}",
+                        "X-Real-IP": f"198.51.100.{index}",
+                    },
+                )
+                assert failed.status_code == 401
+            blocked = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={"X-Forwarded-For": "203.0.113.99"},
+            )
+            assert blocked.status_code == 429
+
+            for index in range(5):
+                admin_failed = await remote.get(
+                    "/admin/status",
+                    headers={
+                        "X-Admin-Key": "wrong-key-000000000000",
+                        "X-Forwarded-For": f"203.0.113.{100 + index}",
+                    },
+                )
+                assert admin_failed.status_code == 403
+            admin_blocked = await remote.get(
+                "/admin/status",
+                headers={
+                    "X-Admin-Key": "wrong-key-000000000000",
+                    "X-Forwarded-For": "203.0.113.200",
+                },
+            )
+            assert admin_blocked.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_trusted_proxy_invalid_xff_falls_back_to_direct_peer() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        admin_api_key=ADMIN_KEY,
+        trust_proxy_headers=True,
+        trusted_proxies="10.0.0.0/8",
+    )
+    async with gateway(settings, make_config(), handler) as (app, _client):
+        remote = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("10.0.0.7", 2349)),
+            base_url="http://127.0.0.1",
+        )
+        async with remote:
+            page = await remote.get("/ui")
+            csrf = _input_csrf(page.text)
+            for index in range(5):
+                failed = await remote.post(
+                    "/ui/login",
+                    data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                    headers={
+                        "X-Forwarded-For": f"not-an-ip-{index}",
+                        "X-Real-IP": f"198.51.100.{index}",
+                    },
+                )
+                assert failed.status_code == 401
+            blocked = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={
+                    "X-Forwarded-For": "not-an-ip-final",
+                    "X-Real-IP": "203.0.113.200",
+                },
+            )
+            assert blocked.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_trusted_proxy_x_real_ip_fallback_only_without_xff() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        admin_api_key=ADMIN_KEY,
+        trust_proxy_headers=True,
+        trusted_proxies="10.0.0.0/8",
+    )
+    async with gateway(settings, make_config(), handler) as (app, _client):
+        remote = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("10.0.0.8", 2350)),
+            base_url="http://127.0.0.1",
+        )
+        async with remote:
+            page = await remote.get("/ui")
+            csrf = _input_csrf(page.text)
+            for _ in range(5):
+                failed = await remote.post(
+                    "/ui/login",
+                    data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                    headers={"X-Real-IP": "198.51.100.30"},
+                )
+                assert failed.status_code == 401
+            blocked = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={"X-Real-IP": "198.51.100.30"},
+            )
+            assert blocked.status_code == 429
+
+            other = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={"X-Real-IP": "198.51.100.31"},
+            )
+            assert other.status_code == 401
+
+            # A present XFF wins over X-Real-IP.
+            xff_wins = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={
+                    "X-Forwarded-For": "198.51.100.40",
+                    "X-Real-IP": "198.51.100.30",
+                },
+            )
+            assert xff_wins.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_duplicate_xff_fields_use_last_field_as_rightmost_hop() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        admin_api_key=ADMIN_KEY,
+        trust_proxy_headers=True,
+        trusted_proxies="10.0.0.0/8",
+    )
+    async with gateway(settings, make_config(), handler) as (app, _client):
+        remote = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("10.0.0.10", 2351)),
+            base_url="http://127.0.0.1",
+        )
+        async with remote:
+            page = await remote.get("/ui")
+            csrf = _input_csrf(page.text)
+            for index in range(5):
+                failed = await remote.post(
+                    "/ui/login",
+                    data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                    headers=httpx.Headers(
+                        [
+                            ("X-Forwarded-For", f"203.0.113.{index}"),
+                            ("X-Forwarded-For", "198.51.100.60"),
+                        ]
+                    ),
+                )
+                assert failed.status_code == 401
+            blocked = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers=httpx.Headers(
+                    [
+                        ("X-Forwarded-For", "203.0.113.99"),
+                        ("X-Forwarded-For", "198.51.100.60"),
+                    ]
+                ),
+            )
+            assert blocked.status_code == 429
+
+            other = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers=httpx.Headers(
+                    [
+                        ("X-Forwarded-For", "203.0.113.99"),
+                        ("X-Forwarded-For", "198.51.100.61"),
+                    ]
+                ),
+            )
+            assert other.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_duplicate_x_forwarded_proto_fields_use_last_field() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(trust_proxy_headers=True)
+    async with gateway(settings, make_config(), handler) as (app, client):
+        page = await client.get(
+            "/ui",
+            headers=httpx.Headers(
+                [
+                    ("X-Forwarded-Proto", "http"),
+                    ("X-Forwarded-Proto", "https"),
+                ]
+            ),
+        )
+        assert page.status_code == 200
+        assert "secure" in page.headers["set-cookie"].lower()
+
+        other = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1",
+        )
+        async with other:
+            reverse = await other.get(
+                "/ui",
+                headers=httpx.Headers(
+                    [
+                        ("X-Forwarded-Proto", "https"),
+                        ("X-Forwarded-Proto", "http"),
+                    ]
+                ),
+            )
+        assert reverse.status_code == 200
+        assert "secure" not in reverse.headers["set-cookie"].lower()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_x_real_ip_fields_use_last_non_empty_field() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        admin_api_key=ADMIN_KEY,
+        trust_proxy_headers=True,
+        trusted_proxies="10.0.0.0/8",
+    )
+    async with gateway(settings, make_config(), handler) as (app, _client):
+        remote = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("10.0.0.11", 2352)),
+            base_url="http://127.0.0.1",
+        )
+        async with remote:
+            page = await remote.get("/ui")
+            csrf = _input_csrf(page.text)
+            for _ in range(5):
+                failed = await remote.post(
+                    "/ui/login",
+                    data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                    headers=httpx.Headers(
+                        [
+                            ("X-Real-IP", "203.0.113.70"),
+                            ("X-Real-IP", "198.51.100.70"),
+                        ]
+                    ),
+                )
+                assert failed.status_code == 401
+            blocked = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers=httpx.Headers(
+                    [
+                        ("X-Real-IP", "203.0.113.71"),
+                        ("X-Real-IP", "198.51.100.70"),
+                    ]
+                ),
+            )
+            assert blocked.status_code == 429
+
+            other = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers=httpx.Headers(
+                    [
+                        ("X-Real-IP", "203.0.113.71"),
+                        ("X-Real-IP", "198.51.100.71"),
+                    ]
+                ),
+            )
+            assert other.status_code == 401
+
+            trailing_empty = await remote.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers=httpx.Headers(
+                    [
+                        ("X-Real-IP", "198.51.100.71"),
+                        ("X-Real-IP", "198.51.100.70"),
+                        ("X-Real-IP", ""),
+                    ]
+                ),
+            )
+            assert trailing_empty.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_ipv4_mapped_ipv6_peer_and_xff_are_normalized() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(
+        admin_api_key=ADMIN_KEY,
+        trust_proxy_headers=True,
+    )
+    async with gateway(settings, make_config(), handler) as (app, _client):
+        proto_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("::ffff:127.0.0.1", 2353)),
+            base_url="http://127.0.0.1",
+        )
+        async with proto_client:
+            page = await proto_client.get("/ui", headers={"X-Forwarded-Proto": "https"})
+            assert page.status_code == 200
+            assert "secure" in page.headers["set-cookie"].lower()
+
+        mapped = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("::ffff:127.0.0.1", 2353)),
+            base_url="http://127.0.0.1",
+        )
+        async with mapped:
+            page = await mapped.get("/ui")
+            assert page.status_code == 200
+            csrf = _input_csrf(page.text)
+            for _ in range(5):
+                failed = await mapped.post(
+                    "/ui/login",
+                    data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                    headers={"X-Forwarded-For": "::ffff:203.0.113.9"},
+                )
+                assert failed.status_code == 401
+            blocked = await mapped.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={"X-Forwarded-For": "203.0.113.9"},
+            )
+            assert blocked.status_code == 429
+
+            other = await mapped.post(
+                "/ui/login",
+                data={"admin_key": "wrong-key-000000000000", "csrf_token": csrf},
+                headers={"X-Forwarded-For": "203.0.113.10"},
+            )
+            assert other.status_code == 401
+
+
+def test_duplicate_forwarding_fields_from_raw_asgi_scope() -> None:
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/ui/login",
+        "headers": [
+            (b"x-forwarded-for", b"203.0.113.9"),
+            (b"x-forwarded-for", b"198.51.100.7"),
+            (b"x-real-ip", b"203.0.113.80"),
+        ],
+        "query_string": b"",
+        "client": ("10.0.0.7", 1),
+    }
+    networks = parse_trusted_proxies("10.0.0.0/8")
+    assert (
+        throttle_peer(
+            Request(scope),
+            trust_proxy_headers=True,
+            admin_key=ADMIN_KEY,
+            trusted_proxies=networks,
+        )
+        == "198.51.100.7"
+    )
+
+
+def test_trusted_proxy_helpers_fail_closed_on_missing_or_invalid_peer() -> None:
+    networks = parse_trusted_proxies("127.0.0.0/8,::1/128,10.0.0.0/8")
+    default_networks = parse_trusted_proxies("127.0.0.0/8,::1/128")
+    assert is_trusted_proxy("127.0.0.1", networks) is True
+    assert is_trusted_proxy("::1", networks) is True
+    assert is_trusted_proxy("10.0.0.7", networks) is True
+    assert is_trusted_proxy("11.0.0.7", networks) is False
+    assert is_trusted_proxy(None, networks) is False
+    assert is_trusted_proxy("", networks) is False
+    assert is_trusted_proxy("not-an-ip", networks) is False
+    assert is_trusted_proxy("::ffff:127.0.0.1", default_networks) is True
+    assert is_trusted_proxy("::ffff:10.0.0.7", networks) is True
+
+    def request(headers: dict[str, str], client: tuple[str, int] | None) -> Request:
+        scope: dict[str, Any] = {
+            "type": "http",
+            "method": "POST",
+            "path": "/ui/login",
+            "headers": [
+                (name.lower().encode("latin-1"), value.encode("latin-1"))
+                for name, value in headers.items()
+            ],
+            "query_string": b"",
+        }
+        if client is not None:
+            scope["client"] = client
+        return Request(scope)
+
+    missing_peer = request({"X-Forwarded-For": "203.0.113.9"}, None)
+    assert (
+        throttle_peer(
+            missing_peer,
+            trust_proxy_headers=True,
+            admin_key=ADMIN_KEY,
+            trusted_proxies=networks,
+        )
+        == "unknown"
+    )
+    invalid_peer = request({"X-Forwarded-For": "203.0.113.9"}, ("not-an-ip", 1))
+    assert (
+        throttle_peer(
+            invalid_peer,
+            trust_proxy_headers=True,
+            admin_key=ADMIN_KEY,
+            trusted_proxies=networks,
+        )
+        == "not-an-ip"
+    )
+    mapped_xff = request(
+        {"X-Forwarded-For": "::ffff:203.0.113.9"},
+        ("127.0.0.1", 1),
+    )
+    assert (
+        throttle_peer(
+            mapped_xff,
+            trust_proxy_headers=True,
+            admin_key=ADMIN_KEY,
+            trusted_proxies=default_networks,
+        )
+        == "203.0.113.9"
+    )
+    crlf_xff = request(
+        {"X-Forwarded-For": "198.51.100.7\r\nX-Injected: 1"},
+        ("127.0.0.1", 1),
+    )
+    assert (
+        throttle_peer(
+            crlf_xff,
+            trust_proxy_headers=True,
+            admin_key=ADMIN_KEY,
+            trusted_proxies=default_networks,
+        )
+        == "127.0.0.1"
+    )
+
+
+def test_invalid_trusted_proxies_is_settings_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FP_TRUSTED_PROXIES", raising=False)
+    default = Settings(_env_file=None, api_keys="q" * 32)
+    assert default.trusted_proxies == "127.0.0.0/8,::1/128"
+
+    for value in ("not-a-proxy", "127.0.0.0/8,10.0.0.0/33", "127.0.0.1/not-a-prefix"):
+        with pytest.raises(ValueError):
+            Settings(_env_file=None, api_keys="q" * 32, trusted_proxies=value)
+
+
+@pytest.mark.asyncio
 async def test_admin_throttle_uses_forwarded_for_when_enabled() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
@@ -1184,6 +1713,7 @@ async def test_admin_throttle_uses_forwarded_for_when_enabled() -> None:
     settings = make_settings(
         admin_api_key=ADMIN_KEY,
         trust_proxy_headers=True,
+        trusted_proxies="10.0.0.0/8",
     )
     async with gateway(settings, make_config(), handler) as (app, _client):
         remote = httpx.AsyncClient(
@@ -1196,7 +1726,7 @@ async def test_admin_throttle_uses_forwarded_for_when_enabled() -> None:
                     "/admin/status",
                     headers={
                         "X-Admin-Key": "wrong-key-000000000000",
-                        "X-Forwarded-For": "198.51.100.20",
+                        "X-Forwarded-For": "203.0.113.30, 198.51.100.20",
                     },
                 )
                 assert failed.status_code == 403
@@ -1204,7 +1734,7 @@ async def test_admin_throttle_uses_forwarded_for_when_enabled() -> None:
                 "/admin/status",
                 headers={
                     "X-Admin-Key": "wrong-key-000000000000",
-                    "X-Forwarded-For": "198.51.100.20",
+                    "X-Forwarded-For": "203.0.113.31, 198.51.100.20",
                 },
             )
             assert blocked.status_code == 429
@@ -1212,14 +1742,14 @@ async def test_admin_throttle_uses_forwarded_for_when_enabled() -> None:
                 "/admin/status",
                 headers={
                     "X-Admin-Key": "wrong-key-000000000000",
-                    "X-Forwarded-For": "198.51.100.21",
+                    "X-Forwarded-For": "203.0.113.31, 198.51.100.21",
                 },
             )
             assert other.status_code == 403
 
 
 @pytest.mark.asyncio
-async def test_admin_413_keeps_cors_headers() -> None:
+async def test_admin_413_keeps_security_headers_without_cors() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
@@ -1238,7 +1768,66 @@ async def test_admin_413_keeps_cors_headers() -> None:
             },
         )
     assert response.status_code == 413
-    assert response.headers["access-control-allow-origin"] == "https://admin.example"
+    assert response.json()["error"]["code"] == "payload_too_large"
+    assert response.headers["connection"] == "close"
+    assert "access-control-allow-origin" not in response.headers
+    assert "access-control-allow-methods" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_keyless_loopback_safe_get_rejects_foreign_origin(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(tmp_path / "tokens.json"))
+    monkeypatch.setenv("FP_DEEPSEEK_REPO", str(tmp_path / "deepseek-repo"))
+    monkeypatch.setenv("FP_QWEN_REPO", str(tmp_path / "qwen-repo"))
+    monkeypatch.setenv("FP_GLM_REPO", str(tmp_path / "glm-repo"))
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, _client):
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 43210)),
+            base_url="http://127.0.0.1",
+        )
+        async with client:
+            for path in ("/admin/auth", "/ui"):
+                foreign = await client.get(path, headers={"Origin": "http://other.test"})
+                assert foreign.status_code == 403
+                null_origin = await client.get(path, headers={"Origin": "null"})
+                assert null_origin.status_code == 403
+                missing = await client.get(path)
+                assert missing.status_code == 200
+                same_origin = await client.get(path, headers={"Origin": "http://127.0.0.1"})
+                assert same_origin.status_code == 200
+                # Keyless loopback ignores X-Forwarded-Proto for the expected scheme.
+                spoofed = await client.get(
+                    path,
+                    headers={"Origin": "https://127.0.0.1", "X-Forwarded-Proto": "https"},
+                )
+                assert spoofed.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_keyless_loopback_origin_uses_host_header(tmp_path, monkeypatch) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    monkeypatch.setenv("FP_AUTH_STORE_PATH", str(tmp_path / "tokens.json"))
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, _client):
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 43211)),
+            base_url="http://localhost:8000",
+        )
+        async with client:
+            same = await client.get("/ui", headers={"Origin": "http://localhost:8000"})
+            assert same.status_code == 200
+            wrong_port = await client.get("/ui", headers={"Origin": "http://localhost"})
+            assert wrong_port.status_code == 403
+            wrong_host = await client.get("/ui", headers={"Origin": "http://127.0.0.1:8000"})
+            assert wrong_host.status_code == 403
 
 
 @pytest.mark.asyncio

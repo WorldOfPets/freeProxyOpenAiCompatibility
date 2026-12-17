@@ -104,12 +104,13 @@ class RemoveResult:
     missing: list[Path] = field(default_factory=list)
     root: Path | None = None
     sub: Path | None = None
-    # Internal plan detail; deliberately absent from ``as_json`` so the JSON
-    # shape stays {ok, dry_run, bundle, removed, missing, root, sub}.
+    # Planned targets for a dry run. ``as_json`` includes them as
+    # ``would_remove`` only when ``dry_run`` is true, keeping the removal JSON
+    # shape {ok, dry_run, bundle, removed, missing, root, sub} unchanged.
     would_remove: list[Path] = field(default_factory=list)
 
     def as_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "dry_run": self.dry_run,
             "bundle": str(self.bundle),
@@ -118,6 +119,9 @@ class RemoveResult:
             "root": str(self.root) if self.root is not None else None,
             "sub": str(self.sub) if self.sub is not None else None,
         }
+        if self.dry_run:
+            payload["would_remove"] = [str(path) for path in self.would_remove]
+        return payload
 
 
 def _warn(message: str) -> None:

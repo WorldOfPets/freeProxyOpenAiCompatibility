@@ -202,6 +202,48 @@ def test_arena_parser_openai_chunk():
     assert reasoning == "why"
 
 
+def test_arena_parser_tracks_terminal_frames():
+    content_only = ArenaStreamParser()
+    content_only.handle_line('a0:"partial"')
+    assert content_only.saw_terminal is False
+
+    done = ArenaStreamParser()
+    done.handle_line("data: [DONE]")
+    assert done.saw_terminal is True
+
+    ad_frame = ArenaStreamParser()
+    ad_frame.handle_line('ad:{"finishReason":"stop"}')
+    assert ad_frame.saw_terminal is True
+
+    chunk = ArenaStreamParser()
+    chunk.handle_line(
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {"content": "hi"},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        )
+    )
+    assert chunk.saw_terminal is False
+    chunk.handle_line(
+        json.dumps(
+            {
+                "choices": [
+                    {
+                        "delta": {"content": "!"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        )
+    )
+    assert chunk.saw_terminal is True
+
+
 def test_parse_model_catalog_filters_and_deduplicates():
     models = parse_model_catalog(
         [
@@ -441,6 +483,58 @@ async def test_arena_stream_empty_response_emits_error_event(tmp_path, lines):
     assert b"Arena returned an empty response" in body
     assert b'"finish_reason": "stop"' not in body
     assert b"data: [DONE]" in body
+
+
+@pytest.mark.asyncio
+async def test_arena_native_nonstream_truncated_stream_raises(tmp_path):
+    transport = FakeTransport(['a0:"partial"'])
+    service = ArenaService(_store(tmp_path), transport, FakeCatalog())
+    try:
+        with pytest.raises(NativeError) as exc_info:
+            await service.chat(
+                {"model": "model-one", "messages": [{"role": "user", "content": "hi"}]}
+            )
+    finally:
+        await service.aclose()
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.code == "stream_incomplete"
+
+
+@pytest.mark.asyncio
+async def test_arena_stream_chat_truncated_stream_emits_incomplete_error(tmp_path):
+    service = ArenaService(_store(tmp_path), FakeTransport(), FakeCatalog())
+    payload = {"model": "model-one", "messages": [{"role": "user", "content": "hi"}]}
+    try:
+        body = b"".join(
+            [
+                chunk
+                async for chunk in service.stream_chat(payload, FakeCompletion(['a0:"partial"']))
+            ]
+        )
+    finally:
+        await service.aclose()
+
+    assert b'"code": "stream_incomplete"' in body
+    assert b"Arena stream ended before a terminal frame" in body
+    assert b'"finish_reason": "stop"' not in body
+    assert b'"usage"' not in body
+    assert b"data: [DONE]" in body
+
+
+@pytest.mark.asyncio
+async def test_arena_nonstream_completes_on_done_without_ad_frame(tmp_path):
+    transport = FakeTransport(['a0:"hello"', "data: [DONE]"])
+    service = ArenaService(_store(tmp_path), transport, FakeCatalog())
+    try:
+        result = await service.chat(
+            {"model": "model-one", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    finally:
+        await service.aclose()
+
+    assert result["choices"][0]["message"]["content"] == "hello"
+    assert result["choices"][0]["finish_reason"] == "stop"
 
 
 @pytest.mark.asyncio

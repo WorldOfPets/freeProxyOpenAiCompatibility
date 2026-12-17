@@ -17,6 +17,7 @@ from ..auth.yandex_state import yandex_auth_state
 from ..config import RateLimitProfile, env_value
 from ..errors import ProviderNotFound
 from ..profiles import build_client_policy, build_provider_policy
+from ..sanitize import safe_path
 
 
 def egress_payload(state: Any) -> dict[str, Any]:
@@ -214,12 +215,12 @@ def auth_status_payload(
         store_folder_id=store_entry.get("folder_id"),
     )
     return {
-        "store": str(paths.store),
+        "store": safe_path(paths.store),
         "providers": providers,
         "repos": {
-            "deepseek": str(paths.deepseek_repo),
-            "qwen": str(paths.qwen_repo),
-            "glm": str(paths.glm_repo),
+            "deepseek": safe_path(paths.deepseek_repo),
+            "qwen": safe_path(paths.qwen_repo),
+            "glm": safe_path(paths.glm_repo),
         },
     }
 
