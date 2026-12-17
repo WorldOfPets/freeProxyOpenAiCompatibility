@@ -3,148 +3,148 @@
 Переменные `.env` и окружения процесса (префикс `FP_*`, кроме `GIGA_*`/`YANDEX_*`). Приоритет источников — [ниже](#порядок-приоритета).
 
 ## Сеть и сервис
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_HOST` | `127.0.0.1` | hostname, IPv4, `*`/`0.0.0.0` или IPv6 (`[::1]`, `::1`); bind нормализует `*` → `0.0.0.0` и `[::1]` → `::1` (в URL скобки остаются); порт IPv6 только через `FP_PORT`/`--port`; порт в значении, схема, пусто или битые скобки — ошибка на старте |
-| `FP_PORT` | `8080` | `1..65535`, только цифры (пусто = `8080`); невалидное значение — ошибка с именем `FP_PORT`; fail-closed для `freeproxy-up`/`freeproxy-init` (см. ниже) |
-| `FP_SERVER_LIMIT_CONCURRENCY` | `128` | лимит соединений uvicorn |
-| `FP_ENVIRONMENT` | `local` | метка окружения в `/health`, `/admin/status` и UI |
-| `FP_APP_NAME` | `FreeProxyAPI` | имя сервиса в `/health` и `/admin/status` |
-| `FP_VERSION` | `0.1.0` | версия в `/health`, `/admin/status` и UI |
+|`FP_HOST`|`127.0.0.1`|hostname, IPv4, `*`/`0.0.0.0` или IPv6 (`[::1]`, `::1`); bind нормализует `*` → `0.0.0.0` и `[::1]` → `::1` (в URL скобки остаются); порт IPv6 только через `FP_PORT`/`--port`; порт в значении, схема, пусто или битые скобки — ошибка на старте|
+|`FP_PORT`|`8080`|`1..65535`, только цифры (пусто = `8080`); невалидное значение — ошибка с именем `FP_PORT`; fail-closed для `freeproxy-up`/`freeproxy-init` (см. ниже)|
+|`FP_SERVER_LIMIT_CONCURRENCY`|`128`|лимит соединений uvicorn|
+|`FP_ENVIRONMENT`|`local`|метка окружения в `/health`, `/admin/status` и UI|
+|`FP_APP_NAME`|`FreeProxyAPI`|имя сервиса в `/health` и `/admin/status`|
+|`FP_VERSION`|`0.1.0`|версия в `/health`, `/admin/status` и UI|
 
 ## Доступ клиентов и админка
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
-| `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только loopback |
-| `FP_ADMIN_API_KEY` | пусто | ключ `/ui` и `/admin/*`; новый `.env` получает готовый ключ, публичная заглушка заменяется автоматически, пустое/отсутствующее значение в существующем `.env` не заполняется (см. [матрицу](#fp_admin_api_key-в-новом-и-существующем-env)); пусто — `403`, пока не включён `FP_LOCAL_UI` |
-| `FP_LOCAL_UI` | `false` | `/ui` и `/admin/*` без admin key только с loopback; включать вручную на одной машине, reverse proxy на том же хосте не определяется |
-| `FP_TRUST_PROXY_HEADERS` | `false` | доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` только если прямой peer входит в `FP_TRUSTED_PROXIES` (для UI/admin также нужен `FP_ADMIN_API_KEY`); только для доверенного прокси, очищающего клиентские заголовки |
-| `FP_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | CSV IP/CIDR доверенных proxy для `FP_TRUST_PROXY_HEADERS`; пусто — никому; невалидное значение — ошибка на старте; удалённый proxy нужно указать явно |
+|`FP_API_KEYS`|пусто|клиентские ключи через запятую, минимум 16 символов|
+|`FP_ALLOW_ANONYMOUS`|`false`|разрешить без ключа при пустом `FP_API_KEYS`; только loopback|
+|`FP_ADMIN_API_KEY`|пусто|ключ `/ui` и `/admin/*`; новый `.env` получает готовый ключ, публичная заглушка заменяется автоматически, пустое/отсутствующее значение в существующем `.env` не заполняется (см. [матрицу](#fp_admin_api_key-в-новом-и-существующем-env)); пусто — `403`, пока не включён `FP_LOCAL_UI`|
+|`FP_LOCAL_UI`|`false`|`/ui` и `/admin/*` без admin key только с loopback; включать вручную на одной машине, reverse proxy на том же хосте не определяется|
+|`FP_TRUST_PROXY_HEADERS`|`false`|доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` только если прямой peer входит в `FP_TRUSTED_PROXIES` (для UI/admin также нужен `FP_ADMIN_API_KEY`); только для доверенного прокси, очищающего клиентские заголовки|
+|`FP_TRUSTED_PROXIES`|`127.0.0.0/8,::1/128`|CSV IP/CIDR доверенных proxy для `FP_TRUST_PROXY_HEADERS`; пусто — никому; невалидное значение — ошибка на старте; удалённый proxy нужно указать явно|
 
 ## Лимиты и очередь
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`, см. [rate-limiting.md](rate-limiting.md) |
-| `FP_CLIENT_RPM` | `30` | запросов/мин на клиента |
-| `FP_CLIENT_MAX_CONCURRENCY` | `2` | одновременных запросов на клиента |
-| `FP_CLIENT_DAILY_REQUESTS` | `1000` | запросов/сутки на клиента с ключом |
-| `FP_ANONYMOUS_DAILY_REQUESTS` | `1000` | запросов/сутки на анонимного клиента (демо-лаунчеры ставят `5`) |
-| `FP_GLOBAL_RPM` | `60` | запросов/мин на весь шлюз |
-| `FP_GLOBAL_MAX_CONCURRENCY` | `8` | одновременных запросов |
-| `FP_GLOBAL_QUEUE_TIMEOUT_SECONDS` | `10` | сколько ждать общий слот |
+|`FP_RATE_LIMIT_PROFILE`|`balanced`|`safe` / `balanced` / `max`, см. [rate-limiting.md](rate-limiting.md)|
+|`FP_CLIENT_RPM`|`30`|запросов/мин на клиента|
+|`FP_CLIENT_MAX_CONCURRENCY`|`2`|одновременных запросов на клиента|
+|`FP_CLIENT_DAILY_REQUESTS`|`1000`|запросов/сутки на клиента с ключом|
+|`FP_ANONYMOUS_DAILY_REQUESTS`|`1000`|запросов/сутки на анонимного клиента (демо-лаунчеры ставят `5`)|
+|`FP_GLOBAL_RPM`|`60`|запросов/мин на весь шлюз|
+|`FP_GLOBAL_MAX_CONCURRENCY`|`8`|одновременных запросов|
+|`FP_GLOBAL_QUEUE_TIMEOUT_SECONDS`|`10`|сколько ждать общий слот|
 
 ## Тело запроса, ответ и генерация
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_MAX_BODY_BYTES` | `8000000` | максимум тела запроса `/v1` |
-| `FP_CONTROL_MAX_BODY_BYTES` | `524288` | максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`); у `/ui/api/test-chat` route-лимит 4 MiB с тем же cap |
-| `FP_BODY_READ_TIMEOUT_SECONDS` | `30` | таймаут чтения тела |
-| `FP_MAX_UPSTREAM_BYTES` | `16000000` | максимум ответа upstream |
-| `FP_MAX_OUTPUT_TOKENS` | `8192` | максимум `max_tokens` |
-| `FP_DEFAULT_MAX_TOKENS` | `4096` | подставляется, если клиент не указал |
-| `FP_STRICT_MODELS` | `false` | запрещать неизвестные bare-модели |
-| `FP_DEFAULT_ALIAS` | `auto` | алиас, если клиент не указал модель; должен быть в `aliases` файла `config/providers.json`, иначе ошибка на старте |
+|`FP_MAX_BODY_BYTES`|`8000000`|максимум тела запроса `/v1`|
+|`FP_CONTROL_MAX_BODY_BYTES`|`524288`|максимум JSON-тела `/ui/api` и `/admin` (не больше `FP_MAX_BODY_BYTES`); у `/ui/api/test-chat` route-лимит 4 MiB с тем же cap|
+|`FP_BODY_READ_TIMEOUT_SECONDS`|`30`|таймаут чтения тела|
+|`FP_MAX_UPSTREAM_BYTES`|`16000000`|максимум ответа upstream|
+|`FP_MAX_OUTPUT_TOKENS`|`8192`|максимум `max_tokens`|
+|`FP_DEFAULT_MAX_TOKENS`|`4096`|подставляется, если клиент не указал|
+|`FP_STRICT_MODELS`|`false`|запрещать неизвестные bare-модели|
+|`FP_DEFAULT_ALIAS`|`auto`|алиас, если клиент не указал модель; должен быть в `aliases` файла `config/providers.json`, иначе ошибка на старте|
 
 ## Провайдеры, discovery и таймауты
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_PROVIDERS_FILE` | `config/providers.json` | реестр провайдеров |
-| `FP_MODEL_DISCOVERY_TTL_SECONDS` | `300` | период обновления `/models` |
-| `FP_MODEL_DISCOVERY_TIMEOUT_SECONDS` | `5` | таймаут одного запроса обновления `/models` |
-| `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` | `10` | connect-таймаут сетевых клиентов (read — `timeout_seconds`; у in-process ASGI фазы connect нет) |
-| `FP_DEMO_PROVIDER` | `false` | демо-провайдер Pollinations (без ключа; локально 60/мин, 1000/день) |
-| `FP_DEMO_ONLY` | `false` | отключает не-демо провайдеров; требует включённого демо (демо-лаунчеры ставят `1`) |
+|`FP_PROVIDERS_FILE`|`config/providers.json`|реестр провайдеров|
+|`FP_MODEL_DISCOVERY_TTL_SECONDS`|`300`|период обновления `/models`|
+|`FP_MODEL_DISCOVERY_TIMEOUT_SECONDS`|`5`|таймаут одного запроса обновления `/models`|
+|`FP_REQUEST_CONNECT_TIMEOUT_SECONDS`|`10`|connect-таймаут сетевых клиентов (read — `timeout_seconds`; у in-process ASGI фазы connect нет)|
+|`FP_DEMO_PROVIDER`|`false`|демо-провайдер Pollinations (без ключа; локально 60/мин, 1000/день)|
+|`FP_DEMO_ONLY`|`false`|отключает не-демо провайдеров; требует включённого демо (демо-лаунчеры ставят `1`)|
 
 ## Egress-прокси
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_PROXY_URLS` | пусто | CSV HTTP(S)/SOCKS5-прокси; credentials в URL не логируются |
-| `FP_PROXY_MODE` | `off` | `off`, `egress` или `all`; при `egress`/`all` нужен непустой `FP_PROXY_URLS` |
-| `FP_PROXY_REGIONS` | пусто | JSON `safe_url` → регион; пусто — регионов нет; синтаксис, дубли и неизвестные proxy проверяются на старте даже при `off` |
-| `FP_PROXY_ALLOW_PRIVATE` | `false` | разрешить loopback/private/link-local прокси; только для тестов/доверенного sidecar |
-| `FP_PROXY_HEALTH_URL` | `https://1.1.1.1/cdn-cgi/trace` | HTTP(S)-URL без credentials/query/fragment для проверки прокси |
-| `FP_PROXY_HEALTH_INTERVAL_SECONDS` | `60` | период активной проверки |
-| `FP_PROXY_HEALTH_TIMEOUT_SECONDS` | `5` | таймаут одной проверки |
-| `FP_PROXY_FAILURE_THRESHOLD` | `2` | сколько подряд неудач делают endpoint нездоровым |
-| `FP_PROXY_COOLDOWN_SECONDS` | `60` | пауза перед повторной проверкой нездорового endpoint |
-| `FP_PROXY_MAX_ATTEMPTS` | `2` | сколько endpoint'ов пробовать за запрос (только replayable body) |
+|`FP_PROXY_URLS`|пусто|CSV HTTP(S)/SOCKS5-прокси; credentials в URL не логируются|
+|`FP_PROXY_MODE`|`off`|`off`, `egress` или `all`; при `egress`/`all` нужен непустой `FP_PROXY_URLS`|
+|`FP_PROXY_REGIONS`|пусто|JSON `safe_url` → регион; пусто — регионов нет; синтаксис, дубли и неизвестные proxy проверяются на старте даже при `off`|
+|`FP_PROXY_ALLOW_PRIVATE`|`false`|разрешить loopback/private/link-local прокси; только для тестов/доверенного sidecar|
+|`FP_PROXY_HEALTH_URL`|`https://1.1.1.1/cdn-cgi/trace`|HTTP(S)-URL без credentials/query/fragment для проверки прокси|
+|`FP_PROXY_HEALTH_INTERVAL_SECONDS`|`60`|период активной проверки|
+|`FP_PROXY_HEALTH_TIMEOUT_SECONDS`|`5`|таймаут одной проверки|
+|`FP_PROXY_FAILURE_THRESHOLD`|`2`|сколько подряд неудач делают endpoint нездоровым|
+|`FP_PROXY_COOLDOWN_SECONDS`|`60`|пауза перед повторной проверкой нездорового endpoint|
+|`FP_PROXY_MAX_ATTEMPTS`|`2`|сколько endpoint'ов пробовать за запрос (только replayable body)|
 
 Режимы, SOCKS5, регионы и health — [egress-proxy.md](egress-proxy.md).
 
 ## Авторизация и профили браузера
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_AUTH_STORE_PATH` | `secrets/tokens.json` | хранилище токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее) |
-| `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
-| `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
-| `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
-| `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа, целое `> 0` |
-| `FP_AUTH_PASSPHRASE` | пусто | фраза для `freeproxy-auth profile export/import` (окружение/`.env`; иначе скрытый ввод); `clear --provider all` удаляет её из `.env`; не держите рядом с архивом |
+|`FP_AUTH_STORE_PATH`|`secrets/tokens.json`|хранилище токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее)|
+|`FP_AUTH_BROWSER_DIR`|`secrets/browser`|профили Playwright|
+|`FP_AUTH_BROWSER_CHANNEL`|`chrome`|`chrome` или `chromium`|
+|`FP_AUTH_CHROME_PATH`|пусто|путь к Chrome/Edge для auth|
+|`FP_AUTH_TIMEOUT_SECONDS`|`600`|таймаут входа, целое `> 0`|
+|`FP_AUTH_PASSPHRASE`|пусто|фраза для `freeproxy-auth profile export/import` (окружение/`.env`; иначе скрытый ввод); `clear --provider all` удаляет её из `.env`; не держите рядом с архивом|
 
 ## Sticky chat
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_CHAT_SESSIONS_FILE` | рядом с token store | JSON для Sticky chat (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); `~` раскрывается; атомарная запись `0600` под cross-process lock; файл создаётся после первого commit; >8 MiB игнорируется; process-local — один worker; flush на shutdown; пусто — путь по умолчанию; не может совпадать с token store, `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json`, `FP_GLM_TOKENS_DB` (регистронезависимо) |
-| `FP_CHAT_LOCK_TIMEOUT_SECONDS` | `60` | ожидание lease `(provider, conversation_key)`; последний target — `429 chat_busy` с `Retry-After` ≤ 30 с, следующий target busy уходит в fallback |
-| `FP_CHAT_SESSION_MAX_ENTRIES` | `256` | максимум записей; старые вытесняются без активных lease; upstream-чаты не удаляются |
+|`FP_CHAT_SESSIONS_FILE`|рядом с token store|JSON для Sticky chat (`chat_sessions.json` в каталоге `FP_AUTH_STORE_PATH`); `~` раскрывается; атомарная запись `0600` под cross-process lock; файл создаётся после первого commit; >8 MiB игнорируется; process-local — один worker; flush на shutdown; пусто — путь по умолчанию; не может совпадать с token store (`FP_AUTH_STORE_PATH`), `.env`, `FP_PROVIDERS_FILE`, `config/providers.json`, `config/providers.local.json` (регистронезависимо)|
+|`FP_CHAT_LOCK_TIMEOUT_SECONDS`|`60`|ожидание lease `(provider, conversation_key)`; последний target — `429 chat_busy` с `Retry-After` ≤ 30 с, следующий target busy уходит в fallback|
+|`FP_CHAT_SESSION_MAX_ENTRIES`|`256`|максимум записей; старые вытесняются без активных lease; upstream-чаты не удаляются|
 
 ## Браузеры Qwen и Arena
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_QWEN_HEADLESS` | `true` | браузер Qwen без окна |
-| `FP_ARENA_HEADLESS` | `true` | экспериментальный браузер Arena без окна; в `.env.example` — `false` (видимый Chrome для Cloudflare/reCAPTCHA) |
+|`FP_QWEN_HEADLESS`|`true`|браузер Qwen без окна|
+|`FP_ARENA_HEADLESS`|`true`|экспериментальный браузер Arena без окна; в `.env.example` — `false` (видимый Chrome для Cloudflare/reCAPTCHA)|
 
 ## HITL-верификация
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_VERIFICATION_MODE` | `hybrid` | `hybrid`, `async` или `off`, см. [verification.md](verification.md) |
-| `FP_VERIFICATION_HOLD_SECONDS` | `90` | удержание запроса в `hybrid` (меньше TTL) |
-| `FP_VERIFICATION_MAX_PARKED_PER_CLIENT` | `2` | удерживаемых запросов на один ключ |
-| `FP_VERIFICATION_TTL_SECONDS` | `600` | срок жизни сессии верификации |
-| `FP_VERIFICATION_MAX_ATTEMPTS` | `3` | раундов проверки до `failed` |
-| `FP_VERIFICATION_RETRY_AFTER_SECONDS` | `5` | `Retry-After` для `503 verification_required` |
-| `FP_VERIFICATION_FALLBACK_ON_TIMEOUT` | `false` | продолжить alias fallback после hold-timeout |
+|`FP_VERIFICATION_MODE`|`hybrid`|`hybrid`, `async` или `off`, см. [verification.md](verification.md)|
+|`FP_VERIFICATION_HOLD_SECONDS`|`90`|удержание запроса в `hybrid` (меньше TTL)|
+|`FP_VERIFICATION_MAX_PARKED_PER_CLIENT`|`2`|удерживаемых запросов на один ключ|
+|`FP_VERIFICATION_TTL_SECONDS`|`600`|срок жизни сессии верификации|
+|`FP_VERIFICATION_MAX_ATTEMPTS`|`3`|раундов проверки до `failed`|
+|`FP_VERIFICATION_RETRY_AFTER_SECONDS`|`5`|`Retry-After` для `503 verification_required`|
+|`FP_VERIFICATION_FALLBACK_ON_TIMEOUT`|`false`|продолжить alias fallback после hold-timeout|
 
 ## GigaChat
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `GIGA_AUTH_KEY` | пусто | authorization key; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается |
-| `GIGA_CLIENT_ID` | пусто | client id для Basic-авторизации (альтернатива ключу) |
-| `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
-| `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope (`..._PERS`, `..._B2B`, `..._CORP`) |
-| `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию (если есть в `models` провайдера) |
-| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-совместимый base URL |
-| `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
-| `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими Root+Sub CA |
-| `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
-| `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента |
+|`GIGA_AUTH_KEY`|пусто|authorization key; псевдоним `FP_GIGA_AUTH_KEY` тоже принимается|
+|`GIGA_CLIENT_ID`|пусто|client id для Basic-авторизации (альтернатива ключу)|
+|`GIGA_CLIENT_SECRET`|пусто|client secret (пара к `GIGA_CLIENT_ID`)|
+|`GIGA_SCOPE`|`GIGACHAT_API_PERS`|OAuth scope (`..._PERS`, `..._B2B`, `..._CORP`)|
+|`GIGA_MODEL`|`GigaChat-3-Ultra`|модель по умолчанию (если есть в `models` провайдера)|
+|`GIGA_BASE_URL`|`https://api.giga.chat/v1`|OpenAI-совместимый base URL|
+|`GIGA_TOKEN_URL`|`https://ngw.devices.sberbank.ru:9443/api/v2/oauth`|OAuth endpoint|
+|`GIGA_CA_BUNDLE`|пусто|объединённый PEM с российскими Root+Sub CA|
+|`GIGA_VERIFY_SSL`|`true`|`false` отключает проверку TLS (небезопасно)|
+|`GIGA_TIMEOUT_SECONDS`|`120`|таймаут HTTP-клиента|
 
 GigaChat — платный API (креденшелы, квоты, биллинг). Все `GIGA_*` принимают псевдонимы `FP_GIGA_*` во всех командах, включая `freeproxy-up`, `freeproxy-status` и doctor; подключение (Sber ID, scope, CA, `.env`, проверка) — [gigachat.md](gigachat.md).
 
 ## YandexGPT
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `YANDEX_API_KEY` | пусто | API-ключ (`Authorization: Api-Key`); альтернатива `login yandex`, env важнее token store |
-| `YANDEX_FOLDER_ID` | пусто | folder ID для `gpt://<folder>/<model>` и project-заголовков; альтернатива token store |
-| `YANDEX_BASE_URL` | `https://llm.api.cloud.yandex.net/v1` | base URL; в консоли может быть `ai.api.cloud.yandex.net` |
+|`YANDEX_API_KEY`|пусто|API-ключ (`Authorization: Api-Key`); альтернатива `login yandex`, env важнее token store|
+|`YANDEX_FOLDER_ID`|пусто|folder ID для `gpt://<folder>/<model>` и project-заголовков; альтернатива token store|
+|`YANDEX_BASE_URL`|`https://llm.api.cloud.yandex.net/v1`|base URL; в консоли может быть `ai.api.cloud.yandex.net`|
 
 По умолчанию провайдер выключен; включённому нужны `YANDEX_API_KEY` и `YANDEX_FOLDER_ID`; env/config важнее token store. `auto_enable`, `folder_id`, `model_template` и лимиты: [providers/yandexgpt.md](providers/yandexgpt.md).
 
 ## Legacy-пути
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_DEEPSEEK_REPO` | `../FreeDeepseekAPI` | только для `freeproxy-auth export` |
-| `FP_QWEN_REPO` | `../FreeQwenApi` | только для `freeproxy-auth export` |
-| `FP_GLM_REPO` | `../GLM-Free-API` | legacy-путь для admin-статуса и защиты путей vault; GLM export пишет `secrets/upstream.env` и путь не использует |
+|`FP_DEEPSEEK_REPO`|`../FreeDeepseekAPI`|только для `freeproxy-auth export`|
+|`FP_QWEN_REPO`|`../FreeQwenApi`|только для `freeproxy-auth export`|
+|`FP_GLM_REPO`|`../GLM-Free-API`|legacy-путь для admin-статуса и защиты путей vault; GLM export пишет `secrets/upstream.env` и путь не использует|
 
 ## Логи, CORS и остановка
-| Переменная | По умолчанию | Описание |
+|Переменная|По умолчанию|Описание|
 |---|---|---|
-| `FP_LOG_LEVEL` | `INFO` | уровень логов |
-| `FP_LOG_FORMAT` | `json` | `json` или `text` |
-| `FP_CORS_ORIGINS` | пусто | origins через запятую; только клиентский API (`/v1/*` и не-operator пути), не `/admin*`, `/ui*` (включая `OPTIONS` и ранние `413`/`408`) |
-| `FP_SHUTDOWN_TIMEOUT_SECONDS` | `15` | ожидание корректного завершения при остановке |
+|`FP_LOG_LEVEL`|`INFO`|уровень логов|
+|`FP_LOG_FORMAT`|`json`|`json` или `text`|
+|`FP_CORS_ORIGINS`|пусто|origins через запятую; только клиентский API (`/v1/*` и не-operator пути), не `/admin*`, `/ui*` (включая `OPTIONS` и ранние `413`/`408`)|
+|`FP_SHUTDOWN_TIMEOUT_SECONDS`|`15`|ожидание корректного завершения при остановке|
 
 ## `FP_PORT` и fail-closed
 - Допустимо целое из десятичных цифр `1..65535`; пусто = `8080`; `+1`, `1_000` отклоняются; `freeproxy-up`/`freeproxy-init` отклоняют `0`, `>65535` и нечисловые значения **до** записи `.env`, бэкапа и запуска.
@@ -153,12 +153,12 @@ GigaChat — платный API (креденшелы, квоты, биллин�
 - `freeproxy-status`, `freeproxy-check` и `freeproxy-down` могут использовать `8080` при невалидном значении (display/probe/best-effort stop), но `.env` остаётся невалидным для запуска.
 
 ## `FP_ADMIN_API_KEY` в новом и существующем `.env`
-| Ситуация | Что делает `freeproxy-up` |
+|Ситуация|Что делает `freeproxy-up`|
 |---|---|
-| `.env` отсутствует | создаёт файл и генерирует клиентский и admin ключи |
-| `FP_ADMIN_API_KEY` пуст/отсутствует | не заполняет: `/ui` и `/admin/*` отвечают `403`, пока не задан `FP_LOCAL_UI` |
-| `FP_ADMIN_API_KEY` — публичная заглушка | заменяет новым ключом (с бэкапом); реальные ключи не трогает |
-| `--force-env` | пересоздаёт `.env` и оба ключа (с бэкапом) |
+|`.env` отсутствует|создаёт файл и генерирует клиентский и admin ключи|
+|`FP_ADMIN_API_KEY` пуст/отсутствует|не заполняет: `/ui` и `/admin/*` отвечают `403`, пока не задан `FP_LOCAL_UI`|
+|`FP_ADMIN_API_KEY` — публичная заглушка|заменяет новым ключом (с бэкапом); реальные ключи не трогает|
+|`--force-env`|пересоздаёт `.env` и оба ключа (с бэкапом)|
 
 `--local-ui` — явный режим: очищает `FP_ADMIN_API_KEY` и пишет `FP_LOCAL_UI=1` (UI без ключа только с loopback).
 
@@ -171,12 +171,12 @@ GigaChat — платный API (креденшелы, квоты, биллин�
 Для `FP_HOST`/`FP_PORT` CLI важнее env: `freeproxy --host HOST --port PORT` действует только для процесса и не пишет `.env`. `--help`/`--version` завершаются без запуска; `uv run python -m freeproxy --help` = `uv run freeproxy --help`. Подробнее: [installation.md](installation.md).
 
 ## Коды выхода `freeproxy-init --check`
-| Код | Когда |
+|Код|Когда|
 |---|---|
-| `0` | нет ERROR в preflight и сквозная проверка прошла; пропущенный chat не ошибка |
-| `1` | есть ERROR; ключа нет или он заглушка (кроме `FP_ALLOW_ANONYMOUS=true`); `health`/`readyz`/`models` (с `--chat` и chat) вернули FAIL |
-| `2` | ошибка argparse: неизвестный флаг, `--chat` без `--check` и т.п. |
-| `130` | Ctrl+C или отмена мастера |
+|`0`|нет ERROR в preflight и сквозная проверка прошла; пропущенный chat не ошибка|
+|`1`|есть ERROR; ключа нет или он заглушка (кроме `FP_ALLOW_ANONYMOUS=true`); `health`/`readyz`/`models` (с `--chat` и chat) вернули FAIL|
+|`2`|ошибка argparse: неизвестный флаг, `--chat` без `--check` и т.п.|
+|`130`|Ctrl+C или отмена мастера|
 
 `--check` без `--chat` даёт chat `SKIP`; `/readyz` всё равно проверяется (FAIL → `1`). С `--chat` запрос уходит даже при неготовом `/readyz`. `--help`/`--version` дают `0` без проверок; `InitializerError` мастера → `1`.
 

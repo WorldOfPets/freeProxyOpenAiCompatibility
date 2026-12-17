@@ -4,7 +4,14 @@
 The checker scans ``docs/**/*.md`` and validates that every document has
 exactly one H1 heading, a non-empty introduction before the first H2, no
 overlong non-table prose lines and is reachable from ``README.md`` through
-relative Markdown links. Fenced code blocks are ignored for Markdown checks.
+relative Markdown links (including image links nested in link labels such as
+``[![alt](img)](docs/target.md)``). Fenced code blocks are ignored for Markdown
+checks.
+
+Missing ``docs/`` or ``README.md`` and non-UTF-8 Markdown files are reported as
+findings instead of being silently skipped or raising a traceback. When
+``README.md`` is missing, reachability is not evaluated and no documents are
+reported as orphans.
 
 Usage:
     uv run python scripts/check_docs_structure.py [ROOT]
@@ -34,7 +41,6 @@ SKIP_DIRS = {
     "node_modules",
     "secrets",
 }
-LINK_START_RE = re.compile(r"\[[^\]]*\]\(")
 HEADING_RE = re.compile(r"^#{1,6}\s+")
 H1_RE = re.compile(r"^#\s+")
 H2_RE = re.compile(r"^##\s+")
@@ -122,6 +128,22 @@ def _mask_inline(text: str) -> str:
     return "".join(chars)
 
 
+def _find_bracket_close(masked: str, start: int) -> int | None:
+    """Return the closing bracket for the ``[`` at ``start``, honouring nesting."""
+    depth = 1
+    index = start + 1
+    while index < len(masked):
+        char = masked[index]
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
 def _find_link_end(masked: str, start: int) -> int | None:
     """Return the closing parenthesis index, honouring nested parentheses."""
     depth = 1
@@ -152,22 +174,30 @@ def _parse_destination(inner: str) -> str:
 
 
 def iter_link_destinations(path: Path) -> Iterator[tuple[int, str]]:
-    """Yield (line number, destination) for Markdown links outside code."""
+    """Yield (line number, destination) for Markdown links outside code.
+
+    Scans every opening bracket so nested constructs such as
+    ``[![alt](img)](docs/target.md)`` yield both destinations.
+    """
     for number, line, in_fence in iter_lines(path):
         if in_fence:
             continue
         masked = _mask_inline(line)
-        position = 0
+        search_from = 0
         while True:
-            match = LINK_START_RE.search(masked, position)
-            if match is None:
+            open_index = masked.find("[", search_from)
+            if open_index == -1:
                 break
-            end = _find_link_end(masked, match.end())
-            if end is None:
-                position = match.end()
+            search_from = open_index + 1
+            close_index = _find_bracket_close(masked, open_index)
+            if close_index is None:
                 continue
-            yield number, _parse_destination(line[match.end() : end])
-            position = end + 1
+            if close_index + 1 >= len(masked) or masked[close_index + 1] != "(":
+                continue
+            end = _find_link_end(masked, close_index + 2)
+            if end is None:
+                continue
+            yield number, _parse_destination(line[close_index + 2 : end])
 
 
 def local_markdown_target(root: Path, source: Path, destination: str) -> Path | None:
@@ -200,7 +230,11 @@ def reachable_markdown(root: Path) -> set[Path]:
     while queue:
         current = queue.popleft()
         reachable.add(current)
-        for _line, destination in iter_link_destinations(current):
+        try:
+            destinations = list(iter_link_destinations(current))
+        except UnicodeDecodeError:
+            continue
+        for _line, destination in destinations:
             target = local_markdown_target(root, current, destination)
             if target is None or target in seen:
                 continue
@@ -233,7 +267,10 @@ def has_intro(lines: list[tuple[int, str, bool]], h1_line: int) -> bool:
 
 def check_structure(path: Path) -> list[tuple[int, str]]:
     """Return (line number, message) structural errors for one document."""
-    lines = list(iter_lines(path))
+    try:
+        lines = list(iter_lines(path))
+    except UnicodeDecodeError:
+        return [(1, "file is not valid UTF-8")]
     errors: list[tuple[int, str]] = []
     h1_lines: list[int] = []
     for number, line, in_fence in lines:
@@ -255,15 +292,33 @@ def check_structure(path: Path) -> list[tuple[int, str]]:
     return errors
 
 
+def _read_text(path: Path) -> str | None:
+    """Return UTF-8 file contents, or None when decoding fails."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def check_root(root: Path) -> list[tuple[Path, int, str]]:
     """Return all (path, line, message) violations under root."""
+    docs_root = root / "docs"
+    if not docs_root.is_dir():
+        return [(docs_root, 1, "missing docs directory")]
     docs = docs_files(root)
-    reachable = reachable_markdown(root)
     findings: list[tuple[Path, int, str]] = []
+    readme = root / "README.md"
+    readme_ok = readme.is_file()
+    if not readme_ok:
+        findings.append((readme, 1, "missing README.md: cannot check document reachability"))
+    elif _read_text(readme) is None:
+        findings.append((readme, 1, "file is not valid UTF-8"))
+        readme_ok = False
+    reachable = reachable_markdown(root) if readme_ok else set()
     for path in docs:
         for line, message in sorted(check_structure(path)):
             findings.append((path, line, message))
-        if path.resolve() not in reachable:
+        if readme_ok and path.resolve() not in reachable:
             findings.append((path, 1, "orphan document: not reachable from README.md"))
     return findings
 

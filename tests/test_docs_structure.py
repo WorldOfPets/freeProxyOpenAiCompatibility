@@ -179,3 +179,52 @@ def test_main_returns_one_and_prints_findings(
 
 def test_default_root_is_repository_root() -> None:
     assert build_parser().parse_args([]).root == DEFAULT_ROOT
+
+
+def test_missing_docs_directory_is_reported(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(tmp_path / "README.md", "# Root\n\nIntro.\n")
+
+    assert main([str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert out == "docs:1: missing docs directory\n"
+
+
+def test_missing_readme_reports_error_without_orphans(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(tmp_path / "docs" / "a.md", VALID_DOC)
+
+    assert main([str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "README.md:1: missing README.md" in out
+    assert "orphan document" not in out
+
+
+def test_non_utf8_document_is_reported_without_traceback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write(tmp_path / "README.md", "# Root\n\n[Bad](docs/bad.md)\n")
+    bad = tmp_path / "docs" / "bad.md"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(b"# Title\n\n\xff\xfe invalid bytes\n")
+
+    assert main([str(tmp_path)]) == 1
+    captured = capsys.readouterr()
+    assert "docs/bad.md:1: file is not valid UTF-8" in captured.out
+    assert captured.err == ""
+
+
+def test_image_link_nested_in_link_label_reaches_target(tmp_path: Path) -> None:
+    root = _repo(
+        tmp_path,
+        {"target.md": VALID_DOC},
+        readme="# Root\n\n[![alt](img/banner.png)](docs/target.md)\n",
+    )
+
+    assert check_root(root) == []
+    assert main([str(root)]) == 0

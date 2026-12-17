@@ -22,6 +22,8 @@ Read first:
 uv sync
 uv run ruff check .
 uv run ruff format --check .
+uv run python scripts/check_docs_links.py
+uv run python scripts/check_docs_structure.py
 uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
 uv run pytest -q
 uv run freeproxy
@@ -126,6 +128,7 @@ OpenCode configuration.
 - `uv run ruff check .` passes.
 - `uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt` passes (no new errors against the committed baseline).
 - `uv run pytest -q` passes.
+- Docs checks (`scripts/check_docs_links.py`, `scripts/check_docs_structure.py`) pass.
 - New behavior is documented.
 - No secrets or real account data are added to the repo.
 - Streaming and rate-limit behavior were considered, not just the happy path.

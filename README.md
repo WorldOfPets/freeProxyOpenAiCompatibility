@@ -17,7 +17,7 @@
   <a href="#документация">Документация</a> · <a href="#ограничения-и-безопасность">Безопасность</a>
 </p>
 
-**FreeProxyAPI** — локальный OpenAI-совместимый шлюз к веб-чатам GLM, Qwen, DeepSeek и официальным API GigaChat/YandexGPT (плюс Arena), без bridge-портов и Node.js/Go. Qwen требует Chrome/Chromium; GLM работает fail-closed (captcha вручную). Термины — [глоссарий](docs/getting-started.md#глоссарий).
+**FreeProxyAPI**: локальный OpenAI-совместимый шлюз к веб-чатам GLM, Qwen, DeepSeek и официальным API GigaChat/YandexGPT (и Arena), без bridge-портов, Node.js/Go. Qwen нужен Chrome/Chromium; GLM fail-closed (captcha не обходится). Термины — [глоссарий](docs/getting-started.md#глоссарий).
 
 <p align="center">
   <a href="docs/ui.md"><img width="740" alt="Playground FreeProxyAPI: тестовый запрос через шлюз" src="docs/images/getting-started/test-chat.png"></a>
@@ -52,28 +52,28 @@ uv run freeproxy-up
 uv run freeproxy-opencode
 ```
 
-`freeproxy-auth login` открывает Chrome: войдите, отправьте тестовое сообщение и нажмите Enter. `freeproxy-up` создаёт
-`.env` с ключами (не печатает значения, права `0600`) и поднимает шлюз в фоне (`uv run freeproxy-down` остановит).
-Мастер: `uv run freeproxy-init`; Windows — [docs/getting-started.md](docs/getting-started.md).
+`freeproxy-auth login` открывает Chrome: войдите, отправьте тестовое сообщение, Enter. `freeproxy-up` создаёт `.env` (ключи не
+печатает, `0600`) и поднимает шлюз в фоне (`uv run freeproxy-down` остановит). Мастер — `uv run freeproxy-init`; Windows —
+[docs/getting-started.md](docs/getting-started.md).
 
 ## Установка
 
-Python 3.12+, [uv](https://docs.astral.sh/uv/) и Chrome/Chromium для Qwen. Portable и Docker — [docs/portable.md](docs/portable.md), [docker-compose.yml](docker-compose.yml); справочник — [docs/installation.md](docs/installation.md).
+Python 3.12+, [uv](https://docs.astral.sh/uv/), Chrome/Chromium для Qwen. Portable/Docker — [docs/portable.md](docs/portable.md), [docker-compose.yml](docker-compose.yml); справка — [docs/installation.md](docs/installation.md).
 
 ## Возможности
 
-- OpenAI-совместимый `/v1/chat/completions` и `/v1/responses` (JSON/SSE, `tools`, `reasoning_content`, `usage`);
-  провайдеры `glm/`, `qwen/`, `deepseek/`, `giga/`, `yandex/`, `arena/` и алиасы
+- OpenAI-совместимые `/v1/chat/completions` и `/v1/responses` (JSON/SSE, `tools`, `reasoning_content`, `usage`);
+  провайдеры `glm/`, `qwen/`, `deepseek/`, `giga/`, `yandex/`, `arena/`, алиасы
   `auto`/`fast`/`coding`/`reasoning`/`vision`/`arena-ai` с fallback ([docs/providers.md](docs/providers.md)); ключи
   `Bearer`/`X-API-Key`, лимиты RPM/сутки/concurrency, очередь, circuit breaker, `Retry-After`
-  ([docs/rate-limiting.md](docs/rate-limiting.md)); авторизация и HITL
-  ([docs/auth.md](docs/auth.md), [docs/verification.md](docs/verification.md)); `/ui` ([docs/ui.md](docs/ui.md)),
-  egress-прокси ([docs/egress-proxy.md](docs/egress-proxy.md)), конфиги OpenCode включая
-  `examples/opencode-multi-agent.jsonc` ([docs/opencode.md](docs/opencode.md)) и `freeproxy-setup` для других агентов.
+  ([docs/rate-limiting.md](docs/rate-limiting.md)); авторизация/HITL ([docs/auth.md](docs/auth.md),
+  [docs/verification.md](docs/verification.md)); `/ui` ([docs/ui.md](docs/ui.md)), egress-прокси
+  ([docs/egress-proxy.md](docs/egress-proxy.md)), конфиги OpenCode включая `examples/opencode-multi-agent.jsonc`
+  ([docs/opencode.md](docs/opencode.md)), `freeproxy-setup` для других агентов.
 
 ## Использование
 
-`curl` через алиас `auto` (base URL `http://127.0.0.1:8080/v1`, ключ — любой из `FP_API_KEYS`):
+`curl` через `auto` (base URL `http://127.0.0.1:8080/v1`, ключ из `FP_API_KEYS`):
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -82,10 +82,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"auto","messages":[{"role":"user","content":"Привет!"}]}'
 ```
 
-OpenCode: `uv run freeproxy-opencode` (быстрый старт) или вручную — `cp examples/opencode.jsonc .`,
-`export FREEPROXY_API_KEY="<ваш-ключ>"`, `opencode`. Затем `/models` → `FreeProxyAPI` → `auto`/`coding`; мульти-агентный
-пример: `examples/opencode-multi-agent.jsonc`. Другие агенты: `uv run freeproxy-setup --agent <name>`
-([docs/agents.md](docs/agents.md), [docs/agents/opencode.md](docs/agents/opencode.md)).
+OpenCode: `uv run freeproxy-opencode` или вручную — `cp examples/opencode.jsonc .`, `export FREEPROXY_API_KEY="<ваш-ключ>"`,
+`opencode`; далее `/models` → `FreeProxyAPI` → `auto`/`coding`. Мульти-агент — `examples/opencode-multi-agent.jsonc`. Другие
+агенты: `uv run freeproxy-setup --agent <name>` ([docs/agents.md](docs/agents.md),
+[docs/agents/opencode.md](docs/agents/opencode.md)).
 
 ## Модели и алиасы
 
@@ -101,8 +101,8 @@ OpenCode: `uv run freeproxy-opencode` (быстрый старт) или вру�
 | `arena-ai` | Arena → Qwen Max → DeepSeek Chat |
 
 YandexGPT выключен по умолчанию (`uv run freeproxy-auth login yandex` или `YANDEX_*` + `auto_enable`):
-[docs/providers/yandexgpt.md](docs/providers/yandexgpt.md). Arena — opt-in с риском для аккаунта
-([docs/providers/arena-experimental.md](docs/providers/arena-experimental.md)); Sticky chat:
+[docs/providers/yandexgpt.md](docs/providers/yandexgpt.md). Arena — opt-in с риском для аккаунта (
+[docs/providers/arena-experimental.md](docs/providers/arena-experimental.md)); Sticky chat —
 [docs/providers/sticky-chat.md](docs/providers/sticky-chat.md).
 
 ## Диагностика
@@ -115,18 +115,15 @@ uv run freeproxy-check
 uv run python scripts/smoke.py --api-key <ваш-ключ>
 ```
 
-Swagger — `http://127.0.0.1:8080/docs`, UI — `http://127.0.0.1:8080/ui`
-(admin key или `--local-ui`; [docs/ui.md](docs/ui.md)). `uv run freeproxy-ca install|check|remove` управляет CA
-GigaChat; `freeproxy-down`/`freeproxy-logs` — остановка и логи. Подробно:
-[docs/troubleshooting.md](docs/troubleshooting.md).
+Swagger — `http://127.0.0.1:8080/docs`, UI — `http://127.0.0.1:8080/ui` (admin key или `--local-ui`; [docs/ui.md](docs/ui.md)). `uv run freeproxy-ca install|check|remove` — CA GigaChat; `freeproxy-down`/`freeproxy-logs` — стоп/логи. Подробно — [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Ограничения и безопасность
 
-- Неофициальный инструмент: веб-чаты через прокси могут нарушать ToS; только локально, не production. Вход ручной, captcha не обходится автоматически, GLM fail-closed.
-- Не публикуйте порты в интернет, держите шлюз на loopback. Вне localhost задавайте `FP_API_KEYS`
-  (`FP_ALLOW_ANONYMOUS` — только при пустом списке ключей). Admin key защищает `/ui` и `/admin/*`; за reverse proxy
-  задавайте `FP_ADMIN_API_KEY`, `FP_TRUST_PROXY_HEADERS` — только для доверенного прокси из `FP_TRUSTED_PROXIES`.
-- Не логируйте и не коммитьте `.env`, `secrets/`, browser-профили и токены. GigaChat и YandexGPT — официальные платные API (`GIGA_*`, `YANDEX_*`). Правила: [SECURITY.md](SECURITY.md).
+- Неофициальный инструмент: веб-чаты через прокси могут нарушать ToS; только локально, не production. Вход ручной, captcha не обходится, GLM fail-closed.
+- Порты не публикуйте в интернет, шлюз — на loopback. Вне localhost — `FP_API_KEYS` (`FP_ALLOW_ANONYMOUS` только при
+  пустом списке). Admin key защищает `/ui`, `/admin/*`; за reverse proxy — `FP_ADMIN_API_KEY`,
+  `FP_TRUST_PROXY_HEADERS` только для доверенного прокси из `FP_TRUSTED_PROXIES`.
+- Не логируйте/не коммитьте `.env`, `secrets/`, browser-профили, токены. GigaChat/YandexGPT — официальные платные API (`GIGA_*`, `YANDEX_*`). Правила — [SECURITY.md](SECURITY.md).
 
 ## Документация
 
@@ -138,4 +135,4 @@ GigaChat; `freeproxy-down`/`freeproxy-logs` — остановка и логи. 
 
 ## Разработка
 
-`uv sync`; `uv run ruff check .`; `uv run pytest -q`. [CONTRIBUTING.md](CONTRIBUTING.md) — правила и проверки PR; об уязвимостях — приватно по [SECURITY.md](SECURITY.md). Лицензия — MIT: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [.opencode/ECC-LICENSE](.opencode/ECC-LICENSE).
+`uv sync`; `uv run ruff check .`; `uv run pytest -q`. [CONTRIBUTING.md](CONTRIBUTING.md) — правила/проверки PR; уязвимости — приватно по [SECURITY.md](SECURITY.md). Лицензия MIT: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [.opencode/ECC-LICENSE](.opencode/ECC-LICENSE).

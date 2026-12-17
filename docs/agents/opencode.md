@@ -1,17 +1,17 @@
 # OpenCode
 
-OpenCode 2.3.2 проверен (2026-11-28): чат, streaming и алиасы `auto`, `fast`, `coding`, `reasoning`, `vision` работают. Общие требования, ключ, модели и ошибки — в [гайде](../agents.md).
+OpenCode 2.3.2 проверен (2026-11-28): чат, streaming, алиасы `auto`, `fast`, `coding`, `reasoning`, `vision` работают. Общее — [гид](../agents.md).
 
 ## Настройка OpenCode
 
-CLI пишет `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запасной путь — `~/.config/opencode/opencode.jsonc`):
+CLI пишет `$XDG_CONFIG_HOME/opencode/opencode.jsonc` (запасной — `~/.config/opencode/opencode.jsonc`):
 
 ```bash
 uv run freeproxy-setup --agent opencode --dry-run
 uv run freeproxy-setup --agent opencode
 ```
 
-Существующий файл не трогается без `--force`; `--force` делает backup и заменяет файл целиком с комментариями. Другой путь — `--path`. Минимальный конфиг (CLI также добавляет `fast`, `coding`, `reasoning`, `vision`, `arena-ai` и их `capabilities`; полный блок — `--print`):
+Существующий файл не трогается без `--force` (backup + полная замена с комментариями); другой путь — `--path`. Минимальный конфиг (CLI добавляет `fast`, `coding`, `reasoning`, `vision`, `arena-ai` и их `capabilities`; полный блок — `--print`):
 
 ```jsonc
 {
@@ -40,11 +40,11 @@ uv run freeproxy-setup --agent opencode
 
 ### Мульти-агентная схема
 
-Готовый пример — `examples/opencode-multi-agent.jsonc`; скопируйте его в корень проекта как `opencode.jsonc`. Primary `build` работает на `freeproxy/auto`, а `explore`, `review`, `docs` получают свои модели через `agents`.
+Пример — `examples/opencode-multi-agent.jsonc`; скопируйте в корень как `opencode.jsonc`. Primary `build` на `freeproxy/auto`; `explore`, `review`, `docs` получают модели через `agents`.
 
-- `model` у субагента обязателен, иначе наследуется модель родителя.
-- `review` и `docs` не вызывают субагентов, иначе через `general` можно обойти запрет `edit`/`shell`; `docs` редактирует только `docs/**`, использует `glm-flash` напрямую и не переезжает на Qwen при недоступности GLM.
-- Поле верхнего уровня `model` задаёт модель для новой сессии; в существующей переключитесь через `/models`. Плагина выбора провайдера по агенту/задаче в примере нет (issue #6).
+- `model` субагента обязателен, иначе наследуется модель родителя.
+- `review`/`docs` не вызывают субагентов (через `general` обход запрета `edit`/`shell`); `docs` правит только `docs/**`, использует `glm-flash` напрямую, не переезжает на Qwen при недоступности GLM.
+- Верхний `model` — для новой сессии; в существующей переключение через `/models`. Плагина выбора провайдера по агенту/задаче нет (issue #6).
 
 ## Проверка OpenCode
 
@@ -52,4 +52,4 @@ uv run freeproxy-setup --agent opencode
 opencode run --model freeproxy/reasoning "Reply with exactly: opencode-ok"
 ```
 
-Ожидаемый вывод содержит `opencode-ok`; так же проверяется мульти-агентная схема после копирования примера.
+Ожидается `opencode-ok`; так же проверяется мульти-агентная схема после копирования примера.
