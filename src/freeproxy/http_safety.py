@@ -19,6 +19,9 @@ Failure contract for :func:`check_http_key_safety`:
 * ``freeproxy-up`` converts a refusal into an ``UpError`` (exit code 1) before
   any HTTP request, doctor run, file write, backup or ``--keyless-ui`` admin-key
   clear.
+* ``freeproxy-opencode`` converts a refusal into an ``OpenCodeError`` (exit
+  code 1) before any gateway probe, binary lookup, config write or dry-run.
+* ``scripts/smoke.py`` prints ``FAIL`` and exits 1 before any HTTP request.
 
 Warnings are written to stderr only and never contain the key value.
 """

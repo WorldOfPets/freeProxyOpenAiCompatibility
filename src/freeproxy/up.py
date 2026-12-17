@@ -1415,10 +1415,14 @@ def _provider_count(
 # OpenCode
 
 
-def launch_opencode(*, origin: str, cwd: Path) -> None:
+def launch_opencode(*, origin: str, cwd: Path, allow_insecure_http: bool = False) -> None:
     """Prepare and spawn OpenCode; the parent returns without waiting."""
     try:
-        plan, notes = opencode.prepare(base_url=f"{origin}/v1", cwd=cwd)
+        plan, notes = opencode.prepare(
+            base_url=f"{origin}/v1",
+            cwd=cwd,
+            allow_insecure_http=allow_insecure_http,
+        )
     except opencode.OpenCodeError as exc:
         raise UpError(exc.message, exc.hint) from None
     for note in notes:
@@ -2030,7 +2034,7 @@ def _run(args: argparse.Namespace) -> UpResult:
     if opencode_state == "launched":
         print()
         print("Launching OpenCode ...")
-        launch_opencode(origin=origin, cwd=cwd)
+        launch_opencode(origin=origin, cwd=cwd, allow_insecure_http=args.allow_insecure_http)
 
     return UpResult(
         origin=origin,

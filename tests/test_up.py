@@ -3864,7 +3864,35 @@ def test_opencode_is_launched(
     code = up.main(["--opencode"])
 
     assert code == 0
-    assert launched == [{"origin": "http://127.0.0.1:8080", "cwd": tmp_path}]
+    assert launched == [
+        {
+            "origin": "http://127.0.0.1:8080",
+            "cwd": tmp_path,
+            "allow_insecure_http": False,
+        }
+    ]
+
+
+def test_opencode_forwards_allow_insecure_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_can_launch_opencode", lambda: True)
+    launched: list[dict[str, object]] = []
+    monkeypatch.setattr(up, "launch_opencode", lambda **kwargs: launched.append(kwargs))
+
+    code = up.main(["--base-url", "http://192.0.2.10:8080", "--allow-insecure-http", "--opencode"])
+
+    assert code == 0
+    assert launched == [
+        {
+            "origin": "http://192.0.2.10:8080",
+            "cwd": tmp_path,
+            "allow_insecure_http": True,
+        }
+    ]
 
 
 def test_opencode_skipped_in_non_interactive(

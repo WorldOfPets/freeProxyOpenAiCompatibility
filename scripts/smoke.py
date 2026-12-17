@@ -15,10 +15,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from collections.abc import Sequence
 from typing import Any, NoReturn
 
 import httpx
+
+from freeproxy.http_safety import InsecureHTTPError, check_http_key_safety
 
 EXPECTED_PREFIX = "gateway-ok"
 PROMPT = "Reply with exactly: gateway-ok"
@@ -214,9 +217,24 @@ def main(
         help="Client API key (or set FREEPROXY_API_KEY)",
     )
     parser.add_argument("--model", default="auto", help="Model alias or namespaced ID")
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="allow sending the API key over plaintext HTTP to a non-loopback host",
+    )
     args = parser.parse_args(argv)
 
     base_url = args.base_url.rstrip("/")
+    try:
+        warning = check_http_key_safety(
+            base_url,
+            has_secret=bool(args.api_key.strip()),
+            allow_insecure_http=args.allow_insecure_http,
+        )
+    except InsecureHTTPError as exc:
+        _fail(str(exc))
+    if warning:
+        print(warning, file=sys.stderr)
     headers = _headers(args.api_key)
 
     payload = {
