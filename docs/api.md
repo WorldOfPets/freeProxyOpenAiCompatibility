@@ -21,9 +21,11 @@ OpenAI-совместимый API: `/v1/chat/completions`, stateless `/v1/respon
 ```
 
 Админка: `/admin/*` при `FP_ADMIN_API_KEY` — `X-Admin-Key`/Bearer; без ключа `403`, пока не `FP_LOCAL_UI=1` (тогда
-loopback); без `FP_ADMIN_API_KEY` POST при `FP_LOCAL_UI=1` требует `X-FreeProxy-Admin: true`. `uv run freeproxy-up` по
-умолчанию очищает `FP_ADMIN_API_KEY`, записывает `FP_LOCAL_UI=1` и открывает keyless loopback UI в браузере; для
-admin-key UI задайте ключ и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую. `Forwarded`/`X-Forwarded-For`
+loopback); без `FP_ADMIN_API_KEY` POST при `FP_LOCAL_UI=1` требует `X-FreeProxy-Admin: true`. `uv run freeproxy-up` на свежем `.env`/пустом
+`FP_ADMIN_API_KEY` на безопасном loopback по умолчанию включает keyless UI (`FP_LOCAL_UI=1`) и открывает его в браузере; существующий
+реальный `FP_ADMIN_API_KEY` сохраняется, а `--keyless-ui` явно очищает его с бэкапом и пишет `FP_LOCAL_UI=1` (отказ при непустом ключе в process
+env или явном ложном `FP_LOCAL_UI`, без `--force` — на не-loopback/trust-proxy). Для admin-key UI оставьте/задайте ключ и
+`FP_LOCAL_UI=false`, запускайте `uv run freeproxy` напрямую. `Forwarded`/`X-Forwarded-For`
 → блок даже от reverse proxy с loopback; reverse proxy/общий хост — всегда `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false`. Keyless loopback:
 `GET`/`HEAD`/`OPTIONS` только loopback и loopback `Host`; чужой `Origin`/`Origin: null` → `403`; `Origin` =
 `scheme://Host[:port]` запроса (`X-Forwarded-Proto` игнорируется). CORS (`FP_CORS_ORIGINS`) — только клиентский API:

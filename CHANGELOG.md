@@ -37,7 +37,11 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   `--keyless-ui` flag is passed, which clears it with a backup, sets
   `FP_LOCAL_UI=1`, and still enforces the loopback/process-environment safety
   refusals and `--force` rules; the former `--local-ui` flag is no longer
-  accepted (#212).
+  accepted. On a non-loopback/trusted-proxy host the default run warns and
+  leaves admin settings unchanged instead of enabling keyless UI, a non-empty
+  process-environment `FP_ADMIN_API_KEY` keeps the gateway protected without
+  changing `.env` admin settings, and an explicitly false process
+  `FP_LOCAL_UI` prevents enabling keyless UI (#212).
 - `freeproxy-auth` now accepts `--browser playwright` (and
   `FP_AUTH_BROWSER_CHANNEL=playwright`, with `bundled` as an env alias) to
   launch the bundled Chromium through Playwright and skip the system Google
@@ -81,7 +85,19 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   validation covers `--browser playwright` values, Windows symlink checks
   skip unsupported probes, the browser probe uses a sanitized environment,
   chat markdown formatting is recursion-limited, and login/doctor hints
-  recommend DeepSeek instead of GLM (#212, #235).
+  recommend DeepSeek instead of GLM. Follow-up: `freeproxy-down` checks the
+  real macOS executable via `ps -o comm=` (`python*`/`freeproxy`) so
+  `tail`/`git`/`cat` arguments mentioning `freeproxy` are not killed;
+  `browser_lock` classifies Chrome/Chromium versus gateway owners and cleans
+  stale dead/huge-PID/zombie/reused-PID locks with a TOCTOU PID re-check
+  (malformed locks are ignored without deletion);
+  `auth.capture` ignores missing/non-executable directory overrides and falls
+  back; `FP_AUTH_BROWSER_CHANNEL` is validated at runtime
+  (`chrome`/`chromium`/`playwright`/`bundled`, otherwise a value error) and
+  doctor warns about unknown channels and invalid `FP_AUTH_CHROME_PATH`
+  overrides (`ignored, runtime falls back...`); the browser probe uses an
+  allowlisted environment without inherited `FP_*`/`GIGA_*`/proxy secrets and
+  kills its process tree on timeout or `KeyboardInterrupt` (#212, #235).
 - `freeproxy-down` process and port-owner lookup now also works on macOS
   through `ps`/`lsof` fallbacks; `freeproxy-doctor` performs a real short
   browser startup probe instead of only checking browser paths/cache, and the

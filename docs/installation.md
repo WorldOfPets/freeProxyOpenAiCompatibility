@@ -33,19 +33,26 @@ uv run freeproxy-up
 ```
 
 `freeproxy-up` создаёт/обновляет `.env` (`0600`, значения ключей не печатает), прогоняет `freeproxy-doctor` (включая реальный
-пробный запуск браузера), при необходимости ставит CA Минцифры для GigaChat и запускает шлюз в фоне (лог/PID
+пробный запуск браузера с allowlist env без `FP_*`/`GIGA_*`/proxy-секретов, в отдельной группе процессов с завершением при таймауте/`Ctrl+C`),
+при необходимости ставит CA Минцифры для GigaChat и запускает шлюз в фоне (лог/PID
 `~/.local/state/freeproxy`, Windows `%LOCALAPPDATA%\FreeProxyAPI\state`; `freeproxy-down`/`freeproxy-logs`). На новом `.env`
-генерируется клиентский ключ; по умолчанию команда готовит keyless loopback UI: очищает `FP_ADMIN_API_KEY` в `.env` (для
-существующего файла — с бэкапом), записывает `FP_LOCAL_UI=1` и после успешного запуска автоматически открывает UI
+генерируется клиентский ключ; на безопасном loopback команда по умолчанию готовит keyless UI: очищает сгенерированный/пустой
+`FP_ADMIN_API_KEY` (с бэкапом для существующего файла), записывает `FP_LOCAL_UI=1` и после успешного запуска автоматически открывает UI
 `http://127.0.0.1:8080/ui` в браузере (если браузер не открылся — откройте URL вручную). UI и `/admin/*` в этом режиме доступны
-только с loopback. Если ни один провайдер не авторизован, сводка печатает `FreeProxyAPI started, but no provider is authorized yet`,
-`next: uv run freeproxy-auth login deepseek` и напоминание `FP_API_KEYS in .env`. OpenCode только с `--opencode`. `.env` шире `0600`
-ужимается; невалидный `GIGA_CA_BUNDLE` переустанавливается. Матрица admin-key:
+только с loopback. Существующий реальный `FP_ADMIN_API_KEY` в `.env` **сохраняется** без изменений и бэкапа, keyless не включается —
+для перехода на keyless нужен явный `uv run freeproxy-up --keyless-ui`. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless
+по умолчанию не включается: печатается WARNING, gateway запускается, admin key/настройки сохраняются. Ключ в окружении процесса
+оставляет gateway защищённым и admin-настройки `.env` не меняет. Если ни один провайдер не авторизован, сводка печатает
+`FreeProxyAPI started, but no provider is authorized yet`, `next: uv run freeproxy-auth login deepseek` и напоминание `FP_API_KEYS in .env`.
+OpenCode только с `--opencode`.
+`.env` шире `0600` ужимается; невалидный `GIGA_CA_BUNDLE` переустанавливается. Матрица admin-key:
 [configuration.md](configuration.md#fp_admin_api_key-и-fp_local_ui-при-freeproxy-up).
 
 Режимы: `--dry-run`, `--opencode`/`--no-opencode`, `--no-start`, `--yes` (CA без вопроса), `--force-env` (пересоздать `.env` с
-бэкапом/клиентским ключом), `--port`/`--base-url` (взаимоисключающие, иначе код `2`), `--timeout`, `--force` (продолжить при ERROR
-doctor и разрешить keyless-режим на не-loopback/trust-proxy хосте с предупреждением; отказы из-за process environment не обходит).
+бэкапом/клиентским ключом), `--keyless-ui` (явно очистить `FP_ADMIN_API_KEY` с бэкапом и включить keyless loopback UI; отказ при
+непустом ключе/ложном `FP_LOCAL_UI` в процессе и без `--force` на не-loopback/trust-proxy), `--port`/`--base-url` (взаимоисключающие, иначе код
+`2`), `--timeout`, `--force` (продолжить при ERROR doctor и разрешить `--keyless-ui` на не-loopback/trust-proxy хосте с предупреждением;
+отказы из-за process environment не обходит). Прежний флаг локального UI удалён — неизвестные флаги отклоняются с кодом `2`.
 
 `.env`: только обычный файл; симлинк без `--force-env` отклоняется (в `.env.bak-*`, цель не читается); бэкап `0600`; висячее `.env.bak-*`
 пропускается (`-1`, `-2`, ...); ошибка бэкапа `.env` не перезаписывает. Не-TTY: OpenCode не запускается даже с `--opencode`.
@@ -54,15 +61,17 @@ POSIX: каталог состояния (`gateway.log`/`gateway.pid`) к `0700`
 не-обычный файл отклоняются с подсказкой без перехода по ссылке и изменения цели. Windows mode bits не применяет.
 
 `--force-env` заменяет заглушку в `.env` (не в process environment), заново генерирует клиентский ключ и выставляет
-`FP_ALLOW_ANONYMOUS=false`; затем обычный keyless-режим очищает `FP_ADMIN_API_KEY` и записывает `FP_LOCAL_UI=1`. Анонимный loopback: пустой
-`FP_API_KEYS` + `FP_ALLOW_ANONYMOUS=true` вручную; существующий анонимный `up` сохраняет. `FP_*`/`GIGA_*` в `.env` без учёта регистра.
+`FP_ALLOW_ANONYMOUS=false`; на безопасном loopback затем действует обычный keyless-режим (`FP_ADMIN_API_KEY` очищается, пишется
+`FP_LOCAL_UI=1`), а на небезопасном хосте — WARNING и admin key остаётся. Анонимный loopback: пустой `FP_API_KEYS` +
+`FP_ALLOW_ANONYMOUS=true` вручную; существующий анонимный `up` сохраняет. `FP_*`/`GIGA_*` в `.env` без учёта регистра.
 
-Keyless-режим `freeproxy-up` включается по умолчанию и рассчитан только на loopback одной доверенной машины. Команда отказывается
-работать, если `FP_ADMIN_API_KEY` задан в окружении процесса или там явно задан ложный `FP_LOCAL_UI` (`false`/`0`/`no`/`off`); без
-`--force` — если `FP_HOST` в `.env` или процессе либо хост из `--base-url` не loopback, либо при `FP_TRUST_PROXY_HEADERS=true`.
-`--force` обходит только unsafe host/trust-proxy проверку с предупреждением. Reverse proxy может подставить loopback `Host`: на общем или
-проксируемом хосте задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую, а не `freeproxy-up`; для
-admin-key UI на loopback — так же. Уже запущенный gateway перезапустите, чтобы он перечитал `.env`.
+Keyless-режим `freeproxy-up` по умолчанию включается только для свежего `.env`/пустого `FP_ADMIN_API_KEY` на безопасном loopback и рассчитан
+на одну доверенную машину. Существующий реальный `FP_ADMIN_API_KEY` сохраняется (без бэкапа, keyless не включается); для его очистки
+используйте `--keyless-ui`. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless по умолчанию не включается (WARNING, настройки
+сохраняются), а `--keyless-ui` без `--force` откажет (с `--force` — предупреждение). `--keyless-ui` также отказывает, если
+непустой `FP_ADMIN_API_KEY` задан в окружении процесса или там явно задан ложный `FP_LOCAL_UI` (`false`/`0`/`no`/`off`). Reverse proxy может
+подставить loopback `Host`: на общем или проксируемом хосте оставьте admin key (`FP_ADMIN_API_KEY`, `FP_LOCAL_UI=false`) и запускайте
+`uv run freeproxy` напрямую, а не keyless-режим. Уже запущенный gateway перезапустите, чтобы он перечитал `.env`.
 
 ## Справка `freeproxy-help`
 
@@ -96,13 +105,18 @@ uv run freeproxy-auth login all
 
 `login all` открывает Chrome (без automation-флагов) для DeepSeek, Qwen и GLM: вход, при необходимости Access Verification вручную,
 тестовое сообщение, Enter; заберёт токен, cookies, заголовки. `login all --headless` идёт по тем же трём провайдерам. Для первого запуска
-достаточно одного: `uv run freeproxy-auth login deepseek` (или `qwen`). GLM после логина отвечает fail-closed (`captcha_failed`). Arena и
+достаточно одного: `uv run freeproxy-auth login deepseek` (или `qwen`). GLM после логина отвечает fail-closed (`captcha_failed`); подсказки
+первого входа предлагают DeepSeek/Qwen/Arena, а GLM помечают fail-closed. Arena и
 YandexGPT в `login all` не входят: Arena — только явный `uv run freeproxy-auth login arena` (нужен видимый Chrome для Cloudflare/reCAPTCHA),
 Yandex — только явный `uv run freeproxy-auth login yandex` (API-ключ/folder ID без браузера). По умолчанию вход идёт через системный
 Chrome; `--browser playwright` / `FP_AUTH_BROWSER_CHANNEL=playwright` запускает bundled Chromium (нужен `uv run playwright install
 chromium`, системный Chrome пропускается, но automation-браузер может не пройти капчу/WAF; `--browser chromium` лишь предпочитает
-системный Chromium). Занятый профиль Qwen: остановите gateway (`uv run freeproxy-down`), повторите `login qwen` и снова запустите
-`uv run freeproxy-up`; для HITL — `freeproxy-verify --provider qwen`, устаревший lock CLI очищает сам ([auth.md](auth.md)).
+системный Chromium). `FP_AUTH_BROWSER_CHANNEL` валидируется runtime (`chrome`/`chromium`/`playwright`/`bundled`, иначе ошибка значения; doctor предупреждает
+о неизвестном канале); отсутствующий/неисполняемый (включая каталог) `FP_AUTH_CHROME_PATH` игнорируется runtime с откатом на
+автоопределение/bundled-браузер, doctor выводит WARN `ignored, runtime falls back to auto-detected browsers`. Занятый профиль Qwen: CLI
+различает gateway/Playwright и окно Chrome/Chromium с PID; остановите gateway (`uv run freeproxy-down`), повторите `login qwen` и снова
+запустите `uv run freeproxy-up` (окно Chrome/Chromium закройте); для HITL — `freeproxy-verify --provider qwen`, устаревший/zombie/огромный или
+чужой PID lock CLI очищает сам с перепроверкой PID перед удалением (битый/нечитаемый не блокирует вход и не удаляется) ([auth.md](auth.md)).
 
 Если Qwen не может запустить браузер, native отвечает `503 browser_unavailable` с подсказкой `uv run playwright install chromium`; это не
 verification-сигнал и HITL-сессия не создаётся.
@@ -200,11 +214,12 @@ curl.exe -sS -H "Authorization: Bearer $env:FP_KEY" -H "Content-Type: applicatio
 ```
 
 `scripts/smoke.py` проверяет non-stream (`gateway-ok` отдельным токеном) и SSE до `data: [DONE]` без error-событий; ошибка: `FAIL` и код `1`,
-`WARN` о модели проверки не отменяет. Swagger: `http://127.0.0.1:8080/docs`. UI: `http://127.0.0.1:8080/ui`; по умолчанию `uv run
-freeproxy-up` готовит keyless loopback UI (очищает `FP_ADMIN_API_KEY`, пишет `FP_LOCAL_UI=1`) и открывает UI в браузере автоматически
-(если браузер не открылся — откройте URL вручную; первая кнопка меню — «Чат»). При ручном запуске `uv run freeproxy` шаблон оставляет
-UI закрытым: задайте `FP_ADMIN_API_KEY` или включите `FP_LOCAL_UI=1` только на loopback. На общем/проксируемом хосте admin key
-обязателен и запускайте `uv run freeproxy` напрямую. Подробности: [ui.md](ui.md).
+`WARN` о модели проверки не отменяет. Swagger: `http://127.0.0.1:8080/docs`. UI: `http://127.0.0.1:8080/ui`; свежий loopback-запуск `uv run
+freeproxy-up` по умолчанию готовит keyless UI (пишет `FP_LOCAL_UI=1`) и открывает его в браузере автоматически (если браузер не
+открылся — откройте URL вручную; первая кнопка меню — «Чат»). Существующий реальный `FP_ADMIN_API_KEY` сохраняется (UI защищён); для
+keyless выполните `uv run freeproxy-up --keyless-ui` (очищает ключ с бэкапом). При ручном запуске `uv run freeproxy` шаблон оставляет UI
+закрытым: задайте `FP_ADMIN_API_KEY` или включите `FP_LOCAL_UI=1` только на loopback. На общем/проксируемом хосте admin key обязателен и
+запускайте `uv run freeproxy` напрямую. Подробности: [ui.md](ui.md).
 
 ## Portable-сборки
 

@@ -45,9 +45,10 @@ uv run freeproxy-auth login deepseek
 uv run freeproxy-up
 ```
 
-Ожидается `Gateway is up at http://127.0.0.1:8080.`; по умолчанию команда готовит keyless loopback UI (очищает `FP_ADMIN_API_KEY`, пишет
-`FP_LOCAL_UI=1`) и открывает `http://127.0.0.1:8080/ui` в браузере — если браузер не открылся, откройте URL вручную. Остановить шлюз —
-`uv run freeproxy-down`, посмотреть логи — `uv run freeproxy-logs`.
+Ожидается `Gateway is up at http://127.0.0.1:8080.`; свежий loopback-запуск по умолчанию готовит keyless UI (пишет `FP_LOCAL_UI=1`) и
+открывает `http://127.0.0.1:8080/ui` в браузере — если браузер не открылся, откройте URL вручную. Существующий реальный
+`FP_ADMIN_API_KEY` в `.env` сохраняется; для keyless — `uv run freeproxy-up --keyless-ui`. Остановить шлюз — `uv run freeproxy-down`,
+посмотреть логи — `uv run freeproxy-logs`.
 
 ### 5. Проверьте первый запрос
 
@@ -94,9 +95,10 @@ uv run freeproxy-auth login deepseek
 uv run freeproxy-up
 ```
 
-Ожидается `Gateway is up at http://127.0.0.1:8080.`; по умолчанию команда готовит keyless loopback UI (очищает `FP_ADMIN_API_KEY`, пишет
-`FP_LOCAL_UI=1`) и открывает `http://127.0.0.1:8080/ui` в браузере — если браузер не открылся, откройте URL вручную. Остановить шлюз —
-`uv run freeproxy-down`, посмотреть логи — `uv run freeproxy-logs`.
+Ожидается `Gateway is up at http://127.0.0.1:8080.`; свежий loopback-запуск по умолчанию готовит keyless UI (пишет `FP_LOCAL_UI=1`) и
+открывает `http://127.0.0.1:8080/ui` в браузере — если браузер не открылся, откройте URL вручную. Существующий реальный
+`FP_ADMIN_API_KEY` в `.env` сохраняется; для keyless — `uv run freeproxy-up --keyless-ui`. Остановить шлюз — `uv run freeproxy-down`,
+посмотреть логи — `uv run freeproxy-logs`.
 
 ### 5. Проверьте первый запрос
 
@@ -108,17 +110,21 @@ uv run freeproxy-check --model deepseek/deepseek-chat
 
 ## Веб-интерфейс и чат
 
-`uv run freeproxy-up` по умолчанию готовит keyless loopback UI: очищает `FP_ADMIN_API_KEY` в `.env` (для существующего файла — с бэкапом),
-записывает `FP_LOCAL_UI=1` и после успешного запуска автоматически открывает `http://127.0.0.1:8080/ui` в браузере; если браузер не
-открылся — откройте URL вручную. Первая кнопка в верхнем меню — акцентная **«Чат»** (бывший Playground, маршрут `/ui/playground`).
+`uv run freeproxy-up` на свежем `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback по умолчанию готовит keyless UI: очищает
+сгенерированный/пустой admin key (с бэкапом для существующего файла), записывает `FP_LOCAL_UI=1` и после успешного запуска автоматически
+открывает `http://127.0.0.1:8080/ui` в браузере; если браузер не открылся — откройте URL вручную. Существующий реальный `FP_ADMIN_API_KEY`
+**сохраняется** (бэкап не создаётся, keyless не включается) до явного `uv run freeproxy-up --keyless-ui`, который очищает ключ с бэкапом
+и пишет `FP_LOCAL_UI=1`. Первая кнопка в верхнем меню — акцентная **«Чат»** (бывший Playground, маршрут `/ui/playground`).
 Ответы ассистента в чате рендерят безопасный базовый markdown: `**жирный**`, `__жирный__`, `*курсив*`, `_курсив_` (включая вложенные
 комбинации и `***`); HTML-теги, inline-скрипты и ссылки не интерпретируются, сообщения пользователя показываются как plain text. Копирование
 ответа и история в `sessionStorage` хранят исходный текст.
 
-Для админ-ключа задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` вручную и запускайте `uv run freeproxy` напрямую: `freeproxy-up` на
-loopback по умолчанию снова очистит ключ. На не-loopback хосте или при `FP_TRUST_PROXY_HEADERS=true` `freeproxy-up` без `--force`
-откажется; заданный в окружении процесса `FP_ADMIN_API_KEY` или явный ложный `FP_LOCAL_UI` — отказ всегда. Один и тот же хост reverse proxy
-не определяется, поэтому на общем или проксируемом хосте admin key обязателен. Подробнее: [ui.md](ui.md).
+Для админ-ключа оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую (или существующий
+реальный ключ сохранится и в `freeproxy-up`). На небезопасном не-loopback хосте или при `FP_TRUST_PROXY_HEADERS=true` keyless по
+умолчанию не включается: `freeproxy-up` печатает WARNING, запускает gateway и сохраняет admin-настройки; `--keyless-ui` там без `--force`
+откажется. `--keyless-ui` также отказывает при непустом `FP_ADMIN_API_KEY` в окружении процесса или явном ложном `FP_LOCAL_UI`. Ключ в
+окружении процесса оставляет gateway защищённым и admin-настройки `.env` не меняет. Один и тот же хост reverse proxy не определяется,
+поэтому на общем или проксируемом хосте admin key обязателен. Подробнее: [ui.md](ui.md).
 
 ## Если что-то пошло не так
 
@@ -158,6 +164,9 @@ freeproxy-up`; для HITL используйте `uv run freeproxy-verify --pro
 `FP_AUTH_BROWSER_CHANNEL=playwright` (env-алиас `bundled`) запускает bundled Chromium через Playwright, пропуская системный Chrome; нужен
 `uv run playwright install chromium`. Automation-браузер Playwright может не пройти Qwen Access Verification/капчу, поэтому включайте режим
 осознанно; `--browser chromium` лишь предпочитает системный Chromium и не форсирует Playwright ([auth.md](auth.md)).
+`FP_AUTH_BROWSER_CHANNEL` валидируется runtime (допустимы `chrome`/`chromium`/`playwright`/`bundled`, иначе ошибка значения; doctor
+предупреждает о неизвестном канале); отсутствующий или неисполняемый (включая каталог) `FP_AUTH_CHROME_PATH` игнорируется с откатом на
+автоопределение/bundled, doctor выводит WARN `ignored, runtime falls back to auto-detected browsers`.
 
 ## Подключите агента
 

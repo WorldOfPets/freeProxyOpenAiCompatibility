@@ -724,10 +724,11 @@ def _client_auth_findings(
                     WARN,
                     "client-auth",
                     "FP_ADMIN_API_KEY is not set; /ui and /admin/* are disabled.",
-                    "Run `uv run freeproxy-up` (it clears FP_ADMIN_API_KEY and sets "
-                    "FP_LOCAL_UI=1 for a loopback-only UI), set a separate "
-                    "FP_ADMIN_API_KEY (at least 16 chars), or enable "
-                    "FP_LOCAL_UI=true for a keyless loopback-only UI.",
+                    "Run `uv run freeproxy-up --keyless-ui` to clear "
+                    "FP_ADMIN_API_KEY in .env (with a backup) and set FP_LOCAL_UI=1 "
+                    "for a loopback-only UI, set a separate FP_ADMIN_API_KEY "
+                    "(at least 16 chars), or enable FP_LOCAL_UI=true for a keyless "
+                    "loopback-only UI.",
                 )
             )
     elif is_placeholder_key(admin_key):
@@ -747,8 +748,8 @@ def _client_auth_findings(
                 ERROR,
                 "client-auth",
                 "FP_ADMIN_API_KEY is shorter than 16 characters; the gateway will refuse to start.",
-                "Set a longer key, or run `uv run freeproxy-up` to clear it and enable "
-                "the loopback-only UI.",
+                "Set a longer key, or run `uv run freeproxy-up --keyless-ui` to clear "
+                "it (with a backup) and enable the loopback-only UI.",
             )
         )
     else:
@@ -1124,12 +1125,17 @@ def _kill_windows_process_tree(process: subprocess.Popen[str]) -> None:
 
 
 def _kill_posix_process_group(process: subprocess.Popen[str]) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, ValueError):
-        if process.poll() is None:
-            with contextlib.suppress(OSError):
-                process.kill()
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if callable(killpg) and isinstance(sigkill, int):
+        try:
+            killpg(process.pid, sigkill)
+            return
+        except (OSError, ValueError):
+            pass
+    if process.poll() is None:
+        with contextlib.suppress(OSError):
+            process.kill()
 
 
 def _reap_browser_probe_process(process: subprocess.Popen[str]) -> None:

@@ -17,12 +17,18 @@ uv run playwright install chromium   # не нужно при Chrome; обяза
 ```
 
 `FP_AUTH_BROWSER_CHANNEL=chrome` (дефолт): Chrome через DevTools-порт, без `--no-sandbox`/automation-флагов Playwright (Access Verification: слайдер может не проходить); путь — `FP_AUTH_CHROME_PATH=D:/Apps/Chrome/chrome.exe`.
+`FP_AUTH_BROWSER_CHANNEL` валидируется runtime: допустимы `chrome`, `chromium`, `playwright`, `bundled`, иначе ошибка значения;
+`freeproxy-doctor` предупреждает о неизвестном канале (`Unknown FP_AUTH_BROWSER_CHANNEL=...`). Отсутствующий/неисполняемый
+`FP_AUTH_CHROME_PATH` (в том числе каталог или файл без `x`) игнорируется runtime с откатом на автоопределение/Chromium; doctor
+выводит WARN `ignored, runtime falls back to auto-detected browsers` и продолжает проверку остальных кандидатов.
 `FP_AUTH_BROWSER_CHANNEL=playwright` (в env также алиас `bundled`) или `uv run freeproxy-auth --browser playwright login qwen` запускает
 bundled Chromium через Playwright и **пропускает** системный Google Chrome (нужен `uv run playwright install chromium`). Режим
 `chromium` (`--browser chromium` / env) лишь предпочитает системный Chromium и не форсирует Playwright. Automation-браузер Playwright
 может не пройти Qwen Access Verification/капчу — включайте режим осознанно; для ручных проверок обычно надёжнее обычный Chrome.
 `freeproxy-doctor`: стандартные пути macOS/Windows/Linux + `FP_AUTH_CHROME_PATH`; найденный Chrome/Chromium проверяется коротким
-headless-запуском с временным профилем (неработающий бинарник/отсутствующий executable в кэше → WARN с подсказкой
+headless-запуском с временным профилем и allowlist env (только PATH/HOME/locale/display и т.п., без унаследованных `FP_*`/`GIGA_*`/proxy-секретов),
+`--no-proxy-server` и `--host-resolver-rules=MAP * ~NOTFOUND`; процесс запускается в отдельной группе/сессии и при таймауте или `Ctrl+C`
+(`KeyboardInterrupt`) завершается вместе с потомками (неработающий бинарник/отсутствующий executable в кэше → WARN с подсказкой
 `uv run playwright install chromium`). Bundled Chromium — `PLAYWRIGHT_BROWSERS_PATH`, иначе `~/Library/Caches/ms-playwright`
 (macOS)/`~/.cache/ms-playwright` (Linux); `AuthPaths` читает `.env`/env процесса. `freeproxy-auth` экспортирует его перед Playwright;
 шлюз/Docker — только env (`Dockerfile`).
@@ -67,8 +73,11 @@ uv run freeproxy-auth login qwen
 uv run freeproxy-up
 ```
 
-Для HITL-сессии `uv run freeproxy-verify --provider qwen` сам освобождает и возвращает профиль. Устаревший lock от уже завершившегося
-процесса CLI очищает автоматически — удалять профиль/lock вручную не нужно.
+Для HITL-сессии `uv run freeproxy-verify --provider qwen` сам освобождает и возвращает профиль. CLI различает владельца по команде:
+gateway/Playwright (`freeproxy`/Python) → остановите gateway; окно Chrome/Chromium → закройте окно; неизвестный процесс показывается с PID.
+Lock с несуществующим, zombie или переиспользованным посторонним PID либо огромным PID CLI считает устаревшим и очищает автоматически;
+некорректный/нечитаемый `SingletonLock` не блокирует вход и не удаляется. Перед удалением PID перепроверяется, чтобы не удалить lock,
+который только что взял новый браузер (TOCTOU). Удалять профиль/lock вручную не нужно.
 
 ### Уже запущенный Chrome
 ```bash

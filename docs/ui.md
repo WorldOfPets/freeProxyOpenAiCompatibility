@@ -8,19 +8,24 @@
 
 ```bash
 uv run freeproxy-up
-# очищает FP_ADMIN_API_KEY в .env (бэкап), пишет FP_LOCAL_UI=1, поднимает
-# шлюз и открывает http://127.0.0.1:8080/ui в браузере; если браузер не
-# открылся — откройте URL вручную
+# свежий/пустой loopback .env: пишет FP_LOCAL_UI=1 (keyless), поднимает шлюз
+# и открывает http://127.0.0.1:8080/ui в браузере; существующий реальный
+# FP_ADMIN_API_KEY сохраняется; если браузер не открылся — откройте URL вручную
+
+uv run freeproxy-up --keyless-ui
+# явно очищает FP_ADMIN_API_KEY с бэкапом и включает keyless loopback UI
 
 uv run freeproxy
 # ручной запуск с уже настроенным .env; UI: http://127.0.0.1:8080/ui,
 # Swagger: http://127.0.0.1:8080/docs
 ```
 
-`uv run freeproxy-up` по умолчанию готовит keyless loopback UI: очищает `FP_ADMIN_API_KEY` в `.env` (для существующего файла — с
-бэкапом), пишет `FP_LOCAL_UI=1` и после успешного запуска автоматически открывает UI `http://127.0.0.1:8080/ui` в браузере; если браузер
-не открылся — откройте URL вручную. Admin-key UI: задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` вручную и запускайте `uv run freeproxy`
-напрямую (`freeproxy-up` на loopback по умолчанию снова очистит ключ). UI всегда включён, вне OpenAPI.
+`uv run freeproxy-up` на свежем `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback по умолчанию готовит keyless UI: очищает
+сгенерированный/пустой admin key (с бэкапом для существующего файла), пишет `FP_LOCAL_UI=1` и после успешного запуска автоматически
+открывает `http://127.0.0.1:8080/ui` в браузере; если браузер не открылся — откройте URL вручную. Существующий реальный
+`FP_ADMIN_API_KEY` **сохраняется** (UI остаётся защищён, бэкап не создаётся) до явного `uv run freeproxy-up --keyless-ui`, который очищает
+ключ с бэкапом и пишет `FP_LOCAL_UI=1`. Admin-key UI: оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false`, можно запускать
+`uv run freeproxy` напрямую. UI всегда включён, вне OpenAPI.
 
 ## Доступ
 
@@ -35,11 +40,13 @@ uv run freeproxy
    `POST login/logout` — CSRF/`Origin`.
 3. `FP_ADMIN_API_KEY` пуст, `FP_LOCAL_UI` выключен: `403` даже с loopback.
 
-`freeproxy-up` по умолчанию включает keyless loopback UI (см. «Запуск»). Он отказывается при `FP_ADMIN_API_KEY` в окружении процесса
-или там явно заданном ложном `FP_LOCAL_UI` (`false`/`0`/`no`/`off`); без `--force` — при не-loopback `FP_HOST` (в `.env` или процессе)
-либо хосте из `--base-url`, либо при `FP_TRUST_PROXY_HEADERS=true`. `--force` обходит только unsafe host/trust-proxy проверку с
-предупреждением, не отказы из-за process environment. Один и тот же хост reverse proxy не определяется и может подставить loopback `Host`:
-на общем/проксируемом хосте admin key обязателен (`FP_ADMIN_API_KEY` + `FP_LOCAL_UI=false`, ручной `uv run freeproxy`); доверие proxy —
+По умолчанию keyless включается только для свежего `.env`/пустого `FP_ADMIN_API_KEY` на безопасном loopback; существующий реальный
+`FP_ADMIN_API_KEY` сохраняется, а на небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless не включается (WARNING, настройки
+сохраняются). `--keyless-ui` (см. «Запуск») отказывается при непустом `FP_ADMIN_API_KEY` в окружении процесса или там явно заданном ложном
+`FP_LOCAL_UI` (`false`/`0`/`no`/`off`); без `--force` — при не-loopback `FP_HOST` (в `.env` или процессе) либо хосте из `--base-url`,
+либо при `FP_TRUST_PROXY_HEADERS=true`. `--force` обходит только unsafe host/trust-proxy проверку с предупреждением, не отказы из-за
+process environment. Один и тот же хост reverse proxy не определяется и может подставить loopback `Host`: на общем/проксируемом хосте
+admin key обязателен (`FP_ADMIN_API_KEY` + `FP_LOCAL_UI=false`, ручной `uv run freeproxy`); доверие proxy —
 `FP_TRUST_PROXY_HEADERS`/`FP_TRUSTED_PROXIES` ([configuration.md](configuration.md)).
 
 Сессия — `/ui/*`, `/ui/api/*`, кроме `/ui/static/*` (ассеты без сессии;

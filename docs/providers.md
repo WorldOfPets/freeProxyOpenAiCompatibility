@@ -27,6 +27,9 @@ Arena и YandexGPT подключаются только явными `login are
 токены/cookies → `secrets/tokens.json` ([auth.md](auth.md)). `--browser playwright` или `FP_AUTH_BROWSER_CHANNEL=playwright` (env-алиас
 `bundled`) запускает bundled Chromium через Playwright, пропуская системный Google Chrome (нужен `uv run playwright install chromium`);
 `--browser chromium` лишь предпочитает системный Chromium. Automation-браузер Playwright может не пройти Qwen Access Verification/капчу.
+`FP_AUTH_BROWSER_CHANNEL` валидируется runtime (`chrome`/`chromium`/`playwright`/`bundled`, иначе ошибка значения; doctor предупреждает о
+неизвестном канале); отсутствующий/неисполняемый `FP_AUTH_CHROME_PATH` (включая каталог) игнорируется с откатом на автоопределение/Chromium
+(doctor: WARN `ignored, runtime falls back to auto-detected browsers`).
 
 Выбор: **DeepSeek/Qwen** — веб-чаты без API-ключей (Qwen — Chrome/Chromium); **GigaChat/YandexGPT** — API с ключами
 (YandexGPT — авто при полных кредах, GigaChat — российский CA bundle); **GLM** — fail-closed
@@ -104,12 +107,16 @@ upstream-модели, иначе статический список (Qwen — 
   Cloudflare-подобные) → `upstream_waf_blocked`, HITL-сессия возможна (`reason=waf`, `action=browser_captcha`);
   `uv run freeproxy-verify --provider qwen`.
 - Профиль `secrets/browser/qwen` общий с gateway: если он уже запущен и использовал Qwen-браузер (или открыто другое окно Chrome с этим
-  профилем), `login qwen` выдаёт понятную ошибку с PID вместо сырого `ProcessSingleton`/`SingletonLock: File exists`. Остановите шлюз
-  (`uv run freeproxy-down`), повторите вход и запустите `uv run freeproxy-up`; для HITL — `freeproxy-verify --provider qwen` (сам освобождает
-  и возвращает профиль). Устаревший lock CLI очищает сам ([auth.md#занятый-профиль-qwen](auth.md#занятый-профиль-qwen)).
+  профилем), `login qwen` выдаёт понятную ошибку с PID вместо сырого `ProcessSingleton`/`SingletonLock: File exists`. CLI различает
+  gateway/Playwright и окно Chrome/Chromium; остановите шлюз (`uv run freeproxy-down`), повторите вход и запустите `uv run freeproxy-up`
+  (окно Chrome/Chromium закройте). Для HITL — `freeproxy-verify --provider qwen` (сам освобождает и возвращает профиль). Устаревший,
+  zombie, огромный или переиспользованный чужой PID lock CLI очищает сам с перепроверкой PID перед удалением; битый/нечитаемый lock
+  не блокирует вход и не удаляется ([auth.md#занятый-профиль-qwen](auth.md#занятый-профиль-qwen)).
 - Если браузер не запускается (нет Chrome/Chromium/Playwright или сломан профиль), native отвечает `503 browser_unavailable` с подсказкой
   `uv run playwright install chromium` (или установите Google Chrome/задайте `FP_AUTH_CHROME_PATH`); это не verification-сигнал, HITL-сессии
-  нет. `provider_not_configured` (нет токена) тоже non-parkable: без 90-секундного ожидания, fallback или `503`.
+  нет. Неверный `FP_AUTH_BROWSER_CHANNEL` — ошибка значения, не `browser_unavailable`; отсутствующий/неисполняемый `FP_AUTH_CHROME_PATH`
+  игнорируется с откатом на автоопределение. `provider_not_configured` (нет токена) тоже non-parkable: без 90-секундного ожидания,
+  fallback или `503`.
 - Вход через bundled Chromium: `uv run freeproxy-auth --browser playwright login qwen` или `FP_AUTH_BROWSER_CHANNEL=playwright` (env-алиас
   `bundled`; нужен `uv run playwright install chromium`, системный Chrome пропускается). Для Access Verification/капчи обычный Chrome
   (режим по умолчанию) обычно надёжнее; `--browser chromium` лишь предпочитает системный Chromium.

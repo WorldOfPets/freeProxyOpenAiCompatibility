@@ -58,8 +58,10 @@ uv run freeproxy-ca check
 chat → `503 provider_not_configured`. `provider_not_configured` — non-parkable: запрос не ждёт 90 секунд и не создаёт HITL-сессию;
 при следующем кандидате alias сразу уходит в fallback, а без него получает `503 verification_required` (`code=auth_required`,
 `verification_action=env_config`, `id=null`; `verification.instruction` — про ключи/пару и `GIGA_CA_BUNDLE`); OAuth не отправляется.
-`freeproxy-up` по умолчанию готовит keyless loopback UI (очищает `FP_ADMIN_API_KEY` с бэкапом, пишет `FP_LOCAL_UI=1`) и открывает
-`http://127.0.0.1:8080/ui` в браузере; для admin-key UI задайте ключ и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую. `freeproxy-up` до
+`freeproxy-up` на свежем `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback по умолчанию готовит keyless UI (пишет
+`FP_LOCAL_UI=1`) и открывает `http://127.0.0.1:8080/ui` в браузере; существующий реальный `FP_ADMIN_API_KEY` сохраняется, для его очистки
+нужен `--keyless-ui` (с бэкапом). На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless по умолчанию не включается (WARNING), а
+`--keyless-ui` требует `--force`. Для admin-key UI задайте ключ и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую. `freeproxy-up` до
 установки/записи CA-пути проверяет непустой `GIGA_CA_BUNDLE`/`FP_GIGA_CA_BUNDLE` процесса: невалидный PEM — ошибка/выход (включая
 `--dry-run`), валидный — как есть, пустой — «своего CA bundle нет»; при `GIGA_*` и отсутствующем/незагружаемом bundle CA ставится
 автоматически (кроме `GIGA_VERIFY_SSL=false`).
@@ -70,11 +72,12 @@ chat → `503 provider_not_configured`. `provider_not_configured` — non-parkab
 uv run freeproxy-up
 ```
 
-Флаги: `--dry-run` (план), `--no-start` (без запуска), `--yes` (без вопросов), `--force-env` (`.env`+бэкап), `--force` (продолжить при
-ERROR doctor и разрешить keyless-режим на не-loopback/trust-proxy хосте с предупреждением), `--opencode` (OpenCode; по умолчанию/не-TTY
-не стартует). `freeproxy-up` по умолчанию очищает `FP_ADMIN_API_KEY` (бэкап), пишет `FP_LOCAL_UI=1` и открывает UI в браузере; если
-`FP_ADMIN_API_KEY` задан в процессе или явный `FP_LOCAL_UI=false` — отказ; на не-loopback хосте/`FP_TRUST_PROXY_HEADERS=true` без `--force`
-отказ; на общем/проксируемом хосте оставьте admin key и запускайте `uv run freeproxy`. Стоп — `uv run freeproxy-down`, логи —
+Флаги: `--dry-run` (план), `--no-start` (без запуска), `--yes` (без вопросов), `--force-env` (`.env`+бэкап), `--keyless-ui` (явно очистить
+`FP_ADMIN_API_KEY` с бэкапом и включить keyless loopback UI), `--force` (продолжить при ERROR doctor и разрешить `--keyless-ui` на
+не-loopback/trust-proxy хосте с предупреждением), `--opencode` (OpenCode; по умолчанию/не-TTY не стартует). По умолчанию keyless включается
+только для свежего `.env`/пустого admin key на безопасном loopback; существующий реальный ключ сохраняется, на небезопасном хосте —
+WARNING без изменения настроек. `--keyless-ui` отказывает при непустом `FP_ADMIN_API_KEY`/ложном `FP_LOCAL_UI` в процессе и без `--force` на
+небезопасном хосте. На общем/проксируемом хосте оставьте admin key и запускайте `uv run freeproxy`. Стоп — `uv run freeproxy-down`, логи —
 `uv run freeproxy-logs`.
 
 `.env` — обычный файл: симлинк без `--force-env` отклоняется, с флагом → `.env.bak-*` (цель не меняется), новый `.env` — `0600`; занятое `.bak-*` → `-1`, `-2`, ... Ручной путь: `uv sync`, `uv run freeproxy`.

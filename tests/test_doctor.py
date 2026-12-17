@@ -398,8 +398,9 @@ def test_missing_admin_key_mentions_local_ui_opt_in(tmp_path: Path) -> None:
     assert warnings
     assert "disabled" in warnings[0].message
     hint = warnings[0].hint or ""
-    assert "uv run freeproxy-up" in hint
+    assert "uv run freeproxy-up --keyless-ui" in hint
     assert "FP_LOCAL_UI=true" in hint
+    assert "--local-ui" not in hint
 
 
 def test_local_ui_without_admin_key_is_a_warning(tmp_path: Path) -> None:
@@ -422,7 +423,7 @@ def test_short_admin_key_is_error_with_clear_hint(tmp_path: Path) -> None:
     ]
     assert errors
     hint = errors[0].hint or ""
-    assert "uv run freeproxy-up" in hint
+    assert "uv run freeproxy-up --keyless-ui" in hint
     assert "--local-ui" not in hint
 
 
@@ -1237,7 +1238,7 @@ def test_browser_probe_timeout_kills_process_group(
     )
     script.chmod(0o755)
     monkeypatch.setattr(doctor.subprocess, "Popen", _REAL_SUBPROCESS_POPEN)
-    monkeypatch.setattr(doctor, "_BROWSER_PROBE_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(doctor, "_BROWSER_PROBE_TIMEOUT_SECONDS", 1.0)
 
     pids: list[int] = []
     try:

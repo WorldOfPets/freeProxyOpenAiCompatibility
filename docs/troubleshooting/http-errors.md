@@ -28,8 +28,11 @@ uv run freeproxy
 Префиксы: [api.md](../api.md#авторизация).
 
 `freeproxy-up --force-env` чинит `.env` с backup; `freeproxy-init`: при первичной настройке, в recovery только показывает issue; ключи новые.
-`freeproxy-up` по умолчанию очищает `FP_ADMIN_API_KEY` (бэкап существующего `.env`) и пишет `FP_LOCAL_UI=1` для keyless loopback UI; после
-запуска UI открывается в браузере, если не открылся — откройте `http://127.0.0.1:8080/ui`. Для admin-key UI задайте `FP_ADMIN_API_KEY` и
+На свежем `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback `freeproxy-up` по умолчанию очищает сгенерированный/пустой
+`FP_ADMIN_API_KEY` (при изменении существующего `.env` — бэкап), пишет `FP_LOCAL_UI=1` и после запуска открывает `http://127.0.0.1:8080/ui` в
+браузере (если не открылся — откройте URL вручную). Существующий реальный `FP_ADMIN_API_KEY` сохраняется (без бэкапа, keyless не
+включается) до явного `freeproxy-up --keyless-ui`, который очищает ключ с бэкапом. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true`
+keyless по умолчанию не включается (WARNING, admin-настройки сохраняются); для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и
 `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую.
 
 ```bash
@@ -42,8 +45,10 @@ Placeholder в окружении процесса (`export FP_API_KEYS=...`) з
 ### `403 admin_forbidden`
 
 `FP_ADMIN_API_KEY` задан, `X-Admin-Key` неверный; или ключ не задан: `/admin/*` закрыт без `FP_LOCAL_UI=1` (с ним только loopback).
-`freeproxy-up` по умолчанию сам оставляет `.env` без admin key и пишет `FP_LOCAL_UI=1`; для admin-key UI задайте `FP_ADMIN_API_KEY` и
-`FP_LOCAL_UI=false` вручную и запускайте `uv run freeproxy` напрямую. Проверяйте `http://127.0.0.1:8080`, не имя машины/внешний IP.
+`freeproxy-up` по умолчанию оставляет `.env` без admin key и пишет `FP_LOCAL_UI=1` только на свежем `.env`/пустом `FP_ADMIN_API_KEY` на
+безопасном loopback; существующий реальный `FP_ADMIN_API_KEY` сохраняется (для keyless — `--keyless-ui`), на небезопасном хосте — WARNING
+без keyless. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую.
+Проверяйте `http://127.0.0.1:8080`, не имя машины/внешний IP.
 
 ## 404
 
@@ -115,7 +120,10 @@ Upstream не отвечает, cooldown или health не `ok`: `curl http://1
 - **Qwen:** `upstream_auth_error`: токен/сессия истекли; `uv run freeproxy-auth login qwen`. Браузер не стартует: native отвечает `503
   browser_unavailable` с подсказкой `uv run playwright install chromium` (или Chrome); это не HITL-сигнал. Для входа через bundled
   Chromium — `--browser playwright` (глобально до `login`) или `FP_AUTH_BROWSER_CHANNEL=playwright`; automation-браузер может не пройти
-  Access Verification/капчу, обычный Chrome обычно надёжнее. `provider_not_configured` — non-parkable: без 90 c, сразу fallback/`503`.
+  Access Verification/капчу, обычный Chrome обычно надёжнее. Неверный `FP_AUTH_BROWSER_CHANNEL` — ошибка значения (допустимы
+  `chrome`/`chromium`/`playwright`/`bundled`), не `browser_unavailable`; отсутствующий/неисполняемый `FP_AUTH_CHROME_PATH` игнорируется с
+  откатом на автоопределение/bundled, doctor выводит WARN `ignored, runtime falls back to auto-detected browsers`. `provider_not_configured` —
+  non-parkable: без 90 c, сразу fallback/`503`.
 - **DeepSeek:** `provider_not_configured`: нет токена в `secrets/tokens.json`; `uv run freeproxy-auth login deepseek`. Ошибка
   non-parkable: без HITL-сессии и 90-секундного ожидания, сразу fallback к следующему кандидату alias или `503` на последнем target.
 
@@ -161,12 +169,14 @@ Egress (`proxy_unavailable`, `egress_destination_denied`): [egress.md](egress.md
 ## Профиль браузера уже используется (`login qwen`)
 
 Если `uv run freeproxy-auth login qwen` сообщает о занятом профиле (раньше Playwright отдавал сырой `Failed to create a ProcessSingleton`
-или `SingletonLock: File exists`), профиль `secrets/browser/qwen` уже держит другой процесс — обычно запущенный gateway, который использовал
-Qwen-браузер, или открытое окно Chrome/Chromium с тем же профилем. CLI показывает понятную ошибку с PID процесса-держателя и подсказкой.
+или `SingletonLock: File exists`), профиль `secrets/browser/qwen` уже держит другой процесс — запущенный gateway/Playwright или открытое
+окно Chrome/Chromium с тем же профилем. CLI различает владельца по команде (gateway или Chrome/Chromium) и показывает PID с подсказкой.
 
-1. Закройте лишнее окно Chrome/Chromium или остановите gateway: `uv run freeproxy-down`.
+1. Для gateway/Playwright остановите gateway: `uv run freeproxy-down`; для окна Chrome/Chromium закройте это окно.
 2. Повторите вход: `uv run freeproxy-auth login qwen`.
-3. Снова запустите gateway: `uv run freeproxy-up`.
+3. Если останавливали gateway — снова запустите его: `uv run freeproxy-up`.
 
-Для HITL-сессии остановка не нужна: `uv run freeproxy-verify --provider qwen` сам освобождает и возвращает профиль. Если процесс уже
-завершился (остался устаревший lock `SingletonLock`), CLI очищает его автоматически; удалять профиль или lock вручную не нужно.
+Для HITL-сессии остановка не нужна: `uv run freeproxy-verify --provider qwen` сам освобождает и возвращает профиль. Lock с
+несуществующим, zombie или переиспользованным посторонним PID либо огромным PID CLI считает устаревшим и очищает автоматически;
+некорректный/нечитаемый `SingletonLock` не блокирует вход и не удаляется. Перед удалением PID перепроверяется, чтобы не снять lock
+только что запущенного браузера (TOCTOU). Удалять профиль или lock вручную не нужно.

@@ -81,17 +81,20 @@ uv run playwright install chromium
 uv run freeproxy-auth login deepseek
 ```
 
-Создать `.env`, запустить шлюз и открыть keyless loopback UI в браузере:
+Создать `.env`, запустить шлюз и открыть UI в браузере:
 
 ```bash
 uv run freeproxy-up
 ```
 
-`freeproxy-up` по умолчанию очищает `FP_ADMIN_API_KEY` в `.env` (с бэкапом существующего файла), пишет `FP_LOCAL_UI=1` и
-автоматически открывает `http://127.0.0.1:8080/ui`; если браузер не открылся — откройте URL вручную. Для admin-key UI
-задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую. На не-loopback хосте или при
-`FP_TRUST_PROXY_HEADERS=true` команда без `--force` откажется; process-environment `FP_ADMIN_API_KEY` и явный ложный
-`FP_LOCAL_UI` — отказ всегда.
+На свежем `.env` (и при пустом `FP_ADMIN_API_KEY`) `freeproxy-up` на безопасном loopback по умолчанию готовит keyless UI: очищает
+сгенерированный/пустой admin key (с бэкапом для существующего файла), пишет `FP_LOCAL_UI=1` и автоматически открывает
+`http://127.0.0.1:8080/ui`; если браузер не открылся — откройте URL вручную. Существующий реальный `FP_ADMIN_API_KEY` в `.env`
+**сохраняется** (без бэкапа, keyless не включается); для перехода на keyless запустите `uv run freeproxy-up --keyless-ui` — он очистит ключ
+с бэкапом и запишет `FP_LOCAL_UI=1`. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless по умолчанию не включается
+(WARNING, настройки сохраняются), а `--keyless-ui` там требует `--force`. `--keyless-ui` отказывает при непустом `FP_ADMIN_API_KEY` в
+окружении процесса или явном ложном `FP_LOCAL_UI`. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте
+`uv run freeproxy` напрямую.
 
 Проверить шлюз и чат:
 
@@ -172,18 +175,19 @@ uv run freeproxy-check
 uv run python scripts/smoke.py --api-key <ваш-ключ>
 ```
 
-Swagger — `http://127.0.0.1:8080/docs`, UI — `http://127.0.0.1:8080/ui` (по умолчанию `uv run freeproxy-up` поднимает
-keyless loopback UI и открывает браузер; admin key — `FP_ADMIN_API_KEY` + `FP_LOCAL_UI=false` и `uv run freeproxy`;
-[docs/ui.md](docs/ui.md)). `freeproxy-doctor` проверяет браузер реальным коротким запуском. `uv run freeproxy-ca install|check|remove` — CA GigaChat; `freeproxy-down`/`freeproxy-logs` — стоп/логи.
+Swagger — `http://127.0.0.1:8080/docs`, UI — `http://127.0.0.1:8080/ui` (свежий loopback-запуск `uv run freeproxy-up` поднимает
+keyless UI и открывает браузер; существующий реальный `FP_ADMIN_API_KEY` сохраняется, для keyless — `--keyless-ui`;
+[docs/ui.md](docs/ui.md)). `freeproxy-doctor` проверяет браузер реальным коротким запуском с allowlist env. `uv run freeproxy-ca install|check|remove` — CA GigaChat; `freeproxy-down`/`freeproxy-logs` — стоп/логи.
 Подробно — [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Ограничения и безопасность
 
 - Неофициальный инструмент: веб-чаты через прокси могут нарушать ToS; только локально, не production. Вход ручной, captcha не обходится, GLM fail-closed.
 - Порты не публикуйте в интернет, шлюз — на loopback. Вне localhost — `FP_API_KEYS` (`FP_ALLOW_ANONYMOUS` только при
-  пустом списке). `freeproxy-up` по умолчанию готовит keyless UI только для loopback (очищает `FP_ADMIN_API_KEY`, пишет
-  `FP_LOCAL_UI=1`); на общем/проксируемом хосте задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false`, запускайте `uv run freeproxy`
-  напрямую. `FP_TRUST_PROXY_HEADERS` — только для доверенного прокси из `FP_TRUSTED_PROXIES`.
+  пустом списке). `freeproxy-up` готовит keyless loopback UI по умолчанию только для свежего `.env`/пустого `FP_ADMIN_API_KEY` на
+  безопасном loopback; существующий реальный `FP_ADMIN_API_KEY` сохраняется, для его очистки нужен `--keyless-ui`; на
+  общем/проксируемом хосте оставьте `FP_ADMIN_API_KEY`, `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую.
+  `FP_TRUST_PROXY_HEADERS` — только для доверенного прокси из `FP_TRUSTED_PROXIES`.
 - Не логируйте/не коммитьте `.env`, `secrets/`, browser-профили, токены. GigaChat/YandexGPT — официальные платные API (`GIGA_*`, `YANDEX_*`). Правила — [SECURITY.md](SECURITY.md).
 
 ## Документация

@@ -17,7 +17,10 @@ uv run freeproxy-up
 uv run freeproxy-up --opencode
 ```
 
-`freeproxy-up` готовит `.env`, keyless loopback UI (очищает `FP_ADMIN_API_KEY`, ставит `FP_LOCAL_UI=1`, открывает UI в браузере) и поднимает шлюз; OpenCode — только с `--opencode`. При запущенном шлюзе и `FP_API_KEYS`:
+`freeproxy-up` готовит `.env` и поднимает шлюз: на свежем `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback — keyless UI (очищает
+сгенерированный/пустой admin key, ставит `FP_LOCAL_UI=1`, открывает UI в браузере), существующий реальный `FP_ADMIN_API_KEY` сохраняет (для
+очистки — `--keyless-ui`; на небезопасном хосте keyless по умолчанию не включается, WARNING). OpenCode — только с `--opencode`. При
+запущенном шлюзе и `FP_API_KEYS`:
 
 ```bash
 uv run freeproxy-opencode

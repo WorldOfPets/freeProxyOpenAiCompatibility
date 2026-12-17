@@ -211,8 +211,9 @@ native: `provider_not_configured` (`auth`/`none`, non-parkable: без 90 c и H
 - **Профиль занят.** `prepare` ждёт до 10 с освобождения `_request_lock`, затем `_start_lock`. Второй Chrome не открывается (`_ensure_started`/`open_completion` перепроверяют паузу). Долгий стрим/медленный запуск: повторите `prepare` позже.
 - **Mid-stream и таймауты.** Проверка только до первого байта ответа; после начала SSE challenge даёт terminal error event без fallback. `hybrid` держит до `FP_VERIFICATION_HOLD_SECONDS`; более короткий таймаут клиента оборвёт запрос: увеличьте таймаут или `async`.
 - **Один процесс и перезапуск.** Сессии/single-flight в памяти; несколько uvicorn-воркеров увидят разные сессии и могут открыть два профиля. Незавершённые сессии теряются при перезапуске; клиент повторит запрос и получит новую.
-- **Reverse proxy.** Задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` (`FP_LOCAL_UI` на прокси небезопасен, а `freeproxy-up` по умолчанию
-  включает keyless loopback UI — на общем/проксируемом хосте запускайте `uv run freeproxy` напрямую) и не режьте `X-FreeProxy-Verification*`.
+- **Reverse proxy.** Задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` (`FP_LOCAL_UI` на прокси небезопасен: `freeproxy-up` включает keyless
+  loopback UI только для свежего/пустого `.env` на безопасном loopback, а существующий реальный admin key сохраняет — на общем/проксируемом
+  хосте оставьте ключ и запускайте `uv run freeproxy` напрямую; `--keyless-ui` там требует `--force`) и не режьте `X-FreeProxy-Verification*`.
 - **GigaChat.** Ошибки `GIGA_*` не создают сессию; после правки `.env` нужен перезапуск шлюза.
 
 ## Ручная проверка

@@ -93,7 +93,9 @@ Windows: нужен PowerShell; `FP_HOME` (`%LOCALAPPDATA%\FreeProxyAPI`) тол
 - `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), каталог состояния `0700`, `gateway.log` `0600`, без symlink (симлинк/не-каталог/не-обычный
   файл отклоняются). Windows mode bits не применяет; portable launcher защищает ACL `FP_HOME`, рекурсивно нормализует ACL дочерних файлов
   при первом запуске; reparse points отклоняются.
-- Завершение процессов проверяет командную строку (`/proc/<pid>/cmdline`, `ps` на macOS/без `/proc` или `Win32_Process`); чужие не затрагиваются.
+- Завершение процессов проверяет командную строку (`/proc/<pid>/cmdline`, `Win32_Process` или `ps` на macOS/без `/proc`); на macOS дополнительно
+  сверяется реальный исполняемый файл из `ps -o comm=` (`python*`/`freeproxy`), поэтому `tail`/`git`/`cat` с `freeproxy` в аргументах не
+  принимаются за шлюз. Чужие не затрагиваются.
 
 ## CI и релизы
 
