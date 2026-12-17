@@ -25,7 +25,7 @@
 
 ## Быстрый старт
 
-Linux, DeepSeek (нужны Chrome/Chromium и аккаунт DeepSeek; Windows и подробности — [docs/getting-started.md](docs/getting-started.md)):
+Linux, DeepSeek (нужны Chrome/Chromium и аккаунт DeepSeek; Windows и подробности - [docs/getting-started.md](docs/getting-started.md)):
 
 Установить `uv`:
 
@@ -37,18 +37,6 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-```
-
-Установить OpenCode:
-
-```bash
-curl -fsSL https://opencode.ai/v2/install | bash
-```
-
-Добавить OpenCode в PATH:
-
-```bash
-export PATH="$HOME/.opencode/bin:$PATH"
 ```
 
 Скачать проект:
@@ -87,14 +75,9 @@ uv run freeproxy-auth login deepseek
 uv run freeproxy-up
 ```
 
-На свежем `.env` (и при пустом `FP_ADMIN_API_KEY`) `freeproxy-up` на безопасном loopback по умолчанию готовит keyless UI: очищает
-сгенерированный/пустой admin key (с бэкапом для существующего файла), пишет `FP_LOCAL_UI=1` и автоматически открывает
-`http://127.0.0.1:8080/ui`; если браузер не открылся — откройте URL вручную. Существующий реальный `FP_ADMIN_API_KEY` в `.env`
-**сохраняется** (без бэкапа, keyless не включается); для перехода на keyless запустите `uv run freeproxy-up --keyless-ui` — он очистит ключ
-с бэкапом и запишет `FP_LOCAL_UI=1`. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless по умолчанию не включается
-(WARNING, настройки сохраняются), а `--keyless-ui` там требует `--force`. `--keyless-ui` отказывает при непустом `FP_ADMIN_API_KEY` в
-окружении процесса или явном ложном `FP_LOCAL_UI`. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте
-`uv run freeproxy` напрямую.
+Ожидается `Gateway is up at http://127.0.0.1:8080.`. На свежем loopback `.env` откроется «Чат» (`http://127.0.0.1:8080/ui`) без
+admin-ключа; существующий реальный `FP_ADMIN_API_KEY` сохраняется, подробности - [docs/ui.md](docs/ui.md). Остановить шлюз -
+`uv run freeproxy-down`, посмотреть логи - `uv run freeproxy-logs`.
 
 Проверить шлюз и чат:
 
@@ -102,19 +85,15 @@ uv run freeproxy-up
 uv run freeproxy-check --model deepseek/deepseek-chat
 ```
 
-Запустить OpenCode:
+Ожидается `Result: gateway answered all checked endpoints.`
+
+Запустить OpenCode (если установлен):
 
 ```bash
 uv run freeproxy-opencode --model freeproxy/deepseek-chat
 ```
 
-Windows — [docs/getting-started.md](docs/getting-started.md); ручная установка — [docs/installation.md](docs/installation.md).
-
-Если на Linux Playwright не запускается из-за системных библиотек:
-
-```bash
-uv run playwright install-deps chromium
-```
+Windows - [docs/getting-started.md](docs/getting-started.md); ручная установка - [docs/installation.md](docs/installation.md).
 
 ## Установка
 
