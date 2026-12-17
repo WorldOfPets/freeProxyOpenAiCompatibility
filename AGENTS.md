@@ -12,8 +12,7 @@ bypass.
 Read first:
 
 - `README.md` — architecture and quick start.
-- `docs/architecture.md` — request flow, streaming lifecycle, limits.
-- `docs/native-port.md` — migration from bridges to native providers.
+- `docs/architecture.md` — request flow, streaming lifecycle, limits, migration from bridges to native providers.
 - `docs/rate-limiting.md` and `docs/api.md`.
 - `config/providers.json` — the only provider registry.
 
@@ -23,6 +22,9 @@ Read first:
 uv sync
 uv run ruff check .
 uv run ruff format --check .
+uv run python scripts/check_docs_links.py
+uv run python scripts/check_docs_structure.py
+uv run python scripts/check_env_docs.py
 uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
 uv run mypy src/freeproxy --platform win32 --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt
 uv run pytest -q
@@ -129,8 +131,10 @@ OpenCode configuration.
 ## Definition of done
 
 - `uv run ruff check .` passes.
-- `uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt` and `uv run mypy src/freeproxy --platform win32 --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt` pass (no new errors against the committed baselines).
+- `uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt` passes (no new errors against the committed Linux baseline).
+- `uv run mypy src/freeproxy --platform win32 --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt` passes (no new errors against the committed win32 baseline).
 - `uv run pytest -q` passes.
+- Docs checks (`scripts/check_docs_links.py`, `scripts/check_docs_structure.py`, `scripts/check_env_docs.py`) pass.
 - New behavior is documented.
 - No secrets or real account data are added to the repo.
 - Streaming and rate-limit behavior were considered, not just the happy path.
