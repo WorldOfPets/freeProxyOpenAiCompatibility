@@ -42,8 +42,9 @@ Use `uv add` / `uv remove` for dependencies and commit the updated `uv.lock`.
 Type checking is a baseline ratchet with two platform baselines:
 `mypy-baseline.txt` freezes the known Linux-target errors and
 `mypy-baseline-win32.txt` freezes the `--platform win32` errors, so do not add
-new ones, and resync the matching baseline (`mypy-baseline sync` with the same
-platform flag) in the same PR when you fix an error. Details: `CONTRIBUTING.md`.
+new ones, and resync the matching baseline by running `mypy` with the matching
+`--platform` flag and piping it to `mypy-baseline sync` in the same PR when you
+fix an error. Details: `CONTRIBUTING.md`.
 
 ## Non-negotiable rules
 

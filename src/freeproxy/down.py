@@ -140,7 +140,10 @@ def _cmdline_windows(pid: int) -> list[str] | None:
 
     argc = ctypes.c_int()
     # Linux typeshed stubs omit Windows-only ctypes attributes; look them up dynamically.
-    shell32 = getattr(ctypes, "WinDLL")("shell32", use_last_error=True)  # noqa: B009
+    if sys.platform == "win32":
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    else:
+        shell32 = getattr(ctypes, "WinDLL")("shell32", use_last_error=True)  # noqa: B009
     parse = shell32.CommandLineToArgvW
     parse.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
     parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
@@ -150,7 +153,10 @@ def _cmdline_windows(pid: int) -> list[str] | None:
     try:
         return [argv[index] for index in range(argc.value)]
     finally:
-        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+        if sys.platform == "win32":
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        else:
+            kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
         local_free = kernel32.LocalFree
         local_free.argtypes = [ctypes.c_void_p]
         local_free.restype = ctypes.c_void_p

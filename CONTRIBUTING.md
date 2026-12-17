@@ -74,8 +74,8 @@ uv run mypy-baseline sync --baseline-path mypy-baseline-win32.txt < /tmp/mypy-wi
 mypy reports normal type errors (not a fatal startup failure) and review the
 diff: it should only remove the errors you actually fixed in that platform
 target. `filter` also fails while the baseline contains a resolved error
-(`fixed:` count above zero): its
-exit code is the number of new plus fixed entries, capped at 100. A fatal mypy
+(`fixed:` count above zero): its exit code is the number of new plus fixed
+entries, capped at 100. A fatal mypy
 crash (exit code above 1, e.g. an unreadable file) is reported separately by the
 CI job. The default baseline format strips
 line numbers (`file.py:0`), so moving code does not force a resync; do not pass
