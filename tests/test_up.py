@@ -76,23 +76,64 @@ def _write_providers_config(root: Path) -> Path:
     return target
 
 
-def _write_auth_store(
-    root: Path, provider: str = "deepseek", *, relative: str = "secrets/tokens.json"
+def _write_custom_provider_config(
+    root: Path,
+    *,
+    provider_id: str,
+    native: str | None = None,
+    auth_required: bool = True,
+    api_key: str = "",
+    auth_mode: str = "none",
+    enabled: bool = True,
 ) -> Path:
-    path = root / relative
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    model = f"{provider_id}-chat"
+    provider: dict[str, object] = {
+        "id": provider_id,
+        "name": f"{provider_id} custom",
+        "base_url": f"http://{provider_id}.test/v1",
+        "api_key": api_key,
+        "auth_mode": auth_mode,
+        "auth_required": auth_required,
+        "prefix": provider_id,
+        "enabled": enabled,
+        "models": [model],
+        "default_model": model,
+    }
+    if native is not None:
+        provider["native"] = native
+    target = root / "config" / "providers.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
         json.dumps(
             {
                 "version": 1,
-                "providers": {
-                    provider: {
-                        "token": "t" * 40,
-                        "updated_at": "2026-01-01T00:00:00Z",
-                    }
-                },
+                "providers": [provider],
+                "aliases": {"auto": [f"{provider_id}/{model}"]},
             }
         ),
+        encoding="utf-8",
+    )
+    return target
+
+
+def _write_auth_store(
+    root: Path,
+    provider: str = "deepseek",
+    *,
+    relative: str = "secrets/tokens.json",
+    extra_providers: tuple[str, ...] = (),
+) -> Path:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    providers = {
+        name: {
+            "token": "t" * 40,
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        for name in (provider, *extra_providers)
+    }
+    path.write_text(
+        json.dumps({"version": 1, "providers": providers}),
         encoding="utf-8",
     )
     return path
@@ -1494,6 +1535,317 @@ def test_configured_providers_match_settings_auth_store_precedence(
     }
     assert statuses[expected] is True
     assert statuses["deepseek" if expected == "qwen" else "qwen"] is False
+
+
+def test_up_with_glm_token_only_does_not_claim_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _write_providers_config(tmp_path)
+    _write_auth_store(tmp_path, "glm")
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" not in output
+    assert "FreeProxyAPI started, but no provider is authorized yet" in output
+    assert "configured: glm" not in output
+    dotenv = up._read_dotenv(tmp_path / ".env")
+    assert (
+        up._configured_provider_names(
+            tmp_path, {**dotenv, **os.environ}, process_env=dict(os.environ), env_file=dotenv
+        )
+        == []
+    )
+
+
+def test_up_ready_with_deepseek_and_glm_lists_only_deepseek(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _write_providers_config(tmp_path)
+    _write_auth_store(tmp_path, "deepseek", extra_providers=("glm",))
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" in output
+    assert "providers 1 configured: deepseek" in output
+    assert "glm" not in output
+
+
+def test_up_giga_declined_ca_install_is_not_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path, extra="GIGA_AUTH_KEY=fake-giga-auth-key\n")
+    _write_providers_config(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setattr(up, "_confirm_ca_install", lambda target: False)
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "Skipping the GigaChat CA install" in output
+    assert "FreeProxyAPI ready" not in output
+    assert "FreeProxyAPI started, but no provider is authorized yet" in output
+
+
+@pytest.mark.parametrize("bundle_kind", [None, "missing", "broken"])
+def test_giga_not_ready_without_loadable_ca_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bundle_kind: str | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_providers_config(tmp_path)
+    dotenv = {"GIGA_AUTH_KEY": "fake-giga-auth-key"}
+    if bundle_kind == "missing":
+        dotenv["GIGA_CA_BUNDLE"] = str(tmp_path / "missing-ca.pem")
+    elif bundle_kind == "broken":
+        broken = tmp_path / "broken-ca.pem"
+        broken.write_text("not a PEM bundle", encoding="utf-8")
+        dotenv["GIGA_CA_BUNDLE"] = str(broken)
+    assert (
+        up._configured_provider_names(
+            tmp_path, {**dotenv, **os.environ}, process_env=dict(os.environ), env_file=dotenv
+        )
+        == []
+    )
+
+
+def test_up_giga_with_loadable_ca_is_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    bundle = tmp_path / "giga-ca.pem"
+    bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+    _write_env(
+        tmp_path,
+        extra=f"GIGA_AUTH_KEY=fake-giga-auth-key\nGIGA_CA_BUNDLE={bundle}\n",
+    )
+    _write_providers_config(tmp_path)
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" in output
+    assert "providers 1 configured: giga" in output
+    assert "fake-giga-auth-key" not in output
+
+
+@pytest.mark.parametrize("override_kind", ["blank", "broken"])
+def test_giga_process_ca_bundle_overrides_good_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    override_kind: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_providers_config(tmp_path)
+    valid = tmp_path / "valid-ca.pem"
+    valid.write_text(TEST_CA_PEM, encoding="utf-8")
+    dotenv = {
+        "GIGA_AUTH_KEY": "fake-giga-auth-key",
+        "GIGA_CA_BUNDLE": str(valid),
+    }
+    if override_kind == "blank":
+        override = ""
+    else:
+        broken = tmp_path / "broken-ca.pem"
+        broken.write_text("not a PEM bundle", encoding="utf-8")
+        override = str(broken)
+    process_env = {"GIGA_CA_BUNDLE": override}
+    monkeypatch.setenv("GIGA_CA_BUNDLE", override)
+    assert (
+        up._configured_provider_names(
+            tmp_path, {**dotenv, **process_env}, process_env=process_env, env_file=dotenv
+        )
+        == []
+    )
+
+
+def test_up_giga_process_blank_ca_overrides_good_dotenv_not_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    valid = tmp_path / "valid-ca.pem"
+    valid.write_text(TEST_CA_PEM, encoding="utf-8")
+    _write_env(
+        tmp_path,
+        extra=f"GIGA_AUTH_KEY=fake-giga-auth-key\nGIGA_CA_BUNDLE={valid}\n",
+    )
+    _write_providers_config(tmp_path)
+    _serve(monkeypatch, _handler())
+    monkeypatch.setenv("GIGA_CA_BUNDLE", "")
+    monkeypatch.setattr(up, "_confirm_ca_install", lambda target: False)
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" not in output
+    assert "FreeProxyAPI started, but no provider is authorized yet" in output
+
+
+def test_up_giga_becomes_ready_after_successful_ca_install(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra="GIGA_AUTH_KEY=fake-giga-auth-key\n")
+    _write_providers_config(tmp_path)
+    _serve(monkeypatch, _handler())
+    bundle = tmp_path / "secrets" / "certs" / "giga-ca-bundle.pem"
+    bundle.parent.mkdir(parents=True)
+    bundle.write_text(TEST_CA_PEM, encoding="utf-8")
+    monkeypatch.setattr(up, "install_ca", lambda target, **kwargs: SimpleNamespace(bundle=bundle))
+
+    code = up.main(["--yes", "--no-opencode"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "FreeProxyAPI ready" in output
+    assert "providers 1 configured: giga" in output
+    assert dotenv_values(env_file)["GIGA_CA_BUNDLE"] == str(bundle)
+
+
+@pytest.mark.parametrize(
+    (
+        "provider_id",
+        "auth_required",
+        "api_key",
+        "auth_mode",
+        "extra_process",
+        "store_deepseek",
+        "expected",
+    ),
+    [
+        ("deepseek", True, "", "none", {}, True, []),
+        (
+            "deepseek",
+            True,
+            "custom-provider-key-0123456789",
+            "bearer",
+            {},
+            True,
+            ["deepseek"],
+        ),
+        ("deepseek", False, "", "none", {}, False, ["deepseek"]),
+        (
+            "giga",
+            True,
+            "",
+            "none",
+            {"GIGA_AUTH_KEY": "fake-giga", "GIGA_VERIFY_SSL": "false"},
+            False,
+            [],
+        ),
+        (
+            "giga",
+            True,
+            "custom-provider-key-0123456789",
+            "bearer",
+            {},
+            False,
+            ["giga"],
+        ),
+        ("giga", False, "", "none", {}, False, ["giga"]),
+    ],
+)
+def test_custom_http_provider_readiness_uses_generic_branch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_id: str,
+    auth_required: bool,
+    api_key: str,
+    auth_mode: str,
+    extra_process: dict[str, str],
+    store_deepseek: bool,
+    expected: list[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_custom_provider_config(
+        tmp_path,
+        provider_id=provider_id,
+        native=None,
+        auth_required=auth_required,
+        api_key=api_key,
+        auth_mode=auth_mode,
+    )
+    if store_deepseek:
+        _write_auth_store(tmp_path, "deepseek")
+    for name, value in extra_process.items():
+        monkeypatch.setenv(name, value)
+    dotenv = up._read_dotenv(tmp_path / ".env")
+    process = dict(os.environ)
+    names = up._configured_provider_names(
+        tmp_path, {**dotenv, **process}, process_env=process, env_file=dotenv
+    )
+
+    assert names == expected
+
+
+def test_builtin_yandex_is_checked_from_env_or_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_providers_config(tmp_path)
+    env_file = {
+        "FP_API_KEYS": KEY,
+        "YANDEX_API_KEY": "fake-yandex-key",
+        "YANDEX_FOLDER_ID": "folder-1",
+    }
+    assert up._configured_provider_names(
+        tmp_path, dict(env_file), process_env={}, env_file=env_file
+    ) == ["yandex"]
+
+    store = tmp_path / "secrets" / "tokens.json"
+    store.parent.mkdir(parents=True)
+    store.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "providers": {
+                    "yandex": {
+                        "api_key": "fake-yandex-key",
+                        "folder_id": "folder-1",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    dotenv = {"FP_API_KEYS": KEY}
+    assert up._configured_provider_names(
+        tmp_path, dict(dotenv), process_env={}, env_file=dotenv
+    ) == ["yandex"]
 
 
 # ---------------------------------------------------------------------------

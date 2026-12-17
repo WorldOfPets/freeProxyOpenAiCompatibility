@@ -2097,6 +2097,16 @@ async def test_service_models_uses_static_fallback_when_discovery_fails(tmp_path
     assert await QwenService(tmp_path / "tokens.json", unavailable).models() == list(MODELS)
 
 
+async def test_service_discovery_exception_log_omits_exception_text(tmp_path, caplog):
+    failing = DiscoveryTransport(error=RuntimeError("secret discovery text"))
+    with caplog.at_level(logging.DEBUG, logger="freeproxy.native.qwen"):
+        assert await QwenService(tmp_path / "tokens.json", failing).models() == list(MODELS)
+
+    assert "RuntimeError" in caplog.text
+    assert "secret discovery text" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
 async def test_service_models_without_discovery_method_uses_static(tmp_path):
     service = QwenService(tmp_path / "tokens.json", ScriptedTransport(ScriptedCompletion()))
 

@@ -1313,8 +1313,8 @@ class QwenBrowserTransport:
                 ),
                 timeout=self._first_response_timeout_seconds,
             )
-        except Exception:
-            logger.debug("Qwen model discovery failed", exc_info=True)
+        except Exception as exc:
+            logger.debug("Qwen model discovery failed: %s", type(exc).__name__)
             return self._remember_models(None)
         if not isinstance(result, dict):
             return self._remember_models(None)
@@ -1446,8 +1446,8 @@ class QwenBrowserTransport:
                 ),
                 timeout=self._cleanup_timeout_seconds,
             )
-        except Exception:
-            logger.debug("Qwen chat cleanup failed", exc_info=True)
+        except Exception as exc:
+            logger.debug("Qwen chat cleanup failed: %s", type(exc).__name__)
             return None
         code = status if isinstance(status, int) else 0
         if not 200 <= code < 300:
@@ -1514,8 +1514,11 @@ class QwenBrowserTransport:
             if model.casefold() not in {candidate.casefold() for candidate in MODELS}:
                 try:
                     known = await self.list_models()
-                except Exception:
-                    logger.debug("Qwen model discovery failed on request path", exc_info=True)
+                except Exception as exc:
+                    logger.debug(
+                        "Qwen model discovery failed on request path: %s",
+                        type(exc).__name__,
+                    )
                     known = None
                 if known and model.casefold() not in {candidate.casefold() for candidate in known}:
                     raise _model_not_found_error(model)
@@ -1861,8 +1864,8 @@ class QwenService:
             return None
         try:
             discovered = await discover()
-        except Exception:
-            logger.debug("Qwen model discovery failed", exc_info=True)
+        except Exception as exc:
+            logger.debug("Qwen model discovery failed: %s", type(exc).__name__)
             return None
         if not isinstance(discovered, list):
             return None
@@ -1898,8 +1901,8 @@ class QwenService:
     async def _refresh_models(self) -> None:
         try:
             await self.models()
-        except Exception:
-            logger.debug("Qwen background model discovery failed", exc_info=True)
+        except Exception as exc:
+            logger.debug("Qwen background model discovery failed: %s", type(exc).__name__)
 
     async def aclose(self) -> None:
         task, self._models_task = self._models_task, None

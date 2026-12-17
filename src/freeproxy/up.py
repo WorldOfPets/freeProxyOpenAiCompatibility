@@ -1203,10 +1203,13 @@ def _configured_provider_names(
 ) -> list[str] | None:
     """Return enabled providers that have usable credentials (no secrets).
 
-    DeepSeek/Qwen/GLM/Arena need a non-expired token or cookies in the auth
-    store; GigaChat needs ``GIGA_AUTH_KEY`` or a complete client pair; Yandex
-    needs an API key + folder ID from env, config or the store. Returns
-    ``None`` when the providers registry cannot be read.
+    DeepSeek/Qwen/Arena need a non-expired token/cookies in the auth store.
+    GLM is never reported ready because native GLM fails closed without
+    ``captcha_verify_param``. GigaChat needs ``GIGA_AUTH_KEY`` or a complete
+    client pair *and* a usable TLS setup: either verification disabled or a
+    loadable CA bundle. Yandex needs an API key + folder ID from env, config or
+    the store. Generic HTTP providers follow ``auth_required``/``api_key``.
+    Returns ``None`` when the providers registry cannot be read.
     """
     providers_file = Path((env_value(raw, "FP_PROVIDERS_FILE") or "config/providers.json").strip())
     if not providers_file.is_absolute():
@@ -1233,25 +1236,40 @@ def _configured_provider_names(
     except (AuthStoreError, OSError, OverflowError, UnicodeError):
         store_status = {}
     if process_env is not None:
-        giga_ready = _giga_credentials(process_env, env_file)
+        giga_source = process_env
+        giga_file = env_file
     else:
-        giga_ready = _giga_credentials(raw)
+        giga_source = raw
+        giga_file = None
+    giga_ready = False
+    if _giga_credentials(giga_source, giga_file):
+        try:
+            verification_enabled = ssl_verification_enabled(giga_source, giga_file)
+        except ValueError:
+            giga_ready = False
+        else:
+            giga_ready = not verification_enabled or _ca_bundle_ok(giga_source, giga_file)
 
     ready: list[str] = []
     for provider in config.providers:
         if not provider.enabled:
             continue
-        key = provider.native or provider.id
-        if key in {"deepseek", "qwen", "glm", "arena"}:
-            state_info = store_status.get(key)
-            ok = (
-                isinstance(state_info, Mapping)
-                and bool(state_info.get("configured"))
-                and not bool(state_info.get("expired"))
-            )
-        elif key == "giga":
+        native = provider.native
+        if native in {"deepseek", "qwen", "glm", "arena"}:
+            if native == "glm":
+                # Native GLM cannot mint captcha_verify_param and is always
+                # fail-closed, so a stored token does not make it ready.
+                ok = False
+            else:
+                state_info = store_status.get(native)
+                ok = (
+                    isinstance(state_info, Mapping)
+                    and bool(state_info.get("configured"))
+                    and not bool(state_info.get("expired"))
+                )
+        elif native == "giga":
             ok = giga_ready
-        elif key == "yandex":
+        elif native is None and provider.id == "yandex":
             state_info = store_status.get("yandex")
             store_ok = isinstance(state_info, Mapping) and bool(state_info.get("configured"))
             env_key = (env_value(raw, "YANDEX_API_KEY") or "").strip()
@@ -1675,6 +1693,10 @@ def _run(args: argparse.Namespace) -> UpResult:
     finally:
         client.close()
 
+    # Re-read .env after the CA step: a successful `_persist_ca_bundle` writes
+    # GIGA_CA_BUNDLE there, and the readiness gate must see the recorded path.
+    env_file = _read_dotenv(cwd / ".env")
+    raw = {**env_file, **process_env}
     ready_providers = _configured_provider_names(
         cwd, raw, process_env=process_env, env_file=env_file
     )

@@ -8,10 +8,12 @@ file modes and HTTP status codes.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import ipaddress
 import os
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -97,6 +99,16 @@ def _playwright_cache_dir(
     return home / ".cache" / "ms-playwright"
 
 
+def _chrome_override(env: Mapping[str, str]) -> Path | None:
+    """Return the explicit browser override from the environment, if any."""
+    override = (env_value(env, "FP_AUTH_CHROME_PATH") or "").strip() or (
+        env.get("CHROME_PATH") or ""
+    ).strip()
+    if not override:
+        return None
+    return Path(override).expanduser()
+
+
 def _chrome_candidates(
     platform: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -112,10 +124,8 @@ def _chrome_candidates(
         if candidate not in candidates:
             candidates.append(candidate)
 
-    override = (env_value(env, "FP_AUTH_CHROME_PATH") or "").strip() or (
-        env.get("CHROME_PATH") or ""
-    ).strip()
-    if override:
+    override = _chrome_override(env)
+    if override is not None:
         add(override)
     if platform.startswith("darwin"):
         for path in (
@@ -1029,42 +1039,125 @@ def _is_executable_file(path: Path) -> bool:
     return bool(info.st_mode & 0o111)
 
 
+_PROXY_ENV_NAMES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY"})
+
+
+def _browser_probe_env() -> dict[str, str]:
+    """Return a copy of the environment without proxy variables."""
+    return {key: value for key, value in os.environ.items() if key.upper() not in _PROXY_ENV_NAMES}
+
+
+def _browser_probe_popen_kwargs(windows: bool | None = None) -> dict[str, Any]:
+    if windows is None:
+        windows = os.name == "nt"
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": _browser_probe_env(),
+    }
+    if windows:
+        kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def _kill_windows_process_tree(process: subprocess.Popen[str]) -> None:
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    with contextlib.suppress(OSError):
+        process.kill()
+
+
+def _kill_posix_process_group(process: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, ValueError):
+        if process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.kill()
+
+
+def _reap_browser_probe_process(process: subprocess.Popen[str]) -> None:
+    try:
+        process.communicate(timeout=1)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=1)
+    finally:
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+
+
+def _kill_browser_probe_process(
+    process: subprocess.Popen[str], *, windows: bool | None = None
+) -> None:
+    """Terminate the probe and its whole process tree, then reap it."""
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        _kill_windows_process_tree(process)
+    else:
+        _kill_posix_process_group(process)
+    _reap_browser_probe_process(process)
+
+
 def _probe_browser_executable(executable: str | Path) -> bool:
     """Run a short headless smoke test of *executable* without raising.
 
     Returns ``False`` without spawning anything when the path is missing or
     not executable (unit tests often use plain temporary files). The probe is
     bounded by a short timeout and always uses a throwaway profile directory.
+    It runs in its own process group/session so a hung browser and its
+    descendants can be terminated together, and gets a sanitized environment
+    without proxy variables plus flags that disable background networking.
     """
     path = Path(executable)
     if not _is_executable_file(path):
         return False
     try:
         with tempfile.TemporaryDirectory(prefix="freeproxy-browser-probe-") as profile:
-            completed = subprocess.run(
-                [
-                    str(path),
-                    "--headless=new",
-                    "--disable-gpu",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    f"--user-data-dir={profile}",
-                    "--dump-dom",
-                    "about:blank",
-                ],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=_BROWSER_PROBE_TIMEOUT_SECONDS,
-                check=False,
-            )
+            command = [
+                str(path),
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-proxy-server",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--host-resolver-rules=MAP * ~NOTFOUND",
+                f"--user-data-dir={profile}",
+                "--dump-dom",
+                "about:blank",
+            ]
+            process = subprocess.Popen(command, **_browser_probe_popen_kwargs())
+            try:
+                stdout, _stderr = process.communicate(timeout=_BROWSER_PROBE_TIMEOUT_SECONDS)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                _kill_browser_probe_process(process)
+                return False
+            return process.returncode == 0 and bool((stdout or "").strip())
     except (OSError, subprocess.SubprocessError, ValueError):
         return False
-    if getattr(completed, "returncode", 0) != 0:
-        return False
-    stdout = getattr(completed, "stdout", "") or ""
-    return bool(stdout.strip())
 
 
 def _bundled_chromium_candidates(chromium_dir: Path) -> list[Path]:
@@ -1105,6 +1198,17 @@ def _bundled_chromium_executable(
 
 
 def _browser_probe_findings(executable: Path, *, label: str) -> list[Finding]:
+    if not executable.exists():
+        return [
+            Finding(
+                WARN,
+                "browser",
+                f"{label} was not found at {executable}.",
+                "Fix FP_AUTH_CHROME_PATH / CHROME_PATH, set "
+                "FP_AUTH_BROWSER_CHANNEL to a working browser, or run "
+                "`uv run playwright install chromium`.",
+            )
+        ]
     if not _is_executable_file(executable):
         return [
             Finding(
@@ -1153,6 +1257,7 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     cache_dir = _playwright_cache_dir(env=raw)
     chromium_dirs = sorted(cache_dir.glob("chromium-*")) if cache_dir.is_dir() else []
     chrome_candidates = _chrome_candidates(env=raw)
+    override = _chrome_override(raw)
     chrome_path = next((path for path in chrome_candidates if path.is_file()), None)
     chrome_executable = next(
         (path for path in chrome_candidates if path.is_file() and _is_executable_file(path)),
@@ -1162,22 +1267,26 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     channel = (env_value(raw, "FP_AUTH_BROWSER_CHANNEL") or "").strip().lower() or "chrome"
 
     if channel == "chrome":
-        if chrome_executable is not None:
-            probe_findings = _browser_probe_findings(chrome_executable, label="Chrome")
+        if override is not None:
+            # An explicit override wins over every detected system browser,
+            # mirroring the runtime lookup. A broken override must be
+            # reported instead of silently being replaced with a working
+            # system Chrome.
+            selected_chrome: Path | None = override
+        else:
+            selected_chrome = chrome_executable or chrome_path
+        if selected_chrome is not None:
+            probe_findings = _browser_probe_findings(selected_chrome, label="Chrome")
             if not any(item.level == WARN for item in probe_findings):
                 findings.append(
                     Finding(
                         OK,
                         "browser",
                         f"Browser channel=chrome; Chrome-compatible browser found at "
-                        f"{chrome_executable}.",
+                        f"{selected_chrome}.",
                     )
                 )
             findings.extend(probe_findings)
-        elif chrome_path is not None:
-            # A found file that is not executable is not a working browser:
-            # report the WARN instead of printing a misleading OK line.
-            findings.extend(_browser_probe_findings(chrome_path, label="Chrome"))
         elif chromium_dirs:
             checked = ", ".join(str(path) for path in chrome_candidates) or "no candidates"
             findings.append(

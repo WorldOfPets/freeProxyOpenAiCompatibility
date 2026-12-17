@@ -57,10 +57,13 @@ _LSOF_FALLBACKS = ("/usr/sbin/lsof", "/usr/bin/lsof")
 # Flat `ps -o command=` text has no quoting, so paths with spaces cannot be
 # split reliably with shlex. These anchored patterns accept a python/pythonX.Y
 # executable (or console script / python script) whose path may contain spaces,
-# while rejecting unrelated commands that only mention the marker in arguments.
+# including relative paths, while rejecting unrelated commands that only mention
+# the marker in arguments. A leading command followed by an absolute or
+# dot-relative path argument (`cat /path/...`, `cat ./...`) must not be read as
+# one path, so whitespace directly before `/`, `./` or `../` is rejected.
 _COMMAND_FREEPROXY = r"freeproxy(?:\.exe)?"
 _COMMAND_PYTHON = r"python(?:[0-9]+(?:\.[0-9]+)*)?"
-_COMMAND_PATH_PREFIX = r"(?:/|\.{1,2}/)(?:(?!\s/)[^\n])*?/"
+_COMMAND_PATH_PREFIX = r"(?:(?!\s(?:\.{1,2})?/)[^\n])*?/"
 _GATEWAY_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern)
     for pattern in (
@@ -421,6 +424,14 @@ def _stop(pid: int) -> tuple[bool, str]:
     _send_signal(pid, _TERM_SIGNAL)
     if _wait_for_exit(pid, TERM_TIMEOUT_SECONDS):
         return True, _TERM_LABEL
+    # The PID may have been reused while we waited for SIGTERM. Never send
+    # SIGKILL to a process that no longer looks like the gateway.
+    if not _is_gateway_process(pid):
+        raise DownError(
+            f"PID {pid} no longer looks like a FreeProxyAPI gateway; refusing to force-stop it.",
+            "The PID may have been reused; inspect the process and remove "
+            "the stale PID file if the gateway is not running.",
+        )
     _send_signal(pid, _KILL_SIGNAL)
     if _wait_for_exit(pid, KILL_TIMEOUT_SECONDS):
         return True, _KILL_LABEL

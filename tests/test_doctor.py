@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
+import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -48,19 +50,52 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
 
 
-_REAL_SUBPROCESS_RUN = doctor.subprocess.run
+class _FakePopen:
+    """Minimal Popen stand-in for browser probe tests."""
+
+    def __init__(
+        self,
+        stdout: str = "",
+        stderr: str = "",
+        returncode: int = 0,
+        *,
+        pid: int = 999999,
+    ) -> None:
+        self._stdout = stdout
+        self._stderr = stderr
+        self.returncode = returncode
+        self.pid = pid
+        self.stdout = None
+        self.stderr = None
+        self.killed = False
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        return self._stdout, self._stderr
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+
+_REAL_SUBPROCESS_POPEN = doctor.subprocess.Popen
 
 
 @pytest.fixture(autouse=True)
 def _no_real_browser_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unit tests never start a real Chrome/Chromium process."""
 
-    def guarded_run(command: list[str], *args: object, **kwargs: object) -> object:
-        if command and "--headless=new" in command:
-            return SimpleNamespace(stdout="<html></html>\n", stderr="", returncode=0)
-        return _REAL_SUBPROCESS_RUN(command, *args, **kwargs)
+    def guarded_popen(command: object, *args: object, **kwargs: object) -> object:
+        if isinstance(command, (list, tuple)) and "--headless=new" in command:
+            return _FakePopen(stdout="<html></html>\n")
+        return _REAL_SUBPROCESS_POPEN(command, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(doctor.subprocess, "run", guarded_run)
+    monkeypatch.setattr(doctor.subprocess, "Popen", guarded_popen)
 
 
 def _write_env(root: Path, values: dict[str, str]) -> Path:
@@ -948,38 +983,224 @@ def test_browser_probe_failure_modes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     chrome = _executable_file(_chrome_exe_path(tmp_path))
+    cleanup_calls: list[object] = []
 
-    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
-        assert command[0] == str(chrome)
-        assert "--headless=new" in command and "--dump-dom" in command
-        assert kwargs["timeout"] == doctor._BROWSER_PROBE_TIMEOUT_SECONDS
+    class FakePopen(_FakePopen):
+        def __init__(self, command: list[str], **kwargs: object) -> None:
+            assert command[0] == str(chrome)
+            assert "--headless=new" in command and "--dump-dom" in command
+            assert kwargs["stdin"] == subprocess.DEVNULL
+            assert kwargs["stdout"] == subprocess.PIPE
+            assert kwargs["stderr"] == subprocess.PIPE
+            assert kwargs["text"] is True
+            assert kwargs["encoding"] == "utf-8"
+            assert kwargs["errors"] == "replace"
+            super().__init__()
+            self.command = command
+            self.timeout = kwargs
+            self.timed_out = False
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            if timeout is not None:
+                assert timeout == doctor._BROWSER_PROBE_TIMEOUT_SECONDS
+            if mode == "timeout":
+                if not self.timed_out:
+                    self.timed_out = True
+                    raise subprocess.TimeoutExpired(self.command, timeout)
+                return "", ""
+            if mode == "empty":
+                return "  \n", ""
+            if mode == "exit":
+                self.returncode = 1
+                return "", "error"
+            return super().communicate(timeout=timeout)
+
+    def fake_popen(command: list[str], **kwargs: object) -> FakePopen:
         if mode == "oserror":
             raise OSError("cannot execute")
-        if mode == "timeout":
-            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-        if mode == "empty":
-            return SimpleNamespace(stdout="  \n", stderr="", returncode=0)
-        return SimpleNamespace(stdout="", stderr="error", returncode=1)
+        return FakePopen(command, **kwargs)
 
-    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+    def fake_cleanup(process: FakePopen) -> None:
+        cleanup_calls.append(process)
+        process.kill()
+
+    monkeypatch.setattr(doctor.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(doctor, "_kill_browser_probe_process", fake_cleanup)
 
     assert doctor._probe_browser_executable(chrome) is False
+    if mode == "timeout":
+        assert len(cleanup_calls) == 1
+        assert cleanup_calls[0].killed is True  # type: ignore[attr-defined]
+    else:
+        assert cleanup_calls == []
 
 
 def test_browser_probe_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     chrome = _executable_file(_chrome_exe_path(tmp_path))
-    calls: list[list[str]] = []
+    calls: list[tuple[list[str], dict[str, object], float | None]] = []
 
-    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
-        calls.append(command)
-        return SimpleNamespace(stdout="<html></html>\n", stderr="", returncode=0)
+    class FakePopen:
+        def __init__(self, command: list[str], **kwargs: object) -> None:
+            self.command = command
+            self.kwargs = kwargs
+            self.returncode = 0
+            self.pid = 999999
+            self.stdout = None
+            self.stderr = None
 
-    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            calls.append((self.command, self.kwargs, timeout))
+            return "<html></html>\n", ""
+
+    monkeypatch.setattr(doctor.subprocess, "Popen", FakePopen)
 
     assert doctor._probe_browser_executable(chrome) is True
     assert len(calls) == 1
-    assert "--headless=new" in calls[0]
-    assert any(arg.startswith("--user-data-dir=") for arg in calls[0])
+    command, kwargs, timeout = calls[0]
+    assert command[0] == str(chrome)
+    assert "--headless=new" in command and "--dump-dom" in command
+    assert any(arg.startswith("--user-data-dir=") for arg in command)
+    assert timeout == doctor._BROWSER_PROBE_TIMEOUT_SECONDS
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["stdout"] == subprocess.PIPE
+    assert kwargs["stderr"] == subprocess.PIPE
+    assert kwargs["text"] is True
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["errors"] == "replace"
+    if os.name == "nt":
+        assert kwargs["creationflags"] == getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        assert kwargs["start_new_session"] is True
+
+
+def test_browser_probe_disables_background_networking_and_proxies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = _executable_file(_chrome_exe_path(tmp_path))
+    captured: list[tuple[list[str], dict[str, object]]] = []
+
+    class FakePopen:
+        def __init__(self, command: list[str], **kwargs: object) -> None:
+            self.command = command
+            self.kwargs = kwargs
+            self.returncode = 0
+            self.pid = 999999
+            self.stdout = None
+            self.stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            captured.append((self.command, self.kwargs))
+            return "<html></html>\n", ""
+
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.setenv(name, f"http://proxy.invalid/{name}")
+        monkeypatch.setenv(name.lower(), f"http://proxy.invalid/{name.lower()}")
+    monkeypatch.setenv("FP_PROBE_KEEP_ME", "1")
+    monkeypatch.setattr(doctor.subprocess, "Popen", FakePopen)
+
+    assert doctor._probe_browser_executable(chrome) is True
+
+    command, kwargs = captured[0]
+    for flag in (
+        "--no-proxy-server",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
+    ):
+        assert flag in command
+    env = kwargs["env"]
+    assert isinstance(env, dict)
+    assert not [
+        name
+        for name in env
+        if name.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+    ]
+    assert env["FP_PROBE_KEEP_ME"] == "1"
+    assert env.get("PATH") == os.environ.get("PATH")
+
+
+def test_browser_probe_windows_cleanup_uses_taskkill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = _FakePopen(pid=4321)
+    runs: list[tuple[list[str], dict[str, object]]] = []
+    communicate_calls: list[float | None] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        runs.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def fake_communicate(timeout: float | None = None) -> tuple[str, str]:
+        communicate_calls.append(timeout)
+        return "", ""
+
+    process.communicate = fake_communicate  # type: ignore[method-assign]
+    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
+
+    doctor._kill_browser_probe_process(process, windows=True)  # type: ignore[arg-type]
+
+    assert len(runs) == 1
+    command, kwargs = runs[0]
+    assert command == ["taskkill", "/F", "/T", "/PID", "4321"]
+    assert kwargs["timeout"] == 2
+    assert kwargs["check"] is False
+    assert process.killed is True
+    assert communicate_calls == [1]
+
+
+def test_browser_probe_popen_kwargs_use_windows_process_group() -> None:
+    kwargs = doctor._browser_probe_popen_kwargs(windows=True)
+
+    assert kwargs["creationflags"] == getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    assert "start_new_session" not in kwargs
+
+
+@requires_posix
+def test_browser_probe_timeout_kills_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pids_file = tmp_path / "pids.txt"
+    script = tmp_path / "fake-chrome"
+    script.write_text(
+        "#!/bin/sh\n"
+        "sleep 30 &\n"
+        "child=$!\n"
+        'printf "%s\\n%s\\n" "$$" "$child" > "$FP_TEST_PROBE_PIDS"\n'
+        'wait "$child"\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setattr(doctor.subprocess, "Popen", _REAL_SUBPROCESS_POPEN)
+    monkeypatch.setenv("FP_TEST_PROBE_PIDS", str(pids_file))
+    monkeypatch.setattr(doctor, "_BROWSER_PROBE_TIMEOUT_SECONDS", 0.5)
+
+    pids: list[int] = []
+    try:
+        assert doctor._probe_browser_executable(script) is False
+        pids = [int(line) for line in pids_file.read_text(encoding="utf-8").split()[:2]]
+        assert len(pids) == 2
+        assert pids[0] != pids[1]
+        deadline = time.monotonic() + 2.0
+        remaining = set(pids)
+        while remaining and time.monotonic() < deadline:
+            alive: set[int] = set()
+            for pid in remaining:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    continue
+                alive.add(pid)
+            remaining = alive
+            if remaining:
+                time.sleep(0.02)
+        assert not remaining, f"processes still alive: {sorted(remaining)}"
+    finally:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
 
 
 def test_browser_probe_skips_non_executable_file_without_spawning(
@@ -987,7 +1208,7 @@ def test_browser_probe_skips_non_executable_file_without_spawning(
 ) -> None:
     chrome = _non_executable_file(tmp_path / "Google Chrome")
     monkeypatch.setattr(
-        doctor.subprocess, "run", lambda *args, **kwargs: pytest.fail("must not spawn")
+        doctor.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("must not spawn")
     )
 
     assert doctor._probe_browser_executable(chrome) is False
@@ -997,7 +1218,7 @@ def test_browser_probe_missing_file_returns_false(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        doctor.subprocess, "run", lambda *args, **kwargs: pytest.fail("must not spawn")
+        doctor.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("must not spawn")
     )
 
     assert doctor._probe_browser_executable(tmp_path / "missing") is False
@@ -1115,7 +1336,7 @@ def test_browser_findings_warns_when_bundled_executable_is_missing(
         doctor, "_chrome_candidates", lambda *, env=None: [tmp_path / "missing-chrome"]
     )
     monkeypatch.setattr(
-        doctor.subprocess, "run", lambda *args, **kwargs: pytest.fail("must not spawn")
+        doctor.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("must not spawn")
     )
 
     findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": "chromium"})
@@ -1235,6 +1456,94 @@ def test_browser_findings_honours_chrome_path_env(
         item.level == OK and item.check == "browser" and str(chrome) in item.message
         for item in findings
     )
+
+
+@pytest.mark.parametrize("env_name", ["FP_AUTH_CHROME_PATH", "CHROME_PATH"])
+def test_browser_findings_broken_override_warns_instead_of_system_chrome_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_name: str
+) -> None:
+    override = _non_executable_file(tmp_path / "configured-chrome")
+    system_chrome = _executable_file(_chrome_exe_path(tmp_path, "system-chrome"))
+    probed: list[Path] = []
+
+    def fake_probe(executable: Path) -> bool:
+        probed.append(Path(executable))
+        return True
+
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [override, system_chrome])
+    monkeypatch.setattr(doctor, "_probe_browser_executable", fake_probe)
+
+    findings = doctor._browser_findings({env_name: str(override)})
+
+    assert probed == []
+    warnings = [item for item in findings if item.level == WARN and item.check == "browser"]
+    assert warnings
+    assert any(
+        "not executable" in item.message and str(override) in item.message for item in warnings
+    )
+    messages = "\n".join(item.message for item in findings)
+    assert "Chrome-compatible browser found" not in messages
+    assert str(system_chrome) not in messages
+
+
+@pytest.mark.parametrize("env_name", ["FP_AUTH_CHROME_PATH", "CHROME_PATH"])
+def test_browser_findings_valid_override_is_probed_and_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_name: str
+) -> None:
+    override = _executable_file(_chrome_exe_path(tmp_path, "override-chrome"))
+    system_chrome = _executable_file(_chrome_exe_path(tmp_path, "system-chrome"))
+    probed: list[Path] = []
+
+    def fake_probe(executable: Path) -> bool:
+        probed.append(Path(executable))
+        return True
+
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [override, system_chrome])
+    monkeypatch.setattr(doctor, "_probe_browser_executable", fake_probe)
+
+    findings = doctor._browser_findings({env_name: str(override)})
+
+    assert probed == [override]
+    assert not [item for item in findings if item.level == WARN]
+    assert any(
+        item.level == OK
+        and item.check == "browser"
+        and "Chrome-compatible browser found" in item.message
+        and str(override) in item.message
+        for item in findings
+    )
+    assert not any(str(system_chrome) in item.message for item in findings)
+
+
+@pytest.mark.parametrize("env_name", ["FP_AUTH_CHROME_PATH", "CHROME_PATH"])
+def test_browser_findings_missing_override_warns_instead_of_system_chrome_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_name: str
+) -> None:
+    override = tmp_path / "missing-chrome"
+    system_chrome = _executable_file(_chrome_exe_path(tmp_path, "system-chrome"))
+    probed: list[Path] = []
+
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: tmp_path / "cache")
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [override, system_chrome])
+    monkeypatch.setattr(
+        doctor, "_probe_browser_executable", lambda executable: probed.append(executable) or True
+    )
+
+    findings = doctor._browser_findings({env_name: str(override)})
+
+    assert probed == []
+    warnings = [item for item in findings if item.level == WARN and item.check == "browser"]
+    assert any(
+        "was not found" in item.message and str(override) in item.message for item in warnings
+    )
+    messages = "\n".join(item.message for item in findings)
+    assert "Chrome-compatible browser found" not in messages
+    assert str(system_chrome) not in messages
 
 
 def test_browser_findings_honours_playwright_cache_env(

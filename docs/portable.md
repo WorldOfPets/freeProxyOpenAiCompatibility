@@ -160,10 +160,10 @@ journalctl --user -u freeproxy.service -f
 4. публикация архивов, `SHA256SUMS` и CycloneDX SBOM в GitHub Release.
 
 `.github/workflows/ci.yml` прогоняет тесты на `ubuntu-latest`,
-`windows-latest` и `macos-latest` (отдельный job `test-macos`), а
-собирает/проверяет portable core-архивы только на Windows и Linux;
-POSIX-специфичные тесты помечены `requires_posix` и пропускаются на Windows.
-macOS в CI проверяется только тестами — portable-сборка для macOS не
+`windows-latest` и hosted Intel-раннере `macos-15-intel` (отдельный job
+`test-macos`), а собирает/проверяет portable core-архивы только на Windows и
+Linux; POSIX-специфичные тесты помечены `requires_posix` и пропускаются на
+Windows. macOS в CI проверяется только тестами — portable-сборка для macOS не
 выпускается.
 
 Версионирование, CHANGELOG и правила пересборки portable snapshot после

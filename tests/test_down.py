@@ -274,6 +274,7 @@ def test_windows_stop_uses_distinct_graceful_and_force_actions(
     waits = iter((False, True))
     monkeypatch.setattr(down.sys, "platform", "win32")
     monkeypatch.setattr(down, "_exited", lambda _pid: False)
+    monkeypatch.setattr(down, "_is_gateway_process", lambda _pid: True)
     monkeypatch.setattr(down, "_wait_for_exit", lambda _pid, _timeout: next(waits))
     monkeypatch.setattr(down.subprocess, "run", run)
 
@@ -353,6 +354,29 @@ def test_sigkill_is_used_when_sigterm_is_ignored(
     assert recorded == [(PID, signal.SIGTERM), (PID, signal.SIGKILL)]
     assert not pid_file.exists()
     assert "SIGKILL" in capsys.readouterr().out
+
+
+@requires_posix
+def test_reused_pid_is_not_sigkilled_and_pid_file_is_kept(
+    tmp_path: Path,
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid_file = _write_pid(isolated_state, f"{PID}\n")
+    proc_root = _fake_proc(tmp_path, PID, GATEWAY_CMDLINE)
+    recorded = _live_gateway(monkeypatch, proc_root, die_on=())
+    checks = iter((True, False))
+    monkeypatch.setattr(down, "_is_gateway_process", lambda _pid: next(checks))
+    monkeypatch.setattr(down, "TERM_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr(down, "KILL_TIMEOUT_SECONDS", 0.0)
+
+    code = down.main([])
+
+    assert code == 1
+    assert recorded == [(PID, signal.SIGTERM)]
+    assert pid_file.exists()
+    assert "refusing to force-stop" in capsys.readouterr().err
 
 
 def test_pid_file_is_kept_when_content_changed(
@@ -705,11 +729,17 @@ def test_darwin_ps_misleading_commands_are_refused(
     [
         "/path/My Project/.venv/bin/python -m freeproxy",
         "/path/My Project/.venv/bin/python3.12 -m freeproxy.__main__",
+        "My Project/.venv/bin/python -m freeproxy",
+        "My Project/.venv/bin/python3.12 -m freeproxy.__main__",
         "/path/My Project/bin/freeproxy",
         "/path/My Project/bin/freeproxy --port 8080",
+        "My Project/bin/freeproxy",
+        "My Project/bin/freeproxy --port 8080",
         "freeproxy",
         "/usr/bin/python3 -m freeproxy",
+        "python My Project/bin/freeproxy",
         "/path/My Project/.venv/bin/python /path/My Project/bin/freeproxy",
+        "My Project/.venv/bin/python My Project/bin/freeproxy",
         "/usr/bin/python3 -m uvicorn freeproxy.main:app",
     ],
 )
@@ -723,10 +753,13 @@ def test_gateway_command_text_accepts_spaces_and_markers(command_text: str) -> N
         "python /tmp/evil.py -m freeproxy",
         "/usr/bin/python3 /tmp/evil.py -m freeproxy",
         "/path/My Project/bin/freeproxy-helper",
+        "/path/freeproxy-helper",
         "cat freeproxy",
         "/bin/cat freeproxy",
         "/bin/cat /path/freeproxy",
         "cat /path/My Project/bin/freeproxy",
+        "cat ./My Project/bin/freeproxy",
+        "cat ../My Project/bin/freeproxy",
         "/usr/bin/python3 -m freeproxy-helper",
         "/usr/bin/python3 -m http.server --directory /tmp/freeproxy",
         "python -c print('not a gateway') -m freeproxy",

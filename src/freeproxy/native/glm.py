@@ -1368,12 +1368,12 @@ def create_glm_app(
                 content=native_error_body(failure),
             )
         except Exception as exc:
-            logger.exception("native GLM error")
+            logger.warning("native GLM error: %s", type(exc).__name__)
             return JSONResponse(
                 status_code=502,
                 content={
                     "error": {
-                        "message": f"Native GLM error: {exc}",
+                        "message": "Native GLM error; check gateway logs",
                         "type": "upstream_error",
                         "code": "native_error",
                         "param": None,
