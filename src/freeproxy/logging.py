@@ -40,20 +40,42 @@ _LOG_BUFFER_MESSAGE_LIMIT = 2000
 _LEVELS = {"critical", "error", "warning", "info", "debug", "notset"}
 
 
+_STRUCTURED_ID_FIELDS = {"request_id", "verification_id"}
+_EXCEPTION_TEXT_LIMIT = 8000
+
+
+def _redacted_message(record: logging.LogRecord) -> str:
+    return redact_text(record.getMessage(), limit=_LOG_BUFFER_MESSAGE_LIMIT)
+
+
+def _redacted_extra(field: str, value: Any) -> Any:
+    # Structured correlation IDs are not credentials and are needed to match a
+    # UI log line with /admin/status and upstream requests.
+    return _safe_extra(value, redact_bare_tokens=field not in _STRUCTURED_ID_FIELDS)
+
+
+def _redacted_exception(formatter: logging.Formatter, record: logging.LogRecord) -> str | None:
+    if not record.exc_info:
+        return None
+    rendered = formatter.formatException(record.exc_info)
+    return redact_text(rendered, limit=_EXCEPTION_TEXT_LIMIT)
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, Any] = {
             "ts": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "level": record.levelname.lower(),
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _redacted_message(record),
         }
         for field in _EXTRA_FIELDS:
             value = getattr(record, field, None)
             if value is not None:
-                payload[field] = value
-        if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+                payload[field] = _redacted_extra(field, value)
+        exception = _redacted_exception(self, record)
+        if exception is not None:
+            payload["exception"] = exception
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -87,13 +109,21 @@ class TextFormatter(logging.Formatter):
         super().__init__("%(asctime)s %(levelname)s %(name)s %(message)s", "%Y-%m-%dT%H:%M:%S")
 
     def format(self, record: logging.LogRecord) -> str:
-        base = super().format(record)
+        timestamp = self.formatTime(record, self.datefmt)
+        base = f"{timestamp} {record.levelname} {record.name} {_redacted_message(record)}"
         extras = []
         for field in _EXTRA_FIELDS:
             value = getattr(record, field, None)
             if value is not None:
-                extras.append(f"{field}={_escape_control_chars(value)}")
-        return f"{base} {' '.join(extras)}".rstrip()
+                extras.append(f"{field}={_escape_control_chars(_redacted_extra(field, value))}")
+        line = f"{base} {' '.join(extras)}".rstrip()
+        exception = _redacted_exception(self, record)
+        if exception is not None:
+            line = f"{line}\n{exception}"
+        if record.stack_info:
+            stack = redact_text(self.formatStack(record.stack_info), limit=_EXCEPTION_TEXT_LIMIT)
+            line = f"{line}\n{stack}"
+        return line
 
 
 def _record_ts(record: logging.LogRecord) -> str:
@@ -118,17 +148,12 @@ def _record_payload(record: logging.LogRecord, seq: int) -> dict[str, Any]:
         "ts": _record_ts(record),
         "level": record.levelname.lower(),
         "logger": record.name,
-        "message": redact_text(record.getMessage(), limit=_LOG_BUFFER_MESSAGE_LIMIT),
+        "message": _redacted_message(record),
     }
     for field in _EXTRA_FIELDS:
         value = getattr(record, field, None)
         if value is not None:
-            # Structured correlation IDs are not credentials and are needed to
-            # match a UI log line with /admin/status and upstream requests.
-            payload[field] = _safe_extra(
-                value,
-                redact_bare_tokens=field not in {"request_id", "verification_id"},
-            )
+            payload[field] = _redacted_extra(field, value)
     if record.exc_info and record.exc_info[0] is not None:
         payload["exception_type"] = record.exc_info[0].__name__
     return payload

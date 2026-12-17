@@ -27,9 +27,19 @@ if /I not "%ROOT%"=="%FP_HOME%" (
 )
 if not exist "%FP_HOME%\.env.example" if exist "%ROOT%\.env.example" copy /Y "%ROOT%\.env.example" "%FP_HOME%\.env.example" >nul
 
-if not defined FP_PROVIDERS_FILE set "FP_PROVIDERS_FILE=%FP_HOME%\config\providers.json"
-if not defined FP_AUTH_STORE_PATH set "FP_AUTH_STORE_PATH=%FP_HOME%\secrets\tokens.json"
-if not defined FP_AUTH_BROWSER_DIR set "FP_AUTH_BROWSER_DIR=%FP_HOME%\secrets\browser"
+rem Python derives the providers file and auth paths from FP_HOME when they are
+rem unset, so do not export portable defaults here: process variables win over
+rem %FP_HOME%\.env and would make values configured there silently ignored.
+rem
+rem Playwright itself reads only the process environment. Honour an explicit
+rem process override first, then a non-blank PLAYWRIGHT_BROWSERS_PATH from
+rem %FP_HOME%\.env (parsed as one key=value line, never executed), and only
+rem then fall back to the bundled or per-home browser directory.
+if not defined PLAYWRIGHT_BROWSERS_PATH if exist "%FP_HOME%\.env" (
+  for /f "usebackq tokens=1,* delims==" %%A in ("%FP_HOME%\.env") do (
+    if /I "%%~A"=="PLAYWRIGHT_BROWSERS_PATH" if not "%%~B"=="" set "PLAYWRIGHT_BROWSERS_PATH=%%~B"
+  )
+)
 if not defined PLAYWRIGHT_BROWSERS_PATH (
   if exist "%ROOT%\ms-playwright" (
     set "PLAYWRIGHT_BROWSERS_PATH=%ROOT%\ms-playwright"

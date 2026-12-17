@@ -1,28 +1,20 @@
 # Contributing to FreeProxyAPI
 
-Thanks for taking the time to contribute. This project is a Python 3.12 /
-FastAPI proxy that exposes one OpenAI-compatible API over the GLM, Qwen and
-DeepSeek web chats. All three providers run natively inside the same process.
+FreeProxyAPI: Python 3.12 / FastAPI proxy, one OpenAI-compatible API over GLM, Qwen, DeepSeek web chats; all native in-process.
 
 ## Prerequisites
 
-- Python **3.12+**
-- [uv](https://docs.astral.sh/uv/)
-- Google Chrome or Chromium **only** for manual Qwen auth
-  (`uv run playwright install chromium`). The unit test suite does not need a
-  browser and must not launch Playwright.
+- Python **3.12+**, [uv](https://docs.astral.sh/uv/).
+- Google Chrome/Chromium for browser auth; otherwise `uv run playwright install chromium`. Unit tests need no browser; never launch Playwright.
 
 ## Setup
 
 ```bash
 uv sync
-# Optional, only if you plan to run `freeproxy-auth login` for Qwen:
-uv run playwright install chromium
+uv run playwright install chromium  # optional if Google Chrome is not available
 ```
 
-Full install/run reference: [docs/installation.md](docs/installation.md).
-Environment variables and `config/providers.json`:
-[docs/configuration.md](docs/configuration.md).
+Full reference: [docs/installation.md](docs/installation.md). Env/config: [docs/configuration.md](docs/configuration.md).
 
 ## Checks before opening a PR
 
@@ -30,133 +22,110 @@ Environment variables and `config/providers.json`:
 uv run ruff check .
 uv run ruff format --check .
 uv run python scripts/check_docs_links.py
+uv run python scripts/check_docs_structure.py
+uv run python scripts/check_env_docs.py
 uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
+uv run mypy src/freeproxy --platform win32 --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt
 uv run pytest -q
 uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 ```
 
-CI runs the same commands.
+CI runs same commands.
+
+Docs checks: `check_docs_structure.py` requires one H1 per `docs/**/*.md`, an intro before the first H2, prose lines ≤300
+characters (tables/fenced code excluded), and every doc reachable from `README.md`; `check_docs_links.py` validates relative
+links and heading anchors; `check_env_docs.py` keeps `.env.example` and `docs/configuration.md` env lists in sync.
 
 ## Type checking
 
-`mypy` runs over `src/freeproxy` and is enforced by a separate Linux-only
-`Type check` job. The known errors are frozen in `mypy-baseline.txt`, a
-`mypy-baseline` ratchet: locally and in CI run
+`mypy` covers `src/freeproxy` in the Linux-runner `Type check` CI job for two platform targets: default Linux
+(`platform = "linux"` in `pyproject.toml`, `mypy-baseline.txt`) and `--platform win32` for Windows code paths
+(`mypy-baseline-win32.txt`). Both are `mypy-baseline` ratchets. Run:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output \
   | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
+uv run mypy src/freeproxy --platform win32 --no-color-output \
+  | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt
 ```
 
-`filter` hides the errors and notes recorded in the committed
-`mypy-baseline.txt` and fails when new ones appear (`new:` count above zero).
-Do not add new type errors and keep full type hints in new code.
-
-When you fix an error, resync the baseline in the same PR so it drops the fixed
-entry:
+`filter` hides recorded errors, fails on new (`new:` > 0) or resolved (`fixed:` > 0); exit code new + fixed, cap 100.
+The Linux typeshed lacks Windows-only APIs (e.g. `msvcrt.locking`), while win32 typeshed lacks POSIX-only APIs
+(e.g. `fcntl.flock`, `os.fchmod`), so each target has its own baseline; the Linux baseline uses no flag
+(`platform = "linux"` from `pyproject.toml`) and Windows uses `--platform win32`.
+No new type errors; full hints. Fixing an error: resync affected baseline in same PR:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output > /tmp/mypy.out || true
 uv run mypy-baseline sync --baseline-path mypy-baseline.txt < /tmp/mypy.out
+uv run mypy src/freeproxy --platform win32 --no-color-output > /tmp/mypy-win32.out || true
+uv run mypy-baseline sync --baseline-path mypy-baseline-win32.txt < /tmp/mypy-win32.out
 ```
 
-`sync` rewrites the whole baseline from the current output, so run it only when
-mypy reports normal type errors (not a fatal startup failure) and review the
-diff: it should only remove the errors you actually fixed. `filter` also fails
-while the baseline contains a resolved error (`fixed:` count above zero): its
-exit code is the number of new plus fixed entries, capped at 100. A fatal mypy
-crash (exit code above 1, e.g. an unreadable file) is reported separately by the
-CI job. The default baseline format strips
-line numbers (`file.py:0`), so moving code does not force a resync; do not pass
-`--preserve-position`. A `mypy` or plugin upgrade can change the error set:
-resync the baseline in that dependency PR and note the new counts in the
-description.
+`sync` rewrites whole baseline from current output; only for normal type errors (not fatal startup failure); review
+diff (only fixed errors removed). Fatal mypy crash (exit > 1) reported separately in CI. Default format strips line
+numbers (`file.py:0`): code moves don't resync; no `--preserve-position`. After `mypy`/plugin upgrade: resync in
+that dependency PR, note new counts. Run `sync` with the matching command: no `--platform` flag for
+`mypy-baseline.txt`, `--platform win32` for `mypy-baseline-win32.txt`.
 
 ## Ground rules
 
-- One logical change per PR. Do not mix refactors, formatting churn or
-  unrelated fixes with behavior changes.
-- Write a failing test first for bug fixes, then the smallest fix that makes
-  it pass.
-- Update `README.md` and the relevant `docs/*.md` when behavior, environment
-  variables, endpoints or limits change.
-- Keep the OpenAI contract intact: request/response shapes, SSE framing,
-  `tool_calls`, `reasoning_content` and usage fields.
-- Do not add dependencies casually; use `uv add` / `uv remove` and commit the
-  updated `uv.lock`.
+- One logical change per PR; no refactor/format churn/unrelated fixes.
+- Bug fix: failing test first, smallest fix.
+- Update `README.md` + `docs/*.md` on behavior/env/endpoints/limits changes.
+- Keep OpenAI contract: request/response shapes, SSE, `tool_calls`, `reasoning_content`, usage.
+- Dependencies via `uv add`/`uv remove`; commit `uv.lock`.
 
 ## Secrets
 
-Never commit or log:
+Never commit/log:
 
 - `.env`, `config/providers.local.json`;
 - `secrets/`, `tokens.sqlite`, cookies, captured auth files;
-- API keys, upstream tokens, prompts or request bodies.
+- API keys, upstream tokens, prompts, request bodies.
 
-Use dummy values in tests and fixtures. When reporting a bug, redact logs.
-For vulnerabilities, follow [SECURITY.md](SECURITY.md) instead of opening a
-public issue.
+Dummy values in tests/fixtures; redact bug-report logs. Vulnerabilities: [SECURITY.md](SECURITY.md), not public issue.
+
+## Streaming and rate-limit invariants
+
+- Stream slots/semaphores/upstream responses released on completion, client disconnect, errors; reference: `ProxyStreamingResponse`.
+- Client limits count one client request once; provider limits count each alias attempt once ([docs/rate-limiting.md](docs/rate-limiting.md)).
+- Never forward client `Authorization`/`X-API-Key` upstream; only whitelisted provider headers.
 
 ## Tests
 
-- Use `httpx.MockTransport` or fake native transports; tests must never call
-  real upstreams or real accounts.
-- Cover routing, auth, rate limits, streaming and error paths, not just the
-  happy path.
-- Do not run Playwright browser tests in the default unit suite (CI may not
-  have a browser).
+- `httpx.MockTransport`/fake native transports; never real upstreams/accounts.
+- Cover routing, auth, rate limits, streaming, errors, not just happy path.
+- No Playwright browser tests in default unit suite (CI may lack browser).
+
+## Adding a provider or model
+
+1. Add to `config/providers.json` with safe defaults, `${ENV_VAR}` secrets.
+2. Focused routing/model-listing/error-mapping tests via mock transport.
+3. Update `README.md`, `docs/providers.md` (+ `docs/api.md` if public surface changes).
+4. Keep OpenAI-compatible request/response/SSE shapes.
 
 ## Project map
 
 ```text
 src/freeproxy/
-├── main.py              # create_app, lifespan, exception handlers
-├── config.py            # pydantic-settings + providers.json
-├── rate_limit.py        # sliding window, daily quota, client limiter
-├── middleware.py        # request id, security headers, access log
-├── metrics.py
-├── providers/           # HTTP-адаптер и runtime провайдера
-├── native/              # GLM/Qwen/DeepSeek/GigaChat in-process providers
-├── verification/        # HITL captcha/WAF/auth broker, CLI and profile handoff
-├── services/            # routing + proxy/streaming + shared admin operations
-├── auth/                # Playwright capture, token store, encrypted profile export/import
-├── ui/                  # /ui router, session/CSRF/CSP, payloads, SSE test chat
-├── templates/ui/        # Jinja2 pages (русский интерфейс)
-├── static/ui/           # локальные app.css/app.js без CDN
-└── api/                 # chat, models, health, admin
-tests/                   # pytest + mock upstream transport
-scripts/                 # smoke, check_upstreams, run_upstreams, check_docs_links
-config/                  # реестр провайдеров
-examples/opencode.jsonc  # готовый provider для OpenCode V2
-examples/opencode.demo.jsonc  # демо-конфиг без ключа (Pollinations)
-examples/opencode-multi-agent.jsonc  # primary + субагенты на разных моделях
+├── main.py, config.py, middleware.py, metrics.py  # app, settings, headers, metrics
+├── rate_limit.py                                  # sliding window, daily quota, client limiter
+├── providers/, native/, services/                 # HTTP/native providers, routing, streaming, admin ops
+├── verification/, auth/                           # HITL captcha/WAF/auth broker, Playwright capture, token store
+├── ui/, templates/ui/, static/ui/                 # /ui router, session/CSRF/CSP, Jinja2 pages, local assets
+└── api/                                           # chat, models, health, admin
+tests/                 # pytest + mock upstream transport
+scripts/               # smoke, check_upstreams, run_upstreams, check_docs_links, check_docs_structure, check_env_docs
+config/                # provider registry
+examples/opencode.jsonc  # ready-to-use provider for OpenCode V2
+examples/opencode.demo.jsonc  # keyless demo config (Pollinations)
+examples/opencode-multi-agent.jsonc  # primary + subagents on different models
 ```
-
-## Streaming and rate-limit invariants
-
-- Any slot, semaphore or upstream response acquired for a stream must be
-  released on normal completion, client disconnect and errors.
-  `ProxyStreamingResponse` is the reference pattern.
-- One client request is counted once by client limits; every alias attempt is
-  counted once by provider limits. See [docs/rate-limiting.md](docs/rate-limiting.md).
-- Never forward the client's `Authorization` / `X-API-Key` upstream; only the
-  whitelisted provider headers are allowed.
-
-## Adding a provider or model
-
-1. Add the provider or model to `config/providers.json` with safe defaults and
-   `${ENV_VAR}` placeholders for secrets.
-2. Add focused tests for routing, model listing and error mapping using a mock
-   transport.
-3. Update `README.md` and `docs/providers.md` (plus `docs/api.md` when the
-   public surface changes).
-4. Keep the OpenAI-compatible request/response and SSE shapes unchanged.
 
 ## Original projects
 
-FreeProxyAPI grew from three proxy servers for web chats. Their protocols were
-ported into `src/freeproxy/native/`, but the original projects remain a useful
-reference and are updated when the web APIs change:
+Grew from three web-chat proxies; protocols ported into `src/freeproxy/native/`. Originals:
 
 | Provider | Original proxy | License |
 |---|---|---|
@@ -164,31 +133,19 @@ reference and are updated when the web APIs change:
 | Qwen Chat | [y13sint/FreeQwenApi](https://github.com/y13sint/FreeQwenApi) | not specified |
 | GLM / Z.AI | [izaart95-jpg/GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) | MIT |
 
-They no longer need to run alongside FreeProxyAPI: all providers work inside one
-process. The GLM HTTP signature/SSE path was ported from
-[GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) (MIT). Its legacy
-captcha/device-token code is no longer bundled: FreeProxyAPI does not solve
-captcha or mint `captcha_verify_param`, and native GLM fails closed. The MIT
-license text and copyright are preserved in
+One process for all providers; originals not needed alongside. GLM HTTP signature/SSE path from
+[GLM-Free-API](https://github.com/izaart95-jpg/GLM-Free-API) (MIT); legacy captcha/device-token code not bundled:
+no captcha solving/`captcha_verify_param`; native GLM fails closed. MIT text/copyright:
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## GitHub Wiki
 
-Docs from `docs/` are published automatically to the
-[GitHub Wiki](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/wiki)
-by [`.github/workflows/wiki.yml`](.github/workflows/wiki.yml) on pushes to
-`master` (and manually via `workflow_dispatch`).
-
-- `docs/*.md` is the source of truth; wiki pages are generated and must not be
-  edited by hand.
-- `Home.md` and `_Sidebar.md` are generated automatically.
-- Links between docs become wiki links; links to repository files become
-  absolute GitHub URLs.
-- Pages removed from `docs/` are removed from the wiki; manually created pages
-  are left alone.
-- Enable **Settings → Actions → General → Workflow permissions → Read and write
-  permissions** once, otherwise `GITHUB_TOKEN` cannot push the wiki. The first
-  wiki page must be created through the web UI (it already exists).
+`docs/` auto-published to [GitHub Wiki](https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/wiki) by
+[`.github/workflows/wiki.yml`](.github/workflows/wiki.yml) on `master` pushes (`workflow_dispatch` too).
+`docs/*.md` is source of truth; edit `docs/`, not wiki. `Home.md`/`_Sidebar.md` generated; doc links → wiki
+links, repo files → absolute GitHub URLs. Removed `docs/` pages removed; manual pages stay. Enable
+**Settings → Actions → General → Workflow permissions → Read and write permissions** once, else `GITHUB_TOKEN`
+can't push. First wiki page via web UI (exists).
 
 Local check:
 
@@ -200,32 +157,66 @@ python scripts/sync_wiki.py --source docs --dest /tmp/wiki \
 
 ## ECC (skills / agents / plugins)
 
-The project uses the approach and materials from
-[affaan-m/ECC](https://github.com/affaan-m/ecc) (MIT):
-
-- `.opencode/skills/` contains adapted ECC skills: `fastapi-patterns`,
-  `python-patterns`, `api-design`, `security-review`, `error-handling`,
-  `verification-loop`.
-- `.opencode/agents/` contains read-only ECC subagents: `fastapi-reviewer`,
-  `python-reviewer`, `security-reviewer`. Their frontmatter is converted to
-  OpenCode V2, the model is inherited from the parent, and edit/shell access is
-  restricted.
-- `AGENTS.md` contains the project rules for agents.
-- The full ECC OpenCode plugin is not vendored: it pulls a Node/TypeScript
-  runtime and hooks that the Python service does not need. If you need full
-  ECC, install it from the upstream repository and do not duplicate the skills.
-
-Attribution and license: [.opencode/README.md](.opencode/README.md),
-`.opencode/ECC-LICENSE`.
+Approach/materials: [affaan-m/ECC](https://github.com/affaan-m/ecc) (MIT). `.opencode/skills/`: 6 adapted skills
+(`fastapi-patterns`, `python-patterns`, `api-design`, `security-review`, `error-handling`, `verification-loop`).
+`.opencode/agents/`: `fastapi-reviewer`, `python-reviewer`, `security-reviewer` (restricted permissions: read-only
+verification, secret-path denies). Project agent rules: `AGENTS.md`. Full ECC OpenCode plugin not vendored
+(Node/TypeScript runtime, unneeded Python hooks); install upstream, don't duplicate skills. Attribution/license:
+[.opencode/README.md](.opencode/README.md), `.opencode/ECC-LICENSE`.
 
 ## Pull request checklist
 
-- [ ] Diff is small and scoped to one change.
-- [ ] Tests added or updated and passing.
-- [ ] `ruff check` and `ruff format --check` pass.
-- [ ] `pytest -q` passes (and coverage gate, if affected).
-- [ ] No secrets, tokens or unredacted logs in the diff.
-- [ ] Streaming and rate-limit cleanup considered.
-- [ ] Docs updated when behavior, env vars, endpoints or limits changed.
-- [ ] User-visible changes have a [CHANGELOG](CHANGELOG.md) entry under `[Unreleased]`.
-- [ ] No unrelated formatting or refactors.
+- [ ] Small diff, one change.
+- [ ] Tests added/updated, passing.
+- [ ] `ruff check`, `ruff format --check` pass.
+- [ ] `pytest -q` passes (+ coverage gate if affected).
+- [ ] No secrets/tokens/unredacted logs.
+- [ ] Streaming/rate-limit cleanup considered.
+- [ ] Docs updated (behavior/env/endpoints/limits).
+- [ ] User-visible change: [CHANGELOG](CHANGELOG.md) `[Unreleased]` entry.
+- [ ] No unrelated formatting/refactors.
+
+## Releases
+
+Version location, CHANGELOG, portable snapshot. Before release: update [agent support matrix](docs/agents.md#чек-лист-перед-релизом), check [portable build](docs/portable.md#ci-и-релизы).
+
+### Version source
+
+Canonical: `project.version` in `pyproject.toml`. Update four together:
+
+1. `pyproject.toml`: `[project].version` (`packaging/build_portable.py` archive names);
+2. `src/freeproxy/__init__.py`: `__version__` (CLI `--version`, demo, init, vault metadata);
+3. `src/freeproxy/config.py`: `Settings.version` (`/health`, `/admin/status`, UI payloads);
+4. `uv.lock`: `freeproxyapi` version (after `pyproject.toml` run `uv lock`, commit lockfile).
+
+`tests/test_release_metadata.py` fails on version drift or `description`/`keywords` not listing supported providers.
+
+### Versioning
+
+SemVer `MAJOR.MINOR.PATCH`: `MAJOR` incompatible API/behavior; `MINOR` feature/provider without breaks; `PATCH` fixes/docs/internal. Pre-`1.0.0` `MINOR` may break but CHANGELOG must say so. Tags `vX.Y.Z` (e.g. `v0.1.0`).
+
+### CHANGELOG
+
+[CHANGELOG.md](CHANGELOG.md): Keep a Changelog. User-facing PR adds `[Unreleased]` entry; release moves to `[X.Y.Z] - YYYY-MM-DD`. Internal refactors without visible effect may be omitted.
+
+### Release checklist
+
+1. `master` green in CI.
+2. Bump version in four places; `uv lock`, commit `uv.lock`.
+3. Move `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD`; add comparison links (first release: after tag publish).
+4. [Agent matrix checklist](docs/agents.md#чек-лист-перед-релизом): CLI versions, `auto`/`manual`/`incompatible`
+   modes, owner, verification date.
+5. Docs examples not pin old version (`/health`, OpenAPI, installation).
+6. `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`,
+   `uv run python scripts/check_docs_links.py`, `uv run python scripts/check_docs_structure.py`,
+   `uv run python scripts/check_env_docs.py`, `uv run pytest -q`.
+7. Commit `release: vX.Y.Z` with `uv.lock`, tag `vX.Y.Z`, push tag.
+8. `.github/workflows/release.yml`: core/browser archives, core smoke, `SHA256SUMS`, CycloneDX SBOM, GitHub Release.
+9. Verify assets/`SHA256SUMS`; open new `[Unreleased]` for next cycle.
+
+### Portable snapshot
+
+Portable snapshot: core/browser archives, `SHA256SUMS`, SBOM in GitHub Release; built only by tag (`vX.Y.Z`) via
+`release.yml` (regular CI archives = smoke artifacts). Rebuild for new tag when
+code/dependencies/bundled assets/version/packaging change; docs-only changes outside archive need none. Never
+overwrite release assets: fix ships as new `PATCH` tag + updated CHANGELOG/version.

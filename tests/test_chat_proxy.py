@@ -1024,6 +1024,211 @@ async def test_oversized_200_on_every_target_returns_502(auth_headers):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"choices":[{"message":{"content":"bad"},"finish_reason":"stop","score":NaN}]}',
+        b'{"choices":[{"message":{"content":"bad"},"finish_reason":"stop","score":Infinity}]}',
+        b'{"choices":[{"message":{"content":"bad"},"finish_reason":"stop","score":1e400}]}',
+        b'{"choices":[{"message":{"content":"bad\\ud800"},"finish_reason":"stop"}]}',
+    ],
+)
+async def test_unrenderable_json_200_falls_back_to_next_target(auth_headers, content):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "arena.test":
+            return httpx.Response(
+                200,
+                content=content,
+                headers={"content-type": "application/json"},
+            )
+        assert request.url.host == "qwen.test"
+        return completion(model="qwen3.7-max", content="fallback")
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "fallback"
+    assert response.headers["x-freeproxy-provider"] == "qwen"
+    assert response.headers["x-freeproxy-fallback"] == "true"
+    assert calls == ["arena.test", "qwen.test"]
+    assert app.state.metrics.providers["arena"].errors == 1
+    assert app.state.metrics.providers["arena"].successes == 0
+    assert app.state.runtimes["arena"].breaker.status()["consecutive_failures"] == 1
+    assert app.state.metrics.providers["qwen"].successes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"choices":[{"message":{"content":"bad"},"finish_reason":"stop","score":NaN}]}',
+        b'{"choices":[{"message":{"content":"bad"},"finish_reason":"stop","score":Infinity}]}',
+        b'{"choices":[{"message":{"content":"bad"},"finish_reason":"stop","score":1e400}]}',
+        b'{"choices":[{"message":{"content":"bad\\ud800"},"finish_reason":"stop"}]}',
+    ],
+)
+async def test_unrenderable_json_200_on_every_target_returns_502(auth_headers, content):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(
+            200,
+            content=content,
+            headers={"content-type": "application/json"},
+        )
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["type"] == "upstream_error"
+    assert error["code"] == "upstream_error"
+    assert error["message"] == "Upstream returned a non-JSON response"
+    assert calls == ["arena.test", "qwen.test"]
+    for provider in ("arena", "qwen"):
+        assert app.state.metrics.providers[provider].errors == 1
+        assert app.state.metrics.providers[provider].successes == 0
+        assert app.state.runtimes[provider].breaker.status()["consecutive_failures"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [b'{"status":"ok"}', b'{"choices":[]}'])
+async def test_missing_completion_200_falls_back_to_next_target(auth_headers, content):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if request.url.host == "arena.test":
+            return httpx.Response(
+                200,
+                content=content,
+                headers={"content-type": "application/json"},
+            )
+        assert request.url.host == "qwen.test"
+        return completion(model="qwen3.7-max", content="fallback")
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "fallback"
+    assert response.headers["x-freeproxy-provider"] == "qwen"
+    assert response.headers["x-freeproxy-fallback"] == "true"
+    assert calls == ["arena.test", "qwen.test"]
+    assert app.state.metrics.providers["arena"].errors == 1
+    assert app.state.metrics.providers["arena"].successes == 0
+    assert app.state.runtimes["arena"].breaker.status()["consecutive_failures"] == 1
+    assert app.state.metrics.providers["qwen"].successes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [b'{"status":"ok"}', b'{"choices":[]}'])
+async def test_missing_completion_200_on_every_target_returns_502(auth_headers, content):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(
+            200,
+            content=content,
+            headers={"content-type": "application/json"},
+        )
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["type"] == "upstream_error"
+    assert error["code"] == "upstream_error"
+    assert error["message"] == "Upstream returned a response without a completion"
+    assert calls == ["arena.test", "qwen.test"]
+    for provider in ("arena", "qwen"):
+        assert app.state.metrics.providers[provider].errors == 1
+        assert app.state.metrics.providers[provider].successes == 0
+        assert app.state.runtimes[provider].breaker.status()["consecutive_failures"] == 1
+
+
+@pytest.mark.asyncio
+async def test_valid_200_completion_stays_successful(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        assert request.url.host == "arena.test"
+        return completion(model="arena-model", content="valid")
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "valid"
+    assert response.headers["x-freeproxy-provider"] == "arena"
+    assert response.headers["x-freeproxy-fallback"] == "false"
+    assert calls == ["arena.test"]
+    assert app.state.metrics.providers["arena"].successes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"error":{"message":"bad request","score":NaN}}',
+        b'{"error":{"message":"bad request","text":"bad\\ud800"}}',
+    ],
+)
+async def test_4xx_error_body_with_unrenderable_json_returns_generic_error(auth_headers, content):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "arena.test"
+        return httpx.Response(
+            400,
+            content=content,
+            headers={"content-type": "application/json"},
+        )
+
+    payload = {
+        "model": "arena-ai",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    async with gateway(make_settings(), _fallback_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["message"] == "Upstream rejected the request"
+    assert error["type"] == "invalid_request_error"
+    assert error["code"] == "upstream_http_400"
+    assert error["provider"] == "arena"
+    assert response.headers["x-freeproxy-upstream-status"] == "400"
+
+
+@pytest.mark.asyncio
 async def test_404_model_not_found_on_last_target_is_returned(auth_headers):
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "arena.test"

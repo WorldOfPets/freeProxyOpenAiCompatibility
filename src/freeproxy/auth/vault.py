@@ -42,7 +42,7 @@ from Crypto.Cipher import AES
 from Crypto.Protocol.KDF import scrypt
 
 from .. import __version__
-from .fslinks import chmod_no_follow
+from .fslinks import chmod_no_follow, ensure_private_dir
 from .fslinks import is_link_like as _is_link_like
 from .paths import AuthPaths, is_secrets_root
 from .store import AuthStoreError, TokenStore, secure_write
@@ -68,7 +68,6 @@ MAX_HEADER_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_ENTRIES = 100_000
 MAX_TOTAL_UNCOMPRESSED_BYTES = 4 * 1024**3
-STAGING_MAX_AGE_SECONDS = 60 * 60
 EXPORT_STAGING_PREFIX = ".vault-export-"
 IMPORT_STAGING_PREFIX = ".vault-import-"
 
@@ -610,6 +609,13 @@ def _check_output_target(paths: AuthPaths, target: Path) -> None:
 
 
 def _cleanup_staging(path: Path) -> None:
+    if _is_link_like(path):
+        print(
+            "WARNING: refusing to remove temporary vault directory that is a "
+            f"symlink or junction: {path}",
+            file=sys.stderr,
+        )
+        return
     try:
         shutil.rmtree(path)
     except FileNotFoundError:
@@ -623,28 +629,36 @@ def _cleanup_staging(path: Path) -> None:
 
 
 def _sweep_stale_staging(paths: AuthPaths) -> None:
+    """Remove leftover plaintext staging directories from interrupted runs."""
     parent = paths.store.parent
-    if not parent.is_dir():
+    if not _is_real_directory(parent):
         return
-    now = time.time()
-    for prefix in (EXPORT_STAGING_PREFIX, IMPORT_STAGING_PREFIX):
-        for candidate in parent.glob(f"{prefix}*"):
-            if not candidate.is_dir():
-                continue
-            try:
-                age = now - candidate.stat().st_mtime
-            except OSError:
-                continue
-            if age < STAGING_MAX_AGE_SECONDS:
-                continue
-            _cleanup_staging(candidate)
+    try:
+        with os.scandir(parent) as iterator:
+            names = [entry.name for entry in iterator]
+    except OSError:
+        return
+    prefixes = (EXPORT_STAGING_PREFIX, IMPORT_STAGING_PREFIX)
+    for name in names:
+        if not name.startswith(prefixes):
+            continue
+        candidate = parent / name
+        try:
+            metadata = os.lstat(candidate)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(metadata.st_mode):
+            continue
+        if _is_link_like(candidate):
+            continue
+        _cleanup_staging(candidate)
 
 
 def _new_staging(paths: AuthPaths, prefix: str) -> Path:
     parent = paths.store.parent
     _ensure_private_dir(parent)
     staging = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
-    _ensure_private_dir(staging)
+    ensure_private_dir(staging)
     return staging
 
 
@@ -661,6 +675,7 @@ def preflight_export(
         raise VaultError(str(exc)) from exc
     if out is not None:
         _check_output_target(paths, Path(out).expanduser())
+    _sweep_stale_staging(paths)
     return selected
 
 
@@ -679,6 +694,7 @@ def preflight_import(
         for item in items:
             if item != "all":
                 _normalize_provider_name(item)
+    _sweep_stale_staging(paths)
 
 
 def export_archive(

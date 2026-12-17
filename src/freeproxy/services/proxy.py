@@ -117,6 +117,55 @@ def _is_sse_content_type(value: str) -> bool:
     return value.split(";", 1)[0].strip().lower() == _SSE_MEDIA_TYPE
 
 
+class _StrictJSONError(ValueError):
+    """Upstream JSON contains a value ``JSONResponse`` cannot render safely."""
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise _StrictJSONError(f"unsupported JSON constant {value}")
+
+
+def _strict_json_loads(raw: bytes) -> Any:
+    """Parse upstream JSON, rejecting values that break response rendering.
+
+    ``NaN``/``Infinity`` constants, overflowing floats such as ``1e400`` and
+    strings (keys included) carrying lone UTF-16 surrogates all decode in
+    stdlib ``json`` but fail later in ``JSONResponse`` (``allow_nan=False`` /
+    UTF-8 encoding). Rejecting them here keeps the failure on the protocol
+    fallback path. Arbitrary-precision integers are preserved.
+    """
+    value = json.loads(raw, parse_constant=_reject_json_constant)
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise _StrictJSONError("string is not valid UTF-8") from None
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise _StrictJSONError("non-finite number")
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                stack.append(key)
+                stack.append(child)
+    return value
+
+
+def _has_completion_body(payload: dict[str, Any]) -> bool:
+    """True when a 2xx payload carries at least one chat/responses result."""
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices:
+        return True
+    output = payload.get("output")
+    if isinstance(output, list) and output:
+        return True
+    return isinstance(output, str) and bool(output)
+
+
 def _payload_from_bytes(raw: bytes) -> dict[str, Any] | None:
     try:
         payload = json.loads(raw[:_MAX_ERROR_BODY_BYTES])
@@ -172,7 +221,9 @@ def _stream_terminal_frame(obj: dict[str, Any]) -> bool:
     return obj.get("type") == "response.completed"
 
 
-def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None, str | None]:
+def _scan_sse_line(
+    line: bytes, *, event_name: str = ""
+) -> tuple[bool, bool, int | None, str | None]:
     """Return ``(has_data, is_terminal, error_status, error_code)`` for one SSE line."""
     stripped = line.strip()
     if not stripped.startswith(b"data:"):
@@ -193,6 +244,12 @@ def _scan_sse_line(line: bytes) -> tuple[bool, bool, int | None, str | None]:
         return True, False, _inline_error_status(error), _inline_error_code(error)
     if error and not isinstance(error, dict):
         return True, False, 502, None
+    if event_name == "error" and "choices" not in obj:
+        # Flat ``event: error`` frames carry the error fields at top level.
+        error_code = _inline_error_code(obj)
+        if error_code in {None, "error"}:
+            error_code = "upstream_error"
+        return True, False, _inline_error_status(obj), error_code
     return True, _stream_terminal_frame(obj), None, None
 
 
@@ -300,11 +357,6 @@ def _extract_text(content: Any, limit: int = 4000) -> str:
 
 
 _IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
-# A real chat has far fewer messages/parts; the cap bounds the routing scan
-# without silently missing an image in a long conversation. If the budget is
-# exhausted, the detector fails closed (reports an image) so a provider that
-# cannot handle images is never selected.
-_IMAGE_SCAN_MAX_NODES = 20_000
 _REWRITE_MAX_DEPTH = 32
 _REWRITE_MAX_NODES = 20_000
 
@@ -312,28 +364,20 @@ _REWRITE_MAX_NODES = 20_000
 def payload_has_image(payload: dict[str, Any]) -> bool:
     """Return True when any message carries an image part.
 
-    Every message and every content part is inspected under a shared node
-    budget. Exhausting the budget returns True (fail closed): skipping a
-    vision-capable provider is safer than sending image input to a text-only
-    upstream.
+    Every message and every content part is inspected. The request body is
+    already size-bounded, so a full scan is safe and a large text-only chat is
+    never misclassified as an image request.
     """
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return False
-    nodes = _IMAGE_SCAN_MAX_NODES
     for message in messages:
-        if nodes <= 0:
-            return True
-        nodes -= 1
         if not isinstance(message, dict):
             continue
         content = message.get("content")
         if not isinstance(content, list):
             continue
         for part in content:
-            if nodes <= 0:
-                return True
-            nodes -= 1
             if not isinstance(part, dict):
                 continue
             part_type = part.get("type")
@@ -1945,8 +1989,8 @@ class ProxyService:
             ) from exc
         latency_ms = (time.perf_counter() - started) * 1000
         try:
-            response_payload = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+            response_payload = _strict_json_loads(raw)
+        except (ValueError, RecursionError):
             raise _InlineProtocolFailure(
                 raw,
                 detail="invalid_json",
@@ -1970,9 +2014,14 @@ class ProxyService:
                 raw,
                 detail=f"inline error ({status_code})",
             )
-        runtime.record_success()
-        self.metrics.record_success(target.provider_id, latency_ms)
-        self._record_usage(target.provider_id, response_payload)
+        if not _has_completion_body(response_payload):
+            raise _InlineProtocolFailure(
+                raw,
+                detail="missing_completion",
+                client_code="upstream_error",
+                client_message="Upstream returned a response without a completion",
+            )
+        usage_payload = response_payload
         if transform_response is not None:
             response_payload = transform_response(response_payload)
         if rewrite_model or folder_id or api_key:
@@ -1983,19 +2032,27 @@ class ProxyService:
                 folder_id=folder_id,
                 api_key=api_key,
             )
-        return (
-            JSONResponse(
+        headers_out = {
+            **self._response_headers(target, request_id, limits, target_index, stream=False),
+            **self._native_chat_reused_headers(runtime, upstream, stream=False),
+        }
+        try:
+            rendered = JSONResponse(
                 content=response_payload,
                 status_code=upstream.status_code,
-                headers={
-                    **self._response_headers(
-                        target, request_id, limits, target_index, stream=False
-                    ),
-                    **self._native_chat_reused_headers(runtime, upstream, stream=False),
-                },
-            ),
-            False,
-        )
+                headers=headers_out,
+            )
+        except (TypeError, ValueError, RecursionError):
+            raise _InlineProtocolFailure(
+                raw,
+                detail="invalid_payload",
+                client_code="upstream_error",
+                client_message="Upstream returned an unexpected JSON payload",
+            ) from None
+        runtime.record_success()
+        self.metrics.record_success(target.provider_id, latency_ms)
+        self._record_usage(target.provider_id, usage_payload)
+        return rendered, False
 
     @staticmethod
     async def _read_response(response: httpx.Response) -> bytes:
@@ -2059,11 +2116,23 @@ class ProxyService:
         saw_terminal = False
         saw_error_status: int | None = None
         saw_error_code: str | None = None
+        sse_event_name = ""
         buffer = b""
 
         def consume(line: bytes) -> None:
-            nonlocal saw_data, saw_terminal, saw_error_status, saw_error_code
-            has_data, is_terminal, error_status, error_code = _scan_sse_line(line)
+            nonlocal saw_data, saw_terminal, saw_error_status, saw_error_code, sse_event_name
+            stripped = line.strip()
+            if not stripped:
+                sse_event_name = ""
+                return
+            if stripped.startswith(b"event:"):
+                sse_event_name = (
+                    stripped[len(b"event:") :].strip().decode("utf-8", "replace").lower()
+                )
+                return
+            has_data, is_terminal, error_status, error_code = _scan_sse_line(
+                line, event_name=sse_event_name
+            )
             saw_data = saw_data or has_data
             saw_terminal = saw_terminal or is_terminal
             if error_status is not None:
@@ -2094,8 +2163,11 @@ class ProxyService:
                     line, _, buffer = buffer.partition(b"\n")
                     consume(line)
                 yield chunk
+            had_unterminated = False
             if buffer.strip():
                 consume(buffer)
+                buffer = b""
+                had_unterminated = True
             if saw_error_status is not None:
                 # An SSE error frame is terminal even if the provider appends
                 # [DONE]/finish_reason after it. Never record success for a
@@ -2115,6 +2187,8 @@ class ProxyService:
                             "provider": target.provider_id,
                         }
                     }
+                    if had_unterminated:
+                        yield b"\n\n"
                     yield (b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n")
                     return
                 runtime.record_failure(status_code=saw_error_status, detail="stream_error")
@@ -2128,6 +2202,11 @@ class ProxyService:
                         "provider": target.provider_id,
                     }
                 }
+                if had_unterminated:
+                    # Terminate the buffered final SSE line so a translating
+                    # downstream can parse its upstream message before this
+                    # synthetic frame is appended to the same buffer.
+                    yield b"\n\n"
                 yield b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n"
                 return
             if not saw_data or not saw_terminal:
@@ -2150,6 +2229,8 @@ class ProxyService:
                         "provider": target.provider_id,
                     }
                 }
+                if had_unterminated:
+                    yield b"\n\n"
                 yield b"event: error\ndata: " + json.dumps(error_payload).encode() + b"\n\n"
                 return
             ok = True
@@ -2271,8 +2352,8 @@ class ProxyService:
     ) -> JSONResponse:
         payload: Any = None
         try:
-            payload = json.loads(raw[:65536])
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+            payload = _strict_json_loads(raw[:65536])
+        except (ValueError, RecursionError):
             payload = None
         if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
             content = payload

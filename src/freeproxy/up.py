@@ -25,11 +25,11 @@ CA download, no processes, no OpenCode launch.
 from __future__ import annotations
 
 import argparse
+import errno
 import math
 import os
 import re
 import secrets
-import socket
 import ssl
 import stat
 import subprocess
@@ -43,7 +43,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, BinaryIO, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -65,7 +65,7 @@ from .config import (
     resolve_giga_env,
 )
 from .doctor import ERROR, Finding, render, run_checks
-from .ports import DEFAULT_PORT, parse_port
+from .ports import DEFAULT_PORT, parse_port, port_is_free
 from .tty import can_launch_tui
 
 DEFAULT_HOST = "127.0.0.1"
@@ -977,7 +977,7 @@ def _foreign_gateway_pid(pid_file: Path) -> int | None:
     return pid if pid is not None and _pid_alive(pid) else None
 
 
-def _detached_popen_kwargs() -> dict[str, object]:
+def _detached_popen_kwargs() -> dict[str, Any]:
     """Return platform flags that detach a child from the launcher.
 
     POSIX uses a new session.  Windows ignores ``start_new_session``, so the
@@ -999,6 +999,127 @@ def _interactive_popen_kwargs() -> dict[str, object]:
     return {"start_new_session": True}
 
 
+def _prepare_log_dir(directory: Path) -> None:
+    """Create the state directory as 0700 or tighten an existing one.
+
+    POSIX only: refuse symlinks and non-directories instead of following them,
+    so a planted link cannot redirect the log directory or chmod its target.
+    Windows uses ACLs, not mode bits, and keeps the previous mkdir behaviour.
+    """
+    if os.name == "nt":
+        directory.mkdir(parents=True, exist_ok=True)
+        return
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        try:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            info = directory.lstat()
+        except OSError as exc:
+            raise UpError(
+                f"cannot create the state directory {directory} "
+                f"({exc.strerror or type(exc).__name__}).",
+                "Check that the parent directory is writable and not a symlink.",
+            ) from None
+    except OSError as exc:
+        raise UpError(
+            f"cannot inspect the state directory {directory} "
+            f"({exc.strerror or type(exc).__name__}).",
+            "Check that the state path is accessible.",
+        ) from None
+    if stat.S_ISLNK(info.st_mode):
+        raise UpError(
+            f"refusing to use the symlinked state directory {directory}.",
+            f"Remove the symlink {directory} or choose another state directory.",
+        )
+    if not stat.S_ISDIR(info.st_mode):
+        raise UpError(
+            f"the state directory {directory} is not a directory.",
+            f"Remove or rename {directory}, then re-run.",
+        )
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(directory, flags)
+    except OSError as exc:
+        raise UpError(
+            f"cannot open the state directory {directory} ({exc.strerror or type(exc).__name__}).",
+            "Check that the state directory is accessible and not a symlink.",
+        ) from None
+    try:
+        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        if mode & 0o077:
+            os.fchmod(fd, 0o700)
+    except OSError as exc:
+        raise UpError(
+            f"cannot restrict permissions on the state directory {directory} "
+            f"({exc.strerror or type(exc).__name__}).",
+            f"Run `chmod 700 {directory}`, then re-run.",
+        ) from None
+    finally:
+        os.close(fd)
+
+
+def _open_gateway_log(log_file: Path) -> BinaryIO:
+    """Open *log_file* for append as a private 0600 regular file.
+
+    POSIX only: never follow a symlink (``lstat`` plus ``O_NOFOLLOW``), refuse
+    non-regular files and tighten an existing file through its fd so the chmod
+    cannot be redirected to a link target.
+    """
+    if os.name == "nt":
+        return log_file.open("ab")
+    try:
+        info = log_file.lstat()
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise UpError(
+            f"cannot inspect the gateway log {log_file} ({exc.strerror or type(exc).__name__}).",
+            "Check that the state directory is accessible.",
+        ) from None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            raise UpError(
+                f"refusing to open the gateway log {log_file}: it is a symlink.",
+                f"Remove {log_file} or choose another state directory, then re-run.",
+            )
+        if not stat.S_ISREG(info.st_mode):
+            raise UpError(
+                f"refusing to open the gateway log {log_file}: it is not a regular file.",
+                f"Remove {log_file} or choose another state directory, then re-run.",
+            )
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(log_file, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UpError(
+                f"refusing to open the gateway log {log_file}: it is a symlink.",
+                f"Remove {log_file} or choose another state directory, then re-run.",
+            ) from None
+        raise UpError(
+            f"cannot open the gateway log {log_file} ({exc.strerror or type(exc).__name__}).",
+            "Check that the state directory is writable.",
+        ) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise UpError(
+                f"refusing to open the gateway log {log_file}: it is not a regular file.",
+                f"Remove {log_file} or choose another state directory, then re-run.",
+            )
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "ab")
+
+
 def start_gateway(
     *,
     cwd: Path,
@@ -1015,9 +1136,9 @@ def start_gateway(
             f"If PID {existing} is a stale gateway, stop it; if the PID file is "
             f"wrong, remove {pid_file}. Then re-run.",
         )
-    log_file.parent.mkdir(parents=True, exist_ok=True)
+    _prepare_log_dir(log_file.parent)
     try:
-        with log_file.open("ab") as handle:
+        with _open_gateway_log(log_file) as handle:
             process = subprocess.Popen(
                 [sys.executable, "-m", "freeproxy"],
                 cwd=str(cwd),
@@ -1066,50 +1187,9 @@ def _stop_spawned(process: subprocess.Popen[bytes], pid_file: Path | None) -> No
             pid_file.unlink(missing_ok=True)
 
 
-def _windows_listener_active(host: str, port: int, family: int) -> bool | None:
-    """Check for a live Windows listener after an exclusive-bind collision.
-
-    Windows may keep a recently closed socket unavailable during TIME_WAIT.
-    A connect probe distinguishes that state from an actively listening socket.
-    """
-    probe_host = host or ("::1" if family == socket.AF_INET6 else "127.0.0.1")
-    try:
-        with socket.socket(family, socket.SOCK_STREAM) as probe:
-            probe.settimeout(0.25)
-            result = probe.connect_ex((probe_host, port))
-            if result == 0:
-                return True
-            if result == 10061:  # WSAECONNREFUSED: no active listener
-                return False
-            return None
-    except (OSError, OverflowError, ValueError, UnicodeError):
-        return None
-
-
 def _port_is_free(host: str, port: int) -> bool:
     """Return True when *host*:*port* can be bound locally."""
-    raw_host = host.strip().strip("[]")
-    family = socket.AF_INET6 if ":" in raw_host else socket.AF_INET
-    if raw_host in _WILDCARD_HOSTS:
-        raw_host = ""
-    try:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                # On Windows SO_REUSEADDR lets a second bind steal a port that
-                # is already listening; SO_EXCLUSIVEADDRUSE is the real probe.
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            else:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((raw_host, port))
-    except OSError as exc:
-        if os.name == "nt" and (getattr(exc, "winerror", None) == 10048 or exc.errno == 10048):
-            # Only a definitive connection-refused result proves a TIME_WAIT
-            # collision without a listening service. Unknown results fail closed.
-            return _windows_listener_active(raw_host, port, family) is False
-        return False
-    except (OverflowError, ValueError, UnicodeError):
-        return False
-    return True
+    return port_is_free(host, port)
 
 
 def _check_port(host: str) -> bool:

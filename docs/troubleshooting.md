@@ -1,7 +1,6 @@
 # Troubleshooting
 
-Диагностика разбита по темам: начните с `freeproxy-doctor`, а подробности
-по каждой команде и коду ошибки ищите на подстраницах.
+Сбои: запуск, токены, HTTP, GigaChat, OpenCode, Docker, Windows. Начните с `uv run freeproxy-doctor`.
 
 ## Сначала диагностика
 
@@ -9,60 +8,161 @@
 uv run freeproxy-doctor
 ```
 
-Read-only проверка покажет, что именно сломано (`.env`, ключи, auth store,
-CA bundle, провайдеры, шлюз), и подскажет команду для исправления. Для
-машиночитаемого вывода добавьте `--json`, для проверки без сети —
-`--no-network`. Exit code `1` означает хотя бы одну ERROR.
-
-Что именно запущено (шлюз, провайдеры, readiness, лимиты, auth store),
-показывает `uv run freeproxy-status`; добавьте `--json` для скриптов,
-`--no-network` для вывода без обращения к шлюзу и `--strict`, чтобы получить
-exit code `1` при невалидных Settings или недоступном/неготовом шлюзе. Если
-`.env` или
-`config/providers.json` не читаются (права доступа, не-UTF-8), статус
-покажет ERROR в секциях `settings` / `config` и продолжит остальные
-проверки. `--base-url` принимает только `http(s)://host[:port]` без
-credentials и пути.
-
-Ответы шлюза на ошибки содержат необязательное поле `error.hint` с готовой
-подсказкой (какой ключ отправить, где смотреть модели, когда повторить,
-какие команды auth/doctor запустить). Если шлюз запускал `freeproxy-up`,
-его PID и лог лежат в `~/.local/state/freeproxy`; `uv run freeproxy-logs`
-показывает хвост, `uv run freeproxy-down` останавливает процесс.
+`--json`: JSON, `--no-network`: без сети, exit `1`: есть ERROR. `uv run freeproxy-status`: статус (`--json`, `--no-network`, `--strict`,
+`--base-url`), ошибки с `error.hint`. PID/лог `freeproxy-up`: `~/.local/state/freeproxy` (`uv run freeproxy-logs`, `uv run freeproxy-down`).
 
 ## Команды диагностики
 
-Полный разбор `freeproxy-init --check`, `freeproxy-doctor`, `freeproxy-status`,
-`freeproxy-check`, CA bundle и остановки шлюза:
-[troubleshooting/diagnostics.md](troubleshooting/diagnostics.md).
+Секреты не выводятся.
+
+### `freeproxy-init --check`
+
+Read-only проверка окружения; с валидным ключом: `health`/`readyz`/`models`, без чата/временных файлов. Windows:
+`--check`/`--dry-run` без файлов; запись: WARN «не проверены» (ACL без пробы), не ложный OK; полный `freeproxy-init` пишет/удаляет временный файл.
+
+```bash
+uv run freeproxy-init --check
+uv run freeproxy-init --check --chat  # + чат
+```
+
+Публичная заглушка (`replace-with-...`, `sk-your-...`) = отсутствующий ключ: `--check`: exit `1`; первичные `freeproxy-init`/`freeproxy-up`
+заменяют с бэкапом до старта; recovery `freeproxy-init` только показывает issue (`.env` правит `freeproxy-up --force-env`); doctor:
+блокирующая ошибка даже при `FP_ALLOW_ANONYMOUS=true`. См.:
+[`FP_API_KEYS contains a public placeholder`](troubleshooting/http-errors.md#fp_api_keys-contains-a-public-placeholder),
+[api.md](api.md#авторизация).
+
+### `freeproxy-doctor`: что проверяет
+
+```bash
+uv run freeproxy-doctor          # проверки
+uv run freeproxy-doctor --json
+uv run freeproxy-doctor --no-network
+```
+
+Проверяет `.env`/`Settings`, длины ключей, auth store, GigaChat CA bundle, Playwright/Chromium, `config/providers.json`, egress
+(`FP_PROXY_MODE`/`FP_PROXY_URLS`: URL, private/loopback без `FP_PROXY_ALLOW_PRIVATE`, opt-in, giga + `GIGA_VERIFY_SSL=false`), шлюз
+(`/health`, `/readyz`, `/v1/models`). Exit: `0` без ERROR, `1` есть ERROR. `FP_HOST`: хост/IP без схемы/порта; IPv6: `::1` или `[::1]`.
+
+### `freeproxy-status`
+
+Адрес, `/health`, `/readyz`; провайдеры, breaker/RPM из `/admin/providers` (или модели из `/v1/models`), конфиг, алиасы, egress,
+auth store, лимиты. `Egress proxy`: `mode`, число URL, провайдеры с `egress_proxy=true`, политика, region-map; credentials URL не печатаются,
+`safe_url` (`scheme://host:port`) возможен в region-секции.
+
+```bash
+uv run freeproxy-status
+uv run freeproxy-status --json
+uv run freeproxy-status --no-network
+uv run freeproxy-status --strict   # exit 1 при settings error/down
+```
+
+`--strict`: `1` при `Settings` ошибке, отсутствии провайдеров, шлюзе down/not ready или неизвестном состоянии; `--strict --no-network` всегда `1`;
+без `--strict` exit `0`. Вывод: длины токенов, SET/MISSING, пути, HTTP-статусы. `--base-url http://host:port` меняет адрес;
+credentials, path, query, fragment отклоняются. Ошибки чтения `.env`/`config/providers.json` (права, не-UTF-8): ERROR-секции
+`settings`/`config`; проверки продолжаются.
+
+### `freeproxy-check`
+
+`freeproxy-status`: состояние; `freeproxy-check`: путь клиента `/health` → `/readyz` → `/v1/models` →
+`POST /v1/chat/completions` (alias `auto`). Строки `OK`/`FAIL`/`SKIP` с подсказкой.
+
+```bash
+uv run freeproxy-check              # + короткий чат
+uv run freeproxy-check --no-chat    # без провайдера
+uv run freeproxy-check --json
+uv run freeproxy-check --model auto --timeout 10
+```
+
+`--timeout`: конечное > 0; `nan`, `inf`, `1e400`: exit `2` до probe-запросов. Ключ: `FP_API_KEYS` из `.env`, `--api-key` или
+`--api-key-env` (по умолчанию `FREEPROXY_API_KEY`); адрес: `FP_HOST`/`FP_PORT` или `--base-url`. Exit: `0` всё прошло, `1` есть `FAIL`.
+Без авторизации `/readyz`: `503` и подсказка `freeproxy-auth login ...`; отчёт содержит `message`/`hint` (например, `glm=503, qwen=401`).
+
+### CA bundle для GigaChat
+
+GigaChat: TLS с цепочкой Russian Trusted Root/Sub CA вне trust store Python. Путь: `--path`/`--dir` →
+`GIGA_CA_BUNDLE` из `.env` (относительно текущего каталога) → окружение → `secrets/certs` (`giga-ca-bundle.pem`). У `freeproxy-ca` `.env`
+важнее процесса; у `freeproxy-up`, `freeproxy-status`, doctor: процесс важнее `.env`.
+
+```bash
+uv run freeproxy-ca install                 # secrets/certs или GIGA_CA_BUNDLE
+uv run freeproxy-ca install --dir secrets/certs --force
+uv run freeproxy-ca check
+uv run freeproxy-ca check --json
+uv run freeproxy-ca remove --dry-run
+uv run freeproxy-ca remove --yes
+uv run freeproxy-ca remove --all --yes      # + root/sub в каталоге
+```
+
+`install`: скачивает оба сертификата, валидирует `ssl`, атомарно пишет `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem`,
+`giga-ca-bundle.pem` (`600`), печатает `GIGA_CA_BUNDLE=<путь>`. Без `--force` не перезаписывает; с ним рядом `.bak-YYYYmmdd-HHMMSS`.
+Симлинк (висячий/рабочий) = существующий: без `--force` отказ; с `--force` ссылка остаётся `.bak-*` (цель не читается/пишется), на месте
+файл `600`; занятое `.bak-*`: `-1`, `-2`, ...
+
+`check`: `0` для загружаемого bundle, `1` иначе; `--json`: `{ok, path, size}` или `{"ok": false, "error": ...}`. При ошибке сертификата
+`gu-st.ru` загрузка один раз повторяется без проверки с предупреждением; остальные запросы и шлюз проверку не отключают.
+
+`remove`: без `--yes` спрашивает `y/N`; каталоги, `.env`, token store, auth-файлы не удаляются, отсутствующие: `not found`, exit `0`; `--all`
+удаляет три известных CA-файла, не каталог; `--json` требует `--yes` или `--dry-run`, иначе exit `2`; успешный JSON: `ok: true`; `--dry-run`
+JSON: `would_remove`, `removed` пуст, файлы не трогаются. Exit: `0` успех, `1` ошибка, `2` неверные аргументы.
+
+### Остановка и логи
+
+```bash
+uv run freeproxy-down
+uv run freeproxy-down --dry-run
+uv run freeproxy-logs              # 100 строк
+uv run freeproxy-logs -n 200
+uv run freeproxy-logs --follow
+```
+
+`freeproxy-down` читает PID-файл из каталога состояния:
+
+|Платформа|Каталог состояния|
+|---|---|
+|Linux|`$XDG_STATE_HOME/freeproxy` или `~/.local/state/freeproxy`|
+|Windows|`%LOCALAPPDATA%\FreeProxyAPI\state`|
+|Portable|`$FP_HOME/state`|
+
+Останавливает только freeproxy (`/proc/<pid>/cmdline` или `Win32_Process`): SIGTERM, при необходимости SIGKILL; Windows: `taskkill` →
+`taskkill /F`. Чужие процессы не трогаются. `--force` без PID-файла: `/health` (payload FreeProxyAPI), поиск PID через `/proc/net/tcp` и fd
+(Linux) или `netstat -ano` (Windows), повторная проверка cmdline; чужой сервис не завершается. `freeproxy-logs`: `gateway.log` оттуда же;
+`--path` другой файл.
+
+`freeproxy-up` на POSIX создаёт/приводит каталог состояния к `0700`, `gateway.log` к `0600`; symlink, не-каталог и не-обычный файл
+отклоняются с подсказкой ([installation.md](installation.md)). Windows mode bits не применяет: права задаёт ACL portable-лаунчера.
+
+|Команда|Код|Значение|
+|---|---:|---|
+|`freeproxy-down`|`0`|остановлено; или шлюз не запущен / stale PID-файл удалён|
+||`1`|сигнал отклонён, процесс не завершился или нужен ручной stop|
+||`2`|неверные аргументы (argparse)|
+|`freeproxy-logs`|`0`|хвост показан; `--follow` завершён по Ctrl+C|
+||`1`|файла нет или его нельзя прочитать|
+||`2`|неверные аргументы (argparse)|
+
+`--follow` (`tail -f`): переименование/создание файла: переоткрытие с начала; обрезание (`copytruncate`, `> gateway.log`): чтение с 0;
+неполная строка: после `\n`. Linux: `/proc`, Windows: `netstat -ano` и Win32 API. `freeproxy-down --json`:
+`{running, pid, action, stopped}`, при ошибке: `{"ok": false, "error": ...}`.
 
 ## Прокси из окружения игнорируется
 
-Внутренние HTTP-клиенты провайдеров, auth/captcha и браузеры запускаются с
-`trust_env=False` / `--no-proxy-server` и **намеренно не используют**
-`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` из окружения. Так токены и cookies не
-уходят в чужой прокси. Если egress-прокси действительно нужен, включайте его
-явно через `FP_PROXY_*`: см. [egress-proxy.md](egress-proxy.md).
+Внутренние клиенты, auth/captcha, браузеры: `trust_env=False` / `--no-proxy-server`; **намеренно игнорируют**
+`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, чтобы токены и cookies не ушли в чужой прокси; egress явно через `FP_PROXY_*` ([egress-proxy.md](egress-proxy.md)).
 
 ## Egress-прокси
 
-Разбор `proxy_unavailable`, allowlist, регионов, SOCKS5, `407` и WAF после смены
-IP — в [troubleshooting/egress.md](troubleshooting/egress.md); чек-лист перед
-production — в [egress-proxy.md](egress-proxy.md#статус-и-обязательная-ручная-проверка).
+`proxy_unavailable`, allowlist, регионы, SOCKS5, `407`, WAF после смены IP: [troubleshooting/egress.md](troubleshooting/egress.md).
+Production-чек-лист: [egress-proxy.md](egress-proxy.md#статус-и-обязательная-ручная-проверка).
 
 ## Дальше три проверки
 
 ```bash
-curl http://127.0.0.1:8080/health
-curl http://127.0.0.1:8080/readyz
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/readyz
 uv run python scripts/check_upstreams.py
 ```
 
-- `/health` — жив ли шлюз.
-- `/readyz` — проверяет token store нативных провайдеров.
-- `check_upstreams.py` — показывает статус каждого провайдера без ключей.
-
-Дальше:
+`/health`: жив; `/readyz`: token store; `check_upstreams.py`: провайдеры без ключей. Живой шлюз:
 
 ```bash
 curl -H "Authorization: Bearer <key>" http://127.0.0.1:8080/v1/models
@@ -73,115 +173,67 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/status
 
 ### `Configuration error: FP_API_KEYS is empty ...`
 
-Это **клиентский** ключ, который OpenCode/curl отправляет в `Authorization`, а не
-токен провайдера. Без него сервис не стартует при
-`FP_ALLOW_ANONYMOUS=false`. Для локальной проверки можно либо задать
-`FP_API_KEYS=<длинный-ключ>`, либо поставить `FP_ALLOW_ANONYMOUS=true`.
-Наличие одного или нескольких провайдерских токенов на это не влияет: сервис
-работает и с одним провайдером, `/readyz` станет `200`, если хотя бы один
-провайдер здоров.
+**Клиентский** ключ (`Authorization`), не токен провайдера. Задайте `FP_API_KEYS=<длинный-ключ>` или `FP_ALLOW_ANONYMOUS=true`; с одним
+здоровым провайдером `/readyz`: `200`.
 
 ### `Missing environment variables referenced by providers config`
 
-В `providers.json` есть `${VAR}` без default, а переменная не задана. Добавьте
-её в `.env` (например `SOME_UPSTREAM_KEY=`) или используйте
-`${VAR:-default}`.
+В `providers.json` `${VAR}` без default не задана. Добавьте в `.env` (например, `SOME_UPSTREAM_KEY=`) или `${VAR:-default}`.
 
 ### `Providers config not found`
 
-`FP_PROVIDERS_FILE` указывает не туда. Из корня проекта:
-
-```bash
-FP_PROVIDERS_FILE=config/providers.json uv run freeproxy
-```
+`FP_PROVIDERS_FILE` указывает не туда; из корня: `FP_PROVIDERS_FILE=config/providers.json uv run freeproxy`.
 
 ### `Invalid JSON in ...`
 
-В `config/providers.json` синтаксическая ошибка. Проверьте запятые/кавычки;
-сообщение содержит строку и колонку.
+Синтаксическая ошибка в `config/providers.json` (строка/колонка в сообщении).
 
 ### Порт занят
 
-```powershell
-Get-NetTCPConnection -LocalPort 8080
-```
-
-Или задайте `FP_PORT=8081` и обновите `settings.baseURL` в OpenCode.
+`Get-NetTCPConnection -LocalPort 8080`; либо `FP_PORT=8081` и `settings.baseURL` в OpenCode.
 
 ### `FP_PORT must be an integer between 1 and 65535`
 
-`FP_PORT` содержит `0`, значение больше `65535`, не число или неканонические
-цифры вроде `+1`/`1_000`. Пустое значение (`FP_PORT=`) ошибкой не является:
-launcher и Settings используют `8080`. `freeproxy-up` и `freeproxy-init` теперь
-fail-closed: ошибка появляется до записи `.env`, бэкапа и запуска, включая
-`--force-env`. Эффективный порт: `--port` или порт из `--base-url` (флаги
-взаимоисключающие), иначе `FP_PORT` из process environment, иначе из `.env`,
-иначе `8080`; `--force-env` записывает валидный эффективный порт. Исправьте
-`.env`/окружение или передайте `--port <1..65535>`.
-`freeproxy-status`, `freeproxy-check` (display/probe) и `freeproxy-down`
-(best-effort stop) могут показать/использовать default `8080`, но шлюз с таким
-`.env` не стартует.
+`FP_PORT`: `0`, больше `65535`, не число или неканонические цифры (`+1`, `1_000`); пустой `FP_PORT=` не ошибка (`8080`).
+`freeproxy-up`/`freeproxy-init` fail-closed до записи `.env`/запуска, включая `--force-env`. Эффективный порт: `--port` или порт
+`--base-url` (взаимоисключающие) → `FP_PORT` процесса → `.env` → `8080`; `--force-env` пишет валидный эффективный порт; status/check/down
+могут показать `8080`, но шлюз не стартует.
 
 ## Токены провайдеров
-
-Сначала:
 
 ```bash
 uv run freeproxy-auth status
 ```
 
-Если провайдер `not configured`/`EXPIRED`, повторите
-`uv run freeproxy-auth login <provider>`; перезапуск `freeproxy` обычно не нужен,
-потому что нативные провайдеры читают store при каждом запросе. Полная
-инструкция — [auth.md](auth.md).
-
-Arena использует cookies, а не token: `SKIP arena: disabled` в checker означает,
-что провайдер выключен в `config/providers.json`, а
-``FAIL arena: native (Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`)``
-— cookies не найдены или неполные, нужен повторный
-`uv run freeproxy-auth login arena`.
-
-GigaChat не использует token store и браузерный вход: задайте `GIGA_AUTH_KEY`
-или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET` в окружении и перезапустите
-шлюз. Пошаговая настройка — [gigachat.md](gigachat.md).
+При `not configured`/`EXPIRED`: `uv run freeproxy-auth login <provider>`; перезапуск обычно не нужен (store читается всегда).
+Инструкция: [auth.md](auth.md). Arena: `SKIP arena: disabled` выключена в `config/providers.json`;
+``FAIL arena: native (Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`)`` повторите login. GigaChat не в token
+store: `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, затем перезапуск: [gigachat.md](gigachat.md).
 
 ## HTTP-ошибки
 
-`401`/`403`, `404`, `429` и `502`/`503`: `verification_required`,
-`provider_unavailable`, `provider_busy`, `upstream_error`, ошибки upstream и
-Arena: [troubleshooting/http-errors.md](troubleshooting/http-errors.md).
+`401`/`403`, `404`, `429`, `502`/`503`, `verification_required`, `provider_unavailable`, `provider_busy`, `upstream_error`, upstream и Arena:
+[troubleshooting/http-errors.md](troubleshooting/http-errors.md).
 
 ## Sticky chat
 
-`429 chat_busy`, «диалог не продолжается», shared API key/trust domain и
-`502 stream_incomplete`:
-[troubleshooting/sticky-chat.md](troubleshooting/sticky-chat.md).
+`429 chat_busy`, «диалог не продолжается», shared API key/trust domain и `502 stream_incomplete`: [providers/sticky-chat.md](providers/sticky-chat.md).
 
 ## GigaChat
 
-Ошибки TLS/CA, `401` после обновления токена, `429`, `provider_not_configured`
-и `2xx` с телом ошибки: [troubleshooting/gigachat.md](troubleshooting/gigachat.md).
-Настройка доступа: [gigachat.md](gigachat.md).
+TLS/CA, `401` после обновления токена, `429`, `provider_not_configured`, `2xx` с телом ошибки: [gigachat.md](gigachat.md#8-ошибки); настройка:
+[gigachat.md](gigachat.md).
 
 ## OpenCode
 
-TUI в `freeproxy-up`, провайдер не появился, `Model unavailable`, tools,
-`finish_reason`, долгий ответ и пустой ответ:
-[troubleshooting/opencode.md](troubleshooting/opencode.md).
+TUI в `freeproxy-up`, провайдер не появился, `Model unavailable`, tools, `finish_reason`, долгий/пустой ответ: [opencode.md](opencode.md#11-частые-ошибки).
 
 ## Docker
 
-- Все провайдеры нативные; `127.0.0.1:3001/3264/9655` больше не нужны.
-- `config/providers.docker.json` использует синтетические хосты
-  `glm.native`, `qwen.native`, `deepseek.native`.
-- Arena в Docker-конфиге выключена (`"enabled": false`). Не включайте её в
-  контейнере по умолчанию: без видимого Chrome Cloudflare/reCAPTCHA, скорее
-  всего, заблокирует запросы; local opt-in рассчитан на видимый браузер.
-- Образ содержит Chromium для Qwen; `secrets/` монтируется writable для
-  token store; `.env` читается compose, а не образом.
-- Native GLM не решает captcha и по умолчанию отвечает fail-closed:
-  используйте DeepSeek/Qwen или другого провайдера.
-- Проверка:
+- GLM/Qwen/DeepSeek/GigaChat/Arena нативные; YandexGPT и демо Pollinations — обычный HTTP; `127.0.0.1:3001/3264/9655` не нужны.
+  `config/providers.docker.json`: хосты `glm.native`, `qwen.native`, `deepseek.native`. Arena выключена (`"enabled": false`): без видимого Chrome
+  Cloudflare/reCAPTCHA блокирует запросы.
+- Образ: Chromium для Qwen; `secrets/` writable для token store; `.env` читает compose. Native GLM не решает captcha и fail-closed: DeepSeek/Qwen.
 
 ```bash
 docker compose ps
@@ -191,29 +243,14 @@ docker compose exec gateway python -c "import urllib.request; print(urllib.reque
 
 ## Windows
 
-- Используйте `curl.exe`, если PowerShell-алиас `curl` ведёт себя странно.
-- Для JSON в PowerShell удобнее `Invoke-RestMethod` или файл с телом.
-- Если `uv` не находится, перезапустите терминал после установки.
-- Порт занят другим процессом — `Get-NetTCPConnection -LocalPort 8080`.
+- `curl.exe`, если PowerShell-алиас `curl` ведёт себя странно.
+- JSON: `Invoke-RestMethod` или файл с телом.
+- `uv` не найден: перезапустите терминал; порт занят: `Get-NetTCPConnection -LocalPort 8080`.
 
 ## Логи
 
-По умолчанию JSON в stdout. Каждая запись содержит `request_id`; он же в
-заголовке `X-Request-ID`. Ищите по нему:
-
-```bash
-# Linux/macOS
-uv run freeproxy 2>&1 | grep <request-id>
-```
-
-Промпты и ключи не логируются. Если нужен текстовый формат:
-
-```dotenv
-FP_LOG_FORMAT=text
-FP_LOG_LEVEL=DEBUG
-```
-
-`DEBUG` включает access-логи `/health` и `/readyz`, но не тела запросов.
+JSON в stdout; запись с `request_id` (`X-Request-ID`); поиск: `uv run freeproxy 2>&1 | grep <request-id>` (Linux/macOS). Промпты и ключи не
+логируются. `FP_LOG_FORMAT=text`, `FP_LOG_LEVEL=DEBUG` (access-логи `/health` и `/readyz`, без тел).
 
 ## Сброс состояния
 
@@ -224,8 +261,5 @@ curl -X POST http://127.0.0.1:8080/admin/limits/reset \
   -H "X-Admin-Key: <admin-key>"
 ```
 
-Если `FP_ADMIN_API_KEY` не задан, `/admin/*` закрыт полностью; при
-`FP_LOCAL_UI=1` локальный POST дополнительно требует
-`X-FreeProxy-Admin: true` (защита от CSRF). Лучше просто задать admin key.
-
-Перезапуск шлюза сбрасывает все in-memory лимиты и breaker'ы.
+Без `FP_ADMIN_API_KEY` админка закрыта. При `FP_LOCAL_UI=1` локальный POST требует ещё `X-FreeProxy-Admin: true` (CSRF); лучше admin key.
+Перезапуск сбрасывает in-memory лимиты и breaker'ы.

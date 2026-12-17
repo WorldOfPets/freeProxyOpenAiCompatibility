@@ -51,6 +51,7 @@ from .egress import (
     parse_proxy_regions,
     parse_proxy_urls,
 )
+from .ports import port_is_free
 
 Level = Literal["ok", "warn", "error"]
 
@@ -1002,7 +1003,7 @@ def _gigachat_findings(
 def _ca_hint() -> str:
     return (
         "Export the Sber root CA to a PEM bundle and set GIGA_CA_BUNDLE to it "
-        "(for example via `freeproxy ca install` where supported). "
+        "(for example via `uv run freeproxy-ca install`). "
         "Do not disable TLS verification for production traffic."
     )
 
@@ -1806,15 +1807,7 @@ def _gateway_base(host: str, port: int) -> str:
 
 
 def _port_is_free(host: str, port: int) -> bool:
-    raw_host = host.strip("[]")
-    family = socket.AF_INET6 if ":" in raw_host else socket.AF_INET
-    try:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((raw_host, port))
-    except (OSError, OverflowError, ValueError, UnicodeError):
-        return False
-    return True
+    return port_is_free(host, port)
 
 
 def _new_client() -> httpx.Client:

@@ -623,6 +623,11 @@ def test_remove_dry_run_changes_nothing(
     payload = json.loads(captured.out)
     assert payload["dry_run"] is True
     assert payload["removed"] == []
+    assert payload["would_remove"] == [
+        str(paths[BUNDLE_NAME]),
+        str(paths[ROOT_NAME]),
+        str(paths[SUB_NAME]),
+    ]
     assert payload["root"] == str(paths[ROOT_NAME])
     assert payload["sub"] == str(paths[SUB_NAME])
 
@@ -793,6 +798,7 @@ def test_remove_json_dry_run_is_accepted(
     payload = json.loads(captured.out)
     assert payload["ok"] is True
     assert payload["dry_run"] is True
+    assert payload["would_remove"] == [str(paths[BUNDLE_NAME])]
     assert paths[BUNDLE_NAME].is_file()
 
 

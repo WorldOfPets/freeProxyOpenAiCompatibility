@@ -45,8 +45,13 @@ def pid_path(base: Path | None = None) -> Path:
     return (base if base is not None else state_dir()) / PID_FILENAME
 
 
+# Largest PID accepted from untrusted PID files: 2**31-1 fits POSIX pid_t and
+# Windows DWORD callers without overflowing os.kill or wrapping OpenProcess.
+MAX_PID = 2**31 - 1
+
+
 def read_pid(path: Path) -> int | None:
-    """Read a positive PID from *path*; ``None`` when missing or invalid."""
+    """Read a positive PID no greater than ``MAX_PID``; ``None`` when missing or invalid."""
     try:
         text = path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
@@ -55,7 +60,7 @@ def read_pid(path: Path) -> int | None:
         pid = int(text)
     except ValueError:
         return None
-    return pid if pid > 0 else None
+    return pid if 0 < pid <= MAX_PID else None
 
 
 def _pid_alive_windows(pid: int) -> bool:
@@ -68,7 +73,13 @@ def _pid_alive_windows(pid: int) -> bool:
     import ctypes
     from ctypes import wintypes
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Linux typeshed stubs omit Windows-only ctypes attributes; look them up dynamically.
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_last_error = ctypes.get_last_error
+    else:
+        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+        get_last_error = getattr(ctypes, "get_last_error")  # noqa: B009
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
@@ -79,7 +90,7 @@ def _pid_alive_windows(pid: int) -> bool:
     handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         # Access denied means the process exists but belongs to another user.
-        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+        return get_last_error() == _ERROR_ACCESS_DENIED
     try:
         code = wintypes.DWORD()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -91,7 +102,7 @@ def _pid_alive_windows(pid: int) -> bool:
 
 def pid_alive(pid: int) -> bool:
     """Best-effort liveness probe that never signals the process."""
-    if pid <= 0:
+    if pid <= 0 or pid > MAX_PID:
         return False
     if sys.platform == "win32":
         return _pid_alive_windows(pid)
@@ -101,7 +112,7 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
     return True
 

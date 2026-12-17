@@ -1,234 +1,126 @@
 # API
 
-Base URL: `http://127.0.0.1:8080`
+OpenAI-совместимый API: `/v1/chat/completions`, stateless `/v1/responses` (JSON/SSE), `/v1/models`, `/health`, `/readyz`, `/admin/*`. Base URL: `http://127.0.0.1:8080`.
 
-Все `/v1/*` и `/admin/*` требуют авторизации. `/health` и `/readyz` — публичные.
-Swagger UI: `/docs`, OpenAPI JSON: `/openapi.json`. Локальный HTML-интерфейс:
-`/ui` (admin key или loopback, вне OpenAPI; см. [ui.md](ui.md)).
+Авторизация: `/v1/*`, `/admin/*`; публичные — `/health`, `/readyz`. Swagger — `/docs`, OpenAPI — `/openapi.json`, UI — `/ui` (admin key/loopback, вне OpenAPI; [ui.md](ui.md)).
 
 ## Авторизация
 
-Клиент передаёт один из ключей `FP_API_KEYS` (каждый ключ — минимум 16
-символов). Публичные placeholder-значения запрещены: ключ не должен
-начинаться (без учёта регистра) с `replace-with`, `replace_with`, `replaceme`,
-`changeme`, `change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-` или
-`sk-placeholder-`. Проверка префиксная: например, `sk-your-...` отклоняется, а
-`sk-live-...` проходит. `FP_ADMIN_API_KEY`, если задан, подчиняется тем же
-правилам. `Settings` и шлюз проверяют это при загрузке: при найденной заглушке
-старт завершается ошибкой `FP_API_KEYS contains a public placeholder` без
-вывода значения ключа. `freeproxy-up --force-env` пересоздаёт `.env` с backup,
-но не исправляет placeholder в process environment; для явного анонимного
-loopback оставьте `FP_API_KEYS` пустым и задайте `FP_ALLOW_ANONYMOUS=true`:
+Ключ `FP_API_KEYS` (≥16 символов): `Authorization: Bearer <key>` или `X-API-Key: <key>`.
+Запрещены placeholder-префиксы (регистронезависимо): `replace-with`, `replace_with`, `replaceme`, `changeme`,
+`change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-`, `sk-placeholder-`; префиксно (`sk-your-...` отклоняется,
+`sk-live-...` проходит); `FP_ADMIN_API_KEY` — то же.
+Заглушка → `Settings`/шлюз падает с `FP_API_KEYS contains a public placeholder` без вывода значения.
+`freeproxy-up --force-env` пересоздаёт `.env` с backup, не чиня placeholder в process environment.
 
-```http
-Authorization: Bearer <key>
-```
-
-или
-
-```http
-X-API-Key: <key>
-```
-
-Если `FP_API_KEYS` пуст и `FP_ALLOW_ANONYMOUS=true`, ключ не проверяется, но
-шлюз запустится только на loopback (`localhost`, `127.0.0.1` или `::1`).
-Для доступа из сети задайте `FP_API_KEYS`. Если ключи заданы, неверный или
-отсутствующий ключ даёт `401`:
+Пустой `FP_API_KEYS` + `FP_ALLOW_ANONYMOUS=true`: без проверки ключа, только loopback (`localhost`, `127.0.0.1`, `::1`);
+сеть — `FP_API_KEYS`. Неверный/нет ключа → `401`:
 
 ```json
-{
-  "error": {
-    "message": "Invalid or missing API key",
-    "type": "authentication_error",
-    "code": "invalid_api_key",
-    "param": null
-  }
-}
+{"error":{"message":"Invalid or missing API key","type":"authentication_error","code":"invalid_api_key","param":null}}
 ```
 
-Админка (`/admin/*`) дополнительно требует `X-Admin-Key` (или Bearer) при
-заданном `FP_ADMIN_API_KEY`. Без admin-ключа она отвечает `403`, пока не
-включён `FP_LOCAL_UI=1`; в этом режиме она доступна только с loopback.
-Запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
-сам пришёл с loopback. В keyless loopback-режиме safe-запросы
-(`GET`/`HEAD`/`OPTIONS`) с чужим `Origin` или `Origin: null` получают `403`;
-`Origin` должен совпадать с `scheme://Host[:port]` запроса (схема берётся из
-самого запроса, `X-Forwarded-Proto` игнорируется). Один и тот же хост reverse
-proxy не определяется, поэтому за любым прокси или на общем хосте всегда
-задавайте `FP_ADMIN_API_KEY`. CORS (`FP_CORS_ORIGINS`) действует только на
-клиентский API: `/admin`, `/admin/*`, `/ui` и `/ui/*` CORS-заголовки не
-получают, включая preflight `OPTIONS` и ранние `413`/`408`.
+Админка: `/admin/*` при `FP_ADMIN_API_KEY` — `X-Admin-Key`/Bearer; без ключа `403`, пока не `FP_LOCAL_UI=1` (тогда
+loopback); без `FP_ADMIN_API_KEY` POST при `FP_LOCAL_UI=1` требует `X-FreeProxy-Admin: true`. `Forwarded`/`X-Forwarded-For`
+→ блок даже от reverse proxy с loopback; reverse proxy/общий хост — всегда `FP_ADMIN_API_KEY`. Keyless loopback:
+`GET`/`HEAD`/`OPTIONS` только loopback и loopback `Host`; чужой `Origin`/`Origin: null` → `403`; `Origin` =
+`scheme://Host[:port]` запроса (`X-Forwarded-Proto` игнорируется). CORS (`FP_CORS_ORIGINS`) — только клиентский API:
+`/admin`, `/admin/*`, `/ui`, `/ui/*` без CORS-заголовков, включая preflight `OPTIONS` и ранние `413`/`408`.
 
 ## `POST /v1/chat/completions`
 
-OpenAI-совместимый chat completions. Поддерживаются JSON и SSE (`stream: true`).
-
-Минимальный запрос:
+JSON/SSE (`stream: true`). Минимальный запрос:
 
 ```json
-{
-  "model": "auto",
-  "messages": [
-    {"role": "user", "content": "Привет!"}
-  ]
-}
+{"model":"auto","messages":[{"role":"user","content":"Привет!"}]}
 ```
-
-Поля:
 
 | Поле | Тип | Описание |
 |---|---|---|
-| `model` | string | alias (`auto`, `coding`, ...) или `provider/model`; по умолчанию `auto` |
-| `messages` | array | обязательно, непустой массив OpenAI-сообщений |
+| `model` | string | alias (`auto`, `coding`, ...) или `provider/model`; default `auto` |
+| `messages` | array | обязателен: непустой массив OpenAI-сообщений |
 | `stream` | bool | `true` → `text/event-stream` |
-| `max_tokens` / `max_completion_tokens` | int | не больше `FP_MAX_OUTPUT_TOKENS`; если не указано, подставляется `FP_DEFAULT_MAX_TOKENS` |
-| `tools`, `tool_choice` | array/object | принимаются; нативные провайдеры используют prompt-shim, **кроме Arena** — с непустым `tools` она не выбирается (`tools: []` не фильтрует); демо-провайдер сам вычищает tools |
+| `max_tokens` / `max_completion_tokens` | int | ≤ `FP_MAX_OUTPUT_TOKENS`; default `FP_DEFAULT_MAX_TOKENS` |
+| `tools`, `tool_choice` | array/object | принимаются; native — prompt-shim, **кроме Arena** (непустой `tools` исключает; `tools: []` не фильтрует); демо-провайдер вычищает tools |
 | `temperature`, `top_p`, `stop`, ... | любые | пробрасываются без изменения |
 
-Шлюз не ограничивает набор полей: неизвестные поля уходят в upstream. Он
-валидирует только структуру сообщений, `model`, `stream` и лимиты выхода.
+Неизвестные поля — в upstream; валидируются сообщения, `model`, `stream`, лимиты выхода.
 
 ### Non-streaming
 
 ```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer <key>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "coding",
-    "messages": [{"role": "user", "content": "Напиши fizzbuzz на Python"}],
-    "max_tokens": 512
-  }'
+curl http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer <key>" -H "Content-Type: application/json" -d '{"model":"coding","messages":[{"role":"user","content":"Напиши fizzbuzz на Python"}],"max_tokens":512}'
 ```
 
-Успешный ответ — обычный OpenAI JSON. Шлюз не переупаковывает `choices`,
-`tool_calls`, `reasoning_content` и `usage`.
+Ответ — OpenAI JSON; `choices`, `tool_calls`, `reasoning_content`, `usage` не переупаковываются.
 
 ### Streaming
 
 ```bash
-curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer <key>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "auto",
-    "messages": [{"role": "user", "content": "Расскажи про FastAPI"}],
-    "stream": true
-  }'
+curl -N http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer <key>" -H "Content-Type: application/json" -d '{"model":"auto","messages":[{"role":"user","content":"Расскажи про FastAPI"}],"stream":true}'
 ```
 
-Ответ:
-
 ```text
-data: {"id":"...","object":"chat.completion.chunk",...}
-
 data: {"id":"...","object":"chat.completion.chunk",...}
 
 data: [DONE]
 ```
 
-Шлюз передаёт SSE-байты без пересборки. Если upstream вернул ошибку до первого
-байта, клиент получает обычный JSON с ошибкой и соответствующим статусом.
-После начала стрима fallback на другого провайдера не делается.
+SSE-байты без пересборки. Ошибка upstream до первого байта → JSON ошибки со статусом; после старта fallback нет.
 
-Если upstream ответил `200`, но тело не является SSE (HTML-страница логина/WAF,
-обычный текст) или содержит inline error envelope без контента, шлюз возвращает
-`401`/`429`/`502` в зависимости от кода и сообщения, а не пустое успешное
-завершение. Ответ `200` без единого фрейма контента, reasoning и finish также
-считается ошибкой `502 upstream_error`.
+`200` с не-SSE телом (HTML логина/WAF, текст) или inline error envelope без контента → `401`/`429`/`502` по
+коду/сообщению, не пустой успех; `200` без фреймов контента, reasoning/finish → `502 upstream_error`.
 
-Если upstream оборвал уже начатый стрим, шлюз отправляет терминальное событие
-и закрывает поток, чтобы клиент не принял обрезанный ответ за успешный:
+Обрыв стрима → терминальное событие и закрытие:
 
 ```text
 event: error
 data: {"error":{"message":"Upstream stream was interrupted","type":"upstream_error","code":"stream_interrupted","param":null,"provider":"glm"}}
 ```
 
-Терминальные коды стрима: `stream_interrupted` (обрыв чтения),
-`stream_too_large` (лимит `FP_MAX_UPSTREAM_BYTES`), `stream_empty` (200 SSE без
-данных), `stream_incomplete` (clean EOF без `[DONE]`/`finish_reason`) и
-`stream_error` (inline error-кадр). Валидный `finish_reason` без `[DONE]`
-считается нормальным завершением.
+Коды: `stream_interrupted` (обрыв чтения), `stream_too_large` (`FP_MAX_UPSTREAM_BYTES`), `stream_empty` (200 SSE без
+данных), `stream_incomplete` (clean EOF без `[DONE]`/`finish_reason`), `stream_error` (inline error-кадр). Валидный
+`finish_reason` без `[DONE]` — норма.
 
 ### Принудительный провайдер
 
-```http
-X-FreeProxy-Provider: qwen
-```
+`X-FreeProxy-Provider: qwen` сужает alias до провайдера: нет в alias → `404 model_not_found`; namespaced (`glm/...`) с
+другим провайдером → `400`.
 
-Сужает alias до указанного провайдера. Если alias не содержит этого
-провайдера — `404 model_not_found`. Если модель уже namespaced
-(`glm/...`) и заголовок указывает другого провайдера — `400`.
+### Сессия и Sticky chat
 
-### Сессия и sticky chat
+`X-FreeProxy-Session`/`x-agent-session`: явный приоритет, ASCII-очистка `[A-Za-z0-9._:-]`, обрезка до 128, хэш с identity
+клиента (одинаковый заголовок не смешивает); без заголовка `fp-<hash>` — из клиента, модели и первого user-сообщения.
 
-Шлюз принимает `X-FreeProxy-Session` или `x-agent-session`. Явное значение
-приоритетно, очищается до ASCII `[A-Za-z0-9._:-]`, обрезается до 128 символов и
-хэшируется вместе с identity клиента; одинаковый заголовок у двух клиентов не
-смешивает их сессии. Без заголовка шлюз по-прежнему вычисляет стабильный
-`fp-<hash>` из клиента, запрошенной модели и первого user-сообщения.
+`chat_reuse: false` (default): native stateless, новая upstream-сессия на запрос, заголовок не пересылается, история — в `messages`.
 
-По умолчанию native-провайдеры stateless: создают upstream-сессию на каждый
-запрос, заголовок не пересылают upstream, а история идёт в `messages`.
+`"chat_reuse": true` (`deepseek`, `qwen`, `glm`): conversation key, один закреплённый upstream-чат:
 
-При `"chat_reuse": true` у native-провайдера (`deepseek`, `qwen`, `glm`) шлюз
-дополнительно выводит conversation key и закрепляет за ним один upstream-чат:
+- SHA-256(identity клиента + первое user-сообщение) **без** модели/алиаса; смена алиаса сохраняет чат при той же
+  upstream-модели, смена модели — новый чат с полным prompt.
+- первое user-сообщение <8 символов без заголовка → stateless; anonymous (`FP_ALLOW_ANONYMOUS=true`, identity по IP)
+  Sticky chat не используют и `X-FreeProxy-Chat-Key` не получают.
+- клиент возвращает assistant-ответ прошлого хода (salted `reply_hash`); без echo/несовпадение → новый чат с полным prompt.
 
-- явный `X-FreeProxy-Session`/`x-agent-session` приоритетен; иначе ключ —
-  SHA-256 от identity клиента и первого user-сообщения, **без** модели/алиаса.
-  Смена алиаса сохраняет чат, только если новый алиас ведёт к той же
-  upstream-модели; смена модели (`model`, в том числе другой алиас с другой
-  моделью) требует новый чат с полным prompt;
-- первое user-сообщение короче 8 символов без явного заголовка делает запрос
-  stateless (sticky не включается);
-- anonymous-клиенты (`FP_ALLOW_ANONYMOUS=true`, без API key, identity по IP)
-  sticky chat не используют: за NAT/proxy один IP может обслуживать разных
-  людей. Для них `X-FreeProxy-Chat-Key` не отправляется;
-- клиент обязан вернуть assistant-ответ предыдущего хода. Шлюз сверяет
-  salted `reply_hash`; без echo или при несовпадении начинает новый чат с полным
-  prompt. Это проверка целостности диалога, а не секретности: salt хранится в
-  том же файле, а hash не скрывает prompt или ответ. Защита нужна от
-  смешивания диалогов с одинаковым первым сообщением.
+Lease сериализует диалог на target (retry, streaming): занят + следующий target → туда; занят последний → `429 chat_busy`,
+`Retry-After` ≤30 с. Busy не влияет на health/breaker/метрики. `X-FreeProxy-Chat-Key` — только шлюз↔native.
 
-Один диалог сериализуется lease на весь target, включая retry и streaming. Если
-диалог занят и в алиасе есть следующий target, запрос уходит на него; если
-занят последний — клиент получает `429 chat_busy` с `Retry-After` не больше
-30 секунд. Busy не считается ошибкой upstream и не влияет на
-health/breaker/метрики. Внутренний `X-FreeProxy-Chat-Key` живёт только между
-шлюзом и native-приложением и никогда не форвардится upstream или клиенту.
+Sticky chat не изолирует тенантов (один API key — один trust domain); shared-key/multi-agent — уникальный `X-Agent-Session`
+на агента/диалог (fallback по первому сообщению — удобство, не изоляция). `chat_sessions.json` — общий LRU на процесс;
+один клиент вытесняет чужие, старые upstream-чаты при eviction/replace/reset не удаляются. Salted-хэши — целостность, не
+секретность: salt в том же файле, prompt/ответ не скрыты; защищайте store (`secrets/`, `0600`). `freeproxy-auth clear`
+store не удаляет.
 
-Sticky chat не изолирует тенантов: один API key — один trust domain, все агенты
-с ним делят namespace диалогов. Для shared-key/multi-agent передавайте
-уникальный `X-Agent-Session` на агента и диалог; fallback по первому сообщению —
-удобство, не изоляция. `chat_sessions.json` — общий LRU на процесс, уникальные
-сессии одного клиента могут вытеснить записи других; старые upstream-чаты при
-eviction/replace/reset не удаляются. Salt хранится в том же файле, поэтому
-salted-хэши не дают секретности и не скрывают prompt; fallback-ключ — хэш
-первого user-сообщения. Защищайте store как чувствительный файл (`secrets/`,
-`0600`); для изоляции используйте отдельный API key на агента или
-loopback/single-user. `freeproxy-auth clear` store не удаляет (только вручную).
+Жизненный цикл: первый ход — полный prompt, следующий — delta-prompt с `parent_message_id` (Qwen: `parent_id` из
+`response.created.response_id`; GLM: браузерные `id`/`current_user_message_id`, предыдущий `id` в
+`current_user_message_parent_id`). Streaming коммитится до `[DONE]`; ошибка/обрыв/отмена/`stream_incomplete` → dirty.
+Non-streaming clean EOF без терминального кадра → `502 stream_incomplete` без коммита. Полный prompt — при смене auth
+epoch (только новый `freeproxy-auth login`; `freeproxy-verify` epoch не меняет), dirty/оборванном ходе, смене модели,
+`tools`, system/developer-prompt, расхождении истории.
 
-У DeepSeek, Qwen и GLM флаг меняет жизненный цикл upstream-чата: первый ход
-создаёт chat и отправляет полный prompt, следующий — продолжает его
-delta-prompt'ом с `parent_message_id` (Qwen: `parent_id` из
-`response.created.response_id`; GLM: браузерные `id`/`current_user_message_id` и
-предыдущий `id` в `current_user_message_parent_id`). Успешный streaming-ход
-коммитится до `[DONE]`, а ошибка/обрыв/отмена/`stream_incomplete` помечают
-запись dirty. Non-streaming-запрос с clean EOF без терминального кадра не
-возвращает OpenAI JSON: native-провайдер отвечает `502` с кодом
-`stream_incomplete`, а ход не коммитится. Смена auth epoch (только новый
-`freeproxy-auth login`; ручная `freeproxy-verify` epoch не меняет),
-dirty/оборванный ход, смена модели, `tools` или system/developer-prompt, а
-также расхождение истории снова требуют полного prompt'а и нового чата.
-
-Перед включением `chat_reuse` прогоните
-[probe](providers/sticky-chat.md) на своём аккаунте. Для DeepSeek и Qwen нужны
-`reuse_ok=true` и `context_ok=true`; для Qwen production-путь подтверждает
-`strategy=delta`, потому что upstream `t2t` может принять chat, не подмешивая
-историю. GLM в gateway остаётся fail-closed, потому что
-`captcha_verify_param` не выдаётся и captcha не обходится. По умолчанию
-(`chat_reuse: false`) поведение всех провайдеров прежнее.
+Перед `chat_reuse` — [probe](providers/sticky-chat.md): DeepSeek/Qwen требуют `reuse_ok=true`/`context_ok=true`; Qwen
+production: `strategy=delta` (upstream `t2t` может принять chat без истории). GLM fail-closed: `captcha_verify_param` не
+выдаётся, captcha не обходится.
 
 ### Заголовки ответа
 
@@ -248,493 +140,247 @@ X-RateLimit-Remaining: 29
 Retry-After: 60          # 429/503
 ```
 
-В streaming дополнительно:
+В streaming дополнительно `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
 
-```text
-Cache-Control: no-cache
-X-Accel-Buffering: no
-```
+`X-FreeProxy-Fallback: true` — не первый кандидат alias; `X-FreeProxy-Fallback`/`X-FreeProxy-Provider` — по фактическому
+списку target'ов после фильтрации (Arena исключается с непустым `tools`; `arena-ai` начинается с Qwen).
+`404 model_not_found` провайдера → следующий target до старта стрима.
 
-`X-FreeProxy-Fallback: true` означает, что ответ пришёл не от первого
-кандидата алиаса. Заголовки `X-FreeProxy-Fallback` и `X-FreeProxy-Provider`
-считаются по фактическому списку target'ов после фильтрации: например, при
-непустом `tools` Arena исключается, а `arena-ai` начинается с Qwen. Если provider
-вернул `404 model_not_found` (например, Arena не нашла модель в каталоге),
-шлюз переходит к следующему target'у, пока не начал стрим.
-
-`X-FreeProxy-Chat-Reused: true|false` появляется в streaming-ответе, только
-если успешный target — native-провайдер с `"chat_reuse": true`, и шлюз
-запрашивал sticky chat. `true` — ход продолжил существующий upstream-чат,
-`false` — отправлен полный prompt (новая сессия). В JSON-ответе
-(`stream: false`) заголовка нет. Заголовок экспонируется браузеру при
-настроенном `FP_CORS_ORIGINS` (`expose_headers`).
+`X-FreeProxy-Chat-Reused: true|false` — только streaming, успешный native target с `"chat_reuse": true` для Sticky chat;
+`true` — продолжен чат, `false` — полный prompt. В JSON нет; экспонируется при `FP_CORS_ORIGINS` (`expose_headers`).
 
 ## `POST /v1/responses`
 
-Stateless-совместимость с OpenAI Responses API. Используется современным Codex
-CLI (`wire_api = "responses"`). Шлюз преобразует запрос в chat completions,
-прогоняет через обычный routing/лимиты/retry и переводит ответ обратно в
-формат Responses. Поддерживаются JSON и SSE (`stream: true`).
-
-Минимальный запрос:
+Stateless OpenAI Responses API (Codex CLI, `wire_api = "responses"`): запрос → chat completions (routing/лимиты/retry),
+ответ → Responses; JSON/SSE (`stream: true`).
 
 ```json
-{
-  "model": "auto",
-  "input": "Привет!"
-}
+{"model":"auto","input":"Привет!"}
 ```
-
-Поля:
 
 | Поле | Тип | Описание |
 |---|---|---|
-| `model` | string | alias или `provider/model`; по умолчанию `auto` |
+| `model` | string | alias или `provider/model`; default `auto` |
 | `input` | string \| array | строка или массив items (`message`, `function_call`, `function_call_output`, `custom_tool_call`, `custom_tool_call_output`, `reasoning`) |
-| `instructions` | string | добавляется как ведущее system-сообщение |
+| `instructions` | string | ведущее system-сообщение |
 | `stream` | bool | `true` → SSE с событиями Responses |
-| `max_output_tokens` | int | маппится в `max_tokens`; не больше `FP_MAX_OUTPUT_TOKENS` |
+| `max_output_tokens` | int | маппится в `max_tokens`; ≤ `FP_MAX_OUTPUT_TOKENS` |
 | `temperature`, `top_p` | number | пробрасываются |
-| `tools` | array | `function` и `custom` конвертируются в chat tools |
+| `tools` | array | `function`/`custom` → chat tools |
 | `tool_choice` | string \| object | `auto`/`none`/`required` или конкретная функция |
 | `text.format` | object | `json_schema`/`json_object` → `response_format` |
 
-Ответ — объект `response` (`object: "response"`, `status: "completed"`,
-`output[]` с `message`/`function_call`/`custom_tool_call`, `usage` с
-`input_tokens`/`output_tokens`/`total_tokens`).
+Ответ — `response` (`object: "response"`, `status: "completed"`, `output[]`: `message`/`function_call`/`custom_tool_call`;
+`usage`: `input_tokens`/`output_tokens`/`total_tokens`).
 
-При `stream: true` шлюз отдаёт последовательность событий с монотонным
-`sequence_number`: `response.created`, `response.output_item.added`,
-`response.output_text.delta`, `response.output_text.done`,
-`response.output_item.done` (включая `function_call` и `custom_tool_call`) и
-терминальное `response.completed`. При ошибке апстрима отдаются событие
-`error` (flat-поля `code`/`message`/`param` плюс вложенный `error` для старых
-клиентов) и терминальное `response.failed` с `response.error`; после ошибки
-`response.completed` не отправляется.
-
-Поле `include` считается advisory: `reasoning.encrypted_content` и другие
-неизвестные значения принимаются и игнорируются — шлюз не производит и не
-хранит encrypted reasoning.
+SSE (`stream: true`), монотонный `sequence_number`: `response.created`, `response.output_item.added`,
+`response.output_text.delta`, `response.output_text.done`, `response.output_item.done` (включая
+`function_call`/`custom_tool_call`), терминальное `response.completed`. Ошибка upstream → `error` (flat
+`code`/`message`/`param` + вложенный `error` для старых клиентов) и `response.failed` с `response.error`; после ошибки
+`response.completed` нет. `include` advisory: `reasoning.encrypted_content` и неизвестные значения игнорируются; encrypted
+reasoning не создаётся/не хранится.
 
 ### Ограничения stateless-режима
 
-Не поддерживаются и возвращают `400` с понятным `code`:
-
-- `store: true`, `previous_response_id`, `conversation`, `background` —
-  серверное состояние (`unsupported_store`, `unsupported_previous_response_id`,
-  …);
-- image/audio/file input (`unsupported_image_input`, …);
-- встроенные/серверные инструменты, кроме `function`/`custom`
-  (`unsupported_tool_type`).
-
-Всю историю передавайте в `input` (полный stateless-конверт).
+`400` с `code`: `store: true`, `previous_response_id`, `conversation`, `background` — серверное состояние
+(`unsupported_store`, `unsupported_previous_response_id`, …); image/audio/file input (`unsupported_image_input`, …);
+встроенные/серверные инструменты, кроме `function`/`custom` (`unsupported_tool_type`). История — в `input`.
 
 ## `GET /v1/models`
 
-```bash
-curl -H "Authorization: Bearer <key>" http://127.0.0.1:8080/v1/models
-```
+Пример: `curl -H "Authorization: Bearer <key>" http://127.0.0.1:8080/v1/models`.
 
 ```json
-{
-  "object": "list",
-  "data": [
-    {
-      "id": "auto",
-      "object": "model",
-      "created": 0,
-      "owned_by": "freeproxy",
-      "provider": "auto",
-      "routing": ["glm/glm-5.3-flash", "qwen/qwen3.7-max", "deepseek/deepseek-chat"]
-    },
-    {
-      "id": "glm/glm-4.7",
-      "object": "model",
-      "created": 0,
-      "owned_by": "glm",
-      "provider": "glm",
-      "root": "glm-4.7"
-    }
-  ]
-}
+{"object":"list","data":[
+  {"id":"auto","object":"model","created":0,"owned_by":"freeproxy","provider":"auto","routing":["glm/glm-5.3-flash","qwen/qwen3.7-max","deepseek/deepseek-chat"]},
+  {"id":"glm/glm-4.7","object":"model","created":0,"owned_by":"glm","provider":"glm","root":"glm-4.7"}
+]}
 ```
 
-`GET /models` — недокументированный alias без `/v1` для клиентов, которые
-добавляют `/models` к base URL.
+`GET /models` — alias без `/v1`. После успешного фонового discovery — только модели upstream'а, до успеха — статический список.
+Alias'ы и маршрутизация принимают настроенные ID.
 
-После успешного фонового discovery провайдер показывает только модели из
-upstream'а; статический список из конфига используется, пока discovery не удался.
-Alias'ы и маршрутизация при этом продолжают принимать настроенные ID.
-
-Посмотреть алиасы, провайдеров и тот же список моделей без запуска клиента:
-`uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`;
-`--provider` и `--aliases` взаимоисключающие); подробнее —
-[README](../README.md#модели-и-алиасы). При ошибке команда с
-`--json` печатает в stdout `{"ok": false, "error": ...}` и сохраняет exit code;
-без `--json` остаётся человекочитаемый вывод. Вывод `--json` у CLI-команд
-ASCII-safe: не-ASCII символы экранируются как `\uXXXX`. На не-UTF консоли обычный
-вывод продолжает работать: символы, которые не может закодировать её кодовая
-страница, заменяются на `?` в stdout и на `\uXXXX` в stderr, а JSON остаётся
-валидным. Потоки UTF-16 и UTF-32 не трогаются. Для полного текста используйте
-`chcp 65001` или `PYTHONIOENCODING=utf-8`. Отдельно: поток UTF-8 с
-`errors="strict"` по-прежнему падает на одиночном суррогате (например, в битом
-имени файла); это было и до исправления и в него не входит.
+Алиасы, провайдеры и модели без клиента: `uv run freeproxy-models` (`--json`, `--no-network`, `--provider`, `--aliases`;
+`--provider`/`--aliases` взаимоисключающие); подробнее — [README](../README.md#модели-и-алиасы). Ошибка: `--json` →
+`{"ok": false, "error": ...}` с тем же exit code, без `--json` — текст. `--json` ASCII-safe (`\uXXXX`); на не-UTF консоли
+непредставимые символы → `?` в stdout, `\uXXXX` в stderr; полный текст — с `chcp 65001` или `PYTHONIOENCODING=utf-8`.
 
 ## Операционные endpoints
 
 ### `GET /health`
 
 ```json
-{
-  "status": "ok",
-  "service": "FreeProxyAPI",
-  "version": "0.1.0",
-  "environment": "local",
-  "uptime_seconds": 42.1,
-  "providers": 7,
-  "paused": false
-}
+{"status":"ok","service":"FreeProxyAPI","version":"0.1.0","environment":"local","uptime_seconds":42.1,"providers":7,"paused":false}
 ```
 
-`providers` — число configured provider runtime'ов, включая выключенные; в
-стандартном `config/providers.json` их 7.
+`providers` — число configured provider runtime'ов, включая выключенные; в стандартном `config/providers.json` их 7.
 
 ### `GET /readyz`
 
-Проверяет health URL всех включённых провайдеров. `200`, если хотя бы один
-готов; иначе `503`.
+Health URL включённых провайдеров: `200`, если готов хотя бы один, иначе `503`.
 
 ```json
-{
-  "status": "ready",
-  "rate_limit_profile": "balanced",
-  "providers": {
-    "glm": {"ok": true},
-    "qwen": {"ok": true},
-    "deepseek": {"ok": false}
-  }
-}
+{"status":"ready","rate_limit_profile":"balanced","providers":{"glm":{"ok":true},"qwen":{"ok":true},"deepseek":{"ok":false},"giga":{"ok":false}}}
 ```
 
-Пример сокращён: `/readyz` перечисляет только включённых провайдеров.
-Публичный `/readyz` не раскрывает коды/латентность/режим upstream'ов.
-Детали доступны в `/admin/status`. При включённой паузе `/readyz` сразу
-отвечает `503` со `status: paused` и `Cache-Control: no-store`, намеренно без
-карты `providers`, и не опрашивает провайдеров.
+Публичный `/readyz`: только включённые, без кодов/латентности/режима upstream'ов (детали — `/admin/status`). Пауза →
+`503`, `status: paused`, `Cache-Control: no-store`, без `providers`; upstream'ы не опрашиваются.
 
 ### Пауза шлюза
 
-Оператор может поставить шлюз на паузу из UI (`POST /ui/api/gateway-pause`).
-Endpoint требует UI-сессию и CSRF-заголовок: в режиме admin-ключа нужен вход,
-в loopback-режиме достаточно сессии, которую выдаёт `/ui`, но CSRF всё равно
-проверяется. Флаг живёт в памяти процесса: по умолчанию выключен, сбрасывается
-при перезапуске и не разделяется между несколькими worker'ами или процессами.
-Пока пауза включена, новые клиентские запросы ко всем клиентским путям
-(`/v1`, `/v1/*`, `/chat/completions`, `/responses`, `/models`) получают `503`:
+UI `POST /ui/api/gateway-pause`: UI-сессия + CSRF (admin-ключ — вход; loopback — сессия `/ui`; CSRF всегда). Флаг в памяти
+процесса: по умолчанию off, сброс при перезапуске, не общий для worker'ов. Новые клиентские запросы (`/v1`, `/v1/*`,
+`/chat/completions`, `/responses`, `/models`) → `503`, `Retry-After: 30`, `Cache-Control: no-store`:
 
 ```json
-{
-  "error": {
-    "message": "Gateway is paused by the operator",
-    "type": "service_unavailable_error",
-    "code": "gateway_paused",
-    "param": null
-  }
-}
+{"error":{"message":"Gateway is paused by the operator","type":"service_unavailable_error","code":"gateway_paused","param":null}}
 ```
 
-Заголовки `Retry-After: 30` и `Cache-Control: no-store`. Похожие, но не
-клиентские пути (`/v10`, `/v1alpha`) не блокируются. Блокируются только новые
-запросы; стримы, начатые до паузы, не обрываются. `/ui`, `/ui/*`, `/health`,
-`/admin/*` и `/docs` продолжают работать, `/health` отвечает `200` с
-`"paused": true`, а `/readyz` отвечает `503` с телом
-`{"status": "paused", "paused": true, ...}`, `Cache-Control: no-store` и без
-карты `providers`; upstream'ы при этом не опрашиваются.
+Похожие не-клиентские (`/v10`, `/v1alpha`) не блокируются; начатые стримы не обрываются. Работают `/ui`, `/ui/*`,
+`/health`, `/admin/*`, `/docs`; `/health` — `200` (`"paused": true`), `/readyz` — `503` (`status: paused`, `no-store`, без `providers`).
 
 ## Админка
 
-Требует admin-ключ/loopback.
+Admin-ключ или `FP_LOCAL_UI=1` с loopback; доступ/CSRF/`Origin` — в [Авторизация](#авторизация).
 
 | Метод | Путь | Что возвращает |
 |---|---|---|
-| `GET` | `/admin/status` | конфиг без секретов, лимиты, состояние провайдеров, egress-пул |
-| `GET` | `/admin/providers` | health, breaker, RPM, concurrency, egress-пул |
+| `GET` | `/admin/status` | конфиг без секретов, лимиты, провайдеры, egress |
+| `GET` | `/admin/providers` | health, breaker, RPM, concurrency, egress |
 | `GET` | `/admin/stats` | счётчики запросов/ошибок/токенов |
-| `GET` | `/admin/limits` | использование клиентских лимитов (хэши ключей) |
-| `POST` | `/admin/rate-limit-profile` | временно переключить `safe`/`balanced`/`max`; отдаёт `restart_required` |
-| `GET` | `/admin/auth` | статус захваченных токенов без самих токенов и безопасные пути `store`/`repos` |
+| `GET` | `/admin/limits` | клиентские лимиты (хэши ключей) |
+| `POST` | `/admin/rate-limit-profile` | временно `safe`/`balanced`/`max`; `restart_required` |
+| `GET` | `/admin/auth` | токены без значений; пути `store`/`repos` |
 | `GET` | `/admin/verifications` | сессии ручной верификации (`status`, `provider`, `limit`) |
-| `GET` | `/admin/verifications/{id}` | детали сессии, инструкция и команда |
-| `POST` | `/admin/verifications/{id}/prepare` | `awaiting_human`, освободить профиль Qwen/Arena |
-| `POST` | `/admin/verifications/{id}/complete` | подтвердить завершение и разбудить waiters |
+| `GET` | `/admin/verifications/{id}` | детали, инструкция, команда |
+| `POST` | `/admin/verifications/{id}/prepare` | `awaiting_human`; освободить профиль Qwen/Arena |
+| `POST` | `/admin/verifications/{id}/complete` | завершить, разбудить waiters |
 | `POST` | `/admin/verifications/{id}/cancel` | отменить сессию |
 | `POST` | `/admin/auth/export` | повторный экспорт native-файлов |
-| `POST` | `/admin/providers/{id}/reset` | сброс breaker/RPM/суточной квоты провайдера и его записей sticky-chat |
+| `POST` | `/admin/providers/{id}/reset` | сброс breaker/RPM/суточной квоты и sticky-chat записей |
 | `POST` | `/admin/limits/reset` | сброс клиентских лимитов |
 
-`GET /admin/auth` отдаёт `store` и `repos` (`deepseek`, `qwen`, `glm`) через
-`safe_path`: путь относительно CWD, `~/...` под домашним каталогом, иначе
-basename — без абсолютного префикса. `POST /admin/verifications/{id}/prepare`
-по-прежнему возвращает `profile_dir` и `store_path` (в `profile` и плоскими
-полями), нужные CLI верификации.
+`GET /admin/auth` отдаёт `store` и `repos` (`deepseek`, `qwen`, `glm`) через `safe_path` (CWD, `~/...` под home, иначе
+basename — без абсолютного префикса); `POST /admin/verifications/{id}/prepare` возвращает `profile_dir`/`store_path`
+(`profile` и плоскими полями) для CLI.
 
-`GET /admin/status` и `GET /admin/providers` содержат `egress_proxy`:
+`GET /admin/status` и `/admin/providers` содержат `egress_proxy`:
 
 ```json
-{
-  "enabled": true,
-  "mode": "egress",
-  "endpoints": [
-    {
-      "index": 0,
-      "safe_url": "http://proxy.example:8080",
-      "scheme": "http",
-      "region": "eu",
-      "healthy": true,
-      "latency_ms": 42.5,
-      "failures": 0,
-      "cooldown_remaining": 0.0,
-      "last_error": null
-    }
-  ]
-}
+{"enabled":true,"mode":"egress","endpoints":[
+  {"index":0,"safe_url":"http://proxy.example:8080","scheme":"http","region":"eu","healthy":true,"latency_ms":42.5,"failures":0,"cooldown_remaining":0.0,"last_error":null}
+]}
 ```
 
-`mode` — `off`, `egress` или `all`. `safe_url` не содержит userinfo и может
-начинаться с `http://`, `https://`, `socks5://` или `socks5h://`; `scheme`
-дублирует её явно. `username`, `password` и credential-bearing `httpx_proxy` в
-ответ не попадают. `region` — операторская метка endpoint'а из
-`FP_PROXY_REGIONS` или `null`. SOCKS5 используется только для HTTP-транспортов;
-browser egress требует HTTP(S). Без активного пула возвращается `enabled=false`,
-`mode` из настроек и пустой `endpoints`. `last_error` — короткая безопасная
-причина сбоя, без URL и traceback.
+`mode`: `off`/`egress`/`all`; `safe_url` без userinfo (`http://`, `https://`, `socks5://`, `socks5h://`), `scheme` дублирует
+её; `username`/`password`/credential-bearing `httpx_proxy` не попадают; `region` — метка `FP_PROXY_REGIONS` или `null`;
+SOCKS5 — только HTTP, browser egress требует HTTP(S). Без пула: `enabled=false`, `mode` из настроек, пустые `endpoints`;
+`last_error` — безопасная причина без URL/traceback.
 
-HTTP admin endpoints отдают `egress_proxy` только с полями `enabled`, `mode` и
-`endpoints`; `configured`, `providers`, `provider_policies`, `regions` и
-`error` в HTTP-ответ не входят. Их собирает только CLI `freeproxy-status`
-локально из `.env` и `config/providers.json`: см.
-[«Egress-политика в CLI»](#egress-политика-в-cli).
-Полное описание режимов, регионов, переменных и диагностики:
-[egress-proxy.md](egress-proxy.md).
+HTTP admin отдаёт в `egress_proxy` только `enabled`/`mode`/`endpoints`; остальное (`configured`/`providers`/`provider_policies`/`regions`/`error`)
+— CLI `freeproxy-status` из `.env` и `config/providers.json` ([«Egress-политика в CLI»](#egress-политика-в-cli)); режимы,
+регионы, переменные, диагностика — [egress-proxy.md](egress-proxy.md).
 
-В массиве `providers` (в `GET /admin/status` и `GET /admin/providers`) у
-каждого провайдера есть поля egress-политики:
+В `providers` (`/admin/status`, `/admin/providers`) поля egress-политики:
 
 ```json
-{
-  "egress_proxy": true,
-  "egress_browser": false,
-  "egress_allow_hosts": ["chat.example.com", "*.example.com"],
-  "egress_region": "eu"
-}
+{"egress_proxy":true,"egress_browser":false,"egress_allow_hosts":["chat.example.com","*.example.com"],"egress_region":"eu"}
 ```
 
-`egress_proxy` — HTTP-трафик провайдера через пул; `egress_browser` — только
-Playwright-контекст native Qwen/Arena. `egress_browser: true` требует
-`egress_proxy: true` и допустим только для `native: qwen`/`native: arena`;
-при `egress_browser: false` браузер идёт напрямую (`--no-proxy-server`).
-`egress_allow_hosts` — нормализованный allowlist назначений или `null`
-(разрешены все хосты). Пустой список в конфигурации запрещён; allowlist
-несовместим с `egress_browser: true`. `egress_region` — операторская метка
-региона или `null`; провайдер с регионом использует только endpoints с этой
-меткой (без кросс-регионального fallback). Запрос на хост вне allowlist
-завершается ошибкой:
+`egress_proxy` — HTTP через пул; `egress_browser` — Playwright native Qwen/Arena требует `egress_proxy: true`, только
+`native: qwen`/`native: arena`; при `false` браузер идёт с `--no-proxy-server`. `egress_allow_hosts` — allowlist или
+`null` (все хосты); пустой запрещён; несовместим с `egress_browser: true`. `egress_region` — регион или `null`: только
+endpoints с меткой, без кросс-регионального fallback. Вне allowlist:
 
 ```json
-{
-  "error": {
-    "message": "Egress destination 'denied.example' is not allowed by the provider allowlist",
-    "type": "permission_error",
-    "code": "egress_destination_denied",
-    "param": null,
-    "hint": "Add the destination host to the provider's egress_allow_hosts in config/providers.json, or set egress_allow_hosts to null to allow every host."
-  }
-}
+{"error":{"message":"Egress destination 'denied.example' is not allowed by the provider allowlist","type":"permission_error","code":"egress_destination_denied","param":null,"hint":"Add the destination host to the provider's egress_allow_hosts in config/providers.json, or set egress_allow_hosts to null to allow every host."}}
 ```
 
-Прямого fallback при этом нет, прокси не выбирается и не штрафуется, а alias
-может перейти к следующему target. Подробности:
-[egress-proxy.md](egress-proxy.md#allowlist-назначений).
-
-Без `FP_ADMIN_API_KEY` изменяющие запросы (POST) в режиме `FP_LOCAL_UI=1`
-дополнительно требуют `X-FreeProxy-Admin: true`, чтобы браузер не мог отправить
-их простым cross-site POST с loopback. Safe-запросы (`GET`/`HEAD`/`OPTIONS`)
-доступны только с loopback и только при loopback `Host`; если передан
-`Origin`, он должен совпадать с `scheme://Host[:port]` запроса (схема — из
-самого запроса, `X-Forwarded-Proto` игнорируется), иначе `403`, включая
-`Origin: null`. CORS-заголовки к `/admin/*` и `/ui/*` не добавляются, даже при
-настроенном `FP_CORS_ORIGINS`.
-
-Пример:
-
-```bash
-curl http://127.0.0.1:8080/admin/status \
-  -H "X-Admin-Key: <admin-key>"
-```
+Прямого fallback нет, прокси не выбирается/не штрафуется; alias может перейти к следующему target. Подробности:
+[egress-proxy.md](egress-proxy.md#allowlist-назначений). Пример: `curl http://127.0.0.1:8080/admin/status -H "X-Admin-Key: <admin-key>"`.
 
 ## Egress-политика в CLI
 
-`freeproxy-status --json` собирает объект `egress_proxy` локально из `.env` и
-`config/providers.json` и отдаёт расширенный набор полей:
+`freeproxy-status --json` локально собирает `egress_proxy` из `.env`/`config/providers.json`: `mode` (`off`/`egress`/`all`),
+`configured` (валидные proxy URL), `providers` (opted-in id), `provider_policies` (`id`, `allow_hosts`, `region`, `browser`,
+`auth`), `regions` (`safe_url -> region`), `error` (ошибка/`null`). `freeproxy-check` использует общие настройки, egress не печатает.
 
-- `mode` — `off`, `egress` или `all`;
-- `configured` — число валидных proxy URL;
-- `providers` — id opted-in провайдеров;
-- `provider_policies` — по элементу на opted-in провайдера: `id`,
-  `allow_hosts`, `region`, `browser`, `auth`;
-- `regions` — карта `safe_url -> region`;
-- `error` — безопасная ошибка конфигурации или `null`.
+Формат `provider_policies`: `{"id": "glm", "allow_hosts": null, "region": "eu", "browser": false, "auth": "direct"}`.
 
-`provider_policies` и `regions` есть только в CLI-выводе `freeproxy-status`;
-HTTP admin endpoints их не отдают. `freeproxy-check` использует общие
-настройки, но egress-объект не печатает.
-
-`provider_policies[]`:
-
-```json
-{
-  "id": "glm",
-  "allow_hosts": null,
-  "region": "eu",
-  "browser": false,
-  "auth": "direct"
-}
-```
-
-`auth` всегда равен `"direct"`: `freeproxy-auth` и `freeproxy-verify` —
-отдельные CLI-процессы, которые не используют управляемый пул. При
-самостоятельном запуске браузера они передают `--no-proxy-server`;
-`freeproxy-auth login <provider> --cdp-url` подключается к внешнему Chrome и
-является ручным исключением. `browser` относится только к gateway-браузеру
-Qwen/Arena и `egress_browser`.
+`auth` всегда `"direct"`: `freeproxy-auth`/`freeproxy-verify` — отдельные CLI без пула, свой браузер с `--no-proxy-server`;
+`freeproxy-auth login <provider> --cdp-url` — ручное исключение. `browser` — только браузер шлюза Qwen/Arena и `egress_browser`.
 
 ## Ошибки
 
-Формат:
-
 ```json
-{
-  "error": {
-    "message": "Human readable message",
-    "type": "invalid_request_error",
-    "code": "invalid_request_error",
-    "param": null,
-    "provider": "glm",
-    "hint": "Optional actionable suggestion"
-  }
-}
+{"error":{"message":"Human readable message","type":"invalid_request_error","code":"invalid_request_error","param":null,"provider":"glm","hint":"Optional actionable suggestion"}}
 ```
 
-Поле `hint` опционально: шлюз добавляет его, когда знает следующее действие.
-Например: `401` → отправить client key из `FP_API_KEYS`; `404` → посмотреть
-`GET /v1/models`; `429` → повторить после `retry_after`; `503` → проверить
-auth и запустить `freeproxy-doctor`. Клиенты, не знающие поле, могут его
-игнорировать.
+`hint` опционален (`401` → ключ из `FP_API_KEYS`; `404` → `GET /v1/models`; `429` → повторить после `retry_after`; `503` →
+auth и `freeproxy-doctor`); клиенты могут его игнорировать.
 
 | HTTP | `code` | Когда |
 |---:|---|---|
-| 400 | `invalid_request_error` | пустые `messages`, неверный JSON, `Content-Type` не JSON, конфликт provider-заголовка |
+| 400 | `invalid_request_error` | пустые `messages`, невалидный JSON, `Content-Type` не JSON, конфликт provider-заголовка |
 | 400 | `max_tokens_too_large` | `max_tokens` выше лимита шлюза |
 | 401 | `invalid_api_key` | ключ отсутствует/неверен |
+| 402 | код upstream (например, `quota_exhausted`) | upstream сообщил об исчерпании квоты/нужен платный тариф; шлюз добавляет `hint`, `Retry-After` сохраняется |
 | 403 | `admin_forbidden` | нет доступа к `/admin/*` |
-| 402 | `quota_exhausted` | исчерпана бесплатная квота upstream (код upstream'а, обычно `quota_exhausted`) |
 | 404 | `model_not_found` | неизвестный namespace/model |
 | 404 | `provider_not_found` | неизвестный provider в admin reset |
 | 408 | `request_timeout` | истёк `FP_BODY_READ_TIMEOUT_SECONDS` при чтении тела |
-| 413 | `payload_too_large` | тело больше `FP_MAX_BODY_BYTES` |
-| 422 | `validation_error` | ошибка FastAPI-валидации служебных endpoint'ов |
+| 413 | `payload_too_large` | тело > `FP_MAX_BODY_BYTES` |
+| 413 | `request_too_many_chunks` | chunked-тело >10 000 фрагментов |
+| 422 | `validation_error` | FastAPI-валидация служебных endpoint'ов |
 | 429 | `rate_limit_exceeded` | клиентский/провайдерский лимит |
-| 429 | `chat_busy` | диалог `(provider, conversation_key)` занят другим запросом; `Retry-After` до 30 с, busy не считается ошибкой upstream |
-| 502 | `upstream_error` | upstream вернул не-JSON/сломанный ответ |
-| 503 | `verification_required` | нужна ручная captcha/WAF/auth-проверка (`code`: `captcha_required`, `waf_challenge`, `auth_required`) |
-| 503 | `provider_unavailable` | все кандидаты недоступны/в cooldown |
-| 503 | `provider_busy` | не дождались слота concurrency |
-| 503 | `gateway_busy` | не дождались общего слота |
-| 503 | `gateway_paused` | оператор поставил шлюз на паузу; новые клиентские запросы отклоняются |
-| 500 | `internal_error` | непредвиденная ошибка (детали только в логе) |
+| 429 | `chat_busy` | диалог `(provider, conversation_key)` занят; `Retry-After` ≤30 с; не ошибка upstream |
+| 500 | `internal_error` | непредвиденная ошибка (детали в логе) |
+| 502 | `upstream_error` | upstream вернул не-JSON/битый ответ |
+| 503 | `verification_required` | ручная captcha/WAF/auth-проверка (`code`: `captcha_required`, `waf_challenge`, `auth_required`) |
+| 503 | `provider_unavailable` | кандидаты недоступны/в cooldown |
+| 503 | `provider_busy` | нет слота concurrency |
+| 503 | `gateway_busy` | нет общего слота |
+| 503 | `gateway_paused` | пауза оператора; новые клиентские запросы — `503` |
 
-`408 request_timeout` возвращается только при таймауте чтения тела запроса;
-для HTTP/1.x ответ закрывает соединение (`Connection: close`), чтобы клиент не
-переиспользовал незавершённый запрос. HTTP/2 терминируется на reverse proxy,
-который должен закрыть/reset stream.
+`408`: HTTP/1.x закрывает соединение (`Connection: close`), HTTP/2 терминируется на reverse proxy (stream закрывается/reset).
 
-При `4xx` от upstream (кроме 401/403/408/429) шлюз возвращает статус и тело
-ошибки upstream'а, чтобы клиент видел причину. Для `402` и `429` заголовок
-`Retry-After` upstream сохраняется в ответе шлюза. При `401/403`, captcha/WAF
-в режиме `hybrid`/`async` шлюз возвращает `503 verification_required` с
-`verification.id` и заголовками `X-FreeProxy-Verification*`; в режиме `off`
-остаётся legacy-`provider_unavailable`/fallback.
+`4xx` upstream (кроме 401/403/408/429) → его статус/тело; для `402`/`429` сохраняется `Retry-After`. `401/403`,
+captcha/WAF в `hybrid`/`async` → `503 verification_required` с `verification.id` и `X-FreeProxy-Verification*`; в `off` —
+legacy `provider_unavailable`/fallback.
 
-Non-parkable сигналы (`waf_ip`, `env_config`, `wait`, `none`) не создают сессию.
-Если у alias есть следующий target, шлюз записывает реальный upstream-статус в
-breaker/metrics и продолжает fallback; для `429` cooldown считается по
-`Retry-After`. Поэтому 401/403/captcha/WAF с non-parkable action и следующим
-target могут не попасть в ответ и раствориться в успешном ответе другого
-провайдера. Только на последнем target возвращается `503 verification_required`
-без `verification.id`.
+Non-parkable (`waf_ip`, `env_config`, `wait`, `none`) сессию не создают. На следующем target шлюз пишет реальный
+upstream-статус в breaker/metrics и продолжает fallback (`429` cooldown по `Retry-After`), поэтому 401/403/captcha/WAF
+могут раствориться в успехе другого провайдера; на последнем target — `503 verification_required` без `verification.id`.
 
 Пример `verification_required`:
 
 ```json
-{
-  "error": {
-    "message": "Provider 'qwen' requires manual verification: captcha challenge",
-    "type": "verification_required",
-    "code": "captcha_required",
-    "param": null,
-    "provider": "qwen",
-    "hint": "Run `uv run freeproxy-verify --provider qwen` and complete the challenge manually in the opened browser profile.",
-    "verification": {
-      "id": "ver_abc123",
-      "reason": "captcha",
-      "action": "browser_captcha",
-      "status": "pending",
-      "expires_at": "2026-12-04T19:10:00Z",
-      "command": "uv run freeproxy-verify --session ver_abc123",
-      "instruction": "Откройте профиль ..."
-    }
-  }
-}
+{"error":{"message":"Provider 'qwen' requires manual verification: captcha challenge","type":"verification_required","code":"captcha_required","param":null,"provider":"qwen","hint":"Run `uv run freeproxy-verify --provider qwen` and complete the challenge manually in the opened browser profile.","verification":{"id":"ver_abc123","reason":"captcha","action":"browser_captcha","status":"pending","expires_at":"2026-12-04T19:10:00Z","command":"uv run freeproxy-verify --session ver_abc123","instruction":"Откройте профиль ..."}}}
 ```
 
-Клиент должен повторить запрос после завершения сессии. `Retry-After` задаёт
-минимальную паузу. Для `waf_ip` и GigaChat `command`/`id` могут быть `null`:
-сессия не создаётся, действие невозможно в браузере. Подробно:
-[verification.md](verification.md).
+Повторите запрос после сессии; `Retry-After` — минимальная пауза. Для `waf_ip` и GigaChat `command`/`id` могут быть
+`null` (сессии нет). Подробно: [verification.md](verification.md).
 
 ## OpenAI SDK
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(
-    base_url="http://127.0.0.1:8080/v1",
-    api_key="<key>",
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="<key>")
+r = client.chat.completions.create(
+    model="auto", messages=[{"role": "user", "content": "Привет!"}], max_tokens=256
 )
-
-response = client.chat.completions.create(
-    model="auto",
-    messages=[{"role": "user", "content": "Привет!"}],
-    max_tokens=256,
-)
-print(response.choices[0].message.content)
-
+print(r.choices[0].message.content)
 for chunk in client.chat.completions.create(
-    model="coding",
-    messages=[{"role": "user", "content": "Напиши тест"}],
-    stream=True,
+    model="coding", messages=[{"role": "user", "content": "Напиши тест"}], stream=True
 ):
-    delta = chunk.choices[0].delta.content
-    if delta:
-        print(delta, end="")
+    if chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="")
 ```
 
 ## Не поддерживается
 
-- Anthropic Messages `/v1/messages` (используйте `/v1/chat/completions` или
-  `/v1/responses`).
-- Stateful-возможности Responses API (`store`, `previous_response_id`,
-  `conversation`, `background`) и встроенные инструменты — шлюз stateless,
-  обслуживает только подмножество `/v1/responses`.
-- Qwen image/video endpoints — они остаются на Qwen-прокси.
+- Anthropic Messages `/v1/messages` (используйте `/v1/chat/completions` или `/v1/responses`).
+- Stateful Responses API (`store`, `previous_response_id`, `conversation`, `background`) и встроенные инструменты — шлюз stateless.
+- Qwen image/video endpoints — остаются на Qwen-прокси.
 - Эмбеддинги, аудио, батчи.

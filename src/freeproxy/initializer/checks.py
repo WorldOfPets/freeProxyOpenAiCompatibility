@@ -152,6 +152,22 @@ def check_write_access(cwd: Path, *, probe_writes: bool = True) -> list[Finding]
         if probe_writes:
             writable = _writable(target)
             ok_message = f"Запись в {target} разрешена."
+        elif os.name == "nt":
+            # Windows os.access only checks the read-only attribute and
+            # ignores ACLs, so it can report a directory writable when writes
+            # are denied. `--check`/`--dry-run` promise not to create files, so
+            # report the check as unverified instead of a false OK.
+            findings.append(
+                Finding(
+                    WARN,
+                    "write",
+                    f"Права на запись в {target} не проверены: "
+                    "режим --check/--dry-run не создаёт файлов.",
+                    "Запустите `uv run freeproxy-init` без --check и --dry-run "
+                    "или проверьте доступ к каталогу вручную.",
+                )
+            )
+            continue
         else:
             # `--check` promises not to touch the project: ask the OS instead
             # of creating and removing a probe file.

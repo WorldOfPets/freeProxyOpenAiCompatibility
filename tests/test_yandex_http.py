@@ -10,7 +10,7 @@ import pytest
 from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProxyConfig, load_proxy_config
 from freeproxy.providers.http import build_auth_headers
-from freeproxy.services.proxy import _IMAGE_SCAN_MAX_NODES, payload_has_image
+from freeproxy.services.proxy import payload_has_image
 
 from .conftest import (
     completion,
@@ -997,9 +997,38 @@ def test_image_detector_scans_parts_beyond_1000():
     assert payload_has_image({"messages": [{"role": "user", "content": content}]}) is True
 
 
-def test_image_detector_fails_closed_when_budget_is_exhausted():
-    messages = [{"role": "user", "content": "text"} for _ in range(_IMAGE_SCAN_MAX_NODES + 1)]
-    assert payload_has_image({"messages": messages}) is True
+def test_image_detector_does_not_misclassify_large_text_payload():
+    content = [{"type": "text", "text": "x"} for _ in range(20_001)]
+    assert payload_has_image({"messages": [{"role": "user", "content": content}]}) is False
+    messages = [{"role": "user", "content": "text"} for _ in range(20_001)]
+    assert payload_has_image({"messages": messages}) is False
+
+
+def test_image_detector_finds_image_after_many_text_parts():
+    content = [{"type": "text", "text": "x"} for _ in range(20_001)]
+    content.append({"type": "image_url", "image_url": {"url": "https://example.test/a.png"}})
+    assert payload_has_image({"messages": [{"role": "user", "content": content}]}) is True
+
+
+@pytest.mark.asyncio
+async def test_yandex_accepts_large_text_only_payload(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return completion(model=UPSTREAM_MODEL, content="large text ok")
+
+    content = [{"type": "text", "text": "x"} for _ in range(20_001)]
+    payload = {
+        "model": "yandex/yandexgpt-5.1",
+        "messages": [{"role": "user", "content": content}],
+    }
+    async with gateway(make_settings(), yandex_config(), handler) as (_app, client):
+        response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.headers["x-freeproxy-provider"] == "yandex"
+    assert calls == ["yandex.test"]
 
 
 @pytest.mark.asyncio
