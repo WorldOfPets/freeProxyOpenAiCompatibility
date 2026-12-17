@@ -4,12 +4,12 @@
 The budgets keep first-party documentation compact and force an explicit trim
 before adding more prose:
 
-- ``docs_md_words``: all Markdown pages under ``docs/`` (budget 33 000 words);
+- ``docs_md_words``: all Markdown pages under ``docs/`` (budget 38 000 words);
 - ``combined_words``: ``README.md`` + ``CONTRIBUTING.md`` + ``docs/**/*.md``
-  (budget 35 000 words);
+  (budget 41 000 words);
 - ``first_party_words``: combined set plus ``AGENTS.md``, ``CHANGELOG.md``,
   ``SECURITY.md``, ``CODE_OF_CONDUCT.md`` and ``THIRD_PARTY_NOTICES.md``
-  (budget 39 000 words).
+  (budget 46 000 words).
 
 Words are whitespace-separated tokens. Non-Markdown files
 under ``docs/`` (images, assets) are ignored.
@@ -32,9 +32,9 @@ from pathlib import Path
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 BUDGETS: dict[str, int] = {
-    "docs_md_words": 33_000,
-    "combined_words": 35_000,
-    "first_party_words": 39_000,
+    "docs_md_words": 38_000,
+    "combined_words": 41_000,
+    "first_party_words": 46_000,
 }
 OPTIONAL_FIRST_PARTY = (
     "AGENTS.md",

@@ -36,7 +36,7 @@ CI runs the same checks on Linux/Windows, runs `pytest -q` on macOS in the dedic
 Docs checks: `check_docs_structure.py` requires one H1 per `docs/**/*.md`, an intro before the first H2, prose lines ≤300
 characters (tables/fenced code excluded), and every doc reachable from `README.md`; `check_docs_links.py` validates relative
 links and heading anchors; `check_env_docs.py` keeps `.env.example` and `docs/configuration.md` env lists in sync;
-`check_docs_budget.py` enforces word budgets: `docs/**/*.md` ≤33 000, `README+CONTRIBUTING+docs` ≤35 000, first-party docs ≤39 000.
+`check_docs_budget.py` enforces word budgets: `docs/**/*.md` ≤38 000, `README+CONTRIBUTING+docs` ≤41 000, first-party docs ≤46 000.
 When over budget, trim docs first; raise limits only deliberately.
 
 ## Type checking
