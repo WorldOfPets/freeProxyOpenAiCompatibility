@@ -25,7 +25,7 @@
 
 ## Быстрый старт
 
-Linux, DeepSeek (нужны Chrome/Chromium и аккаунт DeepSeek; Windows и подробности — [docs/getting-started.md](docs/getting-started.md)):
+Linux, демо без входа, браузера и ключей (5 запросов в сутки; Windows и подробности - [docs/getting-started.md](docs/getting-started.md)):
 
 Установить `uv`:
 
@@ -37,18 +37,6 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-```
-
-Установить OpenCode:
-
-```bash
-curl -fsSL https://opencode.ai/v2/install | bash
-```
-
-Добавить OpenCode в PATH:
-
-```bash
-export PATH="$HOME/.opencode/bin:$PATH"
 ```
 
 Скачать проект:
@@ -69,52 +57,27 @@ cd freeProxyOpenAiCompatibility-master
 uv sync
 ```
 
-Установить Chromium (если нет Google Chrome):
+Запустить демо (терминал оставить открытым, остановить - `Ctrl+C`):
 
 ```bash
-uv run playwright install chromium
+uv run freeproxy-demo
 ```
 
-Войти в DeepSeek (откроется Chrome: войдите, отправьте тестовое сообщение и нажмите Enter в терминале):
+Демо слушает только `127.0.0.1` и даёт 5 анонимных запросов в сутки; запросы уходят в публичный Pollinations, не отправляйте
+секреты и личные данные. Ожидается `Starting FreeProxyAPI in demo mode (loopback only):`.
+
+Проверить шлюз и чат во втором терминале:
 
 ```bash
-uv run freeproxy-auth login deepseek
+cd freeProxyOpenAiCompatibility-master
+FP_ALLOW_ANONYMOUS=true uv run freeproxy-check --model pollinations/openai-fast
 ```
 
-Создать `.env`, запустить шлюз и открыть UI в браузере:
+Ожидается `Result: gateway answered all checked endpoints.`
 
-```bash
-uv run freeproxy-up
-```
-
-На свежем `.env` (и при пустом `FP_ADMIN_API_KEY`) `freeproxy-up` на безопасном loopback по умолчанию готовит keyless UI: очищает
-сгенерированный/пустой admin key (с бэкапом для существующего файла), пишет `FP_LOCAL_UI=1` и автоматически открывает
-`http://127.0.0.1:8080/ui`; если браузер не открылся — откройте URL вручную. Существующий реальный `FP_ADMIN_API_KEY` в `.env`
-**сохраняется** (без бэкапа, keyless не включается); для перехода на keyless запустите `uv run freeproxy-up --keyless-ui` — он очистит ключ
-с бэкапом и запишет `FP_LOCAL_UI=1`. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless по умолчанию не включается
-(WARNING, настройки сохраняются), а `--keyless-ui` там требует `--force`. `--keyless-ui` отказывает при непустом `FP_ADMIN_API_KEY` в
-окружении процесса или явном ложном `FP_LOCAL_UI`. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте
-`uv run freeproxy` напрямую.
-
-Проверить шлюз и чат:
-
-```bash
-uv run freeproxy-check --model deepseek/deepseek-chat
-```
-
-Запустить OpenCode:
-
-```bash
-uv run freeproxy-opencode --model freeproxy/deepseek-chat
-```
-
-Windows — [docs/getting-started.md](docs/getting-started.md); ручная установка — [docs/installation.md](docs/installation.md).
-
-Если на Linux Playwright не запускается из-за системных библиотек:
-
-```bash
-uv run playwright install-deps chromium
-```
+Настоящая нейронка (DeepSeek с Chrome и ручным входом), OpenCode и Windows - [docs/getting-started.md](docs/getting-started.md); ручная
+установка - [docs/installation.md](docs/installation.md). Локальный UI (`/ui`) без admin-ключа: `uv run freeproxy-up` на свежем loopback
+`.env` поднимает его и открывает браузер; подробности - [docs/ui.md](docs/ui.md).
 
 ## Установка
 
