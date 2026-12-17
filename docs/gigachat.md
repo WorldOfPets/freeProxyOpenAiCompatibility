@@ -1,116 +1,39 @@
-# Подключение GigaChat (Sber)
+# Подключение GigaChat (Сбер)
 
-GigaChat — единственный провайдер FreeProxyAPI с официальным
-OpenAI-совместимым API. Браузерный вход и token store ему не нужны: адаптер
-`src/freeproxy/native/giga.py` получает OAuth-токен по ключу из консоли и
-проксирует `POST /chat/completions` (JSON и SSE). Единственная внешняя
-сложность — российская цепочка TLS-сертификатов, которой нет в публичных trust
-store.
-
-Команды управления уже доступны в `master`: `freeproxy-up` поднимает шлюз
-(создаёт `.env`, запускает `freeproxy-doctor`, при необходимости ставит CA
-Минцифры), а `freeproxy-ca` управляет bundle сертификатов. Шаги 2 и 4 ниже
-используют их; ручной путь сохранён как альтернатива. Общий порядок запуска —
-в [README.md](../README.md), браузерная авторизация остальных провайдеров —
-в [auth.md](auth.md) (GigaChat token store и браузерный вход не использует).
+GigaChat — официальный OpenAI-совместимый API (как YandexGPT). Браузерный вход и token store не нужны:
+`src/freeproxy/native/giga.py` получает OAuth-токен по ключу из консоли и проксирует `POST /chat/completions` (JSON/SSE). Главная сложность
+— российская цепочка TLS: `freeproxy-up` создаёт `.env`, запускает `freeproxy-doctor`, при необходимости ставит CA Минцифры и поднимает
+шлюз; `freeproxy-ca` управляет bundle. Порядок — [README.md](../README.md), провайдеры — [auth.md](auth.md).
 
 ## 1. Получение доступа
 
-1. Войдите через **Sber ID** в Sber Studio:
-   <https://developers.sber.ru/studio/workspaces/my-space/get/gigachat-api>.
-2. Создайте проект (workspace) и выберите **GigaChat API**.
-3. В карточке проекта сгенерируйте **ключ авторизации** (Authorization key).
-   Это строка вида `base64(client_id:client_secret)`; она и есть значение
-   `GIGA_AUTH_KEY`. Пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET` — эквивалент,
-   если консоль показывает их отдельно.
-4. Выберите **scope** под свой тип аккаунта:
-
-   | Scope | Кому |
-   |---|---|
-   | `GIGACHAT_API_PERS` | физлицо (по умолчанию) |
-   | `GIGACHAT_API_B2B` | юрлицо / ИП |
-   | `GIGACHAT_API_CORP` | корпоративный доступ |
-
-5. Freemium: физлицам ежемесячно выдаётся бесплатный пул токенов и доступен
-   **один** одновременный поток. Юрлицам и ИП — платные тарифы с бо́льшим числом
-   потоков. Точные квоты и биллинг определяет аккаунт GigaChat; шлюз их не
-   увеличивает.
+1. **Sber ID** → [Sber Studio](https://developers.sber.ru/studio/workspaces/my-space/get/gigachat-api): проект (workspace) → **GigaChat API**.
+2. **Ключ авторизации** вида `base64(client_id:client_secret)` = `GIGA_AUTH_KEY`; пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET` — эквивалент.
+3. Scope: `GIGACHAT_API_PERS` — физлицо (по умолчанию), `GIGACHAT_API_B2B` — юрлицо/ИП, `GIGACHAT_API_CORP` — корпоративный.
+4. Freemium: физлицам — бесплатный пул токенов и **один** поток; юрлицам/ИП — платные тарифы. Квоты задаёт аккаунт; шлюз их не увеличивает.
 
 ## 2. CA Минцифры
 
-GigaChat использует цепочку Russian Trusted (Минцифры), поэтому проверка TLS
-падает на стандартном наборе корневых сертификатов:
-`unable to get local issuer certificate` или
-`self-signed certificate in certificate chain`.
-
-Поставьте и проверьте bundle одной командой (после `uv sync`, нужен доступ к
-<https://gu-st.ru>):
+Russian Trusted (Минцифры) нет в публичных trust store: TLS падает с `unable to get local issuer certificate` или `self-signed certificate in certificate chain`.
 
 ```bash
 uv run freeproxy-ca install
 uv run freeproxy-ca check
 ```
 
-`install` скачивает оба сертификата, валидирует их через `ssl`, атомарно пишет
-`russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem` и
-`giga-ca-bundle.pem` с правами `600` и в конце печатает
-`GIGA_CA_BUNDLE=<путь>`. Повторный запуск без `--force` существующие файлы не
-перезаписывает; с `--force` рядом остаётся бэкап `.bak-YYYYmmdd-HHMMSS`.
-Симлинк в целевом пути (висячий или рабочий) считается существующим: без
-`--force` установка отказывается, с `--force` сохраняет саму ссылку как
-`.bak-*`, не читая и не меняя её цель, и заменяет путь обычным файлом `600`.
-Занятое висячее `.bak-*` имя пропускается (`-1`, `-2`, ...).
-`check --json` при успехе возвращает `{ok, path, size}`, а при ошибке —
-`{"ok": false, "error": ...}`.
+После `uv sync` (доступ к <https://gu-st.ru>). `install` скачивает/валидирует CA, атомарно пишет `russian_trusted_root_ca.pem`,
+`russian_trusted_sub_ca.pem`, `giga-ca-bundle.pem` (`600`) и печатает `GIGA_CA_BUNDLE=<путь>`. Без `--force` файлы/симлинки не трогаются; с
+ним — бэкап `.bak-YYYYmmdd-HHMMSS` (симлинк → `.bak-*` без изменения цели, путь → файл `600`; занятое имя → `-1`, `-2`, ...). `check --json`
+→ `{ok, path, size}` или `{"ok": false, "error": ...}`.
 
-Ручная сборка возможна, но обычно не нужна: Root CA и Sub CA с
-<https://gu-st.ru> кладутся в один PEM (root первым, sub вторым).
-
-Зачем: шлюз загружает этот файл в `ssl.SSLContext`
-(`ssl.create_default_context(cafile=...)`) и передаёт готовый контекст прямым
-клиентам и egress-транспорту; строковый `verify=<путь>` в httpx 0.28
-устарел. Только после этого `api.giga.chat` и `ngw.devices.sberbank.ru`
-проходят проверку. Каталог `secrets/` исключён из git — bundle не попадёт в
-коммит.
-
-Путь разрешается одинаково для `install`, `check` и `remove`: сначала
-`GIGA_CA_BUNDLE` из `.env` в текущем каталоге (относительный путь считается от
-него), затем из окружения, иначе `secrets/certs`. Явные `--dir`/`--path` важнее
-`.env`. Укажите напечатанный `install` путь в `.env` как `GIGA_CA_BUNDLE`
-(шаг 3); удаление bundle — `freeproxy-ca remove` (шаг 10).
-
-Это историческое исключение работает только в `freeproxy-ca`: здесь значение
-CA-пути из `.env` важнее переменной процесса. `freeproxy-up`,
-`freeproxy-status` и doctor используют обычный порядок, где переменная
-процесса важнее `.env`.
-
-`GIGA_VERIFY_SSL=false` отключает проверку сертификата. Это **только для
-локальной отладки**: адаптер пишет предупреждение в лог, CA bundle в этом
-режиме игнорируется.
+Ручной PEM: Root + Sub CA (root, sub) с <https://gu-st.ru> → `ssl.SSLContext`; `secrets/` вне git. Путь: `.env` → окружение →
+`secrets/certs` (относительный — от CWD); `--dir`/`--path` важнее. `.env` > процесс только в `freeproxy-ca`; остальные
+(`freeproxy-up`/`freeproxy-status`/doctor) — процесс > `.env`. `GIGA_VERIFY_SSL=false` — без TLS-проверки (warning, CA игнорируется), только
+локально.
 
 ## 3. `.env`
 
-Команда `freeproxy-up` (шаг 4) создаёт `.env` сама, с правами `0600`; если вы
-её уже запустили, просто добавьте блок GigaChat ниже. При ручной настройке
-скопируйте пример и ограничьте права:
-
-```bash
-cp -n .env.example .env
-chmod 600 .env
-```
-
-```dotenv
-# Ключ авторизации из консоли GigaChat (или пара CLIENT_ID + CLIENT_SECRET).
-GIGA_AUTH_KEY=<authorization-key>
-GIGA_CLIENT_ID=
-GIGA_CLIENT_SECRET=
-GIGA_SCOPE=GIGACHAT_API_PERS
-GIGA_MODEL=GigaChat-3-Ultra
-GIGA_BASE_URL=https://api.giga.chat/v1
-GIGA_CA_BUNDLE=secrets/certs/giga-ca-bundle.pem
-GIGA_VERIFY_SSL=true
-GIGA_TIMEOUT_SECONDS=120
-```
+`freeproxy-up` создаёт `.env` (`0600`); вручную: `cp -n .env.example .env`, затем `chmod 600 .env`.
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
@@ -118,99 +41,43 @@ GIGA_TIMEOUT_SECONDS=120
 | `GIGA_CLIENT_ID` | пусто | client id (альтернатива ключу) |
 | `GIGA_CLIENT_SECRET` | пусто | client secret (пара к `GIGA_CLIENT_ID`) |
 | `GIGA_SCOPE` | `GIGACHAT_API_PERS` | OAuth scope |
-| `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию; применяется, только если есть в `models` провайдера |
-| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-compatible base URL |
+| `GIGA_MODEL` | `GigaChat-3-Ultra` | модель по умолчанию; применяется только при наличии в `models` |
+| `GIGA_BASE_URL` | `https://api.giga.chat/v1` | OpenAI-совместимый base URL |
 | `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
 | `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими CA |
 | `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
 | `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента |
 
-Переменные используют собственное пространство `GIGA_*` без префикса `FP_`;
-написания `FP_GIGA_*` принимаются как псевдонимы везде, включая `freeproxy-up`,
-`freeproxy-status` и doctor. Достаточно либо `GIGA_AUTH_KEY`, либо пары
-`GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`.
+Без `FP_`; `FP_GIGA_*` — псевдонимы везде (`freeproxy-up`, `freeproxy-status`, doctor). Нужен `GIGA_AUTH_KEY` или
+`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET`. Приоритет: процесс > `.env`; `GIGA_*` > `FP_GIGA_*`; пустое в `.env` = не задано (псевдоним); пустое
+в процессе > `.env` (systemd/Docker): ключи/пара → «не настроено», `GIGA_CA_BUNDLE` → «своего CA bundle нет»,
+`GIGA_VERIFY_SSL`/`GIGA_TIMEOUT_SECONDS`/`GIGA_MODEL` → ошибка. `GIGA_TIMEOUT_SECONDS=` в `.env` → `120`; пустые
+`GIGA_SCOPE`/`GIGA_BASE_URL`/`GIGA_TOKEN_URL` → дефолты.
 
-Приоритет:
-
-1. переменная процесса важнее `.env`;
-2. внутри одного источника каноническое `GIGA_*` важнее `FP_GIGA_*`;
-3. пустое значение в `.env` значит «не задано»: используется псевдоним, затем
-   следующий источник;
-4. пустое значение в окружении процесса это явное пустое значение и оно важнее
-   `.env` (способ выключить провайдера в systemd или Docker);
-5. пустое значение переменной процесса важно само по себе: для
-   `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID` и `GIGA_CLIENT_SECRET` это значит «не
-   настроено» (GigaChat выключен), для `GIGA_CA_BUNDLE` — «своего CA bundle
-   нет», а для `GIGA_VERIFY_SSL`, `GIGA_TIMEOUT_SECONDS` и `GIGA_MODEL` —
-   ошибка конфигурации, в тексте которой названо имя переменной.
-
-Пустая строка `GIGA_TIMEOUT_SECONDS=` в `.env` даёт значение по умолчанию
-`120`, а не ошибку валидации.
-
-Пустое значение `GIGA_SCOPE`, `GIGA_BASE_URL` или `GIGA_TOKEN_URL` (и в `.env`,
-и в окружении процесса) заменяется значением по умолчанию из таблицы выше.
-
-Если `GIGA_CA_BUNDLE` указывает на отсутствующий или нечитаемый файл, либо
-файл читается, но не загружается как PEM bundle (пустой или повреждённый),
-шлюз не падает и не выключает TLS молча. Что при этом видит клиент:
-
-- native `/health` → `503` с detail про `GIGA_CA_BUNDLE`;
-- native chat → `503 provider_not_configured`;
-- через gateway `provider_not_configured` — non-parkable: запрос не ждёт 90
-  секунд и не создаёт HITL-сессию; при следующем кандидате alias он сразу
-  уходит в fallback, а без него клиент получает `503 verification_required`
-  (`code=auth_required`, `verification_action=env_config`, `id=null`);
-  `verification.instruction` подсказывает
-  проверить `GIGA_AUTH_KEY`/`GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET` и
-  `GIGA_CA_BUNDLE`;
-- OAuth-запрос не отправляется.
-
-`freeproxy-up` учитывает, что значение из процесса важнее `.env` и в дочернем
-шлюзе. Если в окружении процесса задан непустой `GIGA_CA_BUNDLE` (или
-`FP_GIGA_CA_BUNDLE`) и он указывает на отсутствующий, нечитаемый или
-невалидный PEM (не загружается через `ssl.create_default_context`), команда
-останавливается до вопроса об установке и записи CA-пути в `.env`: установленный
-bundle всё равно был бы проигнорирован. Снимите переменную или укажите путь к
-загружаемому PEM bundle и повторите запуск; `--dry-run` завершается той же
-ошибкой. Валидный bundle из процесса используется как есть — установка не
-предлагается и CA-путь в `.env` не записывается. Пустое значение процесса
-по-прежнему значит «своего CA bundle нет» (см. приоритет выше).
+Нет/нечитаемый/невалидный PEM `GIGA_CA_BUNDLE`: TLS не отключается молча; native `/health` → `503` (detail про `GIGA_CA_BUNDLE`), native
+chat → `503 provider_not_configured`. `provider_not_configured` — non-parkable: запрос не ждёт 90 секунд и не создаёт HITL-сессию;
+при следующем кандидате alias сразу уходит в fallback, а без него получает `503 verification_required` (`code=auth_required`,
+`verification_action=env_config`, `id=null`; `verification.instruction` — про ключи/пару и `GIGA_CA_BUNDLE`); OAuth не отправляется.
+`freeproxy-up` по умолчанию готовит keyless loopback UI (очищает `FP_ADMIN_API_KEY` с бэкапом, пишет `FP_LOCAL_UI=1`) и открывает
+`http://127.0.0.1:8080/ui` в браузере; для admin-key UI задайте ключ и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую. `freeproxy-up` до
+установки/записи CA-пути проверяет непустой `GIGA_CA_BUNDLE`/`FP_GIGA_CA_BUNDLE` процесса: невалидный PEM — ошибка/выход (включая
+`--dry-run`), валидный — как есть, пустой — «своего CA bundle нет»; при `GIGA_*` и отсутствующем/незагружаемом bundle CA ставится
+автоматически (кроме `GIGA_VERIFY_SSL=false`).
 
 ## 4. Запуск и проверка
-
-Одна команда делает всё: создаёт `.env`, прогоняет `freeproxy-doctor`, при
-необходимости ставит CA Минцифры и поднимает шлюз:
 
 ```bash
 uv run freeproxy-up
 ```
 
-По умолчанию команда готовит keyless loopback UI: очищает `FP_ADMIN_API_KEY`
-в `.env` (для существующего файла — с бэкапом), записывает `FP_LOCAL_UI=1` и
-после успешного запуска автоматически открывает UI `http://127.0.0.1:8080/ui`
-в браузере; если браузер не открылся, откройте URL вручную. Для
-admin-key-protected UI задайте ключ и `FP_LOCAL_UI=false` и запускайте
-`uv run freeproxy` напрямую; на общем/проксируемом хосте admin key обязателен.
-Полезные режимы: `--dry-run` (только план), `--no-start` (настроить, но не
-запускать шлюз), `--yes` (без вопросов), `--force-env` (пересоздать `.env` с
-бэкапом), `--force` (продолжить при ERROR doctor и разрешить keyless-режим на
-не-loopback/trust-proxy хосте с предупреждением), `--opencode` (запустить
-OpenCode). OpenCode по умолчанию **не**
-запускается, а в не-TTY терминале не стартует даже с `--opencode`. Остановка —
-`uv run freeproxy-down`, логи — `uv run freeproxy-logs`.
-`.env` должен быть обычным файлом: симлинк (висячий или рабочий) отклоняется
-без `--force-env`. С флагом сама ссылка сохраняется как `.env.bak-*`, а новый
-обычный `.env` пишется с правами `0600`, без чтения и изменения цели ссылки;
-висячее имя `.env.bak-*` пропускается в пользу `-1`, `-2`, ....
+Флаги: `--dry-run` (план), `--no-start` (без запуска), `--yes` (без вопросов), `--force-env` (`.env`+бэкап), `--force` (продолжить при
+ERROR doctor и разрешить keyless-режим на не-loopback/trust-proxy хосте с предупреждением), `--opencode` (OpenCode; по умолчанию/не-TTY
+не стартует). `freeproxy-up` по умолчанию очищает `FP_ADMIN_API_KEY` (бэкап), пишет `FP_LOCAL_UI=1` и открывает UI в браузере; если
+`FP_ADMIN_API_KEY` задан в процессе или явный `FP_LOCAL_UI=false` — отказ; на не-loopback хосте/`FP_TRUST_PROXY_HEADERS=true` без `--force`
+отказ; на общем/проксируемом хосте оставьте admin key и запускайте `uv run freeproxy`. Стоп — `uv run freeproxy-down`, логи —
+`uv run freeproxy-logs`.
 
-Если нужен полный контроль, остаётся ручной путь:
-
-```bash
-uv sync
-uv run freeproxy
-```
-
-Проверка health и моделей:
+`.env` — обычный файл: симлинк без `--force-env` отклоняется, с флагом → `.env.bak-*` (цель не меняется), новый `.env` — `0600`; занятое `.bak-*` → `-1`, `-2`, ... Ручной путь: `uv sync`, `uv run freeproxy`.
 
 ```bash
 curl -s http://127.0.0.1:8080/readyz
@@ -218,248 +85,102 @@ curl -s -H "Authorization: Bearer $FP_KEY" http://127.0.0.1:8080/v1/models
 uv run python scripts/check_upstreams.py
 ```
 
-В `/v1/models` модели GigaChat идут с префиксом `giga/`. `check_upstreams.py`
-печатает строку `native giga`: `OK` при настроенных креденшелах и читаемом CA
-bundle, иначе `FAIL` с detail.
-
-`freeproxy-doctor` не ждёт токена GigaChat в token store: он проверяет
-`GIGA_AUTH_KEY` (или полную пару `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`) и CA
-bundle. Если провайдер `giga` включён в `config/providers.json`, а креденшелов
-нет, doctor выдаёт WARN с подсказкой задать их или выключить провайдер; при
-выключенном провайдере это информационное `not configured`, без WARN.
-
-Обычный chat-запрос:
+`check_upstreams.py`: `native giga` → `OK` при креденшелах и читаемом CA, иначе `FAIL`+detail. `freeproxy-doctor` проверяет ключ/пару и CA (не token store): включён без креденшелов — WARN, выключен — `not configured`. Chat (стриминг — `"stream": true` + `curl -N`):
 
 ```bash
 curl -s http://127.0.0.1:8080/v1/chat/completions \
   -H "Authorization: Bearer $FP_KEY" \
   -H "Content-Type: application/json" \
-  -d '{
-    "model": "giga/GigaChat-3-Ultra",
-    "messages": [{"role": "user", "content": "Привет"}]
-  }'
-```
-
-Стриминг (`-N` отключает буферизацию curl):
-
-```bash
-curl -N http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer $FP_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "giga/GigaChat-3-Ultra",
-    "stream": true,
-    "messages": [{"role": "user", "content": "Считай до пяти"}]
-  }'
+  -d '{"model":"giga/GigaChat-3-Ultra","messages":[{"role":"user","content":"Привет"}]}'
 ```
 
 ### Ответы `2xx` и ошибки стриминга
 
-Валидный JSON и SSE по-прежнему проходят без изменений (кроме перевода
-legacy `function_call` из раздела 7), но `2xx` от GigaChat больше не считается
-успехом автоматически.
+Валидный JSON/SSE — без изменений (кроме `function_call`, раздел 7), но `2xx` GigaChat не всегда успех.
 
-Без `stream`:
-
-- JSON с пригодными `choices` отдаётся как есть;
-- inline-ошибка (`error`/`message`/`code` без пригодных `choices`) возвращается
-  OpenAI-совместимой ошибкой, а не пустым успешным completion;
-- коды авторизации `40003`/`401`/`403` → `upstream_auth_error` с
-  `verification_reason=auth` и `verification_action=env_config`; `429` →
-  `upstream_rate_limited`; остальные inline-ошибки → `502 upstream_error`;
-- пустое тело, `204`, не-JSON и HTML отклоняются как `502 upstream_error`;
-  HTML-разметка в ответ не попадает, остаётся короткий фрагмент без тегов.
-
-С `stream: true`:
-
-- ответ не с `text/event-stream` (JSON, HTML, plain text) или `204` даёт
-  обычную JSON-ошибку до начала потока, а не пустой успешный стрим;
-- SSE без единого кадра `data:` завершается data-кадром с `error`
-  (`code=upstream_error`) и `data: [DONE]`, а не пустым успехом;
-- upstream-ответ закрывается в обоих случаях.
+- Без `stream`: `choices` как есть; inline-ошибка без `choices` → OpenAI-ошибка; `40003`/`401`/`403` → `upstream_auth_error`
+  (`verification_reason=auth`, `verification_action=env_config`); `429` → `upstream_rate_limited`; остальное, пустое тело, `204`,
+  не-JSON/HTML → `502 upstream_error` (HTML не выводится).
+- `stream: true`: не `text/event-stream`/`204` → JSON-ошибка до потока; SSE без `data:` → кадр `error` (`code=upstream_error`) + `data: [DONE]`; upstream закрывается.
 
 ## 5. Модели
 
-Провайдер отдаёт статический список из `config/providers.json`:
-
-| Модель | Примечание |
-|---|---|
-| `GigaChat-3-Ultra` | модель по умолчанию (`default_model`, `GIGA_MODEL`) |
-| `GigaChat-3-Pro` | |
-| `GigaChat-3-Lightning` | быстрая и дешёвая |
-| `GigaChat-2-Max` | предыдущее поколение |
-| `GigaChat-2-Pro` | |
-| `GigaChat-2` | |
-
-В запросах используйте пространство имён `giga/...`, например
-`giga/GigaChat-3-Pro`. Неизвестное имя уходит upstream как есть — GigaChat
-вернёт ошибку. `GIGA_MODEL` переопределяет `default_model`, только если имя есть
-в списке `models`; иначе остаётся прежняя модель и в лог пишется warning со
-списком доступных моделей.
+Статические из `config/providers.json`: `GigaChat-3-Ultra` (по умолчанию, `default_model`/`GIGA_MODEL`), `GigaChat-3-Pro`,
+`GigaChat-3-Lightning` (быстрая/дешёвая), `GigaChat-2-Max` (прошлое поколение), `GigaChat-2-Pro`, `GigaChat-2`. Запросы — `giga/...`;
+неизвестное имя — как есть. `GIGA_MODEL` меняет `default_model` только при наличии в `models`; иначе — warning со списком.
 
 ## 6. Потоки и лимиты
 
-- `GIGACHAT_API_PERS`: **1 одновременный поток**. В `config/providers.json` у
-  провайдера `max_concurrency: 1`, лишние запросы ждут в очереди
-  (`queue_timeout_seconds: 120`), затем получают `429`.
-- `GIGACHAT_API_B2B` / `GIGACHAT_API_CORP`: по умолчанию доступно 10 потоков —
-  `max_concurrency` можно поднять вручную.
-- `max_rpm: 30` и `max_requests_per_day: 400` — клиентские предохранители
-  шлюза; фактические квоты GigaChat определяются тарифом.
-- OAuth-токен живёт ~30 минут (`expires_at` приходит в миллисекундах epoch,
-  fallback — 1800 секунд). Адаптер обновляет его за **60 секунд** до истечения и
-  один раз принудительно после `401` от chat endpoint. Параллельные запросы
-  делят один токен, обновление сериализовано.
+- `GIGACHAT_API_PERS`: **1 поток** (`max_concurrency: 1`); лишние ждут (`queue_timeout_seconds: 120`) → `429`. `GIGACHAT_API_B2B`/`GIGACHAT_API_CORP`: по умолчанию 10 потоков, `max_concurrency` поднимается вручную.
+- `max_rpm: 30`, `max_requests_per_day: 400` — локальные предохранители; квоты — по тарифу. OAuth-токен/обновление — [адаптер](#gigachat-адаптер).
 
 ## 7. Tools
 
-OpenAI-совместимый endpoint GigaChat **не** понимает `tools`: он вернёт XML-текст
-с `finish_reason="stop"`. Legacy-поля `functions`/`function_call` работают,
-поэтому адаптер переводит их в обе стороны. Запросы без tool-полей уходят
-байт-в-байт.
+GigaChat **не** понимает `tools` (XML-текст, `finish_reason="stop"`); legacy `functions`/`function_call` работают. См. [адаптер](#gigachat-адаптер).
 
-Запрос:
+## GigaChat: адаптер
 
-- непустой `tools` разворачивается в `functions` (`name`, `description`,
-  `parameters`), поле `tools` удаляется;
-- `tool_choice` → `function_call`: `"auto"`/`"none"` без изменений,
-  `{"type":"function","function":{"name":X}}` → `{"name":X}`;
-- assistant `tool_calls` → legacy `function_call` (аргументы из JSON-строки в
-  объект), `tool_call_id` используется, чтобы найти имя функции;
-- `role:"tool"` → `role:"function"`; `content` всегда валидный JSON: уже
-  валидный JSON уходит как есть, обычный текст оборачивается в JSON-строку
-  (`"# code_test"`), `null` → `""`.
+`src/freeproxy/native/giga.py`: адаптер валидирует `2xx` (non-SSE, HTML/пустое тело, inline-конверты ошибок) и маппит в ошибки; браузер не нужен (креды в окружении).
 
-Ответ:
+**OAuth.**
 
-- `message.function_call` → `message.tool_calls`
-  (`id`, `type:"function"`, `name`, `arguments` как JSON-строка),
-  `finish_reason:"tool_calls"`;
-- в SSE чанк с `delta.function_call` → `delta.tool_calls` с `index: 0`;
-- `function_call` без `name` в JSON-ответе → `502 upstream_error`; в уже
-  открытом потоке чанк остаётся legacy-формой с warning в лог.
+- `POST https://ngw.devices.sberbank.ru:9443/api/v2/oauth` (`GIGA_TOKEN_URL`), `RqUID` — новый UUID на запрос; `Authorization: Bearer <GIGA_AUTH_KEY>` или `Basic base64(<GIGA_CLIENT_ID>:<GIGA_CLIENT_SECRET>)`; тело `scope=<GIGA_SCOPE>` (значения — раздел 1).
+- Токен ~30 минут (`expires_at` в мс epoch, fallback 1800 с); обновление за **60 с** и принудительно раз после `401` от chat с повтором; обновления сериализованы, параллельные запросы делят токен.
 
-Ограничения:
+**Chat.**
 
-- legacy API принимает **один** вызов на assistant-сообщение: лишние
-  отбрасываются с warning;
-- `tool_choice: "required"` приближается через `{"name":X}` (единственная
-  функция) или `"auto"` — отдельного режима «обязательно» нет;
-- GigaChat отдаёт function_call **одним чанком**; фрагментированные
-  стриминговые `tool_calls` не поддерживаются;
-- `functions_state_id` клиенту не пробрасывается.
+- `POST https://api.giga.chat/v1/chat/completions` (`GIGA_BASE_URL` + `/chat/completions`); без tool-полей — байт-в-байт; `tools`/`tool_calls` → legacy `functions`; `reasoning_content` и usage не переписываются.
+- `stream: true`: валидный SSE без изменений, кроме `function_call` → `tool_calls`; не-SSE `2xx`/`204` отклоняется до старта; SSE без
+  `data:` завершается OpenAI-shaped error event и `[DONE]`, как и сетевая ошибка в середине. Discovery — тот же статический список;
+  vision/файлы не конвертируются (тело как есть).
 
-Пример:
+**Tools → legacy functions.**
 
-```bash
-curl -s http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer $FP_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "giga/GigaChat-3-Ultra",
-    "messages": [{"role": "user", "content": "Какая погода в Москве?"}],
-    "tools": [{
-      "type": "function",
-      "function": {
-        "name": "get_weather",
-        "description": "Текущая погода в городе",
-        "parameters": {
-          "type": "object",
-          "properties": {"city": {"type": "string"}},
-          "required": ["city"]
-        }
-      }
-    }]
-  }'
-```
+- **Запрос:** непустой `tools` → `functions` (`name`, `description`, `parameters`), `tools` удаляется; невалидные (не объект, без `function.name`) отбрасываются; пусто → оба поля удаляются (пустой `functions` не принимается; `tools: []` тоже).
+- `tool_choice` → `function_call`: `"auto"`/`"none"` как есть; `{"type":"function","function":{"name":X}}` → `{"name":X}`; `"required"` → `{"name":X}` при одной функции, иначе `"auto"`+warning.
+- assistant `tool_calls` → `function_call`: `arguments` JSON-строка → объект; `tool_call_id` запоминается; `[]` удаляется (`content` остаётся, `function_call` не добавляется); `role:"tool"` → `"function"`, `name` по `tool_call_id` (иначе warning, без `name`), `tool_call_id` удаляется.
+- `content` функции — валидный JSON (`422 INVALID_PARAMS: invalid function result`): не-JSON → JSON-строка, валидный JSON как есть, `null` → `""`, dict/list сериализуются, `content` остаётся; legacy `function` так же; прочие роли без изменений; без tools — байт-в-байт.
+- **Ответ:** `message.function_call` → `message.tool_calls` (`id`, `type:"function"`, `name`, `arguments` JSON-строкой), `finish_reason:"tool_calls"`; `function_call`/`functions_state_id` удаляются; без `name` в JSON → `502 upstream_error` («GigaChat returned a function_call without a name»).
+- SSE: `delta.function_call` → `delta.tool_calls` (`index: 0`), `finish_reason:"tool_calls"`; прочие чанки, `[DONE]`, рамки сохраняются; не-JSON `data:` — как есть; без `name` чанк legacy+warning (заголовки отправлены).
+- Ограничения: один вызов на assistant (остальные отбрасываются, warning); `"required"` приближается; `function_call` — одним чанком (фрагментированные `tool_calls` не поддерживаются); `functions_state_id` клиенту не пробрасывается; непарсящийся `arguments` — строкой (warning).
 
-## 8. Troubleshooting
+**Ошибки.**
 
-| Симптом | Причина и действие |
-|---|---|
-| `CERTIFICATE_VERIFY_FAILED`, `unable to get local issuer certificate` | Нет российского CA. Соберите `giga-ca-bundle.pem` (шаг 2) и укажите `GIGA_CA_BUNDLE`. `GIGA_VERIFY_SSL=false` — только для отладки. |
-| `GIGA_CA_BUNDLE` не найден или невалиден | Путь не существует, файл не читается, либо он не загружается как PEM bundle (пустой или повреждённый). Шлюз стартует, но провайдер unhealthy: native `/health` → `503`, native chat → `503 provider_not_configured`; через gateway возможен `503 verification_required` (`code=auth_required`), OAuth-запросы не отправляются. Проверка TLS не отключается молча. Исправьте путь или пересоберите bundle и перезапустите. |
-| `.env` или CA-путь — симлинк | `freeproxy-up` без `--force-env` и `freeproxy-ca install` без `--force` отказываются. Флаг сохраняет саму ссылку как `.bak-*` и пишет обычный файл, не трогая цель. |
-| `401` после обновления токена | Адаптер уже обновил OAuth-токен, значит отклонены креденшелы или scope. Проверьте `GIGA_AUTH_KEY` (или пару `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) и `GIGA_SCOPE`; при необходимости перевыпустите ключ и перезапустите шлюз. Шлюз отдаёт `verification_reason=auth`, `verification_action=env_config`, но HITL-сессию не создаёт. |
-| `429 upstream_rate_limited` | Квота аккаунта, а не клиентский лимит. Смотрите `Retry-After`, держите один поток для `GIGACHAT_API_PERS`, уменьшите `max_rpm`/параллелизм. Это обычная ошибка fallback, не `auth_required`. |
-| `2xx` с inline-ошибкой или пустым/HTML телом (без `stream`) | Inline-ошибка без `choices` не считается успехом: `40003`/`401`/`403` → `upstream_auth_error` (`verification_reason=auth`, `verification_action=env_config`), `429` → `upstream_rate_limited`, остальное → `502 upstream_error`. Пустое тело, `204`, не-JSON и HTML — `502 upstream_error`; HTML-разметка не выводится. |
-| `2xx`, но стрим не начинается или пустой | Ответ не с `text/event-stream` или `204` даёт обычную JSON-ошибку до старта потока; SSE без кадров `data:` отдаёт data-кадр с `error` (`upstream_error`) и `data: [DONE]`. Upstream-ответ закрывается. |
-| `5xx upstream_unavailable`/`upstream_error` | Временная ошибка OAuth/chat; verification-полей нет. Работает обычный fallback/breaker. |
-| `404 model_not_found` / ошибка модели | Возьмите имя из `GET /v1/models` (`giga/...`) или проверьте `GIGA_MODEL`. |
-| `503 provider_not_configured` | Native-ответ. Не задан ни `GIGA_AUTH_KEY`, ни пара `GIGA_CLIENT_ID` + `GIGA_CLIENT_SECRET`; либо при `GIGA_VERIFY_SSL=true` CA bundle отсутствует, не читается или не загружается как PEM. Non-parkable: запрос не ждёт 90 c и не создаёт HITL-сессию; через gateway это fallback к следующему кандидату alias или `503 verification_required` с `code=auth_required` без `verification.id`. |
-| `502 upstream_error` про `function_call without a name` | GigaChat вернул legacy-вызов без имени; OpenAI-клиент такую форму использовать не может. Повторите запрос; если повторяется — проверьте описание функции. |
+- `401`/`403` после обновления токена → `upstream_auth_error` с исходным статусом (`verification_reason=auth`, `verification_action=env_config`, без HITL; non-parkable).
+- `429` OAuth/chat → `upstream_rate_limited` с `Retry-After`, без verification (см. [Потоки и лимиты](#6-потоки-и-лимиты)); `5xx`:
+  OAuth → `upstream_unavailable`, chat → `upstream_error` (fallback/breaker, не `auth_required`); шлюз `5xx` →
+  `502 upstream_error`; сеть/таймаут → `503 upstream_unavailable`.
 
-Подробнее по остальным ошибкам: [providers/gigachat-adapter.md](providers/gigachat-adapter.md).
+## 8. Ошибки
+
+Типовые ошибки: TLS (`CERTIFICATE_VERIFY_FAILED`, `unable to get local issuer certificate`, `self-signed certificate in certificate chain`)
+— [CA](#2-ca-минцифры): `freeproxy-ca install`/`check --json`, `export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"`, перезапуск,
+обновление `install --force`; `GIGA_CA_BUNDLE`/`503 provider_not_configured` (non-parkable: без 90 c и HITL-сессии, fallback или `503` с
+`verification.id=null`) — [`.env`](#3-env); `.env`/CA-симлинк —
+`--force-env`/`--force`; `401`/`429`/`5xx` — [адаптер](#gigachat-адаптер); `2xx` с inline-ошибкой/пустым/HTML телом —
+[Ответы `2xx`](#ответы-2xx-и-ошибки-стриминга); `404 model_not_found` — `GET /v1/models` (`giga/...`) или `GIGA_MODEL`; `502 upstream_error`
+про `function_call without a name` — повторить, проверить описание функции.
 
 ## 9. Безопасность
 
-- Ключи GigaChat храните только в `.env` с правами `0600`; не коммитьте `.env`.
-- CA bundle держите в `secrets/certs/` — `secrets/` исключён из git.
-- Не публикуйте шлюз в интернет: держите его на loopback и задавайте
-  `FP_API_KEYS`.
-- Логи не содержат ключей: адаптер редактирует секреты в сообщениях upstream,
-  а `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID` и `GIGA_CLIENT_SECRET` не попадают в
-  `/admin/*`.
-- `GIGA_VERIFY_SSL=false` допустим только на локальной машине и только на время
-  отладки.
+Ключи — в `.env` (`0600`, не коммитьте); CA — в `secrets/certs/`. Шлюз — loopback + `FP_API_KEYS`; логи чистят секреты, `GIGA_*` нет в `/admin/*`; `GIGA_VERIFY_SSL=false` — только локально.
 
 ## 10. Отзыв доступа и очистка
 
-Когда ключ скомпрометирован или доступ больше не нужен, удаляйте его в два
-шага: сначала в кабинете, потом локально.
-
-1. **Отзовите или перегенерируйте ключ** в Sber Studio: карточка проекта →
-   GigaChat API → ключ авторизации. Старый `GIGA_AUTH_KEY` (или пара
-   `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`) после этого перестаёт работать, даже
-   если остался в файле.
-2. **Удалите локальные креденшелы** из `.env` (в текущем каталоге):
+1. **Отзовите/перегенерируйте ключ** в Sber Studio.
+2. **Креденшелы** — `uv run freeproxy-auth clear --provider giga` — удаляет `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID`, `GIGA_CLIENT_SECRET`, `GIGA_CA_BUNDLE`; бэкап `.env.bak-<время>` (`0600`); флаги `--yes`, `--dry-run`, `--env-file path/to/.env`.
+3. **CA bundle**:
 
    ```bash
-   uv run freeproxy-auth clear --provider giga
+   uv run freeproxy-ca remove --dry-run
+   uv run freeproxy-ca remove --yes
+   uv run freeproxy-ca remove --all --yes
    ```
 
-   Команда покажет план и попросит ввести `yes`. Она удаляет только строки
-   `GIGA_AUTH_KEY`, `GIGA_CLIENT_ID`, `GIGA_CLIENT_SECRET` и
-   `GIGA_CA_BUNDLE`; остальные переменные не трогает. Перед записью рядом
-   создаётся резервная копия `.env.bak-<время>` с правами `0600`.
-
-   Неинтерактивный вариант — `--yes`; предпросмотр без изменений —
-   `--dry-run`. Другой файл задаётся через `--env-file path/to/.env`.
-3. **Удалите CA bundle**, если он больше не нужен:
-
-   ```bash
-   uv run freeproxy-ca remove --dry-run   # что будет удалено
-   uv run freeproxy-ca remove --yes       # удалить bundle
-   uv run freeproxy-ca remove --all --yes # bundle + root/sub в том же каталоге
-   ```
-
-   Без `--yes` команда печатает пути и спрашивает подтверждение (`y/N`);
-   `EOF` или любой другой ответ отменяет операцию без изменений. `--all`
-   удаляет только известные `russian_trusted_root_ca.pem`,
-   `russian_trusted_sub_ca.pem` и bundle, но не каталог и не чужие файлы.
-   Отсутствующие файлы отмечаются как `not found` (код `0`). Каталоги,
-   `.env`, token store и auth-файлы команда не удаляет.
-
-   `freeproxy-auth clear --provider giga --include-ca` делает то же самое для
-   файла из `GIGA_CA_BUNDLE`; для очистки CA предпочтительнее
-   `freeproxy-ca remove`.
-4. **Проверьте результат**:
-
-   ```bash
-   uv run freeproxy-auth status
-   uv run freeproxy-doctor
-   curl -s http://127.0.0.1:8080/health
-   ```
-
-   `status` не показывает GigaChat (он не использует token store), а health
-   после удаления ключа ожидаемо вернёт `503 provider_not_configured` до
-   настройки нового ключа или отключения провайдера в
-   `config/providers.json`.
-5. **Остальные провайдеры** очищаются так же:
-   `uv run freeproxy-auth clear --provider glm|qwen|deepseek|arena|yandex`, а
-   `--provider all` удаляет токены/cookies, браузерные профили и экспорты всех
-   пяти store-провайдеров (`glm`, `qwen`, `deepseek`, `arena`, `yandex`) и
-   `GIGA_*` из `.env`. У Yandex нет браузерного профиля/экспортов, но есть
-   token-only запись `api_key`/`folder_id`; `YANDEX_*` в `.env` имеют приоритет
-   и вручную не удаляются. GigaChat не хранится в token store, поэтому `all`
-   удаляет его только из `.env`.
+Без `--yes` — `y/N`; `EOF`/иной ответ — отмена. `--all` — только `russian_trusted_root_ca.pem`, `russian_trusted_sub_ca.pem`, bundle (не
+каталог/чужие файлы); отсутствующие — `not found` (код `0`). `.env`/token store/auth-файлы не трогаются.
+`freeproxy-auth clear --provider giga --include-ca` — то же для `GIGA_CA_BUNDLE`; лучше `freeproxy-ca remove`.
+4. **Проверка** — `uv run freeproxy-auth status`, `uv run freeproxy-doctor`, `curl -s http://127.0.0.1:8080/health`: `status` не показывает GigaChat; health после удаления ключа → `503 provider_not_configured`.
+5. **Остальные** — `uv run freeproxy-auth clear --provider glm|qwen|deepseek|arena|yandex`; `--provider all` удаляет токены/cookies,
+   профили, экспорты пятерых store и `GIGA_*` из `.env` (детали, token-only Yandex, `YANDEX_*` — [auth.md](auth.md)). GigaChat не в store:
+   `all` удаляет его только из `.env`.

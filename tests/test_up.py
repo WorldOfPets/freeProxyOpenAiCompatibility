@@ -644,9 +644,10 @@ def test_force_env_backs_up_and_regenerates(
     assert code == 1
     backups = list(tmp_path.glob(".env.bak-*"))
     assert len(backups) == 2
-    original = next(backup for backup in backups if backup.read_bytes() == before.encode())
+    original = next(backup for backup in backups if backup.read_text(encoding="utf-8") == before)
     assert f"FP_API_KEYS={KEY}" in original.read_text(encoding="utf-8")
-    assert all(backup.stat().st_mode & 0o077 == 0 for backup in backups)
+    for backup in backups:
+        assert_private_mode(backup)
     assert_private_mode(env_file)
     assert f"FP_API_KEYS={KEY}" not in env_file.read_text(encoding="utf-8")
 
@@ -2879,7 +2880,7 @@ def test_force_env_uses_valid_process_port_over_invalid_dotenv_port(
         f"FP_HOST=127.0.0.1\nFP_PORT=abc\nFP_API_KEYS={KEY}\n",
         encoding="utf-8",
     )
-    before = env_file.read_bytes()
+    before = env_file.read_text(encoding="utf-8")
     monkeypatch.setenv("FP_PORT", "9090")
     _serve(monkeypatch, _handler(expected_key=None))
 
@@ -2894,7 +2895,7 @@ def test_force_env_uses_valid_process_port_over_invalid_dotenv_port(
     assert values["FP_PORT"] == "9090"
     backups = list(tmp_path.glob(".env.bak-*"))
     assert len(backups) == 2
-    original = next(backup for backup in backups if backup.read_bytes() == before)
+    original = next(backup for backup in backups if backup.read_text(encoding="utf-8") == before)
     assert "FP_PORT=abc" in original.read_text(encoding="utf-8")
     assert f"FP_API_KEYS={KEY}" in original.read_text(encoding="utf-8")
 
