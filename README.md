@@ -28,19 +28,23 @@
 Linux, DeepSeek (Windows и подробности — [docs/getting-started.md](docs/getting-started.md)):
 
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-curl -fL https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/archive/refs/heads/master.tar.gz | tar xz
-cd freeProxyOpenAiCompatibility-master
-uv sync
-uv run playwright install chromium   # если нет Google Chrome
-uv run freeproxy-auth login deepseek
-uv run freeproxy-up
-uv run freeproxy-check --model deepseek/deepseek-chat
+curl -LsSf https://astral.sh/uv/install.sh | sh              # установить uv
+export PATH="$HOME/.local/bin:$PATH"                         # добавить uv в PATH
+curl -fsSL https://opencode.ai/v2/install | bash             # установить OpenCode
+export PATH="$HOME/.opencode/bin:$PATH"                      # добавить OpenCode в PATH
+curl -fL https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/archive/refs/heads/master.tar.gz | tar xz  # скачать проект
+cd freeProxyOpenAiCompatibility-master                       # перейти в папку проекта
+uv sync                                                      # установить зависимости
+uv run playwright install chromium                           # Chromium, если нет Chrome
+uv run freeproxy-auth login deepseek                         # войти в DeepSeek
+uv run freeproxy-up                                          # создать .env и запустить шлюз
+uv run freeproxy-check --model deepseek/deepseek-chat        # проверить шлюз и чат
+uv run freeproxy-opencode --model freeproxy/deepseek-chat    # запустить OpenCode
 ```
 
-`login deepseek` откроет Chrome: войдите, отправьте тестовое сообщение и нажмите Enter в терминале. Windows —
-[docs/getting-started.md](docs/getting-started.md); ручная установка — [docs/installation.md](docs/installation.md).
+`login deepseek` откроет Chrome: войдите, отправьте тестовое сообщение и нажмите Enter в терминале. Последняя команда
+запускает OpenCode через шлюз на DeepSeek. Windows — [docs/getting-started.md](docs/getting-started.md); ручная
+установка — [docs/installation.md](docs/installation.md).
 
 ## Установка
 
