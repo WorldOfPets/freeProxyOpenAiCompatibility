@@ -230,7 +230,9 @@ TUI в `freeproxy-up`, провайдер не появился, `Model unavaila
 
 ## Docker
 
-- Все провайдеры нативные; `127.0.0.1:3001/3264/9655` не нужны. `config/providers.docker.json`: хосты `glm.native`, `qwen.native`, `deepseek.native`. Arena выключена (`"enabled": false`): без видимого Chrome Cloudflare/reCAPTCHA блокирует запросы.
+- GLM/Qwen/DeepSeek/GigaChat/Arena нативные; YandexGPT и демо Pollinations — обычный HTTP; `127.0.0.1:3001/3264/9655` не нужны.
+  `config/providers.docker.json`: хосты `glm.native`, `qwen.native`, `deepseek.native`. Arena выключена (`"enabled": false`): без видимого Chrome
+  Cloudflare/reCAPTCHA блокирует запросы.
 - Образ: Chromium для Qwen; `secrets/` writable для token store; `.env` читает compose. Native GLM не решает captcha и fail-closed: DeepSeek/Qwen.
 
 ```bash

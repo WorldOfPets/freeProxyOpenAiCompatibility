@@ -324,7 +324,7 @@ auth и `freeproxy-doctor`); клиенты могут его игнориров
 | 400 | `invalid_request_error` | пустые `messages`, невалидный JSON, `Content-Type` не JSON, конфликт provider-заголовка |
 | 400 | `max_tokens_too_large` | `max_tokens` выше лимита шлюза |
 | 401 | `invalid_api_key` | ключ отсутствует/неверен |
-| 402 | `quota_exhausted` | бесплатная квота upstream исчерпана (обычно `quota_exhausted`) |
+| 402 | код upstream (например, `quota_exhausted`) | upstream сообщил об исчерпании квоты/нужен платный тариф; шлюз добавляет `hint`, `Retry-After` сохраняется |
 | 403 | `admin_forbidden` | нет доступа к `/admin/*` |
 | 404 | `model_not_found` | неизвестный namespace/model |
 | 404 | `provider_not_found` | неизвестный provider в admin reset |

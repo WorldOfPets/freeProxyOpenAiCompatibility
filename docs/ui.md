@@ -302,7 +302,7 @@ stdout. Access log `/v1/chat/completions`: метод/путь/статус/дл
 (`0.0.0.0`/`::` → `127.0.0.1`), `compatibility.maxTokensField = "max_tokens"`,
 `streamUsage: false`, `models` по текущим alias'ам.
 
-При пустом `FP_API_KEYS`/`FP_ALLOW_ANONYMOUS=true` — `anonymous_mode: true`,
+При пустом `FP_API_KEYS` и `FP_ALLOW_ANONYMOUS=true` — `anonymous_mode: true`,
 комментарий про `FREEPROXY_API_KEY=local` (ключ не вставляется). `.env` не
 читается.
 

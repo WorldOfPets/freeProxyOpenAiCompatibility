@@ -4,14 +4,16 @@
 The checker scans ``docs/**/*.md`` and validates that every document has
 exactly one H1 heading, a non-empty introduction before the first H2, no
 overlong non-table prose lines and is reachable from ``README.md`` through
-relative Markdown links (including image links nested in link labels such as
-``[![alt](img)](docs/target.md)``). Fenced code blocks are ignored for Markdown
-checks.
+relative inline Markdown links (including image links nested in link labels
+such as ``[![alt](img)](docs/target.md)``). Reference-style links
+(``[label][id]`` with link definitions) and raw HTML ``<a href>`` links are not
+followed for reachability. Fenced code blocks are ignored for Markdown checks.
+Files are decoded as UTF-8, tolerating a leading byte order mark (BOM).
 
-Missing ``docs/`` or ``README.md`` and non-UTF-8 Markdown files are reported as
-findings instead of being silently skipped or raising a traceback. When
-``README.md`` is missing, reachability is not evaluated and no documents are
-reported as orphans.
+Missing ``docs/`` or ``README.md``, non-UTF-8 files and unreadable files
+(``OSError``/permission errors) are reported as findings instead of being
+silently skipped or raising a traceback. When ``README.md`` is missing,
+reachability is not evaluated and no documents are reported as orphans.
 
 Usage:
     uv run python scripts/check_docs_structure.py [ROOT]
@@ -69,7 +71,7 @@ def iter_lines(path: Path) -> Iterator[tuple[int, str, bool]]:
     """Yield (line number, line, in_fence) honouring ``` and ~~~ blocks."""
     fence_char: str | None = None
     fence_length = 0
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
         stripped = line.lstrip()
         if fence_char is None:
             match = FENCE_RE.match(stripped)
@@ -220,6 +222,7 @@ def local_markdown_target(root: Path, source: Path, destination: str) -> Path | 
 
 def reachable_markdown(root: Path) -> set[Path]:
     """Return Markdown files reachable from README.md via relative links."""
+    root = root.resolve()
     readme = root / "README.md"
     if not readme.is_file():
         return set()
@@ -232,7 +235,7 @@ def reachable_markdown(root: Path) -> set[Path]:
         reachable.add(current)
         try:
             destinations = list(iter_link_destinations(current))
-        except UnicodeDecodeError:
+        except (UnicodeDecodeError, OSError):
             continue
         for _line, destination in destinations:
             target = local_markdown_target(root, current, destination)
@@ -271,6 +274,8 @@ def check_structure(path: Path) -> list[tuple[int, str]]:
         lines = list(iter_lines(path))
     except UnicodeDecodeError:
         return [(1, "file is not valid UTF-8")]
+    except OSError as error:
+        return [(1, _read_error_message(error))]
     errors: list[tuple[int, str]] = []
     h1_lines: list[int] = []
     for number, line, in_fence in lines:
@@ -292,16 +297,20 @@ def check_structure(path: Path) -> list[tuple[int, str]]:
     return errors
 
 
-def _read_text(path: Path) -> str | None:
-    """Return UTF-8 file contents, or None when decoding fails."""
-    try:
-        return path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return None
+def _read_error_message(error: OSError) -> str:
+    """Return a readable finding message for a failed file read."""
+    detail = error.strerror or str(error)
+    return f"cannot read file: {detail}"
+
+
+def _read_text(path: Path) -> str:
+    """Return UTF-8 file contents, tolerating a leading BOM."""
+    return path.read_text(encoding="utf-8-sig")
 
 
 def check_root(root: Path) -> list[tuple[Path, int, str]]:
     """Return all (path, line, message) violations under root."""
+    root = root.resolve()
     docs_root = root / "docs"
     if not docs_root.is_dir():
         return [(docs_root, 1, "missing docs directory")]
@@ -311,9 +320,15 @@ def check_root(root: Path) -> list[tuple[Path, int, str]]:
     readme_ok = readme.is_file()
     if not readme_ok:
         findings.append((readme, 1, "missing README.md: cannot check document reachability"))
-    elif _read_text(readme) is None:
-        findings.append((readme, 1, "file is not valid UTF-8"))
-        readme_ok = False
+    else:
+        try:
+            _read_text(readme)
+        except UnicodeDecodeError:
+            findings.append((readme, 1, "file is not valid UTF-8"))
+            readme_ok = False
+        except OSError as error:
+            findings.append((readme, 1, _read_error_message(error)))
+            readme_ok = False
     reachable = reachable_markdown(root) if readme_ok else set()
     for path in docs:
         for line, message in sorted(check_structure(path)):

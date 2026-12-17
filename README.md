@@ -25,7 +25,7 @@
 
 ## Быстрый старт
 
-Linux, DeepSeek (Windows и подробности — [docs/getting-started.md](docs/getting-started.md)):
+Linux, DeepSeek (нужны Chrome/Chromium и аккаунт DeepSeek; Windows и подробности — [docs/getting-started.md](docs/getting-started.md)):
 
 Установить `uv`:
 
@@ -101,6 +101,12 @@ uv run freeproxy-opencode --model freeproxy/deepseek-chat
 
 Windows — [docs/getting-started.md](docs/getting-started.md); ручная установка — [docs/installation.md](docs/installation.md).
 
+Если на Linux Playwright не запускается из-за системных библиотек:
+
+```bash
+sudo uv run playwright install-deps chromium
+```
+
 ## Установка
 
 Python 3.12+, [uv](https://docs.astral.sh/uv/), Chrome/Chromium для входа в веб-чаты и Qwen. Portable/Docker — [docs/portable.md](docs/portable.md), [docker-compose.yml](docker-compose.yml); справка — [docs/installation.md](docs/installation.md).
@@ -160,7 +166,9 @@ uv run freeproxy-check
 uv run python scripts/smoke.py --api-key <ваш-ключ>
 ```
 
-Swagger — `http://127.0.0.1:8080/docs`, UI — `http://127.0.0.1:8080/ui` (admin key или `--local-ui`; [docs/ui.md](docs/ui.md)). `uv run freeproxy-ca install|check|remove` — CA GigaChat; `freeproxy-down`/`freeproxy-logs` — стоп/логи. Подробно — [docs/troubleshooting.md](docs/troubleshooting.md).
+Swagger — `http://127.0.0.1:8080/docs`, UI — `http://127.0.0.1:8080/ui` (admin key или `uv run freeproxy-up --local-ui`;
+[docs/ui.md](docs/ui.md)). `uv run freeproxy-ca install|check|remove` — CA GigaChat; `freeproxy-down`/`freeproxy-logs` — стоп/логи.
+Подробно — [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Ограничения и безопасность
 

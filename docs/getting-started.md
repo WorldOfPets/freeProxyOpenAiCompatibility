@@ -8,7 +8,8 @@ API провайдеров. Ниже — один путь для первого
 
 ## Linux
 
-Нужны терминал и интернет. Права администратора не нужны; команды открываются в терминале (`Ctrl+Alt+T`).
+Нужны терминал, интернет и Chrome/Chromium; команды открываются в терминале (`Ctrl+Alt+T`). Права администратора нужны только
+для системных библиотек Playwright на минимальном Linux (`sudo uv run playwright install-deps chromium`).
 
 ### 1. Установите `uv`
 
@@ -27,6 +28,8 @@ cd freeProxyOpenAiCompatibility-master
 uv sync
 uv run playwright install chromium   # не нужно, если установлен Google Chrome
 ```
+
+Если Playwright не запускается из-за системных библиотек: `sudo uv run playwright install-deps chromium`.
 
 ### 3. Войдите в DeepSeek
 
@@ -54,7 +57,7 @@ uv run freeproxy-check --model deepseek/deepseek-chat
 
 ## Windows
 
-Нужны PowerShell и интернет. Права администратора не нужны; откройте PowerShell из меню «Пуск».
+Нужны PowerShell, интернет и Chrome/Chromium; права администратора не нужны. Откройте PowerShell из меню «Пуск».
 
 ### 1. Установите `uv`
 
@@ -103,13 +106,14 @@ uv run freeproxy-check --model deepseek/deepseek-chat
 
 | Что вы видите | Что сделать |
 |---|---|
-| `uv: command not found` | Linux: `export PATH="$HOME/.local/bin:$PATH"`; Windows: `$env:Path = "$env:USERPROFILE\.local\bin;$env:Path"` ([troubleshooting.md](troubleshooting.md)). |
+| `uv: command not found` (Linux) или `The term 'uv' is not recognized` (Windows) | Linux: `export PATH="$HOME/.local/bin:$PATH"`; Windows: `$env:Path = "$env:USERPROFILE\.local\bin;$env:Path"` ([troubleshooting.md](troubleshooting.md)). |
 | `not configured` или `401` | Повторите `uv run freeproxy-auth login deepseek`; проверьте вход ([auth.md](auth.md), [troubleshooting.md](troubleshooting.md)). |
 | `503` / `not_ready` | `uv run freeproxy-doctor`, `uv run freeproxy-auth status`; [troubleshooting.md](troubleshooting.md). |
-| Порт 8080 занят | `uv run freeproxy-up --port 8081`, затем `uv run freeproxy-check --base-url http://127.0.0.1:8081 --model deepseek/deepseek-chat` ([troubleshooting.md](troubleshooting.md)). |
-| Chrome не открылся или `captcha_failed` | `uv run playwright install chromium`, затем снова `login deepseek`; для Qwen — [раздел ниже](#если-нужен-qwen), [troubleshooting.md](troubleshooting.md). |
+| Chrome не открылся | `uv run playwright install chromium`; на минимальном Linux — `sudo uv run playwright install-deps chromium`; затем повторите `login deepseek` ([auth.md](auth.md), [troubleshooting.md](troubleshooting.md)). |
+| `captcha_failed` | GLM/Arena не обходят captcha (fail-closed); используйте DeepSeek или [Если нужен Qwen](#если-нужен-qwen) ([troubleshooting.md](troubleshooting.md)). |
 
-Полный список ошибок и диагностика — [troubleshooting.md](troubleshooting.md).
+Порт 8080 занят: `uv run freeproxy-up --port 8081`, затем `uv run freeproxy-check --base-url http://127.0.0.1:8081 --model deepseek/deepseek-chat`
+([troubleshooting.md](troubleshooting.md)). Полный список ошибок и диагностика — [troubleshooting.md](troubleshooting.md).
 
 ## Если нужен Qwen
 

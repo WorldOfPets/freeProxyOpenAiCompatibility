@@ -170,7 +170,8 @@ OpenCode не работает при рабочем SDK: `opencode.jsonc`, `FRE
 
 ### После `freeproxy-up` терминал заполняется буквами/символами
 
-`freeproxy-up` OpenCode не запускает; `--opencode` без TTY (захваченный вывод, запуск из OpenCode) пропускает запуск (подсказка); запустите `opencode` в терминале (`--no-opencode` — синоним).
+`freeproxy-up` OpenCode не запускает; `--opencode` без TTY (захваченный вывод, запуск из OpenCode) пропускает запуск (подсказка);
+запустите `opencode` в терминале. `--no-opencode` — флаг совместимости: запустить только шлюз без OpenCode.
 
 ### Провайдер не появился
 
@@ -186,7 +187,7 @@ OpenCode не работает при рабочем SDK: `opencode.jsonc`, `FRE
 
 ### Модель отвечает, но tools не работают
 
-Native — prompt-shim: сломанный JSON → `malformed_tool_call`; Arena с `tools` не выбирается, демо вычищает `tools`; пробуйте `coding`/`qwen-coder`/`deepseek-chat`. DeepSeek DSML → `tool_calls`; повторный `malformed_tool_call` — сломанная разметка, повторите; `"tools": true`.
+Native — prompt-shim: сломанный JSON → `malformed_tool_call`; Arena с `tools` не выбирается, демо вычищает `tools`; пробуйте `coding`/`qwen/qwen3.7-plus`/`deepseek/deepseek-chat`. DeepSeek DSML → `tool_calls`; повторный `malformed_tool_call` — сломанная разметка, повторите; `"tools": true`.
 
 ### `OpenAI Chat stream ended without finish_reason`
 

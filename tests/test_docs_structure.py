@@ -228,3 +228,95 @@ def test_image_link_nested_in_link_label_reaches_target(tmp_path: Path) -> None:
 
     assert check_root(root) == []
     assert main([str(root)]) == 0
+
+
+def test_bom_document_is_valid(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write(tmp_path / "README.md", "# Root\n\n[A](docs/a.md)\n")
+    doc = tmp_path / "docs" / "a.md"
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    doc.write_bytes(b"\xef\xbb\xbf" + VALID_DOC.encode("utf-8"))
+
+    assert check_structure(doc) == []
+    assert main([str(tmp_path)]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_bom_readme_is_valid(tmp_path: Path) -> None:
+    _write(tmp_path / "docs" / "a.md", VALID_DOC)
+    readme = tmp_path / "README.md"
+    readme.write_bytes(b"\xef\xbb\xbf# Root\n\n[A](docs/a.md)\n")
+
+    assert check_root(tmp_path) == []
+    assert main([str(tmp_path)]) == 0
+
+
+def test_unreadable_document_is_reported_without_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _repo(
+        tmp_path,
+        {"bad.md": VALID_DOC},
+        readme="# Root\n\n[Bad](docs/bad.md)\n",
+    )
+    bad = root / "docs" / "bad.md"
+    bad_resolved = bad.resolve()
+    original_read_text = Path.read_text
+
+    def fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.resolve() == bad_resolved:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+
+    assert check_structure(bad) == [(1, "cannot read file: Permission denied")]
+    assert main([str(root)]) == 1
+    captured = capsys.readouterr()
+    assert "docs/bad.md:1: cannot read file: Permission denied" in captured.out
+    assert captured.err == ""
+
+
+def test_unreadable_readme_is_reported_without_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _repo(
+        tmp_path,
+        {"a.md": VALID_DOC},
+        readme="# Root\n\n[A](docs/a.md)\n",
+    )
+    readme = root / "README.md"
+    readme_resolved = readme.resolve()
+    original_read_text = Path.read_text
+
+    def fake_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.resolve() == readme_resolved:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+
+    assert main([str(root)]) == 1
+    captured = capsys.readouterr()
+    assert "README.md:1: cannot read file: Permission denied" in captured.out
+    assert "orphan document" not in captured.out
+    assert captured.err == ""
+
+
+def test_root_symlink_does_not_create_orphans(tmp_path: Path) -> None:
+    real_root = _repo(
+        tmp_path / "real",
+        {"a.md": VALID_DOC},
+        readme="# Root\n\n[A](docs/a.md)\n",
+    )
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(real_root, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not supported on this platform")
+
+    assert check_root(link) == []
+    assert main([str(link)]) == 0

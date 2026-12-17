@@ -104,7 +104,7 @@ src/freeproxy/
 ├── ui/, templates/ui/, static/ui/                 # /ui router, session/CSRF/CSP, Jinja2 pages, local assets
 └── api/                                           # chat, models, health, admin
 tests/                 # pytest + mock upstream transport
-scripts/               # smoke, check_upstreams, run_upstreams, check_docs_links, check_docs_structure
+scripts/               # smoke, check_upstreams, run_upstreams, check_docs_links, check_docs_structure, check_env_docs
 config/                # provider registry
 examples/opencode.jsonc  # ready-to-use provider for OpenCode V2
 examples/opencode.demo.jsonc  # keyless demo config (Pollinations)
