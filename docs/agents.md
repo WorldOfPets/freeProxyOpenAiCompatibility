@@ -1,7 +1,7 @@
 # Настройка AI-агентов (`freeproxy-setup`)
 
 `freeproxy-setup` подключает AI-агентов к FreeProxyAPI (`http://127.0.0.1:8080/v1`). Клиентский ключ в конфиг **не пишется** — только имя переменной (`FREEPROXY_API_KEY`).
-Термины — [глоссарий](getting-started.md#глоссарий), установка — [installation.md](installation.md).
+Термины — [глоссарий](installation.md#глоссарий), установка — [installation.md](installation.md).
 
 ```bash
 uv sync

@@ -4,7 +4,9 @@
 
 ## Требования
 
-- Python **3.12+**, [uv](https://docs.astral.sh/uv/), Google Chrome или Chromium для Qwen (`uv run playwright install chromium`); Node.js и Go не нужны.
+- Python **3.12+** (uv поставит его при необходимости), [uv](https://docs.astral.sh/uv/), Git — только для `git clone` (без Git распакуйте ZIP-архив `master`).
+- Google Chrome или Chromium нужны только для Qwen (`uv run playwright install chromium`); Node.js и Go не нужны.
+- Для быстрого пути Linux/Windows без Chrome, Playwright и captcha — [getting-started.md](getting-started.md).
 
 ## Мастер `freeproxy-init`
 
@@ -70,6 +72,8 @@ uv run freeproxy-help --json       # реестр {"commands": [...]}
 ### 1. Зависимости
 
 ```bash
+git clone https://github.com/WorldOfPets/freeProxyOpenAiCompatibility.git
+cd freeProxyOpenAiCompatibility
 uv sync
 uv run playwright install chromium   # не нужно, если установлен Google Chrome
 ```
@@ -146,9 +150,34 @@ uv run freeproxy
 ### 4. Проверка
 
 ```bash
-curl http://127.0.0.1:8080/health
-curl -H "Authorization: Bearer <ваш-ключ>" http://127.0.0.1:8080/v1/models
+curl -sS http://127.0.0.1:8080/health
+curl -sS http://127.0.0.1:8080/readyz
+curl -sS -H "Authorization: Bearer <ваш-ключ>" http://127.0.0.1:8080/v1/models
 uv run python scripts/smoke.py --api-key <ваш-ключ>
+```
+
+| Команда | Ожидаемый результат |
+|---|---|
+| `/health` | `"status":"ok"` |
+| `/readyz` | `200` и `"status":"ready"`; `503`: нет живого провайдера |
+| `/v1/models` | `"object":"list"` и непустой `data` |
+
+Первое сообщение через `auto` (OpenAI-совместимый запрос):
+
+```bash
+export FP_KEY="<ваш-ключ>"
+curl -sS -H "Authorization: Bearer $FP_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Привет! Ответь одним предложением."}]}' \
+  http://127.0.0.1:8080/v1/chat/completions
+```
+
+Ожидается `"object":"chat.completion"`, текст в `choices[0].message.content`; `model` — выбранная модель (не `auto`). Поток:
+`"stream":true` и `curl -N`; строки `data: {...}` до `data: [DONE]`. Windows PowerShell ломает кавычки в `-d`: JSON в файл, затем
+`-d "@$env:TEMP\fp-body.json"`:
+
+```powershell
+'{"model":"auto","messages":[{"role":"user","content":"Привет!"}]}' | Set-Content -Path "$env:TEMP\fp-body.json" -Encoding UTF8
+curl.exe -sS -H "Authorization: Bearer $env:FP_KEY" -H "Content-Type: application/json" -d "@$env:TEMP\fp-body.json" http://127.0.0.1:8080/v1/chat/completions
 ```
 
 `scripts/smoke.py` проверяет non-stream (`gateway-ok` отдельным токеном) и SSE до `data: [DONE]` без error-событий; ошибка: `FAIL` и код `1`,
@@ -168,3 +197,22 @@ Claude Code: [agents.md](agents.md).
 
 [configuration.md](configuration.md): окружение и `config/providers.json`; [troubleshooting.md](troubleshooting.md): ошибки; [api.md](api.md):
 endpoints; [rate-limiting.md](rate-limiting.md): лимиты и заголовки.
+
+## Глоссарий
+
+Термины: русская проза: русский, код/API/конфиги/CLI: английский идентификатор; первое упоминание: English в скобках; не смешивать «шлюз» и `gateway` в абзаце.
+
+|Термин|English identifier|Значение|
+|---|---|---|
+|Шлюз|`gateway`|FreeProxyAPI: OpenAI-совместимый вход, проксирует провайдерам.|
+|Провайдер|`provider`|Нативный адаптер к веб-чату (GLM, Qwen, DeepSeek) или демо/Arena.|
+|Алиас|`alias`|Имя модели шлюза (`auto`, `fast`, `coding`, `reasoning`, `vision`, `arena-ai`) с цепочкой резервных маршрутов.|
+|Резервный маршрут (fallback)|`fallback`|Переход алиаса к следующему кандидату до первого байта.|
+|Хранилище токенов|`token store`|Файлы токенов и cookies; историческое `auth store` в коде не переименовано.|
+|Апстрим|`upstream`|Внешний сервис/веб-чат, куда шлюз отправляет запрос.|
+|Нативный провайдер|`native provider`|Встроенный адаптер `src/freeproxy/native/`, без внешнего моста.|
+|Клиентский ключ|`client key`|Ключ `FP_API_KEYS` для авторизации в шлюзе; не токен провайдера.|
+|Админ-ключ (admin key)|`admin key`|Отдельный ключ `/admin/*`; не равен клиентскому.|
+|Верификация|`HITL` (human-in-the-loop)|Ручной шаг: captcha, WAF или вход в браузере; автоматически не обходится.|
+|Egress-прокси (egress proxy)|`egress proxy`|Opt-in пул исходящих прокси для запросов к провайдерам.|
+|Профиль лимитов (rate-limit profile)|`rate_limit_profile`|Лимиты RPM, суточной квоты и concurrency для клиента или провайдера.|

@@ -4,6 +4,14 @@
 
 ## Быстрый запуск
 
+Установка OpenCode V2 (если ещё не установлен):
+
+```bash
+curl -fsSL https://opencode.ai/v2/install | bash
+export PATH="$HOME/.opencode/bin:$PATH"
+opencode --version
+```
+
 ```bash
 uv run freeproxy-up
 uv run freeproxy-up --opencode
@@ -92,6 +100,8 @@ export FREEPROXY_API_KEY="<ключ из FP_API_KEYS>"; opencode
 ## 4. Выбор модели
 
 `/models` → `FreeProxyAPI` → `auto` или другая модель. CLI:
+
+![Выбор модели OpenCode: FreeProxyAPI, Auto (GLM → Qwen → DeepSeek → Arena)](images/getting-started/opencode-model-selection.png)
 
 ```bash
 opencode run --model freeproxy/auto "Что делает этот репозиторий?"

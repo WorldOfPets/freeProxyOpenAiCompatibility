@@ -17,7 +17,7 @@
   <a href="#документация">Документация</a> · <a href="#ограничения-и-безопасность">Безопасность</a>
 </p>
 
-**FreeProxyAPI**: локальный OpenAI-совместимый шлюз к веб-чатам GLM, Qwen, DeepSeek и официальным API GigaChat/YandexGPT (и Arena), без bridge-портов, Node.js/Go. Qwen нужен Chrome/Chromium; GLM fail-closed (captcha не обходится). Термины — [глоссарий](docs/getting-started.md#глоссарий).
+**FreeProxyAPI**: локальный OpenAI-совместимый шлюз к веб-чатам GLM, Qwen, DeepSeek и официальным API GigaChat/YandexGPT (и Arena), без bridge-портов, Node.js/Go. Qwen нужен Chrome/Chromium; GLM fail-closed (captcha не обходится). Термины — [глоссарий](docs/installation.md#глоссарий).
 
 <p align="center">
   <a href="docs/ui.md"><img width="740" alt="Playground FreeProxyAPI: тестовый запрос через шлюз" src="docs/images/getting-started/test-chat.png"></a>
@@ -25,36 +25,12 @@
 
 ## Быстрый старт
 
-Linux, от установки `uv` до запуска OpenCode:
+Одна страница с командами для Linux и Windows, без Chrome и Playwright:
+**[docs/getting-started.md](docs/getting-started.md)**.
 
-```bash
-# 1. uv
-curl -LsSf https://astral.sh/uv/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-
-# 2. OpenCode V2
-curl -fsSL https://opencode.ai/v2/install | bash
-export PATH="$HOME/.opencode/bin:$PATH"
-
-# 3. FreeProxyAPI
-git clone https://github.com/WorldOfPets/freeProxyOpenAiCompatibility.git
-cd freeProxyOpenAiCompatibility
-uv sync
-uv run playwright install chromium   # если нет Google Chrome
-
-# 4. вход в провайдеры (откроется Chrome; войдите и нажмите Enter)
-uv run freeproxy-auth login all
-
-# 5. шлюз: создаст .env с ключами и поднимет http://127.0.0.1:8080
-uv run freeproxy-up
-
-# 6. OpenCode через шлюз (сам подставит FREEPROXY_API_KEY из .env)
-uv run freeproxy-opencode
-```
-
-`freeproxy-auth login` открывает Chrome: войдите, отправьте тестовое сообщение, Enter. `freeproxy-up` создаёт `.env` (ключи не
-печатает, `0600`) и поднимает шлюз в фоне (`uv run freeproxy-down` остановит). Мастер — `uv run freeproxy-init`; Windows —
-[docs/getting-started.md](docs/getting-started.md).
+Нужен только терминал и API-ключ YandexGPT (Folder ID — из консоли Yandex Cloud). Для Qwen —
+[отдельный необязательный раздел](docs/getting-started.md#если-нужен-qwen); подробная ручная установка —
+[docs/installation.md](docs/installation.md).
 
 ## Установка
 
@@ -130,7 +106,7 @@ Swagger — `http://127.0.0.1:8080/docs`, UI — `http://127.0.0.1:8080/ui` (adm
 - **Старт:** [С нуля](docs/getting-started.md) · [Установка](docs/installation.md) · [Конфигурация](docs/configuration.md) · [Portable](docs/portable.md)
 - **Провайдеры:** [Обзор](docs/providers.md) · [GigaChat](docs/gigachat.md) · [YandexGPT](docs/providers/yandexgpt.md) · [Arena](docs/providers/arena-experimental.md) · [Sticky chat](docs/providers/sticky-chat.md)
 - **API и клиенты:** [API](docs/api.md) · [OpenCode](docs/opencode.md) · [Агенты](docs/agents.md) · [UI](docs/ui.md)
-- **Эксплуатация:** [Диагностика](docs/troubleshooting.md) · [Лимиты](docs/rate-limiting.md) · [Egress-прокси](docs/egress-proxy.md) · [Архитектура](docs/architecture.md) · [Глоссарий](docs/getting-started.md#глоссарий)
+- **Эксплуатация:** [Диагностика](docs/troubleshooting.md) · [Лимиты](docs/rate-limiting.md) · [Egress-прокси](docs/egress-proxy.md) · [Архитектура](docs/architecture.md) · [Глоссарий](docs/installation.md#глоссарий)
 - **Разработка:** [Contributing](CONTRIBUTING.md) · [Releases](CONTRIBUTING.md#releases) · [CHANGELOG](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## Разработка
