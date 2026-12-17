@@ -186,7 +186,11 @@ uv run freeproxy-auth status
 - Qwen: `upstream_auth_error` — токен/сессия истекли; `uv run freeproxy-auth login qwen`.
   Если браузер не стартует, native отвечает `503 browser_unavailable` с
   подсказкой `uv run playwright install chromium` (или установите Chrome).
-  Это не HITL-сигнал, сессия не создаётся. `provider_not_configured` — нет
+  Это не HITL-сигнал, сессия не создаётся. Для входа через bundled Chromium
+  можно явно задать `--browser playwright` (глобально до `login`) или
+  `FP_AUTH_BROWSER_CHANNEL=playwright`; automation-браузер может не пройти
+  Access Verification/капчу, поэтому обычный Chrome обычно надёжнее.
+  `provider_not_configured` — нет
   токена; non-parkable: запрос не ждёт 90 c и сразу идёт в fallback/`503`.
 - DeepSeek: `provider_not_configured` — нет токена в `secrets/tokens.json`;
   выполните `uv run freeproxy-auth login deepseek`. Ошибка non-parkable: без

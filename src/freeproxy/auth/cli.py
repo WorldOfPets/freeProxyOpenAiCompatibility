@@ -352,8 +352,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--glm-repo", help="Path to GLM-Free-API checkout")
     parser.add_argument(
         "--browser",
-        choices=("chrome", "chromium"),
-        help="Playwright browser channel: chrome (default) or chromium",
+        choices=("chrome", "chromium", "playwright"),
+        help=(
+            "browser channel: chrome (default), chromium, or playwright "
+            "(bundled Chromium via Playwright; skips system Chrome)"
+        ),
     )
     parser.add_argument(
         "--timeout",

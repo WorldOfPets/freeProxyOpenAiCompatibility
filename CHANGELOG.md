@@ -36,6 +36,13 @@ The release process is described in [docs/release.md](docs/release.md).
   successful start; the formerly explicit opt-in flag was removed. The
   loopback/process-environment safety refusals still apply, and shared or
   proxied hosts must keep an admin key (#212).
+- `freeproxy-auth` now accepts `--browser playwright` (and
+  `FP_AUTH_BROWSER_CHANNEL=playwright`, with `bundled` as an env alias) to
+  launch the bundled Chromium through Playwright and skip the system Google
+  Chrome (`uv run playwright install chromium` is required); `--browser
+  chromium` still only prefers a system Chromium. The automation browser may
+  not pass Qwen Access Verification or captcha, so use this mode deliberately
+  (#212).
 
 ### Fixed
 

@@ -1365,14 +1365,25 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                 )
             findings.extend(probe_findings)
     else:
-        findings.append(
-            Finding(
-                WARN,
-                "browser",
-                f"No chromium-* build found in {cache_dir}.",
-                "uv run playwright install chromium",
+        if channel in {"playwright", "bundled"}:
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"FP_AUTH_BROWSER_CHANNEL={channel} requests bundled Chromium, "
+                    f"but no chromium-* build is installed in {cache_dir}.",
+                    "Run `uv run playwright install chromium`.",
+                )
             )
-        )
+        else:
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"No chromium-* build found in {cache_dir}.",
+                    "uv run playwright install chromium",
+                )
+            )
     return findings
 
 

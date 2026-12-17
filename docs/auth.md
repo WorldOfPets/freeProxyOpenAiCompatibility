@@ -19,12 +19,24 @@ FreeProxyAPI не хранит пароли и не обходит captcha, вк
 
 ```bash
 uv sync
-uv run playwright install chromium   # не нужно, если установлен Google Chrome
+# не нужно при установленном Google Chrome, но обязательно для режима playwright:
+uv run playwright install chromium
 ```
 
 `FP_AUTH_BROWSER_CHANNEL=chrome` (по умолчанию) использует обычный Chrome через
 DevTools-порт, без `--no-sandbox` и automation-флагов Playwright. Это важно для
 Access Verification: слайдер в automation-браузере может не проходить.
+
+`FP_AUTH_BROWSER_CHANNEL=playwright` (в переменной окружения также принимается
+алиас `bundled`) или `uv run freeproxy-auth --browser
+playwright login qwen` запускает bundled Chromium через Playwright и
+пропускает системный Google Chrome; для этого нужен установленный
+`uv run playwright install chromium`. Режим `chromium`
+(`--browser chromium` / `FP_AUTH_BROWSER_CHANNEL=chromium`) лишь предпочитает
+системный Chromium и не форсирует Playwright. Automation-браузер Playwright
+может не пройти Qwen Access Verification/капчу, поэтому включайте
+playwright-режим осознанно: для ручного прохождения проверок обычно надёжнее
+обычный Chrome без automation-флагов.
 
 Если Chrome/Edge лежит нестандартно:
 
@@ -59,9 +71,16 @@ uv run freeproxy-auth login yandex  # API-ключ + folder ID, без брау�
 uv run freeproxy-auth login all
 ```
 
-`--browser` принимает только `chrome` (по умолчанию) или `chromium`, а
-`--timeout` должен быть целым числом больше нуля; иначе команда завершается
-с ошибкой аргументов (exit code `2`).
+`--browser` — глобальная опция до подкоманды (`login`): принимает `chrome`
+(по умолчанию), `chromium` или `playwright`. `playwright` запускает bundled
+Chromium через Playwright без поиска системного Chrome (нужен
+`uv run playwright install chromium`), например
+`uv run freeproxy-auth --browser playwright login qwen`; `chromium` лишь
+предпочитает системный Chromium. То же самое можно задать через
+`FP_AUTH_BROWSER_CHANNEL=playwright`. Для Qwen Access Verification/капчи
+обычный Chrome (режим по умолчанию) обычно надёжнее: automation-браузер
+Playwright может не пройти слайдер/WAF. `--timeout` должен быть целым числом
+больше нуля; иначе команда завершается с ошибкой аргументов (exit code `2`).
 
 `login all` авторизует DeepSeek, Qwen и GLM. Arena и YandexGPT в него не
 входят и подключаются только явными командами `login arena` и `login yandex`.

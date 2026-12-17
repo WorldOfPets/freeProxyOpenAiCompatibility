@@ -32,6 +32,14 @@ verification-сигнал: HITL-сессия не создаётся, сырой
 пути профиля в ответ не попадают. `provider_not_configured` (нет токена) тоже
 non-parkable: без 90-секундного ожидания и HITL-сессии.
 
+Для входа можно явно выбрать bundled Chromium через Playwright:
+`uv run freeproxy-auth --browser playwright login qwen` или
+`FP_AUTH_BROWSER_CHANNEL=playwright` (в env допускается алиас `bundled`; нужен
+`uv run playwright install chromium`, системный Chrome пропускается). Учтите: automation-браузер Playwright может не
+пройти Access Verification/капчу Qwen; обычный Chrome без automation-флагов
+(режим по умолчанию) обычно надёжнее для ручной проверки. `--browser chromium`
+лишь предпочитает системный Chromium и не форсирует Playwright.
+
 Если Qwen показывает Access Verification внутри сервиса, запустите его с
 `FP_QWEN_HEADLESS=false`, пройдите проверку в открывшемся окне и повторите
 запрос; либо используйте профиль, авторизованный `freeproxy-auth`. WAF-challenge

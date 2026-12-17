@@ -377,3 +377,129 @@ def test_find_browser_checks_chromium_first_for_chromium_channel(monkeypatch):
         "google-chrome-stable",
         "microsoft-edge",
     ]
+
+
+@pytest.mark.parametrize(
+    ("channel", "expected"),
+    [
+        ("playwright", True),
+        ("Playwright", True),
+        (" playwright ", True),
+        ("bundled", True),
+        ("BUNDLED", True),
+        ("chrome", False),
+        ("chromium", False),
+        ("", False),
+    ],
+)
+def test_is_playwright_only(channel: str, expected: bool):
+    assert capture._is_playwright_only(channel) is expected
+
+
+@pytest.mark.parametrize("channel", ["playwright", "bundled"])
+def test_auth_paths_read_playwright_channel_from_env(tmp_path, monkeypatch, channel: str):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_AUTH_BROWSER_CHANNEL", channel)
+
+    assert AuthPaths.from_env().browser_channel == channel
+
+
+def test_cli_parser_accepts_playwright_channel_before_login():
+    from freeproxy.auth import cli as auth_cli
+
+    parser = auth_cli.build_parser()
+    args = parser.parse_args(["--browser", "playwright", "login", "qwen"])
+    assert args.browser == "playwright"
+    assert args.command == "login"
+    assert args.provider == "qwen"
+
+    with pytest.raises(SystemExit) as info:
+        parser.parse_args(["--browser", "nosuch", "login", "qwen"])
+    assert info.value.code == 2
+
+
+class _RecordingChromium:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def launch_persistent_context(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        raise _StopCapture
+
+
+class _RecordingPlaywright:
+    def __init__(self, chromium: _RecordingChromium) -> None:
+        self.chromium = chromium
+
+
+class _RecordingPlaywrightManager:
+    def __init__(self, playwright: _RecordingPlaywright) -> None:
+        self.playwright = playwright
+
+    async def __aenter__(self) -> _RecordingPlaywright:
+        return self.playwright
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("channel", "headless"),
+    [("playwright", False), ("playwright", True), ("bundled", False)],
+)
+async def test_capture_playwright_only_skips_system_chrome(
+    tmp_path, monkeypatch, capsys, channel: str, headless: bool
+):
+    chromium = _RecordingChromium()
+    monkeypatch.setattr(
+        capture,
+        "async_playwright",
+        lambda: _RecordingPlaywrightManager(_RecordingPlaywright(chromium)),
+    )
+    monkeypatch.setattr(
+        capture, "_find_browser", lambda *args, **kwargs: pytest.fail("_find_browser called")
+    )
+    paths = AuthPaths(browser_dir=tmp_path / "browser", browser_channel=channel)
+
+    with pytest.raises(_StopCapture):
+        await capture.capture("qwen", paths, headless=headless)
+
+    assert len(chromium.calls) == 1
+    kwargs = chromium.calls[0]
+    assert kwargs["channel"] is None
+    assert kwargs["user_data_dir"] == str(paths.browser_profile("qwen").resolve())
+    assert kwargs["viewport"] == {"width": 1440, "height": 900}
+    assert "--disable-blink-features=AutomationControlled" in kwargs["args"]
+    assert "--no-proxy-server" in kwargs["args"]
+    if not headless:
+        assert "Режим Playwright: открываю bundled Chromium" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["chrome", "chromium"])
+async def test_capture_system_channel_still_launches_system_chrome(
+    tmp_path, monkeypatch, channel: str
+):
+    launched: list[tuple[str, Any, str]] = []
+
+    def fake_launch(browser_path: str, profile_dir: Any, port: int, url: str) -> Any:
+        launched.append((browser_path, profile_dir, url))
+        raise _StopCapture
+
+    chromium = _RecordingChromium()
+    monkeypatch.setattr(capture, "_find_browser", lambda *args, **kwargs: "/fake/chrome")
+    monkeypatch.setattr(capture, "_launch_chrome", fake_launch)
+    monkeypatch.setattr(
+        capture,
+        "async_playwright",
+        lambda: _RecordingPlaywrightManager(_RecordingPlaywright(chromium)),
+    )
+    paths = AuthPaths(browser_dir=tmp_path / "browser", browser_channel=channel)
+
+    with pytest.raises(_StopCapture):
+        await capture.capture("qwen", paths)
+
+    assert launched
+    assert launched[0][0] == "/fake/chrome"
+    assert chromium.calls == []

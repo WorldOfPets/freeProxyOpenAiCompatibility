@@ -54,7 +54,7 @@
 | `FP_CHAT_LOCK_TIMEOUT_SECONDS` | `60` | сколько ждать lease диалога `(provider, conversation_key)`; при занятом последнем target — `429 chat_busy` с `Retry-After` не больше 30 с, при следующем target busy уходит в fallback |
 | `FP_CHAT_SESSION_MAX_ENTRIES` | `256` | максимум sticky-chat записей; самые старые вытесняются, активные lease не трогаются, upstream-чаты при вытеснении не удаляются |
 | `FP_AUTH_BROWSER_DIR` | `secrets/browser` | профили Playwright |
-| `FP_AUTH_BROWSER_CHANNEL` | `chrome` | `chrome` или `chromium` |
+| `FP_AUTH_BROWSER_CHANNEL` | `chrome` | браузер для `freeproxy-auth login`: `chrome` (обычный Chrome, рекомендуется для Qwen Access Verification), `chromium` (предпочитает системный Chromium, но не форсирует Playwright) или `playwright` (bundled Chromium через Playwright, системный Chrome пропускается; нужен `uv run playwright install chromium`; automation-браузер может не пройти капчу/WAF). В переменной окружения/`.env` принимается алиас `bundled` для режима Playwright; в `--browser` доступны только `chrome`, `chromium`, `playwright` |
 | `FP_AUTH_CHROME_PATH` | пусто | путь к Chrome/Edge для auth |
 | `FP_AUTH_TIMEOUT_SECONDS` | `600` | таймаут входа в секундах, целое `> 0` |
 | `FP_AUTH_PASSPHRASE` | пусто | парольная фраза для `freeproxy-auth profile export/import` (окружение или `.env`); если не задана, CLI спросит скрыто. `clear --provider all` удаляет её из `.env`; лучше не держать фразу рядом с архивом |

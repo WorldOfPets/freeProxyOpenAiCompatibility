@@ -3353,3 +3353,57 @@ def test_egress_disabled_giga_tls_check_is_not_error(tmp_path: Path) -> None:
         for item in findings
         if item.level == ERROR and item.check == "egress" and "GIGA_VERIFY_SSL" in item.message
     ]
+
+
+@pytest.mark.parametrize("channel", ["playwright", "bundled"])
+def test_playwright_channel_checks_bundled_chromium_not_system_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
+    cache = tmp_path / "pw-cache"
+    bundled = _bundled_chromium_exe(cache)
+    system_chrome = _executable_file(_chrome_exe_path(tmp_path, "system-chrome"))
+    probed: list[Path] = []
+
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: cache)
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [system_chrome])
+    monkeypatch.setattr(
+        doctor,
+        "_probe_browser_executable",
+        lambda executable: probed.append(Path(executable)) or True,
+    )
+
+    findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": channel})
+
+    assert not [item for item in findings if item.level == WARN]
+    assert any(item.level == OK and "Bundled Chromium found" in item.message for item in findings)
+    assert not any("Chrome-compatible browser found" in item.message for item in findings)
+    assert probed == [bundled]
+
+
+@pytest.mark.parametrize("channel", ["playwright", "bundled"])
+def test_playwright_channel_without_bundled_warns_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
+    cache = tmp_path / "pw-cache"
+    system_chrome = _executable_file(_chrome_exe_path(tmp_path, "system-chrome"))
+
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: cache)
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [system_chrome])
+    monkeypatch.setattr(
+        doctor,
+        "_probe_browser_executable",
+        lambda executable: pytest.fail("must not probe system Chrome"),
+    )
+
+    findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": channel})
+
+    warnings = [item for item in findings if item.level == WARN and item.check == "browser"]
+    assert warnings
+    assert any(
+        f"FP_AUTH_BROWSER_CHANNEL={channel}" in item.message and "bundled Chromium" in item.message
+        for item in warnings
+    )
+    assert any("uv run playwright install chromium" in (item.hint or "") for item in warnings)
+    assert not any("Chrome-compatible browser found" in item.message for item in findings)

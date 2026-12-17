@@ -352,3 +352,27 @@ async def test_capture_lock_error_on_channel_does_not_try_bundled_fallback(tmp_p
     assert "Call log" not in text
     assert len(chromium.calls) == 1
     assert chromium.calls[0]["channel"] == "chrome"
+
+
+@pytest.mark.asyncio
+async def test_capture_playwright_channel_still_checks_profile_lock(tmp_path, monkeypatch):
+    paths = AuthPaths(
+        store=tmp_path / "secrets" / "tokens.json",
+        browser_dir=tmp_path / "secrets" / "browser",
+        browser_channel="playwright",
+    )
+    profile = paths.browser_profile("qwen")
+    _install_lock(profile, "host-8282")
+
+    monkeypatch.setattr(browser_lock, "is_pid_alive", lambda pid: pid == 8282)
+    monkeypatch.setattr(browser_lock, "process_command", lambda pid: "python -m freeproxy server")
+    monkeypatch.setattr(
+        capture, "async_playwright", lambda: pytest.fail("Playwright must not start")
+    )
+
+    with pytest.raises(AuthCaptureError) as info:
+        await capture.capture("qwen", paths)
+
+    text = str(info.value)
+    assert "PID 8282" in text
+    assert "uv run freeproxy-down" in text

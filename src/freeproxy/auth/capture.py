@@ -223,6 +223,11 @@ def _clean_headers(headers: dict[str, str], spec: ProviderSpec) -> dict[str, str
     return cleaned
 
 
+def _is_playwright_only(channel: str) -> bool:
+    """Return True when the channel requests bundled Chromium via Playwright."""
+    return channel.strip().lower() in {"playwright", "bundled"}
+
+
 def _find_browser(channel: str, override: str | None = None) -> str | None:
     for candidate in (
         (override or "").strip(),
@@ -414,6 +419,11 @@ async def capture(
                     raise AuthCaptureError(
                         f"{spec.name}: не удалось подключиться к CDP {cdp_url}: {exc}"
                     ) from exc
+            elif not headless and _is_playwright_only(paths.browser_channel):
+                print(
+                    f"[{spec.name}] Режим Playwright: открываю bundled Chromium "
+                    "(системный Chrome пропущен)."
+                )
             elif not headless:
                 chrome_path = _find_browser(paths.browser_channel, paths.chrome_path)
                 if chrome_path:
@@ -447,14 +457,17 @@ async def capture(
                     )
 
             if context is None:
-                fallback_channel = paths.browser_channel
-                if _find_browser(paths.browser_channel, paths.chrome_path) is None:
-                    fallback_channel = ""
-                channel = (
-                    None
-                    if fallback_channel.lower() in {"", "chromium", "bundled"}
-                    else fallback_channel
-                )
+                if _is_playwright_only(paths.browser_channel):
+                    channel: str | None = None
+                else:
+                    fallback_channel = paths.browser_channel
+                    if _find_browser(paths.browser_channel, paths.chrome_path) is None:
+                        fallback_channel = ""
+                    channel = (
+                        None
+                        if fallback_channel.lower() in {"", "chromium", "bundled"}
+                        else fallback_channel
+                    )
                 kwargs: dict[str, Any] = {
                     "user_data_dir": str(profile_dir),
                     "headless": headless,
