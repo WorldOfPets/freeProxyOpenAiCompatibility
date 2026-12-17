@@ -40,6 +40,10 @@ jobs:
         if: runner.os == 'Linux'
         run: uv run python scripts/check_docs_structure.py
 
+      - name: Check env docs
+        if: runner.os == 'Linux'
+        run: uv run python scripts/check_env_docs.py
+
       - name: Format check
         if: runner.os == 'Linux'
         run: uv run ruff format --check .

@@ -23,6 +23,7 @@ uv run ruff check .
 uv run ruff format --check .
 uv run python scripts/check_docs_links.py
 uv run python scripts/check_docs_structure.py
+uv run python scripts/check_env_docs.py
 uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
 uv run pytest -q
 uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
@@ -32,7 +33,7 @@ CI runs same commands.
 
 Docs checks: `check_docs_structure.py` requires one H1 per `docs/**/*.md`, an intro before the first H2, prose lines ≤300
 characters (tables/fenced code excluded), and every doc reachable from `README.md`; `check_docs_links.py` validates relative
-links and heading anchors.
+links and heading anchors; `check_env_docs.py` keeps `.env.example` and `docs/configuration.md` env lists in sync.
 
 ## Type checking
 
@@ -195,7 +196,8 @@ SemVer `MAJOR.MINOR.PATCH`: `MAJOR` incompatible API/behavior; `MINOR` feature/p
    modes, owner, verification date.
 5. Docs examples not pin old version (`/health`, OpenAPI, installation).
 6. `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`,
-   `uv run python scripts/check_docs_links.py`, `uv run python scripts/check_docs_structure.py`, `uv run pytest -q`.
+   `uv run python scripts/check_docs_links.py`, `uv run python scripts/check_docs_structure.py`,
+   `uv run python scripts/check_env_docs.py`, `uv run pytest -q`.
 7. Commit `release: vX.Y.Z` with `uv.lock`, tag `vX.Y.Z`, push tag.
 8. `.github/workflows/release.yml`: core/browser archives, core smoke, `SHA256SUMS`, CycloneDX SBOM, GitHub Release.
 9. Verify assets/`SHA256SUMS`; open new `[Unreleased]` for next cycle.
