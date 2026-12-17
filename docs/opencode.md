@@ -17,7 +17,11 @@ uv run freeproxy-up
 uv run freeproxy-up --opencode
 ```
 
-`freeproxy-up` готовит `.env` и поднимает шлюз; OpenCode — только с `--opencode`. При запущенном шлюзе и `FP_API_KEYS`:
+`freeproxy-up` готовит `.env` и поднимает шлюз: на свежем `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback — keyless UI (очищает
+сгенерированный/пустой admin key, ставит `FP_LOCAL_UI=1`, открывает UI в браузере), существующий реальный `FP_ADMIN_API_KEY` сохраняет (для
+очистки — `--keyless-ui`; `--force-env` с реальным admin key ротирует его и сохраняет admin-защиту; на небезопасном хосте keyless по
+умолчанию не включается, WARNING). OpenCode — только с `--opencode`. При
+запущенном шлюзе и `FP_API_KEYS`:
 
 ```bash
 uv run freeproxy-opencode
@@ -38,10 +42,12 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 
 ## 1. Что должно работать
 
-Авторизованы browser store-провайдеры (`uv run freeproxy-auth login all`; Arena — только opt-in, `--headless` её пропускает; Yandex — `login yandex`), шлюз на `http://127.0.0.1:8080`, ключ `FP_API_KEYS`.
+Авторизован хотя бы один провайдер, например DeepSeek (`uv run freeproxy-auth login deepseek`, или `qwen`). `uv run freeproxy-auth login all`
+авторизует DeepSeek, Qwen и GLM; `login all --headless` идёт по тем же трём провайдерам. Arena — только явный `login arena` при opt-in,
+Yandex — явный `login yandex`. Шлюз на `http://127.0.0.1:8080`, ключ `FP_API_KEYS`.
 
 ```bash
-uv run freeproxy-auth login all
+uv run freeproxy-auth login deepseek
 uv run freeproxy
 curl http://127.0.0.1:8080/health
 curl -H "Authorization: Bearer <ключ>" http://127.0.0.1:8080/v1/models
@@ -65,7 +71,7 @@ Bridge-процессы не нужны ([auth.md](auth.md)). `401` на `/v1/mo
       "compatibility": { "maxTokensField": "max_tokens", "streamUsage": false },
       "models": {
         "auto": {
-          "name": "Auto (GLM → Qwen → DeepSeek → Arena)", "modelID": "auto",
+          "name": "Auto (DeepSeek → Qwen → GLM → Arena)", "modelID": "auto",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
           "limit": { "context": 128000, "output": 8192 }
         }
@@ -101,7 +107,7 @@ export FREEPROXY_API_KEY="<ключ из FP_API_KEYS>"; opencode
 
 `/models` → `FreeProxyAPI` → `auto` или другая модель. CLI:
 
-![Выбор модели OpenCode: FreeProxyAPI, Auto (GLM → Qwen → DeepSeek → Arena)](images/getting-started/opencode-model-selection.png)
+![Выбор модели OpenCode: FreeProxyAPI, Auto (DeepSeek → Qwen → GLM → Arena)](images/getting-started/opencode-model-selection.png)
 
 ```bash
 opencode run --model freeproxy/auto "Что делает этот репозиторий?"
@@ -114,17 +120,17 @@ opencode run --model freeproxy/coding "Напиши тест для rate limiter
 
 | Задача | Модель OpenCode | Что внутри |
 |---|---|---|
-| Обычный чат | `freeproxy/auto` | GLM Flash → Qwen Max → DeepSeek Chat → Arena |
-| Быстрые ответы | `freeproxy/fast` | GLM Flash → Qwen Plus → DeepSeek Chat → Arena |
-| Код, tool calling | `freeproxy/coding` | Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena |
-| Сложные рассуждения | `freeproxy/reasoning` | DeepSeek Reasoner → GLM 5.3 → Qwen Max |
+| Обычный чат | `freeproxy/auto` | DeepSeek Chat → Qwen Max → GLM 5.3 Flash → Arena |
+| Быстрые ответы | `freeproxy/fast` | DeepSeek Chat → Qwen Plus → GLM 5.3 Flash → Arena |
+| Код, tool calling | `freeproxy/coding` | DeepSeek Chat → Qwen 3.7 Plus → GLM 4.7 → Arena |
+| Сложные рассуждения | `freeproxy/reasoning` | DeepSeek Reasoner → Qwen Max → GLM 5.3 |
 | Картинки | `freeproxy/vision` | Qwen 3.8 Max → GLM-5v |
 | Arena (opt-in) | `freeproxy/arena-ai` | Arena → Qwen Max → DeepSeek Chat; tools нет |
 | GigaChat (Сбер) | `freeproxy/giga-ultra` | GigaChat 3 Ultra (также `giga-3-pro`, `giga-2`) |
 | Конкретный провайдер | `freeproxy/glm` и т.п. | без fallback |
 | Демо без входа | `freeproxy-demo/pollinations-demo` | Pollinations Classic при `FP_DEMO_PROVIDER=true` |
 
-Агентные задачи — `coding`; принудительный провайдер — `glm` и т.п. (`X-FreeProxy-Provider` в примере не задан). Демо — [демо](#демо-без-входа-и-ключа-десктопный-opencode).
+Агентные задачи — `coding`; если DeepSeek Chat недоступен, alias уйдёт в Qwen 3.7 Plus или GLM 4.7; принудительный провайдер — `glm` и т.п. (`X-FreeProxy-Provider` в примере не задан). Демо — [демо](#демо-без-входа-и-ключа-десктопный-opencode).
 
 ## Мульти-агентная схема
 

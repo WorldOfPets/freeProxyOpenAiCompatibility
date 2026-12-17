@@ -227,9 +227,13 @@ async def test_startup_launch_failure_releases_playwright(tmp_path, monkeypatch)
     fake = install_playwright(monkeypatch, chromium)
     transport = make_transport(tmp_path)
 
-    with pytest.raises(RuntimeError, match="no chromium"):
+    with pytest.raises(NativeError) as info:
         await transport._ensure_started()
 
+    assert info.value.status_code == 503
+    assert info.value.code == "browser_unavailable"
+    assert "uv run playwright install chromium" in info.value.message
+    assert "no chromium" not in info.value.message
     assert chromium.launch_count == 2
     assert fake.stop_count == 1
     assert_clean(transport)
@@ -242,9 +246,11 @@ async def test_startup_new_context_failure_closes_browser(tmp_path, monkeypatch)
     fake = install_playwright(monkeypatch, chromium)
     transport = make_transport(tmp_path)
 
-    with pytest.raises(RuntimeError, match="context boom"):
+    with pytest.raises(NativeError) as info:
         await transport._ensure_started()
 
+    assert (info.value.status_code, info.value.code) == (503, "browser_unavailable")
+    assert "context boom" not in info.value.message
     assert browser.close_count == 1
     assert fake.stop_count == 1
     assert_clean(transport)
@@ -257,9 +263,11 @@ async def test_startup_new_page_failure_closes_context_and_browser(tmp_path, mon
     fake = install_playwright(monkeypatch, chromium)
     transport = make_transport(tmp_path)
 
-    with pytest.raises(RuntimeError, match="page boom"):
+    with pytest.raises(NativeError) as info:
         await transport._ensure_started()
 
+    assert (info.value.status_code, info.value.code) == (503, "browser_unavailable")
+    assert "page boom" not in info.value.message
     assert browser.contexts and browser.contexts[0].close_count == 1
     assert browser.close_count == 1
     assert fake.stop_count == 1
@@ -273,9 +281,11 @@ async def test_startup_goto_failure_closes_context_and_browser(tmp_path, monkeyp
     fake = install_playwright(monkeypatch, chromium)
     transport = make_transport(tmp_path)
 
-    with pytest.raises(RuntimeError, match="goto boom"):
+    with pytest.raises(NativeError) as info:
         await transport._ensure_started()
 
+    assert (info.value.status_code, info.value.code) == (503, "browser_unavailable")
+    assert "goto boom" not in info.value.message
     assert browser.contexts and browser.contexts[0].close_count == 1
     assert browser.close_count == 1
     assert fake.stop_count == 1
@@ -291,8 +301,9 @@ async def test_retry_after_failed_startup_succeeds(tmp_path, monkeypatch):
     fake = install_playwright(monkeypatch, chromium)
     transport = make_transport(tmp_path)
 
-    with pytest.raises(RuntimeError, match="transient"):
+    with pytest.raises(NativeError) as info:
         await transport._ensure_started()
+    assert info.value.code == "browser_unavailable"
     assert_clean(transport)
 
     await transport._ensure_started()
@@ -608,9 +619,12 @@ async def test_proxy_failure_is_marked_on_navigation_error(tmp_path, monkeypatch
     failures: list[tuple[int, str]] = []
     transport = make_proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
 
-    with pytest.raises(RuntimeError, match="ERR_PROXY_CONNECTION_FAILED"):
+    with pytest.raises(NativeError) as info:
         await transport._ensure_started()
 
+    assert info.value.status_code == 503
+    assert info.value.code == "browser_unavailable"
+    assert "ERR_PROXY_CONNECTION_FAILED" not in info.value.message
     assert failures == [(1, "RuntimeError")]
     assert browser.close_count == 1
     assert fake.stop_count == 1
@@ -625,9 +639,11 @@ async def test_local_launch_error_does_not_mark_proxy_failure(tmp_path, monkeypa
     failures: list[tuple[int, str]] = []
     transport = make_proxied_transport(tmp_path, proxy=(1, dict(PROXY)), failures=failures)
 
-    with pytest.raises(RuntimeError, match="chrome missing"):
+    with pytest.raises(NativeError) as info:
         await transport._ensure_started()
 
+    assert (info.value.status_code, info.value.code) == (503, "browser_unavailable")
+    assert "chrome missing" not in info.value.message
     assert failures == []
     assert browser.close_count == 1
     assert_clean(transport)

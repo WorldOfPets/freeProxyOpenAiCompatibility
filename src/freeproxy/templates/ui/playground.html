@@ -1,11 +1,11 @@
 {% extends "base.html" %}
 {% from "icons.html" import icon %}
-{% block title %}Playground — FreeProxyAPI{% endblock %}
+{% block title %}Чат — FreeProxyAPI{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
-    <p class="eyebrow">Проверка</p>
-    <h1>Тестовый чат</h1>
+    <p class="eyebrow">Чат</p>
+    <h1>Чат</h1>
     <p class="lead">
       Запрос идёт через <code>POST /v1/chat/completions</code> с SSE-стримингом и
       обычным роутингом алиасов. Клиентский ключ остаётся на сервере.
@@ -22,7 +22,7 @@
 <noscript>
   <div class="callout callout--info" role="note">
     <span class="callout__icon">{{ icon("info", 18) }}</span>
-    <p>Тестовый чат требует JavaScript: форма скрыта, потому что запрос выполняется
+    <p>Чат требует JavaScript: форма скрыта, потому что запрос выполняется
       через <code>fetch</code> и SSE.</p>
   </div>
 </noscript>

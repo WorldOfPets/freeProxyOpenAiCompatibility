@@ -461,6 +461,7 @@ def clean_demo_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith("FP_"):
             monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("freeproxy.doctor._probe_browser_executable", lambda executable: True)
 
 
 def test_demo_launcher_refuses_explicit_opt_out(

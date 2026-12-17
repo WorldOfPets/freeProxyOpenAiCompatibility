@@ -13,38 +13,71 @@ FreeProxyAPI пароли не хранит, captcha не обходит (GLM: `
 ## 1. Подготовка
 ```bash
 uv sync
-uv run playwright install chromium   # не нужно, если установлен Google Chrome
+uv run playwright install chromium   # не нужно при Chrome; обязательно для режима playwright
 ```
 
 `FP_AUTH_BROWSER_CHANNEL=chrome` (дефолт): Chrome через DevTools-порт, без `--no-sandbox`/automation-флагов Playwright (Access Verification: слайдер может не проходить); путь — `FP_AUTH_CHROME_PATH=D:/Apps/Chrome/chrome.exe`.
-`freeproxy-doctor`: стандартные пути macOS/Windows/Linux + `FP_AUTH_CHROME_PATH`. Bundled Chromium — `PLAYWRIGHT_BROWSERS_PATH`, иначе
-`~/Library/Caches/ms-playwright` (macOS)/`~/.cache/ms-playwright` (Linux); `AuthPaths` читает `.env`/env процесса. `freeproxy-auth`
-экспортирует его перед Playwright; шлюз/Docker — только env (`Dockerfile`).
+`FP_AUTH_BROWSER_CHANNEL` валидируется runtime: допустимы `chrome`, `chromium`, `playwright`, `bundled`, иначе ошибка значения;
+`freeproxy-doctor` предупреждает о неизвестном канале (`Unknown FP_AUTH_BROWSER_CHANNEL=...`). Отсутствующий/неисполняемый
+`FP_AUTH_CHROME_PATH` (в том числе каталог или файл без `x`) игнорируется runtime с откатом на автоопределение/Chromium; doctor
+выводит WARN `ignored, runtime falls back to auto-detected browsers` и продолжает проверку остальных кандидатов.
+`FP_AUTH_BROWSER_CHANNEL=playwright` (в env также алиас `bundled`) или `uv run freeproxy-auth --browser playwright login qwen` запускает
+bundled Chromium через Playwright и **пропускает** системный Google Chrome (нужен `uv run playwright install chromium`). Режим
+`chromium` (`--browser chromium` / env) лишь предпочитает системный Chromium и не форсирует Playwright. Automation-браузер Playwright
+может не пройти Qwen Access Verification/капчу — включайте режим осознанно; для ручных проверок обычно надёжнее обычный Chrome.
+`freeproxy-doctor`: стандартные пути macOS/Windows/Linux + `FP_AUTH_CHROME_PATH`; найденный Chrome/Chromium проверяется коротким
+headless-запуском с временным профилем и allowlist env (только PATH/HOME/locale/display и т.п., без унаследованных `FP_*`/`GIGA_*`/proxy-секретов),
+`--no-proxy-server` и `--host-resolver-rules=MAP * ~NOTFOUND`; процесс запускается в отдельной группе/сессии и при таймауте или `Ctrl+C`
+(`KeyboardInterrupt`) завершается вместе с потомками (неработающий бинарник/отсутствующий executable в кэше → WARN с подсказкой
+`uv run playwright install chromium`). Bundled Chromium — `PLAYWRIGHT_BROWSERS_PATH`, иначе `~/Library/Caches/ms-playwright`
+(macOS)/`~/.cache/ms-playwright` (Linux); `AuthPaths` читает `.env`/env процесса. `freeproxy-auth` экспортирует его перед Playwright;
+шлюз/Docker — только env (`Dockerfile`).
 
 ## 2. Вход
 ```bash
 uv run freeproxy-auth login deepseek
 uv run freeproxy-auth login qwen
-uv run freeproxy-auth login glm
+uv run freeproxy-auth login glm     # fail-closed на captcha, для работы нужен DeepSeek/Qwen
 uv run freeproxy-auth login arena
 uv run freeproxy-auth login yandex
+# или DeepSeek, Qwen и GLM сразу:
 uv run freeproxy-auth login all
 ```
 
-`--browser`: `chrome` (дефолт) или `chromium`; `--timeout`: целое `> 0`; иначе exit code `2`.
+`--browser` — глобальная опция до подкоманды `login`: `chrome` (дефолт), `chromium` или `playwright`
+(`uv run freeproxy-auth --browser playwright login qwen` = bundled Chromium без системного Chrome; нужен
+`uv run playwright install chromium`; `chromium` лишь предпочитает системный Chromium). `--timeout`: целое `> 0`; иначе exit code `2`.
 
-Arena: cookies `arena-auth-prod-v1.0`/`.1`, Cloudflare/reCAPTCHA вручную, после входа тест-сообщение + Enter; `login all --headless` Arena
-пропускает (видимый Chrome; одиночный `login arena --headless` — нет). `login all`: DeepSeek, Qwen, GLM, Arena, Yandex; Yandex не
-пропускается (браузер не открывается, ключ/folder ID в терминале). [providers/arena-experimental.md](providers/arena-experimental.md).
+`login all` авторизует DeepSeek, Qwen и GLM; `login all --headless` идёт по тем же трём провайдерам без спец-пропусков. Arena и YandexGPT
+в него не входят: Arena — только явный `login arena` (cookies `arena-auth-prod-v1.0`/`.1`, Cloudflare/reCAPTCHA вручную, после входа
+тест-сообщение + Enter; `login arena --headless` не блокируется, но для Cloudflare/reCAPTCHA нужен видимый Chrome), Yandex — только явный
+`login yandex` (браузер не открывается, ключ/folder ID в терминале). [providers/arena-experimental.md](providers/arena-experimental.md).
 
 Chrome с persistent-профилем `secrets/browser/<provider>`; вход, чат; Qwen/GLM — тест-сообщение обновляет токен/Baxia/device-заголовки; **Enter** — затем CLI читает токен (не старую/пустую сессию); токен/cookies/заголовки → `secrets/tokens.json` (0600), значения **не печатаются**.
 
-`login yandex` (без браузера): `https://console.yandex.cloud/`, скрыто API-ключ (`getpass`)/folder ID (`input`); в store — только `api_key`/`folder_id`. Пустой ключ: `login all` пропускает, явный `login yandex` — ошибка.
+`login yandex` (без браузера): `https://console.yandex.cloud/`, скрыто API-ключ (`getpass`)/folder ID (`input`); в store — только `api_key`/`folder_id`. `login all` Yandex не затрагивает; явный `login yandex` с пустым ключом — ошибка.
 
 Без Enter (профиль авторизован): `uv run freeproxy-auth login qwen --no-confirm`.
 
 ### Профиль браузера
 Профили — `secrets/browser/<provider>`; другой аккаунт — закрыть браузер, удалить профиль.
+
+### Занятый профиль Qwen
+Профиль `secrets/browser/qwen` общий для gateway (native Qwen держит его, пока работает) и `freeproxy-auth login qwen`. Если gateway уже
+использовал Qwen-браузер или другое окно Chrome/Chromium держит профиль, повторный `login qwen` получит понятную ошибку о занятом
+профиле с PID и подсказкой (вместо сырого `ProcessSingleton`/`SingletonLock: File exists`). Остановите gateway, войдите и запустите снова:
+
+```bash
+uv run freeproxy-down
+uv run freeproxy-auth login qwen
+uv run freeproxy-up
+```
+
+Для HITL-сессии `uv run freeproxy-verify --provider qwen` сам освобождает и возвращает профиль. CLI различает владельца по команде:
+gateway/Playwright (`freeproxy`/Python) → остановите gateway; окно Chrome/Chromium → закройте окно; неизвестный процесс показывается с PID.
+Lock с несуществующим, zombie или переиспользованным посторонним PID либо огромным PID CLI считает устаревшим и очищает автоматически;
+некорректный/нечитаемый `SingletonLock` не блокирует вход и не удаляется. Перед удалением PID перепроверяется, чтобы не удалить lock,
+который только что взял новый браузер (TOCTOU). Удалять профиль/lock вручную не нужно.
 
 ### Уже запущенный Chrome
 ```bash
@@ -114,6 +147,9 @@ uv run freeproxy-verify --provider qwen
 CLI: `/admin/verifications/{id}/prepare` + инструкция; после `y` — **тот же** профиль `secrets/browser/<provider>`; пароль/капча вручную, Enter; токен в `secrets/tokens.json`, `complete`. Ожидающий запрос повторяется.
 
 GLM: HITL нет; captcha/auth — `verification_action=none` (login не делает native GLM chat-capable после удаления legacy solver).
+`provider_not_configured` (нет токена/кредов) — non-parkable: запрос не ждёт `FP_VERIFICATION_HOLD_SECONDS` и не создаёт HITL-сессию;
+при следующем кандидате alias сразу уходит в fallback, на последнем получает `503` без `verification.id`.
+
 `--dry-run`/`--no-open` браузер не открывают; `FP_VERIFICATION_MODE=off` — старое поведение (fallback/breaker), `async` — сразу `503` с
 `verification_id`. [verification.md](verification.md).
 

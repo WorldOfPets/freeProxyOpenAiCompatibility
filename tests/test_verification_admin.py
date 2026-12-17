@@ -481,6 +481,57 @@ def test_glm_waf_none_hint_does_not_suggest_glm_verify():
     assert "freeproxy-verify" not in instruction
 
 
+@pytest.mark.parametrize("provider", ["qwen", "deepseek", "arena"])
+def test_provider_not_configured_hints_use_auth_login_not_verify(provider):
+    from freeproxy.verification.instructions import (
+        provider_not_configured_hint,
+        provider_not_configured_instruction,
+    )
+
+    hint = provider_not_configured_hint(provider, "browser_login")
+    instruction = provider_not_configured_instruction(provider, "browser_login")
+    login = f"uv run freeproxy-auth login {provider}"
+    assert login in hint
+    assert "uv run freeproxy-auth status" in hint
+    assert login in instruction
+    assert "uv run freeproxy-auth status" in instruction
+    assert "freeproxy-verify" not in hint
+    assert "freeproxy-verify" not in instruction
+    assert "Chrome" not in instruction
+    assert "терминал" not in instruction.lower()
+
+
+def test_provider_not_configured_preserves_glm_and_env_texts():
+    from freeproxy.verification.instructions import (
+        provider_not_configured_hint,
+        provider_not_configured_instruction,
+    )
+
+    glm_hint = provider_not_configured_hint("glm", "none")
+    glm_instruction = provider_not_configured_instruction("glm", "none")
+    assert "not chat-capable" in glm_hint
+    assert "no HITL session is created for GLM" in glm_hint
+    assert "не станет chat-capable" in glm_instruction
+    assert "HITL-сессия для GLM не создаётся" in glm_instruction
+
+    giga_hint = provider_not_configured_hint("giga", "env_config")
+    giga_instruction = provider_not_configured_instruction("giga", "env_config")
+    assert "GIGA_AUTH_KEY" in giga_hint
+    assert "GIGA_CLIENT_ID/GIGA_CLIENT_SECRET" in giga_hint
+    assert "GIGA_AUTH_KEY" in giga_instruction
+    assert "GIGA_CA_BUNDLE" in giga_instruction
+    assert ".env" in giga_instruction
+    assert "freeproxy-verify" not in giga_hint
+    assert "freeproxy-verify" not in giga_instruction
+
+    yandex_hint = provider_not_configured_hint("yandex", "env_config")
+    yandex_instruction = provider_not_configured_instruction("yandex", "env_config")
+    assert ".env" in yandex_hint
+    assert ".env" in yandex_instruction
+    assert "freeproxy-verify" not in yandex_hint
+    assert "freeproxy-verify" not in yandex_instruction
+
+
 def test_glm_zai_token_passes_auth_validation(tmp_path):
     from freeproxy.auth.store import TokenStore
     from freeproxy.verification.browser import validate_refreshed_credentials

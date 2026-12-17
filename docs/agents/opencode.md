@@ -22,7 +22,7 @@ uv run freeproxy-setup --agent opencode
     "package": "@opencode/ai/providers/openai-compatible",
     "settings": { "baseURL": "http://127.0.0.1:8080/v1", "headerTimeout": 660000, "chunkTimeout": 660000 },
     "compatibility": { "maxTokensField": "max_tokens", "streamUsage": false },
-    "models": { "auto": { "name": "Auto (GLM → Qwen → DeepSeek → Arena)", "modelID": "auto",
+    "models": { "auto": { "name": "Auto (DeepSeek → Qwen → GLM → Arena)", "modelID": "auto",
       "capabilities": { "tools": true, "input": ["text"], "output": ["text"], "freeform": [] },
       "limit": { "context": 128000, "output": 8192 } } }
   } } }

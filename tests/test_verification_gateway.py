@@ -13,7 +13,9 @@ from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProviderConfig, ProxyConfig
 from freeproxy.errors import ProviderBusy, ProviderUnavailable, RateLimitExceeded
 from freeproxy.native.arena import ArenaBrowserTransport
-from freeproxy.native.qwen import QwenBrowserTransport
+from freeproxy.native.common import NativeError
+from freeproxy.native.glm import GlmService
+from freeproxy.native.qwen import BROWSER_UNAVAILABLE_MESSAGE, QwenBrowserTransport
 
 from .conftest import completion, gateway, make_provider, make_settings, sse_response
 
@@ -2357,3 +2359,538 @@ async def test_non_parkable_fallback_for_giga_env_config_and_waf_ip(
         assert calls == [f"{provider_id}.test", "qwen.test"]
         assert app.state.metrics.providers[provider_id].errors == 1
         assert app.state.runtimes[provider_id].breaker.status()["last_status"] == last_status
+
+
+def _native_qwen_native_config(*, with_fallback: bool = True) -> ProxyConfig:
+    providers = [
+        ProviderConfig(
+            id="qwen",
+            name="Qwen",
+            base_url="http://qwen.native",
+            auth_mode="none",
+            auth_required=False,
+            native="qwen",
+            prefix="qwen",
+            models=["qwen3.7-max"],
+            default_model="qwen3.7-max",
+            models_path="/v1/models",
+            chat_path="/v1/chat/completions",
+            max_rpm=100,
+            max_concurrency=1,
+            timeout_seconds=30,
+            verification=True,
+        )
+    ]
+    alias = ["qwen/qwen3.7-max"]
+    if with_fallback:
+        providers.append(
+            make_provider(
+                "deepseek",
+                base_url="http://deepseek.test/v1",
+                prefix="deepseek",
+                models=["deepseek-chat"],
+                default_model="deepseek-chat",
+                api_key="deepseek-upstream-key",
+                session_header=True,
+            )
+        )
+        alias.append("deepseek/deepseek-chat")
+    return ProxyConfig(providers=providers, aliases={"auto": alias})
+
+
+class _BrowserUnavailableQwenTransport:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.closed = False
+
+    async def open_completion(self, prompt: str, model: str, tools: list[dict[str, Any]]) -> Any:
+        self.calls += 1
+        raise NativeError(503, BROWSER_UNAVAILABLE_MESSAGE, "browser_unavailable")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_native_provider_not_configured_falls_back_without_parking(
+    tmp_path, auth_headers, monkeypatch
+):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return completion(model="deepseek-chat", content="deepseek answer")
+
+    settings = make_settings(
+        auth_store_path=tmp_path / "missing-tokens.json",
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+    )
+    async with gateway(settings, _native_qwen_native_config(), handler) as (
+        app,
+        client,
+    ):
+
+        async def fail_verification(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError(
+                "provider_not_configured must not create/park a verification session"
+            )
+
+        monkeypatch.setattr(app.state.verification_broker, "request", fail_verification)
+        monkeypatch.setattr(app.state.verification_broker, "wait", fail_verification)
+        response = await asyncio.wait_for(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers),
+            timeout=2,
+        )
+
+    assert response.status_code == 200
+    assert response.headers["x-freeproxy-provider"] == "deepseek"
+    assert response.json()["choices"][0]["message"]["content"] == "deepseek answer"
+    assert calls == ["deepseek.test"]
+    assert await app.state.verification_broker.list_sessions() == []
+    assert app.state.metrics.snapshot()["verification_requests"] == 0
+    assert app.state.metrics.snapshot()["verification_sessions"] == 0
+    assert app.state.runtimes["qwen"].breaker.status()["last_status"] == 503
+    assert app.state.runtimes["qwen"].breaker.status()["consecutive_failures"] == 1
+    assert app.state.metrics.providers["qwen"].errors == 1
+    assert app.state.proxy._parked_by_client == {}
+    assert app.state.proxy._global_semaphore._value == 10
+
+
+@pytest.mark.asyncio
+async def test_native_provider_not_configured_last_target_returns_failed_without_session(
+    tmp_path, auth_headers, monkeypatch
+):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("native Qwen must not use the outer transport")
+
+    settings = make_settings(
+        auth_store_path=tmp_path / "missing-tokens.json",
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+        global_max_concurrency=1,
+    )
+    async with gateway(
+        settings,
+        _native_qwen_native_config(with_fallback=False),
+        handler,
+    ) as (app, client):
+
+        async def fail_verification(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError(
+                "provider_not_configured must not create/park a verification session"
+            )
+
+        monkeypatch.setattr(app.state.verification_broker, "request", fail_verification)
+        monkeypatch.setattr(app.state.verification_broker, "wait", fail_verification)
+        response = await asyncio.wait_for(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers),
+            timeout=2,
+        )
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["type"] == "verification_required"
+    assert error["code"] == "auth_required"
+    assert error["message"] == "Provider 'qwen' is not configured: no usable credentials"
+    assert "manual verification" not in error["message"].lower()
+    assert "expired authorization" not in error["message"].lower()
+    assert error["verification"]["id"] is None
+    assert error["verification"]["status"] == "failed"
+    assert error["verification"]["reason"] == "auth"
+    assert error["verification"]["action"] == "browser_login"
+    assert "uv run freeproxy-auth login qwen" in error["hint"]
+    assert "uv run freeproxy-auth status" in error["hint"]
+    assert "freeproxy-verify" not in error["hint"]
+    instruction = error["verification"]["instruction"]
+    assert "uv run freeproxy-auth login qwen" in instruction
+    assert "uv run freeproxy-auth status" in instruction
+    assert "freeproxy-verify" not in instruction
+    assert "Chrome" not in instruction
+    assert "терминал" not in instruction.lower()
+    assert "x-freeproxy-verification" not in response.headers
+    assert await app.state.verification_broker.list_sessions() == []
+    assert app.state.metrics.snapshot()["verification_requests"] == 0
+    assert app.state.metrics.snapshot()["verification_sessions"] == 0
+    assert app.state.proxy._parked_by_client == {}
+    assert app.state.runtimes["qwen"].active_requests == 0
+    assert app.state.proxy._global_semaphore._value == 1
+
+
+@pytest.mark.asyncio
+async def test_native_deepseek_not_configured_last_target_hints_auth_login(
+    tmp_path, auth_headers, monkeypatch
+):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("native DeepSeek must not use the outer transport")
+
+    provider = ProviderConfig(
+        id="deepseek",
+        name="DeepSeek",
+        base_url="http://deepseek.native",
+        auth_mode="none",
+        auth_required=False,
+        native="deepseek",
+        prefix="deepseek",
+        models=["deepseek-chat"],
+        default_model="deepseek-chat",
+        models_path="/v1/models",
+        chat_path="/v1/chat/completions",
+        max_rpm=100,
+        max_concurrency=1,
+        timeout_seconds=30,
+        verification=True,
+    )
+    config = ProxyConfig(
+        providers=[provider],
+        aliases={"auto": ["deepseek/deepseek-chat"]},
+    )
+    settings = make_settings(
+        auth_store_path=tmp_path / "missing-tokens.json",
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, config, handler) as (app, client):
+
+        async def fail_verification(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError(
+                "provider_not_configured must not create/park a verification session"
+            )
+
+        monkeypatch.setattr(app.state.verification_broker, "request", fail_verification)
+        monkeypatch.setattr(app.state.verification_broker, "wait", fail_verification)
+        response = await asyncio.wait_for(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers),
+            timeout=2,
+        )
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["type"] == "verification_required"
+    assert error["code"] == "auth_required"
+    assert error["message"] == "Provider 'deepseek' is not configured: no usable credentials"
+    assert "manual verification" not in error["message"].lower()
+    assert "expired authorization" not in error["message"].lower()
+    assert error["verification"]["id"] is None
+    assert error["verification"]["status"] == "failed"
+    assert error["verification"]["reason"] == "auth"
+    assert error["verification"]["action"] == "browser_login"
+    assert "uv run freeproxy-auth login deepseek" in error["hint"]
+    assert "uv run freeproxy-auth status" in error["hint"]
+    assert "freeproxy-verify" not in error["hint"]
+    instruction = error["verification"]["instruction"]
+    assert "uv run freeproxy-auth login deepseek" in instruction
+    assert "uv run freeproxy-auth status" in instruction
+    assert "freeproxy-verify" not in instruction
+    assert "Chrome" not in instruction
+    assert "терминал" not in instruction.lower()
+    assert "x-freeproxy-verification" not in response.headers
+    assert await app.state.verification_broker.list_sessions() == []
+    assert app.state.metrics.snapshot()["verification_requests"] == 0
+    assert app.state.proxy._parked_by_client == {}
+    assert app.state.runtimes["deepseek"].active_requests == 0
+    assert app.state.proxy._global_semaphore._value == 1
+
+
+def test_glm_service_unreadable_auth_store_is_non_parkable(tmp_path):
+    store = tmp_path / "tokens.json"
+    store.write_text("{not json", encoding="utf-8")
+    service = GlmService(store, object())  # type: ignore[arg-type]
+
+    with pytest.raises(NativeError) as info:
+        service._auth()
+
+    assert (info.value.status_code, info.value.code) == (503, "provider_not_configured")
+    assert info.value.verification_reason == "auth"
+    assert info.value.verification_action == "none"
+
+
+@pytest.mark.asyncio
+async def test_gateway_preserves_browser_unavailable_on_last_target(
+    tmp_path, auth_headers, monkeypatch
+):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("qwen", {"token": "qwen-token"})
+    transport = _BrowserUnavailableQwenTransport()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("native Qwen must not use the outer transport")
+
+    settings = make_settings(
+        auth_store_path=store.path,
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+        global_max_concurrency=1,
+    )
+    async with gateway(
+        settings,
+        _native_qwen_native_config(with_fallback=False),
+        handler,
+        native_transports={"qwen": transport},
+    ) as (app, client):
+
+        async def fail_verification(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("browser_unavailable must not create/park a verification session")
+
+        monkeypatch.setattr(app.state.verification_broker, "request", fail_verification)
+        monkeypatch.setattr(app.state.verification_broker, "wait", fail_verification)
+        response = await asyncio.wait_for(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers),
+            timeout=2,
+        )
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == "browser_unavailable"
+    assert error["type"] == "upstream_error"
+    assert error["provider"] == "qwen"
+    assert error["message"] == BROWSER_UNAVAILABLE_MESSAGE
+    assert "uv run playwright install chromium" in error["message"]
+    assert error["param"] is None
+    assert transport.calls == 1
+    assert await app.state.verification_broker.list_sessions() == []
+    assert app.state.metrics.snapshot()["verification_requests"] == 0
+    assert app.state.metrics.snapshot()["verification_sessions"] == 0
+    assert app.state.runtimes["qwen"].breaker.status()["last_status"] == 503
+    assert app.state.metrics.providers["qwen"].errors == 1
+    assert app.state.proxy._parked_by_client == {}
+    assert app.state.runtimes["qwen"].active_requests == 0
+    assert app.state.proxy._global_semaphore._value == 1
+
+
+@pytest.mark.asyncio
+async def test_gateway_browser_unavailable_falls_back_to_next_target(
+    tmp_path, auth_headers, monkeypatch
+):
+    store = TokenStore(tmp_path / "tokens.json")
+    store.upsert("qwen", {"token": "qwen-token"})
+    transport = _BrowserUnavailableQwenTransport()
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return completion(model="deepseek-chat", content="deepseek answer")
+
+    settings = make_settings(
+        auth_store_path=store.path,
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+        global_max_concurrency=1,
+    )
+    async with gateway(
+        settings,
+        _native_qwen_native_config(),
+        handler,
+        native_transports={"qwen": transport},
+    ) as (app, client):
+
+        async def fail_verification(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("browser_unavailable must not create/park a verification session")
+
+        monkeypatch.setattr(app.state.verification_broker, "request", fail_verification)
+        monkeypatch.setattr(app.state.verification_broker, "wait", fail_verification)
+        response = await asyncio.wait_for(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers),
+            timeout=2,
+        )
+
+    assert response.status_code == 200
+    assert response.headers["x-freeproxy-provider"] == "deepseek"
+    assert response.json()["choices"][0]["message"]["content"] == "deepseek answer"
+    assert calls == ["deepseek.test"]
+    assert transport.calls == 1
+    assert await app.state.verification_broker.list_sessions() == []
+    assert app.state.metrics.snapshot()["verification_requests"] == 0
+    assert app.state.runtimes["qwen"].breaker.status()["last_status"] == 503
+    assert app.state.runtimes["qwen"].breaker.status()["consecutive_failures"] == 1
+    assert app.state.metrics.providers["qwen"].errors == 1
+    assert app.state.proxy._parked_by_client == {}
+    assert app.state.proxy._global_semaphore._value == 1
+
+
+@pytest.mark.asyncio
+async def test_gateway_browser_unavailable_uses_safe_message_without_body_message(
+    auth_headers,
+):
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            503,
+            json={
+                "error": {
+                    "message": "sk-secret-should-not-leak folder_id=folder-123",
+                    "type": "upstream_error",
+                    "code": "browser_unavailable",
+                    "param": None,
+                    "raw": "secret /private/path",
+                }
+            },
+        )
+
+    provider = make_provider(
+        "qwen",
+        base_url="http://qwen.test/api",
+        prefix="qwen",
+        models=["qwen3.7-max"],
+        default_model="qwen3.7-max",
+        auth_mode="none",
+        verification=True,
+    )
+    config = ProxyConfig(providers=[provider], aliases={"auto": ["qwen/qwen3.7-max"]})
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+    )
+    async with gateway(settings, config, handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == "browser_unavailable"
+    assert error["type"] == "upstream_error"
+    assert error["provider"] == "qwen"
+    assert error["message"] == BROWSER_UNAVAILABLE_MESSAGE
+    assert "uv run playwright install chromium" in error["message"]
+    assert "sk-secret-should-not-leak" not in response.text
+    assert "folder-123" not in response.text
+    assert "secret /private/path" not in response.text
+    assert calls == 1
+    assert await app.state.verification_broker.list_sessions() == []
+    assert app.state.metrics.snapshot()["verification_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gateway_browser_unavailable_is_not_retried_before_fallback(auth_headers):
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        calls.append(host)
+        if host == "qwen.test":
+            return httpx.Response(
+                503,
+                json={
+                    "error": {
+                        "message": "browser failed",
+                        "type": "upstream_error",
+                        "code": "browser_unavailable",
+                        "param": None,
+                    }
+                },
+            )
+        return completion(model="deepseek-chat", content="fallback")
+
+    qwen = make_provider(
+        "qwen",
+        base_url="http://qwen.test/api",
+        prefix="qwen",
+        models=["qwen3.7-max"],
+        default_model="qwen3.7-max",
+        auth_mode="none",
+        verification=True,
+        max_retries=2,
+    )
+    deepseek = make_provider(
+        "deepseek",
+        base_url="http://deepseek.test/v1",
+        prefix="deepseek",
+        models=["deepseek-chat"],
+        default_model="deepseek-chat",
+        api_key="deepseek-upstream-key",
+        session_header=True,
+    )
+    config = ProxyConfig(
+        providers=[qwen, deepseek],
+        aliases={"auto": ["qwen/qwen3.7-max", "deepseek/deepseek-chat"]},
+    )
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+    )
+    async with gateway(settings, config, handler) as (app, client):
+        response = await client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.headers["x-freeproxy-provider"] == "deepseek"
+    assert calls == ["qwen.test", "deepseek.test"]
+    assert app.state.metrics.providers["qwen"].errors == 1
+    assert app.state.runtimes["qwen"].breaker.status()["last_status"] == 503
+    assert app.state.runtimes["qwen"].breaker.status()["consecutive_failures"] == 1
+    assert await app.state.verification_broker.list_sessions() == []
+    assert app.state.metrics.snapshot()["verification_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gateway_browser_unavailable_is_not_retried_on_last_target(auth_headers, monkeypatch):
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            503,
+            json={
+                "error": {
+                    "message": "browser failed",
+                    "type": "upstream_error",
+                    "code": "browser_unavailable",
+                    "param": None,
+                }
+            },
+        )
+
+    qwen = make_provider(
+        "qwen",
+        base_url="http://qwen.test/api",
+        prefix="qwen",
+        models=["qwen3.7-max"],
+        default_model="qwen3.7-max",
+        auth_mode="none",
+        verification=True,
+        max_retries=2,
+    )
+    config = ProxyConfig(providers=[qwen], aliases={"auto": ["qwen/qwen3.7-max"]})
+    settings = make_settings(
+        verification_mode="hybrid",
+        verification_hold_seconds=30,
+        verification_ttl_seconds=60,
+        global_max_concurrency=1,
+    )
+    async with gateway(settings, config, handler) as (app, client):
+
+        async def fail_verification(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("browser_unavailable must not create/park a verification session")
+
+        monkeypatch.setattr(app.state.verification_broker, "request", fail_verification)
+        monkeypatch.setattr(app.state.verification_broker, "wait", fail_verification)
+        response = await asyncio.wait_for(
+            client.post("/v1/chat/completions", json=PAYLOAD, headers=auth_headers),
+            timeout=2,
+        )
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == "browser_unavailable"
+    assert error["type"] == "upstream_error"
+    assert error["provider"] == "qwen"
+    assert error["message"] == BROWSER_UNAVAILABLE_MESSAGE
+    assert "uv run playwright install chromium" in error["message"]
+    assert calls == 1
+    assert app.state.metrics.providers["qwen"].errors == 1
+    assert app.state.runtimes["qwen"].breaker.status()["last_status"] == 503
+    assert await app.state.verification_broker.list_sessions() == []
+    assert app.state.metrics.snapshot()["verification_requests"] == 0
+    assert app.state.proxy._parked_by_client == {}
+    assert app.state.runtimes["qwen"].active_requests == 0
+    assert app.state.proxy._global_semaphore._value == 1

@@ -1476,6 +1476,15 @@
       scrollIfNear(node, wasNear);
     }
 
+    function renderAssistantText(node, value) {
+      const formatter = window.FreeProxyChatFormat;
+      if (formatter && typeof formatter.renderChatText === "function") {
+        formatter.renderChatText(node, value, { markdown: true });
+      } else if (node) {
+        node.textContent = value || "";
+      }
+    }
+
     function createTurn(role, content) {
       const wasNear = nearBottom(output);
       const row = create("div", `chat-turn chat-turn--${role}`);
@@ -1487,7 +1496,11 @@
       const bubble = create("div", "chat-turn__bubble");
       const text = create("div", "chat-turn__text");
       if (content) {
-        text.textContent = content;
+        if (role === "assistant") {
+          renderAssistantText(text, content);
+        } else {
+          text.textContent = content;
+        }
       }
       bubble.append(text);
       row.append(head, bubble);
@@ -1509,7 +1522,7 @@
       const turn = ensureAssistantTurn();
       const wasNear = nearBottom(output);
       turn.content += content;
-      turn.text.append(document.createTextNode(content));
+      renderAssistantText(turn.text, turn.content);
       scrollIfNear(output, wasNear);
     }
 

@@ -11,7 +11,8 @@ OpenAI-совместимый API: `/v1/chat/completions`, stateless `/v1/respon
 `change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-`, `sk-placeholder-`; префиксно (`sk-your-...` отклоняется,
 `sk-live-...` проходит); `FP_ADMIN_API_KEY` — то же.
 Заглушка → `Settings`/шлюз падает с `FP_API_KEYS contains a public placeholder` без вывода значения.
-`freeproxy-up --force-env` пересоздаёт `.env` с backup, не чиня placeholder в process environment.
+`freeproxy-up --force-env` пересоздаёт `.env` с backup, не чиня placeholder в process environment; существующий реальный
+`FP_ADMIN_API_KEY` при этом ротируется (новый сгенерированный ключ, admin-защита сохраняется, keyless не включается).
 
 Пустой `FP_API_KEYS` + `FP_ALLOW_ANONYMOUS=true`: без проверки ключа, только loopback (`localhost`, `127.0.0.1`, `::1`);
 сеть — `FP_API_KEYS`. Неверный/нет ключа → `401`:
@@ -21,8 +22,13 @@ OpenAI-совместимый API: `/v1/chat/completions`, stateless `/v1/respon
 ```
 
 Админка: `/admin/*` при `FP_ADMIN_API_KEY` — `X-Admin-Key`/Bearer; без ключа `403`, пока не `FP_LOCAL_UI=1` (тогда
-loopback); без `FP_ADMIN_API_KEY` POST при `FP_LOCAL_UI=1` требует `X-FreeProxy-Admin: true`. `Forwarded`/`X-Forwarded-For`
-→ блок даже от reverse proxy с loopback; reverse proxy/общий хост — всегда `FP_ADMIN_API_KEY`. Keyless loopback:
+loopback); без `FP_ADMIN_API_KEY` POST при `FP_LOCAL_UI=1` требует `X-FreeProxy-Admin: true`. `uv run freeproxy-up` на свежем `.env`/пустом
+`FP_ADMIN_API_KEY` на безопасном loopback по умолчанию включает keyless UI (`FP_LOCAL_UI=1`) и открывает его в браузере; существующий
+реальный `FP_ADMIN_API_KEY` сохраняется, а `--keyless-ui` явно очищает его с бэкапом и пишет `FP_LOCAL_UI=1` (отказ при непустом ключе в process
+env или явном ложном `FP_LOCAL_UI`, без `--force` — на не-loopback/trust-proxy); `--force-env` с существующим реальным admin key ротирует
+его и сохраняет admin-защиту, keyless не включает. Для admin-key UI оставьте/задайте ключ и
+`FP_LOCAL_UI=false`, запускайте `uv run freeproxy` напрямую. `Forwarded`/`X-Forwarded-For`
+→ блок даже от reverse proxy с loopback; reverse proxy/общий хост — всегда `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false`. Keyless loopback:
 `GET`/`HEAD`/`OPTIONS` только loopback и loopback `Host`; чужой `Origin`/`Origin: null` → `403`; `Origin` =
 `scheme://Host[:port]` запроса (`X-Forwarded-Proto` игнорируется). CORS (`FP_CORS_ORIGINS`) — только клиентский API:
 `/admin`, `/admin/*`, `/ui`, `/ui/*` без CORS-заголовков, включая preflight `OPTIONS` и ранние `413`/`408`.
@@ -192,7 +198,7 @@ reasoning не создаётся/не хранится.
 
 ```json
 {"object":"list","data":[
-  {"id":"auto","object":"model","created":0,"owned_by":"freeproxy","provider":"auto","routing":["glm/glm-5.3-flash","qwen/qwen3.7-max","deepseek/deepseek-chat"]},
+  {"id":"auto","object":"model","created":0,"owned_by":"freeproxy","provider":"auto","routing":["deepseek/deepseek-chat","qwen/qwen3.7-max","glm/glm-5.3-flash"]},
   {"id":"glm/glm-4.7","object":"model","created":0,"owned_by":"glm","provider":"glm","root":"glm-4.7"}
 ]}
 ```
@@ -337,6 +343,7 @@ auth и `freeproxy-doctor`); клиенты могут его игнориров
 | 500 | `internal_error` | непредвиденная ошибка (детали в логе) |
 | 502 | `upstream_error` | upstream вернул не-JSON/битый ответ |
 | 503 | `verification_required` | ручная captcha/WAF/auth-проверка (`code`: `captcha_required`, `waf_challenge`, `auth_required`) |
+| 503 | `browser_unavailable` | локальный браузер/Playwright не запустился (Qwen); подсказка `uv run playwright install chromium`, без HITL-сессии |
 | 503 | `provider_unavailable` | кандидаты недоступны/в cooldown |
 | 503 | `provider_busy` | нет слота concurrency |
 | 503 | `gateway_busy` | нет общего слота |
@@ -348,9 +355,13 @@ auth и `freeproxy-doctor`); клиенты могут его игнориров
 captcha/WAF в `hybrid`/`async` → `503 verification_required` с `verification.id` и `X-FreeProxy-Verification*`; в `off` —
 legacy `provider_unavailable`/fallback.
 
-Non-parkable (`waf_ip`, `env_config`, `wait`, `none`) сессию не создают. На следующем target шлюз пишет реальный
+Non-parkable (`provider_not_configured`, `waf_ip`, `env_config`, `wait`, `none`) сессию не создают и не удерживают запрос
+на `FP_VERIFICATION_HOLD_SECONDS`: `provider_not_configured` (нет токена/кредов) сразу даёт fallback или `503` без
+HITL-сессии и без 90-секундного ожидания. На следующем target шлюз пишет реальный
 upstream-статус в breaker/metrics и продолжает fallback (`429` cooldown по `Retry-After`), поэтому 401/403/captcha/WAF
 могут раствориться в успехе другого провайдера; на последнем target — `503 verification_required` без `verification.id`.
+`browser_unavailable` (Qwen) — не verification-сигнал: запрос не паркуется, возвращается `503` с подсказкой
+`uv run playwright install chromium` или выполняется fallback.
 
 Пример `verification_required`:
 
@@ -358,8 +369,8 @@ upstream-статус в breaker/metrics и продолжает fallback (`429`
 {"error":{"message":"Provider 'qwen' requires manual verification: captcha challenge","type":"verification_required","code":"captcha_required","param":null,"provider":"qwen","hint":"Run `uv run freeproxy-verify --provider qwen` and complete the challenge manually in the opened browser profile.","verification":{"id":"ver_abc123","reason":"captcha","action":"browser_captcha","status":"pending","expires_at":"2026-12-04T19:10:00Z","command":"uv run freeproxy-verify --session ver_abc123","instruction":"Откройте профиль ..."}}}
 ```
 
-Повторите запрос после сессии; `Retry-After` — минимальная пауза. Для `waf_ip` и GigaChat `command`/`id` могут быть
-`null` (сессии нет). Подробно: [verification.md](verification.md).
+Повторите запрос после сессии; `Retry-After` — минимальная пауза. Для `waf_ip`, `provider_not_configured` и GigaChat
+`command`/`id` могут быть `null` (сессии нет). Подробно: [verification.md](verification.md).
 
 ## OpenAI SDK
 

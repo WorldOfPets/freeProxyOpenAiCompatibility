@@ -38,7 +38,11 @@ from ..providers.http import ProviderHTTP
 from ..rate_limit import ClientLimitResult
 from ..verification.broker import VerificationBroker, WaitOutcome
 from ..verification.detector import VerificationSignal, classify_error
-from ..verification.instructions import instruction_for
+from ..verification.instructions import (
+    instruction_for,
+    provider_not_configured_hint,
+    provider_not_configured_instruction,
+)
 from ..verification.models import VerificationAction, VerificationReason
 from .routing import ModelRouter, ModelTarget
 
@@ -303,6 +307,14 @@ class ProxyStreamingResponse(StreamingResponse):
 def _error_code_from_body(raw: bytes) -> str | None:
     """Safely extract ``error.code`` from a bounded upstream JSON error body."""
     return _error_facts_from_body(raw)[0]
+
+
+_BROWSER_UNAVAILABLE_CODE = "browser_unavailable"
+_BROWSER_UNAVAILABLE_FALLBACK_MESSAGE = (
+    "Qwen browser could not start. Run `uv run playwright install chromium` "
+    "(or install Google Chrome and set FP_AUTH_BROWSER_CHANNEL / "
+    "FP_AUTH_CHROME_PATH; profile directory: FP_AUTH_BROWSER_DIR)."
+)
 
 
 def _error_facts_from_body(
@@ -1328,6 +1340,30 @@ class ProxyService:
                                     provider=target.provider_id,
                                     code=failure.client_code,
                                 )
+                            if _error_code_from_body(raw) == _BROWSER_UNAVAILABLE_CODE:
+                                # A local browser startup error is never solved
+                                # by retrying the same target, regardless of
+                                # max_retries. On the last target return the
+                                # fixed sanitized 503 (never trust upstream
+                                # message); otherwise fall back immediately.
+                                if target_index + 1 >= len(targets):
+                                    raise UpstreamError(
+                                        _BROWSER_UNAVAILABLE_FALLBACK_MESSAGE,
+                                        provider=target.provider_id,
+                                        status_code=503,
+                                        code=_BROWSER_UNAVAILABLE_CODE,
+                                    )
+                                had_other_failure = True
+                                if upstream_retry_after:
+                                    retry_afters.append(upstream_retry_after)
+                                failures.append(
+                                    {
+                                        "provider": target.provider_id,
+                                        "status": status_code,
+                                        "kind": _BROWSER_UNAVAILABLE_CODE,
+                                    }
+                                )
+                                break
                             if status_code == 429:
                                 had_rate_limit = True
                             else:
@@ -1444,14 +1480,22 @@ class ProxyService:
     def _is_non_parkable(self, signal: VerificationSignal) -> bool:
         """Signals a human browser step cannot solve, so no session is opened.
 
-        An IP-level WAF block, an env-only fix (GigaChat) or a plain "wait"
-        must never create a PENDING session or a second hold.
+        An IP-level WAF block, an env-only fix (GigaChat), a plain "wait" or a
+        missing/unreadable credential store (``provider_not_configured``) must
+        never create a PENDING session or a second hold. Even when a native
+        provider labels the latter as ``auth``/``browser_login``, the request
+        must fall through to the next alias target immediately.
         """
-        return signal.reason is VerificationReason.WAF_IP or signal.action in {
-            VerificationAction.ENV_CONFIG,
-            VerificationAction.WAIT,
-            VerificationAction.NONE,
-        }
+        return (
+            signal.code == "provider_not_configured"
+            or signal.reason is VerificationReason.WAF_IP
+            or signal.action
+            in {
+                VerificationAction.ENV_CONFIG,
+                VerificationAction.WAIT,
+                VerificationAction.NONE,
+            }
+        )
 
     def _verification_error(self, session: Any) -> VerificationRequired:
         payload = session.to_dict()
@@ -1472,6 +1516,17 @@ class ProxyService:
         provider: str,
         signal: VerificationSignal,
     ) -> VerificationRequired:
+        if signal.code == "provider_not_configured":
+            return VerificationRequired(
+                provider=provider,
+                reason=signal.reason,
+                action=signal.action,
+                instruction=provider_not_configured_instruction(provider, signal.action),
+                status="failed",
+                retry_after=self.settings.verification_retry_after_seconds,
+                hint=provider_not_configured_hint(provider, signal.action),
+                message=f"Provider '{provider}' is not configured: no usable credentials",
+            )
         return VerificationRequired(
             provider=provider,
             reason=signal.reason,

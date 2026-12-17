@@ -17,7 +17,7 @@ Failure contract for :func:`check_http_key_safety`:
   authenticated ``/v1/models`` request; the refusal alone does not change its
   exit status.
 * ``freeproxy-up`` converts a refusal into an ``UpError`` (exit code 1) before
-  any HTTP request, doctor run, file write, backup or ``--local-ui`` admin-key
+  any HTTP request, doctor run, file write, backup or ``--keyless-ui`` admin-key
   clear.
 
 Warnings are written to stderr only and never contain the key value.

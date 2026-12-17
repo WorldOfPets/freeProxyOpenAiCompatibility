@@ -234,6 +234,14 @@ def test_chat_failure_surfaces_the_gateway_reason() -> None:
     assert chat.hint == "Check provider auth with `uv run freeproxy-auth status`."
 
 
+def test_ready_hint_recommends_deepseek_first() -> None:
+    assert "uv run freeproxy-auth login deepseek" in check._READY_HINT
+    assert check._READY_HINT.index("login deepseek") < check._READY_HINT.index("qwen")
+    assert "(or qwen / arena)" in check._READY_HINT
+    assert "login glm" not in check._READY_HINT
+    assert "glm" not in check._READY_HINT
+
+
 def test_chat_error_detail_is_bounded_and_single_line() -> None:
     routes = _ok_routes()
     routes[("POST", "/v1/chat/completions")] = httpx.Response(

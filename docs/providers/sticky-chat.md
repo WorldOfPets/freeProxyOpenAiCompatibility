@@ -64,8 +64,8 @@ namespace. Shared-key/multi-agent: уникальный `X-Agent-Session` на �
 изоляции отдельный API key на агента или loopback/single-user. `freeproxy-auth clear` `chat_sessions.json` не
 удаляет: остановите шлюз, удалите файл вручную.
 
-## UI Playground
-`POST /ui/api/test-chat` шлёт полную историю в `/v1/chat/completions`:
+## Чат в UI (бывший Playground)
+`POST /ui/api/test-chat` шлёт полную историю в `/v1/chat/completions`; раздел «Чат» (маршрут `/ui/playground`) поддерживает Sticky chat:
 
 - тело `{"model": "...", "messages": [...], "conversation_id": "ui-...", "max_tokens": 256}`; `prompt` для совместимости; ровно одно из `prompt`/`messages` (иначе `422`);
 - `messages`: 1–100, роли `system|user|assistant`, `content` ≤32 000 (суммарно ≤256 000), последняя `user`; пустой `content` только у `assistant`;
@@ -74,7 +74,7 @@ namespace. Shared-key/multi-agent: уникальный `X-Agent-Session` на �
 
 Native streaming добавляет `X-FreeProxy-Chat-Reused: true|false` только при `X-FreeProxy-Chat-Key`: `true` delta, `false` полный prompt. Без ключа заголовка нет; клиенту только это значение native-target.
 
-SSE `meta` UI: `chat_reused: true|false|null` (`true` delta, `false` полный prompt, `null` нет/неприменимо). Индикатор `reuse` показывает это для полученного ответа.
+SSE `meta` UI: `chat_reused: true|false|null` (`true` delta, `false` полный prompt, `null` нет/неприменимо). Индикатор `reuse` в разделе «Чат» показывает это для полученного ответа.
 
 ## Probe
 ```bash

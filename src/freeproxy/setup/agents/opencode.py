@@ -52,11 +52,11 @@ def _model(
 
 def _config(ctx: SetupContext) -> dict[str, Any]:
     models = {
-        "auto": _model("Auto (GLM → Qwen → DeepSeek → Arena)", "auto"),
-        "fast": _model("Fast (GLM Flash → Qwen Plus → DeepSeek → Arena)", "fast"),
-        "coding": _model("Coding (Qwen Plus → GLM → DeepSeek → Arena)", "coding"),
+        "auto": _model("Auto (DeepSeek → Qwen → GLM → Arena)", "auto"),
+        "fast": _model("Fast (DeepSeek → Qwen Plus → GLM Flash → Arena)", "fast"),
+        "coding": _model("Coding (DeepSeek → Qwen Plus → GLM → Arena)", "coding"),
         "reasoning": _model(
-            "Reasoning (DeepSeek → GLM → Qwen)",
+            "Reasoning (DeepSeek → Qwen → GLM)",
             "reasoning",
             reasoning=True,
             require_reasoning=True,

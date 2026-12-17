@@ -161,22 +161,27 @@ def test_default_provider_config_is_native_and_valid():
         for alias in ("reasoning", "vision"):
             assert all(not target.startswith("arena/") for target in config.aliases[alias]), alias
         assert config.aliases["auto"] == [
-            "glm/glm-5.3-flash",
-            "qwen/qwen3.7-max",
             "deepseek/deepseek-chat",
+            "qwen/qwen3.7-max",
+            "glm/glm-5.3-flash",
             "arena/gemini-3.8-flash-high",
         ]
         assert config.aliases["fast"] == [
-            "glm/glm-5.3-flash",
-            "qwen/qwen3.7-plus",
             "deepseek/deepseek-chat",
+            "qwen/qwen3.7-plus",
+            "glm/glm-5.3-flash",
             "arena/gemini-3.8-flash-high",
         ]
         assert config.aliases["coding"] == [
+            "deepseek/deepseek-chat",
             "qwen/qwen3.7-plus",
             "glm/glm-4.7",
-            "deepseek/deepseek-chat",
             "arena/gemini-3.8-flash-high",
+        ]
+        assert config.aliases["reasoning"] == [
+            "deepseek/deepseek-reasoner",
+            "qwen/qwen3.7-max",
+            "glm/glm-5.3",
         ]
 
 

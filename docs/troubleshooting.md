@@ -39,9 +39,15 @@ uv run freeproxy-doctor --json
 uv run freeproxy-doctor --no-network
 ```
 
-Проверяет `.env`/`Settings`, длины ключей, auth store, GigaChat CA bundle, Playwright/Chromium, `config/providers.json`, egress
-(`FP_PROXY_MODE`/`FP_PROXY_URLS`: URL, private/loopback без `FP_PROXY_ALLOW_PRIVATE`, opt-in, giga + `GIGA_VERIFY_SSL=false`), шлюз
-(`/health`, `/readyz`, `/v1/models`). Exit: `0` без ERROR, `1` есть ERROR. `FP_HOST`: хост/IP без схемы/порта; IPv6: `::1` или `[::1]`.
+Проверяет `.env`/`Settings`, длины ключей, auth store, GigaChat CA bundle, Playwright/Chromium (включая реальный короткий headless-запуск
+найденного браузера с временным профилем и allowlist env без унаследованных `FP_*`/`GIGA_*`/proxy-секретов, `--no-proxy-server` и
+`--host-resolver-rules=MAP * ~NOTFOUND`; процесс в отдельной группе/сессии и при таймауте или `Ctrl+C` (`KeyboardInterrupt`) завершается
+вместе с потомками;
+неработающий бинарник/отсутствующий executable в кэше → WARN с подсказкой `uv run playwright install chromium`), неизвестный
+`FP_AUTH_BROWSER_CHANNEL` → WARN, отсутствующий/неисполняемый `FP_AUTH_CHROME_PATH` → WARN `ignored, runtime falls back to
+auto-detected browsers` с продолжением проверки без override; `config/providers.json`, egress (`FP_PROXY_MODE`/`FP_PROXY_URLS`: URL,
+private/loopback без `FP_PROXY_ALLOW_PRIVATE`, opt-in, giga + `GIGA_VERIFY_SSL=false`), шлюз (`/health`, `/readyz`, `/v1/models`). Exit: `0`
+без ERROR, `1` есть ERROR. `FP_HOST`: хост/IP без схемы/порта; IPv6: `::1` или `[::1]`.
 
 ### `freeproxy-status`
 
@@ -131,13 +137,15 @@ uv run freeproxy-logs --follow
 
 |Платформа|Каталог состояния|
 |---|---|
-|Linux|`$XDG_STATE_HOME/freeproxy` или `~/.local/state/freeproxy`|
+|Linux/macOS|`$XDG_STATE_HOME/freeproxy` или `~/.local/state/freeproxy`|
 |Windows|`%LOCALAPPDATA%\FreeProxyAPI\state`|
 |Portable|`$FP_HOME/state`|
 
-Останавливает только freeproxy (`/proc/<pid>/cmdline` или `Win32_Process`): SIGTERM, при необходимости SIGKILL; Windows: `taskkill` →
-`taskkill /F`. Чужие процессы не трогаются. `--force` без PID-файла: `/health` (payload FreeProxyAPI), поиск PID через `/proc/net/tcp` и fd
-(Linux) или `netstat -ano` (Windows), повторная проверка cmdline; чужой сервис не завершается. `freeproxy-logs`: `gateway.log` оттуда же;
+Останавливает только freeproxy (`/proc/<pid>/cmdline` в Linux, `Win32_Process` в Windows; на macOS/POSIX без `/proc` — `ps` плюс
+реальный исполняемый файл из `ps -o comm=` (`python*`/`freeproxy`), а не только текст аргументов: `tail`/`git`/`cat` с `freeproxy` в
+аргументах не считаются шлюзом): SIGTERM, при необходимости SIGKILL; Windows: `taskkill` → `taskkill /F`. Чужие процессы не трогаются.
+`--force` без PID-файла: `/health` (payload FreeProxyAPI), поиск PID через `/proc/net/tcp` и fd (Linux), `lsof` (macOS/POSIX без `/proc`)
+или `netstat -ano` (Windows), повторная проверка cmdline; чужой сервис не завершается. `freeproxy-logs`: `gateway.log` оттуда же;
 `--path` другой файл.
 
 `freeproxy-up` на POSIX создаёт/приводит каталог состояния к `0700`, `gateway.log` к `0600`; symlink, не-каталог и не-обычный файл
@@ -153,7 +161,8 @@ uv run freeproxy-logs --follow
 ||`2`|неверные аргументы (argparse)|
 
 `--follow` (`tail -f`): переименование/создание файла: переоткрытие с начала; обрезание (`copytruncate`, `> gateway.log`): чтение с 0;
-неполная строка: после `\n`. Linux: `/proc`, Windows: `netstat -ano` и Win32 API. `freeproxy-down --json`:
+неполная строка: после `\n`. `freeproxy-down` и `freeproxy-logs` работают на Linux, macOS и Windows: `/proc` (Linux), `ps`/`lsof` (macOS и
+POSIX без `/proc`), `netstat -ano`/Win32 API (Windows). Portable-сборка macOS не выпускается. `freeproxy-down --json`:
 `{running, pid, action, stopped}`, при ошибке: `{"ok": false, "error": ...}`.
 
 ## Прокси из окружения игнорируется
@@ -194,7 +203,8 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/status
 
 ### `Providers config not found`
 
-`FP_PROVIDERS_FILE` указывает не туда; из корня: `FP_PROVIDERS_FILE=config/providers.json uv run freeproxy`.
+В текущем каталоге нет `config/providers.json` или `FP_PROVIDERS_FILE` указывает не туда. Сообщение подсказывает запустить команду из
+корня проекта; перейдите в корень (`cd freeProxyOpenAiCompatibility`) или задайте `FP_PROVIDERS_FILE=config/providers.json uv run freeproxy`.
 
 ### `Invalid JSON in ...`
 
@@ -217,7 +227,17 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/status
 uv run freeproxy-auth status
 ```
 
-При `not configured`/`EXPIRED`: `uv run freeproxy-auth login <provider>`; перезапуск обычно не нужен (store читается всегда).
+Если `freeproxy-up` напечатал `FreeProxyAPI started, but no provider is authorized yet`, выполните `uv run freeproxy-auth login deepseek`
+(или `login qwen`) и снова запустите `uv run freeproxy-up`. `login all` авторизует DeepSeek, Qwen и GLM; Arena и Yandex — только явные
+`login arena`/`login yandex`; GLM после логина отвечает fail-closed (`captcha_failed`). При `not configured`/`EXPIRED` повторите
+`uv run freeproxy-auth login <provider>`; перезапуск обычно не нужен (store читается всегда). `provider_not_configured` non-parkable: запрос
+не ждёт 90 секунд и не создаёт HITL-сессию, сразу уходит в fallback или получает `503`. Qwen `browser_unavailable`: `uv run playwright
+install chromium` (или Google Chrome); неверный `FP_AUTH_BROWSER_CHANNEL` — ошибка значения (не `browser_unavailable`), а
+отсутствующий/неисполняемый `FP_AUTH_CHROME_PATH` игнорируется с откатом на автоопределение/Chromium. Занятый профиль Qwen
+(`SingletonLock: File exists`): CLI различает gateway/Playwright и окно Chrome/Chromium и показывает PID; остановите gateway
+(`uv run freeproxy-down`), затем `login qwen` и `uv run freeproxy-up` (окно Chrome/Chromium закройте); для HITL —
+`freeproxy-verify --provider qwen`; устаревший/огромный/zombie или переиспользованный чужой PID lock CLI очищает сам с перепроверкой PID
+перед удалением (битый/нечитаемый lock не блокирует вход и не удаляется) ([auth.md](auth.md#занятый-профиль-qwen)).
 Инструкция: [auth.md](auth.md). Arena: `SKIP arena: disabled` выключена в `config/providers.json`;
 ``FAIL arena: native (Arena cookies missing or incomplete; run `uv run freeproxy-auth login arena`)`` повторите login. GigaChat не в token
 store: `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, затем перезапуск: [gigachat.md](gigachat.md).
@@ -273,5 +293,9 @@ curl -X POST http://127.0.0.1:8080/admin/limits/reset \
   -H "X-Admin-Key: <admin-key>"
 ```
 
-Без `FP_ADMIN_API_KEY` админка закрыта. При `FP_LOCAL_UI=1` локальный POST требует ещё `X-FreeProxy-Admin: true` (CSRF); лучше admin key.
+Без `FP_ADMIN_API_KEY` админка закрыта. При `FP_LOCAL_UI=1` локальный POST требует ещё `X-FreeProxy-Admin: true` (CSRF). На свежем
+`.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback `freeproxy-up` по умолчанию очищает сгенерированный/пустой admin key (при изменении
+существующего файла — бэкап) и ставит `FP_LOCAL_UI=1`; существующий реальный `FP_ADMIN_API_KEY` сохраняется (а `--force-env` ротирует
+его, сохраняя admin-защиту), для его очистки — `--keyless-ui`. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и
+запускайте `uv run freeproxy` напрямую.
 Перезапуск сбрасывает in-memory лимиты и breaker'ы.

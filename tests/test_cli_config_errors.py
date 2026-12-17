@@ -188,6 +188,37 @@ def test_freeproxy_missing_providers_file_is_a_clean_config_error(
     assert "Traceback" not in capsys.readouterr().err
 
 
+def test_freeproxy_from_nested_cwd_hints_project_root(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    nested = tmp_path / "work" / "subdir"
+    nested.mkdir(parents=True)
+    monkeypatch.chdir(nested)
+    monkeypatch.delenv("FP_PROVIDERS_FILE", raising=False)
+    monkeypatch.setenv("FP_API_KEYS", KEY)
+    factories: list[object] = []
+
+    def fake_run(target: object, **_kwargs: object) -> None:
+        factories.append(target)
+        assert callable(target)
+        target()
+
+    monkeypatch.setattr(main_module.uvicorn, "run", fake_run)
+
+    with pytest.raises(SystemExit) as excinfo:
+        main_module.cli([])
+
+    assert factories
+    assert _exit_code(excinfo.value) == 1
+    message = str(excinfo.value)
+    assert message.startswith("Configuration error: ")
+    assert "Providers config not found" in message
+    assert "project root" in message
+    assert "config/providers.json" in message
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err + captured.out
+
+
 # --- freeproxy-check --------------------------------------------------------
 
 
