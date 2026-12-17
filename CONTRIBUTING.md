@@ -37,7 +37,7 @@ Docs checks: `check_docs_structure.py` requires one H1 per `docs/**/*.md`, an in
 characters (tables/fenced code excluded), and every doc reachable from `README.md`; `check_docs_links.py` validates relative
 links and heading anchors; `check_env_docs.py` keeps `.env.example` and `docs/configuration.md` env lists in sync;
 `check_docs_budget.py` enforces word budgets: `docs/**/*.md` ≤33 000, `README+CONTRIBUTING+docs` ≤35 000, first-party docs ≤39 000.
-При превышении сначала делается срез; поднимать лимиты только осознанно.
+When over budget, trim docs first; raise limits only deliberately.
 
 ## Type checking
 

@@ -11,7 +11,7 @@ before adding more prose:
   ``SECURITY.md``, ``CODE_OF_CONDUCT.md`` and ``THIRD_PARTY_NOTICES.md``
   (budget 39 000 words).
 
-Words are whitespace-separated tokens, matching ``wc -w``. Non-Markdown files
+Words are whitespace-separated tokens. Non-Markdown files
 under ``docs/`` (images, assets) are ignored.
 
 Usage:
@@ -150,7 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         line = f"{metric.name}: {metric.words} / {metric.budget} words ({metric.files} files)"
         if metric.over_by:
             exceeded = True
-            line += f" — over budget by {metric.over_by}"
+            line += f" - over budget by {metric.over_by}"
         print(line)
     return 1 if exceeded else 0
 

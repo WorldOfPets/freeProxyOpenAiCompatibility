@@ -68,6 +68,8 @@ def test_over_budget_returns_one(
     assert main([str(root)]) == 1
     out = capsys.readouterr().out
     assert "over budget by 1" in out
+    assert " - over budget by 1" in out
+    assert "\u2014" not in out
 
 
 def test_missing_docs_directory_returns_two(
@@ -115,9 +117,74 @@ def test_bom_file_is_readable(tmp_path: Path) -> None:
     assert metrics["docs_md_words"].words == 2
 
 
-def test_main_rejects_missing_root(tmp_path: Path) -> None:
+def test_main_rejects_missing_root(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     assert main([str(tmp_path / "missing")]) == 2
-    assert main([str(tmp_path / "file.md")]) == 2
+    assert "root does not exist" in capsys.readouterr().err
+
+    file_root = tmp_path / "file.md"
+    file_root.write_text("# File\n", encoding="utf-8")
+    assert main([str(file_root)]) == 2
+    assert "root is not a directory" in capsys.readouterr().err
+
+
+def test_empty_docs_directory_returns_two(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "README.md").write_text("# Root\n", encoding="utf-8")
+    (tmp_path / "CONTRIBUTING.md").write_text("# Contrib\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+
+    assert main([str(tmp_path)]) == 2
+    assert "no Markdown files found" in capsys.readouterr().err
+
+
+def test_missing_contributing_returns_two(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "a.md").write_text("# A\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Root\n", encoding="utf-8")
+
+    assert main([str(tmp_path)]) == 2
+    assert "missing CONTRIBUTING.md" in capsys.readouterr().err
+
+
+def test_exact_budget_returns_zero(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _repo(tmp_path, {"a.md": "one two three\n"})
+    monkeypatch.setitem(budget.BUDGETS, "docs_md_words", 3)
+
+    assert main([str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "3 / 3 words" in out
+    assert "over budget" not in out
+
+
+def test_all_metrics_over_budget_returns_one(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _repo(tmp_path, {"a.md": "one two three\n"})
+    for name in ("docs_md_words", "combined_words", "first_party_words"):
+        monkeypatch.setitem(budget.BUDGETS, name, 2)
+
+    assert main([str(root)]) == 1
+    out = capsys.readouterr().out
+    lines = [line for line in out.splitlines() if "over budget by" in line]
+    assert len(lines) == 3
+    for line in lines:
+        assert " - over budget by " in line
+        assert "\u2014" not in line
 
 
 def test_default_root_is_repository_root() -> None:
