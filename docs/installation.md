@@ -39,8 +39,9 @@ uv run freeproxy-up
 генерируется клиентский ключ; на безопасном loopback команда по умолчанию готовит keyless UI: очищает сгенерированный/пустой
 `FP_ADMIN_API_KEY` (с бэкапом для существующего файла), записывает `FP_LOCAL_UI=1` и после успешного запуска автоматически открывает UI
 `http://127.0.0.1:8080/ui` в браузере (если браузер не открылся — откройте URL вручную). UI и `/admin/*` в этом режиме доступны
-только с loopback. Существующий реальный `FP_ADMIN_API_KEY` в `.env` **сохраняется** без изменений и бэкапа, keyless не включается —
-для перехода на keyless нужен явный `uv run freeproxy-up --keyless-ui`. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless
+только с loopback. Существующий реальный `FP_ADMIN_API_KEY` в `.env` **сохраняется** без изменений и бэкапа, keyless не включается (при
+`--force-env` ключ ротируется в новый сгенерированный, admin-защита сохраняется) — для перехода на keyless нужен явный
+`uv run freeproxy-up --keyless-ui`. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless
 по умолчанию не включается: печатается WARNING, gateway запускается, admin key/настройки сохраняются. Ключ в окружении процесса
 оставляет gateway защищённым и admin-настройки `.env` не меняет. Если ни один провайдер не авторизован, сводка печатает
 `FreeProxyAPI started, but no provider is authorized yet`, `next: uv run freeproxy-auth login deepseek` и напоминание `FP_API_KEYS in .env`.
@@ -49,7 +50,8 @@ OpenCode только с `--opencode`.
 [configuration.md](configuration.md#fp_admin_api_key-и-fp_local_ui-при-freeproxy-up).
 
 Режимы: `--dry-run`, `--opencode`/`--no-opencode`, `--no-start`, `--yes` (CA без вопроса), `--force-env` (пересоздать `.env` с
-бэкапом/клиентским ключом), `--keyless-ui` (явно очистить `FP_ADMIN_API_KEY` с бэкапом и включить keyless loopback UI; отказ при
+бэкапом/новым клиентским ключом; прежний реальный `FP_ADMIN_API_KEY` ротируется, admin-защита сохраняется, keyless для него — только с
+`--keyless-ui`), `--keyless-ui` (явно очистить `FP_ADMIN_API_KEY` с бэкапом и включить keyless loopback UI; отказ при
 непустом ключе/ложном `FP_LOCAL_UI` в процессе и без `--force` на не-loopback/trust-proxy), `--port`/`--base-url` (взаимоисключающие, иначе код
 `2`), `--timeout`, `--force` (продолжить при ERROR doctor и разрешить `--keyless-ui` на не-loopback/trust-proxy хосте с предупреждением;
 отказы из-за process environment не обходит). Прежний флаг локального UI удалён — неизвестные флаги отклоняются с кодом `2`.
@@ -61,13 +63,15 @@ POSIX: каталог состояния (`gateway.log`/`gateway.pid`) к `0700`
 не-обычный файл отклоняются с подсказкой без перехода по ссылке и изменения цели. Windows mode bits не применяет.
 
 `--force-env` заменяет заглушку в `.env` (не в process environment), заново генерирует клиентский ключ и выставляет
-`FP_ALLOW_ANONYMOUS=false`; на безопасном loopback затем действует обычный keyless-режим (`FP_ADMIN_API_KEY` очищается, пишется
-`FP_LOCAL_UI=1`), а на небезопасном хосте — WARNING и admin key остаётся. Анонимный loopback: пустой `FP_API_KEYS` +
-`FP_ALLOW_ANONYMOUS=true` вручную; существующий анонимный `up` сохраняет. `FP_*`/`GIGA_*` в `.env` без учёта регистра.
+`FP_ALLOW_ANONYMOUS=false`. Если до запуска в `.env` был реальный `FP_ADMIN_API_KEY`, он ротируется в новый сгенерированный ключ, а
+admin-защита сохраняется (keyless не включается; очистка — только с `--keyless-ui`). Если прежнего реального admin key не было, на
+безопасном loopback затем действует обычный keyless-режим (`FP_ADMIN_API_KEY` очищается, пишется `FP_LOCAL_UI=1`), а на небезопасном
+хосте — WARNING и admin key остаётся. Анонимный loopback: пустой `FP_API_KEYS` + `FP_ALLOW_ANONYMOUS=true` вручную; существующий
+анонимный `up` сохраняет. `FP_*`/`GIGA_*` в `.env` без учёта регистра.
 
 Keyless-режим `freeproxy-up` по умолчанию включается только для свежего `.env`/пустого `FP_ADMIN_API_KEY` на безопасном loopback и рассчитан
-на одну доверенную машину. Существующий реальный `FP_ADMIN_API_KEY` сохраняется (без бэкапа, keyless не включается); для его очистки
-используйте `--keyless-ui`. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless по умолчанию не включается (WARNING, настройки
+на одну доверенную машину. Существующий реальный `FP_ADMIN_API_KEY` сохраняется (без бэкапа, keyless не включается; с `--force-env`
+ротируется и admin-защита сохраняется); для его очистки используйте `--keyless-ui`. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless по умолчанию не включается (WARNING, настройки
 сохраняются), а `--keyless-ui` без `--force` откажет (с `--force` — предупреждение). `--keyless-ui` также отказывает, если
 непустой `FP_ADMIN_API_KEY` задан в окружении процесса или там явно задан ложный `FP_LOCAL_UI` (`false`/`0`/`no`/`off`). Reverse proxy может
 подставить loopback `Host`: на общем или проксируемом хосте оставьте admin key (`FP_ADMIN_API_KEY`, `FP_LOCAL_UI=false`) и запускайте
@@ -216,8 +220,9 @@ curl.exe -sS -H "Authorization: Bearer $env:FP_KEY" -H "Content-Type: applicatio
 `scripts/smoke.py` проверяет non-stream (`gateway-ok` отдельным токеном) и SSE до `data: [DONE]` без error-событий; ошибка: `FAIL` и код `1`,
 `WARN` о модели проверки не отменяет. Swagger: `http://127.0.0.1:8080/docs`. UI: `http://127.0.0.1:8080/ui`; свежий loopback-запуск `uv run
 freeproxy-up` по умолчанию готовит keyless UI (пишет `FP_LOCAL_UI=1`) и открывает его в браузере автоматически (если браузер не
-открылся — откройте URL вручную; первая кнопка меню — «Чат»). Существующий реальный `FP_ADMIN_API_KEY` сохраняется (UI защищён); для
-keyless выполните `uv run freeproxy-up --keyless-ui` (очищает ключ с бэкапом). При ручном запуске `uv run freeproxy` шаблон оставляет UI
+открылся — откройте URL вручную; первая кнопка меню — «Чат»). Существующий реальный `FP_ADMIN_API_KEY` сохраняется (UI защищён;
+`--force-env` ротирует его, сохраняя admin-защиту); для keyless выполните `uv run freeproxy-up --keyless-ui` (очищает ключ с бэкапом).
+При ручном запуске `uv run freeproxy` шаблон оставляет UI
 закрытым: задайте `FP_ADMIN_API_KEY` или включите `FP_LOCAL_UI=1` только на loopback. На общем/проксируемом хосте admin key обязателен и
 запускайте `uv run freeproxy` напрямую. Подробности: [ui.md](ui.md).
 

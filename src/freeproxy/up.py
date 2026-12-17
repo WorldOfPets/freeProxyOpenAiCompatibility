@@ -493,6 +493,7 @@ def _read_existing_admin_key(path: Path) -> str | None:
 AdminUiMode = Literal[
     "clear",
     "preserve-existing",
+    "rotate-existing",
     "preserve-process-admin",
     "preserve-process-local-ui",
     "preserve-unsafe",
@@ -1549,6 +1550,11 @@ def _render_plan(
             "  admin UI     would keep the existing FP_ADMIN_API_KEY (preserved); "
             "pass --keyless-ui to clear it with a backup and set FP_LOCAL_UI=1"
         )
+    elif admin_ui_mode == "rotate-existing":
+        lines.append(
+            "  admin UI     would rotate FP_ADMIN_API_KEY (admin auth preserved); "
+            "pass --keyless-ui to clear it with a backup and set FP_LOCAL_UI=1"
+        )
     elif admin_ui_mode == "preserve-process-admin":
         lines.append(
             "  admin UI     would keep admin auth from FP_ADMIN_API_KEY in the "
@@ -1641,11 +1647,7 @@ def _run(args: argparse.Namespace) -> UpResult:
     else:
         process_admin = (env_value(process_env, "FP_ADMIN_API_KEY") or "").strip()
         process_local_ui = env_value(process_env, "FP_LOCAL_UI")
-        real_existing_admin = (
-            env_plan.action in {"existing", "repaired", "would-repair"}
-            and bool(previous_admin)
-            and not is_placeholder_key(previous_admin or "")
-        )
+        real_existing_admin = bool(previous_admin) and not is_placeholder_key(previous_admin or "")
         if process_admin:
             admin_ui_mode = "preserve-process-admin"
             if not args.dry_run:
@@ -1662,12 +1664,22 @@ def _run(args: argparse.Namespace) -> UpResult:
                     "unchanged."
                 )
         elif real_existing_admin:
-            admin_ui_mode = "preserve-existing"
+            rotating = args.force_env or env_plan.action in {
+                "overwrite",
+                "would-overwrite",
+            }
+            admin_ui_mode = "rotate-existing" if rotating else "preserve-existing"
             if not args.dry_run:
-                print(
-                    f"Admin UI: existing FP_ADMIN_API_KEY in {env_plan.path} is preserved; "
-                    "the UI stays protected."
-                )
+                if rotating:
+                    print(
+                        f"Admin UI: --force-env rotated FP_ADMIN_API_KEY in {env_plan.path}; "
+                        "the UI stays protected."
+                    )
+                else:
+                    print(
+                        f"Admin UI: existing FP_ADMIN_API_KEY in {env_plan.path} is "
+                        "preserved; the UI stays protected."
+                    )
                 print(
                     "  Run `uv run freeproxy-up --keyless-ui` to clear it (with a backup) "
                     "and enable the keyless loopback UI."

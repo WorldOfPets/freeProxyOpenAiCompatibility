@@ -31,7 +31,8 @@ uv run freeproxy
 На свежем `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback `freeproxy-up` по умолчанию очищает сгенерированный/пустой
 `FP_ADMIN_API_KEY` (при изменении существующего `.env` — бэкап), пишет `FP_LOCAL_UI=1` и после запуска открывает `http://127.0.0.1:8080/ui` в
 браузере (если не открылся — откройте URL вручную). Существующий реальный `FP_ADMIN_API_KEY` сохраняется (без бэкапа, keyless не
-включается) до явного `freeproxy-up --keyless-ui`, который очищает ключ с бэкапом. На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true`
+включается) до явного `freeproxy-up --keyless-ui`, который очищает ключ с бэкапом; `--force-env` с существующим реальным admin key
+ротирует его и сохраняет admin-защиту (keyless не включает). На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true`
 keyless по умолчанию не включается (WARNING, admin-настройки сохраняются); для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и
 `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую.
 
@@ -46,8 +47,9 @@ Placeholder в окружении процесса (`export FP_API_KEYS=...`) з
 
 `FP_ADMIN_API_KEY` задан, `X-Admin-Key` неверный; или ключ не задан: `/admin/*` закрыт без `FP_LOCAL_UI=1` (с ним только loopback).
 `freeproxy-up` по умолчанию оставляет `.env` без admin key и пишет `FP_LOCAL_UI=1` только на свежем `.env`/пустом `FP_ADMIN_API_KEY` на
-безопасном loopback; существующий реальный `FP_ADMIN_API_KEY` сохраняется (для keyless — `--keyless-ui`), на небезопасном хосте — WARNING
-без keyless. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую.
+безопасном loopback; существующий реальный `FP_ADMIN_API_KEY` сохраняется (а `--force-env` ротирует его, сохраняя admin-защиту;
+для keyless — `--keyless-ui`), на небезопасном хосте — WARNING без keyless. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и
+`FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую.
 Проверяйте `http://127.0.0.1:8080`, не имя машины/внешний IP.
 
 ## 404

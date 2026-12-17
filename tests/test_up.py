@@ -1433,13 +1433,97 @@ def test_local_ui_force_clears_admin_key_on_a_non_loopback_host(
     assert len(list(tmp_path.glob(".env.bak-*"))) == 1
 
 
-def test_force_env_with_local_ui_ends_with_an_empty_admin_key(
+def test_force_env_with_keyless_ui_ends_with_an_empty_admin_key(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     no_spawn: None,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n", local_ui=False)
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--force-env", "--keyless-ui", "--no-opencode"])
+
+    assert code == 0
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_API_KEYS"] != KEY
+    assert values["FP_ADMIN_API_KEY"] == ""
+    assert values["FP_LOCAL_UI"] == "1"
+    backups = list(tmp_path.glob(".env.bak-*"))
+    assert len(backups) == 2
+    assert any(ADMIN_KEY in backup.read_text(encoding="utf-8") for backup in backups)
+
+
+def test_force_env_rotates_existing_admin_key_without_keyless_ui(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n", local_ui=False)
+    before = env_file.read_text(encoding="utf-8")
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--force-env", "--no-opencode"])
+
+    assert code == 0
+    values = dict(
+        line.split("=", 1)
+        for line in env_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    assert values["FP_API_KEYS"] != KEY
+    assert values["FP_ADMIN_API_KEY"] not in {"", ADMIN_KEY}
+    assert len(values["FP_ADMIN_API_KEY"]) >= 32
+    assert values.get("FP_LOCAL_UI") != "1"
+    backups = list(tmp_path.glob(".env.bak-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == before
+    assert f"FP_ADMIN_API_KEY={ADMIN_KEY}" in backups[0].read_text(encoding="utf-8")
+    assert_private_mode(backups[0])
+    output = capsys.readouterr().out
+    assert "--force-env rotated FP_ADMIN_API_KEY" in output
+    assert "UI stays protected" in output
+    assert "--keyless-ui" in output
+    assert "with a backup" in output
+    assert "Cleared FP_ADMIN_API_KEY" not in output
+
+
+def test_force_env_dry_run_with_existing_admin_key_shows_rotation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n", local_ui=False)
+    before = env_file.read_bytes()
+
+    code = up.main(["--force-env", "--dry-run"])
+
+    assert code == 0
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+    output = capsys.readouterr().out
+    assert "would rotate FP_ADMIN_API_KEY" in output
+    assert "admin auth preserved" in output
+    assert "--keyless-ui" in output
+    assert "would clear FP_ADMIN_API_KEY" not in output
+    assert "local UI     would clear" not in output
+
+
+def test_force_env_without_previous_admin_key_is_keyless_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, local_ui=False)
     _serve(monkeypatch, _handler(expected_key=None))
 
     code = up.main(["--force-env", "--no-opencode"])
@@ -1455,7 +1539,7 @@ def test_force_env_with_local_ui_ends_with_an_empty_admin_key(
     assert values["FP_LOCAL_UI"] == "1"
     backups = list(tmp_path.glob(".env.bak-*"))
     assert len(backups) == 2
-    assert any(ADMIN_KEY in backup.read_text(encoding="utf-8") for backup in backups)
+    assert "Cleared FP_ADMIN_API_KEY" in capsys.readouterr().out
 
 
 def test_force_env_replaces_a_short_admin_key(tmp_path: Path) -> None:

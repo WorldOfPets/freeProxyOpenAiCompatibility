@@ -47,8 +47,8 @@ uv run freeproxy-up
 
 Ожидается `Gateway is up at http://127.0.0.1:8080.`; свежий loopback-запуск по умолчанию готовит keyless UI (пишет `FP_LOCAL_UI=1`) и
 открывает `http://127.0.0.1:8080/ui` в браузере — если браузер не открылся, откройте URL вручную. Существующий реальный
-`FP_ADMIN_API_KEY` в `.env` сохраняется; для keyless — `uv run freeproxy-up --keyless-ui`. Остановить шлюз — `uv run freeproxy-down`,
-посмотреть логи — `uv run freeproxy-logs`.
+`FP_ADMIN_API_KEY` в `.env` сохраняется (`--force-env` ротирует его, сохраняя admin-защиту); для keyless — `uv run freeproxy-up --keyless-ui`.
+Остановить шлюз — `uv run freeproxy-down`, посмотреть логи — `uv run freeproxy-logs`.
 
 ### 5. Проверьте первый запрос
 
@@ -97,8 +97,8 @@ uv run freeproxy-up
 
 Ожидается `Gateway is up at http://127.0.0.1:8080.`; свежий loopback-запуск по умолчанию готовит keyless UI (пишет `FP_LOCAL_UI=1`) и
 открывает `http://127.0.0.1:8080/ui` в браузере — если браузер не открылся, откройте URL вручную. Существующий реальный
-`FP_ADMIN_API_KEY` в `.env` сохраняется; для keyless — `uv run freeproxy-up --keyless-ui`. Остановить шлюз — `uv run freeproxy-down`,
-посмотреть логи — `uv run freeproxy-logs`.
+`FP_ADMIN_API_KEY` в `.env` сохраняется (`--force-env` ротирует его, сохраняя admin-защиту); для keyless — `uv run freeproxy-up --keyless-ui`.
+Остановить шлюз — `uv run freeproxy-down`, посмотреть логи — `uv run freeproxy-logs`.
 
 ### 5. Проверьте первый запрос
 
@@ -114,7 +114,7 @@ uv run freeproxy-check --model deepseek/deepseek-chat
 сгенерированный/пустой admin key (с бэкапом для существующего файла), записывает `FP_LOCAL_UI=1` и после успешного запуска автоматически
 открывает `http://127.0.0.1:8080/ui` в браузере; если браузер не открылся — откройте URL вручную. Существующий реальный `FP_ADMIN_API_KEY`
 **сохраняется** (бэкап не создаётся, keyless не включается) до явного `uv run freeproxy-up --keyless-ui`, который очищает ключ с бэкапом
-и пишет `FP_LOCAL_UI=1`. Первая кнопка в верхнем меню — акцентная **«Чат»** (бывший Playground, маршрут `/ui/playground`).
+и пишет `FP_LOCAL_UI=1`; `--force-env` с существующим реальным admin key ротирует его и сохраняет admin-защиту. Первая кнопка в верхнем меню — акцентная **«Чат»** (бывший Playground, маршрут `/ui/playground`).
 Ответы ассистента в чате рендерят безопасный базовый markdown: `**жирный**`, `__жирный__`, `*курсив*`, `_курсив_` (включая вложенные
 комбинации и `***`); HTML-теги, inline-скрипты и ссылки не интерпретируются, сообщения пользователя показываются как plain text. Копирование
 ответа и история в `sessionStorage` хранят исходный текст.

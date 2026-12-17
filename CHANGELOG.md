@@ -36,12 +36,14 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   start). An existing real `FP_ADMIN_API_KEY` is preserved unless the explicit
   `--keyless-ui` flag is passed, which clears it with a backup, sets
   `FP_LOCAL_UI=1`, and still enforces the loopback/process-environment safety
-  refusals and `--force` rules; the former `--local-ui` flag is no longer
-  accepted. On a non-loopback/trusted-proxy host the default run warns and
-  leaves admin settings unchanged instead of enabling keyless UI, a non-empty
-  process-environment `FP_ADMIN_API_KEY` keeps the gateway protected without
-  changing `.env` admin settings, and an explicitly false process
-  `FP_LOCAL_UI` prevents enabling keyless UI (#212).
+  refusals and `--force` rules; `--force-env` with an existing real admin key
+  rotates it to a new generated key and keeps admin protection (keyless UI is
+  not enabled), so clearing still requires `--keyless-ui`. The former
+  `--local-ui` flag is no longer accepted. On a non-loopback/trusted-proxy host
+  the default run warns and leaves admin settings unchanged instead of enabling
+  keyless UI, a non-empty process-environment `FP_ADMIN_API_KEY` keeps the
+  gateway protected without changing `.env` admin settings, and an explicitly
+  false process `FP_LOCAL_UI` prevents enabling keyless UI (#212).
 - `freeproxy-auth` now accepts `--browser playwright` (and
   `FP_AUTH_BROWSER_CHANNEL=playwright`, with `bundled` as an env alias) to
   launch the bundled Chromium through Playwright and skip the system Google

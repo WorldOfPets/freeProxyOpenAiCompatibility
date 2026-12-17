@@ -11,7 +11,8 @@ OpenAI-совместимый API: `/v1/chat/completions`, stateless `/v1/respon
 `change-me`, `your-`, `your_`, `<`, `sk-your-`, `sk-test-`, `sk-placeholder-`; префиксно (`sk-your-...` отклоняется,
 `sk-live-...` проходит); `FP_ADMIN_API_KEY` — то же.
 Заглушка → `Settings`/шлюз падает с `FP_API_KEYS contains a public placeholder` без вывода значения.
-`freeproxy-up --force-env` пересоздаёт `.env` с backup, не чиня placeholder в process environment.
+`freeproxy-up --force-env` пересоздаёт `.env` с backup, не чиня placeholder в process environment; существующий реальный
+`FP_ADMIN_API_KEY` при этом ротируется (новый сгенерированный ключ, admin-защита сохраняется, keyless не включается).
 
 Пустой `FP_API_KEYS` + `FP_ALLOW_ANONYMOUS=true`: без проверки ключа, только loopback (`localhost`, `127.0.0.1`, `::1`);
 сеть — `FP_API_KEYS`. Неверный/нет ключа → `401`:
@@ -24,7 +25,8 @@ OpenAI-совместимый API: `/v1/chat/completions`, stateless `/v1/respon
 loopback); без `FP_ADMIN_API_KEY` POST при `FP_LOCAL_UI=1` требует `X-FreeProxy-Admin: true`. `uv run freeproxy-up` на свежем `.env`/пустом
 `FP_ADMIN_API_KEY` на безопасном loopback по умолчанию включает keyless UI (`FP_LOCAL_UI=1`) и открывает его в браузере; существующий
 реальный `FP_ADMIN_API_KEY` сохраняется, а `--keyless-ui` явно очищает его с бэкапом и пишет `FP_LOCAL_UI=1` (отказ при непустом ключе в process
-env или явном ложном `FP_LOCAL_UI`, без `--force` — на не-loopback/trust-proxy). Для admin-key UI оставьте/задайте ключ и
+env или явном ложном `FP_LOCAL_UI`, без `--force` — на не-loopback/trust-proxy); `--force-env` с существующим реальным admin key ротирует
+его и сохраняет admin-защиту, keyless не включает. Для admin-key UI оставьте/задайте ключ и
 `FP_LOCAL_UI=false`, запускайте `uv run freeproxy` напрямую. `Forwarded`/`X-Forwarded-For`
 → блок даже от reverse proxy с loopback; reverse proxy/общий хост — всегда `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false`. Keyless loopback:
 `GET`/`HEAD`/`OPTIONS` только loopback и loopback `Host`; чужой `Origin`/`Origin: null` → `403`; `Origin` =

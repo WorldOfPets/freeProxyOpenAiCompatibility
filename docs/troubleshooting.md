@@ -283,6 +283,7 @@ curl -X POST http://127.0.0.1:8080/admin/limits/reset \
 
 Без `FP_ADMIN_API_KEY` админка закрыта. При `FP_LOCAL_UI=1` локальный POST требует ещё `X-FreeProxy-Admin: true` (CSRF). На свежем
 `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback `freeproxy-up` по умолчанию очищает сгенерированный/пустой admin key (при изменении
-существующего файла — бэкап) и ставит `FP_LOCAL_UI=1`; существующий реальный `FP_ADMIN_API_KEY` сохраняется, для его очистки —
-`--keyless-ui`. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую.
+существующего файла — бэкап) и ставит `FP_LOCAL_UI=1`; существующий реальный `FP_ADMIN_API_KEY` сохраняется (а `--force-env` ротирует
+его, сохраняя admin-защиту), для его очистки — `--keyless-ui`. Для admin-key UI оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и
+запускайте `uv run freeproxy` напрямую.
 Перезапуск сбрасывает in-memory лимиты и breaker'ы.

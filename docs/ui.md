@@ -24,7 +24,8 @@ uv run freeproxy
 сгенерированный/пустой admin key (с бэкапом для существующего файла), пишет `FP_LOCAL_UI=1` и после успешного запуска автоматически
 открывает `http://127.0.0.1:8080/ui` в браузере; если браузер не открылся — откройте URL вручную. Существующий реальный
 `FP_ADMIN_API_KEY` **сохраняется** (UI остаётся защищён, бэкап не создаётся) до явного `uv run freeproxy-up --keyless-ui`, который очищает
-ключ с бэкапом и пишет `FP_LOCAL_UI=1`. Admin-key UI: оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false`, можно запускать
+ключ с бэкапом и пишет `FP_LOCAL_UI=1`; `--force-env` с существующим реальным admin key ротирует его и сохраняет admin-защиту (keyless не
+включает). Admin-key UI: оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false`, можно запускать
 `uv run freeproxy` напрямую. UI всегда включён, вне OpenAPI.
 
 ## Доступ
@@ -41,7 +42,8 @@ uv run freeproxy
 3. `FP_ADMIN_API_KEY` пуст, `FP_LOCAL_UI` выключен: `403` даже с loopback.
 
 По умолчанию keyless включается только для свежего `.env`/пустого `FP_ADMIN_API_KEY` на безопасном loopback; существующий реальный
-`FP_ADMIN_API_KEY` сохраняется, а на небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless не включается (WARNING, настройки
+`FP_ADMIN_API_KEY` сохраняется (с `--force-env` ротируется, admin-защита сохраняется), а на небезопасном хосте/при
+`FP_TRUST_PROXY_HEADERS=true` keyless не включается (WARNING, настройки
 сохраняются). `--keyless-ui` (см. «Запуск») отказывается при непустом `FP_ADMIN_API_KEY` в окружении процесса или там явно заданном ложном
 `FP_LOCAL_UI` (`false`/`0`/`no`/`off`); без `--force` — при не-loopback `FP_HOST` (в `.env` или процессе) либо хосте из `--base-url`,
 либо при `FP_TRUST_PROXY_HEADERS=true`. `--force` обходит только unsafe host/trust-proxy проверку с предупреждением, не отказы из-за
