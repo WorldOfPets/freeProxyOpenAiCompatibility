@@ -73,7 +73,13 @@ def _pid_alive_windows(pid: int) -> bool:
     import ctypes
     from ctypes import wintypes
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Linux typeshed stubs omit Windows-only ctypes attributes; look them up dynamically.
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_last_error = ctypes.get_last_error
+    else:
+        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+        get_last_error = getattr(ctypes, "get_last_error")  # noqa: B009
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
@@ -84,7 +90,7 @@ def _pid_alive_windows(pid: int) -> bool:
     handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         # Access denied means the process exists but belongs to another user.
-        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+        return get_last_error() == _ERROR_ACCESS_DENIED
     try:
         code = wintypes.DWORD()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):

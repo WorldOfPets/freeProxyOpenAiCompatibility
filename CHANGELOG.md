@@ -19,6 +19,10 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   deprecated httpx `verify=<str>` path. A missing, unreadable or unloadable CA
   bundle stays fail-closed with `verify=True`, and `scripts/check_upstreams.py`
   reports `native giga` as `FAIL` for an unloadable PEM (#154).
+- CI now also type-checks the Windows code paths with `mypy --platform win32`
+  against a dedicated `mypy-baseline-win32.txt`, and the Linux baseline no
+  longer records the Windows-only `ctypes.WinDLL`/`get_last_error` errors after
+  those lookups became platform-neutral (#231).
 
 ### Fixed
 

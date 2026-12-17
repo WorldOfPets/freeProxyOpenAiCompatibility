@@ -25,6 +25,7 @@ uv run python scripts/check_docs_links.py
 uv run python scripts/check_docs_structure.py
 uv run python scripts/check_env_docs.py
 uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
+uv run mypy src/freeproxy --platform win32 --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt
 uv run pytest -q
 uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 ```
@@ -37,24 +38,35 @@ links and heading anchors; `check_env_docs.py` keeps `.env.example` and `docs/co
 
 ## Type checking
 
-`mypy` covers `src/freeproxy` in Linux-only `Type check` CI job; known errors frozen in `mypy-baseline.txt` (ratchet). Run:
+`mypy` covers `src/freeproxy` in the Linux-runner `Type check` CI job for two platform targets: default Linux
+(`platform = "linux"` in `pyproject.toml`, `mypy-baseline.txt`) and `--platform win32` for Windows code paths
+(`mypy-baseline-win32.txt`). Both are `mypy-baseline` ratchets. Run:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output \
   | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
+uv run mypy src/freeproxy --platform win32 --no-color-output \
+  | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt
 ```
 
-`filter` hides recorded errors, fails on new (`new:` > 0) or resolved (`fixed:` > 0); exit code new + fixed, cap 100. No new type errors; full hints. Fixing an error: resync baseline in same PR:
+`filter` hides recorded errors, fails on new (`new:` > 0) or resolved (`fixed:` > 0); exit code new + fixed, cap 100.
+The Linux typeshed lacks Windows-only APIs (e.g. `msvcrt.locking`), while win32 typeshed lacks POSIX-only APIs
+(e.g. `fcntl.flock`, `os.fchmod`), so each target has its own baseline; the Linux baseline uses no flag
+(`platform = "linux"` from `pyproject.toml`) and Windows uses `--platform win32`.
+No new type errors; full hints. Fixing an error: resync affected baseline in same PR:
 
 ```bash
 uv run mypy src/freeproxy --no-color-output > /tmp/mypy.out || true
 uv run mypy-baseline sync --baseline-path mypy-baseline.txt < /tmp/mypy.out
+uv run mypy src/freeproxy --platform win32 --no-color-output > /tmp/mypy-win32.out || true
+uv run mypy-baseline sync --baseline-path mypy-baseline-win32.txt < /tmp/mypy-win32.out
 ```
 
 `sync` rewrites whole baseline from current output; only for normal type errors (not fatal startup failure); review
 diff (only fixed errors removed). Fatal mypy crash (exit > 1) reported separately in CI. Default format strips line
 numbers (`file.py:0`): code moves don't resync; no `--preserve-position`. After `mypy`/plugin upgrade: resync in
-that dependency PR, note new counts.
+that dependency PR, note new counts. Run `sync` with the matching command: no `--platform` flag for
+`mypy-baseline.txt`, `--platform win32` for `mypy-baseline-win32.txt`.
 
 ## Ground rules
 
