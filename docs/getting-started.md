@@ -1,6 +1,8 @@
 # Быстрый старт: установка и первый запрос
 
-FreeProxyAPI — локальный шлюз (программа на вашем компьютере), который даёт один API, совместимый с OpenAI, к веб-чатам и официальным API провайдеров. Ниже — один путь для первого запуска: без Chrome, Playwright и captcha. Qwen подключается отдельно в [конце страницы](#если-нужен-qwen).
+FreeProxyAPI — локальный шлюз (программа на вашем компьютере), который даёт один API, совместимый с OpenAI, к веб-чатам и официальным
+API провайдеров. Ниже — один путь для первого запуска через DeepSeek: понадобятся Chrome или Chromium и аккаунт DeepSeek. Qwen
+подключается отдельно в [конце страницы](#если-нужен-qwen).
 
 > Секреты не публикуйте: `.env` и `secrets/` остаются на вашем компьютере. Подробная ручная установка и глоссарий — [installation.md](installation.md#глоссарий).
 
@@ -23,14 +25,15 @@ export PATH="$HOME/.local/bin:$PATH"
 curl -fL https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/archive/refs/heads/master.tar.gz | tar xz
 cd freeProxyOpenAiCompatibility-master
 uv sync
+uv run playwright install chromium   # не нужно, если установлен Google Chrome
 ```
 
-### 3. Войдите в YandexGPT
+### 3. Войдите в DeepSeek
 
-Команда попробует открыть консоль Yandex Cloud (https://console.yandex.cloud/), подскажет, где создать API-ключ (ключ доступа), и спросит его (вводится скрыто) и Folder ID — идентификатор каталога.
+Откроется Chrome. Войдите в DeepSeek, откройте чат и отправьте тестовое сообщение (например, `ok`), затем вернитесь в терминал и нажмите Enter — токен и cookies сохранятся в `secrets/`.
 
 ```bash
-uv run freeproxy-auth login yandex
+uv run freeproxy-auth login deepseek
 ```
 
 ### 4. Запустите шлюз
@@ -44,7 +47,7 @@ uv run freeproxy-up
 ### 5. Проверьте первый запрос
 
 ```bash
-uv run freeproxy-check --model yandex/yandexgpt-5.1
+uv run freeproxy-check --model deepseek/deepseek-chat
 ```
 
 Ожидается `Result: gateway answered all checked endpoints.` — шлюз ответил на три служебные проверки и тестовый запрос в чат.
@@ -69,14 +72,15 @@ curl.exe -fL "https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/archiv
 Expand-Archive "$env:TEMP\fp.zip" -DestinationPath "$env:USERPROFILE" -Force
 cd "$env:USERPROFILE\freeProxyOpenAiCompatibility-master"
 uv sync
+uv run playwright install chromium   # не нужно, если установлен Google Chrome
 ```
 
-### 3. Войдите в YandexGPT
+### 3. Войдите в DeepSeek
 
-Команда попробует открыть консоль Yandex Cloud (https://console.yandex.cloud/), подскажет, где создать API-ключ (ключ доступа), и спросит его (вводится скрыто) и Folder ID — идентификатор каталога.
+Откроется Chrome. Войдите в DeepSeek, откройте чат и отправьте тестовое сообщение (например, `ok`), затем вернитесь в терминал и нажмите Enter — токен и cookies сохранятся в `secrets/`.
 
 ```powershell
-uv run freeproxy-auth login yandex
+uv run freeproxy-auth login deepseek
 ```
 
 ### 4. Запустите шлюз
@@ -90,7 +94,7 @@ uv run freeproxy-up
 ### 5. Проверьте первый запрос
 
 ```powershell
-uv run freeproxy-check --model yandex/yandexgpt-5.1
+uv run freeproxy-check --model deepseek/deepseek-chat
 ```
 
 Ожидается `Result: gateway answered all checked endpoints.` — шлюз ответил на три служебные проверки и тестовый запрос в чат.
@@ -100,19 +104,18 @@ uv run freeproxy-check --model yandex/yandexgpt-5.1
 | Что вы видите | Что сделать |
 |---|---|
 | `uv: command not found` | Linux: `export PATH="$HOME/.local/bin:$PATH"`; Windows: `$env:Path = "$env:USERPROFILE\.local\bin;$env:Path"` ([troubleshooting.md](troubleshooting.md)). |
-| `not configured` или `401` | Повторите `uv run freeproxy-auth login yandex`; проверьте API-ключ и Folder ID ([auth.md](auth.md), [troubleshooting.md](troubleshooting.md)). |
+| `not configured` или `401` | Повторите `uv run freeproxy-auth login deepseek`; проверьте вход ([auth.md](auth.md), [troubleshooting.md](troubleshooting.md)). |
 | `503` / `not_ready` | `uv run freeproxy-doctor`, `uv run freeproxy-auth status`; [troubleshooting.md](troubleshooting.md). |
-| Порт 8080 занят | `uv run freeproxy-up --port 8081`, затем `uv run freeproxy-check --base-url http://127.0.0.1:8081 --model yandex/yandexgpt-5.1` ([troubleshooting.md](troubleshooting.md)). |
-| `captcha_failed` или нужен Qwen | [Если нужен Qwen](#если-нужен-qwen) и [troubleshooting.md](troubleshooting.md). |
+| Порт 8080 занят | `uv run freeproxy-up --port 8081`, затем `uv run freeproxy-check --base-url http://127.0.0.1:8081 --model deepseek/deepseek-chat` ([troubleshooting.md](troubleshooting.md)). |
+| Chrome не открылся или `captcha_failed` | `uv run playwright install chromium`, затем снова `login deepseek`; для Qwen — [раздел ниже](#если-нужен-qwen), [troubleshooting.md](troubleshooting.md). |
 
 Полный список ошибок и диагностика — [troubleshooting.md](troubleshooting.md).
 
 ## Если нужен Qwen
 
-Qwen работает через Chrome/Chromium и ручную проверку; для первого запуска это необязательно:
+Qwen работает через тот же Chrome/Chromium и ручную проверку; для первого запуска это необязательно:
 
 ```bash
-uv run playwright install chromium   # если нет Google Chrome
 uv run freeproxy-auth login qwen
 ```
 

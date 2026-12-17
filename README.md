@@ -25,16 +25,26 @@
 
 ## Быстрый старт
 
-Одна страница с командами для Linux и Windows, без Chrome и Playwright:
-**[docs/getting-started.md](docs/getting-started.md)**.
+Linux, DeepSeek (Windows и подробности — [docs/getting-started.md](docs/getting-started.md)):
 
-Нужен только терминал и API-ключ YandexGPT (Folder ID — из консоли Yandex Cloud). Для Qwen —
-[отдельный необязательный раздел](docs/getting-started.md#если-нужен-qwen); подробная ручная установка —
-[docs/installation.md](docs/installation.md).
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+curl -fL https://github.com/WorldOfPets/freeProxyOpenAiCompatibility/archive/refs/heads/master.tar.gz | tar xz
+cd freeProxyOpenAiCompatibility-master
+uv sync
+uv run playwright install chromium   # если нет Google Chrome
+uv run freeproxy-auth login deepseek
+uv run freeproxy-up
+uv run freeproxy-check --model deepseek/deepseek-chat
+```
+
+`login deepseek` откроет Chrome: войдите, отправьте тестовое сообщение и нажмите Enter в терминале. Windows —
+[docs/getting-started.md](docs/getting-started.md); ручная установка — [docs/installation.md](docs/installation.md).
 
 ## Установка
 
-Python 3.12+, [uv](https://docs.astral.sh/uv/), Chrome/Chromium для Qwen. Portable/Docker — [docs/portable.md](docs/portable.md), [docker-compose.yml](docker-compose.yml); справка — [docs/installation.md](docs/installation.md).
+Python 3.12+, [uv](https://docs.astral.sh/uv/), Chrome/Chromium для входа в веб-чаты и Qwen. Portable/Docker — [docs/portable.md](docs/portable.md), [docker-compose.yml](docker-compose.yml); справка — [docs/installation.md](docs/installation.md).
 
 ## Возможности
 

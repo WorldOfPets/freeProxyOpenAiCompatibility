@@ -5,8 +5,8 @@
 ## Требования
 
 - Python **3.12+** (uv поставит его при необходимости), [uv](https://docs.astral.sh/uv/), Git — только для `git clone` (без Git распакуйте ZIP-архив `master`).
-- Google Chrome или Chromium нужны только для Qwen (`uv run playwright install chromium`); Node.js и Go не нужны.
-- Для быстрого пути Linux/Windows без Chrome, Playwright и captcha — [getting-started.md](getting-started.md).
+- Google Chrome или Chromium нужны для входа в веб-чаты и Qwen (без Chrome — `uv run playwright install chromium`); Node.js и Go не нужны.
+- Короткий путь Linux/Windows — [getting-started.md](getting-started.md).
 
 ## Мастер `freeproxy-init`
 
