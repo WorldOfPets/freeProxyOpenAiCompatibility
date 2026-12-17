@@ -18,12 +18,15 @@ from pathlib import Path
 import httpx
 
 from ..check import CheckReport, run_checks
+from ..http_safety import InsecureHTTPError, check_http_key_safety
 from ..status import _client_key, _load_settings
+from .errors import InitializerError
 
 
 @dataclass
 class VerifyOutcome:
     report: CheckReport
+    warning: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -48,10 +51,25 @@ def verify_gateway(
     include_chat: bool = True,
     chat_skip_reason: str | None = None,
     skip_chat_when_unready: bool = False,
+    allow_insecure_http: bool = False,
     transport: httpx.BaseTransport | None = None,
 ) -> VerifyOutcome:
     """Run the end-to-end smoke check against *origin*."""
     api_key = _resolve_key(cwd, raw)
+    # Gate before any transport/request: never send the client key over
+    # plaintext HTTP to a non-loopback host without an explicit opt-in.
+    try:
+        warning = check_http_key_safety(
+            origin,
+            has_secret=bool(api_key.strip()),
+            allow_insecure_http=allow_insecure_http,
+        )
+    except InsecureHTTPError as exc:
+        raise InitializerError(
+            str(exc),
+            "Используйте https:// адрес шлюза или передайте --allow-insecure-http, "
+            "чтобы явно разрешить отправку ключа по plaintext HTTP.",
+        ) from None
     report = run_checks(
         origin,
         api_key,
@@ -61,4 +79,4 @@ def verify_gateway(
         skip_chat_when_unready=skip_chat_when_unready,
         transport=transport,
     )
-    return VerifyOutcome(report)
+    return VerifyOutcome(report, warning=warning)

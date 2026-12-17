@@ -1550,6 +1550,38 @@ def test_http_base_url_without_api_key_is_allowed() -> None:
     assert provider.allow_insecure_http is False
 
 
+def test_disabled_http_provider_with_api_key_is_allowed() -> None:
+    provider = _provider(
+        base_url="http://api.example/v1",
+        api_key="secret",
+        enabled=False,
+    )
+    assert provider.enabled is False
+    assert provider.allow_insecure_http is False
+    assert provider.base_url == "http://api.example/v1"
+
+
+def test_auth_mode_none_http_provider_with_api_key_is_allowed() -> None:
+    provider = _provider(
+        base_url="http://api.example/v1",
+        api_key="secret",
+        auth_mode="none",
+    )
+    assert provider.auth_mode == "none"
+    assert provider.allow_insecure_http is False
+    assert provider.base_url == "http://api.example/v1"
+
+
+@pytest.mark.parametrize("auth_mode", ["bearer", "x-api-key", "api-key"])
+def test_enabled_http_provider_with_auth_and_key_requires_opt_in(auth_mode: str) -> None:
+    with pytest.raises(ValidationError, match="allow_insecure_http"):
+        _provider(
+            base_url="http://api.example/v1",
+            api_key="secret",
+            auth_mode=auth_mode,
+        )
+
+
 def test_auth_store_overlay_http_base_url_requires_opt_in(tmp_path: Path) -> None:
     store_path = tmp_path / "tokens.json"
     TokenStore(store_path).upsert(

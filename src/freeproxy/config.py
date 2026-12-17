@@ -549,7 +549,16 @@ class ProviderConfig(BaseModel):
             and is_placeholder_key(key)
         ):
             raise ValueError(f"provider '{self.id}': api_key is a public placeholder")
-        if not self.allow_insecure_http and key.strip() and not is_placeholder_key(key):
+        # A disabled provider or auth_mode="none" never sends the key upstream,
+        # so a plaintext http:// URL is safe there; enabled auth-bearing
+        # providers still require https:// or the explicit opt-in below.
+        if (
+            self.enabled
+            and self.auth_mode != "none"
+            and not self.allow_insecure_http
+            and key.strip()
+            and not is_placeholder_key(key)
+        ):
             if urlsplit(self.base_url).scheme == "http":
                 raise ValueError(
                     f"provider '{self.id}': base_url uses plaintext HTTP with a non-empty "

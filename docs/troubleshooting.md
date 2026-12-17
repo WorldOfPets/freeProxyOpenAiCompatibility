@@ -79,14 +79,15 @@ uv run freeproxy-check --model auto --timeout 10
 
 ### HTTP и ключи в диагностике
 
-`--allow-insecure-http` есть у `status`/`check`/`verify`/`setup`/`models`/`doctor`/`up`.
+`--allow-insecure-http` есть у `status`/`check`/`verify`/`setup`/`init`/`models`/`doctor`/`up`.
 Loopback `http://` — предупреждение в stderr, кроме `doctor`. Не-loopback
 `http://` без флага: `status`/`check`/`verify`/`models`/`setup` — exit `2` без
 запроса/записи (`--json` у первых четырёх — `{"ok": false, "error": ...}` в
-stdout); `doctor` пропускает `/v1/models` с WARN; `up` отказывается до запросов.
-С флагом — предупреждение и продолжение (у `doctor` — без него). Ключи: `status`
-(клиентский/admin), `verify` (admin), остальные — клиентский; `setup` всегда,
-кроме `--list`. Значения ключей не печатаются.
+stdout); `init` — exit `1` до запроса; `doctor` пропускает `/v1/models` с WARN;
+`up` отказывается до запросов/записи. С флагом — предупреждение и продолжение
+(у `doctor` — без него). Ключи: `status` (клиентский/admin), `verify` (admin),
+остальные — клиентский; `setup` всегда, кроме `--list`; `status --no-network` не
+проверяет. Значения ключей не печатаются.
 
 ### CA bundle для GigaChat
 

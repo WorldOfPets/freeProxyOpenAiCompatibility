@@ -178,8 +178,8 @@ Swagger — `http://127.0.0.1:8080/docs`, UI — `http://127.0.0.1:8080/ui` (adm
   `FP_TRUST_PROXY_HEADERS` только для доверенного прокси из `FP_TRUSTED_PROXIES`.
 - Не логируйте/не коммитьте `.env`, `secrets/`, browser-профили, токены. GigaChat/YandexGPT — официальные платные API (`GIGA_*`, `YANDEX_*`). Правила — [SECURITY.md](SECURITY.md).
 - Ключи не передаются по plaintext HTTP на не-loopback хост без `--allow-insecure-http`
-  (`freeproxy-status`/`-check`/`-verify`/`-setup`/`-models`/`-doctor`/`-up`; loopback `http://` — предупреждение в stderr, кроме `doctor`).
-  Провайдеру с непустым `api_key` и `http://` нужен `"allow_insecure_http": true`; значения ключей не
+  (`freeproxy-status`/`-check`/`-verify`/`-setup`/`-init`/`-models`/`-doctor`/`-up`; loopback `http://` — предупреждение в stderr, кроме `doctor`).
+  Включённому провайдеру с `auth_mode != none` и `api_key` при `http://` нужен `"allow_insecure_http": true`; значения ключей не
   печатаются ([troubleshooting.md](docs/troubleshooting.md#http-и-ключи-в-диагностике)).
 
 ## Документация

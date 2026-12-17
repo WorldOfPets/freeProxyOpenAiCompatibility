@@ -18,7 +18,8 @@ uv run freeproxy-init
 печатает), помогает войти в DeepSeek/Qwen/GLM (captcha вручную), настраивает клиент (`freeproxy-setup`), запускает шлюз без дубля, проверяет
 `health`/`readyz`/модели/чат. Без публичного доступа/TLS; токены/конфиги меняет после подтверждения.
 
-Режимы: `--check` (проверка; `--chat` сквозной запрос, важнее `--yes`), `--dry-run` (план), `--yes` (без вопросов/входа/клиентов/chat; CI).
+Режимы: `--check` (проверка; `--chat` сквозной запрос, важнее `--yes`), `--dry-run` (план), `--yes` (без вопросов/входа/клиентов/chat; CI),
+`--allow-insecure-http` (не-loopback `http://` с ключом).
 Пропущенный chat не ошибка; без `/readyz` код `1`, подсказка `uv run freeproxy-auth login <provider>`; после входа:
 `uv run freeproxy-init --check --chat` или `uv run freeproxy-check`. Windows: `--check`/`--dry-run` файлов не создают; запись: WARN «не проверены»
 (ACL без пробы), не ложный OK; полный `freeproxy-init` пишет/удаляет временный файл.
@@ -69,7 +70,7 @@ uv run freeproxy-help --json       # реестр {"commands": [...]}
 
 ## HTTP и API-ключи в CLI
 
-`freeproxy-status`, `freeproxy-check`, `freeproxy-verify`, `freeproxy-setup`,
+`freeproxy-status`, `freeproxy-check`, `freeproxy-verify`, `freeproxy-setup`, `freeproxy-init`,
 `freeproxy-models`, `freeproxy-doctor` и `freeproxy-up` проверяют адрес до
 отправки ключа:
 
@@ -77,14 +78,14 @@ uv run freeproxy-help --json       # реестр {"commands": [...]}
 - `http://` на loopback (`127.0.0.1`, `::1`, `localhost`) — предупреждение в
   stderr (кроме `freeproxy-doctor`), команда продолжает.
 - `http://` на не-loopback хосте без `--allow-insecure-http` —
-  `status`/`check`/`verify`/`setup`/`models` выходят с кодом `2` до запроса или
-  записи; `doctor` пропускает `/v1/models` с WARN; `up` отказывается до
-  запросов. С флагом — предупреждение и продолжение (у `doctor` без него).
+  `status`/`check`/`verify`/`setup`/`models` выходят с кодом `2` до запроса/записи,
+  `init` — с кодом `1` до запроса; `doctor` пропускает `/v1/models` с WARN; `up`
+  отказывается до запросов/записи. С флагом — предупреждение и продолжение (у `doctor` без него).
 
-Проверка срабатывает при наличии ключа (у `setup` — всегда, кроме `--list`). В
-`--json` у `status`/`check`/`verify`/`models` отказ — `{"ok": false, "error": ...}`
-в stdout, stderr пуст; предупреждения всегда в stderr и в JSON не попадают.
-Значения ключей не печатаются. Подробности —
+Проверка срабатывает при наличии ключа (у `setup` — всегда, кроме `--list`; у `status`
+не срабатывает с `--no-network`). В `--json` у `status`/`check`/`verify`/`models` отказ —
+`{"ok": false, "error": ...}` в stdout, stderr пуст; предупреждения всегда в stderr
+и в JSON не попадают. Значения ключей не печатаются. Подробности —
 [troubleshooting.md](troubleshooting.md#http-и-ключи-в-диагностике).
 
 ## Ручная установка

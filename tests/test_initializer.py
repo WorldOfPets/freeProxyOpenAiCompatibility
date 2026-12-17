@@ -1053,6 +1053,58 @@ def test_verify_reports_failed_checks(tmp_path: Path, monkeypatch: pytest.Monkey
     assert outcome.failed_checks() == ["chat"]
 
 
+def test_verify_non_loopback_http_with_key_refuses_before_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "client-key-0123456789abcdef"
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: secret)
+    monkeypatch.setattr(
+        verify,
+        "run_checks",
+        lambda *a, **k: pytest.fail("network check must not run before the safety gate"),
+    )
+
+    with pytest.raises(InitializerError) as excinfo:
+        verify.verify_gateway(tmp_path, {}, "http://192.0.2.10:8080")
+
+    message = str(excinfo.value)
+    hint = excinfo.value.hint or ""
+    assert "--allow-insecure-http" in message
+    assert "https://" in hint
+    assert "--allow-insecure-http" in hint
+    assert secret not in message + hint
+
+
+def test_verify_non_loopback_http_with_flag_warns_and_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "client-key-0123456789abcdef"
+    report = _ok_report()
+    seen: dict[str, object] = {}
+
+    def fake_run_checks(origin: str, api_key: str, **kwargs: object) -> CheckReport:
+        seen.update(origin=origin, api_key=api_key, kwargs=kwargs)
+        return report
+
+    monkeypatch.setattr(verify, "_resolve_key", lambda cwd, raw: secret)
+    monkeypatch.setattr(verify, "run_checks", fake_run_checks)
+
+    outcome = verify.verify_gateway(
+        tmp_path,
+        {},
+        "http://192.0.2.10:8080",
+        allow_insecure_http=True,
+    )
+
+    assert outcome.ok
+    assert outcome.report is report
+    assert outcome.warning is not None
+    assert "--allow-insecure-http" in outcome.warning
+    assert secret not in outcome.warning
+    assert seen["origin"] == "http://192.0.2.10:8080"
+    assert seen["api_key"] == secret
+
+
 # --------------------------------------------------------------------------- #
 # recovery.py
 # --------------------------------------------------------------------------- #
@@ -2090,6 +2142,30 @@ def test_menu_api_sends_chat_when_readyz_ready(
     assert len(posted) == 1
 
 
+def test_menu_diagnostics_forwards_allow_insecure_http(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from freeproxy import doctor
+
+    captured: dict[str, object] = {}
+
+    def fake_run_checks(**kwargs: object) -> list[Finding]:
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(doctor, "run_checks", fake_run_checks)
+    console, _ = _console()
+    wiz = wizard.Wizard(
+        cwd=tmp_path,
+        console=console,
+        interactive=False,
+        allow_insecure_http=True,
+    )
+    wiz._menu_diagnostics()
+    assert captured["allow_insecure_http"] is True
+    assert captured["include_network"] is True
+
+
 # --------------------------------------------------------------------------- #
 # run_check entry point
 # --------------------------------------------------------------------------- #
@@ -2242,6 +2318,106 @@ def test_cli_check_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "run_check", fake_run_check)
     assert cli.main(["--check"]) == 0
     assert captured["include_chat"] is False
+    assert captured["allow_insecure_http"] is False
+
+
+def test_cli_check_forwards_allow_insecure_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    from freeproxy.initializer import cli
+
+    captured: dict[str, object] = {}
+
+    def fake_run_check(**kwargs: object) -> int:
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "run_check", fake_run_check)
+    assert cli.main(["--check", "--allow-insecure-http"]) == 0
+    assert captured["allow_insecure_http"] is True
+
+
+def test_cli_run_setup_forwards_allow_insecure_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    from freeproxy.initializer import cli
+
+    captured: dict[str, object] = {}
+
+    def fake_run_setup(**kwargs: object) -> int:
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "run_setup", fake_run_setup)
+    assert cli.main(["--yes", "--allow-insecure-http"]) == 0
+    assert captured["allow_insecure_http"] is True
+
+
+def test_cli_check_non_loopback_http_refuses_before_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from freeproxy.initializer import cli
+
+    secret = "client-key-0123456789abcdef"
+    (tmp_path / ".env").write_text(
+        f"FP_HOST=192.0.2.10\nFP_PORT=8080\nFP_API_KEYS={secret}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    monkeypatch.setattr(
+        verify,
+        "run_checks",
+        lambda *a, **k: pytest.fail("network check must not run before the safety gate"),
+    )
+
+    rc = cli.main(["--check"], transport=httpx.MockTransport(lambda r: pytest.fail("request sent")))
+
+    assert rc == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "--allow-insecure-http" in output
+    assert "https://" in output
+    assert secret not in output
+
+
+def test_cli_check_non_loopback_http_with_flag_warns_and_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from freeproxy.initializer import cli
+
+    secret = "client-key-0123456789abcdef"
+    (tmp_path / ".env").write_text(
+        f"FP_HOST=192.0.2.10\nFP_PORT=8080\nFP_API_KEYS={secret}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        wizard,
+        "run_preflight",
+        lambda cwd=None, **kw: PreflightReport([Finding(OK, "python", "ok")]),
+    )
+    called: dict[str, object] = {}
+
+    def fake_run_checks(origin: str, api_key: str, **kwargs: object) -> CheckReport:
+        called.update(origin=origin, api_key=api_key, kwargs=kwargs)
+        return _ok_report()
+
+    monkeypatch.setattr(verify, "run_checks", fake_run_checks)
+
+    rc = cli.main(["--check", "--allow-insecure-http"])
+
+    assert rc == 0
+    assert called["origin"] == "http://192.0.2.10:8080"
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "--allow-insecure-http" in output
+    assert "plaintext HTTP" in output
+    assert secret not in output
 
 
 def test_cli_check_chat_flag(monkeypatch: pytest.MonkeyPatch) -> None:

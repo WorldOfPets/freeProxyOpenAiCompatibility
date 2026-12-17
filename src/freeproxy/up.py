@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import io
 import math
 import os
 import re
@@ -676,13 +677,14 @@ _ENV_ASSIGNMENT = re.compile(
 
 
 def _read_text_values(text: str) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for line in text.splitlines():
-        match = _ENV_ASSIGNMENT.match(line)
-        if match is None:
-            continue
-        values[match.group("key")] = line[match.end() :].strip()
-    return values
+    """Parse rendered ``.env`` text with the same dotenv reader as the CLIs.
+
+    The preview plan feeds these values into the key-safety origin check, so
+    quotes (``FP_HOST='127.0.0.1'``), inline comments and ``export`` prefixes
+    must be interpreted exactly like the runtime ``.env`` reader.
+    """
+    parsed = dotenv_values(stream=io.StringIO(text))
+    return {str(key): str(value) for key, value in parsed.items() if value is not None}
 
 
 def _format_env_value(key: str, value: str) -> str:

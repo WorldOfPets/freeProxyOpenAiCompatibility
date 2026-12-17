@@ -345,6 +345,28 @@ def test_no_network_makes_no_http_calls(
     assert output["providers"]
 
 
+def test_no_network_skips_http_safety_check_for_non_loopback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path, extra={"FP_HOST": "192.0.2.10"})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        status,
+        "_new_client",
+        lambda: pytest.fail("--no-network must not create an HTTP client"),
+    )
+
+    assert status.main(["--no-network", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["gateway"]["url"] == "http://192.0.2.10:18080"
+    assert payload["gateway"]["checked"] is False
+    assert KEY not in captured.out + captured.err
+
+
 def test_strict_fails_when_gateway_state_is_unknown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

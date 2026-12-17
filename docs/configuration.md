@@ -208,7 +208,7 @@ GigaChat — платный API (креденшелы, квоты, биллин�
 
 Заголовки `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`, `x-freeproxy-request-id`, `x-freeproxy-chat-reused` зарезервированы; в `extra_headers` их быть не должно — иначе старт с ошибкой `header '...' is reserved`.
 `allow_insecure_http` (по умолчанию `false`) разрешает `http://` в
-`base_url`/`health_url` с непустым `api_key`; `https://` и пустой/placeholder-ключ —
-без него (синтетические `http://*.native` допустимы без opt-in только при
-пустом/placeholder `api_key`). CLI-флаг `--allow-insecure-http` —
-[troubleshooting.md](troubleshooting.md#http-и-ключи-в-диагностике).
+`base_url`/`health_url` включённого провайдера с `auth_mode != "none"` и непустым `api_key`;
+`https://`, выключенный/`auth_mode: "none"` и пустой/placeholder-ключ — без него
+(синтетические `http://*.native` допустимы без opt-in только при пустом/placeholder `api_key`).
+CLI-флаг `--allow-insecure-http` — [troubleshooting.md](troubleshooting.md#http-и-ключи-в-диагностике).

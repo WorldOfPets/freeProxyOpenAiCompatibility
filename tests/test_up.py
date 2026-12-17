@@ -512,6 +512,38 @@ def test_up_repairs_placeholder_key_before_start(
     assert "missing or public keys replaced" in capsys.readouterr().out
 
 
+def test_up_repairs_placeholder_key_with_quoted_loopback_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST='127.0.0.1'\n"
+        "FP_PORT=8080\n"
+        "FP_API_KEYS=replace-with-a-long-random-key-0123456789\n"
+        "FP_ALLOW_ANONYMOUS=false\n",
+        encoding="utf-8",
+    )
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "allow-insecure-http" not in captured.err
+    assert "plaintext HTTP to non-loopback" not in captured.err
+    assert list(tmp_path.glob(".env.bak-*"))
+    values = dotenv_values(env_file)
+    assert values["FP_HOST"] == "127.0.0.1"
+    new_key = values["FP_API_KEYS"]
+    assert new_key != "replace-with-a-long-random-key-0123456789"
+    assert new_key not in captured.out + captured.err
+    assert KEY not in captured.out + captured.err
+
+
 @requires_posix
 def test_existing_env_permissions_are_tightened(
     tmp_path: Path,

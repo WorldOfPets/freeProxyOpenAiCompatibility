@@ -54,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
         "chat-запрос в мастере пропускаются; явный --check --chat важнее --yes",
     )
     parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="разрешить отправку API-ключа по plaintext HTTP на не-loopback хост",
+    )
+    parser.add_argument(
         "--no-color",
         action="store_true",
         help="отключить цветной вывод",
@@ -79,7 +84,12 @@ def main(
 
     try:
         if args.check:
-            return run_check(console=console, transport=transport, include_chat=args.chat)
+            return run_check(
+                console=console,
+                transport=transport,
+                include_chat=args.chat,
+                allow_insecure_http=args.allow_insecure_http,
+            )
         if args.chat:
             parser.error("--chat можно использовать только вместе с --check")
         return run_setup(
@@ -87,6 +97,7 @@ def main(
             assume_yes=args.yes,
             dry_run=args.dry_run,
             transport=transport,
+            allow_insecure_http=args.allow_insecure_http,
         )
     except KeyboardInterrupt:
         console.line()
