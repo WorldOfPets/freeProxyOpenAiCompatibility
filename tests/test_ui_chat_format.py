@@ -164,12 +164,116 @@ process.stdout.write(JSON.stringify({
     assert result["plainCreated"] == 0
 
 
+@requires_node
+def test_hostile_markup_terminates_and_preserves_text() -> None:
+    script = """
+const format = require(process.argv[1]);
+class FakeNode {
+  constructor(kind, value) { this.kind = kind; this.value = value; this.children = []; }
+  appendChild(child) { this.children.push(child); return child; }
+}
+const document = {
+  createTextNode: (text) => new FakeNode("text", text),
+  createElement: (tag) => new FakeNode("element", tag),
+  createDocumentFragment: () => new FakeNode("fragment", "#fragment"),
+};
+function makeContainer() {
+  return {
+    ownerDocument: document,
+    textContent: "",
+    children: [],
+    replaceChildren(fragment) { this.children = [fragment]; },
+  };
+}
+function plain(tokens) {
+  let out = "";
+  for (const token of tokens) {
+    if (token.type === "text") out += token.text;
+    else out += plain(token.children || []);
+  }
+  return out;
+}
+function tokenStats(tokens, depth = 0) {
+  const stats = { count: 0, safe: true, maxDepth: depth };
+  for (const token of tokens) {
+    stats.count += 1;
+    if (token.type === "text") continue;
+    if (token.type !== "strong" && token.type !== "em") {
+      stats.safe = false;
+      continue;
+    }
+    const nested = tokenStats(token.children || [], depth + 1);
+    stats.count += nested.count;
+    stats.safe = stats.safe && nested.safe;
+    stats.maxDepth = Math.max(stats.maxDepth, nested.maxDepth);
+  }
+  return stats;
+}
+function nodeText(node) {
+  if (node.kind === "text") return node.value;
+  return node.children.map(nodeText).join("");
+}
+function nodeTags(node, tags = new Set()) {
+  if (node.kind === "element") tags.add(node.value);
+  for (const child of node.children || []) nodeTags(child, tags);
+  return tags;
+}
+function measure(source) {
+  const parseStart = performance.now();
+  const tokens = format.parseInline(source);
+  const parseMs = performance.now() - parseStart;
+  const stats = tokenStats(tokens);
+  const parsed = plain(tokens);
+  const container = makeContainer();
+  const renderStart = performance.now();
+  format.renderChatText(container, source);
+  const renderMs = performance.now() - renderStart;
+  const root = container.children[0];
+  const tags = Array.from(nodeTags(root));
+  return {
+    length: source.length,
+    parseMs,
+    renderMs,
+    plainPreserved: parsed === source,
+    renderPreserved: nodeText(root) === source,
+    tokens: stats.count,
+    maxDepth: stats.maxDepth,
+    safeTypes: stats.safe,
+    safeTags: tags.every((tag) => tag === "strong" || tag === "em"),
+  };
+}
+const cases = {
+  repeatedEm: "*a ".repeat(11000),
+  repeatedStrong: "**a ".repeat(8000),
+  mixedDeep: "*a _b ".repeat(6000),
+  deepStars: "*".repeat(1000) + "x" + "*".repeat(1000),
+  deepStrongMarkers: "**".repeat(500) + "x" + "**".repeat(500),
+};
+const out = {};
+for (const [name, source] of Object.entries(cases)) out[name] = measure(source);
+process.stdout.write(JSON.stringify(out));
+"""
+    results = _run_node(script)
+    for name, result in results.items():
+        assert result["plainPreserved"] is True, name
+        assert result["renderPreserved"] is True, name
+        assert result["safeTypes"] is True, name
+        assert result["safeTags"] is True, name
+        assert result["length"] >= 2000, (name, result["length"])
+        # Budgeting should keep hostile input in the low milliseconds; allow
+        # plenty of headroom for slow CI runners while still failing hangs.
+        assert result["parseMs"] < 2000, (name, result["parseMs"])
+        assert result["renderMs"] < 2000, (name, result["renderMs"])
+
+
 def test_chat_format_script_never_uses_html_string_sinks() -> None:
     source = CHAT_FORMAT.read_text(encoding="utf-8")
     assert "innerHTML" not in source
     assert "outerHTML" not in source
     assert "insertAdjacentHTML" not in source
     assert "document.write" not in source
+    assert "MAX_DEPTH" in source
+    assert "WORK_PER_CHAR" in source
     render = source[source.index("function renderChatText(") : source.index("const api =")]
     assert "createTextNode" in source
     assert "createElement" in source

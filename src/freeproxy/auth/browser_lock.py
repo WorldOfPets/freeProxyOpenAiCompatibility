@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Literal
 
 LOCK_FILE_NAMES: tuple[str, ...] = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+MAX_PID = 2**31 - 1
 
 LockOwnerKind = Literal["gateway", "browser", "unknown"]
 
@@ -34,6 +36,12 @@ _BROWSER_MARKERS: tuple[str, ...] = (
     "chromium",
     "msedge",
     "microsoft edge",
+)
+_GATEWAY_COMMAND_RE = re.compile(
+    r"(?:^|\s)python(?:[0-9]+(?:\.[0-9]+)*)?\s+-m\s+freeproxy(?:\.__main__)?(?:\s|$)"
+    r"|(?:^|[/\\\s])freeproxy(?:\.exe)?(?:\s|$)"
+    r"|(?<!\S)freeproxy\.main:app(?:\s|$)"
+    r"|\brun-driver\b"
 )
 
 
@@ -58,7 +66,10 @@ def parse_lock_pid(target: str) -> int | None:
     segment = value.rsplit("-", 1)[-1] if "-" in value else value
     if not segment or not segment.isascii() or not segment.isdigit():
         return None
-    pid = int(segment)
+    try:
+        pid = int(segment)
+    except ValueError:
+        return None
     if pid <= 0:
         return None
     return pid
@@ -80,7 +91,7 @@ def read_lock_pid(profile_dir: Path) -> int | None:
 
 def is_pid_alive(pid: int) -> bool:
     """Check whether *pid* exists without sending a real signal."""
-    if pid <= 0:
+    if pid <= 0 or pid > MAX_PID:
         return False
     if os.name == "nt":
         # Windows locks are not hostname-pid symlinks, and os.kill(pid, 0)
@@ -92,9 +103,52 @@ def is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OverflowError:
+        return False
     except OSError as exc:
         return exc.errno != errno.ESRCH
     return True
+
+
+def process_state(pid: int) -> str | None:
+    """Return the single-letter process state without failing on races."""
+    if pid <= 0 or pid > MAX_PID:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw = ""
+        if raw:
+            close = raw.rfind(")")
+            if close != -1:
+                state = raw[close + 1 :].lstrip()[:1]
+                if state:
+                    return state
+    if os.name == "nt":
+        return None
+    try:
+        completed = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    state = completed.stdout.strip()
+    return state or None
+
+
+def is_zombie(pid: int) -> bool:
+    state = process_state(pid)
+    if not state:
+        return False
+    return state[0].upper() in {"Z", "X"}
 
 
 def process_command(pid: int) -> str | None:
@@ -134,20 +188,26 @@ def classify_process(command: str | None) -> LockOwnerKind | None:
     """Classify a live lock owner by its command line.
 
     Returns ``None`` when the PID was reused by an unrelated process, meaning
-    the lock is stale.
+    the lock is stale. Browser markers are checked before generic gateway
+    substrings because browser command lines can include project profile paths
+    (``freeProxyOpenAiCompatibility``) or ``ms-playwright`` paths.
     """
     if command is None:
         return "unknown"
     lowered = command.lower()
-    if "freeproxy" in lowered or "playwright" in lowered or "run-driver" in lowered:
+    if _GATEWAY_COMMAND_RE.search(lowered):
         return "gateway"
     if any(marker in lowered for marker in _BROWSER_MARKERS):
         return "browser"
+    if "freeproxy" in lowered or "playwright" in lowered or "run-driver" in lowered:
+        return "gateway"
     return None
 
 
 def _inspect_pid(pid: int) -> ProfileLockOwner | None:
     if not is_pid_alive(pid):
+        return None
+    if is_zombie(pid):
         return None
     command = process_command(pid)
     if command is None:
@@ -186,6 +246,11 @@ def check_profile_lock(profile_dir: Path) -> ProfileLockOwner | None:
     owner = _inspect_pid(pid)
     if owner is not None:
         return owner
+    # Do not delete a lock that changed between the inspection and cleanup:
+    # another browser may have just acquired the profile.
+    current_pid = read_lock_pid(profile_dir)
+    if current_pid != pid:
+        return _inspect_pid(current_pid) if current_pid is not None else None
     remove_stale_lock_files(profile_dir)
     return None
 

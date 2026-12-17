@@ -55,20 +55,25 @@ PROC_ROOT = _DEFAULT_PROC_ROOT
 _LSOF_FALLBACKS = ("/usr/sbin/lsof", "/usr/bin/lsof")
 
 # Flat `ps -o command=` text has no quoting, so paths with spaces cannot be
-# split reliably with shlex. These anchored patterns accept a python/pythonX.Y
-# executable (or console script / python script) whose path may contain spaces,
-# including relative paths, while rejecting unrelated commands that only mention
-# the marker in arguments. A leading command followed by an absolute or
-# dot-relative path argument (`cat /path/...`, `cat ./...`) must not be read as
-# one path, so whitespace directly before `/`, `./` or `../` is rejected.
+# split reliably with shlex. A ps-fallback process is only trusted when
+# `ps -o comm=` reports a real python/pythonX.Y or freeproxy(.exe) executable;
+# these anchored patterns then validate the Python arguments. Relative paths
+# are accepted for the executable, while script paths reject ambiguous
+# whitespace-separated argument text. Whitespace directly before `/`, `./` or
+# `../` is rejected so `cat /path/...` is never read as one command path.
 _COMMAND_FREEPROXY = r"freeproxy(?:\.exe)?"
 _COMMAND_PYTHON = r"python(?:[0-9]+(?:\.[0-9]+)*)?"
 _COMMAND_PATH_PREFIX = r"(?:(?!\s(?:\.{1,2})?/)[^\n])*?/"
-_GATEWAY_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
-    re.compile(pattern)
+_COMMAND_SCRIPT_PATH_PREFIX = (
+    r"(?:(?:/|\.{1,2}/)(?:(?!\s(?:\.{1,2})?/)[^\n])*?/|[^\s/]+(?:/[^\s/]+)*/)"
+)
+_SCRIPT_COMMAND_PATTERN = re.compile(
+    rf"^(?:{_COMMAND_SCRIPT_PATH_PREFIX})?{_COMMAND_FREEPROXY}(?:\s|$)",
+    re.IGNORECASE,
+)
+_PYTHON_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
     for pattern in (
-        rf"^{_COMMAND_FREEPROXY}(?:\s|$)",
-        rf"^{_COMMAND_PATH_PREFIX}{_COMMAND_FREEPROXY}(?:\s|$)",
         rf"^{_COMMAND_PYTHON}\s+-m\s+freeproxy(?:\.__main__)?(?:\s|$)",
         rf"^{_COMMAND_PATH_PREFIX}{_COMMAND_PYTHON}\s+-m\s+"
         r"freeproxy(?:\.__main__)?(?:\s|$)",
@@ -76,10 +81,10 @@ _GATEWAY_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"(?<!\S)freeproxy\.main:app(?:\s|$)",
         rf"^{_COMMAND_PATH_PREFIX}{_COMMAND_PYTHON}\s+-m\s+uvicorn\s+[^\n]*?"
         r"(?<!\S)freeproxy\.main:app(?:\s|$)",
-        rf"^{_COMMAND_PYTHON}\s+(?:{_COMMAND_PATH_PREFIX})?"
+        rf"^{_COMMAND_PYTHON}\s+(?:{_COMMAND_SCRIPT_PATH_PREFIX})?"
         rf"{_COMMAND_FREEPROXY}(?:\s|$)",
-        rf"^{_COMMAND_PATH_PREFIX}{_COMMAND_PYTHON}\s+(?:{_COMMAND_PATH_PREFIX})?"
-        rf"{_COMMAND_FREEPROXY}(?:\s|$)",
+        rf"^{_COMMAND_PATH_PREFIX}{_COMMAND_PYTHON}\s+"
+        rf"(?:{_COMMAND_SCRIPT_PATH_PREFIX})?{_COMMAND_FREEPROXY}(?:\s|$)",
     )
 )
 _TERM_SIGNAL = getattr(signal, "SIGTERM", 15)
@@ -202,11 +207,11 @@ def _ps_fallback_enabled(root: Path) -> bool:
     return sys.platform == "darwin" or not root.exists()
 
 
-def _ps_command_line(pid: int) -> str | None:
-    """Return the flat ``ps`` command line for *pid* (macOS fallback)."""
+def _ps_field(pid: int, field: str) -> str | None:
+    """Return one ``ps`` output field for *pid* (macOS fallback)."""
     try:
         completed = subprocess.run(
-            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            ["ps", "-ww", "-p", str(pid), "-o", f"{field}="],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -220,6 +225,16 @@ def _ps_command_line(pid: int) -> str | None:
         return None
     text = completed.stdout.strip()
     return text or None
+
+
+def _ps_command_line(pid: int) -> str | None:
+    """Return the flat ``ps`` command line for *pid* (macOS fallback)."""
+    return _ps_field(pid, "command")
+
+
+def _ps_executable(pid: int) -> str | None:
+    """Return the real executable path reported by ``ps -o comm=``."""
+    return _ps_field(pid, "comm")
 
 
 def _split_ps_command(text: str) -> list[str]:
@@ -267,18 +282,24 @@ def _cmdline(pid: int, proc_root: Path | None = None) -> list[str] | None:
     return _cmdline_with_text(pid, proc_root)[0]
 
 
+def _executable_name(value: str) -> str:
+    name = Path(value.replace("\\", "/")).name.lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name
+
+
+def _is_python_executable_name(name: str) -> bool:
+    return bool(re.fullmatch(_COMMAND_PYTHON, name))
+
+
 def _looks_like_gateway(argv: Sequence[str]) -> bool:
     if not argv:
         return False
-    executable = Path(argv[0].replace("\\", "/")).name.lower()
-    if executable.endswith(".exe"):
-        executable = executable[:-4]
+    executable = _executable_name(argv[0])
     if executable == "freeproxy":
         return True
-    if not (
-        executable == "python"
-        or (executable.startswith("python") and executable[6:].replace(".", "").isdigit())
-    ):
+    if not _is_python_executable_name(executable):
         return False
 
     if len(argv) < 2:
@@ -286,10 +307,7 @@ def _looks_like_gateway(argv: Sequence[str]) -> bool:
     if argv[1] != "-m":
         # POSIX console entry points are Python scripts named `freeproxy`;
         # Windows launchers may also expose that exact executable name.
-        script = Path(argv[1].replace("\\", "/")).name.lower()
-        if script.endswith(".exe"):
-            script = script[:-4]
-        return script == "freeproxy"
+        return _executable_name(argv[1]) == "freeproxy"
     if len(argv) < 3:
         return False
     module = argv[2].lower()
@@ -298,19 +316,51 @@ def _looks_like_gateway(argv: Sequence[str]) -> bool:
     return module == "uvicorn" and "freeproxy.main:app" in argv[3:]
 
 
-def _looks_like_gateway_command(text: str) -> bool:
-    """Recognise a flat ps command line, including paths with spaces."""
+def _looks_like_python_gateway_command(text: str) -> bool:
+    """Validate Python arguments once ``ps -o comm=`` confirmed the executable."""
+    argv = _split_ps_command(text)
+    if argv and _is_python_executable_name(_executable_name(argv[0])):
+        if _looks_like_gateway(argv):
+            return True
+        # shlex splits a script path with spaces into extra arguments. Accept
+        # only an unambiguous absolute, dot-relative or space-free script path.
+        first_token = text.split(None, 1)[0]
+        if _executable_name(first_token) == _executable_name(argv[0]):
+            rest = text[len(first_token) :].lstrip()
+            return bool(rest and _SCRIPT_COMMAND_PATTERN.match(rest))
+        return False
+    return any(pattern.match(text) for pattern in _PYTHON_COMMAND_PATTERNS)
+
+
+def _looks_like_gateway_command(text: str, executable: str | None = None) -> bool:
+    """Recognise a ps command line using its real executable path.
+
+    The flat ``ps -o command=`` text is untrusted: tail/git/editors can mention
+    relative paths such as ``logs/freeproxy``. ``executable`` comes from
+    ``ps -o comm=`` and decides whether the process may be a gateway at all.
+    """
+    if executable is None or any(char in executable for char in "\r\n\0"):
+        return False
+    executable_name = _executable_name(executable)
+    if not executable_name:
+        return False
     stripped = text.strip()
     if not stripped or any(char in stripped for char in "\r\n\0"):
         return False
-    return any(pattern.match(stripped) for pattern in _GATEWAY_COMMAND_PATTERNS)
+    if executable_name == "freeproxy":
+        return True
+    if not _is_python_executable_name(executable_name):
+        return False
+    return _looks_like_python_gateway_command(stripped)
 
 
 def _is_gateway_process(pid: int) -> bool:
     argv, ps_text = _cmdline_with_text(pid)
-    if argv and _looks_like_gateway(argv):
-        return True
-    return ps_text is not None and _looks_like_gateway_command(ps_text)
+    if ps_text is not None:
+        # Flat ps command lines have no quoting; never infer the executable
+        # from arbitrary argument text.
+        return _looks_like_gateway_command(ps_text, _ps_executable(pid))
+    return bool(argv and _looks_like_gateway(argv))
 
 
 def _ps_state(pid: int) -> str | None:

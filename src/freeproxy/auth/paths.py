@@ -10,6 +10,16 @@ from .. import paths
 from ..config import DEFAULT_AUTH_STORE_PATH, resolve_auth_store_path_layers
 
 _PROVIDERS = ("deepseek", "qwen", "glm", "arena", "yandex")
+_BROWSER_CHANNELS = ("chrome", "chromium", "playwright", "bundled")
+
+
+def _normalise_browser_channel(value: str | None) -> str:
+    channel = (value or "").strip().lower() or "chrome"
+    if channel not in _BROWSER_CHANNELS:
+        raise ValueError(
+            "FP_AUTH_BROWSER_CHANNEL must be one of chrome, chromium, playwright (or bundled)"
+        )
+    return channel
 
 
 def is_secrets_root(path: Path) -> bool:
@@ -169,7 +179,9 @@ class AuthPaths:
             glm_repo=_explicit_path(
                 glm_repo, _path_from_env(env, "FP_GLM_REPO", Path("../GLM-Free-API"))
             ),
-            browser_channel=browser_channel or env.get("FP_AUTH_BROWSER_CHANNEL", "chrome"),
+            browser_channel=_normalise_browser_channel(
+                browser_channel or env.get("FP_AUTH_BROWSER_CHANNEL")
+            ),
             chrome_path=chrome_path or _first_env(env, "FP_AUTH_CHROME_PATH", "CHROME_PATH"),
             playwright_browsers_path=playwright_browsers_path
             or _first_env(env, "PLAYWRIGHT_BROWSERS_PATH"),

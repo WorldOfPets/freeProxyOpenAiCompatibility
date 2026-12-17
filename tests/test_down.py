@@ -654,12 +654,41 @@ def _darwin_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(down, "PROC_ROOT", tmp_path / "missing-proc")
 
 
+def _ps_fake_run(command_text: str, executable: str):
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        assert command[0] == "ps"
+        assert "-ww" in command and str(PID) in command
+        field = command[command.index("-o") + 1]
+        if field == "comm=":
+            return SimpleNamespace(stdout=executable + "\n", stderr="", returncode=0)
+        if field == "command=":
+            return SimpleNamespace(stdout=command_text + "\n", stderr="", returncode=0)
+        raise AssertionError(f"unexpected ps field {field}")
+
+    return fake_run
+
+
 @pytest.mark.parametrize(
-    "ps_output",
+    ("ps_output", "ps_comm"),
     [
-        "/usr/bin/python3 -m freeproxy\n",
-        "/path/My Project/.venv/bin/python -m freeproxy\n",
-        "/path/My Project/bin/freeproxy\n",
+        ("/usr/bin/python3 -m freeproxy", "/usr/bin/python3"),
+        (
+            "/path/My Project/.venv/bin/python -m freeproxy",
+            "/path/My Project/.venv/bin/python",
+        ),
+        (
+            "/path/My Project/.venv/bin/python3.12 -m freeproxy.__main__",
+            "/path/My Project/.venv/bin/python3.12",
+        ),
+        (
+            "My Project/.venv/bin/python -m freeproxy",
+            "My Project/.venv/bin/python",
+        ),
+        ("/path/My Project/bin/freeproxy", "/path/My Project/bin/freeproxy"),
+        (
+            "My Project/bin/freeproxy --port 8080",
+            "My Project/bin/freeproxy",
+        ),
     ],
 )
 def test_darwin_ps_cmdline_stops_gateway(
@@ -668,6 +697,7 @@ def test_darwin_ps_cmdline_stops_gateway(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     ps_output: str,
+    ps_comm: str,
 ) -> None:
     pid_file = _write_pid(isolated_state, f"{PID}\n")
     alive = {PID}
@@ -686,7 +716,9 @@ def test_darwin_ps_cmdline_stops_gateway(
         commands.append(command)
         assert command[0] == "ps"
         assert "-ww" in command and str(PID) in command
-        return SimpleNamespace(stdout=ps_output, stderr="", returncode=0)
+        field = command[command.index("-o") + 1]
+        stdout = ps_comm if field == "comm=" else ps_output
+        return SimpleNamespace(stdout=stdout + "\n", stderr="", returncode=0)
 
     _darwin_fallback(monkeypatch, tmp_path)
     monkeypatch.setattr(state, "pid_alive", fake_alive)
@@ -698,21 +730,31 @@ def test_darwin_ps_cmdline_stops_gateway(
     assert code == 0
     assert recorded == [(PID, signal.SIGTERM)]
     assert commands
+    assert {command[command.index("-o") + 1] for command in commands} == {
+        "comm=",
+        "command=",
+    }
     assert not pid_file.exists()
     assert f"Stopped gateway PID {PID}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
-    "command_text",
+    ("command_text", "executable"),
     [
-        "python /tmp/evil.py -m freeproxy",
-        "/usr/bin/python3 /tmp/evil.py -m freeproxy",
-        "/path/My Project/bin/freeproxy-helper",
-        "cat freeproxy",
-        "/bin/cat freeproxy",
-        "/bin/cat /path/freeproxy",
-        "/usr/bin/python3 -m freeproxy-helper",
-        "/usr/bin/python3 -m http.server --directory /tmp/freeproxy",
+        ("python /tmp/evil.py -m freeproxy", "/usr/bin/python3"),
+        ("/usr/bin/python3 /tmp/evil.py -m freeproxy", "/usr/bin/python3"),
+        ("/path/My Project/bin/freeproxy-helper", "/path/My Project/bin/freeproxy-helper"),
+        ("cat freeproxy", "/bin/cat"),
+        ("/bin/cat freeproxy", "/bin/cat"),
+        ("/bin/cat /path/freeproxy", "/bin/cat"),
+        ("cat /path/My Project/bin/freeproxy", "/bin/cat"),
+        ("cat src/freeproxy", "/bin/cat"),
+        ("git status -- src/freeproxy", "/usr/bin/git"),
+        ("tail -f logs/freeproxy", "/usr/bin/tail"),
+        ("python script.py logs/freeproxy", "/usr/bin/python3"),
+        ("/usr/bin/python3 -m freeproxy-helper", "/usr/bin/python3"),
+        ("/usr/bin/python3 -m http.server --directory /tmp/freeproxy", "/usr/bin/python3"),
+        ("python -c print('not a gateway') -m freeproxy", "/usr/bin/python3"),
     ],
 )
 def test_darwin_ps_misleading_commands_are_refused(
@@ -721,17 +763,12 @@ def test_darwin_ps_misleading_commands_are_refused(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     command_text: str,
+    executable: str,
 ) -> None:
     pid_file = _write_pid(isolated_state, f"{PID}\n")
     _darwin_fallback(monkeypatch, tmp_path)
     monkeypatch.setattr(state, "pid_alive", lambda value: True)
-    monkeypatch.setattr(
-        down.subprocess,
-        "run",
-        lambda *args, **kwargs: SimpleNamespace(
-            stdout=command_text + "\n", stderr="", returncode=0
-        ),
-    )
+    monkeypatch.setattr(down.subprocess, "run", _ps_fake_run(command_text, executable))
     _no_signal(monkeypatch)
 
     code = down.main([])
@@ -742,48 +779,89 @@ def test_darwin_ps_misleading_commands_are_refused(
 
 
 @pytest.mark.parametrize(
-    "command_text",
+    ("command_text", "executable"),
     [
-        "/path/My Project/.venv/bin/python -m freeproxy",
-        "/path/My Project/.venv/bin/python3.12 -m freeproxy.__main__",
-        "My Project/.venv/bin/python -m freeproxy",
-        "My Project/.venv/bin/python3.12 -m freeproxy.__main__",
-        "/path/My Project/bin/freeproxy",
-        "/path/My Project/bin/freeproxy --port 8080",
-        "My Project/bin/freeproxy",
-        "My Project/bin/freeproxy --port 8080",
-        "freeproxy",
-        "/usr/bin/python3 -m freeproxy",
-        "python My Project/bin/freeproxy",
-        "/path/My Project/.venv/bin/python /path/My Project/bin/freeproxy",
-        "My Project/.venv/bin/python My Project/bin/freeproxy",
-        "/usr/bin/python3 -m uvicorn freeproxy.main:app",
+        (
+            "/path/My Project/.venv/bin/python -m freeproxy",
+            "/path/My Project/.venv/bin/python",
+        ),
+        (
+            "/path/My Project/.venv/bin/python3.12 -m freeproxy.__main__",
+            "/path/My Project/.venv/bin/python3.12",
+        ),
+        ("My Project/.venv/bin/python -m freeproxy", "My Project/.venv/bin/python"),
+        (
+            "My Project/.venv/bin/python3.12 -m freeproxy.__main__",
+            "My Project/.venv/bin/python3.12",
+        ),
+        ("/path/My Project/bin/freeproxy", "/path/My Project/bin/freeproxy"),
+        (
+            "/path/My Project/bin/freeproxy --port 8080",
+            "/path/My Project/bin/freeproxy",
+        ),
+        ("My Project/bin/freeproxy", "My Project/bin/freeproxy"),
+        ("My Project/bin/freeproxy --port 8080", "My Project/bin/freeproxy"),
+        ("freeproxy", "freeproxy"),
+        ("/venv/bin/freeproxy", "/venv/bin/freeproxy.exe"),
+        ("/usr/bin/python3 -m freeproxy", "/usr/bin/python3"),
+        ("python3.12 -m freeproxy.__main__", "/usr/bin/python3.12"),
+        (
+            "/path/My Project/.venv/bin/python /path/My Project/bin/freeproxy",
+            "/path/My Project/.venv/bin/python",
+        ),
+        ("python ./My Project/bin/freeproxy", "/usr/bin/python3"),
+        ("python venv/bin/freeproxy", "/usr/bin/python3"),
+        ("/usr/bin/python3 -m uvicorn freeproxy.main:app", "/usr/bin/python3"),
+        (
+            "/path/My Project/.venv/bin/python -m uvicorn freeproxy.main:app",
+            "/path/My Project/.venv/bin/python",
+        ),
     ],
 )
-def test_gateway_command_text_accepts_spaces_and_markers(command_text: str) -> None:
-    assert down._looks_like_gateway_command(command_text)
+def test_gateway_command_text_accepts_spaces_and_markers(
+    command_text: str, executable: str
+) -> None:
+    assert down._looks_like_gateway_command(command_text, executable)
 
 
 @pytest.mark.parametrize(
-    "command_text",
+    ("command_text", "executable"),
     [
-        "python /tmp/evil.py -m freeproxy",
-        "/usr/bin/python3 /tmp/evil.py -m freeproxy",
-        "/path/My Project/bin/freeproxy-helper",
-        "/path/freeproxy-helper",
-        "cat freeproxy",
-        "/bin/cat freeproxy",
-        "/bin/cat /path/freeproxy",
-        "cat /path/My Project/bin/freeproxy",
-        "cat ./My Project/bin/freeproxy",
-        "cat ../My Project/bin/freeproxy",
-        "/usr/bin/python3 -m freeproxy-helper",
-        "/usr/bin/python3 -m http.server --directory /tmp/freeproxy",
-        "python -c print('not a gateway') -m freeproxy",
+        ("python /tmp/evil.py -m freeproxy", "/usr/bin/python3"),
+        ("/usr/bin/python3 /tmp/evil.py -m freeproxy", "/usr/bin/python3"),
+        ("/path/My Project/bin/freeproxy-helper", "/path/My Project/bin/freeproxy-helper"),
+        ("/path/freeproxy-helper", "/path/freeproxy-helper"),
+        ("cat freeproxy", "/bin/cat"),
+        ("/bin/cat freeproxy", "/bin/cat"),
+        ("/bin/cat /path/freeproxy", "/bin/cat"),
+        ("cat /path/My Project/bin/freeproxy", "/bin/cat"),
+        ("cat ./My Project/bin/freeproxy", "/bin/cat"),
+        ("cat ../My Project/bin/freeproxy", "/bin/cat"),
+        ("cat src/freeproxy", "/bin/cat"),
+        ("git status -- src/freeproxy", "/usr/bin/git"),
+        ("tail -f logs/freeproxy", "/usr/bin/tail"),
+        ("/usr/bin/python3 -m freeproxy-helper", "/usr/bin/python3"),
+        ("/usr/bin/python3 -m http.server --directory /tmp/freeproxy", "/usr/bin/python3"),
+        ("python -c print('not a gateway') -m freeproxy", "/usr/bin/python3"),
+        ("python script.py logs/freeproxy", "/usr/bin/python3"),
+        ("python My Project/bin/freeproxy", "/usr/bin/python3"),
+        ("My Project/.venv/bin/python -m freeproxy", "/bin/cat"),
+        ("tail -f logs/freeproxy", "/usr/bin/python3"),
+        ("git status -- src/freeproxy", "/usr/bin/python3"),
+        ("cat src/freeproxy", "/usr/bin/python3"),
     ],
 )
-def test_gateway_command_text_rejects_foreign_processes(command_text: str) -> None:
-    assert not down._looks_like_gateway_command(command_text)
+def test_gateway_command_text_rejects_foreign_processes(command_text: str, executable: str) -> None:
+    assert not down._looks_like_gateway_command(command_text, executable)
+
+
+def test_gateway_command_without_executable_is_refused() -> None:
+    assert not down._looks_like_gateway_command("/usr/bin/python3 -m freeproxy")
+    assert not down._looks_like_gateway_command("My Project/bin/freeproxy")
+    assert not down._looks_like_gateway_command("/usr/bin/python3 -m freeproxy", "")
+    assert not down._looks_like_gateway_command(
+        "/usr/bin/python3 -m freeproxy", "/usr/bin/python3\n"
+    )
 
 
 def test_darwin_ps_foreign_process_is_refused(
@@ -798,10 +876,39 @@ def test_darwin_ps_foreign_process_is_refused(
     monkeypatch.setattr(
         down.subprocess,
         "run",
-        lambda *args, **kwargs: SimpleNamespace(
-            stdout="/usr/bin/python3 -m http.server\n", stderr="", returncode=0
-        ),
+        _ps_fake_run("/usr/bin/python3 -m http.server", "/usr/bin/python3"),
     )
+    _no_signal(monkeypatch)
+
+    code = down.main([])
+
+    assert code == 1
+    assert pid_file.exists()
+    assert "refusing" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("failure", ["empty", "error"])
+def test_darwin_ps_missing_executable_is_refused(
+    tmp_path: Path,
+    isolated_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    pid_file = _write_pid(isolated_state, f"{PID}\n")
+    _darwin_fallback(monkeypatch, tmp_path)
+    monkeypatch.setattr(state, "pid_alive", lambda value: True)
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        assert command[0] == "ps"
+        field = command[command.index("-o") + 1]
+        if field == "comm=":
+            if failure == "error":
+                return SimpleNamespace(stdout="", stderr="", returncode=1)
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        return SimpleNamespace(stdout="/usr/bin/python3 -m freeproxy\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(down.subprocess, "run", fake_run)
     _no_signal(monkeypatch)
 
     code = down.main([])
@@ -858,11 +965,13 @@ def test_darwin_lsof_listener_pid_is_used_by_force(
     def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
         seen.append(command)
         if command[0] == "ps":
-            return SimpleNamespace(
-                stdout="/path/My Project/.venv/bin/python -m freeproxy\n",
-                stderr="",
-                returncode=0,
+            field = command[command.index("-o") + 1]
+            stdout = (
+                "/path/My Project/.venv/bin/python"
+                if field == "comm="
+                else "/path/My Project/.venv/bin/python -m freeproxy"
             )
+            return SimpleNamespace(stdout=stdout + "\n", stderr="", returncode=0)
         assert command[0].endswith("lsof")
         assert "-nP" in command and "-Fp" in command and "-sTCP:LISTEN" in command
         return SimpleNamespace(stdout="pnot-a-pid\np900001\n", stderr="", returncode=0)

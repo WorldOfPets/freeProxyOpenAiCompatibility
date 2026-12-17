@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -495,7 +496,8 @@ def test_missing_auth_store_warns_with_login_hint(tmp_path: Path) -> None:
     warnings = _messages(findings, WARN)
     assert "Auth store not found" in warnings
     assert "uv run freeproxy-auth login deepseek" in warnings
-    assert "uv run freeproxy-auth login glm" not in warnings
+    assert "(or qwen / arena)" in warnings
+    assert "glm" not in warnings
 
 
 def test_expired_token_warns_with_login_hint(tmp_path: Path) -> None:
@@ -505,6 +507,22 @@ def test_expired_token_warns_with_login_hint(tmp_path: Path) -> None:
     warnings = _messages(findings, WARN)
     assert "expired" in warnings
     assert "uv run freeproxy-auth login deepseek" in warnings
+    assert "uv run freeproxy-auth login glm" not in warnings
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_glm_auth_hint_is_fail_closed_not_login(tmp_path: Path, expired: bool) -> None:
+    _setup(tmp_path, store=False)
+    _write_providers(tmp_path, native="glm", provider_id="glm")
+    if expired:
+        _write_store(tmp_path, provider="glm", expires_at=1)
+    else:
+        _write_store(tmp_path, provider="deepseek")
+    findings = _run(tmp_path)
+    warnings = _messages(findings, WARN)
+    assert "Native GLM is fail-closed on captcha" in warnings
+    assert "not make it chat-capable" in warnings
+    assert "uv run freeproxy-auth login glm" not in warnings
 
 
 def test_gigachat_credentials_without_ca_is_error(
@@ -1039,6 +1057,33 @@ def test_browser_probe_failure_modes(
         assert cleanup_calls == []
 
 
+def test_browser_probe_keyboard_interrupt_cleans_up_and_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chrome = _executable_file(_chrome_exe_path(tmp_path))
+    cleanup_calls: list[object] = []
+
+    class InterruptingPopen(_FakePopen):
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            raise KeyboardInterrupt
+
+    def fake_popen(command: list[str], **kwargs: object) -> InterruptingPopen:
+        return InterruptingPopen()
+
+    def fake_cleanup(process: InterruptingPopen) -> None:
+        cleanup_calls.append(process)
+        process.kill()
+
+    monkeypatch.setattr(doctor.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(doctor, "_kill_browser_probe_process", fake_cleanup)
+
+    with pytest.raises(KeyboardInterrupt):
+        doctor._probe_browser_executable(chrome)
+
+    assert len(cleanup_calls) == 1
+    assert cleanup_calls[0].killed is True  # type: ignore[attr-defined]
+
+
 def test_browser_probe_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     chrome = _executable_file(_chrome_exe_path(tmp_path))
     calls: list[tuple[list[str], dict[str, object], float | None]] = []
@@ -1077,7 +1122,7 @@ def test_browser_probe_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         assert kwargs["start_new_session"] is True
 
 
-def test_browser_probe_disables_background_networking_and_proxies(
+def test_browser_probe_uses_allowlisted_env_and_disables_networking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     chrome = _executable_file(_chrome_exe_path(tmp_path))
@@ -1099,7 +1144,11 @@ def test_browser_probe_disables_background_networking_and_proxies(
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
         monkeypatch.setenv(name, f"http://proxy.invalid/{name}")
         monkeypatch.setenv(name.lower(), f"http://proxy.invalid/{name.lower()}")
+    monkeypatch.setenv("FP_API_KEYS", "secret-client-key")
+    monkeypatch.setenv("GIGA_AUTH_KEY", "secret-giga-key")
     monkeypatch.setenv("FP_PROBE_KEEP_ME", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("DISPLAY", ":99")
     monkeypatch.setattr(doctor.subprocess, "Popen", FakePopen)
 
     assert doctor._probe_browser_executable(chrome) is True
@@ -1117,13 +1166,23 @@ def test_browser_probe_disables_background_networking_and_proxies(
         assert flag in command
     env = kwargs["env"]
     assert isinstance(env, dict)
-    assert not [
-        name
-        for name in env
-        if name.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
-    ]
-    assert env["FP_PROBE_KEEP_ME"] == "1"
-    assert env.get("PATH") == os.environ.get("PATH")
+    for forbidden in (
+        "FP_API_KEYS",
+        "GIGA_AUTH_KEY",
+        "FP_PROBE_KEEP_ME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        assert forbidden not in env
+    assert env["PATH"] == os.environ.get("PATH")
+    assert env["HOME"] == str(tmp_path)
+    assert env["DISPLAY"] == ":99"
 
 
 def test_browser_probe_windows_cleanup_uses_taskkill(
@@ -1172,13 +1231,12 @@ def test_browser_probe_timeout_kills_process_group(
         "#!/bin/sh\n"
         "sleep 30 &\n"
         "child=$!\n"
-        'printf "%s\\n%s\\n" "$$" "$child" > "$FP_TEST_PROBE_PIDS"\n'
+        f'printf "%s\\n%s\\n" "$$" "$child" > {shlex.quote(str(pids_file))}\n'
         'wait "$child"\n',
         encoding="utf-8",
     )
     script.chmod(0o755)
     monkeypatch.setattr(doctor.subprocess, "Popen", _REAL_SUBPROCESS_POPEN)
-    monkeypatch.setenv("FP_TEST_PROBE_PIDS", str(pids_file))
     monkeypatch.setattr(doctor, "_BROWSER_PROBE_TIMEOUT_SECONDS", 0.5)
 
     pids: list[int] = []
@@ -1463,7 +1521,7 @@ def test_browser_findings_honours_chrome_path_env(
 
 
 @pytest.mark.parametrize("env_name", ["FP_AUTH_CHROME_PATH", "CHROME_PATH"])
-def test_browser_findings_broken_override_warns_instead_of_system_chrome_ok(
+def test_browser_findings_broken_override_warns_and_falls_back_to_system_chrome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_name: str
 ) -> None:
     override = _non_executable_file(tmp_path / "configured-chrome")
@@ -1481,15 +1539,24 @@ def test_browser_findings_broken_override_warns_instead_of_system_chrome_ok(
 
     findings = doctor._browser_findings({env_name: str(override)})
 
-    assert probed == []
+    assert probed == [system_chrome]
     warnings = [item for item in findings if item.level == WARN and item.check == "browser"]
     assert warnings
     assert any(
-        "not executable" in item.message and str(override) in item.message for item in warnings
+        "not executable" in item.message
+        and "ignored" in item.message
+        and "runtime falls back to" in item.message
+        and str(override) in item.message
+        for item in warnings
     )
-    messages = "\n".join(item.message for item in findings)
-    assert "Chrome-compatible browser found" not in messages
-    assert str(system_chrome) not in messages
+    assert any(
+        item.level == OK
+        and item.check == "browser"
+        and "Chrome-compatible browser found" in item.message
+        and str(system_chrome) in item.message
+        for item in findings
+    )
+    assert not any(item.level == OK and str(override) in item.message for item in findings)
 
 
 @pytest.mark.parametrize("env_name", ["FP_AUTH_CHROME_PATH", "CHROME_PATH"])
@@ -1524,7 +1591,7 @@ def test_browser_findings_valid_override_is_probed_and_reported(
 
 
 @pytest.mark.parametrize("env_name", ["FP_AUTH_CHROME_PATH", "CHROME_PATH"])
-def test_browser_findings_missing_override_warns_instead_of_system_chrome_ok(
+def test_browser_findings_missing_override_warns_and_falls_back_to_system_chrome(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_name: str
 ) -> None:
     override = tmp_path / "missing-chrome"
@@ -1540,14 +1607,23 @@ def test_browser_findings_missing_override_warns_instead_of_system_chrome_ok(
 
     findings = doctor._browser_findings({env_name: str(override)})
 
-    assert probed == []
+    assert probed == [system_chrome]
     warnings = [item for item in findings if item.level == WARN and item.check == "browser"]
+    assert any("did not" in item.message or "not found" in item.message for item in warnings)
     assert any(
-        "was not found" in item.message and str(override) in item.message for item in warnings
+        "ignored" in item.message
+        and "runtime falls back to" in item.message
+        and str(override) in item.message
+        for item in warnings
     )
-    messages = "\n".join(item.message for item in findings)
-    assert "Chrome-compatible browser found" not in messages
-    assert str(system_chrome) not in messages
+    assert any(
+        item.level == OK
+        and item.check == "browser"
+        and "Chrome-compatible browser found" in item.message
+        and str(system_chrome) in item.message
+        for item in findings
+    )
+    assert not any(item.level == OK and str(override) in item.message for item in findings)
 
 
 def test_browser_findings_honours_playwright_cache_env(
@@ -3406,4 +3482,35 @@ def test_playwright_channel_without_bundled_warns_install(
         for item in warnings
     )
     assert any("uv run playwright install chromium" in (item.hint or "") for item in warnings)
+    assert not any("Chrome-compatible browser found" in item.message for item in findings)
+
+
+@pytest.mark.parametrize("channel", ["bogus", "electron"])
+def test_browser_findings_unknown_channel_warns_allowed_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
+    cache = tmp_path / "pw-cache"
+    _bundled_chromium_exe(cache)
+    system_chrome = _executable_file(_chrome_exe_path(tmp_path, "system-chrome"))
+
+    monkeypatch.setattr(doctor, "_playwright_available", lambda: True)
+    monkeypatch.setattr(doctor, "_playwright_cache_dir", lambda *, env=None: cache)
+    monkeypatch.setattr(doctor, "_chrome_candidates", lambda *, env=None: [system_chrome])
+    monkeypatch.setattr(
+        doctor,
+        "_probe_browser_executable",
+        lambda executable: pytest.fail("must not probe with an unknown channel"),
+    )
+
+    findings = doctor._browser_findings({"FP_AUTH_BROWSER_CHANNEL": channel})
+
+    warnings = [item for item in findings if item.level == WARN and item.check == "browser"]
+    assert any(
+        "FP_AUTH_BROWSER_CHANNEL" in item.message and channel in item.message for item in warnings
+    )
+    assert any(
+        all(value in item.message for value in ("chrome", "chromium", "playwright", "bundled"))
+        for item in warnings
+    )
+    assert not any("Bundled Chromium found" in item.message for item in findings)
     assert not any("Chrome-compatible browser found" in item.message for item in findings)

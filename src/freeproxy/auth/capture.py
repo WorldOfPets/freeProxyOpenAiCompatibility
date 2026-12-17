@@ -228,13 +228,25 @@ def _is_playwright_only(channel: str) -> bool:
     return channel.strip().lower() in {"playwright", "bundled"}
 
 
+def _is_executable_file(path: Path) -> bool:
+    """Return True only for a regular executable browser binary."""
+    try:
+        if not path.is_file():
+            return False
+        if os.name == "nt":
+            return path.suffix.lower() in {".exe", ".bat", ".cmd"}
+        return bool(path.stat().st_mode & 0o111)
+    except (OSError, ValueError):
+        return False
+
+
 def _find_browser(channel: str, override: str | None = None) -> str | None:
     for candidate in (
         (override or "").strip(),
         (os.environ.get("FP_AUTH_CHROME_PATH") or "").strip(),
         (os.environ.get("CHROME_PATH") or "").strip(),
     ):
-        if candidate and Path(candidate).exists():
+        if candidate and _is_executable_file(Path(candidate)):
             return candidate
 
     if sys.platform == "win32":
@@ -259,7 +271,7 @@ def _find_browser(channel: str, override: str | None = None) -> str | None:
     else:
         candidates = []
     for candidate in candidates:
-        if candidate and Path(candidate).is_file():
+        if candidate and _is_executable_file(Path(candidate)):
             return candidate
 
     names = (
@@ -309,11 +321,15 @@ def _launch_chrome(
 def _terminate_process(process: subprocess.Popen[bytes] | None) -> None:
     if process is None or process.poll() is not None:
         return
-    process.terminate()
+    with contextlib.suppress(OSError):
+        process.terminate()
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        process.kill()
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
 
 
 async def _wait_for_cdp(port: int, process: subprocess.Popen[bytes]) -> None:
@@ -429,8 +445,8 @@ async def capture(
                 if chrome_path:
                     port = _free_port()
                     print(f"[{spec.name}] Запускаю обычный Chrome: {chrome_path}")
-                    chrome_process = _launch_chrome(chrome_path, profile_dir, port, spec.url)
                     try:
+                        chrome_process = _launch_chrome(chrome_path, profile_dir, port, spec.url)
                         await _wait_for_cdp(port, chrome_process)
                         browser = await playwright.chromium.connect_over_cdp(
                             f"http://127.0.0.1:{port}"

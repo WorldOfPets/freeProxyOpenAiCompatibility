@@ -11,6 +11,8 @@ from freeproxy.auth import browser_lock, capture
 from freeproxy.auth.capture import AuthCaptureError
 from freeproxy.auth.paths import AuthPaths
 
+from ._platform import symlink_or_skip
+
 
 def _paths(tmp_path: Path) -> AuthPaths:
     return AuthPaths(
@@ -25,14 +27,14 @@ def _lexists(path: Path) -> bool:
 
 def _install_lock(profile: Path, target: str) -> None:
     profile.mkdir(parents=True, exist_ok=True)
-    os.symlink(target, profile / "SingletonLock")
+    symlink_or_skip(target, profile / "SingletonLock")
 
 
 def _install_all_lock_files(profile: Path, target: str = "host-111") -> None:
     profile.mkdir(parents=True, exist_ok=True)
-    os.symlink(target, profile / "SingletonLock")
-    os.symlink("socket-target", profile / "SingletonSocket")
-    os.symlink("cookie-target", profile / "SingletonCookie")
+    symlink_or_skip(target, profile / "SingletonLock")
+    symlink_or_skip("socket-target", profile / "SingletonSocket")
+    symlink_or_skip("cookie-target", profile / "SingletonCookie")
 
 
 @pytest.mark.parametrize(
@@ -63,7 +65,7 @@ def test_read_lock_pid_requires_symlink(tmp_path):
     assert browser_lock.read_lock_pid(profile) is None
 
     (profile / "SingletonLock").unlink()
-    os.symlink("MacBook-Air-Maksim-2.local-82305", profile / "SingletonLock")
+    symlink_or_skip("MacBook-Air-Maksim-2.local-82305", profile / "SingletonLock")
     assert browser_lock.read_lock_pid(profile) == 82305
 
 
@@ -85,6 +87,26 @@ def test_read_lock_pid_ignores_unparseable_symlink(tmp_path):
         ),
         ("/usr/bin/chromium --user-data-dir=/x", "browser"),
         ("/usr/bin/msedge --user-data-dir=/x", "browser"),
+        (
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome "
+            "--user-data-dir=/Users/me/freeProxyOpenAiCompatibility/secrets/browser/qwen",
+            "browser",
+        ),
+        (
+            "/Users/me/Library/Caches/ms-playwright/chromium-1234/chrome-mac/"
+            "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing "
+            "--user-data-dir=/Users/me/freeProxyOpenAiCompatibility/secrets/browser/qwen",
+            "browser",
+        ),
+        (
+            "/usr/bin/node /opt/freeproxy/node_modules/playwright/driver/node run-driver",
+            "gateway",
+        ),
+        ("python -m freeproxy --browser chrome", "gateway"),
+        (
+            "/Users/me/freeproxy/Google Chrome --user-data-dir=/tmp/qwen",
+            "browser",
+        ),
         ("python -m http.server", None),
         (None, "unknown"),
     ],
@@ -376,3 +398,61 @@ async def test_capture_playwright_channel_still_checks_profile_lock(tmp_path, mo
     text = str(info.value)
     assert "PID 8282" in text
     assert "uv run freeproxy-down" in text
+
+
+def test_huge_pid_lock_is_treated_as_stale_without_overflow(tmp_path):
+    profile = tmp_path / "qwen"
+    _install_all_lock_files(profile, target=f"host-{10**30}")
+
+    assert browser_lock.is_pid_alive(10**30) is False
+    assert browser_lock.check_profile_lock(profile) is None
+    assert not os.path.lexists(profile / "SingletonLock")
+    assert not os.path.lexists(profile / "SingletonSocket")
+    assert not os.path.lexists(profile / "SingletonCookie")
+
+
+def test_zombie_lock_owner_is_treated_as_stale(tmp_path, monkeypatch):
+    profile = tmp_path / "qwen"
+    _install_all_lock_files(profile, target="host-3131")
+
+    monkeypatch.setattr(browser_lock, "is_pid_alive", lambda pid: pid == 3131)
+    monkeypatch.setattr(browser_lock, "is_zombie", lambda pid: pid == 3131)
+    monkeypatch.setattr(
+        browser_lock,
+        "process_command",
+        lambda pid: pytest.fail("process_command called for zombie PID"),
+    )
+
+    assert browser_lock.check_profile_lock(profile) is None
+    assert not os.path.lexists(profile / "SingletonLock")
+
+
+def test_check_profile_lock_keeps_lock_that_changed_before_cleanup(tmp_path, monkeypatch):
+    profile = tmp_path / "qwen"
+    _install_all_lock_files(profile, target="host-111")
+    reads = 0
+
+    def fake_read_lock_pid(path: Path) -> int | None:
+        nonlocal reads
+        reads += 1
+        return 111 if reads == 1 else 222
+
+    monkeypatch.setattr(browser_lock, "read_lock_pid", fake_read_lock_pid)
+    monkeypatch.setattr(browser_lock, "is_pid_alive", lambda pid: pid == 222)
+    monkeypatch.setattr(browser_lock, "is_zombie", lambda pid: False)
+    monkeypatch.setattr(browser_lock, "process_command", lambda pid: "python -m freeproxy server")
+
+    owner = browser_lock.check_profile_lock(profile)
+
+    assert owner == browser_lock.ProfileLockOwner(pid=222, kind="gateway")
+    assert os.path.lexists(profile / "SingletonLock")
+    assert os.path.lexists(profile / "SingletonSocket")
+
+
+def test_symlink_or_skip_skips_when_symlinks_unavailable(tmp_path, monkeypatch):
+    def fail_symlink(*args: object, **kwargs: object) -> None:
+        raise OSError("privilege not held")
+
+    monkeypatch.setattr(os, "symlink", fail_symlink)
+    with pytest.raises(pytest.skip.Exception, match="cannot create a symlink"):
+        symlink_or_skip("target", tmp_path / "link")
