@@ -8,14 +8,18 @@ file modes and HTTP status codes.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import ipaddress
 import os
 import shutil
+import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -61,7 +65,7 @@ ERROR: Level = "error"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
-PROVIDERS = ("glm", "qwen", "deepseek", "arena")
+PROVIDERS = ("deepseek", "qwen", "glm", "arena")
 _NETWORK_TIMEOUT_SECONDS = 3.0
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
@@ -96,6 +100,16 @@ def _playwright_cache_dir(
     return home / ".cache" / "ms-playwright"
 
 
+def _chrome_override(env: Mapping[str, str]) -> Path | None:
+    """Return the explicit browser override from the environment, if any."""
+    override = (env_value(env, "FP_AUTH_CHROME_PATH") or "").strip() or (
+        env.get("CHROME_PATH") or ""
+    ).strip()
+    if not override:
+        return None
+    return Path(override).expanduser()
+
+
 def _chrome_candidates(
     platform: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -111,10 +125,8 @@ def _chrome_candidates(
         if candidate not in candidates:
             candidates.append(candidate)
 
-    override = (env_value(env, "FP_AUTH_CHROME_PATH") or "").strip() or (
-        env.get("CHROME_PATH") or ""
-    ).strip()
-    if override:
+    override = _chrome_override(env)
+    if override is not None:
         add(override)
     if platform.startswith("darwin"):
         for path in (
@@ -712,8 +724,11 @@ def _client_auth_findings(
                     WARN,
                     "client-auth",
                     "FP_ADMIN_API_KEY is not set; /ui and /admin/* are disabled.",
-                    "Set a separate FP_ADMIN_API_KEY (at least 16 chars), or enable "
-                    "FP_LOCAL_UI=true for a keyless loopback-only UI.",
+                    "Run `uv run freeproxy-up --keyless-ui` to clear "
+                    "FP_ADMIN_API_KEY in .env (with a backup) and set FP_LOCAL_UI=1 "
+                    "for a loopback-only UI, set a separate FP_ADMIN_API_KEY "
+                    "(at least 16 chars), or enable FP_LOCAL_UI=true for a keyless "
+                    "loopback-only UI.",
                 )
             )
     elif is_placeholder_key(admin_key):
@@ -733,8 +748,8 @@ def _client_auth_findings(
                 ERROR,
                 "client-auth",
                 "FP_ADMIN_API_KEY is shorter than 16 characters; the gateway will refuse to start.",
-                "Set a longer key, or clear it with "
-                "`uv run freeproxy-up --local-ui` for a loopback-only UI.",
+                "Set a longer key, or run `uv run freeproxy-up --keyless-ui` to clear "
+                "it (with a backup) and enable the loopback-only UI.",
             )
         )
     else:
@@ -767,6 +782,16 @@ def _duration(seconds: int) -> str:
     return f"{minutes}m"
 
 
+def _auth_login_hint(provider: str) -> str:
+    if provider == "glm":
+        return (
+            "Native GLM is fail-closed on captcha and signing in does not make it "
+            "chat-capable. Use `uv run freeproxy-auth login deepseek` (or qwen / arena) "
+            "or disable glm in config/providers.json."
+        )
+    return f"uv run freeproxy-auth login {provider}"
+
+
 def _auth_store_findings(ctx: _Context) -> list[Finding]:
     findings: list[Finding] = []
     store = TokenStore(ctx.store_path)
@@ -779,7 +804,7 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
                 WARN,
                 "auth-store",
                 f"Auth store not found: {store.path}.",
-                "Run `uv run freeproxy-auth login glm` (or qwen / deepseek / arena) "
+                "Run `uv run freeproxy-auth login deepseek` (or qwen / arena) "
                 "from the project root.",
             )
         )
@@ -824,7 +849,7 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
                     WARN,
                     "auth-store",
                     f"{provider}: no token in {store.path}.",
-                    f"uv run freeproxy-auth login {provider}",
+                    _auth_login_hint(provider),
                 )
             )
             continue
@@ -834,7 +859,7 @@ def _auth_store_findings(ctx: _Context) -> list[Finding]:
                     WARN,
                     "auth-store",
                     f"{provider}: token is expired (length {state.get('token_length', 0)}).",
-                    f"uv run freeproxy-auth login {provider}",
+                    _auth_login_hint(provider),
                 )
             )
             continue
@@ -1012,6 +1037,286 @@ def _playwright_available() -> bool:
     return importlib.util.find_spec("playwright") is not None
 
 
+_BROWSER_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+def _is_executable_file(path: Path) -> bool:
+    """True when *path* is a regular executable file for the current OS."""
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if os.name == "nt":
+        return path.suffix.lower() in {".exe", ".bat", ".cmd"}
+    return bool(info.st_mode & 0o111)
+
+
+_BROWSER_PROBE_ENV_NAMES = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "SHELL",
+    }
+)
+
+
+def _browser_probe_env() -> dict[str, str]:
+    """Return only safe environment variables needed to start the browser."""
+    return {
+        key: value for key, value in os.environ.items() if key.upper() in _BROWSER_PROBE_ENV_NAMES
+    }
+
+
+def _browser_probe_popen_kwargs(windows: bool | None = None) -> dict[str, Any]:
+    if windows is None:
+        windows = os.name == "nt"
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": _browser_probe_env(),
+    }
+    if windows:
+        kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def _kill_windows_process_tree(process: subprocess.Popen[str]) -> None:
+    with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    with contextlib.suppress(OSError):
+        process.kill()
+
+
+def _kill_posix_process_group(process: subprocess.Popen[str]) -> None:
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if callable(killpg) and isinstance(sigkill, int):
+        try:
+            killpg(process.pid, sigkill)
+            return
+        except (OSError, ValueError):
+            pass
+    if process.poll() is None:
+        with contextlib.suppress(OSError):
+            process.kill()
+
+
+def _reap_browser_probe_process(process: subprocess.Popen[str]) -> None:
+    try:
+        process.communicate(timeout=1)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=1)
+    finally:
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+
+
+def _kill_browser_probe_process(
+    process: subprocess.Popen[str], *, windows: bool | None = None
+) -> None:
+    """Terminate the probe and its whole process tree, then reap it."""
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        _kill_windows_process_tree(process)
+    else:
+        _kill_posix_process_group(process)
+    _reap_browser_probe_process(process)
+
+
+def _probe_browser_executable(executable: str | Path) -> bool:
+    """Run a short headless smoke test of *executable* without raising.
+
+    Returns ``False`` without spawning anything when the path is missing or
+    not executable (unit tests often use plain temporary files). The probe is
+    bounded by a short timeout and always uses a throwaway profile directory.
+    It runs in its own process group/session so a hung browser and its
+    descendants can be terminated together, and gets a strict allowlist
+    environment without secrets or proxy variables plus flags that disable
+    background networking.
+    """
+    path = Path(executable)
+    if not _is_executable_file(path):
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="freeproxy-browser-probe-") as profile:
+            command = [
+                str(path),
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-proxy-server",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--host-resolver-rules=MAP * ~NOTFOUND",
+                f"--user-data-dir={profile}",
+                "--dump-dom",
+                "about:blank",
+            ]
+            process = subprocess.Popen(command, **_browser_probe_popen_kwargs())
+            try:
+                stdout, _stderr = process.communicate(timeout=_BROWSER_PROBE_TIMEOUT_SECONDS)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                _kill_browser_probe_process(process)
+                return False
+            except BaseException:
+                _kill_browser_probe_process(process)
+                raise
+            return process.returncode == 0 and bool((stdout or "").strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def _bundled_chromium_candidates(chromium_dir: Path) -> list[Path]:
+    """Known Playwright bundled Chromium executable layouts."""
+    candidates = [
+        chromium_dir / "chrome-linux" / "chrome",
+        chromium_dir / "chrome-linux64" / "chrome",
+        chromium_dir / "chrome-win" / "chrome.exe",
+        chromium_dir / "chrome-win64" / "chrome.exe",
+    ]
+    try:
+        mac_roots = sorted(chromium_dir.glob("chrome-mac*"))
+    except OSError:
+        mac_roots = []
+    for mac_root in mac_roots:
+        candidates.extend(
+            [
+                mac_root / "Chromium.app" / "Contents" / "MacOS" / "Chromium",
+                mac_root
+                / "Google Chrome for Testing.app"
+                / "Contents"
+                / "MacOS"
+                / "Google Chrome for Testing",
+                mac_root / "Chromium.app" / "Contents" / "MacOS" / "Google Chrome for Testing",
+            ]
+        )
+    return candidates
+
+
+def _bundled_chromium_executable(
+    chromium_dirs: Sequence[Path],
+) -> Path | None:
+    for directory in chromium_dirs:
+        for candidate in _bundled_chromium_candidates(directory):
+            if _is_executable_file(candidate):
+                return candidate
+    return None
+
+
+def _browser_probe_findings(executable: Path, *, label: str) -> list[Finding]:
+    if not executable.exists():
+        return [
+            Finding(
+                WARN,
+                "browser",
+                f"{label} was not found at {executable}.",
+                "Fix FP_AUTH_CHROME_PATH / CHROME_PATH, set "
+                "FP_AUTH_BROWSER_CHANNEL to a working browser, or run "
+                "`uv run playwright install chromium`.",
+            )
+        ]
+    if not _is_executable_file(executable):
+        return [
+            Finding(
+                WARN,
+                "browser",
+                f"{label} is present but is not executable: {executable}.",
+                "Make it executable with `chmod +x`, set FP_AUTH_CHROME_PATH / "
+                "FP_AUTH_BROWSER_CHANNEL to a working browser, or run "
+                "`uv run playwright install chromium`.",
+            )
+        ]
+    if _probe_browser_executable(executable):
+        return [
+            Finding(
+                OK,
+                "browser",
+                f"{label} startup check passed: {executable}.",
+            )
+        ]
+    return [
+        Finding(
+            WARN,
+            "browser",
+            f"{label} is present but could not be launched: {executable}.",
+            "Check the browser installation or permissions (`chmod +x`), run "
+            "`uv run playwright install chromium`, or set "
+            "FP_AUTH_CHROME_PATH / FP_AUTH_BROWSER_CHANNEL.",
+        )
+    ]
+
+
+_BROWSER_CHANNELS = ("chrome", "chromium", "playwright", "bundled")
+
+
+def _ignored_browser_override_finding(override: Path) -> Finding:
+    if override.exists():
+        message = (
+            "FP_AUTH_CHROME_PATH/CHROME_PATH override is not executable and is "
+            f"ignored, runtime falls back to auto-detected browsers: {override}."
+        )
+    else:
+        message = (
+            "FP_AUTH_CHROME_PATH/CHROME_PATH override was not found and is "
+            f"ignored, runtime falls back to auto-detected browsers: {override}."
+        )
+    return Finding(
+        WARN,
+        "browser",
+        message,
+        "Fix the override path or make it executable with `chmod +x`; set "
+        "FP_AUTH_CHROME_PATH / FP_AUTH_BROWSER_CHANNEL to a working browser, or run "
+        "`uv run playwright install chromium`.",
+    )
+
+
 def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     findings: list[Finding] = []
     if not _playwright_available():
@@ -1026,21 +1331,65 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
     else:
         findings.append(Finding(OK, "browser", "Package `playwright` is importable."))
 
+    raw_channel = (env_value(raw, "FP_AUTH_BROWSER_CHANNEL") or "").strip()
+    channel = raw_channel.lower() or "chrome"
+    if channel not in _BROWSER_CHANNELS:
+        findings.append(
+            Finding(
+                WARN,
+                "browser",
+                f"Unknown FP_AUTH_BROWSER_CHANNEL={_clip(raw_channel or channel, 40)!r}; "
+                f"expected one of {', '.join(_BROWSER_CHANNELS)}.",
+                "Set FP_AUTH_BROWSER_CHANNEL to chrome, chromium, playwright, or bundled, "
+                "or unset it to use chrome.",
+            )
+        )
+        return findings
+
     cache_dir = _playwright_cache_dir(env=raw)
     chromium_dirs = sorted(cache_dir.glob("chromium-*")) if cache_dir.is_dir() else []
     chrome_candidates = _chrome_candidates(env=raw)
-    chrome_path = next((path for path in chrome_candidates if path.is_file()), None)
-    channel = (env_value(raw, "FP_AUTH_BROWSER_CHANNEL") or "").strip().lower() or "chrome"
+    override = _chrome_override(raw)
+    bundled_executable = _bundled_chromium_executable(chromium_dirs)
 
     if channel == "chrome":
-        if chrome_path is not None:
-            findings.append(
-                Finding(
-                    OK,
-                    "browser",
-                    f"Browser channel=chrome; Chrome-compatible browser found at {chrome_path}.",
-                )
+        selected_chrome: Path | None = None
+        if override is not None:
+            if _is_executable_file(override):
+                selected_chrome = override
+            else:
+                findings.append(_ignored_browser_override_finding(override))
+        if selected_chrome is None:
+            # An invalid override is ignored by the runtime; keep checking the
+            # remaining candidates (and bundled Chromium below).
+            fallback_candidates = [
+                path for path in chrome_candidates if override is None or path != override
+            ]
+            fallback_executable = next(
+                (
+                    path
+                    for path in fallback_candidates
+                    if path.is_file() and _is_executable_file(path)
+                ),
+                None,
             )
+            fallback_path = next(
+                (path for path in fallback_candidates if path.is_file()),
+                None,
+            )
+            selected_chrome = fallback_executable or fallback_path
+        if selected_chrome is not None:
+            probe_findings = _browser_probe_findings(selected_chrome, label="Chrome")
+            if not any(item.level == WARN for item in probe_findings):
+                findings.append(
+                    Finding(
+                        OK,
+                        "browser",
+                        f"Browser channel=chrome; Chrome-compatible browser found at "
+                        f"{selected_chrome}.",
+                    )
+                )
+            findings.extend(probe_findings)
         elif chromium_dirs:
             checked = ", ".join(str(path) for path in chrome_candidates) or "no candidates"
             findings.append(
@@ -1054,6 +1403,22 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                     "to use the bundled Chromium.",
                 )
             )
+            if bundled_executable is None:
+                findings.append(
+                    Finding(
+                        WARN,
+                        "browser",
+                        f"Bundled Chromium directory found in {cache_dir} "
+                        f"({chromium_dirs[0].name}) but its executable is missing or "
+                        "not executable.",
+                        "Run `uv run playwright install chromium`, or make the "
+                        "existing binary executable with `chmod +x`.",
+                    )
+                )
+            else:
+                findings.extend(
+                    _browser_probe_findings(bundled_executable, label="Bundled Chromium")
+                )
         else:
             checked = ", ".join(str(path) for path in chrome_candidates) or "no candidates"
             findings.append(
@@ -1067,22 +1432,58 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                 )
             )
     elif chromium_dirs:
-        findings.append(
-            Finding(
-                OK,
-                "browser",
-                f"Bundled Chromium found: {cache_dir} ({chromium_dirs[0].name}).",
+        if bundled_executable is None:
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"Bundled Chromium directory found in {cache_dir} "
+                    f"({chromium_dirs[0].name}) but its executable is missing or "
+                    "not executable.",
+                    "Run `uv run playwright install chromium`, make the existing "
+                    "binary executable with `chmod +x`, or set "
+                    "FP_AUTH_CHROME_PATH / FP_AUTH_BROWSER_CHANNEL.",
+                )
             )
-        )
+        else:
+            source_dir = next(
+                (
+                    directory
+                    for directory in chromium_dirs
+                    if directory == bundled_executable or directory in bundled_executable.parents
+                ),
+                chromium_dirs[0],
+            )
+            probe_findings = _browser_probe_findings(bundled_executable, label="Bundled Chromium")
+            if not any(item.level == WARN for item in probe_findings):
+                findings.append(
+                    Finding(
+                        OK,
+                        "browser",
+                        f"Bundled Chromium found: {cache_dir} ({source_dir.name}).",
+                    )
+                )
+            findings.extend(probe_findings)
     else:
-        findings.append(
-            Finding(
-                WARN,
-                "browser",
-                f"No chromium-* build found in {cache_dir}.",
-                "uv run playwright install chromium",
+        if channel in {"playwright", "bundled"}:
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"FP_AUTH_BROWSER_CHANNEL={channel} requests bundled Chromium, "
+                    f"but no chromium-* build is installed in {cache_dir}.",
+                    "Run `uv run playwright install chromium`.",
+                )
             )
-        )
+        else:
+            findings.append(
+                Finding(
+                    WARN,
+                    "browser",
+                    f"No chromium-* build found in {cache_dir}.",
+                    "uv run playwright install chromium",
+                )
+            )
     return findings
 
 
@@ -1257,7 +1658,7 @@ def _providers_findings(ctx: _Context) -> list[Finding]:
                 WARN,
                 "providers",
                 f"Native provider `{provider.id}` is enabled but has no usable token.",
-                f"uv run freeproxy-auth login {provider.native}",
+                _auth_login_hint(provider.native),
             )
         )
     return findings

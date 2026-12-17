@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -1838,16 +1840,88 @@ async def test_app_maps_httpx_error_to_upstream_unavailable(tmp_path):
     assert response.json()["error"]["code"] == "upstream_unavailable"
 
 
-async def test_app_maps_unexpected_error_to_native_error(tmp_path):
+class _AppFakePlaywright:
+    """Fake Playwright whose Chromium launch always fails."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.chromium = self
+        self.error = error
+        self.started = 0
+        self.stopped = 0
+
+    async def start(self) -> _AppFakePlaywright:
+        self.started += 1
+        return self
+
+    async def launch(self, **kwargs: Any) -> Any:
+        raise self.error
+
+    async def stop(self) -> None:
+        self.stopped += 1
+
+
+async def test_app_maps_unexpected_error_to_native_error(tmp_path, caplog):
     app = create_qwen_app(
         _store_with_token(tmp_path),
         transport=AppTransport(error=ValueError("weird state")),
     )
+    with caplog.at_level(logging.WARNING, logger="freeproxy.native.qwen"):
+        async with _client(app) as client:
+            response = await client.post("/v1/chat/completions", json=_payload())
+    assert response.status_code == 502
+    body = response.json()["error"]
+    assert body["code"] == "native_error"
+    assert body["message"] == "Native Qwen error; check gateway logs"
+    assert "weird state" not in response.text
+    assert "weird state" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "ValueError" in caplog.text
+
+
+async def test_app_reports_missing_playwright_as_503_with_hint(tmp_path, monkeypatch):
+    store = _store_with_token(tmp_path)
+    transport = QwenBrowserTransport(store)
+    app = create_qwen_app(store, transport=transport)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", None)
+
     async with _client(app) as client:
         response = await client.post("/v1/chat/completions", json=_payload())
-    assert response.status_code == 502
-    assert response.json()["error"]["code"] == "native_error"
-    assert "weird state" in response.json()["error"]["message"]
+
+    assert response.status_code == 503
+    body = response.json()["error"]
+    assert body["code"] == "browser_unavailable"
+    assert "uv run playwright install chromium" in body["message"]
+    assert "verification_reason" not in body
+    assert "verification_action" not in body
+    assert transport._playwright is None
+    assert transport._page is None
+
+
+async def test_app_reports_browser_launch_failure_without_leaking_exception(
+    tmp_path, monkeypatch, caplog
+):
+    store = _store_with_token(tmp_path)
+    transport = QwenBrowserTransport(store)
+    fake = _AppFakePlaywright(RuntimeError("no chromium at /secret/profile"))
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: fake)
+    app = create_qwen_app(store, transport=transport)
+
+    with caplog.at_level(logging.WARNING, logger="freeproxy.native.qwen"):
+        async with _client(app) as client:
+            response = await client.post("/v1/chat/completions", json=_payload())
+
+    assert response.status_code == 503
+    body = response.json()["error"]
+    assert body["code"] == "browser_unavailable"
+    assert "uv run playwright install chromium" in body["message"]
+    assert "no chromium" not in response.text
+    assert "/secret/profile" not in response.text
+    assert "no chromium" not in caplog.text
+    assert "/secret/profile" not in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert transport._playwright is None
+    assert transport._page is None
+    assert fake.stopped == 1
 
 
 async def test_app_health_and_models(tmp_path):
@@ -2021,6 +2095,16 @@ async def test_service_models_uses_static_fallback_when_discovery_fails(tmp_path
 
     unavailable = DiscoveryTransport(None)
     assert await QwenService(tmp_path / "tokens.json", unavailable).models() == list(MODELS)
+
+
+async def test_service_discovery_exception_log_omits_exception_text(tmp_path, caplog):
+    failing = DiscoveryTransport(error=RuntimeError("secret discovery text"))
+    with caplog.at_level(logging.DEBUG, logger="freeproxy.native.qwen"):
+        assert await QwenService(tmp_path / "tokens.json", failing).models() == list(MODELS)
+
+    assert "RuntimeError" in caplog.text
+    assert "secret discovery text" not in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 async def test_service_models_without_discovery_method_uses_static(tmp_path):

@@ -50,6 +50,19 @@ def make_dir_link_or_skip(link: Path, target: Path, kind: str) -> None:
         pytest.skip(f"cannot create a directory symlink here: {exc}")
 
 
+def symlink_or_skip(
+    target: str | os.PathLike[str],
+    link: str | os.PathLike[str],
+    *,
+    target_is_directory: bool = False,
+) -> None:
+    """Create a symlink or skip when the host refuses it (Windows dev mode)."""
+    try:
+        os.symlink(target, link, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create a symlink in this environment: {exc}")
+
+
 def _link_target_key(target: str, *, windows: bool) -> str:
     """Compare link targets lexically, accounting for Windows path prefixes."""
     if not windows:

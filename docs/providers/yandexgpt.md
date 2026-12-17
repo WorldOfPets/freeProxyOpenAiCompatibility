@@ -11,11 +11,11 @@ Yandex Cloud с AI Studio; API-ключ сервисного аккаунта с
 ## Авторизация (предпочтительно)
 `uv run freeproxy-auth login yandex`: открывает `https://console.yandex.cloud/`, скрыто спрашивает API-ключ
 (`getpass`) и folder ID (`input`), пишет `secrets/tokens.json` (`yandex`), значения не печатает.
-Браузер/cookies/captcha не нужны. `login all` включает Yandex (пустой ввод пропускается);
-`login yandex --headless` спрашивает ключ/folder ID без браузера.
+Браузер/cookies/captcha не нужны. Yandex не входит в `login all` (там только DeepSeek, Qwen и GLM) — нужен явный
+`login yandex`; `login yandex --headless` спрашивает ключ/folder ID без браузера.
 
 `"auto_enable": true`: старт включает провайдера при ключе и folder ID (env/config важнее store); после
-`login yandex` перезапуск. `/ui/models` и playground показывают `yandex/...`; `/ui/auth`: `API key: есть/нет`,
+`login yandex` перезапуск. `/ui/models` и раздел «Чат» (бывший Playground) показывают `yandex/...`; `/ui/auth`: `API key: есть/нет`,
 `Folder ID: есть/нет`, `Источник` (`env`/`config`/`store`). `"enabled": false` перебивает `auto_enable`; без
 полных credentials выключен.
 
@@ -49,7 +49,7 @@ YANDEX_BASE_URL=
   folder ID, поэтому discovery выключен, `/v1/models` только ID реестра. `discover_models: true` с `{folder}`
   запрещён; discovery отбрасывает ID с `://`. Доступность по каталогу; отсутствующая модель — ошибка upstream.
 - `/readyz`: `GET /models` с `Api-Key` и project-заголовками; без роли `ai.models.viewer`/`yc.ai.models.viewer`
-  возможен `503`; `/v1/models` и playground Yandex не скрывают, chat покажет ошибку upstream. Health кэш 30 с.
+  возможен `503`; `/v1/models` и раздел «Чат» Yandex не скрывают, chat покажет ошибку upstream. Health кэш 30 с.
 
 ## Авторизация и заголовки
 - `auth_mode: "api-key"` → `Authorization: Api-Key <key>` (store/`YANDEX_API_KEY`); folder ID: `OpenAI-Project`,

@@ -17,8 +17,8 @@
 |---|---|---|
 |`FP_API_KEYS`|пусто|клиентские ключи через запятую, минимум 16 символов|
 |`FP_ALLOW_ANONYMOUS`|`false`|разрешить без ключа при пустом `FP_API_KEYS`; только loopback|
-|`FP_ADMIN_API_KEY`|пусто|ключ `/ui` и `/admin/*`; новый `.env` получает готовый ключ, публичная заглушка заменяется автоматически, пустое/отсутствующее значение в существующем `.env` не заполняется (см. [матрицу](#fp_admin_api_key-в-новом-и-существующем-env)); пусто — `403`, пока не включён `FP_LOCAL_UI`|
-|`FP_LOCAL_UI`|`false`|`/ui` и `/admin/*` без admin key только с loopback; включать вручную на одной машине, reverse proxy на том же хосте не определяется|
+|`FP_ADMIN_API_KEY`|пусто|ключ `/ui` и `/admin/*`. На безопасном loopback `freeproxy-up` оставляет его пустым и включает keyless UI для свежего `.env`, починки заглушки или пустого ключа; существующий реальный непустой ключ **сохраняется** без бэкапа (keyless не включается) до явного `--keyless-ui` (очищает ключ с бэкапом и пишет `FP_LOCAL_UI=1`). При `--force-env` существующий реальный ключ **ротируется** (генерируется новый, admin-защита сохраняется, keyless не включается); очистка возможна только с `--keyless-ui`. Публичная заглушка не принимается; непустой ключ в окружении процесса делает gateway защищённым и не меняет admin-настройки `.env`. Для admin-key UI задайте ключ и `FP_LOCAL_UI=false` (см. [матрицу](#fp_admin_api_key-и-fp_local_ui-при-freeproxy-up))|
+|`FP_LOCAL_UI`|`false`|`/ui` и `/admin/*` без admin key только с loopback; `freeproxy-up` по умолчанию записывает `1` для свежего/пустого `.env` на безопасном loopback (и по `--keyless-ui`), но не меняет существующий реальный admin key (включая ротацию при `--force-env`, когда keyless не включается); на небезопасном хосте или при process-env `FP_ADMIN_API_KEY`/ложном `FP_LOCAL_UI` настройки остаются как есть. Включать только на одной доверенной машине: reverse proxy на том же хосте не определяется и может подставить loopback `Host`|
 |`FP_TRUST_PROXY_HEADERS`|`false`|доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` только если прямой peer входит в `FP_TRUSTED_PROXIES` (для UI/admin также нужен `FP_ADMIN_API_KEY`); только для доверенного прокси, очищающего клиентские заголовки|
 |`FP_TRUSTED_PROXIES`|`127.0.0.0/8,::1/128`|CSV IP/CIDR доверенных proxy для `FP_TRUST_PROXY_HEADERS`; пусто — никому; невалидное значение — ошибка на старте; удалённый proxy нужно указать явно|
 
@@ -77,8 +77,8 @@
 |---|---|---|
 |`FP_AUTH_STORE_PATH`|`secrets/tokens.json`|хранилище токенов (`FP_AUTH_STORE` — устаревший псевдоним, `FP_AUTH_STORE_PATH` важнее)|
 |`FP_AUTH_BROWSER_DIR`|`secrets/browser`|профили Playwright|
-|`FP_AUTH_BROWSER_CHANNEL`|`chrome`|`chrome` или `chromium`|
-|`FP_AUTH_CHROME_PATH`|пусто|путь к Chrome/Edge для auth|
+|`FP_AUTH_BROWSER_CHANNEL`|`chrome`|браузер для `freeproxy-auth login`: `chrome` (обычный Chrome, рекомендуется для Qwen Access Verification), `chromium` (предпочитает системный Chromium, но не форсирует Playwright) или `playwright` (bundled Chromium через Playwright, системный Chrome пропускается; нужен `uv run playwright install chromium`; automation-браузер может не пройти капчу/WAF). В env/`.env` принимается алиас `bundled`; в `--browser` — только `chrome`, `chromium`, `playwright`. Значение валидируется runtime: неизвестное — ошибка значения; doctor предупреждает о неизвестном канале (`Unknown FP_AUTH_BROWSER_CHANNEL=...`)|
+|`FP_AUTH_CHROME_PATH`|пусто|путь к Chrome/Edge для auth; отсутствующий/неисполняемый (включая каталог) override игнорируется runtime с откатом на автоопределение/bundled-браузер; doctor выводит WARN `ignored, runtime falls back to auto-detected browsers`|
 |`FP_AUTH_TIMEOUT_SECONDS`|`600`|таймаут входа, целое `> 0`|
 |`FP_AUTH_PASSPHRASE`|пусто|фраза для `freeproxy-auth profile export/import` (окружение/`.env`; иначе скрытый ввод); `clear --provider all` удаляет её из `.env`; не держите рядом с архивом|
 
@@ -152,15 +152,38 @@ GigaChat — платный API (креденшелы, квоты, биллин�
 - `--force-env` валидирует эффективный порт (включая `--base-url` и env процесса) до генерации ключей; невалидный `FP_PORT` в `.env` перекрывается валидным из env/`--base-url`.
 - `freeproxy-status`, `freeproxy-check` и `freeproxy-down` могут использовать `8080` при невалидном значении (display/probe/best-effort stop), но `.env` остаётся невалидным для запуска.
 
-## `FP_ADMIN_API_KEY` в новом и существующем `.env`
+## `FP_ADMIN_API_KEY` и `FP_LOCAL_UI` при `freeproxy-up`
 |Ситуация|Что делает `freeproxy-up`|
 |---|---|
-|`.env` отсутствует|создаёт файл и генерирует клиентский и admin ключи|
-|`FP_ADMIN_API_KEY` пуст/отсутствует|не заполняет: `/ui` и `/admin/*` отвечают `403`, пока не задан `FP_LOCAL_UI`|
-|`FP_ADMIN_API_KEY` — публичная заглушка|заменяет новым ключом (с бэкапом); реальные ключи не трогает|
-|`--force-env`|пересоздаёт `.env` и оба ключа (с бэкапом)|
+|`.env` отсутствует|создаёт файл с клиентским ключом; на безопасном loopback — keyless (`FP_ADMIN_API_KEY` пуст, `FP_LOCAL_UI=1`); на небезопасном хосте/trust proxy — WARNING, admin key остаётся, keyless не включается|
+|существующий `.env`, реальный `FP_ADMIN_API_KEY` задан|**сохраняет** ключ без изменений и бэкапа, keyless не включает; подсказывает `uv run freeproxy-up --keyless-ui`; с `--force-env` — **ротирует** ключ (новый сгенерированный, admin-защита сохраняется, keyless не включается)|
+|`FP_ADMIN_API_KEY` в окружении процесса|gateway остаётся защищённым; admin-настройки `.env` не меняются, keyless не включается|
+|существующий `.env`, `FP_ADMIN_API_KEY` пуст/отсутствует|на безопасном loopback пишет `FP_LOCAL_UI=1` (если файл меняется — с бэкапом существующего); на небезопасном хосте — WARNING, настройки не меняет|
+|`.env` с публичной заглушкой|заменяет заглушку с бэкапом; на безопасном loopback затем включает keyless, на небезопасном — оставляет admin key и WARNING|
+|`--force-env`|пересоздаёт `.env` с бэкапом и новым клиентским ключом; если до запуска был реальный `FP_ADMIN_API_KEY`, генерирует новый admin key (ротация) и сохраняет admin-защиту без keyless (`FP_LOCAL_UI` не форсится в `1`); если прежнего реального admin key не было, на безопасном loopback действует keyless (`FP_LOCAL_UI=1`), на небезопасном хосте — WARNING и admin key остаётся|
+|`--keyless-ui`|явно очищает `FP_ADMIN_API_KEY` в `.env` (с бэкапом существующего файла, если файл меняется), пишет `FP_LOCAL_UI=1` и открывает keyless loopback UI; см. отказы ниже; с `--force-env` очищает уже ротированный ключ (допускаются два бэкапа)|
+|нужен admin-key UI|оставьте/задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false`; `freeproxy-up` сохранит существующий ключ, можно также запускать `uv run freeproxy` напрямую|
 
-`--local-ui` — явный режим: очищает `FP_ADMIN_API_KEY` и пишет `FP_LOCAL_UI=1` (UI без ключа только с loopback).
+После успешного запуска `freeproxy-up` автоматически открывает UI `http://127.0.0.1:8080/ui` в браузере (при сохранённом admin key —
+экран входа); если браузер не открылся, откройте URL вручную. Keyless-режим рассчитан только на loopback одной доверенной машины.
+
+По умолчанию keyless включается только для свежего/пустого admin key на безопасном loopback. На небезопасном хосте или при
+`FP_TRUST_PROXY_HEADERS=true` (в `.env` или процессе) команда без `--keyless-ui` не отказывает, а печатает WARNING:
+keyless не включается, gateway запускается, admin key/настройки сохраняются. `FP_ADMIN_API_KEY` в окружении процесса оставляет gateway
+защищённым и не меняет admin-настройки `.env` (создание/починка файла возможны); явный ложный `FP_LOCAL_UI` в процессе также не включает
+keyless и оставляет admin-настройки без изменений. `--force-env` с существующим реальным `FP_ADMIN_API_KEY` ротирует ключ (новое
+сгенерированное значение с бэкапом) и сохраняет admin-защиту, не включая keyless UI; для очистки нужен явный `--keyless-ui`, в том числе
+вместе с `--force-env`.
+
+`--keyless-ui` — явный флаг для очистки существующего admin key. Он отказывает, если непустой `FP_ADMIN_API_KEY` задан в окружении процесса или
+там явно задан ложный `FP_LOCAL_UI` (`false`/`0`/`no`/`off`). Без `--force` он также откажет при не-loopback `FP_HOST` (в `.env` или
+процессе) либо хосте из `--base-url`, либо при `FP_TRUST_PROXY_HEADERS=true` (в `.env` или процессе). `--force` позволяет продолжить на
+таком не-loopback/trust-proxy хосте только с предупреждением (и продолжить при ERROR doctor) и не обходит отказы из-за process
+environment. Прежний флаг локального UI удалён: неизвестные флаги отклоняются argparse с кодом `2`; используйте `--keyless-ui`.
+
+Один и тот же хост reverse proxy не определяется и может подставить loopback `Host`, поэтому на общем или проксируемом хосте
+`FP_ADMIN_API_KEY` обязателен: оставьте ключ и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую, не используя keyless-режим.
+Уже запущенный gateway перезапустите, чтобы он перечитал `.env`.
 
 ## Порядок приоритета
 1. переменная процесса важнее `.env`;

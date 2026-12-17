@@ -160,3 +160,64 @@ def hint_for(
         f"Run `uv run freeproxy-verify --provider {provider}` and complete the "
         "challenge manually in the opened browser profile."
     )
+
+
+def provider_not_configured_instruction(
+    provider: str,
+    action: VerificationAction | str | None = None,
+) -> str:
+    """Instruction for a missing credential store (no HITL session is created)."""
+    action_value = VerificationAction(action) if action is not None else None
+    name = provider_name(provider)
+    if provider == "glm":
+        return (
+            "GLM: native-провайдер не станет chat-capable после удаления legacy "
+            "solver, поэтому вход в аккаунт сам по себе не поможет: gateway никогда "
+            "не передаёт captcha_verify_param. Используйте DeepSeek, Qwen или "
+            "другого провайдера; HITL-сессия для GLM не создаётся."
+        )
+    if provider == "giga":
+        return (
+            "GigaChat использует официальный OAuth и не имеет браузерного профиля. "
+            "Обновите GIGA_AUTH_KEY или GIGA_CLIENT_ID/GIGA_CLIENT_SECRET в .env (и "
+            "GIGA_CA_BUNDLE при необходимости), затем перезапустите шлюз."
+        )
+    if provider == "yandex" or action_value is VerificationAction.ENV_CONFIG:
+        return (
+            f"{name}: обновите ключи/переменные окружения провайдера в .env и перезапустите шлюз."
+        )
+    return (
+        f"{name}: нет доступных учётных данных. Выполните "
+        f"`uv run freeproxy-auth login {provider}`, затем проверьте статус "
+        "командой `uv run freeproxy-auth status`."
+    )
+
+
+def provider_not_configured_hint(
+    provider: str,
+    action: VerificationAction | str | None = None,
+) -> str:
+    """Hint for a missing credential store (no HITL session or verify command)."""
+    action_value = VerificationAction(action) if action is not None else None
+    name = provider_name(provider)
+    if provider == "glm":
+        return (
+            "Native GLM is not chat-capable after the legacy solver removal: a login "
+            "alone does not make requests succeed and the gateway never sends "
+            "captcha_verify_param. Use DeepSeek, Qwen or another provider; no HITL "
+            "session is created for GLM."
+        )
+    if provider == "giga":
+        return (
+            "Update GIGA_AUTH_KEY or GIGA_CLIENT_ID/GIGA_CLIENT_SECRET in .env, "
+            "then restart the gateway."
+        )
+    if provider == "yandex" or action_value is VerificationAction.ENV_CONFIG:
+        return (
+            f"Update the {name} credentials in .env, then restart the gateway. "
+            "No browser action can fix this."
+        )
+    return (
+        f"Run `uv run freeproxy-auth login {provider}`, then check "
+        f"`uv run freeproxy-auth status` to confirm the {name} credentials."
+    )

@@ -767,3 +767,28 @@ def test_playground_css_contains_transcript_bubble_styles() -> None:
     assert ".chat-turn--assistant" in css
     assert ".chat-turn__bubble" in css
     assert ".chat-turn.is-streaming" in css
+    assert ".chat-turn__text strong" in css
+    assert ".chat-turn__text em" in css
+
+
+def test_playground_stream_rerenders_markdown_and_keeps_raw_content() -> None:
+    script = _ui_static("app.js")
+
+    append = script[
+        script.index("function appendAssistant(") : script.index("function clearReasoning(")
+    ]
+    assert "turn.content += content;" in append
+    assert "renderAssistantText(turn.text, turn.content);" in append
+
+    create = script[
+        script.index("function createTurn(") : script.index("function ensureAssistantTurn(")
+    ]
+    assert 'if (role === "assistant")' in create
+    assert "renderAssistantText(text, content);" in create
+    assert "text.textContent = content;" in create
+
+    finalize = script[
+        script.index("function finalizeAssistant(") : script.index("function rollbackTurn(")
+    ]
+    assert 'messages.push({ role: "assistant", content: turn.content });' in finalize
+    assert "lastAssistantContent = turn.content;" in finalize

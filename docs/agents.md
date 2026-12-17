@@ -61,14 +61,14 @@ $env:FREEPROXY_API_KEY = "<client key>"
 
 |Алиас|Маршрут|
 |---|---|
-|`auto`|GLM Flash → Qwen Max → DeepSeek Chat → Arena|
-|`fast`|GLM Flash → Qwen Plus → DeepSeek Chat → Arena|
-|`coding`|Qwen 3.7 Plus → GLM 4.7 → DeepSeek Chat → Arena|
-|`reasoning`|DeepSeek Reasoner → GLM 5.3 → Qwen Max|
+|`auto`|DeepSeek Chat → Qwen Max → GLM 5.3 Flash → Arena|
+|`fast`|DeepSeek Chat → Qwen Plus → GLM 5.3 Flash → Arena|
+|`coding`|DeepSeek Chat → Qwen 3.7 Plus → GLM 4.7 → Arena|
+|`reasoning`|DeepSeek Reasoner → Qwen Max → GLM 5.3|
 |`vision`|Qwen 3.8 Max → GLM-5v|
 |`arena-ai`|Arena Gemini 3.8 Flash → Qwen Max → DeepSeek Chat|
 
-Arena в `auto`/`fast`/`coding` — local opt-in; пока выключена, алиасы идут в GLM/Qwen/DeepSeek, `arena-ai` начинается с Qwen.
+Arena в `auto`/`fast`/`coding` — local opt-in; пока выключена, алиасы идут в DeepSeek/Qwen/GLM, `arena-ai` начинается с Qwen.
 `arena-ai` — experimental (ToS/аккаунт risk), `tools: false`. Namespaced ID (`glm/glm-4.7`, `qwen/qwen3.7-plus`, `deepseek/deepseek-chat`) обходят fallback; список — `GET /v1/models`.
 Лимиты: `FP_CLIENT_RPM=30`, `FP_CLIENT_MAX_CONCURRENCY=2`, `FP_CLIENT_DAILY_REQUESTS=1000`; циклы агента и субагенты упираются в `429` с `Retry-After` и `X-RateLimit-*` ([rate-limiting.md](rate-limiting.md)).
 Запросы бесплатны (веб-чаты), ценой — квоты и риск бана.

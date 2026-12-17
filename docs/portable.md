@@ -93,10 +93,14 @@ Windows: нужен PowerShell; `FP_HOME` (`%LOCALAPPDATA%\FreeProxyAPI`) тол
 - `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), каталог состояния `0700`, `gateway.log` `0600`, без symlink (симлинк/не-каталог/не-обычный
   файл отклоняются). Windows mode bits не применяет; portable launcher защищает ACL `FP_HOME`, рекурсивно нормализует ACL дочерних файлов
   при первом запуске; reparse points отклоняются.
-- Завершение процессов проверяет командную строку (`/proc/<pid>/cmdline` / `Win32_Process`); чужие не затрагиваются.
+- Завершение процессов проверяет командную строку (`/proc/<pid>/cmdline`, `Win32_Process` или `ps` на macOS/без `/proc`); на macOS дополнительно
+  сверяется реальный исполняемый файл из `ps -o comm=` (`python*`/`freeproxy`), поэтому `tail`/`git`/`cat` с `freeproxy` в аргументах не
+  принимаются за шлюз. Чужие не затрагиваются.
 
 ## CI и релизы
 
 `.github/workflows/release.yml` (тег `v*`, Windows + Linux): lint/format/тесты, core/browser-архивы, smoke core, публикация архивов,
-`SHA256SUMS`, CycloneDX SBOM в GitHub Release. `ci.yml`: тесты и core-архивы на обеих ОС; POSIX-тесты помечены `requires_posix`.
+`SHA256SUMS`, CycloneDX SBOM в GitHub Release. `ci.yml`: тесты на `ubuntu-latest`, `windows-latest` и hosted Intel-раннере `macos-15-intel`
+(отдельный job `test-macos`), core-архивы собираются/проверяются только на Windows и Linux; POSIX-тесты помечены `requires_posix`
+и пропускаются на Windows. macOS в CI проверяется только тестами — portable-сборка для macOS не выпускается.
 Версионирование, CHANGELOG, пересборка snapshot: [CONTRIBUTING.md](../CONTRIBUTING.md#releases).

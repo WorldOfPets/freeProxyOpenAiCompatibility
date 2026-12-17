@@ -5,13 +5,13 @@ FreeProxyAPI: Python 3.12 / FastAPI proxy, one OpenAI-compatible API over GLM, Q
 ## Prerequisites
 
 - Python **3.12+**, [uv](https://docs.astral.sh/uv/).
-- Google Chrome/Chromium for browser auth; otherwise `uv run playwright install chromium`. Unit tests need no browser; never launch Playwright.
+- Google Chrome/Chromium for browser auth; `uv run playwright install chromium` if no system Chrome, and it is required for `--browser playwright` / `FP_AUTH_BROWSER_CHANNEL=playwright` (bundled Chromium). Unit tests need no browser; never launch Playwright.
 
 ## Setup
 
 ```bash
 uv sync
-uv run playwright install chromium  # optional if Google Chrome is not available
+uv run playwright install chromium  # optional with system Chrome; needed for --browser playwright
 ```
 
 Full reference: [docs/installation.md](docs/installation.md). Env/config: [docs/configuration.md](docs/configuration.md).
@@ -30,7 +30,7 @@ uv run pytest -q
 uv run pytest -q --cov=freeproxy --cov-report=term-missing --cov-fail-under=85
 ```
 
-CI runs same commands.
+CI runs the same checks on Linux/Windows, runs `pytest -q` on macOS in the dedicated `test-macos` job (`macos-15-intel`), and builds/smoke-tests portable archives on Linux/Windows only.
 
 Docs checks: `check_docs_structure.py` requires one H1 per `docs/**/*.md`, an intro before the first H2, prose lines ≤300
 characters (tables/fenced code excluded), and every doc reachable from `README.md`; `check_docs_links.py` validates relative

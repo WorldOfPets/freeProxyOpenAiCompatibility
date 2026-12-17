@@ -47,7 +47,7 @@ _KEY_HINT = (
 )
 _READY_HINT = (
     "No upstream is ready. Run `uv run freeproxy-auth status`; for a first "
-    "login run `uv run freeproxy-auth login glm` (or qwen / deepseek)."
+    "login run `uv run freeproxy-auth login deepseek` (or qwen / arena)."
 )
 _MODEL_HINT = "Call `GET /v1/models`; model IDs are case-sensitive. See `uv run freeproxy-models`."
 _LOG_HINT = "Inspect the gateway log with `uv run freeproxy-logs` and retry."

@@ -163,6 +163,7 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith(("FP_", "GIGA_")):
             monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("freeproxy.doctor._probe_browser_executable", lambda executable: True)
 
 
 # --------------------------------------------------------------------------- #

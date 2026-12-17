@@ -55,8 +55,14 @@ uv run freeproxy-ca check
 `GIGA_SCOPE`/`GIGA_BASE_URL`/`GIGA_TOKEN_URL` → дефолты.
 
 Нет/нечитаемый/невалидный PEM `GIGA_CA_BUNDLE`: TLS не отключается молча; native `/health` → `503` (detail про `GIGA_CA_BUNDLE`), native
-chat → `503 provider_not_configured`, шлюз без следующего кандидата → `503 verification_required` (`code=auth_required`,
-`verification_action=env_config`; `verification.instruction` — про ключи/пару и `GIGA_CA_BUNDLE`); OAuth не отправляется. `freeproxy-up` до
+chat → `503 provider_not_configured`. `provider_not_configured` — non-parkable: запрос не ждёт 90 секунд и не создаёт HITL-сессию;
+при следующем кандидате alias сразу уходит в fallback, а без него получает `503 verification_required` (`code=auth_required`,
+`verification_action=env_config`, `id=null`; `verification.instruction` — про ключи/пару и `GIGA_CA_BUNDLE`); OAuth не отправляется.
+`freeproxy-up` на свежем `.env`/пустом `FP_ADMIN_API_KEY` на безопасном loopback по умолчанию готовит keyless UI (пишет
+`FP_LOCAL_UI=1`) и открывает `http://127.0.0.1:8080/ui` в браузере; существующий реальный `FP_ADMIN_API_KEY` сохраняется, для его очистки
+нужен `--keyless-ui` (с бэкапом); `--force-env` с существующим реальным admin key ротирует его и сохраняет admin-защиту (keyless не
+включает). На небезопасном хосте/при `FP_TRUST_PROXY_HEADERS=true` keyless по умолчанию не включается (WARNING), а
+`--keyless-ui` требует `--force`. Для admin-key UI задайте ключ и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую. `freeproxy-up` до
 установки/записи CA-пути проверяет непустой `GIGA_CA_BUNDLE`/`FP_GIGA_CA_BUNDLE` процесса: невалидный PEM — ошибка/выход (включая
 `--dry-run`), валидный — как есть, пустой — «своего CA bundle нет»; при `GIGA_*` и отсутствующем/незагружаемом bundle CA ставится
 автоматически (кроме `GIGA_VERIFY_SSL=false`).
@@ -67,9 +73,14 @@ chat → `503 provider_not_configured`, шлюз без следующего к�
 uv run freeproxy-up
 ```
 
-Флаги: `--dry-run` (план), `--no-start` (без запуска), `--yes` (без вопросов), `--force-env` (`.env`+бэкап), `--local-ui` (admin key→бэкап +
-`FP_LOCAL_UI=1`; без `--force` отказ на не-loopback хосте), `--opencode` (OpenCode; по умолчанию/не-TTY не стартует). Стоп —
-`uv run freeproxy-down`, логи — `uv run freeproxy-logs`.
+Флаги: `--dry-run` (план), `--no-start` (без запуска), `--yes` (без вопросов), `--force-env` (`.env`+бэкап; существующий реальный
+`FP_ADMIN_API_KEY` ротируется, admin-защита сохраняется, keyless не включается), `--keyless-ui` (явно очистить
+`FP_ADMIN_API_KEY` с бэкапом и включить keyless loopback UI), `--force` (продолжить при ERROR doctor и разрешить `--keyless-ui` на
+не-loopback/trust-proxy хосте с предупреждением), `--opencode` (OpenCode; по умолчанию/не-TTY не стартует). По умолчанию keyless включается
+только для свежего `.env`/пустого admin key на безопасном loopback; существующий реальный ключ сохраняется (с `--force-env` ротируется),
+на небезопасном хосте — WARNING без изменения настроек. `--keyless-ui` отказывает при непустом `FP_ADMIN_API_KEY`/ложном `FP_LOCAL_UI` в
+процессе и без `--force` на небезопасном хосте. На общем/проксируемом хосте оставьте admin key и запускайте `uv run freeproxy`. Стоп — `uv run freeproxy-down`, логи —
+`uv run freeproxy-logs`.
 
 `.env` — обычный файл: симлинк без `--force-env` отклоняется, с флагом → `.env.bak-*` (цель не меняется), новый `.env` — `0600`; занятое `.bak-*` → `-1`, `-2`, ... Ручной путь: `uv sync`, `uv run freeproxy`.
 
@@ -140,7 +151,7 @@ GigaChat **не** понимает `tools` (XML-текст, `finish_reason="stop
 
 **Ошибки.**
 
-- `401`/`403` после обновления токена → `upstream_auth_error` с исходным статусом (`verification_reason=auth`, `verification_action=env_config`, без HITL).
+- `401`/`403` после обновления токена → `upstream_auth_error` с исходным статусом (`verification_reason=auth`, `verification_action=env_config`, без HITL; non-parkable).
 - `429` OAuth/chat → `upstream_rate_limited` с `Retry-After`, без verification (см. [Потоки и лимиты](#6-потоки-и-лимиты)); `5xx`:
   OAuth → `upstream_unavailable`, chat → `upstream_error` (fallback/breaker, не `auth_required`); шлюз `5xx` →
   `502 upstream_error`; сеть/таймаут → `503 upstream_unavailable`.
@@ -149,7 +160,8 @@ GigaChat **не** понимает `tools` (XML-текст, `finish_reason="stop
 
 Типовые ошибки: TLS (`CERTIFICATE_VERIFY_FAILED`, `unable to get local issuer certificate`, `self-signed certificate in certificate chain`)
 — [CA](#2-ca-минцифры): `freeproxy-ca install`/`check --json`, `export GIGA_CA_BUNDLE="$PWD/secrets/certs/giga-ca-bundle.pem"`, перезапуск,
-обновление `install --force`; `GIGA_CA_BUNDLE`/`503 provider_not_configured` — [`.env`](#3-env); `.env`/CA-симлинк —
+обновление `install --force`; `GIGA_CA_BUNDLE`/`503 provider_not_configured` (non-parkable: без 90 c и HITL-сессии, fallback или `503` с
+`verification.id=null`) — [`.env`](#3-env); `.env`/CA-симлинк —
 `--force-env`/`--force`; `401`/`429`/`5xx` — [адаптер](#gigachat-адаптер); `2xx` с inline-ошибкой/пустым/HTML телом —
 [Ответы `2xx`](#ответы-2xx-и-ошибки-стриминга); `404 model_not_found` — `GET /v1/models` (`giga/...`) или `GIGA_MODEL`; `502 upstream_error`
 про `function_call without a name` — повторить, проверить описание функции.

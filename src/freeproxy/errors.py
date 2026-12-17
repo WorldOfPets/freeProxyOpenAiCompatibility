@@ -316,6 +316,8 @@ class VerificationRequired(ProxyError):
         expires_at: str | None = None,
         command: str | None = None,
         retry_after: int = 5,
+        hint: str | None = None,
+        message: str | None = None,
     ) -> None:
         reason_value = VerificationReason(reason)
         action_value = VerificationAction(action)
@@ -334,14 +336,15 @@ class VerificationRequired(ProxyError):
             "instruction": instruction,
         }
         super().__init__(
-            f"Provider '{provider}' requires manual verification: {reason_label(reason_value)}",
+            message
+            or f"Provider '{provider}' requires manual verification: {reason_label(reason_value)}",
             status_code=503,
             code=error_code_for(reason_value),
             error_type="verification_required",
             retry_after=retry_after,
             headers=headers,
             provider=provider,
-            hint=hint_for(provider, reason_value, action_value),
+            hint=hint or hint_for(provider, reason_value, action_value),
         )
         self.verification = verification
 

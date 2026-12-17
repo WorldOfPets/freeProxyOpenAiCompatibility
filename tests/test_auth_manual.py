@@ -169,24 +169,55 @@ async def test_login_one_dispatches_yandex_to_manual_login(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_login_all_eof_skips_yandex_and_continues(tmp_path, monkeypatch):
+async def test_login_all_runs_browser_providers_only(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    store = TokenStore(paths.store)
+    captured: list[str] = []
+
+    async def fake_capture(provider, paths, **kwargs):
+        captured.append(provider)
+        return SimpleNamespace(exported=[])
+
+    async def fail_manual(provider, **kwargs):
+        pytest.fail("login all must not prompt for Yandex")
+
+    monkeypatch.setattr(auth_cli, "manual_login", fail_manual)
+    monkeypatch.setattr(
+        "freeproxy.verification.browser.capture_provider",
+        fake_capture,
+    )
+    args = SimpleNamespace(
+        provider="all",
+        headless=True,
+        no_export=True,
+        no_confirm=True,
+        cdp_url=None,
+    )
+
+    code = await auth_cli._run_login(args, paths, store)
+
+    assert code == 0
+    assert captured == ["deepseek", "qwen", "glm"]
+    assert store.provider("yandex") is None
+
+
+@pytest.mark.asyncio
+async def test_explicit_yandex_eof_is_reported_as_failure(tmp_path, monkeypatch):
     paths = _paths(tmp_path)
     store = TokenStore(paths.store)
 
     def eof(*args, **kwargs):
         raise EOFError
 
-    async def fake_capture(provider, paths, **kwargs):
-        return SimpleNamespace(exported=[])
-
+    monkeypatch.setattr(manual.webbrowser, "open", lambda url: None)
     monkeypatch.setattr(manual.getpass, "getpass", eof)
     monkeypatch.setattr("builtins.input", eof)
     monkeypatch.setattr(
         "freeproxy.verification.browser.capture_provider",
-        fake_capture,
+        lambda *args, **kwargs: pytest.fail("browser capture must not run for yandex"),
     )
     args = SimpleNamespace(
-        provider="all",
+        provider="yandex",
         headless=True,
         no_export=True,
         no_confirm=True,
@@ -195,38 +226,5 @@ async def test_login_all_eof_skips_yandex_and_continues(tmp_path, monkeypatch):
 
     code = await auth_cli._run_login(args, paths, store)
 
-    assert code == 0
+    assert code == 1
     assert store.provider("yandex") is None
-
-
-@pytest.mark.asyncio
-async def test_login_all_skips_yandex_after_empty_input_without_failure(tmp_path, monkeypatch):
-    paths = _paths(tmp_path)
-    store = TokenStore(paths.store)
-    manual_calls: list[dict[str, object]] = []
-
-    async def fake_manual(provider, **kwargs):
-        manual_calls.append({"provider": provider, **kwargs})
-        return False
-
-    async def fake_capture(provider, paths, **kwargs):
-        return SimpleNamespace(exported=[])
-
-    monkeypatch.setattr(auth_cli, "manual_login", fake_manual)
-    monkeypatch.setattr(
-        "freeproxy.verification.browser.capture_provider",
-        fake_capture,
-    )
-    args = SimpleNamespace(
-        provider="all",
-        headless=True,
-        no_export=True,
-        no_confirm=True,
-        cdp_url=None,
-    )
-
-    code = await auth_cli._run_login(args, paths, store)
-
-    assert code == 0
-    assert [call["provider"] for call in manual_calls] == ["yandex"]
-    assert manual_calls[0]["allow_skip"] is True

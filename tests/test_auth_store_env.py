@@ -30,6 +30,7 @@ def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
         "FP_GLM_REPO",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("freeproxy.doctor._probe_browser_executable", lambda executable: True)
     yield
 
 

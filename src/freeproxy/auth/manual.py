@@ -50,7 +50,11 @@ MANUAL_LOGIN_SPECS: dict[str, ManualLoginSpec] = {
 
 
 class _SkipManualLogin(Exception):
-    """The user left a required value empty during ``login all``."""
+    """The user left a required value empty.
+
+    Used only when a caller opts into ``allow_skip=True`` (kept for
+    compatibility and tests; ``login all`` no longer includes Yandex).
+    """
 
 
 def _valid_api_key(value: str) -> bool:
@@ -121,9 +125,11 @@ async def manual_login(
 ) -> bool:
     """Ask for manual API-key credentials and store them.
 
-    Returns ``True`` when an entry was saved and ``False`` when ``login all``
-    skipped this provider after an empty input. An explicit ``login yandex``
-    with an empty value raises :class:`AuthCaptureError`.
+    Returns ``True`` when an entry was saved and ``False`` only when the
+    caller passed ``allow_skip=True`` and the user left a required value
+    empty. An explicit ``login yandex`` (and any other call without
+    ``allow_skip``) raises :class:`AuthCaptureError` instead. Yandex is not
+    part of ``login all`` and always needs an explicit provider name.
     """
     spec = MANUAL_LOGIN_SPECS.get(provider)
     if spec is None:

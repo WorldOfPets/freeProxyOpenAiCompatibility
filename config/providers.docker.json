@@ -252,27 +252,27 @@
   ],
   "aliases": {
     "auto": [
-      "glm/glm-5.3-flash",
-      "qwen/qwen3.7-max",
       "deepseek/deepseek-chat",
+      "qwen/qwen3.7-max",
+      "glm/glm-5.3-flash",
       "arena/gemini-3.8-flash-high"
     ],
     "fast": [
-      "glm/glm-5.3-flash",
-      "qwen/qwen3.7-plus",
       "deepseek/deepseek-chat",
+      "qwen/qwen3.7-plus",
+      "glm/glm-5.3-flash",
       "arena/gemini-3.8-flash-high"
     ],
     "coding": [
+      "deepseek/deepseek-chat",
       "qwen/qwen3.7-plus",
       "glm/glm-4.7",
-      "deepseek/deepseek-chat",
       "arena/gemini-3.8-flash-high"
     ],
     "reasoning": [
       "deepseek/deepseek-reasoner",
-      "glm/glm-5.3",
-      "qwen/qwen3.7-max"
+      "qwen/qwen3.7-max",
+      "glm/glm-5.3"
     ],
     "vision": [
       "qwen/qwen3.8-max",
