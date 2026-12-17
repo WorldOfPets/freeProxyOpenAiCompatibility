@@ -51,6 +51,7 @@ from .egress import (
     parse_proxy_regions,
     parse_proxy_urls,
 )
+from .http_safety import InsecureHTTPError, check_http_key_safety
 from .ports import port_is_free
 
 Level = Literal["ok", "warn", "error"]
@@ -1850,7 +1851,7 @@ def _readyz_reason(response: httpx.Response) -> str:
     return _clip("; ".join(parts), 160)
 
 
-def _gateway_findings(ctx: _Context) -> list[Finding]:
+def _gateway_findings(ctx: _Context, *, allow_insecure_http: bool = False) -> list[Finding]:
     findings: list[Finding] = []
     if not ctx.target_ok:
         # FP_HOST/FP_PORT are invalid; the env ERROR finding already explains it.
@@ -1963,54 +1964,83 @@ def _gateway_findings(ctx: _Context) -> list[Finding]:
                     )
                 )
             else:
+                blocked = False
                 try:
-                    models = client.get(
-                        f"{base}/v1/models",
-                        headers={"Authorization": f"Bearer {keys[0]}"},
+                    # A loopback HTTP warning must not add a finding or change
+                    # the existing summary counts; only a refusal blocks the
+                    # authenticated /v1/models request.
+                    check_http_key_safety(
+                        base,
+                        has_secret=True,
+                        allow_insecure_http=allow_insecure_http,
                     )
-                except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError, UnicodeError):
+                except InsecureHTTPError as exc:
+                    blocked = True
                     findings.append(
                         Finding(
                             WARN,
                             "gateway",
-                            "GET /v1/models failed.",
-                            "Check the gateway logs.",
+                            f"Skipping /v1/models: {exc}.",
+                            "Use an https:// gateway origin or pass "
+                            "--allow-insecure-http to allow sending the client key "
+                            "over plaintext HTTP.",
                         )
                     )
-                else:
-                    if models.status_code in {401, 403}:
-                        findings.append(
-                            Finding(
-                                ERROR,
-                                "gateway",
-                                f"GET /v1/models -> {models.status_code}: the running gateway "
-                                "does not accept the configured client key.",
-                                "Make FP_API_KEYS match the value sent by the client and "
-                                "restart freeproxy (a running gateway keeps its old key). "
-                                f"If port {port} is served by a stale gateway or a gateway "
-                                "from another checkout, stop it and start "
-                                "`uv run freeproxy` from the current project root.",
-                            )
+                if not blocked:
+                    try:
+                        models = client.get(
+                            f"{base}/v1/models",
+                            headers={"Authorization": f"Bearer {keys[0]}"},
                         )
-                    elif 200 <= models.status_code < 300:
-                        count = _model_count(models)
-                        detail = f", {count} model(s)" if count is not None else ""
-                        findings.append(
-                            Finding(
-                                OK,
-                                "gateway",
-                                f"GET /v1/models -> {models.status_code}{detail}.",
-                            )
-                        )
-                    else:
+                    except (
+                        httpx.HTTPError,
+                        httpx.InvalidURL,
+                        ValueError,
+                        OSError,
+                        UnicodeError,
+                    ):
                         findings.append(
                             Finding(
                                 WARN,
                                 "gateway",
-                                f"GET /v1/models -> {models.status_code}.",
-                                "Check the gateway logs and `/readyz`.",
+                                "GET /v1/models failed.",
+                                "Check the gateway logs.",
                             )
                         )
+                    else:
+                        if models.status_code in {401, 403}:
+                            findings.append(
+                                Finding(
+                                    ERROR,
+                                    "gateway",
+                                    f"GET /v1/models -> {models.status_code}: the running "
+                                    "gateway does not accept the configured client key.",
+                                    "Make FP_API_KEYS match the value sent by the client and "
+                                    "restart freeproxy (a running gateway keeps its old key). "
+                                    f"If port {port} is served by a stale gateway or a gateway "
+                                    "from another checkout, stop it and start "
+                                    "`uv run freeproxy` from the current project root.",
+                                )
+                            )
+                        elif 200 <= models.status_code < 300:
+                            count = _model_count(models)
+                            detail = f", {count} model(s)" if count is not None else ""
+                            findings.append(
+                                Finding(
+                                    OK,
+                                    "gateway",
+                                    f"GET /v1/models -> {models.status_code}{detail}.",
+                                )
+                            )
+                        else:
+                            findings.append(
+                                Finding(
+                                    WARN,
+                                    "gateway",
+                                    f"GET /v1/models -> {models.status_code}.",
+                                    "Check the gateway logs and `/readyz`.",
+                                )
+                            )
     except (OSError, OverflowError, ValueError, UnicodeError, httpx.HTTPError, httpx.InvalidURL):
         findings.append(
             Finding(
@@ -2023,7 +2053,12 @@ def _gateway_findings(ctx: _Context) -> list[Finding]:
     return findings
 
 
-def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list[Finding]:
+def run_checks(
+    *,
+    include_network: bool = True,
+    cwd: Path | None = None,
+    allow_insecure_http: bool = False,
+) -> list[Finding]:
     """Run every diagnostic and return findings in presentation order."""
     base = (cwd if cwd is not None else paths.working_dir()).resolve()
     process_env, env_file_values, env_error = _read_sources(base)
@@ -2079,7 +2114,7 @@ def run_checks(*, include_network: bool = True, cwd: Path | None = None) -> list
         )
     )
     if include_network:
-        findings.extend(_gateway_findings(ctx))
+        findings.extend(_gateway_findings(ctx, allow_insecure_http=allow_insecure_http))
     return findings
 
 
@@ -2132,6 +2167,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip the gateway health/readiness probes",
     )
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="allow sending the client API key over plaintext HTTP to a non-loopback host",
+    )
     return parser
 
 
@@ -2139,7 +2179,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     make_output_robust()
     args = build_parser().parse_args(argv)
 
-    findings = run_checks(include_network=not args.no_network)
+    findings = run_checks(
+        include_network=not args.no_network,
+        allow_insecure_http=args.allow_insecure_http,
+    )
     counts = summarize(findings)
 
     if args.json:

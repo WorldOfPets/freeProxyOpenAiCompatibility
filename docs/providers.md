@@ -58,7 +58,8 @@ uv run freeproxy-models --provider glm
 uv run freeproxy-models --aliases
 ```
 
-Ключи не печатаются. Exit code: `0` — успех, `1` — ошибка настроек/`config/providers.json`, `2` — неверные
+Ключи не печатаются. Для не-loopback `http://` с ключом нужен
+`--allow-insecure-http` ([troubleshooting.md](troubleshooting.md#http-и-ключи-в-диагностике)). Exit code: `0` — успех, `1` — ошибка настроек/`config/providers.json`, `2` — неверные
 аргументы. `--json`: `aliases`, `providers` (`id`, `prefix`, `enabled`, `models`, `default_model`), `advertised`,
 `source` (`gateway`/`local`), `default_alias`; `--aliases` в `--json` игнорируется; `--provider` не фильтрует общие
 alias'ы. Ошибка с `--json`: `{"ok": false, "error": ...}`.
@@ -206,6 +207,9 @@ Arena.ai — платформа сравнения, не официальный 
 - `native`: `glm`, `qwen`, `deepseek`, `giga`, `arena`.
 - `base_url`: синтетический хост `StreamingASGITransport` (`http://glm.native`), без сети;
   `models_path`/`chat_path` — `/v1/models`, `/v1/chat/completions`.
+- `allow_insecure_http`: opt-in (`false`) для `http://` в `base_url`/`health_url`
+  с непустым `api_key`; `https://` и пустой/placeholder-ключ — без него (синтетические
+  `http://*.native` допустимы без opt-in только при пустом/placeholder `api_key`).
 - `timeout_seconds`: read-таймаут; нативные — внутренний клиент; `FP_REQUEST_CONNECT_TIMEOUT_SECONDS` — сетевые
   клиенты; `StreamingASGITransport` in-process — без connect-фазы; `max_concurrency`: Qwen/Arena — `1`, GLM — direct
   HTTP, fail-closed.
@@ -246,6 +250,7 @@ OAuth из `GIGA_*`.
 ```json
 {
 "id":"local","name":"My local model","base_url":"http://127.0.0.1:9000/v1",
+"allow_insecure_http":true,
 "api_key":"${LOCAL_UPSTREAM_KEY:-}","auth_mode":"bearer","prefix":"local",
 "models":["my-coder"],"default_model":"my-coder",
 "health_url":"http://127.0.0.1:9000/health","timeout_seconds":300
@@ -253,7 +258,8 @@ OAuth из `GIGA_*`.
 ```
 
 `auth_mode`: `bearer`, `x-api-key`, `api-key` или `none`. Секреты — через `${ENV_VAR}` / `${ENV_VAR:-default}`, не в
-JSON.
+JSON. `"allow_insecure_http": true` нужен только для `http://` с непустым `api_key`; секреты в `extra_headers` не
+детектируются — для них только `https://`.
 
 ## Проверка
 

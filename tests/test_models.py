@@ -20,10 +20,10 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(name, raising=False)
 
 
-def _write_env(root: Path, providers_path: Path) -> Path:
+def _write_env(root: Path, providers_path: Path, *, host: str = "127.0.0.1") -> Path:
     values = {
         "FP_API_KEYS": KEY,
-        "FP_HOST": "127.0.0.1",
+        "FP_HOST": host,
         "FP_PORT": "18080",
         "FP_PROVIDERS_FILE": str(providers_path),
         "UPSTREAM_KEY": UPSTREAM_SECRET,
@@ -414,3 +414,107 @@ def test_models_error_with_json(
     payload = json.loads(captured.out)
     assert payload["ok"] is False
     assert "config:" in payload["error"]
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_non_loopback_http_with_key_requires_flag_and_sends_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    as_json: bool,
+) -> None:
+    providers = _write_config(tmp_path)
+    _write_env(tmp_path, providers, host="192.0.2.10")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        models,
+        "_new_client",
+        lambda: pytest.fail("unsafe target must not create an HTTP client"),
+    )
+
+    code = models.main(["--json"] if as_json else [])
+    assert code == 2
+    captured = capsys.readouterr()
+    if as_json:
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False
+        assert "allow-insecure-http" in payload["error"]
+    else:
+        assert "allow-insecure-http" in captured.err
+    assert KEY not in captured.out + captured.err
+    assert UPSTREAM_SECRET not in captured.out + captured.err
+
+
+def test_non_loopback_http_with_flag_warns_and_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    providers = _write_config(tmp_path)
+    _write_env(tmp_path, providers, host="192.0.2.10")
+    monkeypatch.chdir(tmp_path)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        assert request.headers["authorization"] == f"Bearer {KEY}"
+        return httpx.Response(200, json={"data": [{"id": "auto"}]})
+
+    monkeypatch.setattr(models, "_new_client", lambda: _client_for(handler))
+
+    assert models.main(["--allow-insecure-http", "--json"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["source"] == "gateway"
+    assert payload["advertised"] == ["auto"]
+    assert seen == ["/v1/models"]
+    assert "warning:" in captured.err
+    assert "plaintext HTTP" in captured.err
+    assert KEY not in captured.out + captured.err
+    assert UPSTREAM_SECRET not in captured.out + captured.err
+
+
+def test_loopback_http_warns_and_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"data": [{"id": "auto"}]})
+
+    monkeypatch.setattr(models, "_new_client", lambda: _client_for(handler))
+
+    assert models.main(["--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["source"] == "gateway"
+    assert seen == ["/v1/models"]
+    assert "warning:" in captured.err
+    assert "plaintext HTTP" in captured.err
+    assert KEY not in captured.out + captured.err
+    assert UPSTREAM_SECRET not in captured.out + captured.err
+
+
+def test_no_network_skips_http_safety_check_for_non_loopback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    providers = _write_config(tmp_path)
+    _write_env(tmp_path, providers, host="192.0.2.10")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        models,
+        "_new_client",
+        lambda: pytest.fail("--no-network must not create an HTTP client"),
+    )
+
+    assert models.main(["--no-network", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["source"] == "local"
+    assert captured.err == ""

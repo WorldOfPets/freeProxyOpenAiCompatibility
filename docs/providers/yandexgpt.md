@@ -40,7 +40,9 @@ YANDEX_BASE_URL=
 }
 ```
 
-`${ENV}`/`${ENV:-default}` раскрываются по всему дереву (`folder_id`, `extra_headers`, `base_url`, `health_url`); хвостовой `/` в `YANDEX_BASE_URL` нормализуется (health не идёт на `/v1//models`).
+`${ENV}`/`${ENV:-default}` раскрываются по всему дереву (`folder_id`, `extra_headers`, `base_url`, `health_url`); хвостовой `/` в
+`YANDEX_BASE_URL` нормализуется (health не идёт на `/v1//models`). Если `YANDEX_BASE_URL` (или `base_url` из token store при
+`auto_enable`) — `http://` с ключом, нужен `https://` или `"allow_insecure_http": true`.
 
 ## Endpoint и модели
 - По умолчанию `https://llm.api.cloud.yandex.net/v1`; `https://ai.api.cloud.yandex.net/v1` из консоли — тот же API (`YANDEX_BASE_URL` переопределяет). Chat `POST /chat/completions`; каталог `GET /models`.

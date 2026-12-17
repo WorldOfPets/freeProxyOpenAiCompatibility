@@ -69,28 +69,23 @@ uv run freeproxy-help --json       # реестр {"commands": [...]}
 
 ## HTTP и API-ключи в CLI
 
-Команды `freeproxy-status`, `freeproxy-check`, `freeproxy-verify` и
-`freeproxy-setup` проверяют адрес, на который будет отправлен или настроен для
-отправки API-ключ:
+`freeproxy-status`, `freeproxy-check`, `freeproxy-verify`, `freeproxy-setup`,
+`freeproxy-models`, `freeproxy-doctor` и `freeproxy-up` проверяют адрес до
+отправки ключа:
 
 - `https://` — без предупреждений.
-- `http://` на loopback (`127.0.0.1`, `::1`, `localhost`) — команда работает,
-  но печатает предупреждение в stderr, когда ключ отправляется или
-  конфигурируется. `freeproxy-setup` считает, что агент отправит ключ позже,
-  поэтому проверяет адрес всегда, даже с `--no-verify` и без заданной
-  переменной ключа.
-- `http://` на не-loopback хосте без `--allow-insecure-http` — ошибка с кодом
-  `2`; запрос не отправляется, конфиг агента не пишется. С флагом команда
-  печатает предупреждение в stderr и продолжает работу.
+- `http://` на loopback (`127.0.0.1`, `::1`, `localhost`) — предупреждение в
+  stderr (кроме `freeproxy-doctor`), команда продолжает.
+- `http://` на не-loopback хосте без `--allow-insecure-http` —
+  `status`/`check`/`verify`/`setup`/`models` выходят с кодом `2` до запроса или
+  записи; `doctor` пропускает `/v1/models` с WARN; `up` отказывается до
+  запросов. С флагом — предупреждение и продолжение (у `doctor` без него).
 
-Предупреждение и отказ срабатывают только при наличии ключа: для
-`freeproxy-status` — клиентский или admin, для `freeproxy-check` — клиентский,
-для `freeproxy-verify` — admin key; `freeproxy-setup` проверяет адрес всегда,
-кроме режима `--list`. В `--json` режимах `freeproxy-status`, `freeproxy-check` и
-`freeproxy-verify` отказ для non-loopback `http://` выводится как JSON
-`{"ok": false, "error": ...}` в stdout, stderr при этом пуст. Предупреждения
-всегда идут в stderr и в JSON не попадают. Значение ключа не печатается ни в
-предупреждениях, ни в ошибках.
+Проверка срабатывает при наличии ключа (у `setup` — всегда, кроме `--list`). В
+`--json` у `status`/`check`/`verify`/`models` отказ — `{"ok": false, "error": ...}`
+в stdout, stderr пуст; предупреждения всегда в stderr и в JSON не попадают.
+Значения ключей не печатаются. Подробности —
+[troubleshooting.md](troubleshooting.md#http-и-ключи-в-диагностике).
 
 ## Ручная установка
 

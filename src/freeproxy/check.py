@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from .cli_io import JsonErrorArgumentParser, emit_json_error, json_dumps, make_output_robust
-from .http_safety import InsecureHTTPError, check_http_key_safety
+from .http_safety import InsecureHTTPError, check_http_key_safety, httpx_rejects_url
 
 # Reuse the same .env/settings resolution as `freeproxy-status` so the two CLIs
 # never disagree about which gateway or client key is configured.
@@ -418,7 +418,10 @@ def main(
             allow_insecure_http=args.allow_insecure_http,
         )
     except InsecureHTTPError as exc:
-        parser.error(str(exc))
+        # A URL httpx cannot parse can never send a request; leave it to the
+        # run_checks httpx.InvalidURL path that reports "invalid gateway URL".
+        if not httpx_rejects_url(base_url):
+            parser.error(str(exc))
     if warning:
         print(warning, file=sys.stderr)
     try:

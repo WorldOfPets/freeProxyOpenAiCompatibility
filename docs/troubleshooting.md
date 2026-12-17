@@ -77,6 +77,17 @@ uv run freeproxy-check --model auto --timeout 10
 `--api-key-env` (по умолчанию `FREEPROXY_API_KEY`); адрес: `FP_HOST`/`FP_PORT` или `--base-url`. Exit: `0` всё прошло, `1` есть `FAIL`.
 Без авторизации `/readyz`: `503` и подсказка `freeproxy-auth login ...`; отчёт содержит `message`/`hint` (например, `glm=503, qwen=401`).
 
+### HTTP и ключи в диагностике
+
+`--allow-insecure-http` есть у `status`/`check`/`verify`/`setup`/`models`/`doctor`/`up`.
+Loopback `http://` — предупреждение в stderr, кроме `doctor`. Не-loopback
+`http://` без флага: `status`/`check`/`verify`/`models`/`setup` — exit `2` без
+запроса/записи (`--json` у первых четырёх — `{"ok": false, "error": ...}` в
+stdout); `doctor` пропускает `/v1/models` с WARN; `up` отказывается до запросов.
+С флагом — предупреждение и продолжение (у `doctor` — без него). Ключи: `status`
+(клиентский/admin), `verify` (admin), остальные — клиентский; `setup` всегда,
+кроме `--list`. Значения ключей не печатаются.
+
 ### CA bundle для GigaChat
 
 GigaChat: TLS с цепочкой Russian Trusted Root/Sub CA вне trust store Python. Путь: `--path`/`--dir` →

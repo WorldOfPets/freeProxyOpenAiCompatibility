@@ -93,6 +93,7 @@ GIGA_ENV_FIELDS: tuple[str, ...] = (
     "GIGA_TOKEN_URL",
     "GIGA_CA_BUNDLE",
     "GIGA_VERIFY_SSL",
+    "GIGA_ALLOW_INSECURE_HTTP",
     "GIGA_TIMEOUT_SECONDS",
 )
 GIGA_ENV_NAMES: frozenset[str] = frozenset(
@@ -879,6 +880,13 @@ class Settings(BaseSettings):
         default=True,
         validation_alias=AliasChoices("GIGA_VERIFY_SSL", "FP_GIGA_VERIFY_SSL"),
     )
+    # Opt-in to plaintext HTTP for GIGA_BASE_URL/GIGA_TOKEN_URL when GigaChat
+    # credentials are configured. Off by default so credentials never travel
+    # unencrypted unless the operator explicitly accepts the risk.
+    giga_allow_insecure_http: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("GIGA_ALLOW_INSECURE_HTTP", "FP_GIGA_ALLOW_INSECURE_HTTP"),
+    )
     giga_timeout_seconds: float = Field(
         default=120.0,
         gt=0,
@@ -1092,6 +1100,13 @@ class Settings(BaseSettings):
     def _normalize_giga_verify_ssl(cls, value: object) -> object:
         return parse_env_bool(value, name="GIGA_VERIFY_SSL")
 
+    @field_validator("giga_allow_insecure_http", mode="before")
+    @classmethod
+    def _normalize_giga_allow_insecure_http(cls, value: object) -> object:
+        if value is None:
+            return False
+        return parse_env_bool(value, name="GIGA_ALLOW_INSECURE_HTTP")
+
     @field_validator("giga_timeout_seconds", mode="before")
     @classmethod
     def _blank_giga_timeout(cls, value: object) -> object:
@@ -1103,6 +1118,28 @@ class Settings(BaseSettings):
                 "or remove the variable"
             )
         return value
+
+    @model_validator(mode="after")
+    def _validate_giga_http(self) -> Settings:
+        """Never send GigaChat credentials over plaintext HTTP without opt-in."""
+        if self.giga_allow_insecure_http:
+            return self
+        auth_key = self.giga_auth_key.get_secret_value().strip()
+        client_id = self.giga_client_id.get_secret_value().strip()
+        client_secret = self.giga_client_secret.get_secret_value().strip()
+        if not (auth_key or (client_id and client_secret)):
+            return self
+        for name, url in (
+            ("GIGA_BASE_URL", self.giga_base_url),
+            ("GIGA_TOKEN_URL", self.giga_token_url),
+        ):
+            if urlsplit(url).scheme.lower() == "http":
+                raise ValueError(
+                    f"{name} uses plaintext HTTP with configured GigaChat credentials; "
+                    "use an https:// URL or set GIGA_ALLOW_INSECURE_HTTP=true to "
+                    "explicitly allow sending GigaChat credentials over HTTP"
+                )
+        return self
 
     @field_validator("host", mode="before")
     @classmethod

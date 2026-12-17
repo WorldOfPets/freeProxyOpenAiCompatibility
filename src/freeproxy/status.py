@@ -42,7 +42,7 @@ from .egress import (
     parse_proxy_regions,
     parse_proxy_urls,
 )
-from .http_safety import InsecureHTTPError, check_http_key_safety
+from .http_safety import InsecureHTTPError, check_http_key_safety, httpx_rejects_url
 from .ports import parse_port
 
 DEFAULT_HOST = "127.0.0.1"
@@ -1050,15 +1050,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     warning: str | None = None
+    target_url, has_secret = _safety_target(args.base_url)
     try:
-        target_url, has_secret = _safety_target(args.base_url)
         warning = check_http_key_safety(
             target_url,
             has_secret=has_secret,
             allow_insecure_http=args.allow_insecure_http,
         )
     except InsecureHTTPError as exc:
-        parser.error(str(exc))
+        # A URL httpx cannot parse can never send a request; keep the existing
+        # report/settings-error path for such malformed FP_HOST values.
+        if not httpx_rejects_url(target_url):
+            parser.error(str(exc))
     if warning:
         print(warning, file=sys.stderr)
 

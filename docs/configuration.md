@@ -118,6 +118,7 @@
 |`GIGA_TOKEN_URL`|`https://ngw.devices.sberbank.ru:9443/api/v2/oauth`|OAuth endpoint|
 |`GIGA_CA_BUNDLE`|пусто|объединённый PEM с российскими Root+Sub CA|
 |`GIGA_VERIFY_SSL`|`true`|`false` отключает проверку TLS (небезопасно)|
+|`GIGA_ALLOW_INSECURE_HTTP`|`false`|явный opt-in для `http://` в `GIGA_BASE_URL`/`GIGA_TOKEN_URL` при кредах (небезопасно); псевдоним `FP_GIGA_ALLOW_INSECURE_HTTP`|
 |`GIGA_TIMEOUT_SECONDS`|`120`|таймаут HTTP-клиента|
 
 GigaChat — платный API (креденшелы, квоты, биллинг). Все `GIGA_*` принимают псевдонимы `FP_GIGA_*` во всех командах, включая `freeproxy-up`, `freeproxy-status` и doctor; подключение (Sber ID, scope, CA, `.env`, проверка) — [gigachat.md](gigachat.md).
@@ -206,3 +207,8 @@ GigaChat — платный API (креденшелы, квоты, биллин�
 `${ENV_VAR}` или `${ENV_VAR:-default}`; отсутствие переменной без default — понятная ошибка на старте.
 
 Заголовки `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`, `x-freeproxy-request-id`, `x-freeproxy-chat-reused` зарезервированы; в `extra_headers` их быть не должно — иначе старт с ошибкой `header '...' is reserved`.
+`allow_insecure_http` (по умолчанию `false`) разрешает `http://` в
+`base_url`/`health_url` с непустым `api_key`; `https://` и пустой/placeholder-ключ —
+без него (синтетические `http://*.native` допустимы без opt-in только при
+пустом/placeholder `api_key`). CLI-флаг `--allow-insecure-http` —
+[troubleshooting.md](troubleshooting.md#http-и-ключи-в-диагностике).

@@ -87,8 +87,14 @@ Arena в `auto`/`fast`/`coding` — local opt-in; пока выключена, �
 |`--force`|backup и замена существующего конфига|
 |`--yes`|без интерактивного подтверждения|
 |`--no-verify`|не проверять `/v1/models` и `/health`|
+|`--allow-insecure-http`|разрешить не-loopback `http://` (иначе exit 2 до записи)|
 
 `--path` — только с одним `--agent` и только для файловых агентов; для `manual`/`incompatible` — ошибка аргументов.
+
+`--base-url` проверяется всегда, кроме `--list`: `https://` — без
+предупреждений, loopback `http://` — предупреждение в stderr, не-loopback без
+`--allow-insecure-http` — exit `2` без записи/backup/печати (даже с
+`--no-verify`/`--dry-run`/`--print`). Ключ не печатается.
 
 ## Поведение `freeproxy-setup`
 
