@@ -27,7 +27,7 @@ from .envfile import ensure_environment, inspect_env
 from .errors import InitializerError, WizardCancelled
 from .launch import gateway_origin, start_or_reuse_gateway
 from .ui import Console, banner, is_interactive
-from .verify import verify_gateway
+from .verify import VerifyOutcome, verify_gateway
 
 TOTAL_STAGES = 6
 
@@ -82,6 +82,7 @@ class Wizard:
         dry_run: bool = False,
         input_fn: Callable[[str], str] | None = None,
         transport: httpx.BaseTransport | None = None,
+        allow_insecure_http: bool = False,
     ) -> None:
         self.cwd = (cwd if cwd is not None else Path.cwd()).resolve()
         self.console = console if console is not None else Console()
@@ -90,6 +91,7 @@ class Wizard:
         self.dry_run = dry_run
         self._input = input_fn if input_fn is not None else input
         self.transport = transport
+        self.allow_insecure_http = allow_insecure_http
 
     def _env_sources(self) -> tuple[dict[str, str], dict[str, str]]:
         """Return ``(process env, .env values)`` without merging them.
@@ -137,6 +139,10 @@ class Wizard:
         if not answer:
             return default
         return answer.lower() in {"y", "yes", "д", "да"}
+
+    def _warn_verify(self, outcome: VerifyOutcome) -> None:
+        if outcome.warning:
+            self.console.warn(outcome.warning)
 
     # -- public entry points --------------------------------------------
     def run(self) -> int:
@@ -195,8 +201,10 @@ class Wizard:
                 gateway_origin(raw),
                 include_chat=include_chat,
                 chat_skip_reason=(None if include_chat else "freeproxy-init --check без --chat"),
+                allow_insecure_http=self.allow_insecure_http,
                 transport=self.transport,
             )
+            self._warn_verify(outcome)
             self.console.line()
             self.console.line(render_report(outcome.report))
             verify_ok = outcome.ok
@@ -535,8 +543,10 @@ class Wizard:
             include_chat=include_chat,
             chat_skip_reason=skip_reason,
             skip_chat_when_unready=True,
+            allow_insecure_http=self.allow_insecure_http,
             transport=self.transport,
         )
+        self._warn_verify(outcome)
         self.console.line()
         self.console.line(render_report(outcome.report))
         self.console.line()
@@ -656,6 +666,8 @@ class Wizard:
                 self._menu_diagnostics()
         except WizardCancelled:
             raise
+        except InitializerError as exc:
+            self.console.error(exc.message, exc.hint)
         except Exception as exc:  # pragma: no cover - defensive
             self.console.error(f"Действие завершилось ошибкой: {exc}")
 
@@ -674,8 +686,10 @@ class Wizard:
                 include_chat=include_chat,
                 chat_skip_reason=chat_skip_reason,
                 skip_chat_when_unready=True,
+                allow_insecure_http=self.allow_insecure_http,
                 transport=self.transport,
             )
+            self._warn_verify(outcome)
             self.console.line()
             self.console.line(render_report(outcome.report))
 
@@ -709,14 +723,20 @@ class Wizard:
             include_chat=include_chat,
             chat_skip_reason=chat_skip_reason,
             skip_chat_when_unready=True,
+            allow_insecure_http=self.allow_insecure_http,
             transport=self.transport,
         )
+        self._warn_verify(outcome)
         self.console.line(render_report(outcome.report))
 
     def _menu_diagnostics(self) -> None:
         from ..doctor import run_checks
 
-        findings = run_checks(include_network=True, cwd=self.cwd)
+        findings = run_checks(
+            include_network=True,
+            cwd=self.cwd,
+            allow_insecure_http=self.allow_insecure_http,
+        )
         self.console.line(render_findings(findings))
         counts = summarize(findings)
         self.console.info(
@@ -739,6 +759,7 @@ def run_setup(
     dry_run: bool = False,
     input_fn: Callable[[str], str] | None = None,
     transport: httpx.BaseTransport | None = None,
+    allow_insecure_http: bool = False,
 ) -> int:
     wizard = Wizard(
         cwd=cwd,
@@ -748,6 +769,7 @@ def run_setup(
         dry_run=dry_run,
         input_fn=input_fn,
         transport=transport,
+        allow_insecure_http=allow_insecure_http,
     )
     try:
         return wizard.run()
@@ -767,8 +789,15 @@ def run_check(
     console: Console | None = None,
     transport: httpx.BaseTransport | None = None,
     include_chat: bool = False,
+    allow_insecure_http: bool = False,
 ) -> int:
-    wizard = Wizard(cwd=cwd, console=console, interactive=False, transport=transport)
+    wizard = Wizard(
+        cwd=cwd,
+        console=console,
+        interactive=False,
+        transport=transport,
+        allow_insecure_http=allow_insecure_http,
+    )
     try:
         return wizard.run_check(include_chat=include_chat)
     except WizardCancelled as exc:

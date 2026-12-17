@@ -30,6 +30,7 @@ from ..cli_io import (
     json_dumps,
     make_output_robust,
 )
+from ..http_safety import InsecureHTTPError, check_http_key_safety, httpx_rejects_url
 from ..status import _base_url_argument
 from .browser import (
     VERIFICATION_PROVIDERS,
@@ -97,6 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--base-url",
         type=_base_url_argument,
         help="Gateway base URL (default: FP_HOST/FP_PORT or http://127.0.0.1:8080)",
+    )
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="allow sending the admin key over plaintext HTTP to a non-loopback host",
     )
     parser.add_argument("--admin-key", help="Admin key (default: FP_ADMIN_API_KEY)")
     parser.add_argument(
@@ -630,6 +636,21 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--dry-run and --no-open are mutually exclusive")
     if args.json and not args.list and not args.dry_run and not args.yes:
         parser.error("--json requires --yes for interactive sessions")
+    warning: str | None = None
+    target_url = _base_url(args.base_url)
+    try:
+        warning = check_http_key_safety(
+            target_url,
+            has_secret=bool(_admin_key(args.admin_key)),
+            allow_insecure_http=args.allow_insecure_http,
+        )
+    except InsecureHTTPError as exc:
+        # A URL httpx cannot parse can never send a request; leave it to the
+        # existing httpx.InvalidURL path that reports "invalid gateway URL".
+        if not httpx_rejects_url(target_url):
+            parser.error(str(exc))
+    if warning:
+        print(warning, file=sys.stderr)
     try:
         raise SystemExit(asyncio.run(_run(args)))
     except KeyboardInterrupt:

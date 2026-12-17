@@ -1799,6 +1799,99 @@ def test_gateway_up_reports_models(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert any(item.level == OK and "1 model(s)" in item.message for item in findings)
 
 
+def test_gateway_non_loopback_http_models_requires_allow_insecure_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, extra={"FP_HOST": "192.0.2.10"})
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        raise AssertionError(f"unexpected request {request.url.path}")
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    findings = run_checks(include_network=True, cwd=tmp_path)
+
+    assert "/v1/models" not in seen
+    warnings = [
+        item
+        for item in findings
+        if item.level == WARN and item.check == "gateway" and "/v1/models" in item.message
+    ]
+    assert warnings
+    assert "allow-insecure-http" in (warnings[0].hint or "")
+    assert not [item for item in findings if item.level == ERROR]
+    assert KEY not in _messages(findings)
+
+
+def test_gateway_non_loopback_http_models_with_flag_sends_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path, extra={"FP_HOST": "192.0.2.10"})
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        if request.url.path == "/v1/models":
+            assert request.headers["authorization"] == f"Bearer {KEY}"
+            return httpx.Response(200, json={"data": [{"id": "auto"}]})
+        raise AssertionError(f"unexpected request {request.url.path}")
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    findings = run_checks(include_network=True, cwd=tmp_path, allow_insecure_http=True)
+
+    assert "/v1/models" in seen
+    assert any(item.level == OK and "1 model(s)" in item.message for item in findings)
+    assert not [item for item in findings if item.level == ERROR]
+    assert KEY not in _messages(findings)
+
+
+def test_gateway_loopback_http_warning_does_not_change_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/readyz":
+            return httpx.Response(200, json={"status": "ready", "providers": {}})
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "auto"}]})
+        raise AssertionError(f"unexpected request {request.url.path}")
+
+    monkeypatch.setattr(doctor, "_new_client", lambda: _client_for(handler))
+    findings = run_checks(include_network=True, cwd=tmp_path)
+
+    gateway = [item for item in findings if item.check == "gateway"]
+    assert len(gateway) == 3
+    assert not any("plaintext HTTP" in item.message for item in gateway)
+    assert any(item.level == OK and "1 model(s)" in item.message for item in gateway)
+    assert not [item for item in findings if item.level == ERROR]
+
+
+def test_doctor_accepts_allow_insecure_http_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    code = main(["--json", "--no-network", "--allow-insecure-http"])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["error"] == 0
+
+
 def test_lowercase_env_resolves_bind_and_client_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

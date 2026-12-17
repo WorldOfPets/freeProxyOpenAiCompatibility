@@ -46,13 +46,16 @@ uv run freeproxy-ca check
 | `GIGA_TOKEN_URL` | `https://ngw.devices.sberbank.ru:9443/api/v2/oauth` | OAuth endpoint |
 | `GIGA_CA_BUNDLE` | пусто | объединённый PEM с российскими CA |
 | `GIGA_VERIFY_SSL` | `true` | `false` отключает проверку TLS (небезопасно) |
+| `GIGA_ALLOW_INSECURE_HTTP` | `false` | явный opt-in для `http://` в `GIGA_BASE_URL`/`GIGA_TOKEN_URL` при кредах (небезопасно) |
 | `GIGA_TIMEOUT_SECONDS` | `120` | таймаут HTTP-клиента |
 
 Без `FP_`; `FP_GIGA_*` — псевдонимы везде (`freeproxy-up`, `freeproxy-status`, doctor). Нужен `GIGA_AUTH_KEY` или
 `GIGA_CLIENT_ID`+`GIGA_CLIENT_SECRET`. Приоритет: процесс > `.env`; `GIGA_*` > `FP_GIGA_*`; пустое в `.env` = не задано (псевдоним); пустое
 в процессе > `.env` (systemd/Docker): ключи/пара → «не настроено», `GIGA_CA_BUNDLE` → «своего CA bundle нет»,
-`GIGA_VERIFY_SSL`/`GIGA_TIMEOUT_SECONDS`/`GIGA_MODEL` → ошибка. `GIGA_TIMEOUT_SECONDS=` в `.env` → `120`; пустые
-`GIGA_SCOPE`/`GIGA_BASE_URL`/`GIGA_TOKEN_URL` → дефолты.
+`GIGA_VERIFY_SSL`/`GIGA_ALLOW_INSECURE_HTTP`/`GIGA_TIMEOUT_SECONDS`/`GIGA_MODEL` → ошибка. `GIGA_TIMEOUT_SECONDS=` в `.env` → `120`; пустые
+`GIGA_SCOPE`/`GIGA_BASE_URL`/`GIGA_TOKEN_URL` → дефолты. При кредах
+`GIGA_BASE_URL`/`GIGA_TOKEN_URL` — только `https://`; `http://` разрешает лишь
+`GIGA_ALLOW_INSECURE_HTTP=true` (небезопасно).
 
 Нет/нечитаемый/невалидный PEM `GIGA_CA_BUNDLE`: TLS не отключается молча; native `/health` → `503` (detail про `GIGA_CA_BUNDLE`), native
 chat → `503 provider_not_configured`. `provider_not_configured` — non-parkable: запрос не ждёт 90 секунд и не создаёт HITL-сессию;

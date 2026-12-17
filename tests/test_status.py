@@ -345,6 +345,28 @@ def test_no_network_makes_no_http_calls(
     assert output["providers"]
 
 
+def test_no_network_skips_http_safety_check_for_non_loopback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup(tmp_path, extra={"FP_HOST": "192.0.2.10"})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        status,
+        "_new_client",
+        lambda: pytest.fail("--no-network must not create an HTTP client"),
+    )
+
+    assert status.main(["--no-network", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["gateway"]["url"] == "http://192.0.2.10:18080"
+    assert payload["gateway"]["checked"] is False
+    assert KEY not in captured.out + captured.err
+
+
 def test_strict_fails_when_gateway_state_is_unknown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -762,9 +784,23 @@ def test_base_url_override(
         raise AssertionError(f"unexpected path {request.url.path}")
 
     monkeypatch.setattr(status, "_new_client", lambda: _client_for(handler))
-    assert status.main(["--base-url", "http://override.test:1234", "--json"]) == 0
-    output = json.loads(capsys.readouterr().out)
+    assert (
+        status.main(
+            [
+                "--base-url",
+                "http://override.test:1234",
+                "--allow-insecure-http",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    output = json.loads(captured.out)
     assert output["gateway"]["url"] == "http://override.test:1234"
+    assert "warning:" in captured.err
+    assert KEY not in captured.err
+    assert ADMIN not in captured.err
 
 
 def test_strict_fails_when_no_provider_is_enabled(

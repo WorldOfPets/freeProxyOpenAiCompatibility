@@ -97,6 +97,7 @@ def _write_custom_provider_config(
         "base_url": f"http://{provider_id}.test/v1",
         "api_key": api_key,
         "auth_mode": auth_mode,
+        "allow_insecure_http": bool(api_key and auth_mode != "none"),
         "auth_required": auth_required,
         "prefix": provider_id,
         "enabled": enabled,
@@ -595,6 +596,38 @@ def test_up_repairs_placeholder_key_before_start(
     assert "replace-with" not in content
     assert list(tmp_path.glob(".env.bak-*"))
     assert "missing or public keys replaced" in capsys.readouterr().out
+
+
+def test_up_repairs_placeholder_key_with_quoted_loopback_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FP_HOST='127.0.0.1'\n"
+        "FP_PORT=8080\n"
+        "FP_API_KEYS=replace-with-a-long-random-key-0123456789\n"
+        "FP_ALLOW_ANONYMOUS=false\n",
+        encoding="utf-8",
+    )
+    _serve(monkeypatch, _handler(expected_key=None))
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "allow-insecure-http" not in captured.err
+    assert "plaintext HTTP to non-loopback" not in captured.err
+    assert list(tmp_path.glob(".env.bak-*"))
+    values = dotenv_values(env_file)
+    assert values["FP_HOST"] == "127.0.0.1"
+    new_key = values["FP_API_KEYS"]
+    assert new_key != "replace-with-a-long-random-key-0123456789"
+    assert new_key not in captured.out + captured.err
+    assert KEY not in captured.out + captured.err
 
 
 @requires_posix
@@ -2327,6 +2360,233 @@ def test_ca_install_records_bundle_path(
     output = capsys.readouterr().out
     assert f"GIGA_CA_BUNDLE recorded in {env_file}" in output
     assert KEY not in output
+
+
+def test_up_non_loopback_http_without_flag_refuses_before_http_or_doctor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_bytes()
+    monkeypatch.setattr(
+        up,
+        "_new_client",
+        lambda: pytest.fail("unsafe target must not create an HTTP client"),
+    )
+    monkeypatch.setattr(
+        up,
+        "run_checks",
+        lambda **kwargs: pytest.fail("doctor must not run for an unsafe origin"),
+    )
+
+    code = up.main(["--base-url", "http://192.0.2.10:8080", "--no-opencode"])
+
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "allow-insecure-http" in captured.err
+    assert "plaintext HTTP" in captured.err
+    assert KEY not in captured.out + captured.err
+    assert env_file.read_bytes() == before
+
+
+def test_up_non_loopback_http_dry_run_without_flag_refuses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_bytes()
+
+    code = up.main(["--base-url", "http://192.0.2.10:8080", "--dry-run", "--no-opencode"])
+
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "allow-insecure-http" in captured.err
+    assert "FreeProxyAPI up (dry run)" not in captured.out
+    assert env_file.read_bytes() == before
+
+
+def test_up_non_loopback_http_with_flag_warns_and_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+
+    code = up.main(
+        [
+            "--base-url",
+            "http://192.0.2.10:8080",
+            "--allow-insecure-http",
+            "--no-opencode",
+        ]
+    )
+
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "warning:" in captured.err
+    assert captured.err.count("warning:") == 1
+    assert "plaintext HTTP" in captured.err
+    assert "allow-insecure-http" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_up_loopback_http_warns_and_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "warning:" in captured.err
+    assert captured.err.count("warning:") == 1
+    assert "plaintext HTTP" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_up_env_key_is_not_hidden_by_blank_process_fp_api_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+    dry_run: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_bytes()
+    # A blank process value overrides .env for pydantic, but check_models still
+    # falls back to the .env key; safety must treat that key as sent.
+    monkeypatch.setenv("FP_API_KEYS", "")
+    monkeypatch.setenv("FP_ALLOW_ANONYMOUS", "true")
+    monkeypatch.setattr(
+        up,
+        "_new_client",
+        lambda: pytest.fail("unsafe target must not create an HTTP client"),
+    )
+    monkeypatch.setattr(
+        up,
+        "run_checks",
+        lambda **kwargs: pytest.fail("doctor must not run for an unsafe origin"),
+    )
+    monkeypatch.setattr(
+        up,
+        "check_models",
+        lambda *args, **kwargs: pytest.fail("unsafe target must not send Authorization"),
+    )
+
+    argv = ["--base-url", "http://192.0.2.10:8080", "--no-opencode"]
+    if dry_run:
+        argv.append("--dry-run")
+    code = up.main(argv)
+
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "allow-insecure-http" in captured.err
+    assert "plaintext HTTP" in captured.err
+    assert KEY not in captured.out + captured.err
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_up_refuses_unsafe_http_before_creating_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        up,
+        "_new_client",
+        lambda: pytest.fail("unsafe target must not create an HTTP client"),
+    )
+    monkeypatch.setattr(
+        up,
+        "run_checks",
+        lambda **kwargs: pytest.fail("doctor must not run for an unsafe origin"),
+    )
+
+    code = up.main(["--base-url", "http://192.0.2.10:8080", "--no-opencode"])
+
+    assert code == 1
+    error = capsys.readouterr().err
+    assert "allow-insecure-http" in error
+    assert "plaintext HTTP" in error
+    assert not (tmp_path / ".env").exists()
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_up_refuses_unsafe_http_before_force_env_writes_or_backs_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path)
+    before = env_file.read_bytes()
+    monkeypatch.setattr(
+        up,
+        "_new_client",
+        lambda: pytest.fail("unsafe target must not create an HTTP client"),
+    )
+
+    code = up.main(["--force-env", "--base-url", "http://192.0.2.10:8080", "--no-opencode"])
+
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "allow-insecure-http" in captured.err
+    assert env_file.read_bytes() == before
+    assert not list(tmp_path.glob(".env.bak-*"))
+
+
+def test_up_refuses_unsafe_http_before_local_ui_force_clears_admin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
+    before = env_file.read_bytes()
+    monkeypatch.setattr(
+        up,
+        "_new_client",
+        lambda: pytest.fail("unsafe target must not create an HTTP client"),
+    )
+
+    code = up.main(
+        [
+            "--keyless-ui",
+            "--force",
+            "--base-url",
+            "http://192.0.2.10:8080",
+            "--no-opencode",
+        ]
+    )
+
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "allow-insecure-http" in captured.err
+    assert env_file.read_bytes() == before
+    assert ADMIN_KEY in env_file.read_text(encoding="utf-8")
+    assert not list(tmp_path.glob(".env.bak-*"))
 
 
 def test_ca_install_replaces_unloadable_existing_bundle_path(

@@ -42,6 +42,7 @@ from .egress import (
     parse_proxy_regions,
     parse_proxy_urls,
 )
+from .http_safety import InsecureHTTPError, check_http_key_safety, httpx_rejects_url
 from .ports import parse_port
 
 DEFAULT_HOST = "127.0.0.1"
@@ -713,6 +714,19 @@ def _gigachat_state(raw: dict[str, str], env_file: dict[str, str] | None = None)
     }
 
 
+def _safety_target(base_url: str | None) -> tuple[str, bool]:
+    """Resolve the effective gateway URL and whether a key would be sent."""
+    root = Path.cwd().resolve()
+    process_env, file_values, _ = _read_sources(root)
+    raw = {**file_values, **process_env}
+    env_file = root / ".env"
+    settings, _ = _load_settings(env_file if env_file.is_file() else None)
+    host, port = _host_port(settings, raw)
+    url = _normalise_base_url(base_url) if base_url else _gateway_base(host, port)
+    has_secret = bool(_admin_key(settings, raw) or _client_key(settings, raw))
+    return url, has_secret
+
+
 def collect(
     *,
     include_network: bool = True,
@@ -1022,12 +1036,37 @@ def build_parser() -> argparse.ArgumentParser:
         type=_base_url_argument,
         help="gateway base URL override (default: settings host/port)",
     )
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="allow sending the API key over plaintext HTTP to a non-loopback host",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     make_output_robust()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    # With --no-network there is no key in flight, so a non-loopback plaintext
+    # origin is a local-config display concern rather than a usage error.
+    if not args.no_network:
+        warning: str | None = None
+        target_url, has_secret = _safety_target(args.base_url)
+        try:
+            warning = check_http_key_safety(
+                target_url,
+                has_secret=has_secret,
+                allow_insecure_http=args.allow_insecure_http,
+            )
+        except InsecureHTTPError as exc:
+            # A URL httpx cannot parse can never send a request; keep the existing
+            # report/settings-error path for such malformed FP_HOST values.
+            if not httpx_rejects_url(target_url):
+                parser.error(str(exc))
+        if warning:
+            print(warning, file=sys.stderr)
 
     data = collect(
         include_network=not args.no_network,

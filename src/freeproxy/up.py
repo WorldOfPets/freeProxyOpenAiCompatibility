@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import io
 import math
 import os
 import re
@@ -70,6 +71,7 @@ from .config import (
     resolve_giga_env,
 )
 from .doctor import ERROR, Finding, render, run_checks
+from .http_safety import InsecureHTTPError, check_http_key_safety
 from .ports import DEFAULT_PORT, parse_port, port_is_free
 from .tty import can_launch_tui
 
@@ -702,13 +704,14 @@ _ENV_ASSIGNMENT = re.compile(
 
 
 def _read_text_values(text: str) -> dict[str, str]:
-    values: dict[str, str] = {}
-    for line in text.splitlines():
-        match = _ENV_ASSIGNMENT.match(line)
-        if match is None:
-            continue
-        values[match.group("key")] = line[match.end() :].strip()
-    return values
+    """Parse rendered ``.env`` text with the same dotenv reader as the CLIs.
+
+    The preview plan feeds these values into the key-safety origin check, so
+    quotes (``FP_HOST='127.0.0.1'``), inline comments and ``export`` prefixes
+    must be interpreted exactly like the runtime ``.env`` reader.
+    """
+    parsed = dotenv_values(stream=io.StringIO(text))
+    return {str(key): str(value) for key, value in parsed.items() if value is not None}
 
 
 def _format_env_value(key: str, value: str) -> str:
@@ -1624,11 +1627,56 @@ def _run(args: argparse.Namespace) -> UpResult:
     previous_admin = _read_existing_admin_key(cwd / ".env")
     if args.keyless_ui:
         _local_ui_precheck(cwd, force=args.force, base_url=args.base_url)
-    env_plan = ensure_env(
+
+    # Preview the environment plan without writing anything so the key-safety
+    # gate runs before ensure_env writes/backs up .env or --keyless-ui clears the
+    # admin key. A blank process FP_API_KEYS overrides .env for pydantic but
+    # check_models falls back to the .env key, so the safety check must use
+    # the key that would actually be sent.
+    preview_plan = ensure_env(
         cwd,
         port=port_override,
         force_env=args.force_env,
-        dry_run=args.dry_run,
+        dry_run=True,
+    )
+    preview_raw = {**preview_plan.values, **process_env}
+    try:
+        preview_port = _effective_port(args, preview_raw)
+    except ValueError as exc:
+        raise UpError(
+            str(exc),
+            "Set FP_PORT to an integer between 1 and 65535 in .env or the "
+            "process environment, or pass `--port <port>`.",
+        ) from None
+    preview_origin, _preview_host, _preview_port = _resolve_target(args, preview_raw, preview_port)
+    preview_key = _first_client_key(preview_raw) or preview_plan.client_key
+    # Gate the origin before any write, backup, HTTP probe, doctor run or
+    # OpenCode launch: the client key must never leave over plaintext HTTP to
+    # a non-loopback host without an explicit opt-in.
+    try:
+        warning = check_http_key_safety(
+            preview_origin,
+            has_secret=bool(preview_key),
+            allow_insecure_http=args.allow_insecure_http,
+        )
+    except InsecureHTTPError as exc:
+        raise UpError(
+            str(exc),
+            "Use an https:// gateway origin (for example --base-url https://...) or "
+            "pass --allow-insecure-http to send the client key over plaintext HTTP.",
+        ) from None
+    if warning:
+        print(warning, file=sys.stderr)
+
+    env_plan = (
+        preview_plan
+        if args.dry_run
+        else ensure_env(
+            cwd,
+            port=port_override,
+            force_env=args.force_env,
+            dry_run=False,
+        )
     )
     _print_env(env_plan)
     admin_ui_mode: AdminUiMode = "clear"
@@ -1777,6 +1825,7 @@ def _run(args: argparse.Namespace) -> UpResult:
     # anonymous loopback gateway is the one supported keyless mode.
     effective_key = _first_client_key(raw)
     raw_keys = _key_list(env_value(raw, "FP_API_KEYS") or "")
+
     if not effective_key and raw_keys:
         raise UpError(
             "the effective client API key is a public placeholder.",
@@ -1791,7 +1840,11 @@ def _run(args: argparse.Namespace) -> UpResult:
 
     # 2. Doctor -------------------------------------------------------------
     print()
-    findings = run_checks(include_network=True, cwd=cwd)
+    findings = run_checks(
+        include_network=True,
+        cwd=cwd,
+        allow_insecure_http=args.allow_insecure_http,
+    )
     print(render(findings))
     errors = blocking_errors(findings, ca_pending=ca_pending)
     if errors and not args.force:
@@ -2062,6 +2115,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=_timeout_argument,
         default=DEFAULT_TIMEOUT,
         help=f"seconds to wait for /health after starting (default: {DEFAULT_TIMEOUT:g})",
+    )
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="allow sending the client API key over plaintext HTTP to a non-loopback host",
     )
     return parser
 

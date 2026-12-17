@@ -173,6 +173,10 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Security
 
+- Plaintext HTTP key transport is refused unless explicitly allowed:
+  `--allow-insecure-http` in CLIs, `allow_insecure_http: true` in provider
+  configs, and `GIGA_ALLOW_INSECURE_HTTP=true` for GigaChat `http://` URLs;
+  loopback HTTP warns without printing keys (#222).
 - `freeproxy-auth export` now validates Qwen account IDs from the untrusted
   `FreeQwenApi/session/tokens.json`, regenerates unsafe IDs while preserving
   their records, drops non-object records with a `tokens.json.bak-*` backup, and
