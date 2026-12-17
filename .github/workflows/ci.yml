@@ -44,6 +44,10 @@ jobs:
         if: runner.os == 'Linux'
         run: uv run python scripts/check_env_docs.py
 
+      - name: Check docs budget
+        if: runner.os == 'Linux'
+        run: uv run python scripts/check_docs_budget.py
+
       - name: Format check
         if: runner.os == 'Linux'
         run: uv run ruff format --check .

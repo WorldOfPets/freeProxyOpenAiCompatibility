@@ -24,6 +24,7 @@ uv run ruff format --check .
 uv run python scripts/check_docs_links.py
 uv run python scripts/check_docs_structure.py
 uv run python scripts/check_env_docs.py
+uv run python scripts/check_docs_budget.py
 uv run mypy src/freeproxy --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline.txt
 uv run mypy src/freeproxy --platform win32 --no-color-output | uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt
 uv run pytest -q
@@ -34,7 +35,9 @@ CI runs same commands.
 
 Docs checks: `check_docs_structure.py` requires one H1 per `docs/**/*.md`, an intro before the first H2, prose lines ≤300
 characters (tables/fenced code excluded), and every doc reachable from `README.md`; `check_docs_links.py` validates relative
-links and heading anchors; `check_env_docs.py` keeps `.env.example` and `docs/configuration.md` env lists in sync.
+links and heading anchors; `check_env_docs.py` keeps `.env.example` and `docs/configuration.md` env lists in sync;
+`check_docs_budget.py` enforces word budgets: `docs/**/*.md` ≤33 000, `README+CONTRIBUTING+docs` ≤35 000, first-party docs ≤39 000.
+При превышении сначала делается срез; поднимать лимиты только осознанно.
 
 ## Type checking
 
@@ -116,7 +119,7 @@ src/freeproxy/
 ├── ui/, templates/ui/, static/ui/                 # /ui router, session/CSRF/CSP, Jinja2 pages, local assets
 └── api/                                           # chat, models, health, admin
 tests/                 # pytest + mock upstream transport
-scripts/               # smoke, check_upstreams, run_upstreams, check_docs_links, check_docs_structure, check_env_docs
+scripts/               # smoke, check_upstreams, run_upstreams, check_docs_links, check_docs_structure, check_env_docs, check_docs_budget
 config/                # provider registry
 examples/opencode.jsonc  # ready-to-use provider for OpenCode V2
 examples/opencode.demo.jsonc  # keyless demo config (Pollinations)
@@ -209,7 +212,7 @@ SemVer `MAJOR.MINOR.PATCH`: `MAJOR` incompatible API/behavior; `MINOR` feature/p
 5. Docs examples not pin old version (`/health`, OpenAPI, installation).
 6. `uv lock --check`, `uv run ruff check .`, `uv run ruff format --check .`,
    `uv run python scripts/check_docs_links.py`, `uv run python scripts/check_docs_structure.py`,
-   `uv run python scripts/check_env_docs.py`, `uv run pytest -q`.
+   `uv run python scripts/check_env_docs.py`, `uv run python scripts/check_docs_budget.py`, `uv run pytest -q`.
 7. Commit `release: vX.Y.Z` with `uv.lock`, tag `vX.Y.Z`, push tag.
 8. `.github/workflows/release.yml`: core/browser archives, core smoke, `SHA256SUMS`, CycloneDX SBOM, GitHub Release.
 9. Verify assets/`SHA256SUMS`; open new `[Unreleased]` for next cycle.
