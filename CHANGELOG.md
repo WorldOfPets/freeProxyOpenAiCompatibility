@@ -47,6 +47,10 @@ The release process is described in [docs/release.md](docs/release.md).
   browser_unavailable` with the `uv run playwright install chromium` hint
   instead of a raw exception, without leaking exception text or profile paths
   and without parking the request (#212).
+- `freeproxy-auth login qwen` now reports a clear occupied-profile error with
+  the holding PID and a `freeproxy-down`/`login`/`freeproxy-up` hint instead of
+  a raw `ProcessSingleton`/`SingletonLock: File exists` failure, and stale lock
+  files left by a dead process are cleaned automatically (#212).
 - `freeproxy-up` no longer reports `FreeProxyAPI ready` without an authorized
   provider: it prints `FreeProxyAPI started, but no provider is authorized
   yet`, `next: uv run freeproxy-auth login deepseek` and the `FP_API_KEYS in

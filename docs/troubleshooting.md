@@ -134,6 +134,14 @@ authorized yet`, шлюз запущен, но ни один провайдер 
 Arena и YandexGPT подключаются только явными `login arena` и `login yandex`.
 GLM после логина отвечает fail-closed (`captcha_failed`).
 
+Если `freeproxy-auth login qwen` сообщает о занятом профиле браузера (PID
+указан в ошибке; раньше это был сырой `SingletonLock: File exists`), профиль
+держит запущенный gateway или другое окно Chrome. Выполните
+`uv run freeproxy-down`, затем `uv run freeproxy-auth login qwen` и снова
+`uv run freeproxy-up`; для HITL используйте
+`uv run freeproxy-verify --provider qwen`. Устаревший lock CLI очищает сам.
+Подробнее: [auth.md](auth.md#занятый-профиль-qwen).
+
 Сначала:
 
 ```bash

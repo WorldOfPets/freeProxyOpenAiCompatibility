@@ -253,3 +253,38 @@ Upstream вернул `200`, но не JSON (или сломанный JSON). С
 - Тишина в SSE дольше 90 секунд обрывает стрим с
   `503 upstream_unavailable`; пустой/HTML-ответ `200` приходит как SSE-событие
   `error`, а не как успешный пустой ответ.
+
+## Профиль браузера уже используется (`login qwen`)
+
+Если `uv run freeproxy-auth login qwen` сообщает, что профиль браузера занят
+(раньше Playwright отдавал сырой `Failed to create a ProcessSingleton` или
+`SingletonLock: File exists`), профиль `secrets/browser/qwen` уже держит другой
+процесс — обычно запущенный gateway, который использовал Qwen-браузер, или
+открытое окно Chrome/Chromium с тем же профилем. Теперь CLI показывает
+понятную ошибку с PID процесса-держателя и подсказкой вместо сырого текста.
+
+Что делать:
+
+1. Закройте лишнее окно Chrome/Chromium или остановите gateway:
+
+   ```bash
+   uv run freeproxy-down
+   ```
+
+2. Повторите вход:
+
+   ```bash
+   uv run freeproxy-auth login qwen
+   ```
+
+3. Снова запустите gateway:
+
+   ```bash
+   uv run freeproxy-up
+   ```
+
+Для HITL-сессии отдельная остановка не нужна:
+`uv run freeproxy-verify --provider qwen` сам освобождает и возвращает профиль
+Qwen. Если процесс, державший профиль, уже завершился (остался устаревший
+lock-файл `SingletonLock`), CLI очищает его автоматически; удалять профиль или
+lock вручную не нужно.

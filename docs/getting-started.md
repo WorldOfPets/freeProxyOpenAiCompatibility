@@ -166,6 +166,7 @@ uv run freeproxy-auth status
 | `FreeProxyAPI started, but no provider is authorized yet` | Выполните `uv run freeproxy-auth login deepseek` (или `login qwen`) и снова запустите `uv run freeproxy-up`. |
 | `provider_not_configured` | Нет токена/кредов. `uv run freeproxy-auth login <провайдер>`. Ошибка non-parkable: запрос не ждёт 90 секунд, сразу уходит в fallback к следующему кандидату alias или возвращает `503` без HITL-сессии. |
 | Qwen: `503 browser_unavailable` | Браузер не запускается. Выполните `uv run playwright install chromium` (или установите Google Chrome). |
+| `login qwen`: профиль браузера уже используется (`SingletonLock: File exists`) | Профиль держит запущенный gateway или другое окно Chrome. Выполните `uv run freeproxy-down`, затем `uv run freeproxy-auth login qwen` и `uv run freeproxy-up`. Для HITL используйте `uv run freeproxy-verify --provider qwen`; устаревший lock CLI очищает сам. |
 | `Providers config not found ... Run from the project root` | Запустите команду из корня проекта (где лежат `.env` и `config/providers.json`) или задайте `FP_PROVIDERS_FILE`. |
 | `captcha_failed` / `captcha_required` от GLM | Автоматическое решение captcha не поддерживается, GLM fail-closed. Используйте DeepSeek/Qwen/другого провайдера. |
 | `401 invalid_api_key` | Ключ не совпадает с `FP_API_KEYS` в `.env`; в OpenCode проверьте `FREEPROXY_API_KEY`. Уберите кавычки/пробелы. |

@@ -21,6 +21,12 @@ from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from playwright.async_api import Error as PlaywrightError
 
 from ..cli_io import make_output_robust
+from .browser_lock import (
+    check_profile_lock,
+    current_lock_owner,
+    is_profile_lock_error,
+    profile_lock_message,
+)
 from .fslinks import ensure_private_dir
 from .paths import AuthPaths
 from .store import decode_jwt_expiry, has_arena_cookie_list
@@ -310,7 +316,8 @@ async def _wait_for_cdp(port: int, process: subprocess.Popen[bytes]) -> None:
         for _ in range(120):
             if process.poll() is not None:
                 raise AuthCaptureError(
-                    "Chrome завершился при запуске. Проверьте FP_AUTH_CHROME_PATH."
+                    "Chrome завершился при запуске. Проверьте FP_AUTH_CHROME_PATH "
+                    "и что профиль не занят другим Chrome/Chromium."
                 )
             try:
                 response = await client.get(f"http://127.0.0.1:{port}/json/version")
@@ -320,6 +327,11 @@ async def _wait_for_cdp(port: int, process: subprocess.Popen[bytes]) -> None:
                 pass
             await asyncio.sleep(0.25)
     raise AuthCaptureError("Chrome DevTools endpoint did not start")
+
+
+def _profile_lock_error(spec: ProviderSpec, profile_dir: Path) -> AuthCaptureError:
+    owner = current_lock_owner(profile_dir)
+    return AuthCaptureError(profile_lock_message(spec.name, spec.provider, owner))
 
 
 def _page_needs_navigation(page: Page, spec: ProviderSpec) -> bool:
@@ -370,6 +382,10 @@ async def capture(
 
     captured_headers: dict[str, str] = {}
     profile_dir = ensure_private_dir(paths.browser_profile(provider).resolve())
+    if not cdp_url:
+        lock_owner = check_profile_lock(profile_dir)
+        if lock_owner is not None:
+            raise AuthCaptureError(profile_lock_message(spec.name, spec.provider, lock_owner))
 
     browser: Browser | None = None
     context: BrowserContext | None = None
@@ -452,7 +468,9 @@ async def capture(
                     context = await playwright.chromium.launch_persistent_context(
                         channel=channel, **kwargs
                     )
-                except PlaywrightError:
+                except PlaywrightError as exc:
+                    if is_profile_lock_error(exc):
+                        raise _profile_lock_error(spec, profile_dir) from None
                     if not channel:
                         raise AuthCaptureError(
                             "Не удалось запустить Chromium. Выполните "
@@ -460,7 +478,12 @@ async def capture(
                             "FP_AUTH_BROWSER_CHANNEL=chrome."
                         ) from None
                     print(f"[{spec.name}] Канал {channel!r} недоступен, пробую bundled Chromium...")
-                    context = await playwright.chromium.launch_persistent_context(**kwargs)
+                    try:
+                        context = await playwright.chromium.launch_persistent_context(**kwargs)
+                    except PlaywrightError as fallback_exc:
+                        if is_profile_lock_error(fallback_exc):
+                            raise _profile_lock_error(spec, profile_dir) from None
+                        raise
                 page = await _select_page(context, spec)
 
             try:
@@ -606,4 +629,6 @@ async def capture(
                     with contextlib.suppress(PlaywrightError):
                         await context.close()
     except PlaywrightError as exc:
+        if is_profile_lock_error(exc):
+            raise _profile_lock_error(spec, profile_dir) from None
         raise AuthCaptureError(f"{spec.name}: ошибка Playwright: {exc}") from exc

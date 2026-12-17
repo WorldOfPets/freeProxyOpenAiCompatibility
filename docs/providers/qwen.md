@@ -16,6 +16,14 @@
 перед запросом; если сессия истекла — `401`, повторите
 `uv run freeproxy-auth login qwen`.
 
+Профиль `secrets/browser/qwen` общий с gateway: если gateway уже запущен и
+использовал Qwen-браузер (или открыто другое окно с профилем), повторный
+`login qwen` получит понятную ошибку о занятом профиле с PID. Остановите
+gateway (`uv run freeproxy-down`), повторите вход и запустите
+`uv run freeproxy-up`; для HITL используйте
+`uv run freeproxy-verify --provider qwen`. Устаревший lock CLI очищает сам.
+Подробнее: [auth.md](../auth.md#занятый-профиль-qwen).
+
 Если Playwright/Chromium/Chrome не запускается (не установлен браузер или
 сломан профиль), запрос получает `503 browser_unavailable` с подсказкой
 `uv run playwright install chromium` (можно также установить Google Chrome или

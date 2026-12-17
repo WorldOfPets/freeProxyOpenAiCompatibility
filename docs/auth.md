@@ -105,6 +105,26 @@ uv run freeproxy-auth login qwen --no-confirm
 Профили лежат в `secrets/browser/<provider>`. Чтобы войти в другой аккаунт,
 закройте браузер и удалите профиль провайдера.
 
+### Занятый профиль Qwen
+
+Профиль `secrets/browser/qwen` общий для gateway (native Qwen держит его, пока
+работает) и для `freeproxy-auth login qwen`. Если gateway уже запущен и
+использовал Qwen-браузер или другое окно Chrome/Chromium с этим профилем ещё
+открыто, повторный `login qwen` получит понятную ошибку о занятом профиле с
+PID процесса и подсказкой. Закройте лишнее окно браузера или остановите
+gateway, повторите вход и снова запустите шлюз:
+
+```bash
+uv run freeproxy-down
+uv run freeproxy-auth login qwen
+uv run freeproxy-up
+```
+
+Для HITL-сессии используйте `uv run freeproxy-verify --provider qwen`: он сам
+освобождает и возвращает профиль Qwen. Если процесс, державший профиль, уже
+завершился (остался устаревший lock-файл `SingletonLock`), CLI очищает его
+автоматически — удалять профиль или lock вручную не нужно.
+
 ### Уже запущенный Chrome
 
 Можно подключиться к обычному Chrome, который вы открыли сами:
