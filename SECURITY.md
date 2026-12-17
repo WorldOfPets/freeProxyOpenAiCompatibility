@@ -73,17 +73,21 @@ as a documentation nit.
   only for a direct loopback request with a loopback `Host`; requests with
   `X-Forwarded-For` are blocked, and POST additionally requires
   `X-FreeProxy-Admin: true` (CSRF protection).
-- Default installs generate an admin key: `/ui` and `/admin/*` require it. For a
-  single-user loopback-only setup, `uv run freeproxy-up --local-ui` clears
-  `FP_ADMIN_API_KEY` in `.env` (with a backup) and writes `FP_LOCAL_UI=1`. The UI
-  then opens on `127.0.0.1` without a key and `/admin/*` remains loopback-only
-  with forwarding headers rejected. Keyless mode is never the default: a
-  same-host reverse proxy is not detected and can rewrite `Host` to loopback and
-  hide the real peer, so any shared or proxied host must keep an admin key. The
-  command refuses when a key is exported in the process environment, and refuses
-  without `--force` when either `FP_HOST` (in `.env` or the process environment)
-  or the `--base-url` host is not loopback, or `FP_TRUST_PROXY_HEADERS=true`.
-  Restart the gateway to apply the change.
+- `uv run freeproxy-up` prepares a keyless loopback UI by default: it clears
+  `FP_ADMIN_API_KEY` in `.env` (with a backup for an existing file), writes
+  `FP_LOCAL_UI=1`, starts the gateway and opens `http://127.0.0.1:8080/ui` in
+  the browser (if the browser does not open, open the URL manually). The UI and
+  `/admin/*` then work only from loopback and reject forwarding headers. This is
+  intended for a single trusted loopback machine only: a same-host reverse proxy
+  is not detected and can rewrite `Host` to loopback and hide the real peer, so
+  any shared or proxied host must keep `FP_ADMIN_API_KEY` (`FP_LOCAL_UI=false`)
+  and be started directly with `uv run freeproxy` rather than `freeproxy-up`.
+  The command refuses when `FP_ADMIN_API_KEY` is set in the process environment,
+  or when `FP_LOCAL_UI` is explicitly false/0/no/off there; it also refuses
+  without `--force` when `FP_HOST` (in `.env` or the process environment) or the
+  `--base-url` host is not loopback, or `FP_TRUST_PROXY_HEADERS=true`. `--force`
+  bypasses only the non-loopback/trusted-proxy warning, never the process-
+  environment refusals. Restart the gateway to apply `.env` changes.
 - For a TLS proxy in front of `/ui`, set `FP_ADMIN_API_KEY` and, if the proxy is
   not a loopback peer, `FP_TRUST_PROXY_HEADERS=true`. Enable the flag only when
   the proxy removes client `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP`;

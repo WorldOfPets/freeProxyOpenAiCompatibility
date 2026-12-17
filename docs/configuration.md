@@ -13,8 +13,8 @@
 | `FP_VERSION` | `0.1.0` | версия сервиса в `/health`, `/admin/status` и UI |
 | `FP_API_KEYS` | пусто | клиентские ключи через запятую, минимум 16 символов |
 | `FP_ALLOW_ANONYMOUS` | `false` | разрешить без ключа при пустом `FP_API_KEYS`; только для loopback-хоста |
-| `FP_ADMIN_API_KEY` | пусто | ключ для `/ui` и `/admin/*`. Новый `.env` создаётся с готовым ключом; в существующем `.env` пустое или отсутствующее значение не заполняется (задайте ключ вручную или используйте `--force-env`), а публичная заглушка заменяется автоматически. Пустое значение закрывает UI и админку (`403`), пока не включён `FP_LOCAL_UI` |
-| `FP_LOCAL_UI` | `false` | разрешить `/ui` и `/admin/*` без admin key только с loopback; включать вручную на одной машине, reverse proxy на том же хосте не определяется |
+| `FP_ADMIN_API_KEY` | пусто | ключ для `/ui` и `/admin/*`. По умолчанию `freeproxy-up` не оставляет его в `.env`: очищает заданное значение (для существующего файла — с бэкапом) и записывает `FP_LOCAL_UI=1` для keyless loopback UI; новая установка создаётся без admin key. Публичная заглушка не принимается. Для admin-key-protected UI задайте ключ вручную и `FP_LOCAL_UI=false`, затем запускайте `uv run freeproxy` напрямую |
+| `FP_LOCAL_UI` | `false` | разрешить `/ui` и `/admin/*` без admin key только с loopback; `freeproxy-up` по умолчанию записывает `1`. Включать только на одной доверенной машине: reverse proxy на том же хосте не определяется и может подставить loopback `Host` |
 | `FP_TRUST_PROXY_HEADERS` | `false` | доверять `X-Forwarded-Proto`/`X-Forwarded-For`/`X-Real-IP` только если прямой peer входит в `FP_TRUSTED_PROXIES` (для UI/admin также нужен `FP_ADMIN_API_KEY`); включать только для доверенного прокси, очищающего клиентские заголовки. Без доверенного peer в списке флаг forwarding-доверия не даёт |
 | `FP_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | CSV IP/CIDR доверенных reverse proxy для `FP_TRUST_PROXY_HEADERS`; пустое значение — не доверять никому; невалидное значение — ошибка конфигурации на старте. Удалённый reverse proxy нужно добавить в список явно |
 | `FP_RATE_LIMIT_PROFILE` | `balanced` | `safe` / `balanced` / `max`; см. [rate-limiting.md](rate-limiting.md) |
@@ -117,18 +117,34 @@ allowlist и health-проверки описаны в [egress-proxy.md](egress-
   использовать default `8080` при невалидном значении (read-only/display/probe
   или best-effort stop), но это не делает `.env` валидным для запуска.
 
-## `FP_ADMIN_API_KEY` в новом и существующем `.env`
+## `FP_ADMIN_API_KEY` и `FP_LOCAL_UI` при `freeproxy-up`
 
 | Ситуация | Что делает `freeproxy-up` |
 |---|---|
-| `.env` отсутствует | создаёт файл и генерирует клиентский и admin ключи |
-| `.env` есть, `FP_ADMIN_API_KEY` пуст или отсутствует | admin ключ не заполняет: `/ui` и `/admin/*` отвечают `403`, пока не задан `FP_LOCAL_UI` |
-| `.env` есть, `FP_ADMIN_API_KEY` — публичная заглушка | заменяет заглушку новым ключом (с бэкапом); реальные ключи не трогает |
-| `--force-env` | пересоздаёт `.env` и генерирует оба ключа заново (с бэкапом) |
+| `.env` отсутствует | создаёт файл с клиентским ключом; `FP_ADMIN_API_KEY` пуст, `FP_LOCAL_UI=1` — keyless UI только с loopback |
+| `.env` есть, `FP_ADMIN_API_KEY` задан | очищает `FP_ADMIN_API_KEY` (с бэкапом) и записывает `FP_LOCAL_UI=1` |
+| `.env` есть, `FP_ADMIN_API_KEY` пуст или отсутствует | оставляет его пустым и записывает `FP_LOCAL_UI=1` |
+| `.env` есть, `FP_ADMIN_API_KEY` — публичная заглушка | не сохраняет заглушку: очищает admin key (с бэкапом) и записывает `FP_LOCAL_UI=1`; реальные остальные ключи не трогает |
+| нужен admin-key-protected UI на loopback | задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` в `.env` вручную и запускайте `uv run freeproxy`; `freeproxy-up` на loopback по умолчанию снова очистит ключ |
+| `--force-env` | пересоздаёт `.env` с бэкапом и новым клиентским ключом; затем действует обычный keyless-режим (`FP_ADMIN_API_KEY` пуст, `FP_LOCAL_UI=1`) |
 
-Флаг `--local-ui` — отдельный явный режим: он очищает уже заданный
-`FP_ADMIN_API_KEY` и записывает `FP_LOCAL_UI=1`, поэтому UI открывается без
-ключа только с loopback.
+После успешного запуска `freeproxy-up` автоматически открывает UI
+`http://127.0.0.1:8080/ui` в браузере; если браузер не открылся, откройте этот
+URL вручную. Keyless-режим рассчитан только на loopback одной доверенной
+машины.
+
+`freeproxy-up` откажется работать, если `FP_ADMIN_API_KEY` задан в окружении
+процесса или там явно задан ложный `FP_LOCAL_UI` (`false`/`0`/`no`/`off`).
+Без `--force` команда также откажется, если `FP_HOST` в `.env` или в окружении
+процесса либо хост из `--base-url` не loopback, либо при
+`FP_TRUST_PROXY_HEADERS=true` (в `.env` или процессе). `--force` позволяет
+продолжить на таком не-loopback/trust-proxy хосте только с предупреждением и
+не обходит отказы из-за process environment. Один и тот же хост reverse proxy
+не определяется и может подставить loopback `Host`, поэтому на общем или
+проксируемом хосте `FP_ADMIN_API_KEY` обязателен: настройте `.env` с ключом и
+`FP_LOCAL_UI=false` и запускайте `uv run freeproxy` напрямую, не используя
+keyless-режим `freeproxy-up`. Уже запущенный gateway перезапустите, чтобы он
+перечитал `.env`.
 
 ## Порядок приоритета
 

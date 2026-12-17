@@ -415,9 +415,11 @@ Audit пишется в общий structured log через logger `freeproxy.a
   раньше. Увеличьте таймаут клиента или используйте `async`.
 - **Один процесс.** Сессии и single-flight живут в памяти. Несколько
   uvicorn-воркеров увидят разные сессии и смогут открыть два профиля.
-- **Reverse proxy.** Убедитесь, что `FP_ADMIN_API_KEY` задан (без него UI и
-  `/admin/*` закрыты, а `FP_LOCAL_UI` на прокси небезопасен), а прокси не
-  режет `X-FreeProxy-Verification*`.
+- **Reverse proxy.** Убедитесь, что `FP_ADMIN_API_KEY` задан и
+  `FP_LOCAL_UI=false` (keyless-режим `FP_LOCAL_UI` на прокси небезопасен, а
+  `freeproxy-up` по умолчанию очищает admin key и включает keyless loopback UI
+  — на общем/проксируемом хосте запускайте `uv run freeproxy` напрямую), а
+  прокси не режет `X-FreeProxy-Verification*`.
 - **Перезапуск.** Незавершённые сессии теряются; клиент повторит запрос и
   получит новую сессию.
 - **GigaChat.** Ошибки `GIGA_*` не создают HITL-сессию; после исправления

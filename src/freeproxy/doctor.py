@@ -724,7 +724,9 @@ def _client_auth_findings(
                     WARN,
                     "client-auth",
                     "FP_ADMIN_API_KEY is not set; /ui and /admin/* are disabled.",
-                    "Set a separate FP_ADMIN_API_KEY (at least 16 chars), or enable "
+                    "Run `uv run freeproxy-up` (it clears FP_ADMIN_API_KEY and sets "
+                    "FP_LOCAL_UI=1 for a loopback-only UI), set a separate "
+                    "FP_ADMIN_API_KEY (at least 16 chars), or enable "
                     "FP_LOCAL_UI=true for a keyless loopback-only UI.",
                 )
             )
@@ -745,8 +747,8 @@ def _client_auth_findings(
                 ERROR,
                 "client-auth",
                 "FP_ADMIN_API_KEY is shorter than 16 characters; the gateway will refuse to start.",
-                "Set a longer key, or clear it with "
-                "`uv run freeproxy-up --local-ui` for a loopback-only UI.",
+                "Set a longer key, or run `uv run freeproxy-up` to clear it and enable "
+                "the loopback-only UI.",
             )
         )
     else:

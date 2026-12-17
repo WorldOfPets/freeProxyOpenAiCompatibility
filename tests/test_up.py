@@ -50,6 +50,8 @@ def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # Default to a non-interactive terminal for the CA prompt and OpenCode.
     monkeypatch.setattr(up, "_is_interactive", lambda: False)
     monkeypatch.setattr(up, "_can_launch_opencode", lambda: False)
+    # Never open a real browser from tests; individual tests override/capture.
+    monkeypatch.setattr(up.webbrowser, "open", lambda url: True)
 
 
 @pytest.fixture
@@ -60,12 +62,14 @@ def no_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(up.subprocess, "Popen", fail)
 
 
-def _write_env(root: Path, *, extra: str = "") -> Path:
+def _write_env(root: Path, *, extra: str = "", local_ui: bool = True) -> Path:
     path = root / ".env"
-    path.write_text(
-        f"FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n" + extra,
-        encoding="utf-8",
+    lines = (
+        f"FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n"
+        + ("FP_ADMIN_API_KEY=\nFP_LOCAL_UI=1\n" if local_ui else "")
+        + extra
     )
+    path.write_text(lines, encoding="utf-8")
     return path
 
 
@@ -271,12 +275,13 @@ def test_creates_env_with_private_mode_and_keys(
         if "=" in line
     )
     assert len(values["FP_API_KEYS"]) >= 32
-    assert len(values["FP_ADMIN_API_KEY"]) >= 32
-    assert values["FP_API_KEYS"] != values["FP_ADMIN_API_KEY"]
+    assert values["FP_ADMIN_API_KEY"] == ""
     assert values["FP_ALLOW_ANONYMOUS"] == "false"
-    assert values["FP_LOCAL_UI"] == "false"
+    assert values["FP_LOCAL_UI"] == "1"
+    assert not list(tmp_path.glob(".env.bak-*"))
     output = capsys.readouterr().out
     assert "client key stored in .env" in output
+    assert "Cleared FP_ADMIN_API_KEY and set FP_LOCAL_UI=1" in output
 
 
 def test_existing_env_is_not_rewritten(
@@ -303,7 +308,8 @@ def test_existing_anonymous_env_with_lowercase_names_stays_keyless(
     monkeypatch.chdir(tmp_path)
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "fp_host=127.0.0.1\nfp_port=18080\nfp_api_keys=\nfp_allow_anonymous=true\n",
+        "fp_host=127.0.0.1\nfp_port=18080\nfp_api_keys=\nfp_allow_anonymous=true\n"
+        "fp_admin_api_key=\nfp_local_ui=1\n",
         encoding="utf-8",
     )
     before = env_file.read_bytes()
@@ -329,7 +335,8 @@ def test_existing_env_with_lowercase_key_is_used_without_rewrite(
     monkeypatch.chdir(tmp_path)
     env_file = tmp_path / ".env"
     env_file.write_text(
-        f"fp_host=127.0.0.1\nfp_port=18081\nfp_api_keys={KEY}\nfp_allow_anonymous=false\n",
+        f"fp_host=127.0.0.1\nfp_port=18081\nfp_api_keys={KEY}\nfp_allow_anonymous=false\n"
+        "fp_admin_api_key=\nfp_local_ui=1\n",
         encoding="utf-8",
     )
     before = env_file.read_bytes()
@@ -354,7 +361,8 @@ def test_existing_anonymous_env_stays_keyless(
     monkeypatch.chdir(tmp_path)
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n",
+        "FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS=\nFP_ALLOW_ANONYMOUS=true\n"
+        "FP_ADMIN_API_KEY=\nFP_LOCAL_UI=1\n",
         encoding="utf-8",
     )
     _write_providers_config(tmp_path)
@@ -635,10 +643,10 @@ def test_force_env_backs_up_and_regenerates(
 
     assert code == 1
     backups = list(tmp_path.glob(".env.bak-*"))
-    assert len(backups) == 1
-    assert backups[0].read_text(encoding="utf-8") == before
-    assert f"FP_API_KEYS={KEY}" in backups[0].read_text(encoding="utf-8")
-    assert_private_mode(backups[0])
+    assert len(backups) == 2
+    original = next(backup for backup in backups if backup.read_bytes() == before.encode())
+    assert f"FP_API_KEYS={KEY}" in original.read_text(encoding="utf-8")
+    assert all(backup.stat().st_mode & 0o077 == 0 for backup in backups)
     assert_private_mode(env_file)
     assert f"FP_API_KEYS={KEY}" not in env_file.read_text(encoding="utf-8")
 
@@ -721,7 +729,7 @@ def test_local_ui_clears_admin_key_with_backup(
     before = env_file.read_text(encoding="utf-8")
     _serve(monkeypatch, _handler())
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 0
     content = env_file.read_text(encoding="utf-8")
@@ -749,7 +757,7 @@ def test_local_ui_with_missing_env_creates_without_admin_key(
     monkeypatch.chdir(tmp_path)
     _serve(monkeypatch, _handler(expected_key=None))
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 0
     values = dict(
@@ -771,28 +779,49 @@ def test_local_ui_dry_run_changes_nothing(
     env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
     before = env_file.read_bytes()
 
-    code = up.main(["--local-ui", "--dry-run"])
+    code = up.main(["--dry-run"])
 
     assert code == 0
     assert env_file.read_bytes() == before
     assert not list(tmp_path.glob(".env.bak-*"))
     output = capsys.readouterr().out
     assert "would clear FP_ADMIN_API_KEY" in output
+    assert (
+        "local UI     would clear FP_ADMIN_API_KEY and set FP_LOCAL_UI=1 "
+        "(loopback only; a same-host reverse proxy is not detected)" in output
+    )
 
 
-def test_existing_admin_key_is_not_removed_without_local_ui(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_spawn: None
+def test_existing_admin_key_is_cleared_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
-    before = env_file.read_bytes()
+    env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n", local_ui=False)
     _serve(monkeypatch, _handler())
 
     code = up.main(["--no-opencode"])
 
     assert code == 0
-    assert env_file.read_bytes() == before
-    assert not list(tmp_path.glob(".env.bak-*"))
+    content = env_file.read_text(encoding="utf-8")
+    assert "FP_ADMIN_API_KEY=\n" in content
+    assert "FP_LOCAL_UI=1\n" in content
+    assert ADMIN_KEY not in content
+    assert len(list(tmp_path.glob(".env.bak-*"))) == 1
+    output = capsys.readouterr().out
+    assert "Cleared FP_ADMIN_API_KEY and set FP_LOCAL_UI=1" in output
+
+
+def test_local_ui_flag_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as info:
+        up.main(["--local-ui", "--no-opencode"])
+
+    assert info.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
 
 
 def test_local_ui_refuses_a_process_environment_admin_key(
@@ -806,10 +835,12 @@ def test_local_ui_refuses_a_process_environment_admin_key(
     before = env_file.read_bytes()
     monkeypatch.setenv("FP_ADMIN_API_KEY", ADMIN_KEY)
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 1
-    assert "process environment" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "process environment" in error
+    assert "freeproxy-up only clears .env" in error
     assert env_file.read_bytes() == before
     assert not list(tmp_path.glob(".env.bak-*"))
 
@@ -827,11 +858,12 @@ def test_local_ui_refuses_a_false_process_local_ui(
     before = env_file.read_bytes()
     monkeypatch.setenv("FP_LOCAL_UI", value)
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
     assert f"FP_LOCAL_UI is set to {value!r} in the process environment" in error
+    assert "freeproxy-up only writes .env" in error
     assert "process value overrides .env" in error
     assert env_file.read_bytes() == before
     assert not list(tmp_path.glob(".env.bak-*"))
@@ -857,7 +889,7 @@ def test_local_ui_rechecks_the_values_ensure_env_planned(
 
     monkeypatch.setattr(up, "ensure_env", unsafe_plan)
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -877,7 +909,7 @@ def test_local_ui_unchanged_still_prints_the_restart_note(
     _write_env(tmp_path, extra="FP_ADMIN_API_KEY=\nFP_LOCAL_UI=1\n")
     _serve(monkeypatch, _handler(expected_key=None))
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 0
     output = capsys.readouterr().out
@@ -903,7 +935,7 @@ def test_local_ui_refuses_a_non_loopback_host(
     )
     before = env_file.read_bytes()
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -923,7 +955,7 @@ def test_local_ui_refuses_a_non_loopback_base_url(
     env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
     before = env_file.read_bytes()
 
-    code = up.main(["--local-ui", "--base-url", "http://0.0.0.0:8080", "--no-opencode"])
+    code = up.main(["--base-url", "http://0.0.0.0:8080", "--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -948,7 +980,7 @@ def test_local_ui_refuses_a_non_loopback_fp_host_with_a_loopback_base_url(
     )
     before = env_file.read_bytes()
 
-    code = up.main(["--local-ui", "--base-url", "http://127.0.0.1:8080", "--no-opencode"])
+    code = up.main(["--base-url", "http://127.0.0.1:8080", "--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -969,7 +1001,7 @@ def test_local_ui_refuses_a_process_fp_host_with_a_loopback_base_url(
     before = env_file.read_bytes()
     monkeypatch.setenv("FP_HOST", "0.0.0.0")
 
-    code = up.main(["--local-ui", "--base-url", "http://127.0.0.1:8080", "--no-opencode"])
+    code = up.main(["--base-url", "http://127.0.0.1:8080", "--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -1011,7 +1043,7 @@ def test_local_ui_checks_persisted_and_process_hosts_independently(
     if process_host is not None:
         monkeypatch.setenv("FP_HOST", process_host)
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -1035,7 +1067,7 @@ def test_local_ui_passes_when_file_and_process_hosts_are_loopback(
     monkeypatch.setenv("FP_HOST", "::1")
     _serve(monkeypatch, _handler())
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 0
     content = env_file.read_text(encoding="utf-8")
@@ -1054,7 +1086,7 @@ def test_local_ui_refuses_a_blank_process_host(
     before = env_file.read_bytes()
     monkeypatch.setenv("FP_HOST", "   ")
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -1079,7 +1111,7 @@ def test_local_ui_refuses_a_private_lan_base_url(
     env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
     before = env_file.read_bytes()
 
-    code = up.main(["--local-ui", "--base-url", "http://192.168.1.10:8080", "--no-opencode"])
+    code = up.main(["--base-url", "http://192.168.1.10:8080", "--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -1098,7 +1130,7 @@ def test_local_ui_accepts_a_loopback_base_url(
     env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
     _serve(monkeypatch, _handler())
 
-    code = up.main(["--local-ui", "--base-url", "http://127.0.0.1:8080", "--no-opencode"])
+    code = up.main(["--base-url", "http://127.0.0.1:8080", "--no-opencode"])
 
     assert code == 0
     content = env_file.read_text(encoding="utf-8")
@@ -1121,7 +1153,7 @@ def test_local_ui_never_reads_a_symlinked_env_target(
     target.write_text(target_text, encoding="utf-8")
     (tmp_path / ".env").symlink_to(target)
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -1147,7 +1179,7 @@ def test_local_ui_refuses_trusted_proxy_headers(
     )
     before = env_file.read_bytes()
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 1
     error = capsys.readouterr().err
@@ -1172,12 +1204,12 @@ def test_local_ui_force_clears_admin_key_on_a_non_loopback_host(
     )
     _serve(monkeypatch, _handler())
 
-    code = up.main(["--local-ui", "--force", "--no-opencode"])
+    code = up.main(["--force", "--no-opencode"])
 
     assert code == 0
     output = capsys.readouterr().out
     assert "WARNING:" in output
-    assert output.count("WARNING: --local-ui would clear admin auth") == 1
+    assert output.count("WARNING: freeproxy-up would clear admin auth") == 1
     content = env_file.read_text(encoding="utf-8")
     assert "FP_ADMIN_API_KEY=\n" in content
     assert "FP_LOCAL_UI=1\n" in content
@@ -1194,7 +1226,7 @@ def test_force_env_with_local_ui_ends_with_an_empty_admin_key(
     env_file = _write_env(tmp_path, extra=f"FP_ADMIN_API_KEY={ADMIN_KEY}\n")
     _serve(monkeypatch, _handler(expected_key=None))
 
-    code = up.main(["--force-env", "--local-ui", "--no-opencode"])
+    code = up.main(["--force-env", "--no-opencode"])
 
     assert code == 0
     values = dict(
@@ -1235,11 +1267,11 @@ def test_local_ui_treats_a_quoted_empty_admin_key_as_empty(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    env_file = _write_env(tmp_path, extra='FP_ADMIN_API_KEY=""\n')
+    env_file = _write_env(tmp_path, extra='FP_ADMIN_API_KEY=""\n', local_ui=False)
     before = env_file.read_bytes()
     _serve(monkeypatch, _handler())
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 0
     assert env_file.read_bytes() != before
@@ -1270,7 +1302,7 @@ def test_local_ui_backup_failure_aborts_without_clearing(
 
     monkeypatch.setattr(up, "_write_private", fail_backup)
 
-    code = up.main(["--local-ui", "--no-opencode"])
+    code = up.main(["--no-opencode"])
 
     assert code == 1
     assert env_file.read_bytes() == before
@@ -2806,8 +2838,8 @@ def test_force_env_accepts_blank_process_port(
         )
         assert values["FP_PORT"] == "8080"
         backups = list(tmp_path.glob(".env.bak-*"))
-        assert len(backups) == 1
-        assert "FP_PORT=9090" in backups[0].read_text(encoding="utf-8")
+        assert len(backups) == 2
+        assert any("FP_PORT=9090" in backup.read_text(encoding="utf-8") for backup in backups)
 
 
 @pytest.mark.parametrize(
@@ -2847,6 +2879,7 @@ def test_force_env_uses_valid_process_port_over_invalid_dotenv_port(
         f"FP_HOST=127.0.0.1\nFP_PORT=abc\nFP_API_KEYS={KEY}\n",
         encoding="utf-8",
     )
+    before = env_file.read_bytes()
     monkeypatch.setenv("FP_PORT", "9090")
     _serve(monkeypatch, _handler(expected_key=None))
 
@@ -2860,9 +2893,10 @@ def test_force_env_uses_valid_process_port_over_invalid_dotenv_port(
     )
     assert values["FP_PORT"] == "9090"
     backups = list(tmp_path.glob(".env.bak-*"))
-    assert len(backups) == 1
-    assert "FP_PORT=abc" in backups[0].read_text(encoding="utf-8")
-    assert f"FP_API_KEYS={KEY}" in backups[0].read_text(encoding="utf-8")
+    assert len(backups) == 2
+    original = next(backup for backup in backups if backup.read_bytes() == before)
+    assert "FP_PORT=abc" in original.read_text(encoding="utf-8")
+    assert f"FP_API_KEYS={KEY}" in original.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("dotenv_port", ["abc", "8080"])
@@ -3315,8 +3349,122 @@ def test_summary_printed_before_opencode_launch(
     output = capsys.readouterr().out
     assert "FreeProxyAPI ready" in output
     assert "providers 1 configured: deepseek" in output
+    assert "ui        http://127.0.0.1:8080/ui" in output
+    assert "Opening UI in browser: http://127.0.0.1:8080/ui" in output
     assert "LAUNCH-MARKER" in output
     assert output.index("FreeProxyAPI ready") < output.index("LAUNCH-MARKER")
+    assert output.index("Opening UI in browser:") < output.index("LAUNCH-MARKER")
+
+
+def test_up_opens_ui_in_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+    opened: list[str] = []
+    monkeypatch.setattr(up.webbrowser, "open", lambda url: opened.append(url) or True)
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert opened == ["http://127.0.0.1:8080/ui"]
+    output = capsys.readouterr().out
+    assert "ui        http://127.0.0.1:8080/ui" in output
+    assert "Opening UI in browser: http://127.0.0.1:8080/ui" in output
+
+
+def test_up_opens_ui_with_custom_host_and_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(
+        f"FP_HOST=localhost\nFP_PORT=19090\nFP_API_KEYS={KEY}\n"
+        "FP_ALLOW_ANONYMOUS=false\nFP_ADMIN_API_KEY=\nFP_LOCAL_UI=1\n",
+        encoding="utf-8",
+    )
+    _serve(monkeypatch, _handler())
+    opened: list[str] = []
+    monkeypatch.setattr(up.webbrowser, "open", lambda url: opened.append(url) or True)
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    assert opened == ["http://localhost:19090/ui"]
+    output = capsys.readouterr().out
+    assert "ui        http://localhost:19090/ui" in output
+    assert "Opening UI in browser: http://localhost:19090/ui" in output
+
+
+def test_up_reports_manual_ui_url_when_browser_open_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler())
+
+    def fail(url: str) -> bool:
+        raise RuntimeError("no browser")
+
+    monkeypatch.setattr(up.webbrowser, "open", fail)
+
+    code = up.main(["--no-opencode"])
+
+    assert code == 0
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "Open UI manually: http://127.0.0.1:8080/ui" in output
+    assert "Traceback" not in output
+
+
+def test_dry_run_does_not_open_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    monkeypatch.setattr(
+        up.webbrowser, "open", lambda url: pytest.fail("dry run must not open a browser")
+    )
+
+    code = up.main(["--dry-run"])
+
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "Opening UI in browser" not in output
+    assert (
+        "local UI     would clear FP_ADMIN_API_KEY and set FP_LOCAL_UI=1 "
+        "(loopback only; a same-host reverse proxy is not detected)" in output
+    )
+
+
+def test_start_error_does_not_open_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_spawn: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    _serve(monkeypatch, _handler(health=None))
+    monkeypatch.setattr(
+        up.webbrowser, "open", lambda url: pytest.fail("failed start must not open a browser")
+    )
+
+    code = up.main(["--no-start", "--no-opencode"])
+
+    assert code == 1
+    assert "not reachable" in capsys.readouterr().err
 
 
 def test_opencode_flags_are_mutually_exclusive(

@@ -30,6 +30,12 @@ The release process is described in [docs/release.md](docs/release.md).
   manual Windows/Linux steps moved to an appendix (#212).
 - CI now runs the test suite on macOS in a separate `test-macos` job; portable
   archives are still built only for Windows and Linux (#212).
+- `freeproxy-up` now prepares a keyless loopback UI by default: it clears
+  `FP_ADMIN_API_KEY` in `.env` (with a backup for an existing file), writes
+  `FP_LOCAL_UI=1` and opens `http://127.0.0.1:8080/ui` in the browser after a
+  successful start; the formerly explicit opt-in flag was removed. The
+  loopback/process-environment safety refusals still apply, and shared or
+  proxied hosts must keep an admin key (#212).
 
 ### Fixed
 

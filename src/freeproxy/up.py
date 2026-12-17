@@ -4,22 +4,23 @@
 idempotent and safe to re-run:
 
 1. create ``.env`` (0600) with generated client and admin keys when it is
-   missing, exactly like the original one-shot flow; ``--local-ui`` is the
-   explicit opt-in that clears the admin key and sets ``FP_LOCAL_UI=1``;
+   missing, then clear the admin key (with a backup for existing files) and
+   set ``FP_LOCAL_UI=1`` for the loopback-only UI;
 2. run the read-only doctor and stop on blocking ERROR findings;
 3. install the GigaChat CA bundle when credentials are set but the bundle is
    missing or unloadable (never silently: ``--yes`` is required when the
    terminal is non-interactive);
 4. reuse a healthy gateway or start one in the background with a log and PID
    file, then verify ``/v1/models`` with the first client key;
-5. with ``--opencode``, launch OpenCode through :mod:`freeproxy.opencode` when
+5. print the summary and open ``{origin}/ui`` in the browser;
+6. with ``--opencode``, launch OpenCode through :mod:`freeproxy.opencode` when
    both stdin and stdout are terminals (otherwise print the summary and skip);
    OpenCode is not launched by default, and ``--no-opencode`` is kept as an
    explicit compatibility alias for the skip.
 
 The command never prints key values. Keys live only in ``.env`` (mode 0600)
 and the child environment. ``--dry-run`` changes nothing: no file writes, no
-CA download, no processes, no OpenCode launch.
+CA download, no processes, no browser, no OpenCode launch.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import webbrowser
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -385,7 +387,7 @@ def _host_reason(host: str, *, source: str) -> str | None:
 def _local_ui_precheck(cwd: Path, *, force: bool, base_url: str | None = None) -> None:
     """Refuse to clear admin auth where it is still the network boundary.
 
-    ``--local-ui`` is only safe when both the persisted ``.env`` host and the
+    The loopback UI is only safe when both the persisted ``.env`` host and the
     process-environment ``FP_HOST`` are loopback, every ``--base-url`` host is
     loopback and proxy headers are not trusted. The two host sources are checked
     independently because a blank process value overrides ``.env`` and pydantic
@@ -399,7 +401,7 @@ def _local_ui_precheck(cwd: Path, *, force: bool, base_url: str | None = None) -
     process_admin = (env_value(process_env, "FP_ADMIN_API_KEY") or "").strip()
     if process_admin:
         raise UpError(
-            "FP_ADMIN_API_KEY is set in the process environment; --local-ui only "
+            "FP_ADMIN_API_KEY is set in the process environment; freeproxy-up only "
             "clears .env, so the gateway would still ask for the key.",
             "Unset FP_ADMIN_API_KEY in the shell (or set it to an empty value), "
             "then re-run. A non-empty process value overrides .env.",
@@ -408,7 +410,7 @@ def _local_ui_precheck(cwd: Path, *, force: bool, base_url: str | None = None) -
     if process_local_ui is not None and not env_flag(process_env, "FP_LOCAL_UI"):
         raise UpError(
             f"FP_LOCAL_UI is set to {process_local_ui!r} in the process environment; "
-            "--local-ui only writes .env, so the gateway would stay closed.",
+            "freeproxy-up only writes .env, so the gateway would stay closed.",
             "Unset FP_LOCAL_UI in the shell (or set it to a truthy value), then "
             "re-run. A process value overrides .env.",
         )
@@ -440,12 +442,12 @@ def _local_ui_precheck(cwd: Path, *, force: bool, base_url: str | None = None) -
 
 
 def _warn_or_raise_local_ui(reasons: list[str], *, force: bool) -> None:
-    """Refuse (or warn under ``--force``) for unsafe ``--local-ui`` values."""
+    """Refuse (or warn under ``--force``) for unsafe loopback-UI values."""
     if not reasons:
         return
     reason = "; ".join(reasons)
     message = (
-        "--local-ui would clear admin auth while the gateway can serve beyond "
+        "freeproxy-up would clear admin auth while the gateway can serve beyond "
         f"localhost ({reason})."
     )
     hint = (
@@ -479,8 +481,8 @@ def _clear_admin_key(
 ) -> Literal["cleared", "would-clear", "absent", "unchanged"]:
     """Clear ``FP_ADMIN_API_KEY`` and set ``FP_LOCAL_UI=1`` in ``.env``.
 
-    Used only by ``--local-ui``: an explicit opt-in to open the loopback-only
-    UI without an admin key. Everything else in the file is preserved. The
+    Called by every non-dry-run ``freeproxy-up`` to open the loopback-only UI
+    without an admin key. Everything else in the file is preserved. The
     symlink is re-checked here because ``ensure_env`` ran first and a link could
     have appeared since. Returns ``cleared``, ``would-clear``, ``absent`` (no
     file) or ``unchanged`` (already keyless and local).
@@ -1512,11 +1514,10 @@ def _render_plan(
     ]
     if args.force_env:
         lines.append("  auth         would regenerate keys and set FP_ALLOW_ANONYMOUS=false")
-    if args.local_ui:
-        lines.append(
-            "  local UI     would clear FP_ADMIN_API_KEY and set FP_LOCAL_UI=1 "
-            "(loopback only; a same-host reverse proxy is not detected)"
-        )
+    lines.append(
+        "  local UI     would clear FP_ADMIN_API_KEY and set FP_LOCAL_UI=1 "
+        "(loopback only; a same-host reverse proxy is not detected)"
+    )
     if ca_pending:
         lines.append("  CA           would install the GigaChat CA bundle")
     else:
@@ -1540,6 +1541,19 @@ def _render_plan(
     return "\n".join(lines)
 
 
+def _open_ui(origin: str) -> None:
+    """Open ``{origin}/ui`` in a browser; failures never abort freeproxy-up."""
+    url = f"{origin}/ui"
+    try:
+        opened = webbrowser.open(url)
+    except Exception:  # noqa: BLE001 - browser launch is best-effort
+        opened = False
+    if opened is False:
+        print(f"Open UI manually: {url}")
+    else:
+        print(f"Opening UI in browser: {url}")
+
+
 def _run(args: argparse.Namespace) -> UpResult:
     cwd = paths.working_dir()
     process_env = dict(os.environ)
@@ -1554,8 +1568,7 @@ def _run(args: argparse.Namespace) -> UpResult:
             "Unset or fix FP_PORT in the process environment, pass "
             "`--port <port>`, or check `--base-url`; .env was not modified.",
         ) from None
-    if args.local_ui:
-        _local_ui_precheck(cwd, force=args.force, base_url=args.base_url)
+    _local_ui_precheck(cwd, force=args.force, base_url=args.base_url)
     env_plan = ensure_env(
         cwd,
         port=port_override,
@@ -1563,33 +1576,30 @@ def _run(args: argparse.Namespace) -> UpResult:
         dry_run=args.dry_run,
     )
     _print_env(env_plan)
-    if args.local_ui:
-        # ``ensure_env`` may have read a different .env than the precheck (or
-        # normalised FP_HOST). Re-check the values it is about to persist before
-        # removing the admin key. Under ``--force`` the precheck already printed
-        # the warning, so stay silent here to avoid printing it twice.
-        recheck_reasons = _planned_local_ui_reasons(env_plan.values)
-        if recheck_reasons and not args.force:
-            _warn_or_raise_local_ui(recheck_reasons, force=False)
-        # A freshly created .env holds a just-generated admin key the user never
-        # saw, so only an existing file needs a backup.
-        local_ui_action = _clear_admin_key(
-            env_plan.path,
-            dry_run=args.dry_run,
-            backup=env_plan.action != "create",
+    # ``ensure_env`` may have read a different .env than the precheck (or
+    # normalised FP_HOST). Re-check the values it is about to persist before
+    # removing the admin key. Under ``--force`` the precheck already printed
+    # the warning, so stay silent here to avoid printing it twice.
+    recheck_reasons = _planned_local_ui_reasons(env_plan.values)
+    if recheck_reasons and not args.force:
+        _warn_or_raise_local_ui(recheck_reasons, force=False)
+    # A freshly created .env holds a just-generated admin key the user never
+    # saw, so only an existing file needs a backup.
+    local_ui_action = _clear_admin_key(
+        env_plan.path,
+        dry_run=args.dry_run,
+        backup=env_plan.action != "create",
+    )
+    if local_ui_action == "unchanged":
+        print(f"Local UI: already keyless in {env_plan.path} (FP_LOCAL_UI=1).")
+    if local_ui_action == "would-clear":
+        print(f"Local UI: would clear FP_ADMIN_API_KEY and set FP_LOCAL_UI=1 in {env_plan.path}.")
+    if local_ui_action in {"cleared", "would-clear", "unchanged"}:
+        print(
+            "Local UI: loopback only; a same-host reverse proxy is NOT detected, "
+            "and /admin/* stays key-protected whenever FP_ADMIN_API_KEY is set. "
+            "Restart a running gateway to apply .env changes."
         )
-        if local_ui_action == "unchanged":
-            print(f"Local UI: already keyless in {env_plan.path} (FP_LOCAL_UI=1).")
-        if local_ui_action == "would-clear":
-            print(
-                f"Local UI: would clear FP_ADMIN_API_KEY and set FP_LOCAL_UI=1 in {env_plan.path}."
-            )
-        if local_ui_action in {"cleared", "would-clear", "unchanged"}:
-            print(
-                "Local UI: loopback only; a same-host reverse proxy is NOT detected, "
-                "and /admin/* stays key-protected whenever FP_ADMIN_API_KEY is set. "
-                "Restart a running gateway to apply .env changes."
-            )
 
     env_file = _read_dotenv(cwd / ".env")
     raw = {**env_file, **process_env}
@@ -1808,6 +1818,7 @@ def _run(args: argparse.Namespace) -> UpResult:
         print("FreeProxyAPI ready")
         print(f"  gateway   {origin}")
         print(f"  log       {gateway_log or 'not started by freeproxy-up'}")
+        print(f"  ui        {origin}/ui")
         if not key:
             print("  auth      anonymous (FP_ALLOW_ANONYMOUS=true)")
         print(f"  providers {len(ready_providers)} configured: {', '.join(ready_providers)}")
@@ -1819,6 +1830,7 @@ def _run(args: argparse.Namespace) -> UpResult:
             print("FreeProxyAPI started, but no provider is authorized yet")
         print(f"  gateway   {origin}")
         print(f"  log       {gateway_log or 'not started by freeproxy-up'}")
+        print(f"  ui        {origin}/ui")
         if not key:
             print("  auth      anonymous (FP_ALLOW_ANONYMOUS=true)")
         if ready_providers is None:
@@ -1830,6 +1842,8 @@ def _run(args: argparse.Namespace) -> UpResult:
         if key:
             print("  client key: FP_API_KEYS in .env (value not printed)")
         print(f"  opencode  {opencode_state}")
+
+    _open_ui(origin)
 
     # 7. OpenCode launch ----------------------------------------------------
     if opencode_state == "launched":
@@ -1866,7 +1880,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help=(
-            "continue past doctor ERROR findings; also allow --local-ui on a "
+            "continue past doctor ERROR findings; also allow clearing admin auth on a "
             "non-loopback host or with FP_TRUST_PROXY_HEADERS=true (a "
             "process-environment FP_ADMIN_API_KEY is still refused)"
         ),
@@ -1875,16 +1889,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-env",
         action="store_true",
         help="back up and regenerate an existing .env (new keys)",
-    )
-    parser.add_argument(
-        "--local-ui",
-        action="store_true",
-        help=(
-            "clear FP_ADMIN_API_KEY in .env (with a backup) and set FP_LOCAL_UI=1 "
-            "so the loopback UI opens without a key; refuses a process-environment "
-            "FP_ADMIN_API_KEY and, without --force, a non-loopback host or trusted "
-            "proxy headers"
-        ),
     )
     opencode_group = parser.add_mutually_exclusive_group()
     opencode_group.add_argument(

@@ -77,13 +77,24 @@ captcha/WAF не обходится автоматически. Для Qwen ис
 uv run freeproxy-up
 ```
 
-Команда сама создаёт `.env` и генерирует клиентский и admin ключи (значения
-не печатает), проверяет окружение и браузер, затем запускает gateway. Для
-локального UI без admin-ключа:
+Команда сама создаёт/обновляет `.env` и генерирует клиентский ключ (значения
+не печатает), проверяет окружение и браузер, затем запускает gateway. По
+умолчанию она готовит keyless loopback UI: очищает `FP_ADMIN_API_KEY` в `.env`
+(для существующего файла — с бэкапом), записывает `FP_LOCAL_UI=1` и после
+успешного запуска автоматически открывает UI `http://127.0.0.1:8080/ui` в
+браузере; если браузер не открылся, откройте URL вручную. Keyless-режим
+рассчитан только на loopback одной доверенной машины.
 
-```bash
-uv run freeproxy-up --local-ui
-```
+`freeproxy-up` откажется работать, если `FP_ADMIN_API_KEY` задан в окружении
+процесса или там явно задан ложный `FP_LOCAL_UI` (`false`/`0`/`no`/`off`).
+Без `--force` команда также откажется, если `FP_HOST` (в `.env` или в
+процессе) либо хост из `--base-url` не loopback, либо при
+`FP_TRUST_PROXY_HEADERS=true`; `--force` обходит только эту unsafe-проверку с
+предупреждением. На общем или проксируемом хосте keyless-режим небезопасен:
+один и тот же хост reverse proxy не определяется и может подставить loopback
+`Host`. Для admin-key-protected UI задайте `FP_ADMIN_API_KEY` и
+`FP_LOCAL_UI=false` вручную и запускайте `uv run freeproxy` напрямую (не
+`freeproxy-up`, который на loopback по умолчанию снова очистит ключ).
 
 Если ни один провайдер ещё не авторизован, сводка не пишет `ready`, а честно
 сообщает:
@@ -104,9 +115,10 @@ FreeProxyAPI started, but no provider is authorized yet
 uv run freeproxy-check --no-chat
 ```
 
-Сквозной запрос в чат: `uv run freeproxy-check` (без `--no-chat`). В браузере
-откройте UI: `http://127.0.0.1:8080/ui` → **Playground**. По умолчанию UI
-попросит admin-ключ из `.env`; после `freeproxy-up --local-ui` ключ не нужен.
+Сквозной запрос в чат: `uv run freeproxy-check` (без `--no-chat`). После
+`freeproxy-up` UI уже открывается в браузере по умолчанию: `http://127.0.0.1:8080/ui`
+→ **Playground**; если браузер не открылся, откройте URL вручную. При ручном
+запуске `uv run freeproxy` с admin-ключом UI попросит этот ключ.
 Остановить шлюз: `uv run freeproxy-down`.
 
 ### 6. Подключите агента
@@ -157,6 +169,7 @@ uv run freeproxy-auth status
 | `Providers config not found ... Run from the project root` | Запустите команду из корня проекта (где лежат `.env` и `config/providers.json`) или задайте `FP_PROVIDERS_FILE`. |
 | `captcha_failed` / `captcha_required` от GLM | Автоматическое решение captcha не поддерживается, GLM fail-closed. Используйте DeepSeek/Qwen/другого провайдера. |
 | `401 invalid_api_key` | Ключ не совпадает с `FP_API_KEYS` в `.env`; в OpenCode проверьте `FREEPROXY_API_KEY`. Уберите кавычки/пробелы. |
+| UI не открылся или отвечает `403` | Откройте `http://127.0.0.1:8080/ui` вручную. Keyless-режим работает только с loopback и включается `freeproxy-up`; для ручного `uv run freeproxy` задайте `FP_ADMIN_API_KEY` или `FP_LOCAL_UI=1`. |
 | `/readyz` вернул `503` | Ни один провайдер не здоров. Достаточно одного живого: проверьте `status`, `doctor` и логи. |
 | Порт 8080 занят | См. [troubleshooting.md](troubleshooting.md). |
 
@@ -302,7 +315,8 @@ notepad .env
 Скопируйте ключ в `FP_API_KEYS=`. Проверьте, что `FP_ALLOW_ANONYMOUS=false`
 уже есть. Без кавычек и пробелов; сохраните `Ctrl+S`. Это клиентский ключ, не
 токен провайдера. В шаблоне `FP_API_KEYS` намеренно пуст: `freeproxy-up` и
-`freeproxy-init` сгенерируют его и admin-ключ сами.
+`freeproxy-init` сгенерируют его сами; `freeproxy-up` по умолчанию оставит
+admin-ключ пустым (`FP_LOCAL_UI=1`) для loopback UI.
 
 ```powershell
 uv run freeproxy
@@ -463,15 +477,22 @@ captcha/WAF или истёкшую авторизацию (`FP_VERIFICATION_HOL
 
 ### UI и Playground
 
-Откройте `http://127.0.0.1:8080/ui` → **Playground**. По умолчанию установка
-создаёт admin key, и UI попросит его. Режим без ключа включается только явно:
-`uv run freeproxy-up --local-ui` очищает ключ в `.env` с бэкапом и записывает
-`FP_LOCAL_UI=1`. Команда откажется работать, если ключ задан в окружении
-процесса, и без `--force` не станет очищать ключ, если `FP_HOST` в `.env` или
-в окружении процесса либо хост из `--base-url` не loopback, либо при
-`FP_TRUST_PROXY_HEADERS=true`. Один и тот же хост reverse proxy не
-определяется, поэтому на общем хосте оставьте ключ; запущенный gateway надо
-перезапустить.
+По умолчанию `uv run freeproxy-up` готовит keyless loopback UI: очищает
+`FP_ADMIN_API_KEY` в `.env` (для существующего файла — с бэкапом), записывает
+`FP_LOCAL_UI=1` и после успешного запуска автоматически открывает UI
+`http://127.0.0.1:8080/ui` в браузере; если браузер не открылся, откройте URL
+вручную → **Playground**.
+
+При ручном запуске `uv run freeproxy` с заданным `FP_ADMIN_API_KEY` UI попросит
+этот ключ. Если нужен admin-key-protected UI на loopback, задайте
+`FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` и запускайте `uv run freeproxy`
+напрямую. `freeproxy-up` отказывается работать, если `FP_ADMIN_API_KEY` задан в
+окружении процесса или там явно задан ложный `FP_LOCAL_UI`; без `--force` —
+если `FP_HOST` в `.env` или в окружении процесса либо хост из `--base-url` не
+loopback, либо при `FP_TRUST_PROXY_HEADERS=true` (`--force` обходит только эту
+unsafe-проверку с предупреждением). Один и тот же хост reverse proxy не
+определяется, поэтому на общем или проксируемом хосте admin key обязателен;
+запущенный gateway надо перезапустить после изменения `.env`.
 
 ![Тестовый чат в локальном Playground: запрос ушёл через шлюз, в ответе виден провайдер и usage](images/getting-started/test-chat.png)
 
@@ -571,6 +592,7 @@ GLM без `captcha_verify_param`:
 ### Куда дальше
 
 - [troubleshooting.md](troubleshooting.md) — ошибки, порт, лимиты, Windows/Linux/macOS.
+- [ui.md](ui.md) — локальный UI, keyless loopback-режим и admin key.
 - [troubleshooting/diagnostics.md](troubleshooting/diagnostics.md) — `doctor`,
   `status`, `check`, `down`, реальный пробный запуск браузера.
 - [providers.md](providers.md) — провайдеры, модели, ограничения.

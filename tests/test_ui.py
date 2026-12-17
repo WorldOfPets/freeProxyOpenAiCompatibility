@@ -144,11 +144,13 @@ async def test_login_page_hints_how_to_open_localhost_without_admin_key() -> Non
         assert 'action="/ui/login"' in page.text
         assert "Ключ администратора" in page.text
         assert "FP_ADMIN_API_KEY" in page.text
-        assert "uv run freeproxy-up --local-ui" in page.text
+        assert "uv run freeproxy-up" in page.text
+        assert "--local-ui" not in page.text
         assert "127.0.0.1" in page.text
         assert "окружении процесса" in page.text
         assert "reverse proxy" in page.text
         assert "перезапустите gateway" in page.text
+        assert "с бэкапом" in page.text
         # A hint only: no loopback bypass button, form or query flag.
         assert "local=1" not in page.text
         assert 'name="local"' not in page.text
@@ -163,7 +165,8 @@ async def test_loopback_ui_has_no_login_hint_or_bypass() -> None:
         page = await client.get("/ui")
 
         assert page.status_code == 200
-        assert "uv run freeproxy-up --local-ui" not in page.text
+        assert "uv run freeproxy-up" not in page.text
+        assert "--local-ui" not in page.text
         assert "local=1" not in page.text
         assert 'name="local"' not in page.text
 

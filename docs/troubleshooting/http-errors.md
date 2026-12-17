@@ -49,21 +49,29 @@ uv run freeproxy
 uv run freeproxy-up --force-env
 ```
 
-Команда сохранит backup старого `.env` и сгенерирует новые клиентский и admin
-ключи. Публичная заглушка тоже заменяется новым ключом. Уже заданный admin key
-очищается отдельным флагом `--local-ui` (тоже с backup). Если
+Команда сохранит backup старого `.env` и сгенерирует новый клиентский ключ.
+Публичная заглушка тоже заменяется новым значением. `FP_ADMIN_API_KEY` по
+умолчанию очищается (с backup), а `FP_LOCAL_UI=1` записывается для keyless
+loopback UI; после запуска UI открывается в браузере автоматически (если не
+открылся — откройте `http://127.0.0.1:8080/ui` вручную). Если
 placeholder экспортирован в process environment (`export FP_API_KEYS=...`),
 сначала удалите или замените переменную: `--force-env` правит только `.env`.
 `--force-env` также выставляет `FP_ALLOW_ANONYMOUS=false`; для анонимного
 loopback-режима исправьте `.env` вручную. Для анонимного loopback-режима
 оставьте `FP_API_KEYS` пустым и задайте `FP_ALLOW_ANONYMOUS=true`; заглушка
-вместо пустого значения не подходит.
+вместо пустого значения не подходит. Если нужен admin-key-protected UI,
+задайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` вручную и запускайте
+`uv run freeproxy` напрямую: `freeproxy-up` на loopback по умолчанию снова
+очистит admin key.
 
 ### `403 admin_forbidden`
 
 `FP_ADMIN_API_KEY` задан, а `X-Admin-Key` неверный. Либо ключ не задан: тогда
 `/admin/*` закрыт полностью, пока не включён `FP_LOCAL_UI=1`, а с ним запрос
-разрешён только с loopback. Для локальной проверки используйте
+разрешён только с loopback. `freeproxy-up` по умолчанию сам оставляет `.env`
+без admin key и записывает `FP_LOCAL_UI=1`; для admin-key UI задайте
+`FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false` вручную и запускайте `uv run freeproxy`
+напрямую. Для локальной проверки используйте
 `http://127.0.0.1:8080`, а не имя машины/внешний IP.
 
 ## 404

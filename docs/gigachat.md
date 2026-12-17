@@ -185,11 +185,16 @@ bundle всё равно был бы проигнорирован. Снимит�
 uv run freeproxy-up
 ```
 
+По умолчанию команда готовит keyless loopback UI: очищает `FP_ADMIN_API_KEY`
+в `.env` (для существующего файла — с бэкапом), записывает `FP_LOCAL_UI=1` и
+после успешного запуска автоматически открывает UI `http://127.0.0.1:8080/ui`
+в браузере; если браузер не открылся, откройте URL вручную. Для
+admin-key-protected UI задайте ключ и `FP_LOCAL_UI=false` и запускайте
+`uv run freeproxy` напрямую; на общем/проксируемом хосте admin key обязателен.
 Полезные режимы: `--dry-run` (только план), `--no-start` (настроить, но не
 запускать шлюз), `--yes` (без вопросов), `--force-env` (пересоздать `.env` с
-бэкапом), `--local-ui` (очистить admin key в `.env` с бэкапом, записать
-`FP_LOCAL_UI=1` для localhost-UI; без `--force` откажется на не-loopback
-хосте), `--opencode` (запустить
+бэкапом), `--force` (продолжить при ERROR doctor и разрешить keyless-режим на
+не-loopback/trust-proxy хосте с предупреждением), `--opencode` (запустить
 OpenCode). OpenCode по умолчанию **не**
 запускается, а в не-TTY терминале не стартует даже с `--opencode`. Остановка —
 `uv run freeproxy-down`, логи — `uv run freeproxy-logs`.

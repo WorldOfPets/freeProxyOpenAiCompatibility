@@ -49,13 +49,16 @@ X-API-Key: <key>
 Админка (`/admin/*`) дополнительно требует `X-Admin-Key` (или Bearer) при
 заданном `FP_ADMIN_API_KEY`. Без admin-ключа она отвечает `403`, пока не
 включён `FP_LOCAL_UI=1`; в этом режиме она доступна только с loopback.
-Запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
+`uv run freeproxy-up` по умолчанию очищает `FP_ADMIN_API_KEY` и записывает
+`FP_LOCAL_UI=1` для keyless loopback UI и открывает UI в браузере; для
+admin-key-protected UI задайте ключ и `FP_LOCAL_UI=false` и запускайте
+`uv run freeproxy` напрямую. Запросы с `Forwarded`/`X-Forwarded-For` блокируются, даже если reverse proxy
 сам пришёл с loopback. В keyless loopback-режиме safe-запросы
 (`GET`/`HEAD`/`OPTIONS`) с чужим `Origin` или `Origin: null` получают `403`;
 `Origin` должен совпадать с `scheme://Host[:port]` запроса (схема берётся из
 самого запроса, `X-Forwarded-Proto` игнорируется). Один и тот же хост reverse
 proxy не определяется, поэтому за любым прокси или на общем хосте всегда
-задавайте `FP_ADMIN_API_KEY`. CORS (`FP_CORS_ORIGINS`) действует только на
+задавайте `FP_ADMIN_API_KEY` и `FP_LOCAL_UI=false`. CORS (`FP_CORS_ORIGINS`) действует только на
 клиентский API: `/admin`, `/admin/*`, `/ui` и `/ui/*` CORS-заголовки не
 получают, включая preflight `OPTIONS` и ранние `413`/`408`.
 
