@@ -16,16 +16,132 @@ records the expected PID.
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
-from collections.abc import Mapping
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import paths
+from .auth.fslinks import chmod_no_follow, is_link_like
 
 STATE_DIR_NAME = paths.POSIX_APP_NAME
 PID_FILENAME = "gateway.pid"
 LOG_FILENAME = "gateway.log"
+DEFAULT_GATEWAY_LOCK_TIMEOUT = 120.0
+GATEWAY_LOCK_POLL_SECONDS = 0.05
+
+
+class GatewayLockError(RuntimeError):
+    """The shared gateway lifecycle lock could not be used."""
+
+
+class GatewayLockTimeoutError(GatewayLockError):
+    """Another process held the gateway lifecycle lock past the deadline."""
+
+    def __init__(self, path: Path, timeout_seconds: float) -> None:
+        super().__init__(
+            f"timed out after {timeout_seconds:g}s waiting for the gateway lock {path}"
+        )
+        self.path = path
+        self.timeout_seconds = timeout_seconds
+
+
+@contextmanager
+def gateway_lock(
+    *,
+    timeout_seconds: float = DEFAULT_GATEWAY_LOCK_TIMEOUT,
+    poll_seconds: float = GATEWAY_LOCK_POLL_SECONDS,
+    directory: Path | None = None,
+    create_directory: bool = True,
+) -> Iterator[None]:
+    """Cross-process ``gateway.lock`` with a bounded wait.
+
+    POSIX uses non-blocking ``flock`` retries, Windows uses ``LK_NBLCK``
+    retries, so a busy lock waits until *timeout_seconds* instead of hitting
+    ``LK_LOCK``'s fixed ~9 s failure. ``create_directory=False`` skips the lock
+    when the state directory does not exist yet.
+    """
+    base = directory if directory is not None else state_dir()
+    if not base.exists():
+        if not create_directory:
+            yield
+            return
+        base.mkdir(parents=True, exist_ok=True)
+    if is_link_like(base):
+        raise GatewayLockError(f"refusing to lock the state directory {base}: link or junction")
+    lock_path = base / "gateway.lock"
+    if is_link_like(lock_path):
+        raise GatewayLockError(f"refusing to lock {lock_path}: link or junction")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(lock_path, flags, 0o600)
+    try:
+        handle = os.fdopen(descriptor, "a+b")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    chmod_no_follow(lock_path, 0o600)
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    acquired = False
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            flock = getattr(fcntl, "flock")  # noqa: B009
+            lock_ex = getattr(fcntl, "LOCK_EX")  # noqa: B009
+            lock_nb = getattr(fcntl, "LOCK_NB")  # noqa: B009
+            while True:
+                try:
+                    flock(handle.fileno(), lock_ex | lock_nb)
+                    acquired = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise GatewayLockTimeoutError(lock_path, timeout_seconds) from None
+                    time.sleep(poll_seconds)
+        else:  # pragma: no cover - exercised on Windows
+            import msvcrt
+
+            locking = getattr(msvcrt, "locking")  # noqa: B009
+            non_blocking = getattr(msvcrt, "LK_NBLCK")  # noqa: B009
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            while True:
+                try:
+                    handle.seek(0)
+                    locking(handle.fileno(), non_blocking, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise GatewayLockTimeoutError(lock_path, timeout_seconds) from None
+                    time.sleep(poll_seconds)
+        yield
+    finally:
+        with suppress(OSError):
+            if acquired:
+                if os.name == "posix":
+                    import fcntl
+
+                    flock = getattr(fcntl, "flock")  # noqa: B009
+                    lock_un = getattr(fcntl, "LOCK_UN")  # noqa: B009
+                    flock(handle.fileno(), lock_un)
+                else:  # pragma: no cover - exercised on Windows
+                    import msvcrt
+
+                    locking = getattr(msvcrt, "locking")  # noqa: B009
+                    unlock = getattr(msvcrt, "LK_UNLCK")  # noqa: B009
+                    handle.seek(0)
+                    locking(handle.fileno(), unlock, 1)
+        with suppress(OSError):
+            handle.close()
+
 
 _STILL_ACTIVE = 259
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000

@@ -6,6 +6,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +17,7 @@ import httpx
 import pytest
 from dotenv import dotenv_values
 
-from freeproxy import down, opencode, up
+from freeproxy import down, opencode, state, up
 from freeproxy.auth.capture import AuthCaptureError
 from freeproxy.check import CheckReport, CheckResult
 from freeproxy.contract import cli as contract_cli
@@ -878,19 +880,19 @@ def test_lifecycle_lock_uses_gateway_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    seen: list[Path] = []
+    seen: list[tuple[float, Path]] = []
 
     @contextmanager
-    def fake_lock(path: Path):
-        seen.append(path)
+    def fake_lock(*, timeout_seconds: float, directory: Path):
+        seen.append((timeout_seconds, directory))
         yield
 
-    monkeypatch.setattr(lifecycle, "cross_process_lock", fake_lock)
+    monkeypatch.setattr(state, "gateway_lock", fake_lock)
 
     code, _payload, _out, _ = _run_ctl(capsys, "stop")
 
     assert code == 0
-    assert seen == [tmp_path / "state" / "gateway"]
+    assert seen == [(state.DEFAULT_GATEWAY_LOCK_TIMEOUT, tmp_path / "state")]
 
 
 def test_lifecycle_lock_oserror_is_state_error(
@@ -898,15 +900,92 @@ def test_lifecycle_lock_oserror_is_state_error(
 ) -> None:
     monkeypatch.chdir(tmp_path)
 
-    def deny(path: Path) -> None:
+    def deny(**kwargs: object) -> None:
         raise OSError(13, "Permission denied")
 
-    monkeypatch.setattr(lifecycle, "cross_process_lock", deny)
+    monkeypatch.setattr(state, "gateway_lock", deny)
 
     code, payload, _out, _ = _run_ctl(capsys, "stop")
 
     assert code == 1
     assert payload["error"]["code"] == "state_error"
+
+
+def test_lifecycle_lock_timeout_is_state_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def timeout(**kwargs: object) -> None:
+        raise state.GatewayLockTimeoutError(tmp_path / "state" / "gateway.lock", 0.2)
+
+    monkeypatch.setattr(state, "gateway_lock", timeout)
+
+    code, payload, _out, _ = _run_ctl(capsys, "stop", "--lock-timeout", "0.2")
+
+    assert code == 1
+    assert payload["error"]["code"] == "state_busy"
+    assert "--lock-timeout" in payload["error"]["hint"]
+
+
+def test_gateway_lock_waits_and_times_out(tmp_path: Path) -> None:
+    lock_dir = tmp_path / "state"
+    lock_dir.mkdir()
+    locked = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with state.gateway_lock(timeout_seconds=2.0, poll_seconds=0.02, directory=lock_dir):
+            locked.set()
+            release.wait(timeout=2.0)
+
+    thread = threading.Thread(target=holder, daemon=True)
+    thread.start()
+    assert locked.wait(timeout=1.0)
+    try:
+        with (
+            pytest.raises(state.GatewayLockTimeoutError),
+            state.gateway_lock(timeout_seconds=0.15, poll_seconds=0.02, directory=lock_dir),
+        ):
+            pass
+        timer = threading.Timer(0.2, release.set)
+        timer.start()
+        try:
+            with state.gateway_lock(timeout_seconds=2.0, poll_seconds=0.02, directory=lock_dir):
+                acquired = True
+        finally:
+            timer.cancel()
+        assert acquired is True
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+    assert not thread.is_alive()
+
+
+def test_contract_lock_busy_returns_state_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    lock_dir = tmp_path / "state"
+    lock_dir.mkdir()
+    locked = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with state.gateway_lock(timeout_seconds=2.0, poll_seconds=0.02, directory=lock_dir):
+            locked.set()
+            release.wait(timeout=2.0)
+
+    thread = threading.Thread(target=holder, daemon=True)
+    thread.start()
+    assert locked.wait(timeout=1.0)
+    try:
+        code, payload, _out, _ = _run_ctl(capsys, "stop", "--lock-timeout", "0.1")
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+    assert code == 1
+    assert payload["error"]["code"] == "state_busy"
 
 
 def test_stop_refused_pid_is_typed_error(
@@ -1054,6 +1133,28 @@ def test_opencode_configure_refuses_link_like_target(
     assert not (tmp_path / "opencode.jsonc").exists()
 
 
+def test_opencode_configure_partial_failure_reports_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    example = tmp_path / "example-opencode.jsonc"
+    example.write_text('{"provider": {}}\n', encoding="utf-8")
+    monkeypatch.setattr(opencode, "_example_path", lambda: example)
+    monkeypatch.setattr(
+        opencode,
+        "ensure_plugin",
+        lambda **kwargs: (_ for _ in ()).throw(opencode.OpenCodeError("plugin failed", "fix")),
+    )
+
+    code, payload, _out, _ = _run_ctl(capsys, "opencode", "configure")
+
+    assert code == 1
+    assert payload["error"]["code"] == "opencode_error"
+    assert payload["error"]["details"]["written"] == ["config"]
+    assert payload["error"]["details"]["config_exists"] is True
+    assert (tmp_path / "opencode.jsonc").is_file()
+
+
 def test_opencode_status_reports_version_from_mocked_binary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
@@ -1160,8 +1261,58 @@ def test_opencode_launch_plan_reports_env_names_only(
     assert str(tmp_path) not in out
     assert "--standalone" in data["args"]
     assert data["env_vars"] == ["FREEPROXY_API_KEY"]
+    assert data["launcher"] == "freeproxy-opencode"
+    assert data["launcher_module"] == "freeproxy.opencode"
+    assert data["launcher_args"] == []
+    assert data["cwd"] == safe_path(tmp_path)
     assert KEY not in out
     assert not (tmp_path / "opencode.jsonc").exists()
+
+
+def test_opencode_launch_plan_launcher_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_API_KEYS", KEY)
+    (tmp_path / ".env").write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        opencode,
+        "_opencode_config_base_urls",
+        lambda root, *, force_config, dry_run: [],
+    )
+    monkeypatch.setattr(opencode, "_gateway_problem", lambda base_url, api_key: None)
+    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/opencode")
+
+    code, payload, out, _ = _run_ctl(
+        capsys,
+        "opencode",
+        "launch-plan",
+        "--model",
+        "freeproxy/test",
+        "--base-url",
+        "http://127.0.0.1:9090",
+        "--no-standalone",
+        "--allow-insecure-http",
+    )
+
+    assert code == 0
+    data = payload["data"]
+    assert data["args"] == ["--model", "freeproxy/test"]
+    assert data["launcher_args"] == [
+        "--model",
+        "freeproxy/test",
+        "--base-url",
+        "http://127.0.0.1:9090/v1",
+        "--no-standalone",
+        "--allow-insecure-http",
+    ]
+    assert data["launcher"] == "freeproxy-opencode"
+    assert data["launcher_module"] == "freeproxy.opencode"
+    assert data["cwd"] == safe_path(tmp_path)
+    assert KEY not in out
 
 
 def test_opencode_launch_plan_insecure_http_is_exit_2(
@@ -1501,3 +1652,271 @@ def test_models_no_network_returns_local_data_without_key(
     assert "providers" in payload["data"]
     assert "aliases" in payload["data"]
     assert KEY not in out
+
+
+def test_logs_refuses_link_like_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "gateway.log").write_text("line\n", encoding="utf-8")
+    monkeypatch.setattr(commands, "is_link_like", lambda path: path == state_dir)
+
+    code, payload, _out, _ = _run_ctl(capsys, "logs")
+
+    assert code == 1
+    assert payload["error"]["code"] == "logs_unavailable"
+    assert "link or junction" in payload["error"]["message"]
+
+
+def test_strip_url_userinfo_long_letters_is_fast() -> None:
+    text = "a" * 20000
+    start = time.monotonic()
+    assert envelope.strip_url_userinfo(text) == text
+    assert len(envelope.redact_message(text, (), limit=1000)) <= 1000
+    assert time.monotonic() - start < 1.0
+    with_scheme = "http://" + "a" * 20000
+    start = time.monotonic()
+    assert envelope.strip_url_userinfo(with_scheme) == with_scheme
+    assert time.monotonic() - start < 1.0
+
+
+def test_logs_handles_huge_line_fast_and_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    log_path = state_dir / "gateway.log"
+    log_path.write_bytes(b"a" * (5 * 1024 * 1024) + b"\nlast\n")
+    start = time.monotonic()
+    code, payload, _out, _ = _run_ctl(capsys, "logs", "--lines", "5")
+    assert code == 0
+    assert time.monotonic() - start < 5.0
+    assert payload["data"]["truncated"] is True
+    assert payload["data"]["line_count"] <= 5
+    assert payload["data"]["lines"] == ["last"]
+    assert all(len(line) <= 1000 for line in payload["data"]["lines"])
+
+
+def test_logs_long_url_line_redacts_userinfo_and_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    line = "see http://user:pass@proxy.test:8080/path " + "a" * 20000
+    (state_dir / "gateway.log").write_text(line + "\n", encoding="utf-8")
+    start = time.monotonic()
+    code, payload, out, _ = _run_ctl(capsys, "logs", "--lines", "5")
+    assert code == 0
+    assert time.monotonic() - start < 5.0
+    assert "user:pass" not in out
+    assert payload["data"]["lines"][0].startswith("see http://proxy.test:8080/path")
+    assert len(payload["data"]["lines"][0]) <= 1000
+    assert payload["data"]["truncated"] is True
+
+
+def test_config_default_secret_redacted_in_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("UNSET_PROVIDER_KEY", raising=False)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "providers.json").write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "x",
+                        "api_key": "${UNSET_PROVIDER_KEY:-defaultsecret253abc}",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "gateway.log").write_text("using defaultsecret253abc\n", encoding="utf-8")
+
+    code, payload, out, _ = _run_ctl(capsys, "logs", "--lines", "5")
+
+    assert code == 0
+    assert "defaultsecret253abc" not in out
+    assert "<redacted>" in payload["data"]["lines"][0]
+
+
+def test_short_placeholder_does_not_redact_localhost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FREEPROXY_API_KEY", "local")
+    monkeypatch.setenv("FP_API_KEYS", "replace-with-me")
+    assert "replace-with-me" not in envelope.secret_values()
+    monkeypatch.setattr(
+        commands.status,
+        "collect",
+        lambda **kwargs: {
+            "gateway": {"url": "http://localhost:8080"},
+            "note": "replace-with-me",
+        },
+    )
+
+    code, payload, out, _ = _run_ctl(capsys, "status", "--no-network")
+
+    assert code == 0
+    assert payload["data"]["gateway"]["url"] == "http://localhost:8080"
+    assert "http://localhost:8080" in out
+    assert "replace-with-me" in out
+
+
+def test_short_secret_redacted_in_logs_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    short = "s3cr3t"
+    monkeypatch.setenv("FP_ADMIN_API_KEY", short)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "gateway.log").write_text(f"auth failed for {short}\n", encoding="utf-8")
+
+    code, payload, out, _ = _run_ctl(capsys, "logs", "--lines", "5")
+
+    assert code == 0
+    assert payload["data"]["lines"] == ["auth failed for <redacted>"]
+    assert short not in out
+
+    def boom(**kwargs: object) -> object:
+        raise up.UpError(f"bad {short}", f"hint {short}")
+
+    monkeypatch.setattr(lifecycle.up, "run_noninteractive", boom)
+    code, payload, out, _ = _run_ctl(capsys, "start")
+    assert code == 1
+    assert short not in out
+    assert "<redacted>" in payload["error"]["message"]
+    assert "<redacted>" in payload["error"]["hint"]
+
+
+def test_nonfinite_floats_become_null_with_strict_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        commands.status,
+        "collect",
+        lambda **kwargs: {
+            "nan": float("nan"),
+            "pos": float("inf"),
+            "neg": float("-inf"),
+            "nested": {"value": float("nan")},
+        },
+    )
+
+    code, payload, out, _ = _run_ctl(capsys, "status", "--no-network")
+
+    assert code == 0
+    assert payload["data"] == {
+        "nan": None,
+        "pos": None,
+        "neg": None,
+        "nested": {"value": None},
+    }
+    assert "NaN" not in out
+    assert "Infinity" not in out
+    json.loads(
+        out,
+        parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
+    )
+
+
+def test_deeply_nested_gateway_data_serializes_one_json_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    nested: Any = "leaf"
+    for _ in range(1100):
+        nested = {"next": nested}
+    monkeypatch.setattr(commands.status, "collect", lambda **kwargs: {"gateway": {"deep": nested}})
+
+    code, payload, out, _ = _run_ctl(capsys, "status", "--no-network")
+
+    assert code == 0
+    assert payload["ok"] is True
+    assert payload["data"]["gateway"]["deep"] is not None
+    assert "RecursionError" not in out
+    assert out.count("\n") == 1
+
+
+def test_render_failure_returns_valid_error_envelope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        contract_cli,
+        "render",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+
+    code, payload, out, _ = _run_ctl(capsys, "status", "--no-network")
+
+    assert code == 1
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "internal_error"
+    assert "Traceback" not in out
+
+
+def test_status_captures_stderr_into_redacted_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    secret = "secret-0123456789abcdef"
+
+    def noisy_collect(**kwargs: object) -> dict[str, Any]:
+        print(f"warning: demo provider enabled {secret}", file=sys.stderr)
+        return {"ok": True}
+
+    monkeypatch.setattr(commands.status, "collect", noisy_collect)
+    monkeypatch.setenv("FP_API_KEYS", secret)
+
+    code, payload, out, _ = _run_ctl(capsys, "status", "--no-network")
+
+    assert code == 0
+    assert payload["warnings"] == ["warning: demo provider enabled <redacted>"]
+    assert secret not in out
+
+
+def test_corrupted_tokens_and_demo_logging_keep_stderr_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config").mkdir()
+    shutil.copy2(ROOT / "config" / "providers.json", tmp_path / "config" / "providers.json")
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "tokens.json").write_text("not json", encoding="utf-8")
+    monkeypatch.setenv("FP_DEMO_PROVIDER", "true")
+    monkeypatch.setattr(commands.doctor, "_browser_findings", lambda raw: [])
+
+    for argv in (["status", "--no-network"], ["doctor", "--no-network"], ["auth", "status"]):
+        code, payload, out, _ = _run_ctl(capsys, *argv)
+        assert code == 0
+        assert payload["ok"] is True
+        assert out.count("\n") == 1
+
+
+def test_start_error_uses_structured_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def boom(**kwargs: object) -> object:
+        raise up.UpError("unrelated wording", "hint", code="port_in_use")
+
+    monkeypatch.setattr(lifecycle.up, "run_noninteractive", boom)
+
+    code, payload, _out, _ = _run_ctl(capsys, "start")
+
+    assert code == 1
+    assert payload["error"]["code"] == "port_in_use"

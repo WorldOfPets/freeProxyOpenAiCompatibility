@@ -9,19 +9,29 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .. import down, paths, up
+from .. import down, paths, state, up
 from ..auth.fslinks import is_link_like
-from ..auth.store import AuthStoreError, cross_process_lock
 from ..config import env_flag
 from ..down import DownError
 from ..sanitize import safe_path
 from ..setup.backup import atomic_write_bytes
 from .envelope import EXIT_USAGE, ContractError, secret_values
-from .runtime import capture_streams, plain_lines, warning_lines
+from .runtime import capture_streams, captured_warnings, plain_lines, warning_lines
+
+DEFAULT_LOCK_TIMEOUT = state.DEFAULT_GATEWAY_LOCK_TIMEOUT
+
+
+def _resolve_lock_timeout(args: argparse.Namespace, operation_timeout: float | None) -> float:
+    explicit = getattr(args, "lock_timeout", None)
+    if explicit is not None:
+        return float(explicit)
+    if operation_timeout is not None:
+        return max(DEFAULT_LOCK_TIMEOUT, operation_timeout + 30.0)
+    return DEFAULT_LOCK_TIMEOUT
 
 
 @contextmanager
-def _gateway_lock() -> Iterator[None]:
+def _gateway_lock(timeout_seconds: float = DEFAULT_LOCK_TIMEOUT) -> Iterator[None]:
     """Serialize start/stop/restart on the shared state directory."""
     try:
         directory = up.ensure_state_dir()
@@ -35,30 +45,39 @@ def _gateway_lock() -> Iterator[None]:
         ) from None
 
     try:
-        lock = cross_process_lock(directory / "gateway")
-        lock.__enter__()
-    except (AuthStoreError, OSError) as exc:
-        message = (
-            str(exc)
-            if isinstance(exc, AuthStoreError)
-            else (f"cannot lock the state directory ({exc.strerror or type(exc).__name__}).")
-        )
+        with state.gateway_lock(timeout_seconds=timeout_seconds, directory=directory):
+            yield
+    except state.GatewayLockTimeoutError as exc:
+        raise ContractError(
+            "state_busy",
+            str(exc),
+            hint=(
+                "Another gateway start/stop/restart is still running; retry after it "
+                "finishes or increase --lock-timeout."
+            ),
+        ) from None
+    except state.GatewayLockError as exc:
         raise ContractError(
             "state_error",
-            message,
+            str(exc),
             hint="Check the state directory permissions and remove stale lock links.",
         ) from None
-    try:
-        yield
-    finally:
-        lock.__exit__(None, None, None)
+    except OSError as exc:
+        raise ContractError(
+            "state_error",
+            f"cannot lock the state directory ({exc.strerror or type(exc).__name__}).",
+            hint="Check the state directory permissions and remove stale lock links.",
+        ) from None
 
 
 def _stop_unlocked() -> tuple[dict[str, Any], list[str]]:
-    try:
-        result, _code = down.stop_gateway(force=False, dry_run=False)
-    except DownError as exc:
-        raise ContractError("stop_failed", exc.message, hint=exc.hint) from None
+    with capture_streams() as (_out, err):
+        try:
+            result, _code = down.stop_gateway(force=False, dry_run=False)
+        except DownError as exc:
+            raise ContractError("stop_failed", exc.message, hint=exc.hint) from None
+    secrets = secret_values()
+    warnings = captured_warnings(err, secrets=secrets)
 
     if result.action in {"none", "removed-stale"}:
         return (
@@ -68,7 +87,7 @@ def _stop_unlocked() -> tuple[dict[str, Any], list[str]]:
                 "action": result.action,
                 "stopped": False,
             },
-            [],
+            warnings,
         )
     if result.action == "stop" and result.stopped:
         return (
@@ -79,7 +98,7 @@ def _stop_unlocked() -> tuple[dict[str, Any], list[str]]:
                 "action": "stop",
                 "stopped": True,
             },
-            [],
+            warnings,
         )
     if result.action == "refused":
         raise ContractError(
@@ -108,8 +127,23 @@ def _start_error(exc: up.UpError, *, timeout: float) -> ContractError:
             hint=exc.hint,
             exit_code=EXIT_USAGE,
         )
-    lower = exc.message.lower()
     details: dict[str, Any] = {}
+    structured = (
+        exc.code
+        if exc.code
+        in {
+            "start_timeout",
+            "start_blocked",
+            "port_in_use",
+            "start_conflict",
+        }
+        else None
+    )
+    if structured == "start_timeout":
+        details["timeout_seconds"] = timeout
+    if structured is not None:
+        return ContractError(structured, exc.message, hint=exc.hint, details=details)
+    lower = exc.message.lower()
     if "did not become healthy" in lower:
         code = "start_timeout"
         details["timeout_seconds"] = timeout
@@ -144,7 +178,10 @@ def _start_unlocked(
             ) from None
 
     secrets = secret_values()
-    warnings = warning_lines(out, err, secrets=secrets)
+    warnings = warning_lines(out, secrets=secrets)
+    for item in captured_warnings(err, secrets=secrets):
+        if item not in warnings:
+            warnings.append(item)
     data = {
         "pid": result.pid,
         "origin": result.origin,
@@ -161,20 +198,22 @@ def _start_unlocked(
 def start_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     timeout = float(getattr(args, "timeout", up.DEFAULT_TIMEOUT))
     allow_insecure_http = bool(getattr(args, "allow_insecure_http", False))
-    with _gateway_lock():
+    lock_timeout = _resolve_lock_timeout(args, timeout)
+    with _gateway_lock(lock_timeout):
         return _start_unlocked(timeout=timeout, allow_insecure_http=allow_insecure_http)
 
 
 def stop_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
-    del args
-    with _gateway_lock():
+    lock_timeout = _resolve_lock_timeout(args, None)
+    with _gateway_lock(lock_timeout):
         return _stop_unlocked()
 
 
 def restart_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     timeout = float(getattr(args, "timeout", up.DEFAULT_TIMEOUT))
     allow_insecure_http = bool(getattr(args, "allow_insecure_http", False))
-    with _gateway_lock():
+    lock_timeout = _resolve_lock_timeout(args, timeout)
+    with _gateway_lock(lock_timeout):
         try:
             stop_data, _warnings = _stop_unlocked()
         except ContractError as exc:
@@ -261,7 +300,7 @@ def init_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
             ) from None
 
     secrets = secret_values()
-    warnings = warning_lines(err, secrets=secrets)
+    warnings = captured_warnings(err, secrets=secrets)
     notes = plain_lines(out, secrets=secrets)
     config_path, config_action = _bootstrap_providers(cwd, warnings)
     data = {

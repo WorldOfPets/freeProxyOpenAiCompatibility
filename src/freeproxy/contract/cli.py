@@ -116,8 +116,18 @@ def build_parser(json_help: bool = False) -> argparse.ArgumentParser:
             help="seconds to wait for /health after starting",
         )
         lifecycle_parser.add_argument("--allow-insecure-http", action="store_true")
+        lifecycle_parser.add_argument(
+            "--lock-timeout",
+            type=_timeout_argument,
+            help="seconds to wait for the gateway lifecycle lock",
+        )
 
-    sub.add_parser("stop", help="stop the background gateway")
+    stop_parser = sub.add_parser("stop", help="stop the background gateway")
+    stop_parser.add_argument(
+        "--lock-timeout",
+        type=_timeout_argument,
+        help="seconds to wait for the gateway lifecycle lock",
+    )
 
     doctor_parser = sub.add_parser("doctor", help="read-only diagnostics")
     doctor_parser.add_argument("--no-network", action="store_true")
@@ -179,6 +189,11 @@ def build_parser(json_help: bool = False) -> argparse.ArgumentParser:
     opencode_plan.add_argument("--base-url", type=_opencode_url_argument)
     opencode_plan.add_argument("--model")
     opencode_plan.add_argument("--allow-insecure-http", action="store_true")
+    opencode_plan.add_argument(
+        "--no-standalone",
+        action="store_true",
+        help="do not pass --standalone to OpenCode",
+    )
 
     sub.add_parser("init", help="non-interactive first-run .env/config bootstrap")
     return parser
@@ -255,7 +270,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             args = parser.parse_args(args_list)
         except HelpRequested as exc:
             envelope = success("help", {"usage": exc.text.rstrip("\n")}, [])
-            sys.stdout.write(render(envelope, secrets=secrets))
+            try:
+                output = render(envelope, secrets=secrets)
+            except Exception:  # noqa: BLE001 - help must still serialize safely
+                output = (
+                    '{"schema_version":1,"ok":true,"command":"help",'
+                    '"data":{"usage":"freeproxy-ctl"},"warnings":[]}\n'
+                )
+            sys.stdout.write(output)
             sys.stdout.flush()
             return EXIT_OK
         except UsageError as exc:
@@ -285,7 +307,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             message=f"{type(exc).__name__}: {exc}"[:500],
         )
         exit_code = EXIT_ERROR
-    sys.stdout.write(render(envelope, secrets=secrets))
+    try:
+        output = render(envelope, secrets=secrets)
+    except Exception as exc:  # noqa: BLE001 - serialization failure still yields JSON
+        exit_code = EXIT_ERROR
+        fallback = error(
+            command,
+            code="internal_error",
+            message=f"cannot serialize response ({type(exc).__name__})",
+        )
+        try:
+            output = render(fallback, secrets=secrets)
+        except Exception:  # noqa: BLE001 - last line of defense
+            output = (
+                '{"schema_version":1,"ok":false,"command":"freeproxy-ctl",'
+                '"error":{"code":"internal_error","message":"cannot serialize response",'
+                '"hint":null,"details":{}}}\n'
+            )
+    sys.stdout.write(output)
     sys.stdout.flush()
     return exit_code
 

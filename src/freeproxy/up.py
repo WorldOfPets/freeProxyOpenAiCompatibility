@@ -1205,6 +1205,7 @@ def start_gateway(
             "answered /health; refusing to overwrite its PID file.",
             f"If PID {existing} is a stale gateway, stop it; if the PID file is "
             f"wrong, remove {pid_file}. Then re-run.",
+            code="start_conflict",
         )
     _prepare_log_dir(log_file.parent)
     try:
@@ -1903,6 +1904,7 @@ def _run(args: argparse.Namespace) -> UpResult:
         raise UpError(
             f"doctor found {len(errors)} blocking ERROR finding(s).",
             "Fix them and re-run, or pass `--force` to continue anyway.",
+            code="start_blocked",
         )
     if errors:
         print("Continuing despite doctor ERROR findings because of --force.")
@@ -1986,6 +1988,7 @@ def _run(args: argparse.Namespace) -> UpResult:
                     f"/health at {origin}.",
                     "Stop the process that holds the port, or choose a free port "
                     "with `--port <port>` (or FP_PORT).",
+                    code="port_in_use",
                 )
             gateway_log = log_path()
             print(f"Starting the gateway at {origin} (log: {gateway_log}) ...")
@@ -2007,6 +2010,7 @@ def _run(args: argparse.Namespace) -> UpResult:
                 raise UpError(
                     f"the gateway did not become healthy at {origin} within {args.timeout:g}s.",
                     "Check the log, the port, and `.env` for invalid FP_* values.",
+                    code="start_timeout",
                 )
             print(f"Gateway is up at {origin}.")
 
@@ -2231,7 +2235,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.port is not None and args.base_url is not None:
         parser.error("--port and --base-url are mutually exclusive")
     try:
-        _run(args)
+        if args.dry_run:
+            _run(args)
+        else:
+            lock_dir = pid_path().parent
+            lock_timeout = max(state.DEFAULT_GATEWAY_LOCK_TIMEOUT, args.timeout + 30.0)
+            with state.gateway_lock(timeout_seconds=lock_timeout, directory=lock_dir):
+                _run(args)
+    except state.GatewayLockTimeoutError as error:
+        print(f"freeproxy-up: error: {error}", file=sys.stderr)
+        print("  hint: another freeproxy-up/down is running; retry later.", file=sys.stderr)
+        return 1
+    except (state.GatewayLockError, OSError) as error:
+        print(f"freeproxy-up: error: {error}", file=sys.stderr)
+        return 1
     except UpError as error:
         print(f"freeproxy-up: error: {error.message}", file=sys.stderr)
         if error.hint:

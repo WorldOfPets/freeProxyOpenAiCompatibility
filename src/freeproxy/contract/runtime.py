@@ -41,6 +41,24 @@ def warning_lines(
     return found
 
 
+def captured_warnings(
+    stream: io.StringIO,
+    *,
+    secrets: Sequence[str],
+    limit: int = 1000,
+) -> list[str]:
+    """Return every non-empty captured stderr line, redacted and deduplicated."""
+    found: list[str] = []
+    for line in stream.getvalue().splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        redacted = redact_message(text, secrets, limit=limit)
+        if redacted not in found:
+            found.append(redacted)
+    return found
+
+
 def plain_lines(stream: io.StringIO, *, secrets: Sequence[str]) -> list[str]:
     """Return unique lines with seeded secrets removed (for safe notes)."""
     found: list[str] = []

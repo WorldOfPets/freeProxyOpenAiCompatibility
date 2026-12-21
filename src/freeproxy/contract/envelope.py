@@ -8,15 +8,18 @@ seeded secret values, labelled credentials or raw log lines.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from ..cli_io import json_dumps
+from ..config import is_placeholder_key
 from ..sanitize import redact_text as sanitize_redact_text
 
 SCHEMA_VERSION = 1
@@ -29,9 +32,12 @@ EXIT_INTERRUPTED = 130
 _SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "COOKIE", "PASSPHRASE")
 _CONFIG_SECRET_MARKERS = ("key", "token", "secret", "password", "cookie")
 _MIN_SECRET_LENGTH = 4
+_SHORT_SECRET_LENGTH = 8
+_MAX_SCHEME_LENGTH = 16
+_MAX_USERINFO_LENGTH = 512
+_MAX_REDACT_DEPTH = 64
 _SPLIT_RE = re.compile(r"[,\r\n]+")
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
-_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@\"'<>]+@")
 
 
 @dataclass
@@ -98,7 +104,7 @@ def error(
 
 def _add_secret(found: set[str], value: str) -> None:
     text = value.strip()
-    if len(text) >= _MIN_SECRET_LENGTH:
+    if len(text) >= _MIN_SECRET_LENGTH and not is_placeholder_key(text):
         found.add(text)
 
 
@@ -135,20 +141,18 @@ def _collect_config_secrets(found: set[str], data: object, values: Mapping[str, 
         item = stack.pop()
         if isinstance(item, dict):
             for key, child in item.items():
-                if isinstance(key, str):
-                    lower = key.lower()
-                    if (
-                        any(marker in lower for marker in _CONFIG_SECRET_MARKERS)
-                        and isinstance(child, str)
-                        and child.strip()
-                        and "${" not in child
-                    ):
-                        _add_secret(found, child)
+                is_secret_key = isinstance(key, str) and any(
+                    marker in key.lower() for marker in _CONFIG_SECRET_MARKERS
+                )
                 if isinstance(child, str):
+                    if is_secret_key and child.strip() and "${" not in child:
+                        _add_secret(found, child)
                     for match in _ENV_REF_RE.finditer(child):
                         resolved = _env_lookup(values, match.group(1))
                         if resolved:
                             _add_secret(found, resolved)
+                        if is_secret_key and match.group(2):
+                            _add_secret(found, match.group(2))
                 stack.append(child)
         elif isinstance(item, list):
             stack.extend(item)
@@ -208,17 +212,66 @@ def secret_values(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
     return tuple(sorted(found, key=len, reverse=True))
 
 
+@lru_cache(maxsize=256)
+def _short_secret_pattern(secret: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(secret) + r"(?![A-Za-z0-9_])")
+
+
 def replace_secrets(text: str, secrets: Sequence[str]) -> str:
     payload = text
-    for secret in secrets:
-        if secret and secret in payload:
+    for secret in sorted((item for item in secrets if item), key=len, reverse=True):
+        if secret not in payload:
+            continue
+        if len(secret) >= _SHORT_SECRET_LENGTH:
             payload = payload.replace(secret, "<redacted>")
+        else:
+            payload = _short_secret_pattern(secret).sub("<redacted>", payload)
     return payload
 
 
 def strip_url_userinfo(text: str) -> str:
-    """Remove ``user:pass@`` from any URL-like string in *text*."""
-    return _URL_USERINFO_RE.sub(r"\1", text)
+    """Remove ``user:pass@`` from URL-like strings in linear time."""
+    if "://" not in text or "@" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        separator = text.find("://", pos)
+        if separator == -1:
+            out.append(text[pos:])
+            break
+        start = separator
+        lower_bound = max(pos, separator - _MAX_SCHEME_LENGTH)
+        while start > lower_bound and (text[start - 1].isalnum() or text[start - 1] in "+-."):
+            start -= 1
+        if start > pos and (text[start - 1].isalnum() or text[start - 1] in "+-."):
+            out.append(text[pos : separator + 3])
+            pos = separator + 3
+            continue
+        scheme = text[start:separator]
+        if not scheme or not scheme[0].isalpha():
+            out.append(text[pos : separator + 3])
+            pos = separator + 3
+            continue
+        cursor = separator + 3
+        limit = min(length, cursor + _MAX_USERINFO_LENGTH)
+        at = -1
+        while cursor < limit:
+            char = text[cursor]
+            if char == "@":
+                at = cursor
+                break
+            if char in "/\\ \t\r\n\"'<>":
+                break
+            cursor += 1
+        if at == -1:
+            out.append(text[pos : separator + 3])
+            pos = separator + 3
+            continue
+        out.append(text[pos : separator + 3])
+        pos = at + 1
+    return "".join(out)
 
 
 def redact_message(
@@ -229,7 +282,10 @@ def redact_message(
     redact_bare_tokens: bool = True,
 ) -> str:
     """Redact one free-form message with seeded values and generic patterns."""
-    payload = replace_secrets(str(text), secrets)
+    if limit <= 0:
+        return ""
+    raw = str(text)[:limit]
+    payload = replace_secrets(raw, secrets)
     payload = strip_url_userinfo(payload)
     payload = sanitize_redact_text(
         payload,
@@ -240,32 +296,89 @@ def redact_message(
     return strip_url_userinfo(payload)[:limit]
 
 
+def _redact_tree(
+    value: Any,
+    secrets: Sequence[str],
+    *,
+    redact_bare_tokens: bool,
+    depth: int,
+    max_depth: int,
+    seen: set[int],
+) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return redact_message(value, secrets, redact_bare_tokens=redact_bare_tokens)
+    if depth >= max_depth:
+        return None
+    if isinstance(value, Mapping):
+        ident = id(value)
+        if ident in seen:
+            return None
+        seen.add(ident)
+        try:
+            return {
+                redact_message(
+                    str(key), secrets, limit=1000, redact_bare_tokens=redact_bare_tokens
+                ): _redact_tree(
+                    item,
+                    secrets,
+                    redact_bare_tokens=redact_bare_tokens,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    seen=seen,
+                )
+                for key, item in value.items()
+            }
+        finally:
+            seen.discard(ident)
+    if isinstance(value, (list, tuple)):
+        ident = id(value)
+        if ident in seen:
+            return None
+        seen.add(ident)
+        try:
+            return [
+                _redact_tree(
+                    item,
+                    secrets,
+                    redact_bare_tokens=redact_bare_tokens,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    seen=seen,
+                )
+                for item in value
+            ]
+        finally:
+            seen.discard(ident)
+    return redact_message(str(value), secrets, redact_bare_tokens=redact_bare_tokens)
+
+
 def redact_tree(
     value: Any,
     secrets: Sequence[str],
     *,
     redact_bare_tokens: bool = True,
+    max_depth: int = _MAX_REDACT_DEPTH,
 ) -> Any:
-    """Sanitize every string in a JSON payload.
+    """Sanitize every string in a JSON payload, bounded in depth.
 
     ``redact_bare_tokens=False`` preserves structured identifiers (session or
     verification IDs) while still removing headers, Bearer/sk tokens, URL
-    userinfo and absolute paths.
+    userinfo and absolute paths. Non-finite floats become ``None``.
     """
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, str):
-        return redact_message(value, secrets, redact_bare_tokens=redact_bare_tokens)
-    if isinstance(value, Mapping):
-        return {
-            redact_message(
-                str(key), secrets, limit=1000, redact_bare_tokens=redact_bare_tokens
-            ): redact_tree(item, secrets, redact_bare_tokens=redact_bare_tokens)
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [redact_tree(item, secrets, redact_bare_tokens=redact_bare_tokens) for item in value]
-    return redact_message(str(value), secrets, redact_bare_tokens=redact_bare_tokens)
+    return _redact_tree(
+        value,
+        secrets,
+        redact_bare_tokens=redact_bare_tokens,
+        depth=0,
+        max_depth=max_depth,
+        seen=set(),
+    )
 
 
 def render(envelope: Mapping[str, Any], *, secrets: Sequence[str] = ()) -> str:
@@ -294,7 +407,7 @@ def render(envelope: Mapping[str, Any], *, secrets: Sequence[str] = ()) -> str:
                     redact_bare_tokens=True,
                 ),
             }
-    return json_dumps(payload, separators=(",", ":")) + "\n"
+    return json_dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
 
 
 __all__ = [
