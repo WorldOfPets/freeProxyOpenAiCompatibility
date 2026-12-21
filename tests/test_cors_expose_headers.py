@@ -42,6 +42,28 @@ async def test_chat_reused_header_is_exposed_to_allowed_origin(auth_headers) -> 
     assert "X-FreeProxy-Chat-Reused" in exposed
 
 
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+@pytest.mark.asyncio
+async def test_cors_preflight_allows_stateless_header(path: str) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    settings = make_settings(cors_origins="https://app.example")
+    async with gateway(settings, make_config(), handler) as (_app, client):
+        response = await client.options(
+            path,
+            headers={
+                "Origin": "https://app.example",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "X-FreeProxy-Stateless",
+            },
+        )
+
+    assert response.status_code == 200
+    allowed = response.headers["access-control-allow-headers"].lower()
+    assert "x-freeproxy-stateless" in allowed
+
+
 @pytest.mark.asyncio
 async def test_cors_is_not_applied_to_admin_or_ui_paths(auth_headers) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:

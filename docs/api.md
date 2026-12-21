@@ -96,16 +96,19 @@ data: {"error":{"message":"Upstream stream was interrupted","type":"upstream_err
 ### Сессия и Sticky chat
 
 `X-FreeProxy-Session`/`x-agent-session`: явный приоритет, ASCII-очистка `[A-Za-z0-9._:-]`, обрезка до 128, хэш с identity
-клиента (одинаковый заголовок не смешивает); без заголовка `fp-<hash>` — из клиента, модели и первого user-сообщения.
+клиента (одинаковый заголовок не смешивает); без заголовка `fp-<hash>` — из identity клиента и первого user-сообщения (без модели/алиаса).
 
-`chat_reuse: false` (default): native stateless, новая upstream-сессия на запрос, заголовок не пересылается, история — в `messages`.
+`X-FreeProxy-Stateless: 1|true` (case-insensitive) — принудительно stateless на запрос: без conversation key, lease,
+`X-FreeProxy-Chat-Key` и reuse; клиентский заголовок, upstream не пересылается.
+
+`chat_reuse: false` (default опции; в поставляемых конфигах `true` у native `deepseek`): native stateless, новая upstream-сессия на запрос, заголовок не пересылается, история — в `messages`.
 
 `"chat_reuse": true` (`deepseek`, `qwen`, `glm`): conversation key, один закреплённый upstream-чат:
 
 - SHA-256(identity клиента + первое user-сообщение) **без** модели/алиаса; смена алиаса сохраняет чат при той же
   upstream-модели, смена модели — новый чат с полным prompt.
 - первое user-сообщение <8 символов без заголовка → stateless; anonymous (`FP_ALLOW_ANONYMOUS=true`, identity по IP)
-  Sticky chat не используют и `X-FreeProxy-Chat-Key` не получают.
+  Sticky chat используют только с явным `X-FreeProxy-Session`/`X-Agent-Session`; без него — stateless и без `X-FreeProxy-Chat-Key`.
 - клиент возвращает assistant-ответ прошлого хода (salted `reply_hash`); без echo/несовпадение → новый чат с полным prompt.
 
 Lease сериализует диалог на target (retry, streaming): занят + следующий target → туда; занят последний → `429 chat_busy`,

@@ -635,6 +635,7 @@ def create_app(
                 "X-Admin-Key",
                 "X-FreeProxy-Provider",
                 "X-FreeProxy-Session",
+                "X-FreeProxy-Stateless",
                 "X-Agent-Session",
                 "X-Request-ID",
             ],

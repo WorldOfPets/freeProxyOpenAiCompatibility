@@ -5,6 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
 
+from ..chat_sessions import allows_sticky_chat
 from ..errors import InvalidRequest
 from ..rate_limit import ClientLimitResult
 from ..services.proxy import validate_chat_payload
@@ -100,5 +101,5 @@ async def chat_completions(
         identity_id=_identity.id,
         limits=limits,
         request_id=request_id,
-        allow_chat_reuse=not _identity.anonymous,
+        allow_chat_reuse=allows_sticky_chat(_identity.anonymous, request.headers),
     )

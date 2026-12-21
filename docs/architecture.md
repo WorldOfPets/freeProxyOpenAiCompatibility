@@ -115,6 +115,7 @@ POST /v1/chat/completions   (или /v1/responses)
 |`services/routing.py`|алиасы/namespace'ы/bare-модели/список|
 |`services/proxy.py`|валидация/retry/fallback/SSE/слоты/ошибки|
 |`chat_sessions.py`|sticky-ключи/канонизация/registry/leases/JSON|
+|`opencode.py`/`opencode_plugin.py`|лаунчер OpenCode: конфиг и управляемый sticky-плагин|
 |`providers/base.py`/`providers/http.py`|breaker/RPM/квота/concurrency/health/discovery; auth-заголовки/`/models`/`/health`/URL'ы|
 |`egress.py`|пул HTTP(S)/SOCKS5: health-check/sticky/region/scheme/cooldown/fail closed|
 |`native/transport.py`|`StreamingASGITransport`: `http.response.start`, поток с back-pressure|
@@ -161,16 +162,16 @@ back-pressure. Read-таймаут: `timeout_seconds`; connect у in-process н�
 Health/discovery: свои per-request таймауты. Закрытие upstream-стрима (включая disconnect) отменяет native-задачу. Fallback: только **до**
 `http.response.start`, не до первого байта: после старта клиент получил HTTP 200 + событие `error`, повтор через алиас нельзя.
 
-## Sticky chat (opt-in)
+## Sticky chat
 
-`"chat_reuse": true` у native `deepseek`/`qwen`/`glm`: один upstream-чат на `(provider, conversation_key)`, по умолчанию выкл.; `true` у
-остальных: ошибка. Контракт/echo/lease/`chat_busy`/хранилище/probe/изоляция: [sticky-chat.md](providers/sticky-chat.md); перед включением:
+`"chat_reuse": true` у native `deepseek`/`qwen`/`glm`: один upstream-чат на `(provider, conversation_key)`; в поставляемых конфигах включён у
+`deepseek`, опция по умолчанию выкл.; `true` у остальных: ошибка. Контракт/echo/lease/`chat_busy`/хранилище/probe/изоляция: [sticky-chat.md](providers/sticky-chat.md); перед включением:
 probe: DeepSeek/Qwen `reuse_ok=true`/`context_ok=true` (Qwen production-delta `strategy=delta`); GLM fail-closed (`captcha_verify_param` не
 выдаётся).
 
 - **Ключ/история:** `X-FreeProxy-Session`/`x-agent-session` приоритет (очистка + хэш с identity), иначе SHA-256(identity + первое
-  user-сообщение) **без** модели/алиаса; <8 символов без заголовка→stateless, без lease/`X-FreeProxy-Chat-Key`; анонимные (identity=IP) не
-  используют. История без волатильных (`reasoning_content`/`refusal`); `covered_hash`/`reply_hash` с солью; `plan` требует echo assistant
+  user-сообщение) **без** модели/алиаса; <8 символов без заголовка→stateless, без lease/`X-FreeProxy-Chat-Key`;
+  `X-FreeProxy-Stateless: 1|true`→stateless; анонимные (identity=IP) — только с явным session-заголовком. История без волатильных (`reasoning_content`/`refusal`); `covered_hash`/`reply_hash` с солью; `plan` требует echo assistant
   прошлого хода, иначе новый чат + полный prompt; дельта: только если после echo user/tool-сообщения.
 - **Провайдеры/commit/dirty:** DeepSeek: `chat_session_id`/`parent_message_id`; Qwen: `chat_id`/`parent_id`
   (`response.created.response_id`); GLM: `chat_id`/`id`/`current_user_message_id`/`current_user_message_parent_id` (предыдущий `id`, не

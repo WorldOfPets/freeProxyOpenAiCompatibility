@@ -1456,6 +1456,14 @@ def test_session_id_is_stable_and_supports_explicit_header():
     )
     assert sanitized.startswith("fp-")
     assert sanitized != explicit
+    # An unusable first explicit header must not hide a valid second one.
+    fallback_headers = {
+        "X-FreeProxy-Session": "///",
+        "X-Agent-Session": "second-session",
+    }
+    second = derive_session_id("client", payload, {"x-agent-session": "second-session"}, "auto")
+    assert derive_session_id("client", payload, fallback_headers, "auto") == second
+    assert second != derive_session_id("client", payload, {}, "auto")
 
 
 def test_ensure_private_dir_creates_nested_directory(tmp_path):

@@ -30,9 +30,10 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 ```
 
 Лаунчер проверяет `/health`, `/v1/models`; создаёт `opencode.jsonc` из [`examples/opencode.jsonc`](../examples/opencode.jsonc) при
-отсутствии; задаёт `FREEPROXY_API_KEY` потомку (не печатая); запускает `opencode --standalone`; шлюз не стартует (подсказка
-`uv run freeproxy`). Флаги: `--model`, `--base-url`, `--dry-run`, `--force`, `--no-standalone`; после `--` — аргументы OpenCode. `--dry-run`
-— команда/адрес/переменная без изменения конфига (`--force` игнорируется). Без `--force` `opencode.jsonc` (в т.ч. symlink) не
+отсутствии; ставит управляемый плагин `.opencode/plugins/freeproxy-sticky/index.ts` (маркер `Managed by FreeProxyAPI`; свой файл
+обновляет, чужой не трогает, symlink/не-файл — ошибка); задаёт `FREEPROXY_API_KEY` потомку (не печатая); запускает `opencode --standalone`; шлюз не стартует (подсказка
+`uv run freeproxy`). Флаги: `--model`, `--base-url`, `--dry-run`, `--force` (только `opencode.jsonc`), `--no-standalone`; после `--` — аргументы OpenCode. `--dry-run`
+— команда/адрес/переменная без записи файлов (`--force` игнорируется). Без `--force` `opencode.jsonc` (в т.ч. symlink) не
 перезаписывается; с `--force` — бэкап `.bak-YYYYmmdd-HHMMSS` (`-1`, `-2`, …), symlink/не-файлы — ошибка, read-only сохраняет режим (сбой
 удаляет temp/бэкап). Коды: `0` — запуск/`--dry-run`, `1` — ошибка/не-TTY, `2` — неверные аргументы; TUI требует TTY (CI/pipe — `--dry-run`).
 
@@ -150,7 +151,9 @@ DeepSeek Chat. Агентные задачи — `coding`; сломанный JS
 ## 7. Streaming и reasoning
 
 - `stream: true` — SSE без переупаковки; обрыв → `stream_interrupted`; `reasoning_content` — через `compatibility.reasoningField`.
-- По умолчанию stateless; при `chat_reuse` `x-agent-session` — ключ диалога (хэш с identity клиента). Передавайте `X-Agent-Session`, возвращайте assistant-ответ ([sticky-chat.md](providers/sticky-chat.md)).
+- В поставляемых конфигах `chat_reuse` включён у `deepseek` (`qwen`/`glm` — выкл.). Плагин `freeproxy-opencode` ставит `X-Agent-Session` primary-запросу
+  (одна сессия — один upstream-чат) и `X-FreeProxy-Stateless: 1` auxiliary; вручную — `X-Agent-Session` + assistant-ответ
+  ([sticky-chat.md](providers/sticky-chat.md)).
 
 ## 8. Лимиты и 429
 
@@ -209,7 +212,7 @@ Web-сессия/лимит: `/readyz`, `freeproxy-auth status`, переавт�
 
 ## 12. Ограничения
 
-- Chat Completions; stateless `/v1/responses` (Codex) есть, Anthropic `/v1/messages` нет; медиа Qwen (`images`, `videos`) не объединены.
+- Chat Completions; `/v1/responses` (Codex) есть, Anthropic `/v1/messages` нет; медиа Qwen (`images`, `videos`) не объединены.
 - Провайдеры неофициальные: OpenCode ретраит, upstream меняет лимиты — следите за логами, без агрессивного concurrency.
 
 ## Демо без входа и ключа (десктопный OpenCode)

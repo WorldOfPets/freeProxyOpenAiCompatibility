@@ -15,7 +15,12 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from ..chat_sessions import ChatSessionLease, ChatSessionRegistry, derive_conversation_key
+from ..chat_sessions import (
+    ChatSessionLease,
+    ChatSessionRegistry,
+    derive_conversation_key,
+    explicit_session_value,
+)
 from ..config import ProviderConfig, Settings, is_safe_model_id
 from ..egress import host_matches_allowlist
 from ..errors import (
@@ -119,6 +124,31 @@ class _InlineProtocolFailure(_InlineUpstreamFailure):
 
 def _is_sse_content_type(value: str) -> bool:
     return value.split(";", 1)[0].strip().lower() == _SSE_MEDIA_TYPE
+
+
+_STATELESS_HEADER = "x-freeproxy-stateless"
+_STATELESS_TRUE_VALUES = frozenset({"1", "true"})
+
+
+def _is_stateless_request(headers: Any) -> bool:
+    """True when the client asked for a stateless request via header.
+
+    Handles Starlette/httpx headers and plain mappings case-insensitively.
+    """
+    value: Any = None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        value = getter(_STATELESS_HEADER)
+        if value is None:
+            items = getattr(headers, "items", None)
+            if callable(items):
+                for key, candidate in items():
+                    if isinstance(key, str) and key.lower() == _STATELESS_HEADER:
+                        value = candidate
+                        break
+    if not isinstance(value, str):
+        return False
+    return value.strip().lower() in _STATELESS_TRUE_VALUES
 
 
 class _StrictJSONError(ValueError):
@@ -615,14 +645,10 @@ def derive_session_id(
     inbound_headers: Any,
     requested_model: str,
 ) -> str:
-    explicit = inbound_headers.get("x-freeproxy-session") or inbound_headers.get("x-agent-session")
-    if explicit:
-        safe = "".join(
-            ch for ch in str(explicit) if ch.isascii() and (ch.isalnum() or ch in "._:-")
-        )[:128]
-        if safe:
-            digest = hashlib.sha256(f"{client_id}|explicit|{safe}".encode()).hexdigest()
-            return "fp-" + digest[:32]
+    safe = explicit_session_value(inbound_headers)
+    if safe:
+        digest = hashlib.sha256(f"{client_id}|explicit|{safe}".encode()).hexdigest()
+        return "fp-" + digest[:32]
 
     first_user = ""
     for message in payload.get("messages", []):
@@ -910,7 +936,8 @@ class ProxyService:
         limits: ClientLimitResult,
         request_id: str,
         # Defence in depth: callers must opt in explicitly. The HTTP routes pass
-        # ``not identity.anonymous`` so authenticated clients stay sticky.
+        # ``allows_sticky_chat(identity.anonymous, headers)`` so authenticated
+        # and explicitly pinned anonymous clients stay sticky.
         allow_chat_reuse: bool = False,
     ) -> Response:
         return await self._forward(
@@ -997,9 +1024,12 @@ class ProxyService:
         session_id = derive_session_id(identity_id, payload, request.headers, requested_model)
         # Anonymous clients are identified by their peer address only, so
         # several clients behind NAT/proxies share one identity; reusing an
-        # upstream chat across them would mix unrelated conversations.
+        # upstream chat across them would mix unrelated conversations. The
+        # routes opt them in only with an explicit session header.
+        stateless_request = _is_stateless_request(request.headers)
         sticky_targets = (
             allow_chat_reuse
+            and not stateless_request
             and self.chat_sessions is not None
             and any(self.runtimes[target.provider_id].config.chat_reuse for target in targets)
         )
@@ -1010,6 +1040,7 @@ class ProxyService:
             if sticky_targets
             else None
         )
+        sticky_requested = conversation_key is not None
         request.state.rate_limit_profile = self.settings.rate_limit_profile.value
 
         # The global permit is acquired per alias target, only after the
@@ -1231,6 +1262,7 @@ class ProxyService:
                                         transform_response=transform_response,
                                         transform_stream=transform_stream,
                                         chat_lease=chat_lease,
+                                        sticky_requested=sticky_requested,
                                     )
                                 except _InlineUpstreamFailure as exc:
                                     failure = exc
@@ -1302,6 +1334,7 @@ class ProxyService:
                                     retry_afters=retry_afters,
                                     retry_state=verification_retry_state,
                                     chat_lease=chat_lease,
+                                    sticky_requested=sticky_requested,
                                 )
                                 attempts += int(verification_retry_state.get("attempts") or 0)
                                 if response is not None:
@@ -1558,6 +1591,7 @@ class ProxyService:
         retry_afters: list[int],
         retry_state: dict[str, Any],
         chat_lease: ChatSessionLease | None,
+        sticky_requested: bool,
     ) -> tuple[Response | None, ProviderSlot | None, bool, ChatSessionLease | None]:
         """Cap parked requests per client, then wait for a human.
 
@@ -1619,6 +1653,7 @@ class ProxyService:
                 retry_afters=retry_afters,
                 retry_state=retry_state,
                 chat_lease=chat_lease,
+                sticky_requested=sticky_requested,
             )
         finally:
             if parks:
@@ -1643,6 +1678,7 @@ class ProxyService:
         retry_afters: list[int],
         retry_state: dict[str, Any],
         chat_lease: ChatSessionLease | None,
+        sticky_requested: bool,
     ) -> tuple[Response | None, ProviderSlot | None, bool, ChatSessionLease | None]:
         """Pause for a human, then retry the same target once per attempt.
 
@@ -1806,6 +1842,7 @@ class ProxyService:
                             transform_response=transform_response,
                             transform_stream=transform_stream,
                             chat_lease=chat_lease,
+                            sticky_requested=sticky_requested,
                         )
                     except _InlineUpstreamFailure as exc:
                         failure = exc
@@ -1961,6 +1998,7 @@ class ProxyService:
         transform_response: Callable[[dict[str, Any]], dict[str, Any]] | None,
         transform_stream: Callable[[AsyncIterator[bytes]], AsyncIterator[bytes]] | None,
         chat_lease: ChatSessionLease | None = None,
+        sticky_requested: bool = False,
     ) -> tuple[Response, bool]:
         """Build a JSON/SSE response; the bool is True when slots transferred."""
         rewrite_model = (
@@ -1987,7 +2025,11 @@ class ProxyService:
             headers_out = self._response_headers(
                 target, request_id, limits, target_index, stream=True
             )
-            headers_out.update(self._native_chat_reused_headers(runtime, upstream, stream=True))
+            headers_out.update(
+                self._native_chat_reused_headers(
+                    runtime, upstream, stream=True, sticky_requested=sticky_requested
+                )
+            )
             if transform_stream is not None:
                 headers_out["Content-Type"] = "text/event-stream; charset=utf-8"
             generator = self._stream_body(
@@ -2089,7 +2131,9 @@ class ProxyService:
             )
         headers_out = {
             **self._response_headers(target, request_id, limits, target_index, stream=False),
-            **self._native_chat_reused_headers(runtime, upstream, stream=False),
+            **self._native_chat_reused_headers(
+                runtime, upstream, stream=False, sticky_requested=sticky_requested
+            ),
         }
         try:
             rendered = JSONResponse(
@@ -2377,17 +2421,24 @@ class ProxyService:
         upstream: httpx.Response,
         *,
         stream: bool,
+        sticky_requested: bool,
     ) -> dict[str, str]:
         """Forward the native sticky-chat reuse flag, and nothing else.
 
         The flag is streaming-only (the public contract in ``docs/api.md``):
         JSON completions never carry it. Only a native target with
-        ``chat_reuse`` enabled may report reuse, and only the exact ``true`` /
-        ``false`` values are forwarded; arbitrary upstream headers stay
-        internal. The header belongs to the successful target, so fallback and
-        retry attempts that failed never contribute one.
+        ``chat_reuse`` enabled that actually requested sticky chat for this
+        request may report reuse, and only the exact ``true`` / ``false``
+        values are forwarded; arbitrary upstream headers stay internal. The
+        header belongs to the successful target, so fallback and retry
+        attempts that failed never contribute one.
         """
-        if not stream or runtime.config.native is None or not runtime.config.chat_reuse:
+        if (
+            not stream
+            or not sticky_requested
+            or runtime.config.native is None
+            or not runtime.config.chat_reuse
+        ):
             return {}
         value = upstream.headers.get("x-freeproxy-chat-reused")
         if value in {"true", "false"}:

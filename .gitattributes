@@ -3,6 +3,7 @@
 # Shell launchers must keep LF even when the repository is checked out on
 # Windows; otherwise bash reports "bad interpreter".
 *.sh text eol=lf
+*.ts text eol=lf
 *.service text eol=lf
 .github/workflows/*.yml text eol=lf
 packaging/portable/_bootstrap.sh text eol=lf

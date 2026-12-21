@@ -14,9 +14,11 @@ from freeproxy.chat_sessions import (
     ChatSessionError,
     ChatSessionRecord,
     ChatSessionRegistry,
+    allows_sticky_chat,
     canonical_assistant_reply,
     canonical_messages,
     derive_conversation_key,
+    has_explicit_session,
     history_hash,
     tools_fingerprint,
 )
@@ -77,6 +79,22 @@ def test_invalid_explicit_header_with_short_anchor_returns_empty():
     assert key == derive_conversation_key("client-a", payload, {})
 
 
+def test_has_explicit_session_uses_sanitised_headers():
+    assert has_explicit_session({"X-Agent-Session": "agent-1"}) is True
+    assert has_explicit_session({"x-freeproxy-session": "a/b"}) is True
+    assert has_explicit_session({"x-agent-session": "///"}) is False
+    assert has_explicit_session({"x-agent-session": "   "}) is False
+    assert has_explicit_session({"x-agent-session": "éé"}) is False
+    assert has_explicit_session({}) is False
+
+
+def test_allows_sticky_chat_route_policy():
+    assert allows_sticky_chat(False, {}) is True
+    assert allows_sticky_chat(True, {}) is False
+    assert allows_sticky_chat(True, {"X-Agent-Session": "agent-1"}) is True
+    assert allows_sticky_chat(True, {"X-Agent-Session": "///"}) is False
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -84,6 +102,7 @@ def test_invalid_explicit_header_with_short_anchor_returns_empty():
         "x-freeproxy-chat-reused",
         "x-freeproxy-request-id",
         "X-FreeProxy-Session",
+        "X-FreeProxy-Stateless",
         "x-agent-session",
     ],
 )

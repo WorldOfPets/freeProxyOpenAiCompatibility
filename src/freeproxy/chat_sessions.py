@@ -242,6 +242,39 @@ def _content_text(content: Any, limit: int = CONTENT_TEXT_LIMIT) -> str:
     return ""
 
 
+def explicit_session_value(headers: Mapping[str, str]) -> str:
+    """Return the first non-empty sanitised explicit session header value."""
+    for name in EXPLICIT_SESSION_HEADERS:
+        explicit = _header_value(headers, name)
+        if not explicit:
+            continue
+        safe = "".join(ch for ch in explicit if ch.isascii() and (ch.isalnum() or ch in "._:-"))[
+            :MAX_EXPLICIT_SESSION_CHARS
+        ]
+        if safe:
+            return safe
+    return ""
+
+
+def has_explicit_session(headers: Mapping[str, str]) -> bool:
+    """True when the request carries an explicit session header after sanitisation.
+
+    ``X-FreeProxy-Session``/``X-Agent-Session`` with only invalid characters is
+    treated as absent; the rule is shared by sticky conversation keys and the
+    anonymous sticky opt-in in the HTTP routes.
+    """
+    return bool(explicit_session_value(headers))
+
+
+def allows_sticky_chat(anonymous: bool, headers: Mapping[str, str]) -> bool:
+    """True when the HTTP route should opt this request into sticky chat.
+
+    Authenticated clients always stay sticky; anonymous clients only with an
+    explicit session header after sanitisation.
+    """
+    return not anonymous or has_explicit_session(headers)
+
+
 def derive_conversation_key(
     client_id: str,
     payload: Mapping[str, Any],
@@ -261,16 +294,10 @@ def derive_conversation_key(
     ``MIN_CONVERSATION_ANCHOR_CHARS`` first user message returns an empty key
     (sticky chat is disabled for that request).
     """
-    for name in EXPLICIT_SESSION_HEADERS:
-        explicit = _header_value(headers, name)
-        if not explicit:
-            continue
-        safe = "".join(ch for ch in explicit if ch.isascii() and (ch.isalnum() or ch in "._:-"))[
-            :MAX_EXPLICIT_SESSION_CHARS
-        ]
-        if safe:
-            digest = hashlib.sha256(f"{client_id}|explicit|{safe}".encode()).hexdigest()
-            return "fp-" + digest[:32]
+    safe = explicit_session_value(headers)
+    if safe:
+        digest = hashlib.sha256(f"{client_id}|explicit|{safe}".encode()).hexdigest()
+        return "fp-" + digest[:32]
 
     messages = payload.get("messages")
     first_user = ""

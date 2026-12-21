@@ -260,10 +260,11 @@ Arena.ai — платформа сравнения, не официальный 
 `Authorization`/`X-API-Key` **никогда** не пересылаются; адаптеры — токены из `secrets/tokens.json`, GigaChat —
 OAuth из `GIGA_*`.
 
-## Sticky chat (opt-in)
+## Sticky chat
 
-`"chat_reuse": true` у native `deepseek`/`qwen`/`glm` закрепляет upstream-чат за `(provider, conversation_key)`; по
-умолчанию выключено. Контракт, echo, lease/`chat_busy`, хранилище, probe, изоляция:
+`"chat_reuse": true` у native `deepseek`/`qwen`/`glm` закрепляет upstream-чат за `(provider, conversation_key)`; в поставляемых
+`config/providers*.json` включено у `deepseek` (у `qwen`/`glm` и в опции по умолчанию — `false`). `X-FreeProxy-Stateless: 1|true`
+принудительно отключает sticky на запрос. Контракт, echo, lease/`chat_busy`, хранилище, probe, изоляция:
 [providers/sticky-chat.md](providers/sticky-chat.md).
 
 ## Добавить свой OpenAI-совместимый провайдер

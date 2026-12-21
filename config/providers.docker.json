@@ -92,6 +92,7 @@
       "timeout_seconds": 600,
       "max_retries": 0,
       "session_header": true,
+      "chat_reuse": true,
       "supports_tools": true,
       "inject_max_tokens": true,
       "verification": true,

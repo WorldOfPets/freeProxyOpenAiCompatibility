@@ -229,7 +229,7 @@ environment. Прежний флаг локального UI удалён: не�
 (health проверяет token store, для `giga` — `GIGA_*`). Алиасы — в `aliases` в конце файла. Ключи можно задавать как
 `${ENV_VAR}` или `${ENV_VAR:-default}`; отсутствие переменной без default — понятная ошибка на старте.
 
-Заголовки `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`, `x-freeproxy-request-id`, `x-freeproxy-chat-reused` зарезервированы; в `extra_headers` их быть не должно — иначе старт с ошибкой `header '...' is reserved`.
+Заголовки `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`, `x-freeproxy-stateless`, `x-freeproxy-request-id`, `x-freeproxy-chat-reused` зарезервированы; в `extra_headers` их быть не должно — иначе старт с ошибкой `header '...' is reserved`.
 `allow_insecure_http` (по умолчанию `false`) разрешает `http://` в
 `base_url`/`health_url` включённого провайдера с `auth_mode != "none"` и непустым `api_key`;
 `https://`, выключенный/`auth_mode: "none"` и пустой/placeholder-ключ — без него

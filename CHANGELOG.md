@@ -10,6 +10,18 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ## [Unreleased]
 
+### Added
+
+- Sticky chat for OpenCode sessions: shipped `config/providers.json` and
+  `config/providers.docker.json` enable `chat_reuse` for native `deepseek`,
+  `freeproxy-opencode` installs a managed `.opencode/plugins/freeproxy-sticky/index.ts`
+  plugin that pins the primary session with `X-Agent-Session` and marks
+  auxiliary requests `X-FreeProxy-Stateless: 1`, anonymous clients may opt in
+  with an explicit session header, and the new client-only
+  `X-FreeProxy-Stateless` header forces a stateless request (never forwarded
+  upstream); the sticky-chat store is process-local, so run a single gateway
+  worker (#249).
+
 ### Changed
 
 - Provider metadata and release documentation now cover all supported providers
