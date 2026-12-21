@@ -96,7 +96,9 @@ data: {"error":{"message":"Upstream stream was interrupted","type":"upstream_err
 ### Сессия и Sticky chat
 
 `X-FreeProxy-Session`/`x-agent-session`: явный приоритет, ASCII-очистка `[A-Za-z0-9._:-]`, обрезка до 128, хэш с identity
-клиента (одинаковый заголовок не смешивает); без заголовка `fp-<hash>` — из identity клиента и первого user-сообщения (без модели/алиаса).
+клиента (одинаковый заголовок не смешивает). Без заголовка session id для провайдерского `session_header`
+(`derive_session_id`) — `fp-<hash>` из client_id, requested model/alias и первого user-сообщения (смена `auto`/`coding` даёт другой id);
+conversation key Sticky chat считается отдельно и модели/алиас не включает (см. ниже).
 
 `X-FreeProxy-Stateless: 1|true` (case-insensitive) — принудительно stateless на запрос: без conversation key, lease,
 `X-FreeProxy-Chat-Key` и reuse; клиентский заголовок, upstream не пересылается.
