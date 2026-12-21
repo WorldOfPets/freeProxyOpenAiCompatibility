@@ -150,7 +150,10 @@ def _timeout_argument(value: str) -> float:
 def normalise_origin(value: str) -> str:
     """Validate a gateway origin (scheme://host[:port]) without credentials."""
     text = value.strip()
-    parts = urlsplit(text)
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        raise ValueError("base URL is malformed") from None
     if parts.scheme not in {"http", "https"} or not parts.netloc:
         raise ValueError("base URL must be an absolute http(s) URL")
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
@@ -1415,10 +1418,26 @@ def _provider_count(
 # OpenCode
 
 
-def launch_opencode(*, origin: str, cwd: Path) -> None:
+def launch_opencode(
+    *,
+    origin: str,
+    cwd: Path,
+    allow_insecure_http: bool = False,
+    already_warned: str | None = None,
+) -> None:
     """Prepare and spawn OpenCode; the parent returns without waiting."""
+
+    def emit_warning(message: str) -> None:
+        if message != already_warned:
+            print(message, file=sys.stderr)
+
     try:
-        plan, notes = opencode.prepare(base_url=f"{origin}/v1", cwd=cwd)
+        plan, notes = opencode.prepare(
+            base_url=f"{origin}/v1",
+            cwd=cwd,
+            allow_insecure_http=allow_insecure_http,
+            on_warning=emit_warning,
+        )
     except opencode.OpenCodeError as exc:
         raise UpError(exc.message, exc.hint) from None
     for note in notes:
@@ -1653,6 +1672,7 @@ def _run(args: argparse.Namespace) -> UpResult:
     # Gate the origin before any write, backup, HTTP probe, doctor run or
     # OpenCode launch: the client key must never leave over plaintext HTTP to
     # a non-loopback host without an explicit opt-in.
+    warning: str | None = None
     try:
         warning = check_http_key_safety(
             preview_origin,
@@ -2030,7 +2050,12 @@ def _run(args: argparse.Namespace) -> UpResult:
     if opencode_state == "launched":
         print()
         print("Launching OpenCode ...")
-        launch_opencode(origin=origin, cwd=cwd)
+        launch_opencode(
+            origin=origin,
+            cwd=cwd,
+            allow_insecure_http=args.allow_insecure_http,
+            already_warned=warning,
+        )
 
     return UpResult(
         origin=origin,

@@ -18,6 +18,12 @@ MALFORMED_URLS = [
     "http://127.0.0.1:notaport",
     "http:///path",
     "not-a-url",
+    "http://evil.test\\@127.0.0.1:8080/v1",
+    "http://evil.test\\@127.0.0.1:8080",
+    "http://127.0.0.1:8080\\@evil.test/v1",
+    "http://user:pass@127.0.0.1:8080",
+    "http://user@127.0.0.1:8080",
+    "http://user:pass@remote.test:8080",
 ]
 
 
@@ -61,13 +67,23 @@ def test_malformed_url_with_secret_fails_closed_without_opt_in_bypass(url: str) 
     assert check_http_key_safety(url, has_secret=False, allow_insecure_http=True) is None
 
 
-def test_malformed_url_error_does_not_echo_url_or_secret() -> None:
-    url = "http://127.0.0.1：80@evil.com:8080"
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1：80@evil.com:8080",
+        "http://user:secret@127.0.0.1:8080",
+        "http://evil.test\\@127.0.0.1:8080/v1",
+    ],
+)
+def test_malformed_url_error_does_not_echo_url_or_secret(url: str) -> None:
     with pytest.raises(InsecureHTTPError) as excinfo:
         check_http_key_safety(url, has_secret=True, allow_insecure_http=True)
     message = str(excinfo.value)
     assert "evil.com" not in message
     assert "127.0.0.1" not in message
+    assert "user" not in message
+    assert "secret" not in message
+    assert "evil.test" not in message
 
 
 def test_giga_allow_insecure_http_defaults_to_false() -> None:

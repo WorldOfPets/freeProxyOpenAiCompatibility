@@ -4,8 +4,8 @@ Keys must never travel over plaintext HTTP to a non-loopback host without an
 explicit opt-in. Loopback hosts (``127.0.0.1``, ``::1``, ``localhost``) stay
 usable for local gateways but emit a warning when a key would be sent.
 Non-loopback ``http://`` requires ``--allow-insecure-http`` and also warns.
-Malformed URLs fail closed when a key would be sent and cannot be overridden
-with ``--allow-insecure-http``.
+Malformed URLs (including userinfo or a backslash in the netloc) fail closed
+when a key would be sent and cannot be overridden with ``--allow-insecure-http``.
 
 Failure contract for :func:`check_http_key_safety`:
 
@@ -19,8 +19,18 @@ Failure contract for :func:`check_http_key_safety`:
 * ``freeproxy-up`` converts a refusal into an ``UpError`` (exit code 1) before
   any HTTP request, doctor run, file write, backup or ``--keyless-ui`` admin-key
   clear.
+* ``freeproxy-opencode`` checks the resolved gateway URL plus ``baseURL``
+  values for OpenCode providers that receive ``FREEPROXY_API_KEY`` in local
+  ``opencode.jsonc``, ``.opencode/opencode.json(c)``, ``opencode.json`` and
+  global/system OpenCode configs that exist (``$XDG_CONFIG_HOME`` or
+  ``~/.config/opencode``, ``/etc/opencode``, macOS Application Support);
+  invalid/unreadable, oversized (>1 MiB) or overly nested JSONC fails closed.
+  A refusal becomes an ``OpenCodeError`` (exit code 1) before any gateway probe,
+  binary lookup, config write or dry-run.
+* ``scripts/smoke.py`` prints ``FAIL`` and exits 1 before any HTTP request.
 
-Warnings are written to stderr only and never contain the key value.
+Warnings are written to stderr only and never contain the key value. Launchers
+emit them before gateway probes, binary lookup and config writes.
 """
 
 from __future__ import annotations
@@ -56,11 +66,18 @@ def _parse_url(base_url: str) -> tuple[str, str] | None:
 
     ``urlsplit`` rejects NFKC-confusable netlocs (for example a full-width
     colon) and malformed IPv6 brackets; accessing ``port`` validates the port.
-    Missing http(s) scheme or host is also malformed for key-safety purposes.
-    The raw URL is never echoed in errors because it may contain userinfo.
+    Userinfo (``@``/username/password) and backslashes in the netloc are
+    rejected because WHATWG parsers (Node/Bun) can resolve them to a different
+    host than Python ``urlsplit``. Missing http(s) scheme or host is also
+    malformed for key-safety purposes. The raw URL is never echoed in errors
+    because it may contain userinfo.
     """
     try:
         parts = urlsplit(base_url.strip())
+        if "@" in parts.netloc or "\\" in parts.netloc:
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
         host = (parts.hostname or "").strip().lower()
         _ = parts.port
     except ValueError:

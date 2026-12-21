@@ -1,22 +1,24 @@
 """Launcher that wires FreeProxyAPI into OpenCode.
 
-The launcher checks the running gateway, makes sure a project ``opencode.jsonc``
-and the managed sticky-chat plugin exist, exports the first client API key into
-the child environment and then replaces itself with the OpenCode process. It
-never prints key values: the dry run only reports the environment variable name
-and a redacted marker.
+The launcher checks the running gateway and the local/global OpenCode configs
+that may receive the client key, makes sure a project ``opencode.jsonc`` and the
+managed sticky-chat plugin exist, exports the first client API key into the
+child environment and then replaces itself with the OpenCode process. It never
+prints key values: the dry run only reports the environment variable name and a
+redacted marker.
 """
 
 from __future__ import annotations
 
 import argparse
 import errno
+import json
 import os
 import shlex
 import shutil
 import stat
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,6 +30,7 @@ from pydantic import ValidationError
 
 from .cli_io import make_output_robust
 from .config import Settings, validation_errors
+from .http_safety import InsecureHTTPError, check_http_key_safety
 from .opencode_plugin import ensure_plugin as _ensure_plugin
 from .setup.backup import atomic_write_bytes
 from .tty import can_launch_tui
@@ -35,6 +38,26 @@ from .tty import can_launch_tui
 CONFIG_NAME = "opencode.jsonc"
 EXAMPLE_RELATIVE = Path("examples") / CONFIG_NAME
 KEY_ENV_NAME = "FREEPROXY_API_KEY"
+_KEY_ENV_NAME_CASEFOLD = KEY_ENV_NAME.casefold()
+_KEY_ENV_REFERENCE_CASEFOLD = f"{{env:{KEY_ENV_NAME}}}".casefold()
+_MAX_CONFIG_BYTES = 1024 * 1024
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_EXTRA_CONFIG_PATHS = (
+    Path(".opencode") / "opencode.jsonc",
+    Path(".opencode") / "opencode.json",
+    Path("opencode.json"),
+)
+_GLOBAL_CONFIG_PATHS = (
+    Path("opencode") / "opencode.jsonc",
+    Path("opencode") / "opencode.json",
+)
+_SYSTEM_CONFIG_PATHS = (
+    Path("/etc/opencode/opencode.jsonc"),
+    Path("/etc/opencode/opencode.json"),
+    Path("/Library/Application Support/opencode/opencode.jsonc"),
+    Path("/Library/Application Support/opencode/opencode.json"),
+)
 # OpenCode needs a non-empty value even when the gateway runs anonymously.
 ANONYMOUS_KEY = "local"
 _NETWORK_TIMEOUT_SECONDS = 3.0
@@ -69,7 +92,10 @@ class OpenCodeError(Exception):
 def normalise_base_url(value: str) -> str:
     """Validate a gateway base URL and return it with an explicit ``/v1`` path."""
     text = value.strip()
-    parts = urlsplit(text)
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        raise ValueError("base URL is malformed") from None
     if parts.scheme not in {"http", "https"} or not parts.netloc:
         raise ValueError("base URL must be an absolute http(s) URL")
     # Never echo userinfo: credentials in --base-url would leak into the output.
@@ -209,6 +235,294 @@ def _example_path() -> Path | None:
             if candidate.is_file():
                 return candidate
     return None
+
+
+def _strip_jsonc_comments(text: str) -> str:
+    """Remove ``//`` and ``/* */`` comments outside JSON strings."""
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    in_string = False
+    escaped = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if char == "/" and index + 1 < length:
+            next_char = text[index + 1]
+            if next_char == "/":
+                index += 2
+                while index < length and text[index] not in "\r\n":
+                    index += 1
+                out.append(" ")
+                continue
+            if next_char == "*":
+                index += 2
+                closed = False
+                while index < length:
+                    if text[index] == "*" and index + 1 < length and text[index + 1] == "/":
+                        index += 2
+                        closed = True
+                        break
+                    index += 1
+                if not closed:
+                    raise ValueError("unterminated JSONC block comment")
+                out.append(" ")
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """Drop commas directly before ``}`` or ``]`` outside JSON strings."""
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    in_string = False
+    escaped = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < length and text[lookahead] in " \t\r\n":
+                lookahead += 1
+            previous = index - 1
+            while previous >= 0 and text[previous] in " \t\r\n":
+                previous -= 1
+            if (
+                lookahead < length
+                and text[lookahead] in "}]"
+                and previous >= 0
+                and text[previous] not in "[{,"
+            ):
+                index += 1
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _parse_jsonc(text: str) -> object:
+    cleaned = _strip_trailing_commas(_strip_jsonc_comments(text))
+    return json.loads(cleaned)
+
+
+def _is_key_env_name(value: object) -> bool:
+    return isinstance(value, str) and value.casefold() == _KEY_ENV_NAME_CASEFOLD
+
+
+def _references_client_key(value: object) -> bool:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _KEY_ENV_REFERENCE_CASEFOLD in item.casefold():
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+def _provider_uses_client_key(provider_id: object, block: dict[object, object]) -> bool:
+    if isinstance(provider_id, str) and provider_id == "freeproxy":
+        return True
+    env = block.get("env")
+    if _is_key_env_name(env):
+        return True
+    if isinstance(env, list) and any(_is_key_env_name(item) for item in env):
+        return True
+    return _references_client_key(block)
+
+
+def _collect_base_urls(value: object, out: list[str]) -> None:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str) and key.lower() == "baseurl" and isinstance(child, str):
+                    out.append(child)
+                else:
+                    stack.append(child)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _config_base_urls(data: object) -> list[str]:
+    if not isinstance(data, dict):
+        return []
+    providers = data.get("providers")
+    if not isinstance(providers, dict):
+        return []
+    urls: list[str] = []
+    for provider_id, block in providers.items():
+        if not isinstance(block, dict):
+            continue
+        if _provider_uses_client_key(provider_id, block):
+            _collect_base_urls(block, urls)
+    return urls
+
+
+def _read_config_jsonc(path: Path) -> object:
+    flags = os.O_RDONLY | _O_BINARY | _O_NONBLOCK
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise OpenCodeError(
+            f"cannot read OpenCode config {path} ({reason}).",
+            "Fix file permissions or replace it with a valid opencode.jsonc.",
+        ) from None
+    try:
+        try:
+            info = os.fstat(descriptor)
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            raise OpenCodeError(
+                f"cannot read OpenCode config {path} ({reason}).",
+                "Fix file permissions or replace it with a valid opencode.jsonc.",
+            ) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise OpenCodeError(
+                f"cannot read OpenCode config {path}: not a regular file.",
+                "Replace it with a valid regular opencode.jsonc.",
+            )
+        if info.st_size > _MAX_CONFIG_BYTES:
+            raise OpenCodeError(
+                f"OpenCode config {path} is too large (limit {_MAX_CONFIG_BYTES} bytes).",
+                "Use a smaller valid opencode.jsonc; oversized configs are refused before sending the key.",
+            )
+        chunks: list[bytes] = []
+        remaining = _MAX_CONFIG_BYTES + 1
+        while remaining > 0:
+            try:
+                chunk = os.read(descriptor, min(65536, remaining))
+            except OSError as exc:
+                reason = exc.strerror or type(exc).__name__
+                raise OpenCodeError(
+                    f"cannot read OpenCode config {path} ({reason}).",
+                    "Fix file permissions or replace it with a valid opencode.jsonc.",
+                ) from None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(descriptor)
+    if len(raw) > _MAX_CONFIG_BYTES:
+        raise OpenCodeError(
+            f"OpenCode config {path} is too large (limit {_MAX_CONFIG_BYTES} bytes).",
+            "Use a smaller valid opencode.jsonc; oversized configs are refused before sending the key.",
+        )
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeError:
+        raise OpenCodeError(
+            f"cannot read OpenCode config {path}: not valid UTF-8.",
+            "Fix the config encoding or replace it with a valid opencode.jsonc.",
+        ) from None
+    try:
+        data = _parse_jsonc(text)
+    except RecursionError:
+        raise OpenCodeError(
+            f"invalid JSONC in OpenCode config {path}: nesting is too deep.",
+            "Fix the config syntax; invalid configs are refused before sending the key.",
+        ) from None
+    except ValueError as exc:
+        raise OpenCodeError(
+            f"invalid JSONC in OpenCode config {path}: {exc}",
+            "Fix the config syntax; invalid configs are refused before sending the key.",
+        ) from None
+    if not isinstance(data, dict):
+        raise OpenCodeError(
+            f"invalid OpenCode config {path}: expected a JSON object.",
+            "Fix the config; invalid configs are refused before sending the key.",
+        )
+    return data
+
+
+def _user_config_base() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser()
+    return Path.home() / ".config"
+
+
+def _opencode_config_paths(root: Path, *, force_config: bool, dry_run: bool) -> list[Path]:
+    """Configs OpenCode may load for this run, including local/global overrides."""
+    paths: list[Path] = []
+    project = root / CONFIG_NAME
+    use_example = False
+    if force_config and not dry_run:
+        use_example = True
+    elif os.path.lexists(project):
+        paths.append(project)
+    else:
+        use_example = True
+    if use_example:
+        example = _example_path()
+        if example is not None and os.path.lexists(example):
+            paths.append(example)
+    for relative in _EXTRA_CONFIG_PATHS:
+        candidate = root / relative
+        if os.path.lexists(candidate):
+            paths.append(candidate)
+    user_base = _user_config_base()
+    for relative in _GLOBAL_CONFIG_PATHS:
+        candidate = user_base / relative
+        if os.path.lexists(candidate):
+            paths.append(candidate)
+    for candidate in _SYSTEM_CONFIG_PATHS:
+        if os.path.lexists(candidate):
+            paths.append(candidate)
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in paths:
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def _opencode_config_base_urls(root: Path, *, force_config: bool, dry_run: bool) -> list[str]:
+    urls: list[str] = []
+    for path in _opencode_config_paths(root, force_config=force_config, dry_run=dry_run):
+        urls.extend(_config_base_urls(_read_config_jsonc(path)))
+    return urls
 
 
 def _backup_base(target: Path) -> Path:
@@ -395,6 +709,7 @@ class LaunchPlan:
     env: dict[str, str]
     base_url: str
     is_client_key: bool
+    warning: str | None = None
 
 
 def prepare(
@@ -406,13 +721,18 @@ def prepare(
     force_config: bool = False,
     dry_run: bool = False,
     cwd: Path | None = None,
+    allow_insecure_http: bool = False,
+    on_warning: Callable[[str], None] | None = None,
 ) -> tuple[LaunchPlan, list[str]]:
     """Validate settings/gateway/binary and return a launch plan plus notes.
 
     Raises :class:`OpenCodeError` for any user-facing problem. The plan keeps the
     key inside its ``env`` mapping; callers must never print it. With
     ``dry_run`` neither the config nor the sticky-chat plugin is created,
-    replaced or backed up.
+    replaced or backed up. OpenCode config ``baseURL`` values that receive the
+    key are checked together with ``base_url`` before the gateway probe, binary
+    lookup or config/plugin write; *on_warning* receives each unique warning
+    immediately after that gate.
     """
     settings = _load_settings()
     try:
@@ -423,6 +743,41 @@ def prepare(
         # any future bind-host form from printing a traceback.
         raise OpenCodeError(f"invalid gateway URL: {exc}") from None
     api_key, is_client_key = _client_key(settings)
+    root = cwd if cwd is not None else Path.cwd()
+    config_urls = _opencode_config_base_urls(root, force_config=force_config, dry_run=dry_run)
+    safety_urls: list[str] = []
+    for url in (resolved, *config_urls):
+        if url not in safety_urls:
+            safety_urls.append(url)
+    # Gate before the gateway probe, binary lookup and config write: never send
+    # the client key over plaintext HTTP to a non-loopback host without opt-in.
+    # OpenCode sends FREEPROXY_API_KEY to baseURLs in local, global and system configs too.
+    warnings: list[str] = []
+    for url in safety_urls:
+        try:
+            item = check_http_key_safety(
+                url,
+                has_secret=is_client_key,
+                allow_insecure_http=allow_insecure_http,
+            )
+        except InsecureHTTPError as exc:
+            message = str(exc)
+            # A malformed URL is never overridable, so do not suggest the flag there.
+            hint = (
+                None
+                if "malformed base URL" in message
+                else (
+                    "Use an https:// gateway URL or pass --allow-insecure-http to explicitly "
+                    "allow sending the client key over plaintext HTTP."
+                )
+            )
+            raise OpenCodeError(message, hint) from None
+        if item is not None and item not in warnings:
+            warnings.append(item)
+    warning = "\n".join(warnings) if warnings else None
+    if on_warning is not None:
+        for item in warnings:
+            on_warning(item)
 
     problem = _gateway_problem(resolved, api_key)
     if problem is not None:
@@ -441,7 +796,11 @@ def prepare(
     env = os.environ.copy()
     env[KEY_ENV_NAME] = api_key
     return LaunchPlan(
-        command=command, env=env, base_url=resolved, is_client_key=is_client_key
+        command=command,
+        env=env,
+        base_url=resolved,
+        is_client_key=is_client_key,
+        warning=warning,
     ), notes
 
 
@@ -454,6 +813,10 @@ def _print_error(error: OpenCodeError) -> None:
     print(f"freeproxy-opencode: error: {error.message}", file=sys.stderr)
     if error.hint:
         print(f"  hint: {error.hint}", file=sys.stderr)
+
+
+def _print_warning(message: str) -> None:
+    print(message, file=sys.stderr)
 
 
 def _render_dry_run(command: Sequence[str], base_url: str) -> str:
@@ -494,6 +857,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="do not pass --standalone to OpenCode",
     )
+    parser.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="allow sending the client API key over plaintext HTTP to a non-loopback host",
+    )
     return parser
 
 
@@ -522,6 +890,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             passthrough=passthrough,
             force_config=args.force,
             dry_run=args.dry_run,
+            allow_insecure_http=args.allow_insecure_http,
+            on_warning=_print_warning,
         )
         for note in notes:
             print(note)

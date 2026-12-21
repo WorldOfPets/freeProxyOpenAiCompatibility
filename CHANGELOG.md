@@ -189,6 +189,16 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   `--allow-insecure-http` in CLIs, `allow_insecure_http: true` in provider
   configs, and `GIGA_ALLOW_INSECURE_HTTP=true` for GigaChat `http://` URLs;
   loopback HTTP warns without printing keys (#222).
+- The plaintext-HTTP client-key guard now also covers `freeproxy-opencode`
+  (error and exit 1 before gateway probes or config writes, including
+  `--dry-run`) and `scripts/smoke.py` (`FAIL` and exit 1 before requests). Both
+  accept `--allow-insecure-http` and warn on loopback HTTP without printing key
+  values; the OpenCode launcher also checks `baseURL` values for providers that
+  receive `FREEPROXY_API_KEY` in local, global user and existing system OpenCode
+  configs (`opencode.jsonc`, `.opencode/opencode.json(c)`, `opencode.json`,
+  `$XDG_CONFIG_HOME`/`~/.config/opencode`, `/etc/opencode`), rejects invalid or
+  overly nested JSONC before probes or writes, emits warnings before probes or
+  writes, and skips duplicate warnings from `freeproxy-up` (#246).
 - `freeproxy-auth export` now validates Qwen account IDs from the untrusted
   `FreeQwenApi/session/tokens.json`, regenerates unsafe IDs while preserving
   their records, drops non-object records with a `tokens.json.bak-*` backup, and
