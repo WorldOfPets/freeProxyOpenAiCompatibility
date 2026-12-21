@@ -1,0 +1,315 @@
+"""JSON envelope, typed errors and secret redaction for ``freeproxy-ctl``.
+
+Every invocation writes exactly one ASCII-safe JSON object to stdout with a
+trailing newline. Normal runs keep stderr empty. Error envelopes never include
+seeded secret values, labelled credentials or raw log lines.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from ..cli_io import json_dumps
+from ..sanitize import redact_text as sanitize_redact_text
+
+SCHEMA_VERSION = 1
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_INTERRUPTED = 130
+
+_SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "COOKIE", "PASSPHRASE")
+_CONFIG_SECRET_MARKERS = ("key", "token", "secret", "password", "cookie")
+_MIN_SECRET_LENGTH = 4
+_SPLIT_RE = re.compile(r"[,\r\n]+")
+_ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@\"'<>]+@")
+
+
+@dataclass
+class ContractError(Exception):
+    """Typed operation/usage failure rendered as the error envelope."""
+
+    code: str
+    message: str
+    hint: str | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+    exit_code: int = EXIT_ERROR
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        hint: str | None = None,
+        details: Mapping[str, Any] | None = None,
+        exit_code: int = EXIT_ERROR,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+        self.details = dict(details or {})
+        self.exit_code = exit_code
+
+
+def success(
+    command: str,
+    data: Mapping[str, Any] | Any,
+    warnings: Sequence[str] = (),
+) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": True,
+        "command": command,
+        "data": data,
+        "warnings": list(warnings),
+    }
+
+
+def error(
+    command: str,
+    *,
+    code: str,
+    message: str,
+    hint: str | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": False,
+        "command": command,
+        "error": {
+            "code": code,
+            "message": message,
+            "hint": hint,
+            "details": dict(details or {}),
+        },
+    }
+
+
+def _add_secret(found: set[str], value: str) -> None:
+    text = value.strip()
+    if len(text) >= _MIN_SECRET_LENGTH:
+        found.add(text)
+
+
+def _split_values(value: object) -> list[str]:
+    return [item.strip() for item in _SPLIT_RE.split(str(value)) if item.strip()]
+
+
+def _env_lookup(values: Mapping[str, str], name: str) -> str | None:
+    for key, value in values.items():
+        if key.upper() == name.upper():
+            stripped = str(value).strip()
+            if stripped:
+                return stripped
+    return None
+
+
+def _add_url_userinfo(found: set[str], value: object) -> None:
+    for item in _split_values(value):
+        if "://" not in item or "@" not in item:
+            continue
+        try:
+            parts = urlsplit(item)
+        except ValueError:
+            continue
+        if parts.password:
+            _add_secret(found, parts.password)
+        if parts.username:
+            _add_secret(found, parts.username)
+
+
+def _collect_config_secrets(found: set[str], data: object, values: Mapping[str, str]) -> None:
+    stack: list[object] = [data]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str):
+                    lower = key.lower()
+                    if (
+                        any(marker in lower for marker in _CONFIG_SECRET_MARKERS)
+                        and isinstance(child, str)
+                        and child.strip()
+                        and "${" not in child
+                    ):
+                        _add_secret(found, child)
+                if isinstance(child, str):
+                    for match in _ENV_REF_RE.finditer(child):
+                        resolved = _env_lookup(values, match.group(1))
+                        if resolved:
+                            _add_secret(found, resolved)
+                stack.append(child)
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, str):
+            for match in _ENV_REF_RE.finditer(item):
+                resolved = _env_lookup(values, match.group(1))
+                if resolved:
+                    _add_secret(found, resolved)
+
+
+def _read_config_secrets(found: set[str], values: Mapping[str, str], cwd: Path) -> None:
+    raw_path = _env_lookup(values, "FP_PROVIDERS_FILE") or "config/providers.json"
+    providers_file = Path(raw_path)
+    if not providers_file.is_absolute():
+        providers_file = cwd / providers_file
+    candidates = [providers_file]
+    local_override = providers_file.with_name("providers.local.json")
+    if local_override != providers_file:
+        candidates.append(local_override)
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        _collect_config_secrets(found, data, values)
+
+
+def secret_values(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Collect current secret-like values from ``.env``, env and providers config.
+
+    Only values are returned, never names or file contents. Lists are split on
+    commas/newlines; URL userinfo is extracted from any value (including
+    HTTP_PROXY/HTTPS_PROXY); ``${VAR}`` references and literal secret keys in
+    ``config/providers.json`` (and ``providers.local.json``) are included.
+    """
+    values: dict[str, str] = {}
+    cwd = Path.cwd()
+    try:
+        from .. import paths, up
+
+        cwd = paths.working_dir()
+        values.update(up.read_dotenv(cwd))
+    except Exception:  # pragma: no cover - diagnostics must never fail on redaction
+        pass
+    values.update(dict(os.environ) if env is None else dict(env))
+
+    found: set[str] = set()
+    for name, value in values.items():
+        upper = name.upper()
+        if any(marker in upper for marker in _SECRET_MARKERS):
+            for item in _split_values(value):
+                _add_secret(found, item)
+        _add_url_userinfo(found, value)
+    _read_config_secrets(found, values, cwd)
+    return tuple(sorted(found, key=len, reverse=True))
+
+
+def replace_secrets(text: str, secrets: Sequence[str]) -> str:
+    payload = text
+    for secret in secrets:
+        if secret and secret in payload:
+            payload = payload.replace(secret, "<redacted>")
+    return payload
+
+
+def strip_url_userinfo(text: str) -> str:
+    """Remove ``user:pass@`` from any URL-like string in *text*."""
+    return _URL_USERINFO_RE.sub(r"\1", text)
+
+
+def redact_message(
+    text: str,
+    secrets: Sequence[str],
+    *,
+    limit: int = 4000,
+    redact_bare_tokens: bool = True,
+) -> str:
+    """Redact one free-form message with seeded values and generic patterns."""
+    payload = replace_secrets(str(text), secrets)
+    payload = strip_url_userinfo(payload)
+    payload = sanitize_redact_text(
+        payload,
+        limit=limit,
+        redact_bare_tokens=redact_bare_tokens,
+    )
+    payload = replace_secrets(payload, secrets)
+    return strip_url_userinfo(payload)[:limit]
+
+
+def redact_tree(
+    value: Any,
+    secrets: Sequence[str],
+    *,
+    redact_bare_tokens: bool = True,
+) -> Any:
+    """Sanitize every string in a JSON payload.
+
+    ``redact_bare_tokens=False`` preserves structured identifiers (session or
+    verification IDs) while still removing headers, Bearer/sk tokens, URL
+    userinfo and absolute paths.
+    """
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return redact_message(value, secrets, redact_bare_tokens=redact_bare_tokens)
+    if isinstance(value, Mapping):
+        return {
+            redact_message(
+                str(key), secrets, limit=1000, redact_bare_tokens=redact_bare_tokens
+            ): redact_tree(item, secrets, redact_bare_tokens=redact_bare_tokens)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [redact_tree(item, secrets, redact_bare_tokens=redact_bare_tokens) for item in value]
+    return redact_message(str(value), secrets, redact_bare_tokens=redact_bare_tokens)
+
+
+def render(envelope: Mapping[str, Any], *, secrets: Sequence[str] = ()) -> str:
+    """Redact *envelope* and serialize it as one ASCII-safe JSON line."""
+    payload = dict(envelope)
+    payload["command"] = redact_message(str(payload.get("command", "")), secrets, limit=200)
+    if payload.get("ok") is True:
+        payload["data"] = redact_tree(payload.get("data"), secrets, redact_bare_tokens=False)
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list):
+            payload["warnings"] = [
+                redact_message(str(item), secrets, limit=1000) for item in warnings
+            ]
+    else:
+        raw_error = payload.get("error")
+        if isinstance(raw_error, Mapping):
+            details = raw_error.get("details")
+            hint = raw_error.get("hint")
+            payload["error"] = {
+                "code": redact_message(str(raw_error.get("code", "")), secrets, limit=200),
+                "message": redact_message(str(raw_error.get("message", "")), secrets),
+                "hint": (redact_message(str(hint), secrets) if hint is not None else None),
+                "details": redact_tree(
+                    details if details is not None else {},
+                    secrets,
+                    redact_bare_tokens=True,
+                ),
+            }
+    return json_dumps(payload, separators=(",", ":")) + "\n"
+
+
+__all__ = [
+    "EXIT_ERROR",
+    "EXIT_INTERRUPTED",
+    "EXIT_OK",
+    "EXIT_USAGE",
+    "SCHEMA_VERSION",
+    "ContractError",
+    "error",
+    "redact_message",
+    "redact_tree",
+    "render",
+    "replace_secrets",
+    "secret_values",
+    "strip_url_userinfo",
+    "success",
+]

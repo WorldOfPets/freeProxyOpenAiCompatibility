@@ -50,7 +50,7 @@ OpenCode только с `--opencode`.
 `.env` шире `0600` ужимается; невалидный `GIGA_CA_BUNDLE` переустанавливается. Матрица admin-key:
 [configuration.md](configuration.md#fp_admin_api_key-и-fp_local_ui-при-freeproxy-up).
 
-Режимы: `--dry-run`, `--opencode`/`--no-opencode`, `--no-start`, `--yes` (CA без вопроса), `--force-env` (пересоздать `.env` с
+Режимы: `--dry-run`, `--opencode`/`--no-opencode`, `--no-start`, `--no-open` (не открывать UI в браузере), `--yes` (CA без вопроса), `--force-env` (пересоздать `.env` с
 бэкапом/новым клиентским ключом; прежний реальный `FP_ADMIN_API_KEY` ротируется, admin-защита сохраняется, keyless для него — только с
 `--keyless-ui`), `--keyless-ui` (явно очистить `FP_ADMIN_API_KEY` с бэкапом и включить keyless loopback UI; отказ при
 непустом ключе/ложном `FP_LOCAL_UI` в процессе и без `--force` на не-loopback/trust-proxy), `--port`/`--base-url` (взаимоисключающие, иначе код
@@ -91,10 +91,12 @@ uv run freeproxy-help --json       # реестр {"commands": [...]}
 `--json` ASCII-safe (`\uXXXX`); не-UTF консоль заменяет непечатаемые символы на `?` (stderr: `\uXXXX`). Полный текст: `chcp 65001` или
 `PYTHONIOENCODING=utf-8`.
 
+Desktop/GUI: машинный JSON-контракт `freeproxy-ctl` (оболочка, команды, коды выхода) - [desktop-contract.md](desktop-contract.md).
+
 ## HTTP и API-ключи в CLI
 
 `freeproxy-status`, `freeproxy-check`, `freeproxy-verify`, `freeproxy-setup`, `freeproxy-init`,
-`freeproxy-models`, `freeproxy-doctor`, `freeproxy-up`, `freeproxy-opencode` и `scripts/smoke.py`
+`freeproxy-models`, `freeproxy-doctor`, `freeproxy-up`, `freeproxy-opencode`, `freeproxy-ctl` и `scripts/smoke.py`
 проверяют адрес до отправки ключа:
 
 - `https://` — без предупреждений.

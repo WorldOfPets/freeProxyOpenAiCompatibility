@@ -818,17 +818,18 @@ def _force_fallback(*, dry_run: bool) -> DownResult:
     return _stop_verified(pid, pid_file=None)
 
 
-def _run(args: argparse.Namespace) -> tuple[DownResult, int]:
+def stop_gateway(*, force: bool = False, dry_run: bool = False) -> tuple[DownResult, int]:
+    """Stop the background gateway; shared by the CLI and the desktop contract."""
     path = pid_path()
     pid = state.read_pid(path)
 
     if pid is not None and not state.pid_alive(pid):
         # Stale PID file: the process is gone.
-        if args.force:
-            fallback = _force_fallback(dry_run=args.dry_run)
+        if force:
+            fallback = _force_fallback(dry_run=dry_run)
             if fallback.action != "none":
                 return fallback, _exit_code(fallback)
-        if args.dry_run:
+        if dry_run:
             return DownResult(False, pid, "would-remove-stale", False), 0
         error = _remove_stale(path)
         if error is not None:
@@ -837,22 +838,22 @@ def _run(args: argparse.Namespace) -> tuple[DownResult, int]:
 
     if pid is None:
         if path.exists():
-            if args.force:
-                fallback = _force_fallback(dry_run=args.dry_run)
+            if force:
+                fallback = _force_fallback(dry_run=dry_run)
                 if fallback.action != "none":
                     return fallback, _exit_code(fallback)
-            if args.dry_run:
+            if dry_run:
                 return DownResult(False, None, "would-remove-stale", False), 0
             error = _remove_stale(path)
             if error is not None:
                 return DownResult(False, None, "error", False, error), 1
             return DownResult(False, None, "removed-stale", False), 0
-        if args.force:
-            fallback = _force_fallback(dry_run=args.dry_run)
+        if force:
+            fallback = _force_fallback(dry_run=dry_run)
             return fallback, _exit_code(fallback)
         return DownResult(False, None, "none", False), 0
 
-    if args.dry_run:
+    if dry_run:
         if not _is_gateway_process(pid):
             return (
                 DownResult(
@@ -869,6 +870,10 @@ def _run(args: argparse.Namespace) -> tuple[DownResult, int]:
 
     result = _stop_verified(pid, pid_file=path)
     return result, _exit_code(result)
+
+
+def _run(args: argparse.Namespace) -> tuple[DownResult, int]:
+    return stop_gateway(force=args.force, dry_run=args.dry_run)
 
 
 def _exit_code(result: DownResult) -> int:

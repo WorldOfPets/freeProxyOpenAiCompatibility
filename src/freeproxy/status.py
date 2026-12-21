@@ -176,6 +176,11 @@ def _base_url_argument(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def base_url_argument(value: str) -> str:
+    """Public argparse type for a gateway origin URL."""
+    return _base_url_argument(value)
+
+
 def _json_body(response: httpx.Response) -> Any:
     try:
         return response.json()
@@ -251,6 +256,41 @@ def _client_key(settings: Settings | None, raw: dict[str, str]) -> str:
         if key and not is_placeholder_key(key):
             return key
     return ""
+
+
+def read_sources(cwd: Path) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """Public wrapper for the read-only environment source helper."""
+    return _read_sources(cwd)
+
+
+def read_env(cwd: Path) -> tuple[dict[str, str], str | None]:
+    """Public wrapper for the merged environment helper."""
+    return _read_env(cwd)
+
+
+def load_settings(env_file: Path | None) -> tuple[Settings | None, str | None]:
+    """Public wrapper for settings loading."""
+    return _load_settings(env_file)
+
+
+def host_port(settings: Settings | None, raw: dict[str, str]) -> tuple[str, int]:
+    """Public wrapper for effective gateway host/port resolution."""
+    return _host_port(settings, raw)
+
+
+def gateway_base(host: str, port: int) -> str:
+    """Public wrapper for building the local gateway base URL."""
+    return _gateway_base(host, port)
+
+
+def admin_key(settings: Settings | None, raw: dict[str, str]) -> str:
+    """Public wrapper for the effective admin key (value never printed)."""
+    return _admin_key(settings, raw)
+
+
+def client_key(settings: Settings | None, raw: dict[str, str]) -> str:
+    """Public wrapper for the effective client key (value never printed)."""
+    return _client_key(settings, raw)
 
 
 def _empty_gateway(base_url: str) -> dict[str, Any]:

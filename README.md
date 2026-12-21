@@ -174,7 +174,7 @@ keyless UI и открывает браузер; существующий реа
   `FP_TRUST_PROXY_HEADERS` — только для доверенного прокси из `FP_TRUSTED_PROXIES`.
 - Не логируйте/не коммитьте `.env`, `secrets/`, browser-профили, токены. GigaChat/YandexGPT — официальные платные API (`GIGA_*`, `YANDEX_*`). Правила — [SECURITY.md](SECURITY.md).
 - Ключи не передаются по plaintext HTTP на не-loopback хост без `--allow-insecure-http`
-  (`freeproxy-status`/`-check`/`-verify`/`-setup`/`-init`/`-models`/`-doctor`/`-up`/`-opencode` и `scripts/smoke.py`; loopback `http://` —
+  (`freeproxy-status`/`-check`/`-verify`/`-setup`/`-init`/`-models`/`-doctor`/`-up`/`-opencode`/`freeproxy-ctl` и `scripts/smoke.py`; loopback `http://` —
   предупреждение в stderr, кроме `doctor`; отказ — до запросов/записи, `opencode` выходит с кодом `1`, `smoke.py` печатает `FAIL` и код `1`;
   `opencode` также проверяет `baseURL` провайдера с ключом в локальных и глобальных/системных конфигах OpenCode
   (`opencode.jsonc`/`.opencode/opencode.json(c)`/`opencode.json`, `$XDG_CONFIG_HOME`/`~/.config`) и отказывает на битом JSONC,
@@ -188,7 +188,7 @@ keyless UI и открывает браузер; существующий реа
 - **Старт:** [С нуля](docs/getting-started.md) · [Установка](docs/installation.md) · [Конфигурация](docs/configuration.md) · [Portable](docs/portable.md)
 - **Провайдеры:** [Обзор](docs/providers.md) · [GigaChat](docs/gigachat.md) · [YandexGPT](docs/providers/yandexgpt.md) · [Arena](docs/providers/arena-experimental.md) · [Sticky chat](docs/providers/sticky-chat.md)
 - **API и клиенты:** [API](docs/api.md) · [OpenCode](docs/opencode.md) · [Агенты](docs/agents.md) · [UI](docs/ui.md)
-- **Эксплуатация:** [Диагностика](docs/troubleshooting.md) · [Лимиты](docs/rate-limiting.md) · [Egress-прокси](docs/egress-proxy.md) · [Архитектура](docs/architecture.md) · [Глоссарий](docs/installation.md#глоссарий)
+- **Эксплуатация:** [Диагностика](docs/troubleshooting.md) · [Desktop-контракт](docs/desktop-contract.md) · [Лимиты](docs/rate-limiting.md) · [Egress-прокси](docs/egress-proxy.md) · [Архитектура](docs/architecture.md) · [Глоссарий](docs/installation.md#глоссарий)
 - **Разработка:** [Contributing](CONTRIBUTING.md) · [Releases](CONTRIBUTING.md#releases) · [CHANGELOG](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## Разработка

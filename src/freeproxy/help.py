@@ -122,6 +122,11 @@ COMMANDS: tuple[Command, ...] = (
         "Офлайн-справка по всем командам.",
         module="freeproxy.help",
     ),
+    Command(
+        "freeproxy-ctl",
+        "Машинный JSON-контракт для desktop-приложения.",
+        module="freeproxy.contract.cli",
+    ),
 )
 
 COMMANDS_BY_NAME: dict[str, Command] = {command.name: command for command in COMMANDS}

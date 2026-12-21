@@ -99,10 +99,17 @@ FP_LOCAL_UI=false
 class UpError(Exception):
     """A user-facing failure with an actionable hint."""
 
-    def __init__(self, message: str, hint: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        hint: str | None = None,
+        *,
+        code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.hint = hint
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -119,6 +126,10 @@ class UpResult:
     log_path: Path | None
     provider_count: int | None
     opencode: str
+    pid: int | None = None
+    action: str = "started"
+    ready: bool = False
+    providers: list[str] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +223,11 @@ def _repo_root(start: Path) -> Path | None:
         if (candidate / "pyproject.toml").is_file():
             return candidate
     return None
+
+
+def repo_root(start: Path) -> Path | None:
+    """Public wrapper: nearest parent directory with ``pyproject.toml``."""
+    return _repo_root(start)
 
 
 def _template_text(cwd: Path) -> str:
@@ -1106,6 +1122,13 @@ def _prepare_log_dir(directory: Path) -> None:
         os.close(fd)
 
 
+def ensure_state_dir() -> Path:
+    """Create or validate the shared state directory (0700 on POSIX)."""
+    directory = state_dir()
+    _prepare_log_dir(directory)
+    return directory
+
+
 def _open_gateway_log(log_file: Path) -> BinaryIO:
     """Open *log_file* for append as a private 0600 regular file.
 
@@ -1439,7 +1462,7 @@ def launch_opencode(
             on_warning=emit_warning,
         )
     except opencode.OpenCodeError as exc:
-        raise UpError(exc.message, exc.hint) from None
+        raise UpError(exc.message, exc.hint, code=exc.code) from None
     for note in notes:
         print(note)
     try:
@@ -1632,6 +1655,8 @@ def _open_ui(origin: str) -> None:
 def _run(args: argparse.Namespace) -> UpResult:
     cwd = paths.working_dir()
     process_env = dict(os.environ)
+    no_open = bool(getattr(args, "no_open", False))
+    non_interactive = bool(getattr(args, "non_interactive", False))
     try:
         # A CLI/base-URL/process-env port wins over .env in the child gateway.
         # Validate the effective override before ensure_env can repair,
@@ -1684,6 +1709,7 @@ def _run(args: argparse.Namespace) -> UpResult:
             str(exc),
             "Use an https:// gateway origin (for example --base-url https://...) or "
             "pass --allow-insecure-http to send the client key over plaintext HTTP.",
+            code="insecure_http",
         ) from None
     if warning:
         print(warning, file=sys.stderr)
@@ -1836,7 +1862,13 @@ def _run(args: argparse.Namespace) -> UpResult:
                 admin_ui_reasons=admin_ui_reasons,
             )
         )
-        return UpResult(origin=origin, log_path=None, provider_count=None, opencode="skipped")
+        return UpResult(
+            origin=origin,
+            log_path=None,
+            provider_count=None,
+            opencode="skipped",
+            action="dry-run",
+        )
 
     # 1b. Effective key ----------------------------------------------------
     # The process environment wins over .env (pydantic-settings), so a stale
@@ -1879,7 +1911,10 @@ def _run(args: argparse.Namespace) -> UpResult:
     if ca_pending:
         print()
         target = resolve_install_dir(env=process_env, env_file=env_file, cwd=cwd)
-        if not args.yes and not _confirm_ca_install(target):
+        if non_interactive and not args.yes:
+            print("Skipping the GigaChat CA install (non-interactive).")
+            print(f"CA bundle unchanged: {_ca_bundle_state(process_env, env_file)}.")
+        elif not args.yes and not _confirm_ca_install(target):
             print("Skipping the GigaChat CA install (declined).")
             print(f"CA bundle unchanged: {_ca_bundle_state(process_env, env_file)}.")
         else:
@@ -1930,10 +1965,14 @@ def _run(args: argparse.Namespace) -> UpResult:
 
     gateway_log: Path | None = None
     spawned: subprocess.Popen[bytes] | None = None
+    gateway_pid: int | None = None
+    gateway_action = "reused"
     client = _new_client()
     try:
         if _health_ok(client, origin):
             print(f"Gateway already running at {origin}.")
+            gateway_pid = _foreign_gateway_pid(pid_path())
+            gateway_action = "reused"
         else:
             if args.no_start:
                 raise UpError(
@@ -1956,6 +1995,8 @@ def _run(args: argparse.Namespace) -> UpResult:
                 log_file=gateway_log,
                 pid_file=pid_path(),
             )
+            gateway_pid = getattr(spawned, "pid", None)
+            gateway_action = "started"
             if not _wait_for_health(client, origin, args.timeout):
                 _stop_spawned(spawned, pid_path())
                 spawned = None
@@ -2044,7 +2085,8 @@ def _run(args: argparse.Namespace) -> UpResult:
             print("  client key: FP_API_KEYS in .env (value not printed)")
         print(f"  opencode  {opencode_state}")
 
-    _open_ui(origin)
+    if not no_open:
+        _open_ui(origin)
 
     # 7. OpenCode launch ----------------------------------------------------
     if opencode_state == "launched":
@@ -2062,6 +2104,10 @@ def _run(args: argparse.Namespace) -> UpResult:
         log_path=gateway_log,
         provider_count=provider_count,
         opencode=opencode_state,
+        pid=gateway_pid,
+        action=gateway_action,
+        ready=True,
+        providers=ready_providers,
     )
 
 
@@ -2123,6 +2169,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not start the gateway; require it to be running already",
     )
     parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="do not open the UI in a browser",
+    )
+    parser.add_argument(
         "--port",
         type=_port_argument,
         help=f"gateway port override (default: FP_PORT or {DEFAULT_PORT})",
@@ -2147,6 +2198,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow sending the client API key over plaintext HTTP to a non-loopback host",
     )
     return parser
+
+
+def run_noninteractive(
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    allow_insecure_http: bool = False,
+    force: bool = False,
+    keyless_ui: bool = False,
+) -> UpResult:
+    """Run the ``freeproxy-up`` flow without prompts, browser or OpenCode launch.
+
+    Used by the desktop machine contract. The default ``freeproxy-up``
+    behaviour is unchanged.
+    """
+    argv = ["--no-open", "--no-opencode", "--timeout", f"{timeout:g}"]
+    if allow_insecure_http:
+        argv.append("--allow-insecure-http")
+    if force:
+        argv.append("--force")
+    if keyless_ui:
+        argv.append("--keyless-ui")
+    args = build_parser().parse_args(argv)
+    args.non_interactive = True
+    return _run(args)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
