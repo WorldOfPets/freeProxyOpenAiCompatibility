@@ -25,7 +25,7 @@
 
 ## Быстрый старт
 
-Linux, DeepSeek (нужны Chrome/Chromium и аккаунт DeepSeek; Windows и подробности - [docs/getting-started.md](docs/getting-started.md)):
+Linux, DeepSeek (нужны Chrome/Chromium и аккаунт DeepSeek; Windows и подробности — [docs/getting-started.md](docs/getting-started.md)):
 
 Установить `uv`:
 
@@ -63,21 +63,26 @@ uv sync
 uv run playwright install chromium
 ```
 
-Войти в DeepSeek (откроется Chrome: войдите, отправьте тестовое сообщение и нажмите Enter в терминале):
+На минимальном Linux может понадобиться `uv run playwright install-deps chromium`.
+
+Войти в DeepSeek (откроется Chrome или Chromium: войдите, отправьте тестовое сообщение и нажмите Enter в терминале):
 
 ```bash
 uv run freeproxy-auth login deepseek
 ```
 
-Создать `.env`, запустить шлюз и открыть UI в браузере:
+Создать `.env` (файл настроек), запустить шлюз и открыть локальную панель в браузере:
 
 ```bash
 uv run freeproxy-up
 ```
 
-Ожидается `Gateway is up at http://127.0.0.1:8080.`. На свежем loopback `.env` откроется «Чат» (`http://127.0.0.1:8080/ui`) без
-admin-ключа; существующий реальный `FP_ADMIN_API_KEY` сохраняется, подробности - [docs/ui.md](docs/ui.md). Остановить шлюз -
-`uv run freeproxy-down`, посмотреть логи - `uv run freeproxy-logs`.
+Ожидается `Gateway is up at http://127.0.0.1:8080.`. На свежем `.env` на безопасном loopback (этот же компьютер, адрес 127.0.0.1)
+команда включает локальный UI без admin-ключа (пароль для защищённого доступа к локальной панели) и открывает «Обзор»
+(`http://127.0.0.1:8080/ui`) в браузере (если браузер не открылся, откройте адрес сами); существующий реальный
+`FP_ADMIN_API_KEY` сохраняется. Нажмите акцентную кнопку «Чат» в верхнем меню (или откройте `http://127.0.0.1:8080/ui/playground`),
+напишите сообщение и получите ответ. Подробности — [docs/ui.md](docs/ui.md). Остановить шлюз — `uv run freeproxy-down`, посмотреть
+логи — `uv run freeproxy-logs`.
 
 Проверить шлюз и чат:
 
@@ -87,13 +92,13 @@ uv run freeproxy-check --model deepseek/deepseek-chat
 
 Ожидается `Result: gateway answered all checked endpoints.`
 
-Запустить OpenCode (если установлен):
+Запустить OpenCode (если установлен; установка — [docs/opencode.md](docs/opencode.md)):
 
 ```bash
 uv run freeproxy-opencode --model freeproxy/deepseek-chat
 ```
 
-Windows - [docs/getting-started.md](docs/getting-started.md); ручная установка - [docs/installation.md](docs/installation.md).
+Windows — [docs/getting-started.md](docs/getting-started.md); ручная установка — [docs/installation.md](docs/installation.md).
 
 ## Установка
 
