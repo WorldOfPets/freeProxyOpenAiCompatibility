@@ -191,7 +191,10 @@ keyless UI и открывает браузер; существующий реа
 - Не логируйте/не коммитьте `.env`, `secrets/`, browser-профили, токены. GigaChat/YandexGPT — официальные платные API (`GIGA_*`, `YANDEX_*`). Правила — [SECURITY.md](SECURITY.md).
 - Ключи не передаются по plaintext HTTP на не-loopback хост без `--allow-insecure-http`
   (`freeproxy-status`/`-check`/`-verify`/`-setup`/`-init`/`-models`/`-doctor`/`-up`/`-opencode` и `scripts/smoke.py`; loopback `http://` —
-  предупреждение в stderr, кроме `doctor`; отказ — до запросов/записи, `opencode` выходит с кодом `1`, `smoke.py` печатает `FAIL` и код `1`).
+  предупреждение в stderr, кроме `doctor`; отказ — до запросов/записи, `opencode` выходит с кодом `1`, `smoke.py` печатает `FAIL` и код `1`;
+  `opencode` также проверяет `baseURL` провайдера с ключом в локальных и глобальных/системных конфигах OpenCode
+  (`opencode.jsonc`/`.opencode/opencode.json(c)`/`opencode.json`, `$XDG_CONFIG_HOME`/`~/.config`) и отказывает на битом JSONC,
+  предупреждения — до probe/записи).
   Включённому провайдеру с `auth_mode != none` и `api_key` при `http://` нужен `"allow_insecure_http": true`; значения ключей не
   печатаются ([troubleshooting.md](docs/troubleshooting.md#http-и-ключи-в-диагностике)).
 

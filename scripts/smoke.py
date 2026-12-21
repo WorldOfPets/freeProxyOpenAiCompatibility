@@ -33,8 +33,9 @@ _QUOTE_CHARS = "\"'`"
 
 def _headers(api_key: str) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    key = api_key.strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     return headers
 
 

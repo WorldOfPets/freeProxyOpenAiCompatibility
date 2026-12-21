@@ -96,7 +96,9 @@ stdout); `init` — exit `1` до запроса; `doctor` пропускает 
 до запроса. С флагом — предупреждение и продолжение (у `doctor` — без него).
 Ключи: `status` (клиентский/admin), `verify` (admin), остальные — клиентский;
 `setup` всегда, кроме `--list`; `status --no-network` не проверяет; у
-`freeproxy-opencode` анонимный placeholder ключом не считается. Значения ключей
+`freeproxy-opencode` анонимный placeholder ключом не считается, но проверяются
+`baseURL` провайдера с ключом в локальных `opencode.jsonc`/`.opencode/opencode.json(c)`/
+`opencode.json` и глобальных/системных конфигах OpenCode (битый/нечитаемый/больше 1 MiB JSONC — отказ; `--force` берёт пример), предупреждения — до probe/записи. Значения ключей
 не печатаются.
 
 ### CA bundle для GigaChat

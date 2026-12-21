@@ -32,9 +32,10 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 Лаунчер проверяет `/health`, `/v1/models`; создаёт `opencode.jsonc` из [`examples/opencode.jsonc`](../examples/opencode.jsonc) при
 отсутствии; задаёт `FREEPROXY_API_KEY` потомку (не печатая); запускает `opencode --standalone`; шлюз не стартует (подсказка
 `uv run freeproxy`). Флаги: `--model`, `--base-url`, `--dry-run`, `--force`, `--no-standalone`,
-`--allow-insecure-http`; после `--` — аргументы OpenCode. До проверок шлюза и записи конфига лаунчер проверяет адрес: не-loopback `http://` с
-реальным ключом без `--allow-insecure-http` — ошибка и код `1`; loopback `http://` — предупреждение в stderr; анонимный placeholder ключом не
-считается. `--dry-run`
+`--allow-insecure-http`; после `--` — аргументы OpenCode. До проверок шлюза, поиска `opencode` и записи конфига лаунчер проверяет адрес и
+`baseURL` провайдера с ключом из `opencode.jsonc` (также `.opencode/opencode.json(c)`, `opencode.json`, глобальных `$XDG_CONFIG_HOME/opencode/opencode.json(c)`/`~/.config/...` и системных при наличии; при `--force` — из примера):
+не-loopback `http://` с реальным ключом без `--allow-insecure-http` — ошибка и код `1`; loopback `http://` — предупреждение в stderr до probe
+(печатается и при 401/сбое записи); битый/нечитаемый/больше 1 MiB/слишком вложенный JSONC — отказ; анонимный placeholder ключом не считается. `--dry-run`
 — команда/адрес/переменная без изменения конфига (`--force` игнорируется). Без `--force` `opencode.jsonc` (в т.ч. symlink) не
 перезаписывается; с `--force` — бэкап `.bak-YYYYmmdd-HHMMSS` (`-1`, `-2`, …), symlink/не-файлы — ошибка, read-only сохраняет режим (сбой
 удаляет temp/бэкап). Коды: `0` — запуск/`--dry-run`, `1` — ошибка/не-TTY, `2` — неверные аргументы; TUI требует TTY (CI/pipe — `--dry-run`).

@@ -396,3 +396,104 @@ def test_https_has_no_warning(capsys: pytest.CaptureFixture[str]) -> None:
     assert captured.err == ""
     assert captured.out.rstrip().endswith("OK")
     assert "test-key" not in captured.out + captured.err
+
+
+def test_malformed_url_with_key_fails_before_request(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    called: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(request)
+        return _make_handler()(request)
+
+    with pytest.raises(SystemExit) as excinfo:
+        smoke.main(
+            ["--base-url", "not a url", "--api-key", "test-key", "--model", "auto"],
+            transport=httpx.MockTransport(handler),
+        )
+
+    assert excinfo.value.code == 1
+    assert called == []
+    captured = capsys.readouterr()
+    assert "FAIL" in captured.out
+    assert "malformed base URL" in captured.out
+    assert "--allow-insecure-http" not in captured.out + captured.err
+    assert "test-key" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("api_key", ["", "   "], ids=["empty", "whitespace"])
+def test_remote_http_without_key_is_not_warned_or_authenticated(
+    api_key: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen_auth: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("Authorization"))
+        return _make_handler()(request)
+
+    smoke.main(
+        [
+            "--base-url",
+            "http://gateway.test",
+            "--api-key",
+            api_key,
+            "--model",
+            "auto",
+        ],
+        transport=httpx.MockTransport(handler),
+    )
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out.rstrip().endswith("OK")
+    assert seen_auth
+    assert all(value is None for value in seen_auth)
+
+
+def test_ipv6_loopback_http_with_key_warns_and_prints_ok(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    smoke.main(
+        ["--base-url", "http://[::1]:8080", "--api-key", "test-key", "--model", "auto"],
+        transport=httpx.MockTransport(_make_handler()),
+    )
+
+    captured = capsys.readouterr()
+    assert "warning" in captured.err
+    assert "::1" in captured.err
+    assert captured.out.rstrip().endswith("OK")
+    assert "test-key" not in captured.out + captured.err
+
+
+def test_padded_key_is_stripped_in_authorization(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen_auth: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append((request.url.path, request.headers.get("Authorization")))
+        return _make_handler()(request)
+
+    smoke.main(
+        [
+            "--base-url",
+            "http://127.0.0.1:8080",
+            "--api-key",
+            "  padded-key  ",
+            "--model",
+            "auto",
+        ],
+        transport=httpx.MockTransport(handler),
+    )
+
+    captured = capsys.readouterr()
+    assert "warning" in captured.err
+    assert captured.out.rstrip().endswith("OK")
+    assert ("/v1/models", "Bearer padded-key") in seen_auth
+    assert seen_auth
+    assert all(
+        value is None if path == "/health" else value == "Bearer padded-key"
+        for path, value in seen_auth
+    )
+    assert "padded-key" not in captured.out + captured.err

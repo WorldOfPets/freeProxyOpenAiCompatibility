@@ -109,7 +109,8 @@ uv run freeproxy-help --json       # реестр {"commands": [...]}
 
 Проверка срабатывает при наличии ключа (у `setup` — всегда, кроме `--list`; у `status`
 не срабатывает с `--no-network`; у `freeproxy-opencode` анонимный placeholder ключом не
-считается). В `--json` у `status`/`check`/`verify`/`models` отказ —
+считается; лаунчер также проверяет `baseURL` провайдера с ключом в локальных `opencode.jsonc`,
+`.opencode/opencode.json(c)`/`opencode.json` и глобальных/системных конфигах OpenCode — битый JSONC отказ, `--force` берёт пример, предупреждения до probe/записи). В `--json` у `status`/`check`/`verify`/`models` отказ —
 `{"ok": false, "error": ...}` в stdout, stderr пуст; предупреждения всегда в stderr
 и в JSON не попадают. Значения ключей не печатаются. Подробности —
 [troubleshooting.md](troubleshooting.md#http-и-ключи-в-диагностике).

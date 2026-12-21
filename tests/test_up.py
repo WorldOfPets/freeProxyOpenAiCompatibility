@@ -14,9 +14,10 @@ import pytest
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
-from freeproxy import ports, up
+from freeproxy import opencode, ports, up
 from freeproxy.config import Settings
 from freeproxy.doctor import ERROR, WARN, Finding
+from freeproxy.http_safety import check_http_key_safety
 from freeproxy.initializer import providers as initializer_providers
 from tests.test_doctor import TEST_CA_PEM
 
@@ -41,6 +42,8 @@ def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         if name.startswith(("FP_", "GIGA_")):
             monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setattr(opencode, "_SYSTEM_CONFIG_PATHS", ())
     # Never write logs/PIDs into the real home directory.
     monkeypatch.setattr(up, "state_dir", lambda: tmp_path / "state")
     # Never bind a real socket: tests stub the pre-flight port probe.
@@ -3493,6 +3496,17 @@ def test_parse_port_rejects_non_canonical_digits(raw_port: str) -> None:
         up.parse_port(raw_port)
 
 
+def test_normalise_origin_broken_netloc_does_not_echo_userinfo() -> None:
+    value = "http://user:supersecret@host：80"
+    with pytest.raises(ValueError) as excinfo:
+        up.normalise_origin(value)
+    message = str(excinfo.value)
+    assert message == "base URL is malformed"
+    assert "user" not in message
+    assert "supersecret" not in message
+    assert "host" not in message
+
+
 def test_parse_port_accepts_blank_and_canonical_digits() -> None:
     assert up.parse_port(None) == 8080
     assert up.parse_port("  ") == 8080
@@ -3869,6 +3883,7 @@ def test_opencode_is_launched(
             "origin": "http://127.0.0.1:8080",
             "cwd": tmp_path,
             "allow_insecure_http": False,
+            "already_warned": check_http_key_safety("http://127.0.0.1:8080", has_secret=True),
         }
     ]
 
@@ -3891,8 +3906,63 @@ def test_opencode_forwards_allow_insecure_http(
             "origin": "http://192.0.2.10:8080",
             "cwd": tmp_path,
             "allow_insecure_http": True,
+            "already_warned": check_http_key_safety(
+                "http://192.0.2.10:8080",
+                has_secret=True,
+                allow_insecure_http=True,
+            ),
         }
     ]
+
+
+def test_launch_opencode_gates_project_config_and_forwards_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_API_KEYS", KEY)
+    (tmp_path / "opencode.jsonc").write_text(
+        "{\n"
+        '  "providers": {\n'
+        '    "freeproxy": {\n'
+        '      "env": ["FREEPROXY_API_KEY"],\n'
+        '      "settings": {"baseURL": "http://192.0.2.10:8080/v1"}\n'
+        "    }\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(opencode, "_gateway_problem", lambda base_url, api_key: None)
+    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/opencode")
+    spawned: list[list[str]] = []
+
+    def fake_popen(args: list[str], **kwargs: object) -> object:
+        spawned.append(args)
+        return object()
+
+    monkeypatch.setattr(up.subprocess, "Popen", fake_popen)
+
+    with pytest.raises(up.UpError) as excinfo:
+        up.launch_opencode(origin="http://127.0.0.1:8080", cwd=tmp_path)
+
+    assert "allow-insecure-http" in excinfo.value.message
+    assert spawned == []
+    assert capsys.readouterr().err == ""
+
+    already_warned = check_http_key_safety("http://127.0.0.1:8080", has_secret=True)
+    up.launch_opencode(
+        origin="http://127.0.0.1:8080",
+        cwd=tmp_path,
+        allow_insecure_http=True,
+        already_warned=already_warned,
+    )
+
+    assert len(spawned) == 1
+    assert spawned[0][0] == "/usr/bin/opencode"
+    captured = capsys.readouterr()
+    assert "warning:" in captured.err
+    assert "192.0.2.10" in captured.err
+    assert "127.0.0.1" not in captured.err
+    assert KEY not in captured.out + captured.err
 
 
 def test_opencode_skipped_in_non_interactive(

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -24,10 +25,12 @@ KEY = "client-key-0123456789abcdef"
 
 
 @pytest.fixture(autouse=True)
-def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in list(os.environ):
         if name.startswith(("FP_", "GIGA_")):
             monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setattr(opencode, "_SYSTEM_CONFIG_PATHS", ())
 
 
 def _exit_code(exc: SystemExit) -> int:
