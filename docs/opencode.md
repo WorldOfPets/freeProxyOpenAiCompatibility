@@ -31,7 +31,7 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 
 Лаунчер проверяет `/health`, `/v1/models`; создаёт `opencode.jsonc` из [`examples/opencode.jsonc`](../examples/opencode.jsonc) при
 отсутствии; ставит управляемый плагин `.opencode/plugins/freeproxy-sticky/index.ts` (маркер `Managed by FreeProxyAPI`; свой файл
-обновляет, чужой не трогает, symlink/не-файл — ошибка); задаёт `FREEPROXY_API_KEY` потомку (не печатая); запускает `opencode --standalone`; шлюз не стартует (подсказка
+обновляет, чужой не трогает, symlink/junction/не-файл — ошибка); задаёт `FREEPROXY_API_KEY` потомку (не печатая); запускает `opencode --standalone`; шлюз не стартует (подсказка
 `uv run freeproxy`). Флаги: `--model`, `--base-url`, `--dry-run`, `--force` (только `opencode.jsonc`), `--no-standalone`,
 `--allow-insecure-http`; после `--` — аргументы OpenCode. До проверок шлюза, поиска `opencode` и записи конфига/плагина лаунчер проверяет адрес и
 `baseURL` провайдера с ключом из `opencode.jsonc` (также `.opencode/opencode.json(c)`, `opencode.json`, глобальных `$XDG_CONFIG_HOME/opencode/opencode.json(c)`/`~/.config/...` и системных при наличии; при `--force` — из примера):
