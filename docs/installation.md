@@ -94,8 +94,8 @@ uv run freeproxy-help --json       # реестр {"commands": [...]}
 ## HTTP и API-ключи в CLI
 
 `freeproxy-status`, `freeproxy-check`, `freeproxy-verify`, `freeproxy-setup`, `freeproxy-init`,
-`freeproxy-models`, `freeproxy-doctor` и `freeproxy-up` проверяют адрес до
-отправки ключа:
+`freeproxy-models`, `freeproxy-doctor`, `freeproxy-up`, `freeproxy-opencode` и `scripts/smoke.py`
+проверяют адрес до отправки ключа:
 
 - `https://` — без предупреждений.
 - `http://` на loopback (`127.0.0.1`, `::1`, `localhost`) — предупреждение в
@@ -103,10 +103,14 @@ uv run freeproxy-help --json       # реестр {"commands": [...]}
 - `http://` на не-loopback хосте без `--allow-insecure-http` —
   `status`/`check`/`verify`/`setup`/`models` выходят с кодом `2` до запроса/записи,
   `init` — с кодом `1` до запроса; `doctor` пропускает `/v1/models` с WARN; `up`
-  отказывается до запросов/записи. С флагом — предупреждение и продолжение (у `doctor` без него).
+  отказывается до запросов/записи; `freeproxy-opencode` — ошибка и код `1` до
+  запроса/записи (включая `--dry-run`); `scripts/smoke.py` печатает `FAIL` и выходит с
+  кодом `1` до запроса. С флагом — предупреждение и продолжение (у `doctor` без него).
 
 Проверка срабатывает при наличии ключа (у `setup` — всегда, кроме `--list`; у `status`
-не срабатывает с `--no-network`). В `--json` у `status`/`check`/`verify`/`models` отказ —
+не срабатывает с `--no-network`; у `freeproxy-opencode` анонимный placeholder ключом не
+считается; лаунчер также проверяет `baseURL` провайдера с ключом в локальных `opencode.jsonc`,
+`.opencode/opencode.json(c)`/`opencode.json` и глобальных/системных конфигах OpenCode — битый JSONC отказ, `--force` берёт пример, предупреждения до probe/записи). В `--json` у `status`/`check`/`verify`/`models` отказ —
 `{"ok": false, "error": ...}` в stdout, stderr пуст; предупреждения всегда в stderr
 и в JSON не попадают. Значения ключей не печатаются. Подробности —
 [troubleshooting.md](troubleshooting.md#http-и-ключи-в-диагностике).
@@ -239,7 +243,8 @@ curl.exe -sS -H "Authorization: Bearer $env:FP_KEY" -H "Content-Type: applicatio
 ```
 
 `scripts/smoke.py` проверяет non-stream (`gateway-ok` отдельным токеном) и SSE до `data: [DONE]` без error-событий; ошибка: `FAIL` и код `1`,
-`WARN` о модели проверки не отменяет. Swagger: `http://127.0.0.1:8080/docs`. UI: `http://127.0.0.1:8080/ui`; свежий loopback-запуск `uv run
+`WARN` о модели проверки не отменяет. Не-loopback `http://` с ключом — только с `--allow-insecure-http` (иначе `FAIL` и код `1` до запроса);
+loopback `http://` — предупреждение в stderr. Swagger: `http://127.0.0.1:8080/docs`. UI: `http://127.0.0.1:8080/ui`; свежий loopback-запуск `uv run
 freeproxy-up` по умолчанию готовит keyless UI (пишет `FP_LOCAL_UI=1`) и открывает его в браузере автоматически (если браузер не
 открылся — откройте URL вручную; первая кнопка меню — «Чат»). Существующий реальный `FP_ADMIN_API_KEY` сохраняется (UI защищён;
 `--force-env` ротирует его, сохраняя admin-защиту); для keyless выполните `uv run freeproxy-up --keyless-ui` (очищает ключ с бэкапом).
