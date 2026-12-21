@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -1012,6 +1013,49 @@ async def test_stream_cancellation_marks_dirty_and_releases_upstream(tmp_path):
     assert bodies[2]["chat_session_id"] == "session-2"
     assert bodies[2]["parent_message_id"] is None
     assert bodies[2]["prompt"].startswith("be brief")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_service_stateless_stream_without_chat_key_still_deletes_session(
+    tmp_path,
+):
+    # No chat_key is the same DeepSeek stateless path the gateway uses when it
+    # omits X-FreeProxy-Chat-Key (chat_reuse off or X-FreeProxy-Stateless).
+    store = _store(tmp_path)
+    seen: list[httpx.Request] = []
+    blocking = _BlockingSSEStream(_answer("m1", "partial"))
+    service = DeepSeekService(
+        store,
+        transport=httpx.MockTransport(_handler(seen, answers=[blocking])),
+    )
+
+    payload = _payload(SYSTEM, _user("hi"))
+    completion = await service.open_stream(payload)
+    stream = service.stream_chat(payload, completion)
+    partial_seen = asyncio.Event()
+
+    async def consume() -> None:
+        async for chunk in stream:
+            if b'"partial"' in chunk:
+                partial_seen.set()
+
+    task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(partial_seen.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert completion.client.is_closed is True
+    assert blocking.closed is True
+    deletes = _deletes(seen)
+    assert len(deletes) == 1
+    assert json.loads(deletes[0].content) == {"chat_session_id": "session-1"}
 
 
 @pytest.mark.asyncio

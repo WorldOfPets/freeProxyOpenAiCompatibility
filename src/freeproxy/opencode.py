@@ -1,10 +1,11 @@
 """Launcher that wires FreeProxyAPI into OpenCode.
 
 The launcher checks the running gateway and the local/global OpenCode configs
-that may receive the client key, makes sure a project ``opencode.jsonc`` exists,
-exports the first client API key into the child environment and then replaces
-itself with the OpenCode process. It never prints key values: the dry run only
-reports the environment variable name and a redacted marker.
+that may receive the client key, makes sure a project ``opencode.jsonc`` and the
+managed sticky-chat plugin exist, exports the first client API key into the
+child environment and then replaces itself with the OpenCode process. It never
+prints key values: the dry run only reports the environment variable name and a
+redacted marker.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from pydantic import ValidationError
 from .cli_io import make_output_robust
 from .config import Settings, validation_errors
 from .http_safety import InsecureHTTPError, check_http_key_safety
+from .opencode_plugin import ensure_plugin as _ensure_plugin
 from .setup.backup import atomic_write_bytes
 from .tty import can_launch_tui
 
@@ -662,6 +664,19 @@ def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
     return notes
 
 
+def ensure_plugin(*, cwd: Path | None = None) -> list[str]:
+    """Install the managed sticky-chat plugin, wrapping OSError for the CLI."""
+    try:
+        return _ensure_plugin(cwd=cwd)
+    except OSError as exc:
+        raise OpenCodeError(
+            "cannot install the OpenCode sticky-chat plugin "
+            f"({exc.strerror or type(exc).__name__}).",
+            "Check the project .opencode directory permissions or remove the "
+            "conflicting entry, then retry.",
+        ) from None
+
+
 def build_command(
     binary: str,
     *,
@@ -713,10 +728,11 @@ def prepare(
 
     Raises :class:`OpenCodeError` for any user-facing problem. The plan keeps the
     key inside its ``env`` mapping; callers must never print it. With
-    ``dry_run`` the config is never created, replaced or backed up. OpenCode
-    config ``baseURL`` values that receive the key are checked together with
-    ``base_url`` before the gateway probe, binary lookup or config write;
-    *on_warning* receives each unique warning immediately after that gate.
+    ``dry_run`` neither the config nor the sticky-chat plugin is created,
+    replaced or backed up. OpenCode config ``baseURL`` values that receive the
+    key are checked together with ``base_url`` before the gateway probe, binary
+    lookup or config/plugin write; *on_warning* receives each unique warning
+    immediately after that gate.
     """
     settings = _load_settings()
     try:
@@ -771,7 +787,11 @@ def prepare(
     if binary is None:
         raise OpenCodeError("the `opencode` binary was not found on PATH.", INSTALL_HINT)
 
-    notes = [] if dry_run else ensure_config(force=force_config, cwd=cwd)
+    if dry_run:
+        notes: list[str] = []
+    else:
+        notes = ensure_config(force=force_config, cwd=cwd)
+        notes.extend(ensure_plugin(cwd=cwd))
     command = build_command(binary, model=model, standalone=standalone, passthrough=passthrough)
     env = os.environ.copy()
     env[KEY_ENV_NAME] = api_key
@@ -818,7 +838,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="print the command and environment key name without starting OpenCode "
-        f"or writing {CONFIG_NAME}",
+        "or writing files",
     )
     parser.add_argument(
         "--force",

@@ -126,7 +126,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"auto","messages":[{"role":"user","content":"Привет!"}]}'
 ```
 
-OpenCode: `uv run freeproxy-opencode` или вручную — `cp examples/opencode.jsonc .`, `export FREEPROXY_API_KEY="<ваш-ключ>"`,
+OpenCode: `uv run freeproxy-opencode` (ставит `opencode.jsonc` и плагин `.opencode/plugins/freeproxy-sticky/index.ts`: primary-сессия — один sticky-чат, auxiliary — stateless) или вручную — `cp examples/opencode.jsonc .`, `export FREEPROXY_API_KEY="<ваш-ключ>"`,
 `opencode`; далее `/models` → `FreeProxyAPI` → `auto`/`coding`. Мульти-агент — `examples/opencode-multi-agent.jsonc`. Другие
 агенты: `uv run freeproxy-setup --agent <name>` ([docs/agents.md](docs/agents.md),
 [docs/agents/opencode.md](docs/agents/opencode.md)).
@@ -146,7 +146,7 @@ OpenCode: `uv run freeproxy-opencode` или вручную — `cp examples/ope
 
 YandexGPT выключен по умолчанию (`uv run freeproxy-auth login yandex` или `YANDEX_*` + `auto_enable`):
 [docs/providers/yandexgpt.md](docs/providers/yandexgpt.md). Arena — opt-in с риском для аккаунта (
-[docs/providers/arena-experimental.md](docs/providers/arena-experimental.md)); Sticky chat —
+[docs/providers/arena-experimental.md](docs/providers/arena-experimental.md)); Sticky chat (у DeepSeek включён в поставляемом конфиге; `chat_reuse`, `X-FreeProxy-Stateless`) —
 [docs/providers/sticky-chat.md](docs/providers/sticky-chat.md).
 
 ## Диагностика

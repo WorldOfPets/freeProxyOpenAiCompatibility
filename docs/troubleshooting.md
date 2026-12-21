@@ -255,7 +255,7 @@ store: `GIGA_AUTH_KEY` или `GIGA_CLIENT_ID`/`GIGA_CLIENT_SECRET`, затем 
 
 ## Sticky chat
 
-`429 chat_busy`, «диалог не продолжается», shared API key/trust domain и `502 stream_incomplete`: [providers/sticky-chat.md](providers/sticky-chat.md).
+OpenCode: плагин ставит `X-Agent-Session` primary-запросу и `X-FreeProxy-Stateless: 1` auxiliary. `429 chat_busy`, «диалог не продолжается», shared API key/trust domain и `502 stream_incomplete`: [providers/sticky-chat.md](providers/sticky-chat.md).
 
 ## GigaChat
 

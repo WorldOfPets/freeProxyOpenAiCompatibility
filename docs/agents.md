@@ -143,7 +143,9 @@ Stateless-подмножество Responses API: `input` (строка/items), 
 - Vision: нативные заменяют изображения на `[image]`; `vision` выбирает image-модели, пиксели не восстанавливает. `reasoning_content` — только если модель возвращает его и задан `compatibility.reasoningField`.
 - Tool calling пересылается; нативные — prompt shim, кроме Arena (с непустым `tools` не выбирается; demo вычищает tools).
 - `streamUsage` OpenCode — `false`; usage-чанков OpenAI в streaming нет.
-- Sticky chat (`chat_reuse`) по умолчанию выключен; если включён, передавайте стабильный `X-Agent-Session` и историю предыдущего хода (без заголовка ключ из первого user-сообщения, <8 символов — stateless). См. [providers/sticky-chat.md](providers/sticky-chat.md).
+- Sticky chat (`chat_reuse`): опция по умолчанию выключена, в поставляемых конфигах включена у DeepSeek; передавайте стабильный
+  `X-Agent-Session` и историю предыдущего хода (`X-FreeProxy-Stateless: 1` — принудительный stateless; без заголовка ключ из первого
+  user-сообщения, <8 символов — stateless; anonymous — только с явным заголовком). См. [providers/sticky-chat.md](providers/sticky-chat.md).
 - Windows-пути (`%APPDATA%`, `%USERPROFILE%`) не поддержаны в Phase 1; используйте `--path`.
 
 ### Отличия по агентам

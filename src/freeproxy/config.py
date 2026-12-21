@@ -133,6 +133,7 @@ _RESERVED_HEADERS = {
     "x-freeproxy-chat-reused",
     "x-freeproxy-request-id",
     "x-freeproxy-session",
+    "x-freeproxy-stateless",
     "x-agent-session",
 }
 # Shared with the UI router: a provider id from a URL path is validated against

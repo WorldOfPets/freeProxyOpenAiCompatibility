@@ -11,8 +11,11 @@ from pathlib import Path
 import httpx
 import pytest
 
-from freeproxy import opencode
+from freeproxy import opencode, opencode_plugin
 from freeproxy.opencode import KEY_ENV_NAME, main, normalise_base_url
+from freeproxy.opencode_plugin import PLUGIN_MAX_BYTES, PLUGIN_SOURCE, ensure_plugin
+
+from ._platform import make_dir_link_or_skip
 
 KEY = "client-key-0123456789abcdef"
 EXAMPLE_TEXT = '{\n  // example config\n  "model": "freeproxy/auto"\n}\n'
@@ -1535,6 +1538,213 @@ def test_write_backup_cleans_up_when_sink_open_fails(
 
 
 # ---------------------------------------------------------------------------
+# Sticky-chat plugin
+
+
+def test_repo_plugin_matches_managed_source() -> None:
+    path = REPO_ROOT / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts"
+    assert path.read_bytes() == PLUGIN_SOURCE.encode("utf-8")
+    assert PLUGIN_SOURCE.splitlines()[0].startswith("// Managed by FreeProxyAPI")
+
+
+def test_ensure_plugin_creates_and_is_idempotent(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+
+    notes = ensure_plugin(cwd=project)
+
+    target = project / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts"
+    assert target.read_text(encoding="utf-8") == PLUGIN_SOURCE
+    assert any("Installed" in note for note in notes)
+    assert ensure_plugin(cwd=project) == []
+    assert target.read_text(encoding="utf-8") == PLUGIN_SOURCE
+
+
+def test_ensure_plugin_updates_own_file(tmp_path: Path) -> None:
+    target = tmp_path / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts"
+    target.parent.mkdir(parents=True)
+    marker = PLUGIN_SOURCE.splitlines()[0]
+    target.write_bytes(f"{marker}\r\n// old version\r\n".encode())
+
+    notes = ensure_plugin(cwd=tmp_path)
+
+    assert target.read_text(encoding="utf-8") == PLUGIN_SOURCE
+    assert any("Updated" in note for note in notes)
+
+
+def test_ensure_plugin_leaves_foreign_file_untouched(tmp_path: Path) -> None:
+    target = tmp_path / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts"
+    target.parent.mkdir(parents=True)
+    foreign = "// custom plugin\nexport default {};\n"
+    target.write_text(foreign, encoding="utf-8")
+
+    notes = ensure_plugin(cwd=tmp_path)
+
+    assert target.read_text(encoding="utf-8") == foreign
+    assert any("untouched" in note for note in notes)
+
+
+def test_ensure_plugin_requires_marker_on_first_line(tmp_path: Path) -> None:
+    target = tmp_path / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts"
+    target.parent.mkdir(parents=True)
+    marker = PLUGIN_SOURCE.splitlines()[0]
+    foreign = f"// own header\n{marker}\nexport default {{}};\n"
+    target.write_text(foreign, encoding="utf-8")
+
+    notes = ensure_plugin(cwd=tmp_path)
+
+    assert target.read_text(encoding="utf-8") == foreign
+    assert any("untouched" in note for note in notes)
+
+
+def test_ensure_plugin_treats_oversized_file_as_foreign(tmp_path: Path) -> None:
+    target = tmp_path / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts"
+    target.parent.mkdir(parents=True)
+    marker = PLUGIN_SOURCE.splitlines()[0].encode()
+    oversized = marker + b"\n" + b"x" * (PLUGIN_MAX_BYTES + 10)
+    assert len(oversized) > PLUGIN_MAX_BYTES
+    target.write_bytes(oversized)
+
+    notes = ensure_plugin(cwd=tmp_path)
+
+    assert target.read_bytes() == oversized
+    assert any("untouched" in note for note in notes)
+
+
+def test_ensure_directory_tolerates_raced_real_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "race"
+    real_mkdir = Path.mkdir
+    calls = 0
+
+    def racing_mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        nonlocal calls
+        if self == target:
+            calls += 1
+            real_mkdir(self, *args, **kwargs)
+            raise FileExistsError(17, "exists", str(self))
+        real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", racing_mkdir)
+
+    opencode_plugin._ensure_directory(target)
+
+    assert calls == 1
+    assert target.is_dir()
+
+
+def test_ensure_directory_revalidates_raced_non_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "race"
+    real_mkdir = Path.mkdir
+
+    def racing_mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        if self == target:
+            self.write_text("not a directory", encoding="utf-8")
+            raise FileExistsError(17, "exists", str(self))
+        real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", racing_mkdir)
+
+    with pytest.raises(OSError, match="not a directory"):
+        opencode_plugin._ensure_directory(target)
+
+
+def test_ensure_plugin_refuses_non_regular_target(tmp_path: Path) -> None:
+    target = tmp_path / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts"
+    target.mkdir(parents=True)
+
+    with pytest.raises(OSError, match="not a regular file"):
+        ensure_plugin(cwd=tmp_path)
+
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize(
+    "component",
+    [".opencode", ".opencode/plugins", ".opencode/plugins/freeproxy-sticky"],
+)
+def test_ensure_plugin_refuses_non_directory_component(tmp_path: Path, component: str) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    entry = project / component
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(OSError, match="not a directory"):
+        ensure_plugin(cwd=project)
+
+
+@pytest.mark.parametrize(
+    "component",
+    [".opencode", ".opencode/plugins", ".opencode/plugins/freeproxy-sticky"],
+)
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_ensure_plugin_refuses_directory_links(tmp_path: Path, component: str, kind: str) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    link = project / component
+    link.parent.mkdir(parents=True, exist_ok=True)
+    make_dir_link_or_skip(link, victim, kind)
+
+    with pytest.raises(OSError, match="symlink or junction"):
+        ensure_plugin(cwd=project)
+
+    assert not (project / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts").exists()
+
+
+def test_ensure_plugin_refuses_target_link(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("outside", encoding="utf-8")
+    target = project / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts"
+    target.parent.mkdir(parents=True)
+    _symlink_or_skip(target, victim)
+
+    with pytest.raises(OSError, match="symlink or junction"):
+        ensure_plugin(cwd=project)
+
+    assert victim.read_text(encoding="utf-8") == "outside"
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_prepare_wraps_plugin_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    make_dir_link_or_skip(project / ".opencode", victim, kind)
+
+    with pytest.raises(opencode.OpenCodeError) as excinfo:
+        opencode.prepare(cwd=project)
+
+    assert "sticky-chat plugin" in excinfo.value.message
+    assert "symlink or junction" in excinfo.value.message
+    assert victim.is_dir()
+
+
+def test_launch_installs_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _prepare(tmp_path, monkeypatch)
+
+    code = main([])
+
+    assert code == 0
+    target = tmp_path / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts"
+    assert target.read_text(encoding="utf-8") == PLUGIN_SOURCE
+    assert "Installed OpenCode sticky-chat plugin" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
 # Dry run, usage and passthrough
 
 
@@ -1565,6 +1775,7 @@ def test_dry_run_creates_no_config_or_backup(
 
     assert code == 0
     assert not (tmp_path / "opencode.jsonc").exists()
+    assert not (tmp_path / ".opencode").exists()
     assert not list(tmp_path.glob("opencode.jsonc.bak-*"))
     out = capsys.readouterr().out
     assert "Copied" not in out

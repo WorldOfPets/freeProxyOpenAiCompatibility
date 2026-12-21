@@ -16,12 +16,17 @@ from pydantic import ValidationError
 import freeproxy.main as main_module
 from freeproxy.chat_sessions import ChatSessionRegistry, derive_conversation_key
 from freeproxy.config import ProviderConfig, ProxyConfig
-from freeproxy.services.proxy import ProxyService, ProxyStreamingResponse
+from freeproxy.services.proxy import (
+    ProxyService,
+    ProxyStreamingResponse,
+    _is_stateless_request,
+)
 
 from .conftest import gateway, make_config, make_provider, make_settings
 
 CLIENT_KEY = "test-key-0123456789abcdef"
 CLIENT_ID = hashlib.sha256(CLIENT_KEY.encode("utf-8")).hexdigest()[:16]
+ANONYMOUS_ID = hashlib.sha256(b"anonymous:127.0.0.1").hexdigest()[:16]
 
 SSE_BODY = (
     b'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"}}]}\n\n'
@@ -993,6 +998,274 @@ async def test_anonymous_requests_are_not_sticky(
     assert (await registry.stats())["active_leases"] == 0
 
 
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", _chat_payload(text="hi")),
+        ("/v1/responses", {"model": "auto", "input": "hi"}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_anonymous_explicit_session_header_is_sticky(
+    tmp_path, monkeypatch, path: str, payload: dict[str, Any]
+):
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(seen, body=_completion_body("anonymous")),
+    )
+    acquire_calls: list[tuple[str, str]] = []
+    original_acquire = registry.acquire
+
+    async def counting_acquire(provider_id: str, conversation_key: str, **kwargs: Any):
+        acquire_calls.append((provider_id, conversation_key))
+        return await original_acquire(provider_id, conversation_key, **kwargs)
+
+    monkeypatch.setattr(registry, "acquire", counting_acquire)
+    settings = make_settings(
+        api_keys="",
+        allow_anonymous=True,
+        chat_sessions_file=tmp_path / "chat_sessions.json",
+    )
+    headers = {"X-Agent-Session": "anonymous-agent-session"}
+    expected = derive_conversation_key(ANONYMOUS_ID, payload, headers)
+    fallback = derive_conversation_key(ANONYMOUS_ID, payload, {})
+
+    async with gateway(
+        settings,
+        _config(_deepseek()),
+        _unused_handler,
+        chat_sessions=registry,
+    ) as (_app, client):
+        response = await client.post(path, json=payload, headers=headers)
+
+    assert response.status_code == 200
+    assert seen
+    key = seen[0]["x-freeproxy-chat-key"]
+    assert key == expected
+    assert fallback == ""
+    assert key != fallback
+    assert acquire_calls == [("deepseek", expected)]
+    assert (await registry.stats())["active_leases"] == 0
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", _chat_payload()),
+        ("/v1/responses", {"model": "auto", "input": "hello sticky chat"}),
+    ],
+)
+@pytest.mark.parametrize("header_value", [b"///", b"\xe9\xe9"], ids=["slashes", "non-ascii"])
+@pytest.mark.asyncio
+async def test_anonymous_invalid_session_header_stays_stateless(
+    tmp_path, monkeypatch, path: str, payload: dict[str, Any], header_value: bytes
+):
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(seen, body=_completion_body("anonymous")),
+    )
+    settings = make_settings(
+        api_keys="",
+        allow_anonymous=True,
+        chat_sessions_file=tmp_path / "chat_sessions.json",
+    )
+    headers = httpx.Headers([(b"X-Agent-Session", header_value)])
+
+    async with gateway(
+        settings,
+        _config(_deepseek()),
+        _unused_handler,
+        chat_sessions=registry,
+    ) as (_app, client):
+        response = await client.post(path, json=payload, headers=headers)
+
+    assert response.status_code == 200
+    assert seen
+    assert "x-freeproxy-chat-key" not in seen[0]
+    assert (await registry.stats())["active_leases"] == 0
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", _chat_payload(text="hi")),
+        ("/v1/responses", {"model": "auto", "input": "hi"}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_anonymous_explicit_session_with_stateless_header_is_not_sticky(
+    tmp_path, monkeypatch, path: str, payload: dict[str, Any]
+):
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(seen, body=_completion_body("anonymous")),
+    )
+    settings = make_settings(
+        api_keys="",
+        allow_anonymous=True,
+        chat_sessions_file=tmp_path / "chat_sessions.json",
+    )
+
+    async with gateway(
+        settings,
+        _config(_deepseek()),
+        _unused_handler,
+        chat_sessions=registry,
+    ) as (_app, client):
+        response = await client.post(
+            path,
+            json=payload,
+            headers={
+                "X-Agent-Session": "anonymous-agent-session",
+                "X-FreeProxy-Stateless": "1",
+            },
+        )
+
+    assert response.status_code == 200
+    assert seen
+    assert "x-freeproxy-chat-key" not in seen[0]
+    assert (await registry.stats())["active_leases"] == 0
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"X-FreeProxy-Stateless": "1"}, True),
+        ({"X-FreeProxy-Stateless": " TRUE "}, True),
+        ({"x-freeproxy-stateless": "true"}, True),
+        ({"x-freeproxy-stateless": "0"}, False),
+        ({"x-freeproxy-stateless": "false"}, False),
+        ({"X-FreeProxy-Stateless": None}, False),
+        ({}, False),
+        (httpx.Headers({"X-FreeProxy-Stateless": "1"}), True),
+    ],
+)
+def test_is_stateless_request_accepts_plain_mappings(headers: Any, expected: bool):
+    assert _is_stateless_request(headers) is expected
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", _chat_payload()),
+        ("/v1/responses", {"model": "auto", "input": "hello sticky chat"}),
+    ],
+)
+@pytest.mark.parametrize("stateless_value", ["1", "true", "TRUE"])
+@pytest.mark.asyncio
+async def test_stateless_header_disables_sticky_and_is_not_forwarded(
+    tmp_path, monkeypatch, auth_headers, path: str, payload: dict[str, Any], stateless_value: str
+):
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(seen, body=_completion_body("stateless")),
+    )
+    acquire_calls: list[tuple[str, str]] = []
+    original_acquire = registry.acquire
+
+    async def counting_acquire(provider_id: str, conversation_key: str, **kwargs: Any):
+        acquire_calls.append((provider_id, conversation_key))
+        return await original_acquire(provider_id, conversation_key, **kwargs)
+
+    monkeypatch.setattr(registry, "acquire", counting_acquire)
+    settings = make_settings(chat_sessions_file=tmp_path / "chat_sessions.json")
+
+    async with gateway(
+        settings,
+        _config(_deepseek()),
+        _unused_handler,
+        chat_sessions=registry,
+    ) as (_app, client):
+        response = await client.post(
+            path,
+            json=payload,
+            headers={**auth_headers, "X-FreeProxy-Stateless": stateless_value},
+        )
+
+    assert response.status_code == 200
+    assert seen
+    assert "x-freeproxy-chat-key" not in seen[0]
+    assert "x-freeproxy-stateless" not in seen[0]
+    assert acquire_calls == []
+    assert (await registry.stats())["active_leases"] == 0
+
+
+@pytest.mark.parametrize("stateless_value", ["0", "false", ""])
+@pytest.mark.asyncio
+async def test_non_true_stateless_header_keeps_sticky(
+    tmp_path, monkeypatch, auth_headers, stateless_value: str
+):
+    registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
+    seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(seen, body=_completion_body("sticky")),
+    )
+    settings = make_settings(chat_sessions_file=tmp_path / "chat_sessions.json")
+
+    async with gateway(
+        settings,
+        _config(_deepseek()),
+        _unused_handler,
+        chat_sessions=registry,
+    ) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json=_chat_payload(),
+            headers={**auth_headers, "X-FreeProxy-Stateless": stateless_value},
+        )
+
+    assert response.status_code == 200
+    assert seen
+    assert seen[0]["x-freeproxy-chat-key"] == _conversation_key(_chat_payload())
+    assert (await registry.stats())["active_leases"] == 0
+
+
+@pytest.mark.asyncio
+async def test_plain_upstream_never_receives_stateless_header(auth_headers):
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json=_completion_body("ok"))
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json=_chat_payload(),
+            headers={**auth_headers, "X-FreeProxy-Stateless": "1"},
+        )
+
+    assert response.status_code == 200
+    assert seen
+    assert "x-freeproxy-stateless" not in seen[0].headers
+
+
+@pytest.mark.parametrize("name", ["providers.json", "providers.docker.json"])
+def test_shipped_registry_enables_deepseek_chat_reuse_only(name: str):
+    path = Path(__file__).resolve().parents[1] / "config" / name
+    config = json.loads(path.read_text(encoding="utf-8"))
+    providers = {provider["id"]: provider for provider in config["providers"]}
+    assert providers["deepseek"].get("chat_reuse") is True
+    for provider_id in ("qwen", "glm"):
+        assert providers[provider_id].get("chat_reuse", False) is False
+
+
 @pytest.mark.asyncio
 async def test_authenticated_responses_requests_stay_sticky(tmp_path, monkeypatch, auth_headers):
     registry = ChatSessionRegistry(tmp_path / "chat_sessions.json")
@@ -1352,3 +1625,195 @@ async def test_gateway_ignores_chat_reused_when_sticky_is_disabled(
     # Sticky chat was never requested, so a native reuse header is meaningless.
     assert "x-freeproxy-chat-key" not in seen[0]
     assert "x-freeproxy-chat-reused" not in {key.lower() for key in response.headers}
+
+
+@pytest.mark.asyncio
+async def test_gateway_ignores_chat_reused_for_stateless_request(
+    tmp_path, monkeypatch, auth_headers
+):
+    seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(
+            seen,
+            sse=SSE_BODY,
+            headers={"X-FreeProxy-Chat-Reused": "true"},
+        ),
+    )
+    settings = make_settings(chat_sessions_file=tmp_path / "chat_sessions.json")
+
+    async with gateway(
+        settings,
+        _config(_deepseek()),
+        _unused_handler,
+    ) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json=_chat_payload(stream=True),
+            headers={**auth_headers, "X-FreeProxy-Stateless": "1"},
+        )
+
+    assert response.status_code == 200
+    assert seen
+    assert "x-freeproxy-chat-key" not in seen[0]
+    assert "x-freeproxy-chat-reused" not in {key.lower() for key in response.headers}
+
+
+@pytest.mark.asyncio
+async def test_gateway_ignores_chat_reused_on_non_reuse_target_in_mixed_alias(
+    tmp_path, monkeypatch, auth_headers
+):
+    deepseek_seen: list[dict[str, str]] = []
+    glm_seen: list[dict[str, str]] = []
+    _install_native(
+        monkeypatch,
+        "deepseek",
+        _fake_native_app(
+            deepseek_seen,
+            status_code=503,
+            body={
+                "error": {
+                    "message": "busy",
+                    "type": "upstream_error",
+                    "code": "upstream_error",
+                }
+            },
+        ),
+    )
+    _install_native(
+        monkeypatch,
+        "glm",
+        _fake_native_app(
+            glm_seen,
+            sse=SSE_BODY,
+            headers={"X-FreeProxy-Chat-Reused": "true"},
+        ),
+    )
+    glm_provider = make_provider(
+        "glm",
+        base_url="http://glm.native",
+        prefix="glm",
+        models=["glm-4.7"],
+        default_model="glm-4.7",
+        api_key="",
+        health_url="http://glm.native/health",
+        auth_mode="none",
+        auth_required=False,
+        native="glm",
+        chat_path="/v1/chat/completions",
+        models_path="/v1/models",
+        chat_reuse=False,
+    )
+    config = ProxyConfig(
+        providers=[_deepseek(), glm_provider],
+        aliases={"auto": ["deepseek/deepseek-chat", "glm/glm-4.7"]},
+    )
+    settings = make_settings(chat_sessions_file=tmp_path / "chat_sessions.json")
+
+    async with gateway(settings, config, _unused_handler) as (_app, client):
+        response = await client.post(
+            "/v1/chat/completions",
+            json=_chat_payload(stream=True),
+            headers=auth_headers,
+        )
+
+    assert response.status_code == 200
+    assert deepseek_seen and glm_seen
+    # Sticky was requested for the alias, but GLM itself has chat_reuse off.
+    assert "x-freeproxy-chat-key" in deepseek_seen[0]
+    assert "x-freeproxy-chat-key" not in glm_seen[0]
+    assert "x-freeproxy-chat-reused" not in {key.lower() for key in response.headers}
+
+
+@pytest.mark.parametrize("sticky", [True, False], ids=["sticky", "stateless"])
+@pytest.mark.asyncio
+async def test_verification_retry_forwards_chat_reused_only_for_sticky_stream(
+    tmp_path, monkeypatch, auth_headers, sticky: bool
+):
+    seen: list[dict[str, str]] = []
+    attempts = 0
+    native = FastAPI()
+
+    @native.post("/v1/chat/completions")
+    async def chat(request: Request) -> Response:
+        nonlocal attempts
+        seen.append(dict(request.headers))
+        attempts += 1
+        if attempts == 1:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "message": "captcha required",
+                        "type": "upstream_error",
+                        "code": "captcha_failed",
+                        "param": None,
+                        "verification_reason": "captcha",
+                        "verification_action": "browser_captcha",
+                    }
+                },
+            )
+        return Response(
+            content=SSE_BODY,
+            media_type="text/event-stream",
+            headers={"X-FreeProxy-Chat-Reused": "true"},
+        )
+
+    _install_native(monkeypatch, "deepseek", native)
+    provider = make_provider(
+        "deepseek",
+        base_url="http://deepseek.native",
+        prefix="deepseek",
+        models=["deepseek-chat"],
+        default_model="deepseek-chat",
+        api_key="",
+        health_url="http://deepseek.native/health",
+        auth_mode="none",
+        auth_required=False,
+        native="deepseek",
+        chat_path="/v1/chat/completions",
+        models_path="/v1/models",
+        chat_reuse=True,
+        verification=True,
+    )
+    settings = make_settings(
+        chat_sessions_file=tmp_path / "chat_sessions.json",
+        verification_mode="hybrid",
+        verification_hold_seconds=2,
+        verification_ttl_seconds=30,
+    )
+    headers = dict(auth_headers)
+    if not sticky:
+        headers["X-FreeProxy-Stateless"] = "1"
+
+    async with gateway(settings, _config(provider), _unused_handler) as (app, client):
+        pending = asyncio.create_task(
+            client.post(
+                "/v1/chat/completions",
+                json=_chat_payload(stream=True),
+                headers=headers,
+            )
+        )
+        sessions = []
+        deadline = asyncio.get_running_loop().time() + 3
+        while asyncio.get_running_loop().time() < deadline and not sessions:
+            sessions = await app.state.verification_broker.list_sessions(provider="deepseek")
+            if not sessions:
+                await asyncio.sleep(0.01)
+        assert sessions
+        completed = await client.post(
+            f"/admin/verifications/{sessions[0].id}/complete",
+            headers={"X-Admin-Key": "admin-key-0123456789abcdef"},
+        )
+        assert completed.status_code == 200
+        response = await asyncio.wait_for(pending, timeout=5)
+
+    assert response.status_code == 200
+    assert attempts == 2
+    if sticky:
+        assert "x-freeproxy-chat-key" in seen[0]
+        assert response.headers["X-FreeProxy-Chat-Reused"] == "true"
+    else:
+        assert "x-freeproxy-chat-key" not in seen[0]
+        assert "x-freeproxy-chat-reused" not in {key.lower() for key in response.headers}

@@ -1,16 +1,17 @@
 # Sticky chat
 
-Opt-in переиспользование одного upstream-чата на диалог (native `deepseek`/`qwen`/`glm`). Хаб: [providers.md](../providers.md).
+Переиспользование одного upstream-чата на диалог (native `deepseek`/`qwen`/`glm`). Хаб: [providers.md](../providers.md).
 
-`"chat_reuse": true` (умолчание `false`): чат за `(provider, conversation_key)`, переиспользование после успешного хода. Без флага/ключа/assistant echo полная история.
+`"chat_reuse": true` (в поставляемых `config/providers*.json` включено у native `deepseek`; у `qwen`/`glm` и в опции по умолчанию — `false`): чат за `(provider, conversation_key)`, переиспользование после успешного хода. Без флага/ключа/assistant echo полная история.
 
 ## Ключ диалога
 - `X-FreeProxy-Session`/`x-agent-session` (приоритет): ASCII `[A-Za-z0-9._:-]`, ≤128 символов, хэш с identity.
-- В `extra_headers` запрещены (отказ валидации на старте): `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`, `x-freeproxy-request-id`, `x-freeproxy-chat-reused`.
+- `X-FreeProxy-Stateless: 1|true` (case-insensitive): принудительно stateless на запрос — без ключа, lease, `X-FreeProxy-Chat-Key` и reuse; клиентский заголовок, upstream не пересылается.
+- В `extra_headers` запрещены (отказ валидации на старте): `x-agent-session`, `x-freeproxy-chat-key`, `x-freeproxy-session`, `x-freeproxy-stateless`, `x-freeproxy-request-id`, `x-freeproxy-chat-reused`.
 - Без заголовка: SHA-256(identity, первое user-сообщение) **без** модели/алиаса; смена алиаса сохраняет чат только при той же upstream-модели, смена модели даёт новый.
 - Первое user-сообщение <8 символов после `strip()`: ключ пуст, stateless, без lease/`X-FreeProxy-Chat-Key`.
-- Anonymous (`FP_ALLOW_ANONYMOUS=true`, identity по IP) Sticky chat не используют.
-- Агентам стабильный `X-Agent-Session`.
+- Anonymous (`FP_ALLOW_ANONYMOUS=true`, identity по IP) Sticky chat используют только с явным `X-FreeProxy-Session`/`X-Agent-Session`; fallback по первому сообщению для anonymous выключен.
+- Агентам стабильный `X-Agent-Session`; плагин OpenCode от `freeproxy-opencode` сам ставит его primary-запросу и `X-FreeProxy-Stateless: 1` auxiliary.
 
 ## Assistant echo
 Нужен assistant-ответ прошлого хода (`content`/`tool_calls`); commit пишет salted `reply_hash`, plan сверяет
@@ -100,7 +101,8 @@ health/breaker/метрики не затрагивает. Следующий ta
 
 ## Sticky-чат не продолжается
 Не ошибка: шлюз намеренно начинает новый upstream-чат с полным prompt. Причины: <8 символов без
-session-заголовка, нет/несовпадение `reply_hash`, anonymous, `dirty`/`stream_incomplete`, смена
+session-заголовка, `X-FreeProxy-Stateless`, нет/несовпадение `reply_hash`, anonymous без явного
+session-заголовка, `dirty`/`stream_incomplete`, смена
 модели/`tools`/prompt/`auth_epoch` (`freeproxy-auth login`), вытеснение, файл >8 MiB/повреждён (реестр пуст,
 история цела), непройденный probe/GLM fail-closed. См. [Ключ диалога](#ключ-диалога),
 [Assistant echo](#assistant-echo), [Жизненный цикл](#жизненный-цикл).
