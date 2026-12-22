@@ -50,6 +50,7 @@ freeproxy-logs = "freeproxy.logs:main"
 freeproxy-demo = "freeproxy.demo:cli"
 freeproxy-init = "freeproxy.initializer.cli:main"
 freeproxy-help = "freeproxy.help:main"
+freeproxy-ctl = "freeproxy.contract.cli:main"
 
 [build-system]
 requires = ["hatchling>=1.26"]

@@ -58,12 +58,15 @@ def redact_text(
     *,
     limit: int = 4000,
     redact_bare_tokens: bool = True,
+    redact_paths: bool = True,
 ) -> str:
     """Return *value* as text with credentials and long tokens removed.
 
     ``redact_bare_tokens=False`` keeps labelled secrets protected (headers,
     ``token=``, ``Bearer``, ``sk-``) but preserves structured identifiers such
     as a 32-character ``request_id`` or ``verification_id``.
+    ``redact_paths=False`` keeps absolute local paths for a caller that vetted
+    a specific path field.
     """
     if value is None:
         return ""
@@ -72,7 +75,8 @@ def redact_text(
     text = _KEY_VALUE_RE.sub(_key_value_replacement, text)
     text = _BEARER_RE.sub("Bearer [redacted]", text)
     text = _SK_RE.sub("sk-[redacted]", text)
-    text = _ABS_PATH_RE.sub("[path]", text)
+    if redact_paths:
+        text = _ABS_PATH_RE.sub("[path]", text)
     # A bare high-entropy token (an upstream cookie value, for example) is not
     # labelled, but it is still a credential. Keep short IDs (request IDs,
     # session IDs) readable.

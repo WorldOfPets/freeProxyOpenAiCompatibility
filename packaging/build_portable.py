@@ -54,6 +54,7 @@ LAUNCHERS: dict[str, str] = {
     "freeproxy-demo": "freeproxy.demo",
     "freeproxy-init": "freeproxy.initializer.cli",
     "freeproxy-help": "freeproxy.help",
+    "freeproxy-ctl": "freeproxy.contract.cli",
 }
 
 VERIFY_TEMPLATE = """\

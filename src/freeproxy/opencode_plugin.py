@@ -16,6 +16,7 @@ import errno
 import os
 from pathlib import Path
 
+from . import paths
 from .auth.fslinks import is_link_like
 from .setup.backup import atomic_write_bytes
 
@@ -122,7 +123,7 @@ def ensure_plugin(cwd: Path | None = None) -> list[str]:
     with a note. Raises ``OSError`` for symlinks/junctions, non-regular
     targets and write failures.
     """
-    root = cwd if cwd is not None else Path.cwd()
+    root = cwd if cwd is not None else paths.working_dir()
     target = root / PLUGIN_RELATIVE_PATH
     directories = [
         root / ".opencode",

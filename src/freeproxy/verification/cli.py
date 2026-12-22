@@ -119,11 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _dotenv_config() -> dict[str, str]:
-    """Read only the non-secret connection settings from ``.env``."""
+def dotenv_config(cwd: Path | None = None) -> dict[str, str]:
+    """Read non-secret connection settings from ``cwd/.env`` plus environment."""
     values: dict[str, str] = {}
-    path = os.path.join(os.getcwd(), ".env")
-    if os.path.isfile(path):
+    base = Path.cwd() if cwd is None else cwd
+    path = base / ".env"
+    if path.is_file():
         try:
             for key, value in dotenv_values(path).items():
                 if value is not None:
@@ -134,10 +135,11 @@ def _dotenv_config() -> dict[str, str]:
     return values
 
 
-def _base_url(explicit: str | None) -> str:
+def base_url(explicit: str | None, *, cwd: Path | None = None) -> str:
+    """Resolve the gateway base URL, optionally reading ``cwd/.env``."""
     if explicit:
         return explicit.rstrip("/")
-    env = _dotenv_config()
+    env = _dotenv_config() if cwd is None else dotenv_config(cwd)
     host = (env.get("FP_HOST") or _DEFAULT_HOST).strip() or _DEFAULT_HOST
     port = (env.get("FP_PORT") or _DEFAULT_PORT).strip() or _DEFAULT_PORT
     if host in _WILDCARD_HOSTS:
@@ -147,10 +149,25 @@ def _base_url(explicit: str | None) -> str:
     return f"http://{host}:{port}"
 
 
-def _admin_key(explicit: str | None) -> str:
+def admin_key(explicit: str | None, *, cwd: Path | None = None) -> str:
+    """Resolve the admin key, optionally reading ``cwd/.env``."""
     if explicit:
         return explicit.strip()
-    return (_dotenv_config().get("FP_ADMIN_API_KEY") or "").strip()
+    env = _dotenv_config() if cwd is None else dotenv_config(cwd)
+    return (env.get("FP_ADMIN_API_KEY") or "").strip()
+
+
+def _dotenv_config() -> dict[str, str]:
+    """Compatibility wrapper used by the CLI and existing tests."""
+    return dotenv_config()
+
+
+def _base_url(explicit: str | None) -> str:
+    return base_url(explicit)
+
+
+def _admin_key(explicit: str | None) -> str:
+    return admin_key(explicit)
 
 
 class AdminClient:

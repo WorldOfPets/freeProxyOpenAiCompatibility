@@ -17,8 +17,9 @@ import os
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,6 +29,8 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import ValidationError
 
+from . import paths
+from .auth.fslinks import is_link_like
 from .cli_io import make_output_robust
 from .config import Settings, validation_errors
 from .http_safety import InsecureHTTPError, check_http_key_safety
@@ -83,10 +86,17 @@ INSTALL_HINT = (
 class OpenCodeError(Exception):
     """A launcher problem with a user-facing message and optional hint."""
 
-    def __init__(self, message: str, hint: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        hint: str | None = None,
+        *,
+        code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.hint = hint
+        self.code = code
 
 
 def normalise_base_url(value: str) -> str:
@@ -123,7 +133,7 @@ def _base_url_argument(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
-def _gateway_base(settings: Settings) -> str:
+def gateway_base(settings: Settings) -> str:
     host = settings.host.strip() or "127.0.0.1"
     if host in _WILDCARD_HOSTS:
         host = "127.0.0.1"
@@ -132,9 +142,20 @@ def _gateway_base(settings: Settings) -> str:
     return f"http://{host}:{settings.port}/v1"
 
 
-def _load_settings() -> Settings:
+def _gateway_base(settings: Settings) -> str:
+    return gateway_base(settings)
+
+
+def _workspace(cwd: Path | None) -> Path:
+    return cwd if cwd is not None else paths.working_dir()
+
+
+def load_settings(cwd: Path | None = None) -> Settings:
+    """Load settings from ``cwd/.env`` (or the active workspace when omitted)."""
+    root = _workspace(cwd)
     try:
-        return Settings()
+        env_file = root / ".env"
+        return Settings(_env_file=str(env_file) if env_file.is_file() else None)
     except ValidationError as exc:
         errors = validation_errors(exc)
         joined = " ".join(str(error.get("msg", "")) for error in errors)
@@ -156,6 +177,10 @@ def _load_settings() -> Settings:
             "cannot read .env while loading settings.",
             f"Check the file permissions and encoding ({type(exc).__name__}).",
         ) from None
+
+
+def _load_settings() -> Settings:
+    return load_settings(paths.working_dir())
 
 
 def _client_key(settings: Settings) -> tuple[str, bool]:
@@ -222,9 +247,9 @@ def _gateway_problem(base_url: str, api_key: str) -> tuple[str, str] | None:
 
 
 def _example_path() -> Path | None:
-    """Find ``examples/opencode.jsonc`` in the checkout or above the CWD."""
+    """Find ``examples/opencode.jsonc`` in the checkout or above the workspace."""
     package = Path(__file__).resolve()
-    cwd = Path.cwd().resolve()
+    cwd = paths.working_dir().resolve()
     seen: set[Path] = set()
     for start in (package, cwd):
         for parent in start.parents:
@@ -607,15 +632,15 @@ def _write_backup(target: Path) -> Path:
 
 
 def _refuse_unsafe_target(target: Path) -> None:
-    """Refuse to write through a symlink or over a non-regular file.
+    """Refuse to write through a symlink/junction or over a non-regular file.
 
-    ``Path.is_symlink`` uses ``lstat``, so it also catches broken links that
-    ``exists``/``is_file`` report as absent. Writing would otherwise follow the
-    link and clobber a file outside the project.
+    ``is_link_like`` uses ``lstat`` and reparse tags, so it also catches broken
+    links that ``exists``/``is_file`` report as absent. Writing would otherwise
+    follow the link and clobber a file outside the project.
     """
-    if target.is_symlink():
+    if is_link_like(target):
         raise OpenCodeError(
-            f"{target} is a symlink; refusing to write through it.",
+            f"{target} is a symlink or junction; refusing to write through it.",
             "Move it away (or replace it with a regular file), then retry --force.",
         )
     if os.path.lexists(target) and not target.is_file():
@@ -627,7 +652,7 @@ def _refuse_unsafe_target(target: Path) -> None:
 
 def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
     """Create the project config from the example; never overwrite silently."""
-    root = cwd if cwd is not None else Path.cwd()
+    root = _workspace(cwd)
     target = root / CONFIG_NAME
     if target.exists() and not force:
         return []
@@ -667,7 +692,7 @@ def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
 def ensure_plugin(*, cwd: Path | None = None) -> list[str]:
     """Install the managed sticky-chat plugin, wrapping OSError for the CLI."""
     try:
-        return _ensure_plugin(cwd=cwd)
+        return _ensure_plugin(cwd=_workspace(cwd))
     except OSError as exc:
         raise OpenCodeError(
             "cannot install the OpenCode sticky-chat plugin "
@@ -734,16 +759,16 @@ def prepare(
     lookup or config/plugin write; *on_warning* receives each unique warning
     immediately after that gate.
     """
-    settings = _load_settings()
+    root = _workspace(cwd)
+    settings = load_settings(cwd) if cwd is not None else _load_settings()
     try:
-        resolved = base_url or normalise_base_url(_gateway_base(settings))
+        resolved = base_url or normalise_base_url(gateway_base(settings))
     except ValueError as exc:
         # urlsplit raises ValueError for a malformed bracketed host. Settings
         # rejects most of these first; this keeps direct prepare() callers and
         # any future bind-host form from printing a traceback.
         raise OpenCodeError(f"invalid gateway URL: {exc}") from None
     api_key, is_client_key = _client_key(settings)
-    root = cwd if cwd is not None else Path.cwd()
     config_urls = _opencode_config_base_urls(root, force_config=force_config, dry_run=dry_run)
     safety_urls: list[str] = []
     for url in (resolved, *config_urls):
@@ -771,7 +796,7 @@ def prepare(
                     "allow sending the client key over plaintext HTTP."
                 )
             )
-            raise OpenCodeError(message, hint) from None
+            raise OpenCodeError(message, hint, code="insecure_http") from None
         if item is not None and item not in warnings:
             warnings.append(item)
     warning = "\n".join(warnings) if warnings else None
@@ -790,8 +815,8 @@ def prepare(
     if dry_run:
         notes: list[str] = []
     else:
-        notes = ensure_config(force=force_config, cwd=cwd)
-        notes.extend(ensure_plugin(cwd=cwd))
+        notes = ensure_config(force=force_config, cwd=root)
+        notes.extend(ensure_plugin(cwd=root))
     command = build_command(binary, model=model, standalone=standalone, passthrough=passthrough)
     env = os.environ.copy()
     env[KEY_ENV_NAME] = api_key
@@ -807,6 +832,14 @@ def prepare(
 def _can_launch_tui() -> bool:
     """True only when both stdin and stdout are real terminals."""
     return can_launch_tui()
+
+
+def _exec_launcher(command: Sequence[str], env: Mapping[str, str]) -> int:
+    """Replace this process on POSIX or run and return the child code on Windows."""
+    if os.name == "nt":
+        return subprocess.run(list(command), env=dict(env), check=False).returncode
+    os.execvpe(command[0], list(command), dict(env))
+    return 0
 
 
 def _print_error(error: OpenCodeError) -> None:
@@ -862,6 +895,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow sending the client API key over plaintext HTTP to a non-loopback host",
     )
+    parser.add_argument(
+        "--allow-non-tty",
+        action="store_true",
+        help="allow launching OpenCode without an interactive terminal (GUI mode)",
+    )
     return parser
 
 
@@ -871,13 +909,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     own_args, passthrough = _split_passthrough(args_list)
     args = build_parser().parse_args(own_args)
 
-    if not args.dry_run and not _can_launch_tui():
+    if not args.dry_run and not args.allow_non_tty and not _can_launch_tui():
         _print_error(
             OpenCodeError(
                 "the OpenCode TUI needs an interactive terminal "
                 "(stdin and stdout must both be TTYs).",
-                "Run `freeproxy-opencode` from a real terminal, or use "
-                "`--dry-run` to print the launch command without starting OpenCode.",
+                "Run `freeproxy-opencode` from a real terminal, use `--allow-non-tty` "
+                "for a GUI launcher, or use `--dry-run` to print the launch command "
+                "without starting OpenCode.",
             )
         )
         return 1
@@ -903,7 +942,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         try:
-            os.execvpe(plan.command[0], plan.command, plan.env)
+            return _exec_launcher(plan.command, plan.env)
         except OSError as exc:
             raise OpenCodeError(
                 f"cannot start {plan.command[0]} ({exc.strerror or type(exc).__name__}).",
@@ -912,7 +951,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OpenCodeError as error:
         _print_error(error)
         return 1
-    return 0
 
 
 if __name__ == "__main__":

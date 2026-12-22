@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ctypes
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from freeproxy import state
+
+from ._platform import requires_posix
 
 
 def test_read_pid_accepts_a_positive_integer(tmp_path: Path) -> None:
@@ -142,6 +145,16 @@ def test_pid_alive_dispatches_to_windows(monkeypatch: pytest.MonkeyPatch) -> Non
 
     assert state.pid_alive(77) is True
     assert state.pid_alive(78) is False
+
+
+@requires_posix
+def test_gateway_lock_creates_private_state_dir(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+
+    with state.gateway_lock(timeout_seconds=0.1, directory=state_dir):
+        assert (state_dir / "gateway.lock").is_file()
+
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
 
 
 def _fake_kernel32(
