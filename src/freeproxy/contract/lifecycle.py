@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -143,19 +143,7 @@ def _start_error(exc: up.UpError, *, timeout: float) -> ContractError:
         details["timeout_seconds"] = timeout
     if structured is not None:
         return ContractError(structured, exc.message, hint=exc.hint, details=details)
-    lower = exc.message.lower()
-    if "did not become healthy" in lower:
-        code = "start_timeout"
-        details["timeout_seconds"] = timeout
-    elif "blocking error finding" in lower:
-        code = "start_blocked"
-    elif "already in use" in lower and "port" in lower:
-        code = "port_in_use"
-    elif "refusing to overwrite its pid file" in lower or "still running" in lower:
-        code = "start_conflict"
-    else:
-        code = "start_failed"
-    return ContractError(code, exc.message, hint=exc.hint, details=details)
+    return ContractError("start_failed", exc.message, hint=exc.hint)
 
 
 def _start_unlocked(
@@ -281,10 +269,10 @@ def _prepare_providers_config(cwd: Path) -> tuple[Path, Path | None]:
     return target, template
 
 
-def _write_providers_config(target: Path, template: Path) -> None:
+def _write_providers_config(target: Path, payload: bytes) -> None:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(target, template.read_bytes())
+        atomic_write_bytes(target, payload)
     except OSError as exc:
         raise ContractError(
             "init_failed",
@@ -293,10 +281,32 @@ def _write_providers_config(target: Path, template: Path) -> None:
         ) from None
 
 
+def _remove_new_env(path: Path) -> bool:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def init_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     del args
     cwd = paths.working_dir().resolve()
     config_path, template = _prepare_providers_config(cwd)
+    config_dir_existed = os.path.lexists(config_path.parent)
+    template_bytes: bytes | None = None
+    if template is not None:
+        try:
+            template_bytes = template.read_bytes()
+        except OSError as exc:
+            raise ContractError(
+                "init_failed",
+                "cannot read the providers config template "
+                f"({exc.strerror or type(exc).__name__}).",
+                hint="Check the template permissions or restore config/providers.json.",
+            ) from None
     with capture_streams() as (out, err):
         try:
             plan = up.ensure_env(cwd, dry_run=False)
@@ -309,8 +319,26 @@ def init_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
                 hint="Check the working directory permissions.",
             ) from None
 
-    if template is not None:
-        _write_providers_config(config_path, template)
+    if template_bytes is not None:
+        try:
+            _write_providers_config(config_path, template_bytes)
+        except ContractError as exc:
+            env_created = plan.action == "create"
+            env_removed = _remove_new_env(plan.path) if env_created else False
+            if not config_dir_existed:
+                with suppress(OSError):
+                    config_path.parent.rmdir()
+            raise ContractError(
+                "init_failed",
+                exc.message,
+                hint=exc.hint,
+                details={
+                    "env_created": env_created,
+                    "env_removed": env_removed,
+                    "config_exists": config_path.is_file(),
+                    "providers_file": safe_path(config_path),
+                },
+            ) from None
     config_action = "created" if template is not None else "existing"
     secrets = secret_values()
     warnings = captured_warnings(err, secrets=secrets)

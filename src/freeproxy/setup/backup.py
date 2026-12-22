@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
-import tempfile
 from collections.abc import Iterator
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
+
+_TEMP_ATTEMPTS = 100
+_TEMP_FLAGS = (
+    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+)
 
 
 def timestamp(now: datetime | None = None) -> str:
@@ -108,6 +113,23 @@ def _remove_quietly(path: Path) -> None:
         path.unlink()
 
 
+def _create_temp_file(directory: Path, name: str) -> tuple[int, Path]:
+    """Create a fresh same-directory temp file with a bounded random search."""
+    for _ in range(_TEMP_ATTEMPTS):
+        tmp_path = directory / f".{name}.{os.urandom(8).hex()}.tmp"
+        try:
+            descriptor = os.open(tmp_path, _TEMP_FLAGS, 0o600)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if exc.errno in {errno.EEXIST, errno.ELOOP}:
+                continue
+            # PermissionError and other real failures fail immediately.
+            raise
+        return descriptor, tmp_path
+    raise OSError(errno.EEXIST, "no free temporary file name", str(directory))
+
+
 def _atomic_replace(path: Path, payload: bytes, *, mode: int | None = None) -> None:
     """Write bytes via a same-directory temp file and ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -125,11 +147,18 @@ def _atomic_replace(path: Path, payload: bytes, *, mode: int | None = None) -> N
             previous_mode = destination_stat.st_mode & 0o777
     if mode is None:
         mode = previous_mode if previous_mode is not None else 0o644
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
+    descriptor, tmp_path = _create_temp_file(path.parent, path.name)
     replaced = False
     try:
-        with os.fdopen(fd, "wb") as handle:
+        try:
+            handle = os.fdopen(descriptor, "wb")
+        except BaseException:
+            with suppress(OSError):
+                os.close(descriptor)
+            descriptor = -1
+            raise
+        descriptor = -1
+        with handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
@@ -137,6 +166,9 @@ def _atomic_replace(path: Path, payload: bytes, *, mode: int | None = None) -> N
         _replace_file(tmp_path, path, previous_mode)
         replaced = True
     finally:
+        if descriptor >= 0:
+            with suppress(OSError):
+                os.close(descriptor)
         if not replaced:
             # The temp may already carry a read-only mode; clear it so the
             # unlink also works on Windows.

@@ -19,8 +19,9 @@ from __future__ import annotations
 import errno
 import os
 import sys
+import tempfile
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -49,6 +50,45 @@ class GatewayLockTimeoutError(GatewayLockError):
         self.timeout_seconds = timeout_seconds
 
 
+def first_link_like_ancestor(
+    path: Path,
+    predicate: Callable[[Path], bool] | None = None,
+) -> Path | None:
+    """Return a link-like component from *path* down from its trusted root.
+
+    Components at or above the workspace, app home, user home or temp root are
+    trusted boundary locations (for example macOS ``/tmp`` or ``/var``) and
+    are not rejected. Everything strictly below them is checked.
+    """
+    check = is_link_like if predicate is None else predicate
+    target = Path(os.path.abspath(path))
+    candidates: list[Path] = []
+    for getter in (Path.cwd, paths.working_dir, paths.app_home, Path.home, tempfile.gettempdir):
+        with suppress(OSError, RuntimeError, TypeError, ValueError):
+            candidates.append(Path(getter()))
+    stop: Path | None = None
+    for candidate in candidates:
+        try:
+            root = Path(os.path.abspath(candidate))
+        except (OSError, TypeError, ValueError):
+            continue
+        if (target == root or root in target.parents) and (
+            stop is None or len(root.parts) > len(stop.parts)
+        ):
+            stop = root
+    current = target
+    while True:
+        if stop is not None and current == stop:
+            break
+        if check(current):
+            return current
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
 @contextmanager
 def gateway_lock(
     *,
@@ -65,13 +105,22 @@ def gateway_lock(
     when the state directory does not exist yet.
     """
     base = directory if directory is not None else state_dir()
+    linked = first_link_like_ancestor(base, is_link_like)
+    if linked is not None:
+        raise GatewayLockError(
+            f"refusing to lock the state directory {base}: link or junction at {linked}"
+        )
+    created = False
     if not base.exists():
         if not create_directory:
             yield
             return
-        base.mkdir(parents=True, exist_ok=True)
+        created = True
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
     if is_link_like(base):
         raise GatewayLockError(f"refusing to lock the state directory {base}: link or junction")
+    if created and os.name != "nt":
+        chmod_no_follow(base, 0o700)
     lock_path = base / "gateway.lock"
     if is_link_like(lock_path):
         raise GatewayLockError(f"refusing to lock {lock_path}: link or junction")

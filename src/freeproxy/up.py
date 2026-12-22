@@ -305,6 +305,7 @@ def _tighten_env_permissions(path: Path) -> bool:
         raise UpError(
             f"cannot restrict permissions on {path} ({exc.strerror or type(exc).__name__}).",
             "Run `chmod 600 .env`; the file contains API keys.",
+            code="start_failed",
         ) from None
     return True
 
@@ -364,6 +365,7 @@ def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> En
         raise UpError(
             f"cannot read {path} ({type(exc).__name__}).",
             "Fix or restore .env, or re-run with `--force-env` to regenerate it.",
+            code="start_failed",
         ) from None
     updated = text
     for key, value in updates.items():
@@ -385,6 +387,7 @@ def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> En
             f"cannot back up {path} to {backup} "
             f"({exc.strerror or type(exc).__name__}); refusing to modify it.",
             "Check the directory permissions and free space, then re-run.",
+            code="start_failed",
         ) from None
     try:
         _write_private(path, updated)
@@ -392,6 +395,7 @@ def _repair_env_keys(path: Path, values: dict[str, str], *, dry_run: bool) -> En
         raise UpError(
             f"cannot write {path} ({exc.strerror or type(exc).__name__}).",
             "Check the directory permissions.",
+            code="start_failed",
         ) from None
     print(f"Replaced a missing or public (placeholder) key in {path}; backup: {backup}.")
     return EnvPlan(path=path, action="repaired", values=values_after, client_key=client_key)
@@ -457,6 +461,7 @@ def _local_ui_precheck(cwd: Path, *, force: bool, base_url: str | None = None) -
             "clears .env, so the gateway would still ask for the key.",
             "Unset FP_ADMIN_API_KEY in the shell (or set it to an empty value), "
             "then re-run. A non-empty process value overrides .env.",
+            code="start_failed",
         )
     process_local_ui = env_value(process_env, "FP_LOCAL_UI")
     if process_local_ui is not None and not env_flag(process_env, "FP_LOCAL_UI"):
@@ -465,6 +470,7 @@ def _local_ui_precheck(cwd: Path, *, force: bool, base_url: str | None = None) -
             "freeproxy-up only writes .env, so the gateway would stay closed.",
             "Unset FP_LOCAL_UI in the shell (or set it to a truthy value), then "
             "re-run. A process value overrides .env.",
+            code="start_failed",
         )
 
     path = cwd / ".env"
@@ -490,7 +496,7 @@ def _warn_or_raise_local_ui(reasons: list[str], *, force: bool) -> None:
         "re-run with `--force` only if you accept that risk."
     )
     if not force:
-        raise UpError(message, hint)
+        raise UpError(message, hint, code="start_failed")
     print(f"WARNING: {message}")
     print(f"  {hint}")
 
@@ -540,11 +546,13 @@ def _clear_admin_key(
         raise UpError(
             f"cannot read {path} ({type(exc).__name__}).",
             "Fix or restore .env, then re-run.",
+            code="start_failed",
         ) from None
     if stat.S_ISLNK(info.st_mode):
         raise UpError(
             f"{path} is a symlink; refusing to read or modify its target.",
             "Remove the symlink, or re-run with `--force-env` to replace it with a regular .env.",
+            code="start_failed",
         )
 
     try:
@@ -555,6 +563,7 @@ def _clear_admin_key(
         raise UpError(
             f"cannot read {path} ({type(exc).__name__}).",
             "Fix or restore .env, then re-run.",
+            code="start_failed",
         ) from None
     values = _read_dotenv(path)
     current = (env_value(values, "FP_ADMIN_API_KEY") or "").strip()
@@ -578,6 +587,7 @@ def _clear_admin_key(
                 f"cannot back up {path} to {backup_path} "
                 f"({exc.strerror or type(exc).__name__}); refusing to modify it.",
                 "Check the directory permissions and free space, then re-run.",
+                code="start_failed",
             ) from None
     try:
         _write_private(path, updated)
@@ -585,6 +595,7 @@ def _clear_admin_key(
         raise UpError(
             f"cannot write {path} ({exc.strerror or type(exc).__name__}).",
             "Check the directory permissions.",
+            code="start_failed",
         ) from None
     if current:
         suffix = f"; backup: {backup_path}" if backup_path is not None else ""
@@ -619,6 +630,7 @@ def ensure_env(
             f"{path} is a symlink; refusing to read or modify its target.",
             "Remove the symlink, or re-run with `--force-env` to back up the link "
             "and write a new regular .env.",
+            code="start_failed",
         )
     exists = path.is_file() and not is_symlink
     previous = _read_dotenv(path) if exists else {}
@@ -632,6 +644,7 @@ def ensure_env(
             "Set FP_PORT to an integer between 1 and 65535 in .env or the "
             "process environment, or pass `--port <port>`; the file was not "
             "modified.",
+            code="start_failed",
         ) from None
 
     if exists and not force_env:
@@ -647,6 +660,7 @@ def ensure_env(
             raise UpError(
                 f"cannot read {path} ({type(exc).__name__}).",
                 "Fix or restore .env, or re-run with `--force-env` to regenerate it.",
+                code="start_failed",
             ) from None
         action = "overwrite"
     else:
@@ -689,11 +703,13 @@ def ensure_env(
                 f"cannot back up {path} ({exc.strerror or type(exc).__name__}); "
                 "refusing to overwrite it.",
                 "Check the directory permissions and free space, then re-run.",
+                code="start_failed",
             ) from None
         if backup is None:
             raise UpError(
                 f"cannot back up {path}: it no longer exists.",
                 "Re-run after checking the symlink.",
+                code="start_failed",
             )
     elif exists:
         backup = _backup_path(path)
@@ -705,6 +721,7 @@ def ensure_env(
                 f"cannot back up {path} to {backup} "
                 f"({exc.strerror or type(exc).__name__}); refusing to overwrite it.",
                 "Check the directory permissions and free space, then re-run.",
+                code="start_failed",
             ) from None
     try:
         _write_private(path, text)
@@ -712,6 +729,7 @@ def ensure_env(
         raise UpError(
             f"cannot write {path} ({exc.strerror or type(exc).__name__}).",
             "Check the directory permissions.",
+            code="start_failed",
         ) from None
     return EnvPlan(path=path, action=action, values=values, client_key=client_key)
 
@@ -745,11 +763,13 @@ def _format_env_value(key: str, value: str) -> str:
         raise UpError(
             f"cannot write {key} to .env: the value contains a control character.",
             "Remove line breaks or other control characters from the value and re-run.",
+            code="start_failed",
         )
     if "'" in value:
         raise UpError(
             f"cannot write {key} to .env: the value contains a single quote.",
             "Use a value without a single quote, or edit .env manually.",
+            code="start_failed",
         )
     if value and (any(char.isspace() for char in value) or any(char in '#$"\\' for char in value)):
         return f"'{value}'"
@@ -886,6 +906,7 @@ def _persist_ca_bundle(path: Path, bundle: Path) -> str:
             f"cannot read {path} to record GIGA_CA_BUNDLE "
             f"({exc.strerror if isinstance(exc, OSError) else 'encoding error'}).",
             f"Add GIGA_CA_BUNDLE={bundle} to .env manually or fix its permissions.",
+            code="start_failed",
         ) from None
     values = _read_dotenv(path)
     # ``values`` is a dotenv source: skip a blank canonical line and use the
@@ -900,6 +921,7 @@ def _persist_ca_bundle(path: Path, bundle: Path) -> str:
         raise UpError(
             f"cannot record GIGA_CA_BUNDLE in {path} ({exc.strerror or type(exc).__name__}).",
             f"Add GIGA_CA_BUNDLE={bundle} to .env manually or fix its permissions.",
+            code="start_failed",
         ) from None
     return "recorded"
 
@@ -965,6 +987,7 @@ def _confirm_ca_install(target: Path) -> bool:
             "the GigaChat CA bundle is missing or unloadable and stdin is not a terminal.",
             "Re-run with `--yes` to install it non-interactively, or install it with "
             "`uv run freeproxy-ca install`.",
+            code="start_failed",
         )
     try:
         answer = input(f"Install the GigaChat CA bundle into {target}? [y/N] ")
@@ -1083,22 +1106,26 @@ def _prepare_log_dir(directory: Path) -> None:
                 f"cannot create the state directory {directory} "
                 f"({exc.strerror or type(exc).__name__}).",
                 "Check that the parent directory is writable and not a symlink.",
+                code="start_failed",
             ) from None
     except OSError as exc:
         raise UpError(
             f"cannot inspect the state directory {directory} "
             f"({exc.strerror or type(exc).__name__}).",
             "Check that the state path is accessible.",
+            code="start_failed",
         ) from None
     if stat.S_ISLNK(info.st_mode):
         raise UpError(
             f"refusing to use the symlinked state directory {directory}.",
             f"Remove the symlink {directory} or choose another state directory.",
+            code="start_failed",
         )
     if not stat.S_ISDIR(info.st_mode):
         raise UpError(
             f"the state directory {directory} is not a directory.",
             f"Remove or rename {directory}, then re-run.",
+            code="start_failed",
         )
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -1107,6 +1134,7 @@ def _prepare_log_dir(directory: Path) -> None:
         raise UpError(
             f"cannot open the state directory {directory} ({exc.strerror or type(exc).__name__}).",
             "Check that the state directory is accessible and not a symlink.",
+            code="start_failed",
         ) from None
     try:
         mode = stat.S_IMODE(os.fstat(fd).st_mode)
@@ -1117,6 +1145,7 @@ def _prepare_log_dir(directory: Path) -> None:
             f"cannot restrict permissions on the state directory {directory} "
             f"({exc.strerror or type(exc).__name__}).",
             f"Run `chmod 700 {directory}`, then re-run.",
+            code="start_failed",
         ) from None
     finally:
         os.close(fd)
@@ -1146,17 +1175,20 @@ def _open_gateway_log(log_file: Path) -> BinaryIO:
         raise UpError(
             f"cannot inspect the gateway log {log_file} ({exc.strerror or type(exc).__name__}).",
             "Check that the state directory is accessible.",
+            code="start_failed",
         ) from None
     if info is not None:
         if stat.S_ISLNK(info.st_mode):
             raise UpError(
                 f"refusing to open the gateway log {log_file}: it is a symlink.",
                 f"Remove {log_file} or choose another state directory, then re-run.",
+                code="start_failed",
             )
         if not stat.S_ISREG(info.st_mode):
             raise UpError(
                 f"refusing to open the gateway log {log_file}: it is not a regular file.",
                 f"Remove {log_file} or choose another state directory, then re-run.",
+                code="start_failed",
             )
     flags = (
         os.O_WRONLY
@@ -1172,16 +1204,19 @@ def _open_gateway_log(log_file: Path) -> BinaryIO:
             raise UpError(
                 f"refusing to open the gateway log {log_file}: it is a symlink.",
                 f"Remove {log_file} or choose another state directory, then re-run.",
+                code="start_failed",
             ) from None
         raise UpError(
             f"cannot open the gateway log {log_file} ({exc.strerror or type(exc).__name__}).",
             "Check that the state directory is writable.",
+            code="start_failed",
         ) from None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise UpError(
                 f"refusing to open the gateway log {log_file}: it is not a regular file.",
                 f"Remove {log_file} or choose another state directory, then re-run.",
+                code="start_failed",
             )
         os.fchmod(fd, 0o600)
     except BaseException:
@@ -1222,6 +1257,7 @@ def start_gateway(
         raise UpError(
             f"cannot start the gateway ({exc.strerror or type(exc).__name__}).",
             "Check that the Python environment is intact and the log directory is writable.",
+            code="start_failed",
         ) from None
     try:
         pid_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1232,6 +1268,7 @@ def start_gateway(
         raise UpError(
             f"cannot record the gateway PID in {pid_file} ({exc.strerror or type(exc).__name__}).",
             "Check the state directory permissions.",
+            code="start_failed",
         ) from None
     return process
 
@@ -1305,6 +1342,7 @@ def check_models(client: httpx.Client, origin: str, key: str) -> None:
         raise UpError(
             f"GET {origin}/v1/models failed.",
             "Check the gateway log.",
+            code="start_failed",
         ) from None
     if response.status_code in {401, 403}:
         if not key:
@@ -1313,6 +1351,7 @@ def check_models(client: httpx.Client, origin: str, key: str) -> None:
                 "rejected anonymous access.",
                 "Set FP_ALLOW_ANONYMOUS=true on a loopback host, or configure a "
                 "client key with FP_API_KEYS and restart freeproxy.",
+                code="start_failed",
             )
         raise UpError(
             f"GET {origin}/v1/models -> {response.status_code}: the running gateway "
@@ -1322,11 +1361,13 @@ def check_models(client: httpx.Client, origin: str, key: str) -> None:
             "missing/placeholder keys and never rewrites a real .env. If the port "
             "is served by a stale gateway or a gateway from another checkout, stop "
             "it and start `uv run freeproxy` from this project root.",
+            code="start_failed",
         )
     if not 200 <= response.status_code < 300:
         raise UpError(
             f"GET {origin}/v1/models -> {response.status_code}.",
             "Check the gateway log and `uv run freeproxy-status`.",
+            code="start_failed",
         )
 
 
@@ -1463,7 +1504,7 @@ def launch_opencode(
             on_warning=emit_warning,
         )
     except opencode.OpenCodeError as exc:
-        raise UpError(exc.message, exc.hint, code=exc.code) from None
+        raise UpError(exc.message, exc.hint, code=exc.code or "start_failed") from None
     for note in notes:
         print(note)
     try:
@@ -1477,6 +1518,7 @@ def launch_opencode(
         raise UpError(
             f"cannot start {plan.command[0]} ({exc.strerror or type(exc).__name__}).",
             opencode.INSTALL_HINT,
+            code="start_failed",
         ) from None
 
 
@@ -1668,6 +1710,7 @@ def _run(args: argparse.Namespace) -> UpResult:
             str(exc),
             "Unset or fix FP_PORT in the process environment, pass "
             "`--port <port>`, or check `--base-url`; .env was not modified.",
+            code="start_failed",
         ) from None
     previous_admin = _read_existing_admin_key(cwd / ".env")
     if args.keyless_ui:
@@ -1692,6 +1735,7 @@ def _run(args: argparse.Namespace) -> UpResult:
             str(exc),
             "Set FP_PORT to an integer between 1 and 65535 in .env or the "
             "process environment, or pass `--port <port>`.",
+            code="start_failed",
         ) from None
     preview_origin, _preview_host, _preview_port = _resolve_target(args, preview_raw, preview_port)
     preview_key = _first_client_key(preview_raw) or preview_plan.client_key
@@ -1824,6 +1868,7 @@ def _run(args: argparse.Namespace) -> UpResult:
             str(exc),
             "Set GIGA_VERIFY_SSL to true/false (or yes/no, on/off, 1/0) in .env "
             "or the process environment.",
+            code="start_failed",
         ) from None
     if ca_pending:
         # A non-blank process value overrides .env in the gateway, so installing
@@ -1839,6 +1884,7 @@ def _run(args: argparse.Namespace) -> UpResult:
                 f"Unset {bad_process_ca} or point it to a loadable PEM bundle, then "
                 "re-run. Installing the GigaChat CA bundle would not fix the "
                 "gateway while this process value is set.",
+                code="start_failed",
             )
     try:
         effective_port = _effective_port(args, raw)
@@ -1847,6 +1893,7 @@ def _run(args: argparse.Namespace) -> UpResult:
             str(exc),
             "Set FP_PORT to an integer between 1 and 65535 in .env or the "
             "process environment, or pass `--port <port>`.",
+            code="start_failed",
         ) from None
     origin, host, port = _resolve_target(args, raw, effective_port)
     anonymous = env_flag(raw, "FP_ALLOW_ANONYMOUS")
@@ -1884,11 +1931,13 @@ def _run(args: argparse.Namespace) -> UpResult:
             "the effective client API key is a public placeholder.",
             "Remove FP_API_KEYS from the process environment or set it to a generated "
             "key, then re-run. .env itself was checked and repaired.",
+            code="start_failed",
         )
     if not effective_key and not anonymous:
         raise UpError(
             "no client API key is configured in .env.",
             "Set FP_API_KEYS, or set FP_ALLOW_ANONYMOUS=true on a loopback host.",
+            code="start_failed",
         )
 
     # 2. Doctor -------------------------------------------------------------
@@ -1930,12 +1979,14 @@ def _run(args: argparse.Namespace) -> UpResult:
                     f"cannot install the GigaChat CA bundle: {exc}",
                     "Run `uv run freeproxy-ca install --force` and check network "
                     "access to gu-st.ru.",
+                    code="start_failed",
                 ) from None
             except (OSError, UnicodeError) as exc:
                 raise UpError(
                     f"cannot write the GigaChat CA bundle to {target} "
                     f"({exc.strerror if isinstance(exc, OSError) else 'encoding error'}).",
                     "Check the target directory permissions.",
+                    code="start_failed",
                 ) from None
             print(f"CA bundle: {result.bundle}")
             shadow = _blank_ca_process_var(process_env)
@@ -1946,6 +1997,7 @@ def _run(args: argparse.Namespace) -> UpResult:
                     f"Unset {shadow} or set it to the real bundle path, then re-run. "
                     "The CA path was not written to .env; a blank process value "
                     "wins over .env.",
+                    code="start_failed",
                 )
             action = _persist_ca_bundle(env_plan.path, result.bundle)
             if action == "preserved":
@@ -1981,6 +2033,7 @@ def _run(args: argparse.Namespace) -> UpResult:
                     f"the gateway is not reachable at {origin}.",
                     "Start it with `uv run freeproxy` from the project root that has "
                     ".env, or drop --no-start.",
+                    code="start_failed",
                 )
             if _check_port(host) and not _port_is_free(host, port):
                 raise UpError(

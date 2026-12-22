@@ -34,9 +34,19 @@ _CONFIG_SECRET_MARKERS = ("key", "token", "secret", "password", "cookie")
 _MIN_SECRET_LENGTH = 4
 _SHORT_SECRET_LENGTH = 8
 _ANONYMOUS_KEY_PLACEHOLDER = "local"  # mirrors opencode.ANONYMOUS_KEY without importing it
+_ANONYMOUS_KEY_ENV = "FREEPROXY_API_KEY"
 _MAX_REDACT_DEPTH = 64
+_DEPTH_WARNING = "response truncated at depth limit"
 _SPLIT_RE = re.compile(r"[,\r\n]+")
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+class ExecutablePath(str):
+    """Marker for a vetted absolute local path kept verbatim by ``render``.
+
+    Only the launch-plan execution fields use this wrapper. Secrets and URL
+    userinfo are still redacted; the generic ``[path]`` rewrite is skipped.
+    """
 
 
 @dataclass
@@ -101,12 +111,12 @@ def error(
     }
 
 
-def _add_secret(found: set[str], value: str) -> None:
+def _add_secret(found: set[str], value: str, *, anonymous_placeholder: bool = False) -> None:
     text = value.strip()
     if (
         len(text) >= _MIN_SECRET_LENGTH
-        and text != _ANONYMOUS_KEY_PLACEHOLDER
         and not is_placeholder_key(text)
+        and not (anonymous_placeholder and text == _ANONYMOUS_KEY_PLACEHOLDER)
     ):
         found.add(text)
 
@@ -208,8 +218,9 @@ def secret_values(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
     for name, value in values.items():
         upper = name.upper()
         if any(marker in upper for marker in _SECRET_MARKERS):
+            anonymous_source = upper == _ANONYMOUS_KEY_ENV
             for item in _split_values(value):
-                _add_secret(found, item)
+                _add_secret(found, item, anonymous_placeholder=anonymous_source)
         _add_url_userinfo(found, value)
     _read_config_secrets(found, values, cwd)
     return tuple(sorted(found, key=len, reverse=True))
@@ -233,7 +244,13 @@ def replace_secrets(text: str, secrets: Sequence[str]) -> str:
 
 
 def strip_url_userinfo(text: str) -> str:
-    """Remove ``user:pass@`` from URL-like strings in linear time."""
+    """Remove ``user:pass@`` from URL-like strings in linear time.
+
+    The authority ends at ``/``, ``?``, ``#``, whitespace or markup ``"<>``.
+    Apostrophes are valid RFC 3986 userinfo characters and stay inside the
+    authority; the userinfo is everything up to the last ``@`` in it, so an
+    ``@`` in a query or fragment never changes the URL.
+    """
     if "://" not in text or "@" not in text:
         return text
     out: list[str] = []
@@ -252,25 +269,22 @@ def strip_url_userinfo(text: str) -> str:
             out.append(text[pos : separator + 3])
             pos = separator + 3
             continue
-        cursor = separator + 3
-        at = -1
+        authority_start = separator + 3
+        cursor = authority_start
+        last_at = -1
         while cursor < length:
             char = text[cursor]
             if char == "@":
-                at = cursor
-                break
-            if char in "/\\ \t\r\n\"'<>":
+                last_at = cursor
+            elif char in '/?#"<>' or char.isspace():
                 break
             cursor += 1
-        if at == -1:
-            if cursor >= length:
-                out.append(text[pos:])
-                break
+        if last_at == -1:
             out.append(text[pos:cursor])
-            pos = cursor
-            continue
-        out.append(text[pos : separator + 3])
-        pos = at + 1
+        else:
+            out.append(text[pos:authority_start])
+            out.append(text[last_at + 1 : cursor])
+        pos = cursor
     return "".join(out)
 
 
@@ -297,6 +311,21 @@ def redact_message(
     return strip_url_userinfo(payload)[:limit]
 
 
+def _redact_executable_path(text: str, secrets: Sequence[str]) -> str:
+    raw = strip_url_userinfo(str(text))
+    max_secret = max((len(item) for item in secrets), default=0)
+    buffer_limit = max(4096, len(raw) + max_secret + 64)
+    payload = replace_secrets(raw, secrets)
+    payload = sanitize_redact_text(
+        payload,
+        limit=buffer_limit,
+        redact_bare_tokens=False,
+        redact_paths=False,
+    )
+    payload = replace_secrets(payload, secrets)
+    return strip_url_userinfo(payload)
+
+
 def _redact_tree(
     value: Any,
     secrets: Sequence[str],
@@ -305,7 +334,10 @@ def _redact_tree(
     depth: int,
     max_depth: int,
     seen: set[int],
+    truncated: list[bool],
 ) -> Any:
+    if isinstance(value, ExecutablePath):
+        return _redact_executable_path(value, secrets)
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
@@ -315,10 +347,12 @@ def _redact_tree(
     if isinstance(value, str):
         return redact_message(value, secrets, redact_bare_tokens=redact_bare_tokens)
     if depth >= max_depth:
+        truncated[0] = True
         return None
     if isinstance(value, Mapping):
         ident = id(value)
         if ident in seen:
+            truncated[0] = True
             return None
         seen.add(ident)
         try:
@@ -332,6 +366,7 @@ def _redact_tree(
                     depth=depth + 1,
                     max_depth=max_depth,
                     seen=seen,
+                    truncated=truncated,
                 )
                 for key, item in value.items()
             }
@@ -340,6 +375,7 @@ def _redact_tree(
     if isinstance(value, (list, tuple)):
         ident = id(value)
         if ident in seen:
+            truncated[0] = True
             return None
         seen.add(ident)
         try:
@@ -351,12 +387,33 @@ def _redact_tree(
                     depth=depth + 1,
                     max_depth=max_depth,
                     seen=seen,
+                    truncated=truncated,
                 )
                 for item in value
             ]
         finally:
             seen.discard(ident)
     return redact_message(str(value), secrets, redact_bare_tokens=redact_bare_tokens)
+
+
+def _redact_tree_state(
+    value: Any,
+    secrets: Sequence[str],
+    *,
+    redact_bare_tokens: bool,
+    max_depth: int,
+) -> tuple[Any, bool]:
+    truncated = [False]
+    result = _redact_tree(
+        value,
+        secrets,
+        redact_bare_tokens=redact_bare_tokens,
+        depth=0,
+        max_depth=max_depth,
+        seen=set(),
+        truncated=truncated,
+    )
+    return result, truncated[0]
 
 
 def redact_tree(
@@ -372,14 +429,12 @@ def redact_tree(
     verification IDs) while still removing headers, Bearer/sk tokens, URL
     userinfo and absolute paths. Non-finite floats become ``None``.
     """
-    return _redact_tree(
+    return _redact_tree_state(
         value,
         secrets,
         redact_bare_tokens=redact_bare_tokens,
-        depth=0,
         max_depth=max_depth,
-        seen=set(),
-    )
+    )[0]
 
 
 def render(envelope: Mapping[str, Any], *, secrets: Sequence[str] = ()) -> str:
@@ -387,26 +442,42 @@ def render(envelope: Mapping[str, Any], *, secrets: Sequence[str] = ()) -> str:
     payload = dict(envelope)
     payload["command"] = redact_message(str(payload.get("command", "")), secrets, limit=200)
     if payload.get("ok") is True:
-        payload["data"] = redact_tree(payload.get("data"), secrets, redact_bare_tokens=False)
+        data, truncated = _redact_tree_state(
+            payload.get("data"),
+            secrets,
+            redact_bare_tokens=False,
+            max_depth=_MAX_REDACT_DEPTH,
+        )
+        payload["data"] = data
         warnings = payload.get("warnings")
-        if isinstance(warnings, list):
+        warning_list = list(warnings) if isinstance(warnings, list) else []
+        if truncated and _DEPTH_WARNING not in warning_list:
+            warning_list.append(_DEPTH_WARNING)
+        if isinstance(warnings, list) or warning_list:
             payload["warnings"] = [
-                redact_message(str(item), secrets, limit=1000) for item in warnings
+                redact_message(str(item), secrets, limit=1000) for item in warning_list
             ]
     else:
         raw_error = payload.get("error")
         if isinstance(raw_error, Mapping):
             details = raw_error.get("details")
             hint = raw_error.get("hint")
+            redacted_details, truncated = _redact_tree_state(
+                details if details is not None else {},
+                secrets,
+                redact_bare_tokens=True,
+                max_depth=_MAX_REDACT_DEPTH,
+            )
+            if truncated:
+                if isinstance(redacted_details, dict):
+                    redacted_details = {**redacted_details, "truncated": True}
+                else:
+                    redacted_details = {"value": redacted_details, "truncated": True}
             payload["error"] = {
                 "code": redact_message(str(raw_error.get("code", "")), secrets, limit=200),
                 "message": redact_message(str(raw_error.get("message", "")), secrets),
                 "hint": (redact_message(str(hint), secrets) if hint is not None else None),
-                "details": redact_tree(
-                    details if details is not None else {},
-                    secrets,
-                    redact_bare_tokens=True,
-                ),
+                "details": redacted_details,
             }
     return json_dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
 
@@ -418,6 +489,7 @@ __all__ = [
     "EXIT_USAGE",
     "SCHEMA_VERSION",
     "ContractError",
+    "ExecutablePath",
     "error",
     "redact_message",
     "redact_tree",

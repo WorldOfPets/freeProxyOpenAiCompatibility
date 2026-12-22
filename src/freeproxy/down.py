@@ -912,13 +912,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     make_output_robust()
     args = build_parser().parse_args(argv)
     try:
-        lock_dir = pid_path().parent
-        with state.gateway_lock(
-            timeout_seconds=state.DEFAULT_GATEWAY_LOCK_TIMEOUT,
-            directory=lock_dir,
-            create_directory=False,
-        ):
+        if args.dry_run:
             result, code = _run(args)
+        else:
+            lock_dir = pid_path().parent
+            with state.gateway_lock(
+                timeout_seconds=state.DEFAULT_GATEWAY_LOCK_TIMEOUT,
+                directory=lock_dir,
+                create_directory=False,
+            ):
+                result, code = _run(args)
     except state.GatewayLockTimeoutError as error:
         if args.json:
             return emit_json_error(str(error), code=1)

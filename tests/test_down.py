@@ -177,6 +177,22 @@ def test_dry_run_keeps_stale_pid_file(
     assert "Would remove stale" in capsys.readouterr().out
 
 
+def test_dry_run_does_not_create_or_open_gateway_lock(
+    isolated_state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolated_state.mkdir()
+
+    def fail_lock(**kwargs: object) -> None:
+        raise AssertionError("dry-run must not acquire the gateway lock")
+
+    monkeypatch.setattr(state, "gateway_lock", fail_lock)
+
+    code = down.main(["--dry-run"])
+
+    assert code == 0
+    assert not (isolated_state / "gateway.lock").exists()
+
+
 # ---------------------------------------------------------------------------
 # Live gateway
 

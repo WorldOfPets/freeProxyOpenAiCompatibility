@@ -9,12 +9,13 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from .. import check, doctor, logs, models, opencode, paths, status
+from .. import check, doctor, logs, models, opencode, paths, state, status
 from ..auth.capture import AuthCaptureError, capture
 from ..auth.fslinks import is_link_like
 from ..auth.manual import MANUAL_LOGIN_SPECS
@@ -29,6 +30,7 @@ from ..verification.cli import AdminClient, VerifyCliError
 from .envelope import (
     EXIT_USAGE,
     ContractError,
+    ExecutablePath,
     redact_message,
     replace_secrets,
     secret_values,
@@ -234,10 +236,11 @@ def models_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]
 
 
 def _read_log_tail(path: Path, line_count: int) -> tuple[list[str], bool] | None:
-    if is_link_like(path) or is_link_like(path.parent):
+    if state.first_link_like_ancestor(path, is_link_like) is not None:
         raise ContractError(
             "logs_unavailable",
-            "refusing to read the gateway log: the log path or state directory is a link or junction.",
+            "refusing to read the gateway log: the log path, state directory or an "
+            "ancestor is a link or junction.",
             hint="Use a regular log file in the state directory.",
         )
     try:
@@ -283,8 +286,19 @@ def _read_log_tail(path: Path, line_count: int) -> tuple[list[str], bool] | None
                 handle.seek(0, os.SEEK_END)
                 size = handle.tell()
                 chunk_truncated = size > MAX_LOG_TAIL_BYTES
-                handle.seek(size - MAX_LOG_TAIL_BYTES if chunk_truncated else 0)
-                raw = handle.read(MAX_LOG_TAIL_BYTES)
+                if chunk_truncated:
+                    offset = size - MAX_LOG_TAIL_BYTES
+                    handle.seek(offset - 1)
+                    previous = handle.read(1)
+                    handle.seek(offset)
+                    raw = handle.read(MAX_LOG_TAIL_BYTES)
+                    if previous != b"\n":
+                        newline = raw.find(b"\n")
+                        if newline != -1:
+                            raw = raw[newline + 1 :]
+                else:
+                    handle.seek(0)
+                    raw = handle.read()
         except OSError as exc:
             raise ContractError(
                 "logs_unavailable",
@@ -294,10 +308,6 @@ def _read_log_tail(path: Path, line_count: int) -> tuple[list[str], bool] | None
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    if chunk_truncated:
-        newline = raw.find(b"\n")
-        if newline != -1:
-            raw = raw[newline + 1 :]
     text = raw.decode("utf-8", errors="replace")
     all_lines = text.splitlines()
     truncated = chunk_truncated or len(all_lines) > line_count
@@ -668,6 +678,9 @@ def opencode_launch_plan_command(args: argparse.Namespace) -> tuple[dict[str, An
         launcher_args.append("--no-standalone")
     if allow_insecure_http:
         launcher_args.append("--allow-insecure-http")
+    python_path = (
+        sys.executable if os.path.isabs(sys.executable) else os.path.abspath(sys.executable)
+    )
     data: dict[str, Any] = {
         "command": binary_name,
         "binary": safe_path(binary),
@@ -676,10 +689,14 @@ def opencode_launch_plan_command(args: argparse.Namespace) -> tuple[dict[str, An
         "env_vars": [opencode.KEY_ENV_NAME],
         "client_key": plan.is_client_key,
         "launcher": "freeproxy-opencode",
+        "module": "freeproxy.opencode",
         "launcher_module": "freeproxy.opencode",
+        "python": ExecutablePath(python_path),
         "launcher_args": launcher_args,
-        "cwd": ".",
-        "workspace": safe_path(root),
+        "cwd": ExecutablePath(str(root)),
+        "workspace": ExecutablePath(str(root)),
+        "tty_required": True,
+        "non_tty_flag": "--allow-non-tty",
     }
     if notes:
         data["notes"] = [replace_secrets(note, secrets) for note in notes]

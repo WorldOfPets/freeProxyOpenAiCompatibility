@@ -5,8 +5,9 @@ import os
 import stat
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -102,12 +103,13 @@ def _symlink_or_skip(link: Path, target: Path) -> None:
 def _fake_exec(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     calls: dict[str, object] = {}
 
-    def fake(file: str, args: list[str], env: dict[str, str]) -> None:
-        calls["file"] = file
-        calls["args"] = args
-        calls["env"] = env
+    def fake(command: Sequence[str], env: Mapping[str, str]) -> int:
+        calls["file"] = command[0]
+        calls["args"] = list(command)
+        calls["env"] = dict(env)
+        return 0
 
-    monkeypatch.setattr(opencode.os, "execvpe", fake)
+    monkeypatch.setattr(opencode, "_exec_launcher", fake)
     return calls
 
 
@@ -249,8 +251,58 @@ def test_non_tty_refuses_to_launch(
     output = captured.out + captured.err
     assert "interactive terminal" in captured.err
     assert "TTY" in captured.err
+    assert "--allow-non-tty" in captured.err
     assert "--dry-run" in captured.err
     assert KEY not in output
+
+
+def test_allow_non_tty_launches_without_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch, tty=False)
+
+    code = main(["--allow-non-tty"])
+
+    assert code == 0
+    assert calls["file"] == "/usr/bin/opencode"
+    assert "--standalone" in calls["args"]
+
+
+def test_exec_launcher_windows_returns_child_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        seen["command"] = command
+        seen["kwargs"] = kwargs
+        return SimpleNamespace(returncode=7)
+
+    monkeypatch.setattr(opencode, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(opencode.subprocess, "run", fake_run)
+
+    assert opencode._exec_launcher(["opencode", "--standalone"], {"K": "V"}) == 7
+    assert seen["command"] == ["opencode", "--standalone"]
+    assert seen["kwargs"]["env"] == {"K": "V"}
+    assert seen["kwargs"]["check"] is False
+
+
+def test_exec_launcher_posix_uses_execvpe(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_exec(file: str, args: list[str], env: dict[str, str]) -> None:
+        seen["file"] = file
+        seen["args"] = args
+        seen["env"] = env
+
+    monkeypatch.setattr(opencode, "os", SimpleNamespace(name="posix", execvpe=fake_exec))
+
+    assert opencode._exec_launcher(["opencode", "--standalone"], {"K": "V"}) == 0
+    assert seen == {
+        "file": "opencode",
+        "args": ["opencode", "--standalone"],
+        "env": {"K": "V"},
+    }
 
 
 def test_dry_run_works_without_tty(
@@ -1906,6 +1958,49 @@ def test_example_path_finds_repo_example() -> None:
     path = opencode._example_path()
     assert path is not None
     assert path.name == "opencode.jsonc"
+
+
+def test_default_workspace_uses_fp_home_for_settings_prepare_and_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    other = tmp_path / "other"
+    home = tmp_path / "home"
+    other.mkdir()
+    home.mkdir()
+    home_key = "home-key-0123456789abcdef"
+    (other / ".env").write_text(
+        "FP_HOST=127.0.0.1\nFP_PORT=1111\nFP_API_KEYS=other-key-0123456789abcdef\n",
+        encoding="utf-8",
+    )
+    (home / ".env").write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT=5555\nFP_API_KEYS={home_key}\n",
+        encoding="utf-8",
+    )
+    example = _example(tmp_path)
+    monkeypatch.chdir(other)
+    monkeypatch.setenv("FP_HOME", str(home))
+    monkeypatch.setattr(
+        opencode, "_new_client", lambda: _client_for(_gateway_handler(expected_key=home_key))
+    )
+    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(opencode, "_example_path", lambda: example)
+    monkeypatch.setattr(opencode, "_exec_launcher", lambda command, env: 0)
+
+    assert opencode.load_settings().port == 5555
+    plan, _notes = opencode.prepare(dry_run=True)
+    assert plan.base_url == "http://127.0.0.1:5555/v1"
+    assert plan.env[KEY_ENV_NAME] == home_key
+
+    code = main(["--dry-run"])
+    assert code == 0
+    assert "127.0.0.1:5555" in capsys.readouterr().out
+
+    opencode.ensure_config(force=False)
+    opencode.ensure_plugin()
+    assert (home / "opencode.jsonc").is_file()
+    assert (home / ".opencode" / "plugins" / "freeproxy-sticky" / "index.ts").is_file()
+    assert not (other / "opencode.jsonc").exists()
+    assert not (other / ".opencode").exists()
 
 
 # ---------------------------------------------------------------------------

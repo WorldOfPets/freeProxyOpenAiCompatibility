@@ -146,6 +146,68 @@ def test_atomic_write_preserves_regular_file_mode(tmp_path: Path) -> None:
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize(
+    "error",
+    [PermissionError(13, "Access is denied"), OSError(5, "I/O error")],
+    ids=["permission", "oserror"],
+)
+def test_atomic_write_temp_open_error_fails_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    calls: list[str] = []
+
+    def fake_open(path: object, *args: object, **kwargs: object) -> int:
+        calls.append(str(path))
+        raise error
+
+    monkeypatch.setattr(backup_module.os, "open", fake_open)
+
+    with pytest.raises(type(error)):
+        atomic_write(tmp_path / "opencode.jsonc", "new config\n")
+
+    assert len(calls) == 1
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_atomic_write_temp_name_collision_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open = os.open
+    calls: list[str] = []
+
+    def fake_open(path: object, flags: int, mode: int = 0o777) -> int:
+        calls.append(str(path))
+        if len(calls) <= 2:
+            raise FileExistsError(17, "exists", str(path))
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(backup_module.os, "open", fake_open)
+
+    atomic_write(tmp_path / "opencode.jsonc", "new config\n")
+
+    assert len(calls) == 3
+    assert (tmp_path / "opencode.jsonc").read_text(encoding="utf-8") == "new config\n"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_atomic_write_temp_name_search_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def fake_open(path: object, *args: object, **kwargs: object) -> int:
+        calls.append(str(path))
+        raise FileExistsError(17, "exists", str(path))
+
+    monkeypatch.setattr(backup_module.os, "open", fake_open)
+
+    with pytest.raises(OSError, match="no free temporary file name"):
+        atomic_write(tmp_path / "opencode.jsonc", "new config\n")
+
+    assert len(calls) == backup_module._TEMP_ATTEMPTS == 100
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
 def _ctx(*, force: bool) -> SetupContext:
     return SetupContext(base_url="http://127.0.0.1:8080/v1", api_key_env="KEY", force=force)
 
