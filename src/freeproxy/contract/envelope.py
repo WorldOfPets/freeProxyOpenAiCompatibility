@@ -33,8 +33,7 @@ _SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "COOKIE", "PA
 _CONFIG_SECRET_MARKERS = ("key", "token", "secret", "password", "cookie")
 _MIN_SECRET_LENGTH = 4
 _SHORT_SECRET_LENGTH = 8
-_MAX_SCHEME_LENGTH = 16
-_MAX_USERINFO_LENGTH = 512
+_ANONYMOUS_KEY_PLACEHOLDER = "local"  # mirrors opencode.ANONYMOUS_KEY without importing it
 _MAX_REDACT_DEPTH = 64
 _SPLIT_RE = re.compile(r"[,\r\n]+")
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -104,7 +103,11 @@ def error(
 
 def _add_secret(found: set[str], value: str) -> None:
     text = value.strip()
-    if len(text) >= _MIN_SECRET_LENGTH and not is_placeholder_key(text):
+    if (
+        len(text) >= _MIN_SECRET_LENGTH
+        and text != _ANONYMOUS_KEY_PLACEHOLDER
+        and not is_placeholder_key(text)
+    ):
         found.add(text)
 
 
@@ -242,22 +245,16 @@ def strip_url_userinfo(text: str) -> str:
             out.append(text[pos:])
             break
         start = separator
-        lower_bound = max(pos, separator - _MAX_SCHEME_LENGTH)
-        while start > lower_bound and (text[start - 1].isalnum() or text[start - 1] in "+-."):
+        while start > pos and (text[start - 1].isalnum() or text[start - 1] in "+-."):
             start -= 1
-        if start > pos and (text[start - 1].isalnum() or text[start - 1] in "+-."):
-            out.append(text[pos : separator + 3])
-            pos = separator + 3
-            continue
         scheme = text[start:separator]
         if not scheme or not scheme[0].isalpha():
             out.append(text[pos : separator + 3])
             pos = separator + 3
             continue
         cursor = separator + 3
-        limit = min(length, cursor + _MAX_USERINFO_LENGTH)
         at = -1
-        while cursor < limit:
+        while cursor < length:
             char = text[cursor]
             if char == "@":
                 at = cursor
@@ -266,8 +263,11 @@ def strip_url_userinfo(text: str) -> str:
                 break
             cursor += 1
         if at == -1:
-            out.append(text[pos : separator + 3])
-            pos = separator + 3
+            if cursor >= length:
+                out.append(text[pos:])
+                break
+            out.append(text[pos:cursor])
+            pos = cursor
             continue
         out.append(text[pos : separator + 3])
         pos = at + 1
@@ -284,12 +284,13 @@ def redact_message(
     """Redact one free-form message with seeded values and generic patterns."""
     if limit <= 0:
         return ""
-    raw = str(text)[:limit]
-    payload = replace_secrets(raw, secrets)
-    payload = strip_url_userinfo(payload)
+    raw = strip_url_userinfo(str(text))
+    max_secret = max((len(item) for item in secrets), default=0)
+    buffer_limit = limit + max_secret + 64
+    payload = replace_secrets(raw[:buffer_limit], secrets)
     payload = sanitize_redact_text(
         payload,
-        limit=limit,
+        limit=buffer_limit,
         redact_bare_tokens=redact_bare_tokens,
     )
     payload = replace_secrets(payload, secrets)

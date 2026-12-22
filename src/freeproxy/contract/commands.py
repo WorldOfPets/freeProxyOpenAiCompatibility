@@ -234,10 +234,10 @@ def models_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]
 
 
 def _read_log_tail(path: Path, line_count: int) -> tuple[list[str], bool] | None:
-    if any(is_link_like(candidate) for candidate in (path, *path.parents)):
+    if is_link_like(path) or is_link_like(path.parent):
         raise ContractError(
             "logs_unavailable",
-            "refusing to read the gateway log: a path component is a link or junction.",
+            "refusing to read the gateway log: the log path or state directory is a link or junction.",
             hint="Use a regular log file in the state directory.",
         )
     try:
@@ -296,7 +296,8 @@ def _read_log_tail(path: Path, line_count: int) -> tuple[list[str], bool] | None
             os.close(descriptor)
     if chunk_truncated:
         newline = raw.find(b"\n")
-        raw = b"" if newline == -1 else raw[newline + 1 :]
+        if newline != -1:
+            raw = raw[newline + 1 :]
     text = raw.decode("utf-8", errors="replace")
     all_lines = text.splitlines()
     truncated = chunk_truncated or len(all_lines) > line_count
@@ -327,8 +328,7 @@ def logs_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     for raw_line in tail:
         if len(raw_line) > MAX_LOG_LINE_CHARS:
             truncated = True
-        text = raw_line[:MAX_LOG_LINE_CHARS]
-        lines.append(redact_message(text, secrets, limit=MAX_LOG_LINE_CHARS))
+        lines.append(redact_message(raw_line, secrets, limit=MAX_LOG_LINE_CHARS))
     return (
         {
             "path": path_label,
@@ -678,7 +678,8 @@ def opencode_launch_plan_command(args: argparse.Namespace) -> tuple[dict[str, An
         "launcher": "freeproxy-opencode",
         "launcher_module": "freeproxy.opencode",
         "launcher_args": launcher_args,
-        "cwd": safe_path(root),
+        "cwd": ".",
+        "workspace": safe_path(root),
     }
     if notes:
         data["notes"] = [replace_secrets(note, secrets) for note in notes]

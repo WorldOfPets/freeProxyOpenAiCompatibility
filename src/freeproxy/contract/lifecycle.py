@@ -245,7 +245,7 @@ def _providers_template(cwd: Path, target: Path) -> Path | None:
     return None
 
 
-def _bootstrap_providers(cwd: Path, warnings: list[str]) -> tuple[Path, str]:
+def _prepare_providers_config(cwd: Path) -> tuple[Path, Path | None]:
     config_dir = cwd / "config"
     target = config_dir / "providers.json"
     if is_link_like(config_dir) or is_link_like(target):
@@ -261,7 +261,7 @@ def _bootstrap_providers(cwd: Path, warnings: list[str]) -> tuple[Path, str]:
             hint="Move it away or choose another working directory.",
         )
     if target.is_file():
-        return target, "existing"
+        return target, None
     if os.path.lexists(target):
         raise ContractError(
             "init_failed",
@@ -270,10 +270,20 @@ def _bootstrap_providers(cwd: Path, warnings: list[str]) -> tuple[Path, str]:
         )
     template = _providers_template(cwd, target)
     if template is None:
-        warnings.append("providers config template not found; create config/providers.json")
-        return target, "missing"
+        raise ContractError(
+            "init_failed",
+            "providers config template not found: config/providers.json.",
+            hint=(
+                "Copy config/providers.json into the working directory (or use the "
+                "portable archive that ships it), then re-run init."
+            ),
+        )
+    return target, template
+
+
+def _write_providers_config(target: Path, template: Path) -> None:
     try:
-        config_dir.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(target, template.read_bytes())
     except OSError as exc:
         raise ContractError(
@@ -281,12 +291,12 @@ def _bootstrap_providers(cwd: Path, warnings: list[str]) -> tuple[Path, str]:
             f"cannot write providers config {target} ({exc.strerror or type(exc).__name__}).",
             hint="Check the working directory permissions.",
         ) from None
-    return target, "created"
 
 
 def init_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     del args
     cwd = paths.working_dir().resolve()
+    config_path, template = _prepare_providers_config(cwd)
     with capture_streams() as (out, err):
         try:
             plan = up.ensure_env(cwd, dry_run=False)
@@ -299,10 +309,12 @@ def init_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
                 hint="Check the working directory permissions.",
             ) from None
 
+    if template is not None:
+        _write_providers_config(config_path, template)
+    config_action = "created" if template is not None else "existing"
     secrets = secret_values()
     warnings = captured_warnings(err, secrets=secrets)
     notes = plain_lines(out, secrets=secrets)
-    config_path, config_action = _bootstrap_providers(cwd, warnings)
     data = {
         "cwd": safe_path(cwd),
         "env": {

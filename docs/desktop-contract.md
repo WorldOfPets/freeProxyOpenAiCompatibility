@@ -22,14 +22,17 @@
 
 Секреты: значения ключей, токенов, cookies, паролей и `.env` в конверт не попадают. Секретные значения из окружения,
 `.env`, proxy URL userinfo и `config/providers.json` (включая `${VAR:-default}`) заменяются на `<redacted>`; `sk-`,
-`Bearer`, заголовки и абсолютные пути чистятся в `data` (структурные ID сохраняются), в ошибках и warnings дополнительно
-чистятся длинные токены. Пути в `data` показываются через `safe_path` (`~/...`, относительный или имя файла); в
-свободном тексте (doctor/error/warnings) абсолютные пути становятся `[path]`; userinfo из URL удаляется. Короткие
-(<8) секреты заменяются только целиком, `localhost` не портится; placeholder-значения пропускаются.
+`Bearer`, заголовки и абсолютные пути чистятся в `data` (структурные ID сохраняются; глубина >64 обрезается в `null`),
+в ошибках и warnings дополнительно чистятся длинные токены. Пути в `data` показываются через `safe_path` (`~/...`,
+относительный или имя файла); в свободном тексте (doctor/error/warnings) абсолютные пути становятся `[path]`;
+userinfo удаляется из URL любого scheme и длины. Короткие (<8) секреты заменяются только целиком, `localhost` не
+портится; `is_placeholder_key` и `opencode.ANONYMOUS_KEY` (`local`) пропускаются. До обрезки до `limit` учитывается
+длина секрета, поэтому префикс секрета на границе не утекает.
 `--help` возвращает JSON-успех `command:"help"` с текстом справки. `logs` не следует за файлом, читает последние
-256 KiB, ограничивает 200 строк по 1000 символов, отклоняет symlink/junction в пути и не-обычные файлы (на Windows
-проверка и открытие не атомарны); строки лога чистятся полным bare-token redaction (32+ символов, включая request ID,
-становятся `[redacted]`), а структурированные ID в `data` (verification/session ID) сохраняются.
+256 KiB (хвост без newline возвращается как частичная строка), ограничивает 200 строк по 1000 символов, отклоняет
+symlink/junction для файла лога и каталога состояния и не-обычные файлы (на Windows проверка и открытие не атомарны);
+строки лога чистятся полным bare-token redaction (32+ символов, включая request ID, становятся `[redacted]`), а
+структурированные ID в `data` (verification/session ID) сохраняются.
 
 ## Команды
 
@@ -48,8 +51,8 @@
 |`verify list`|`--provider`, `--base-url`, `--allow-insecure-http`|Сессии из admin API. Шлюз недоступен - `ok:true`, `available:false`, `error`.|
 |`opencode status`||Наличие `opencode.jsonc` и плагина, `base_url`, флаг клиентского ключа, путь к `opencode` и версия (`opencode --version`, 5 с; при ошибке `version:null` и safe warning).|
 |`opencode configure`|`--force`|Пишет `opencode.jsonc` и плагин `freeproxy-sticky`; не запускает OpenCode и не спрашивает TTY. При частичной ошибке `error.details.written` показывает, что записано.|
-|`opencode launch-plan`|`--base-url`, `--model`, `--no-standalone`, `--allow-insecure-http`|`dry-run` план: `command` (имя бинарника из PATH), `binary` (safe path), `args`, `base_url`, `env_vars` (только имена, ключа нет), `client_key`, `launcher` (`freeproxy-opencode`), `launcher_module` (`freeproxy.opencode`), `launcher_args` (`--model`/`--base-url`/`--no-standalone`/`--allow-insecure-http`), `cwd`. GUI запускает `freeproxy-opencode` или `python -m freeproxy.opencode` в том же workspace/FP_HOME: OpenCode не читает `.env`.|
-|`init`||Первый запуск без вопросов: `.env` через `freeproxy-up` логику (ключи генерируются, значения не возвращаются) и копирование `config/providers.json` при отсутствии. В wheel/portable без шаблона - warning и `action:"missing"`. Без запуска шлюза и браузера.|
+|`opencode launch-plan`|`--base-url`, `--model`, `--no-standalone`, `--allow-insecure-http`|`dry-run` план: `command` (имя бинарника), `binary` (safe path), `args` - только display/прямой запуск; исполняемый контракт GUI: `launcher` (`freeproxy-opencode`), `launcher_module` (`freeproxy.opencode`), `launcher_args` (`--model`/`--base-url`/`--no-standalone`/`--allow-insecure-http`), `cwd:"."`, `workspace` (safe path для показа), `env_vars` (имена, ключа нет), `client_key`, `base_url`. GUI запускает `freeproxy-opencode <launcher_args>` или `python -m freeproxy.opencode <launcher_args>` с cwd=workspace и тем же FP_HOME: OpenCode не читает `.env`.|
+|`init`||Первый запуск без вопросов: шаблон `config/providers.json` проверяется до записи; при отсутствии - `init_failed` (код `1`), `.env` не создаётся. Затем `.env` через `freeproxy-up` логику (ключи не возвращаются) и копирование конфига. Без запуска шлюза и браузера.|
 
 ## Ошибки и конкурентность
 
@@ -59,5 +62,5 @@
 `opencode_error`; `verify_failed`; `internal_error`; `interrupted` (`130`).
 
 `start`, `stop`, `restart`, а также `freeproxy-up`/`freeproxy-down` сериализуются на `gateway.lock` в каталоге
-состояния (рядом `gateway.pid`/`gateway.log`) с ожиданием до 120 с (или `--lock-timeout`); таймаут - `state_busy`
-(код `1`).
+состояния (рядом `gateway.pid`/`gateway.log`); таймаут - `state_busy` (код `1`). `--lock-timeout` влияет только на
+`freeproxy-ctl`; человеческие `freeproxy-up`/`freeproxy-down` ждут фиксированные 120 с.

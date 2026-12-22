@@ -28,6 +28,7 @@ from freeproxy.verification.browser import CaptureOutcome
 from freeproxy.verification.cli import VerifyCliError
 
 ROOT = Path(__file__).resolve().parents[1]
+REAL_WHICH = shutil.which
 KEY = "client-key-0123456789abcdef"
 
 
@@ -1069,17 +1070,20 @@ def test_init_refuses_link_like_config_dir(
     assert "link or junction" in payload["error"]["message"]
 
 
-def test_init_warns_when_providers_template_missing(
+def test_init_missing_providers_template_is_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(lifecycle, "_providers_template", lambda cwd, target: None)
 
-    code, payload, _out, _ = _run_ctl(capsys, "init")
+    code, payload, out, _ = _run_ctl(capsys, "init")
 
-    assert code == 0
-    assert payload["data"]["config"]["action"] == "missing"
-    assert any("template not found" in item for item in payload["warnings"])
+    assert code == 1
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "init_failed"
+    assert "template not found" in payload["error"]["message"]
+    assert "portable" in payload["error"]["hint"]
+    assert not (tmp_path / ".env").exists()
     assert not (tmp_path / "config" / "providers.json").exists()
 
 
@@ -1264,7 +1268,8 @@ def test_opencode_launch_plan_reports_env_names_only(
     assert data["launcher"] == "freeproxy-opencode"
     assert data["launcher_module"] == "freeproxy.opencode"
     assert data["launcher_args"] == []
-    assert data["cwd"] == safe_path(tmp_path)
+    assert data["cwd"] == "."
+    assert data["workspace"] == safe_path(tmp_path)
     assert KEY not in out
     assert not (tmp_path / "opencode.jsonc").exists()
 
@@ -1311,7 +1316,8 @@ def test_opencode_launch_plan_launcher_args(
     ]
     assert data["launcher"] == "freeproxy-opencode"
     assert data["launcher_module"] == "freeproxy.opencode"
-    assert data["cwd"] == safe_path(tmp_path)
+    assert data["cwd"] == "."
+    assert data["workspace"] == safe_path(tmp_path)
     assert KEY not in out
 
 
@@ -1920,3 +1926,240 @@ def test_start_error_uses_structured_code(
 
     assert code == 1
     assert payload["error"]["code"] == "port_in_use"
+
+
+@pytest.mark.parametrize("userinfo", ["ab." * 200, "a" * 512])
+def test_strip_url_userinfo_removes_long_userinfo(userinfo: str) -> None:
+    url = f"http://{userinfo}@host/x"
+    cleaned = envelope.strip_url_userinfo(f"prefix {url} suffix")
+    assert cleaned == "prefix http://host/x suffix"
+    message = envelope.redact_message(
+        f"prefix {url} suffix", (), limit=5000, redact_bare_tokens=False
+    )
+    assert userinfo not in message
+    assert "prefix http://host/x suffix" in message
+
+
+def test_long_scheme_and_long_userinfo_in_logs_and_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    long_userinfo = "ab." * 200
+    long_scheme = "x-very-long-scheme-name://user:pass@host/x"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    lines = [f"long-userinfo http://{long_userinfo}@host/x", long_scheme]
+    (state_dir / "gateway.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    code, payload, out, _ = _run_ctl(capsys, "logs", "--lines", "5")
+
+    assert code == 0
+    assert payload["data"]["lines"] == [
+        "long-userinfo http://host/x",
+        "x-very-long-scheme-name://host/x",
+    ]
+    assert "user:pass" not in out
+    assert long_userinfo not in out
+    message = envelope.redact_message(
+        f"data {long_scheme}", (), limit=5000, redact_bare_tokens=False
+    )
+    assert message == "data x-very-long-scheme-name://host/x"
+
+
+def test_redact_message_long_userinfo_beyond_limit_is_removed() -> None:
+    userinfo = "ab." * 700
+    text = f"see http://{userinfo}@host/x end"
+    result = envelope.redact_message(text, (), limit=1000)
+    assert len(result) <= 1000
+    assert "ab." not in result
+    assert "http://host/x end" in result
+
+
+def test_logs_long_userinfo_beyond_line_limit_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    userinfo = "ab." * 700
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    line = f"see http://{userinfo}@host/x end"
+    (state_dir / "gateway.log").write_text(line + "\n", encoding="utf-8")
+
+    code, payload, out, _ = _run_ctl(capsys, "logs", "--lines", "5")
+
+    assert code == 0
+    assert payload["data"]["truncated"] is True
+    assert payload["data"]["lines"] == ["see http://host/x end"]
+    assert len(payload["data"]["lines"][0]) <= 1000
+    assert "ab." not in out
+
+
+def test_redact_message_secret_at_limit_boundary() -> None:
+    secret = "boundary-secret-0123456789"
+    result = envelope.redact_message(" " * 995 + secret + " tail", (secret,), limit=1000)
+    assert len(result) <= 1000
+    assert secret not in result
+    assert secret[:8] not in result
+
+
+def test_logs_secret_crossing_limit_boundary_not_leaked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    secret = "boundary-secret-0123456789"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "gateway.log").write_text(" " * 995 + secret + " tail\n", encoding="utf-8")
+
+    code, payload, out, _ = _run_ctl(capsys, "logs", "--lines", "5")
+
+    assert code == 0
+    assert payload["data"]["truncated"] is True
+    assert len(payload["data"]["lines"][0]) <= 1000
+    assert secret not in out
+    assert secret[:8] not in out
+
+
+def test_models_source_local_not_redacted_with_anonymous_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_env(tmp_path)
+    (tmp_path / "config").mkdir()
+    shutil.copy2(ROOT / "config" / "providers.json", tmp_path / "config" / "providers.json")
+    monkeypatch.setenv("FREEPROXY_API_KEY", "local")
+
+    code, payload, out, _ = _run_ctl(capsys, "models", "--no-network")
+
+    assert code == 0
+    assert payload["data"]["source"] == "local"
+    assert "local" in out
+
+
+def test_logs_partial_tail_without_newline_is_returned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "gateway.log").write_bytes(b"x" * 300_000)
+
+    code, payload, _out, _ = _run_ctl(capsys, "logs", "--lines", "5")
+
+    assert code == 0
+    assert payload["data"]["truncated"] is True
+    assert payload["data"]["line_count"] == 1
+    assert payload["data"]["lines"][0]
+    assert len(payload["data"]["lines"][0]) <= 1000
+
+
+def test_logs_does_not_reject_link_like_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "gateway.log").write_text("line\n", encoding="utf-8")
+    monkeypatch.setattr(commands, "is_link_like", lambda path: path == tmp_path)
+
+    code, payload, _out, _ = _run_ctl(capsys, "logs", "--lines", "5")
+
+    assert code == 0
+    assert payload["data"]["lines"] == ["line"]
+
+
+def test_opencode_launch_plan_is_executable_with_fake_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                payload: dict[str, object] = {"status": "ok"}
+            elif self.path == "/v1/models":
+                payload = {"object": "list", "data": [{"id": "freeproxy/test"}]}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        (workspace / ".env").write_text(
+            f"FP_HOST=127.0.0.1\nFP_PORT={port}\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n",
+            encoding="utf-8",
+        )
+        other = tmp_path / "other"
+        other.mkdir()
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        if os.name == "nt":
+            fake = bin_dir / "opencode.cmd"
+            fake.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+        else:
+            fake = bin_dir / "opencode"
+            fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake.chmod(0o755)
+        monkeypatch.setenv("FP_HOME", str(workspace))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+        monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        monkeypatch.chdir(other)
+        monkeypatch.setattr(commands.shutil, "which", REAL_WHICH)
+
+        code, payload, out, _ = _run_ctl(
+            capsys, "opencode", "launch-plan", "--model", "freeproxy/test"
+        )
+
+        assert code == 0
+        data = payload["data"]
+        assert data["cwd"] == "."
+        assert data["workspace"] == safe_path(workspace)
+        assert data["launcher"] == "freeproxy-opencode"
+        assert data["launcher_module"] == "freeproxy.opencode"
+        assert data["launcher_args"] == ["--model", "freeproxy/test"]
+        assert data["command"].lower().startswith("opencode")
+        assert str(workspace) not in out
+
+        env = dict(os.environ)
+        env["FP_HOME"] = str(workspace)
+        env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg-subprocess")
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+        src = str(ROOT / "src")
+        env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "freeproxy.opencode",
+                *data["launcher_args"],
+                "--dry-run",
+            ],
+            cwd=str(workspace),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert "FreeProxyAPI OpenCode launcher (dry run)" in completed.stdout
+        assert fake.name.lower() in completed.stdout.lower()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
