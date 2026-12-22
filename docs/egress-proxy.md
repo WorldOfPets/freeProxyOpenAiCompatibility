@@ -270,8 +270,8 @@ curl -H "X-Admin-Key: <admin-key>" http://127.0.0.1:8080/admin/providers
 - `enabled` — активный пул (`false` при `off`/пустом списке); `mode` — `off`/`egress`/`all`; `safe_url` — `scheme://host:port` без
   userinfo; `scheme` — `http`/`https`/`socks5`/`socks5h`; `region` — метка/`null`; `healthy` — `true`/`false`/`null` (probe не
   завершался); `failures`, `cooldown_remaining`, `last_error` — состояние и безопасная причина без URL/traceback/credentials.
-- `/ui/providers`: read-only карточка «Egress-прокси» (режим, healthy/cooldown/unchecked, endpoints, opted-in провайдеры с
-  HTTP/browser-политикой, регионом, allowlist). В `providers` (`/admin/providers`, `/admin/status`): `egress_proxy`/`egress_browser`,
+- `/ui/settings` → «Дополнительно»: read-only «Прокси для браузера» (режим, healthy/cooldown/unchecked, endpoints
+  `safe_url`/схема/регион/health/ошибка). В `providers` (`/admin/providers`, `/admin/status`): `egress_proxy`/`egress_browser`,
   `egress_allow_hosts` (список/`null`), `egress_region` (метка/`null`).
 - `freeproxy-status` печатает `Egress proxy`: mode, число валидных URL, `provider_policies` (`id`, `allow_hosts`, `region`,
   `browser`, `auth`), `regions` (`safe_url -> region`), ошибку конфигурации. URL с credentials не выводятся; `safe_url` без

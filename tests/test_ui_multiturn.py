@@ -579,184 +579,247 @@ def _ui_static(name: str) -> str:
 def test_playground_markup_contains_multiturn_transcript_controls() -> None:
     template = _ui_asset("playground.html")
 
-    # The old single-output region is now a transcript container for both roles.
-    assert 'class="stream chat-transcript" data-test-chat-output role="log"' in template
-    assert 'aria-label="История диалога с моделью"' in template
-    assert "data-test-chat-new" in template
+    assert "data-chat-screen" in template
+    assert 'data-endpoint="/ui/api/test-chat"' in template
+    assert "data-max-tokens" in template
+    assert "data-default-max-tokens" in template
+    assert "data-default-alias" in template
+    assert 'class="chat-transcript" data-chat-transcript role="log"' in template
+    assert 'aria-label="История диалога"' in template
+    assert "data-chat-new" in template
     assert "Новый диалог" in template
-    # Sticky reuse state and a short conversation id live in the meta row.
-    assert "data-test-chat-sticky" in template
-    assert "sticky: —" in template
-    assert "data-chat-conversation" in template
-    # The copy action points at the last assistant answer, not at the transcript.
-    assert 'data-copy-target="[data-chat-last-answer]"' in template
-    assert "data-chat-last-answer" in template
-    # The sticky guarantee is explained next to the model selector.
-    assert "chat_reuse" in template
-    assert "deepseek/deepseek-chat" in template
-    assert "sessionStorage" in template
+    assert "data-chat-sticky-hint" in template
+    assert "data-chat-model" in template
+    assert "data-chat-input" in template
+    assert "data-chat-form" in template
+    assert "data-chat-dialog" in template
+    assert "data-test-chat-output" not in template
 
 
 def test_playground_script_contains_full_history_and_conversation_hooks() -> None:
-    script = _ui_static("app.js")
+    script = _ui_static("chat.js")
+    storage = _ui_static("storage.js")
 
-    assert "freeproxy.playground.messages" in script
-    assert "freeproxy.playground.conversation" in script
-    assert "freeproxy.playground.model" in script
-    assert "freeproxy.playground.max_tokens" in script
-    assert "sessionStorage" in script
+    assert 'const CHAT_STORAGE_PREFIX = "freeproxy.playground."' in storage
+    assert "export function clearChatStorage()" in storage
+    assert "window.sessionStorage" in storage
+    assert "conversation: `${CHAT_STORAGE_PREFIX}conversation`" in script
+    assert "history: `${CHAT_STORAGE_PREFIX}history`" in script
+    assert "model: `${CHAT_STORAGE_PREFIX}model`" in script
+    assert "draft: `${CHAT_STORAGE_PREFIX}draft`" in script
     assert "conversationId" in script
     assert "conversation_id: conversationId" in script
-    assert "chat_reused" in script
-    assert "messages: messages.map" in script
-    assert '"продолжение"' in script
-    assert '"новый чат"' in script
-    assert '"sticky: —"' in script
+    assert (
+        "const messages = history.map((item) => ({ role: item.role, content: item.content }));"
+        in script
+    )
+    assert "messages," in script
+    assert "chat_reuse" in script
+    assert "aliases.some" in script
+    assert "Продолжение на стороне сервиса не используется" in script
+    assert "Сервис продолжает диалог на своей стороне" in script
     # The old one-shot request body must not silently come back.
     assert "prompt: promptValue" not in script
-    assert "window.confirm" in script
-    assert "data-test-chat-new" in script
+    assert "data-chat-new" in script
 
 
 def test_playground_script_contains_sse_reader_close_after_terminal() -> None:
-    script = _ui_static("app.js")
+    api = _ui_static("api.js")
+    chat = _ui_static("chat.js")
 
-    assert "async function closeReader()" in script
-    assert "await reader.cancel();" in script
-    assert "completed = true;" in script
-    # Cancelling after done is safe because the server drains the inner gateway
-    # to EOF after [DONE]; keep the fallback cancel in finally for error/abort.
-    assert "after [DONE]" in script
-    assert "} finally {\n        await closeReader();" in script
+    assert "export async function consumeSse(response, onEvent, signal)" in api
+    assert "const reader = response.body.getReader();" in api
+    assert "reader.cancel();" in api
+    assert "reader.releaseLock();" in api
+    assert "} finally {" in api
+    assert "await consumeSse(response, handleEvent" in chat
+    assert "let terminalSeen = false;" in chat
+    assert 'if (eventName === "done") {' in chat
+    assert "terminalSeen = true;" in chat
+    assert "if (!terminalSeen)" in chat
 
 
 def test_playground_script_clears_storage_on_login_logout_and_expiry() -> None:
-    script = _ui_static("app.js")
+    app = _ui_static("app.js")
+    shell = _ui_static("shell.js")
+    api = _ui_static("api.js")
+    chat = _ui_static("chat.js")
+    storage = _ui_static("storage.js")
 
-    assert "function clearPlaygroundStorage()" in script
-    assert 'const PLAYGROUND_STORAGE_PREFIX = "freeproxy.playground."' in script
-    assert "key.startsWith(PLAYGROUND_STORAGE_PREFIX)" in script
-    for key in (
-        "freeproxy.playground.messages",
-        "freeproxy.playground.conversation",
-        "freeproxy.playground.model",
-        "freeproxy.playground.max_tokens",
-    ):
-        assert key in script
-    # Successful login, both logout paths (normal and already-expired 403) and
-    # the shared 401 session_required expiry helper used by api() and the
-    # Playground submit handler.
-    assert script.count("clearPlaygroundStorage();") >= 4
-    api_block = script[
-        script.index("async function api(") : script.index("const PLAYGROUND_STORAGE_PREFIX")
-    ]
-    assert "if (isSessionExpired(response, payload))" in api_block
-    assert "expireSession();" in api_block
-    expiry = script[
-        script.index("function isSessionExpired(") : script.index("async function api(")
-    ]
-    assert "response.status === 401" in expiry
-    assert 'payload?.error?.code === "session_required"' in expiry
-    assert "clearPlaygroundStorage();" in expiry
-    assert 'window.location.assign("/ui/login");' in expiry
+    assert 'export const CHAT_STORAGE_PREFIX = "freeproxy.playground."' in storage
+    assert "export const SESSION_MARKER_KEY = `${CHAT_STORAGE_PREFIX}session`;" in storage
+    assert 'export const SESSION_CHANGED_KEY = "fp-ui-session-changed";' in storage
+    assert "key.startsWith(CHAT_STORAGE_PREFIX)" in storage
+    assert "export function clearChatStorage()" in storage
+    assert "export function syncChatSessionMarker()" in storage
+    assert "if (stored && stored !== token) {" in storage
+    assert "function hasOtherChatKeys()" in storage
+    assert "key !== SESSION_MARKER_KEY" in storage
+    assert "} else if (!stored && hasOtherChatKeys()) {" in storage
+    assert "clearChatStorage();" in storage
+    assert "sessionSet(SESSION_MARKER_KEY, token);" in storage
+
+    assert (
+        'import { clearChatStorage, SESSION_CHANGED_KEY, syncChatSessionMarker } from "./storage.js";'
+        in app
+    )
+    assert 'const LOGIN_PENDING_KEY = "fp-ui-login-pending";' in app
+    assert "clearChatStorage();" in app
+    assert "syncChatSessionMarker();" in app
+    assert "notifyCompletedLogin();" in app
+    assert "initSessionChangedListener();" in app
+    assert "window.localStorage.setItem(SESSION_CHANGED_KEY, String(Date.now()));" in app
+    assert 'window.sessionStorage.setItem(LOGIN_PENDING_KEY, "1");' in app
+    assert "if (event.key !== SESSION_CHANGED_KEY || !event.newValue) {" in app
+    assert "window.location.reload();" in app
+    assert 'if (qs("[data-shell]")) {' in app
+    assert 'form.addEventListener("submit", () => {' in app
+    # The cross-tab signal carries only a timestamp, never the CSRF token.
+    for line in app.splitlines():
+        if "localStorage" in line:
+            lowered = line.lower()
+            assert "csrf" not in lowered and "token" not in lowered, line
+    for line in storage.splitlines():
+        if "localStorage" in line:
+            lowered = line.lower()
+            assert "csrf" not in lowered and "token" not in lowered, line
+
+    assert 'import { clearChatStorage } from "./storage.js";' in shell
+    assert "clearChatStorage();" in shell
+    assert "fp-ui-session-logout" in shell
+    assert 'window.addEventListener("storage"' in shell
+    assert 'if (event.key !== "fp-ui-session-logout" || !event.newValue) {' in shell
+    assert 'window.dispatchEvent(new Event("fp-session-expired"));' in shell
+    assert 'window.location.assign("/ui/login");' in shell
+    assert 'if (error && (error.status === 401 || error.kind === "session")) {' in shell
+
+    assert 'import { clearChatStorage } from "./storage.js";' in api
+    assert "function handleSessionExpired()" in api
+    assert api.count("clearChatStorage();") == 1
+    assert api.count("handleSessionExpired();") >= 2
+    assert 'window.dispatchEvent(new Event("fp-session-expired"));' in api
+    assert 'window.location.assign("/ui/login");' in api
+    assert "if (sessionRedirecting) {" in api
+    assert 'const kind = response.status === 401 ? "session" : "http";' in api
+
+    assert "clearChatStorage();" in chat
+    assert "clearSessionState" in chat
+    assert 'window.addEventListener("fp-session-expired", handleSessionExpired);' in chat
 
 
 def test_playground_script_expires_session_on_test_chat_401() -> None:
-    script = _ui_static("app.js")
+    api = _ui_static("api.js")
+    chat = _ui_static("chat.js")
 
-    submit = script[
-        script.index("const response = await fetch(endpoint") : script.index("if (!response.body)")
+    stream = api[
+        api.index("export async function testChatRequest(") : api.index(
+            "function findSseSeparator("
+        )
     ]
-    # A 401 session_required from the streamed endpoint is not an ordinary
-    # request failure: the snapshot must be dropped and the tab redirected
-    # before rollbackTurn()/saveState() can write the history back.
-    assert "if (!response.ok)" in submit
-    assert "payload = await response.json();" in submit
-    assert "isSessionExpired(response, payload)" in submit
-    expiry = submit[
-        submit.index("if (isSessionExpired(response, payload))") : submit.index("throw new Error(")
+    assert "if (!response.ok)" in stream
+    assert "const body = await readJson(response);" in stream
+    assert "if (response.status === 401)" in stream
+    assert "handleSessionExpired();" in stream
+    assert 'const kind = response.status === 401 ? "session" : "http";' in stream
+    assert "throw new ApiError(message" in stream
+
+    handler = chat[
+        chat.rindex('if (error && (error.status === 401 || error.kind === "session"))') :
     ]
-    assert "expireSession();" in expiry
-    assert "return;" in expiry
-    assert expiry.index("expireSession();") < expiry.index("return;")
-    # The expiry branch must not call rollbackTurn(): saveState() would write
-    # the history back. Check the code without comments so the explanation
-    # above cannot satisfy the assertion.
-    code = "\n".join(line for line in expiry.splitlines() if not line.lstrip().startswith("//"))
-    assert "rollbackTurn(" not in code
+    handler = handler[: handler.index("let message =")]
+    assert "handleSessionExpired();" in handler
+    assert "return;" in handler
+    # The expiry branch must not roll the failed turn back into history.
+    code = "\n".join(line for line in handler.splitlines() if not line.lstrip().startswith("//"))
+    assert "history.push" not in code
+
+    expired = chat[
+        chat.index("const handleSessionExpired = () => {") : chat.index(
+            "const resetConversation = () => {"
+        )
+    ]
+    assert "clearSessionState();" in expired
+    assert 'showError("Сессия истекла. Обновите страницу.", "session");' in expired
+
+    load_models = chat[chat.index("const loadModels = async") : chat.index("const startStream")]
+    assert 'modelsState = "error";' in load_models
+    assert 'if (error && (error.status === 401 || error.kind === "session")) {' in load_models
+    assert "handleSessionExpired();" in load_models
 
 
 def test_playground_script_contains_rollback_and_storage_hooks() -> None:
-    script = _ui_static("app.js")
+    script = _ui_static("chat.js")
 
-    submit = script[
-        script.index('const userTurn = createTurn("user", promptValue);') : script.index(
-            "setRunning(true);"
-        )
+    start = script[
+        script.index("const startStream = async") : script.index("let terminalSeen = false;")
     ]
-    assert "messages.push(" in submit
-    assert "syncPlaceholder();" in submit
+    assert 'history.push({ role: "user", content: text });' in start
+    assert "saveHistory();" in start
+    assert 'sessionSet(KEYS.draft, "");' in start
+    assert "transcript.append(makeUserTurn(text));" in start
 
-    ensure = script[
-        script.index("function ensureAssistantTurn()") : script.index("function appendAssistant(")
+    stop = script[
+        script.index("const stopStream = () =>") : script.index("const submitSend = () =>")
     ]
-    assert "syncPlaceholder();" in ensure
-
-    rollback = script[
-        script.index("function rollbackTurn(") : script.index("function requestedMaxTokens(")
-    ]
-    # A draft typed during the stream is kept after the sent question instead
-    # of being dropped or overwriting it.
-    assert "const draft = prompt.value;" in rollback
-    assert "draft.trim() && draft.trim() !== promptValue" in rollback
-    assert "prompt.value = `${promptValue}\\n\\n${draft}`;" in rollback
-    assert "prompt.value = promptValue;" in rollback
-    assert "setText(promptCount, formatNumber(prompt.value.length));" in rollback
-    assert "prompt.focus();" in rollback
-
-    save = script[script.index("function saveState()") : script.index("function restoreState()")]
-    # An invalid or oversized history never overwrites the previous snapshot.
-    assert "if (normalizeHistory(messages) !== null)" in save
-    assert "writeStorage(storageKeys.messages, JSON.stringify(messages));" in save
+    assert 'if (history.length && history[history.length - 1].role === "user")' in stop
+    assert "restored = last.content;" in stop
+    assert "history.pop();" in stop
+    assert 'transcript.querySelectorAll(".chat-turn--user")' in stop
+    assert "turn.article.remove();" in stop
+    assert "saveHistory();" in stop
+    assert "input.value = restored;" in stop
+    assert "sessionSet(KEYS.draft, restored);" in stop
+    assert "input.focus();" in stop
 
     restore = script[
-        script.index("function restoreState()") : script.index("function setChatState(")
+        script.index("function readStoredHistory()") : script.index("export function initChat()")
     ]
-    assert "validConversation" in restore
-    assert "if (restored !== null)" in restore
-    assert "messages = restored;" in restore
-    assert "restored !== null && validConversation" not in restore
-    assert "conversationId = storedConversation;" in restore
-    assert "повреждена или превышает" in restore
+    assert "const CONVERSATION_RE = /^[A-Za-z0-9._:-]{1,128}$/;" in script
+    assert "CONVERSATION_RE.test(storedConversation)" in script
+    assert "sessionRemove(KEYS.history);" in restore
+    assert 'item.role !== "user" && item.role !== "assistant"' in restore
+    assert 'typeof item.content !== "string"' in restore
 
-    finalize = script[
-        script.index("function finalizeAssistant(") : script.index("function rollbackTurn(")
-    ]
-    assert "messages.length >= maxMessages" in finalize
-    assert "totalChars >= maxTotalChars" in finalize
-    assert "showError(" in finalize
-    assert "транспортного лимита" in finalize
+    complete = script[script.index("const completeStream =") : script.index("const failStream =")]
+    assert "finishTurn(turn);" in complete
+    assert 'history.push({ role: "assistant", content: turn.rawContent });' in complete
+    assert "saveHistory();" in complete
+    assert "rawAnswers.set(turn.article, turn.rawContent);" in complete
 
 
 def test_playground_script_asks_before_clearing_history_or_draft() -> None:
-    script = _ui_static("app.js")
+    script = _ui_static("chat.js")
+    template = _ui_asset("playground.html")
 
-    helper = script[
-        script.index("function confirmNewConversation()") : script.index(
-            "function startNewConversation("
-        )
+    request_new = script[
+        script.index("const requestNewDialog = () =>") : script.index("select.addEventListener")
     ]
-    assert "const hasHistory = messages.length > 0;" in helper
-    assert "const hasDraft = Boolean(prompt && prompt.value.trim());" in helper
-    assert "История диалога и черновик будут очищены." in helper
-    assert "Текущая история будет очищена." in helper
-    assert "Черновик будет очищен." in helper
-    start = script[
-        script.index("function startNewConversation(") : script.index("function handleEvent(")
+    assert "const hasContent = history.length > 0 || input.value.trim().length > 0;" in request_new
+    assert 'openConfirm("new", newButton, "");' in request_new
+    assert "resetConversation();" in request_new
+
+    change_start = script.index('select.addEventListener("change"')
+    change = script[change_start : script.index("if (newButton) {", change_start)]
+    assert "if (history.length > 0) {" in change
+    assert 'openConfirm("model", select, `Модель изменится на ${nextModel}.`);' in change
+
+    confirm_start = script.index("if (dialogConfirm) {")
+    confirm_end = script.index("if (dialog) {\n    dialog.addEventListener", confirm_start)
+    confirm = script[confirm_start:confirm_end]
+    assert 'if (action === "model" && nextModel)' in confirm
+    assert '} else if (action === "new") {' in confirm
+    assert "resetConversation();" in confirm
+    assert "closeDialog(dialog, { restoreFocus: false });" in confirm
+    assert "input.focus();" in confirm
+    assert "Начать новый диалог" in template
+    assert "Отмена" in template
+
+    reset = script[
+        script.index("const resetConversation = () => {") : script.index("const dialogNoteFor =")
     ]
-    # An already-confirmed caller (model switch) passes confirm: false.
-    assert "options.confirm !== false && !confirmNewConversation()" in start
-    assert "startNewConversation({ confirm: false })" in script
+    assert "const modelError = modelsErrorMessage();" in reset
+    assert "if (modelError) {" in reset
+    assert 'showError(modelError, "models");' in reset
 
 
 def test_playground_css_contains_transcript_bubble_styles() -> None:
@@ -765,30 +828,39 @@ def test_playground_css_contains_transcript_bubble_styles() -> None:
     assert ".chat-transcript" in css
     assert ".chat-turn--user" in css
     assert ".chat-turn--assistant" in css
-    assert ".chat-turn__bubble" in css
-    assert ".chat-turn.is-streaming" in css
+    assert ".chat-turn__text" in css
     assert ".chat-turn__text strong" in css
     assert ".chat-turn__text em" in css
+    assert ".chat-turn__text .code-block" in css
+    assert ".chat-reasoning" in css
 
 
 def test_playground_stream_rerenders_markdown_and_keeps_raw_content() -> None:
-    script = _ui_static("app.js")
+    script = _ui_static("chat.js")
 
-    append = script[
-        script.index("function appendAssistant(") : script.index("function clearReasoning(")
+    assistant = script[
+        script.index("const makeAssistantTurn =") : script.index("const makeUserTurn =")
     ]
-    assert "turn.content += content;" in append
-    assert "renderAssistantText(turn.text, turn.content);" in append
+    assert "renderMarkdown(textEl, content);" in assistant
+    assert 'el("div", { className: "chat-turn__text" })' in assistant
 
-    create = script[
-        script.index("function createTurn(") : script.index("function ensureAssistantTurn(")
+    delta = script[
+        script.index('if (eventName === "delta") {') : script.index(
+            'if (eventName === "reasoning")'
+        )
     ]
-    assert 'if (role === "assistant")' in create
-    assert "renderAssistantText(text, content);" in create
-    assert "text.textContent = content;" in create
+    assert "turn.rawContent += chunk;" in delta
+    assert "scheduleTurnRender(turn);" in delta
 
-    finalize = script[
-        script.index("function finalizeAssistant(") : script.index("function rollbackTurn(")
+    render = script[
+        script.index("const scheduleTurnRender =") : script.index("const completeStream =")
     ]
-    assert 'messages.push({ role: "assistant", content: turn.content });' in finalize
-    assert "lastAssistantContent = turn.content;" in finalize
+    assert "renderMarkdown(turn.textEl, turn.rawContent);" in render
+
+    complete = script[script.index("const completeStream =") : script.index("const failStream =")]
+    assert "rawAnswers.set(turn.article, turn.rawContent);" in complete
+    assert 'history.push({ role: "assistant", content: turn.rawContent });' in complete
+
+    copy = script[script.index('transcript.addEventListener("click"') :]
+    assert "const raw = rawAnswers.get(article);" in copy
+    assert "await copyText(raw);" in copy

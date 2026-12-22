@@ -1,113 +1,56 @@
 {% extends "base.html" %}
-{% from "icons.html" import icon %}
 {% block title %}OpenCode — FreeProxyAPI{% endblock %}
 {% block content %}
-<div class="page-head">
-  <div>
-    <p class="eyebrow">Интеграция</p>
-    <h1>Конфиг OpenCode</h1>
-    <p class="lead">
-      Готовый <code>opencode.jsonc</code> для OpenAI-совместимого провайдера.
-      Клиентский ключ в файл не включается.
-    </p>
-  </div>
-  <div class="page-head__actions" data-requires-js>
-    <button type="button" class="button button--secondary" data-opencode-copy>
-      {{ icon("copy", 16) }}<span>Скопировать</span>
-    </button>
-    <button type="button" class="button" data-opencode-download>
-      {{ icon("download", 16) }}<span>Скачать {{ config.filename }}</span>
-    </button>
-  </div>
-</div>
-<p class="action-status" data-opencode-status role="status"></p>
-
-<div class="split">
-  <section class="card code-card" aria-labelledby="config-title">
-    <div class="code-toolbar">
-      <div class="code-toolbar__file">
-        <span class="code-toolbar__name">{{ config.filename }}</span>
-        <span class="badge badge--tag">JSONC</span>
-      </div>
-      <span class="muted code-toolbar__hint">только чтение</span>
+<div class="page page--opencode" data-screen="opencode">
+  <div class="page-head">
+    <div>
+      <h1>OpenCode</h1>
+      <p class="lead">Терминальная программа для работы с моделями. В веб-режиме запускается командой в терминале.</p>
     </div>
-    <h2 class="visually-hidden" id="config-title">Содержимое {{ config.filename }}</h2>
-    <pre class="code-block" id="opencode-config"
-         data-opencode-endpoint="/ui/api/opencode-config"
-         aria-label="Конфиг OpenCode в формате JSONC"><code data-opencode-code>{{ config.content }}</code></pre>
-  </section>
+    <div class="page-head__actions" data-opencode-primary>
+      <span class="skeleton skeleton--button" aria-hidden="true"></span>
+    </div>
+  </div>
 
-  <aside class="stack">
-    <section class="card" aria-labelledby="connect-title">
-      <h2 class="card__title" id="connect-title">Подключение</h2>
-      <div class="keyline">
-        <span class="keyline__label">Base URL</span>
-        <div class="command">
-          <code>{{ config.base_url }}</code>
-          <button type="button" class="copy-button" data-requires-js data-copy="{{ config.base_url }}"
-                  aria-label="Скопировать base URL" title="Скопировать">
-            {{ icon("copy", 15) }}
-          </button>
-        </div>
-      </div>
-      <div class="callout callout--warn" role="note">
-        <span class="callout__icon">{{ icon("key", 18) }}</span>
-        {% if config.anonymous_mode %}
-        <p><strong>Ключа в конфиге нет.</strong> Анонимный режим включён: задайте
-          <code>FREEPROXY_API_KEY</code> любым непустым значением перед запуском OpenCode.</p>
-        {% else %}
-        <p><strong>Ключа в конфиге нет.</strong> Задайте <code>FREEPROXY_API_KEY</code>
-          перед запуском OpenCode — значением client key, а не admin key.</p>
-        {% endif %}
-      </div>
-      <div class="keyline">
-        <span class="keyline__label">Запуск</span>
-        <div class="command">
-          <code>uv run freeproxy-opencode</code>
-          <button type="button" class="copy-button" data-requires-js data-copy="uv run freeproxy-opencode"
-                  aria-label="Скопировать команду запуска" title="Скопировать">
-            {{ icon("copy", 15) }}
-          </button>
-        </div>
-      </div>
-      <p class="field__hint">
-        Файл <code>{{ config.filename }}</code> положите в корень проекта OpenCode.
-      </p>
-    </section>
-
-    <section class="card" aria-labelledby="models-config-title">
-      <h2 class="card__title" id="models-config-title">Модели в конфиге</h2>
-      <p class="card__hint">Только алиасы: провайдеры выбираются внутри шлюза.</p>
-      <div class="chipbar chipbar--static">
-        {% for model in config.models %}
-        <code class="chip chip--code">{{ model }}</code>
-        {% endfor %}
+  <div class="opencode-layout">
+    <section class="panel opencode-launch" data-opencode-launch aria-labelledby="opencode-launch-title">
+      <h2 id="opencode-launch-title">Запуск</h2>
+      <div data-opencode-status-region aria-busy="true">
+        <span class="visually-hidden">Загрузка…</span>
+        <div class="skeleton skeleton--block-240" aria-hidden="true"></div>
       </div>
     </section>
 
-    <section class="card" aria-labelledby="how-opencode-title">
-      <h2 class="card__title" id="how-opencode-title">Порядок</h2>
-      <ol class="steps steps--compact">
-        <li>
-          <span class="steps__num">1</span>
-          <div><strong>Сохраните файл</strong><p>{{ config.filename }} в корне проекта OpenCode.</p></div>
-        </li>
-        <li>
-          <span class="steps__num">2</span>
-          <div>
-            <strong>Задайте ключ в окружении</strong>
-            <div class="command"><code>FREEPROXY_API_KEY=…</code></div>
-            {% if config.anonymous_mode %}
-            <p class="field__hint">Для анонимного режима подойдёт любое непустое значение.</p>
-            {% endif %}
-          </div>
-        </li>
-        <li>
-          <span class="steps__num">3</span>
-          <div><strong>Запустите OpenCode</strong><p>Он прочитает модели через <code>/v1/models</code>.</p></div>
-        </li>
-      </ol>
+    <section class="panel opencode-config" data-opencode-config-section aria-labelledby="opencode-config-title">
+      <div class="code-toolbar">
+        <h2 class="code-toolbar__title" id="opencode-config-title">
+          <span data-opencode-filename>opencode.jsonc</span>
+        </h2>
+        <span class="tag">JSONC</span>
+      </div>
+      <div data-opencode-config-body aria-busy="true">
+        <span class="visually-hidden">Загрузка…</span>
+        <div class="skeleton skeleton--block-200" aria-hidden="true"></div>
+      </div>
+      <div class="actions-row">
+        <button type="button" class="button button--secondary" data-opencode-copy-config disabled>
+          <span class="button__spinner" aria-hidden="true"></span>
+          <span>Скопировать opencode.jsonc</span>
+        </button>
+        <button type="button" class="button button--secondary" data-opencode-download disabled>
+          <span class="button__spinner" aria-hidden="true"></span>
+          <span>Скачать opencode.jsonc</span>
+        </button>
+        <span class="inline-status" data-opencode-config-status role="status"></span>
+      </div>
+      <div class="inline-error" role="alert" data-opencode-config-error hidden></div>
+      <p class="field__hint">Ключ клиента в файл не записывается.</p>
     </section>
-  </aside>
+
+    <section class="panel opencode-manual" aria-labelledby="opencode-manual-title">
+      <h2 id="opencode-manual-title">Если OpenCode установлен в другое место</h2>
+      <p>OpenCode ищется в PATH. Чтобы использовать другой файл, добавьте его папку в PATH и перезапустите шлюз.</p>
+    </section>
+  </div>
 </div>
 {% endblock %}

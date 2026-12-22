@@ -311,13 +311,17 @@ async def models_page(request: Request) -> Any:
     return render(request, "models.html", _page_context(session, "models", **data))
 
 
-@router.get("/auth", response_class=HTMLResponse)
-async def auth_page(request: Request) -> Any:
+@router.get("/auth")
+async def auth_page() -> RedirectResponse:
+    return RedirectResponse("/ui/providers", status_code=303)
+
+
+@router.get("/settings", response_class=HTMLResponse)
+async def settings_page(request: Request) -> Any:
     session = _require_page_auth(request)
     if isinstance(session, RedirectResponse):
         return session
-    data = await payloads.auth_payload(request.app.state)
-    return render(request, "auth.html", _page_context(session, "auth", auth=data))
+    return render(request, "settings.html", _page_context(session, "settings"))
 
 
 @router.get("/logs", response_class=HTMLResponse)
@@ -424,35 +428,53 @@ async def api_providers(
     return payloads.providers_payload(request.app.state)
 
 
+def _provider_not_found(request: Request, event: str, provider_id: str) -> UIError:
+    """Audit the failure and build the shared 404 without echoing the raw id."""
+    _audit(request, event, status="failure", provider=provider_id)
+    return UIError(
+        "Провайдер не найден.",
+        status_code=404,
+        code="provider_not_found",
+    )
+
+
+def _require_valid_provider_id(request: Request, event: str, provider_id: str) -> None:
+    """Reject an attacker-controlled provider id before any lookup/audit field."""
+    if _provider_id_pattern.fullmatch(provider_id) is None:
+        raise _provider_not_found(request, event, "invalid")
+
+
 @router.post("/api/providers/{provider_id}/reset")
 async def api_reset_provider(
     request: Request,
     provider_id: str,
     _session: Annotated[UISession, Depends(require_csrf)],
 ) -> dict[str, Any]:
-    if _provider_id_pattern.fullmatch(provider_id) is None:
-        # The path segment is attacker-controlled; reject it before any runtime
-        # lookup or audit field and never echo the raw value.
-        _audit(request, "ui.provider_reset", status="failure", provider="invalid")
-        raise UIError(
-            "Провайдер не найден.",
-            status_code=404,
-            code="provider_not_found",
-        )
+    _require_valid_provider_id(request, "ui.provider_reset", provider_id)
     try:
         result = admin_ops.reset_provider(request.app.state, provider_id)
     except ProviderNotFound:
-        _audit(request, "ui.provider_reset", status="failure", provider=provider_id)
-        raise UIError(
-            "Провайдер не найден.",
-            status_code=404,
-            code="provider_not_found",
-        ) from None
+        raise _provider_not_found(request, "ui.provider_reset", provider_id) from None
     removed = await admin_ops.reset_provider_chat_sessions(request.app.state, provider_id)
     if removed is not None:
         result["reset"] = [*result.get("reset", []), "chat_sessions"]
         result["chat_sessions_removed"] = removed
     _audit(request, "ui.provider_reset", status="success", provider=provider_id)
+    return result
+
+
+@router.post("/api/providers/{provider_id}/check")
+async def api_check_provider(
+    request: Request,
+    provider_id: str,
+    _session: Annotated[UISession, Depends(require_csrf)],
+) -> dict[str, Any]:
+    _require_valid_provider_id(request, "ui.provider_check", provider_id)
+    try:
+        result = await admin_ops.check_provider_health(request.app.state, provider_id)
+    except ProviderNotFound:
+        raise _provider_not_found(request, "ui.provider_check", provider_id) from None
+    _audit(request, "ui.provider_check", status="success", provider=provider_id)
     return result
 
 
@@ -695,6 +717,23 @@ async def api_opencode_config(
     _session: Annotated[UISession, Depends(require_authenticated)],
 ) -> dict[str, Any]:
     return payloads.opencode_config_payload(request.app.state)
+
+
+@router.get("/api/opencode/status")
+async def api_opencode_status(
+    request: Request,
+    _session: Annotated[UISession, Depends(require_authenticated)],
+) -> dict[str, Any]:
+    return await payloads.opencode_status_payload(request.app.state)
+
+
+@router.get("/api/verifications")
+async def api_verifications(
+    request: Request,
+    _session: Annotated[UISession, Depends(require_authenticated)],
+) -> dict[str, Any]:
+    sessions = await admin_ops.list_active_verification_sessions(request.app.state)
+    return {"sessions": sessions}
 
 
 async def _read_form(request: Request) -> dict[str, str]:

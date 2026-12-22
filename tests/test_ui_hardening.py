@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.resources
 import json
 import logging
 from types import SimpleNamespace
@@ -746,15 +747,45 @@ async def test_ui_xss_payloads_are_escaped_in_html() -> None:
 
     for page in (providers, models, logs):
         assert page.status_code == 200
+        # The redesigned pages are client-rendered skeletons: hostile values
+        # stay out of the server HTML and are written via textContent in JS.
+        assert payload not in page.text
         assert "<script>alert(1)</script>" not in page.text
         assert "<img src=x onerror=" not in page.text
-        assert "&lt;script&gt;" in page.text
+        assert "<script>alert(1)</script>" not in page.text.replace("&lt;script&gt;", "")
 
     assert api.headers["content-type"].startswith("application/json")
     assert api.json()["providers"][0]["name"] == payload
     assert api.json()["providers"][0]["egress_browser"] is False
     assert api.json()["providers"][0]["egress_allow_hosts"] == [payload]
     assert api.json()["providers"][0]["egress_region"] is None
+
+    package = importlib.resources.files("freeproxy")
+    for name in (
+        "api.js",
+        "chat.js",
+        "dashboard.js",
+        "logs.js",
+        "models.js",
+        "opencode.js",
+        "providers.js",
+        "settings.js",
+        "shell.js",
+        "ui.js",
+    ):
+        source = (package / "static" / "ui" / name).read_text(encoding="utf-8")
+        for sink in (
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+        ):
+            assert sink not in source, (name, sink)
+    ui_source = (package / "static" / "ui" / "ui.js").read_text(encoding="utf-8")
+    assert "node.textContent = String(options.text);" in ui_source
+    assert "document.createTextNode(String(child))" in ui_source
 
 
 @pytest.mark.asyncio
@@ -2035,8 +2066,13 @@ async def test_ui_api_providers_reports_egress_regions() -> None:
     assert "password" not in rendered
 
 
+def _ui_static_text(name: str) -> str:
+    package = importlib.resources.files("freeproxy")
+    return (package / "static" / "ui" / name).read_text(encoding="utf-8")
+
+
 @pytest.mark.asyncio
-async def test_ui_providers_page_renders_read_only_egress_card() -> None:
+async def test_ui_settings_page_renders_read_only_egress_section() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
@@ -2060,223 +2096,49 @@ async def test_ui_providers_page_renders_read_only_egress_card() -> None:
                 "egress_region": "eu",
             }
         )
-        app.state.runtimes["qwen"].config = app.state.runtimes["qwen"].config.model_copy(
-            update={"egress_proxy": True, "egress_browser": True}
-        )
-        app.state.runtimes["deepseek"].config = app.state.runtimes["deepseek"].config.model_copy(
-            update={"enabled": False, "egress_proxy": True}
-        )
-        page = await client.get("/ui/providers")
-
-    assert page.status_code == 200
-    html = page.text
-    assert "Egress-прокси" in html
-    assert "здоровых: <strong>1</strong> из 3" in html
-    assert "http://eu.proxy:8080" in html
-    assert "https://us.proxy:8443" in html
-    assert ">eu</span>" in html
-    assert ">us</span>" in html
-    assert "без региона" in html
-    assert ">SOCKS5</span>" in html
-    assert "glm.test, *.glm.test" in html
-    assert "все хосты" in html
-    assert "Browser egress передаёт cookies" in html
-    assert "SOCKS5 используется только для HTTP-транспортов" in html
-    assert "Auth/verification" in html
-    assert "идут вне egress" in html
-    assert "login IP может отличаться от chat через прокси" in html
-    assert html.count("идут вне egress") == 1
-    assert html.count("<dt>Auth</dt>") == 3
-    assert ">direct</dd>" in html
-    assert "Только чтение" in html
-    assert ">disabled</span>" in html
-
-    card_start = html.index('<section class="egress-card"')
-    card_end = html.index('<div class="filterbar"', card_start)
-    card = html[card_start:card_end]
-    assert "<form" not in card
-    assert "<button" not in card
-    assert "password" not in card.lower()
-
-
-@pytest.mark.asyncio
-async def test_ui_providers_page_hides_auth_hint_for_disabled_opt_in_only() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("no upstream call expected")
-
-    pool = ProxyPool(
-        parse_proxy_urls("http://eu.proxy:8080"),
-        mode=EgressProxyMode.EGRESS,
-    )
-
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
-        await _loopback_csrf(client)
-        app.state.egress_pool = pool
-        app.state.runtimes["glm"].config = app.state.runtimes["glm"].config.model_copy(
-            update={"enabled": False, "egress_proxy": True}
-        )
-        page = await client.get("/ui/providers")
-
-    assert page.status_code == 200
-    html = page.text
-    assert '<li class="egress-policy">' in html
-    assert ">disabled</span>" in html
-    assert "Auth/verification" in html
-    assert "login IP может отличаться" not in html
-
-
-@pytest.mark.asyncio
-async def test_ui_providers_page_hides_auth_hint_for_qwen_without_browser_egress() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("no upstream call expected")
-
-    pool = ProxyPool(
-        parse_proxy_urls("http://eu.proxy:8080"),
-        mode=EgressProxyMode.EGRESS,
-    )
-
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
-        await _loopback_csrf(client)
-        app.state.egress_pool = pool
-        app.state.runtimes["qwen"].config = app.state.runtimes["qwen"].config.model_copy(
-            update={"native": "qwen", "egress_proxy": True, "egress_browser": False}
-        )
-        page = await client.get("/ui/providers")
-
-    assert page.status_code == 200
-    html = page.text
-    assert '<li class="egress-policy">' in html
-    assert "Auth/verification" in html
-    assert "login IP может отличаться" not in html
-
-
-@pytest.mark.asyncio
-async def test_ui_providers_page_shows_auth_hint_for_glm_http_egress() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("no upstream call expected")
-
-    pool = ProxyPool(
-        parse_proxy_urls("http://eu.proxy:8080"),
-        mode=EgressProxyMode.EGRESS,
-    )
-
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
-        await _loopback_csrf(client)
-        app.state.egress_pool = pool
-        app.state.runtimes["glm"].config = app.state.runtimes["glm"].config.model_copy(
-            update={"egress_proxy": True, "egress_browser": False}
-        )
-        page = await client.get("/ui/providers")
-
-    assert page.status_code == 200
-    html = page.text
-    assert '<li class="egress-policy">' in html
-    assert "login IP может отличаться от chat через прокси" in html
-
-
-@pytest.mark.asyncio
-async def test_ui_providers_page_clarifies_native_egress_policy_labels() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("no upstream call expected")
-
-    pool = ProxyPool(
-        parse_proxy_urls("http://eu.proxy:8080"),
-        mode=EgressProxyMode.EGRESS,
-        regions={"http://eu.proxy:8080": "eu"},
-    )
-
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
-        await _loopback_csrf(client)
-        app.state.egress_pool = pool
-        app.state.runtimes["glm"].config = app.state.runtimes["glm"].config.model_copy(
-            update={"egress_proxy": True, "egress_region": "eu"}
-        )
-        app.state.runtimes["qwen"].config = app.state.runtimes["qwen"].config.model_copy(
-            update={"native": "qwen", "egress_proxy": True, "egress_browser": True}
-        )
-        app.state.runtimes["deepseek"].config = app.state.runtimes["deepseek"].config.model_copy(
-            update={"native": "arena", "name": "Arena", "egress_proxy": True}
-        )
-        page = await client.get("/ui/providers")
-
-    assert page.status_code == 200
-    html = page.text
-
-    def policy_block(name: str) -> str:
-        marker = f'<span class="egress-policy__name">{name}</span>'
-        start = html.index(marker)
-        start = html.rindex('<li class="egress-policy">', 0, start)
-        end = html.index("</li>", start)
-        return html[start:end]
-
-    generic = policy_block("Glm")
-    native_qwen = policy_block("Qwen")
-    native_arena = policy_block("Arena")
-
-    assert "<dt>HTTP</dt>" in generic
-    assert ">через пул</dd>" in generic
-    assert "<dt>Auth</dt>" in generic
-    assert "<dt>Browser</dt>" not in generic
-
-    for native in (native_qwen, native_arena):
-        assert ">control/catalog</dd>" in native
-        assert "<dt>Browser</dt>" in native
-        assert "<dt>Auth</dt>" in native
-        assert "HTTP control/catalog" in native
-
-    assert ">через пул</dd>" in native_qwen
-    assert ">direct</dd>" in native_arena
-    assert html.count("<dt>Browser</dt>") == 2
-    assert html.count("<dt>Auth</dt>") == 3
-
-
-@pytest.mark.asyncio
-async def test_ui_providers_page_hides_auth_hint_without_egress_providers() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("no upstream call expected")
-
-    pool = ProxyPool(
-        parse_proxy_urls("http://eu.proxy:8080"),
-        mode=EgressProxyMode.EGRESS,
-    )
-
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
-        await _loopback_csrf(client)
-        app.state.egress_pool = pool
-        page = await client.get("/ui/providers")
-
-    assert page.status_code == 200
-    assert "нет провайдеров с egress_proxy=true" in page.text
-    assert "идут вне egress" not in page.text
-    assert "<dt>Auth</dt>" not in page.text
-
-
-@pytest.mark.asyncio
-async def test_ui_providers_page_egress_disabled_state() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("no upstream call expected")
-
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
-        await _loopback_csrf(client)
-        page = await client.get("/ui/providers")
+        page = await client.get("/ui/settings")
         api = await client.get("/ui/api/providers")
 
     assert page.status_code == 200
-    assert "Egress-прокси" in page.text
-    assert "Пул выключен" in page.text
-    assert "FP_PROXY_MODE" in page.text
-    assert "config/providers.json" in page.text
-    assert ">выключен</span>" in page.text
-    assert "Только чтение" not in page.text
-    assert api.status_code == 200
-    assert api.json()["egress"]["enabled"] is False
-    assert api.json()["egress"]["endpoints"] == []
-    assert api.json()["egress"]["healthy_count"] == 0
-    assert all(provider["egress_auth"] == "direct" for provider in api.json()["providers"])
+    html = page.text
+    assert "data-settings-egress" in html
+    assert "Прокси для браузера" in html
+    assert "Только чтение" in html
+    section = html[html.index("data-settings-egress") :]
+    section = section[: section.index("</section>")]
+    assert "<form" not in section
+    assert "<input" not in section
+    assert "<textarea" not in section
+    assert "<select" not in section
+    assert "password" not in section.lower()
+
+    data = api.json()
+    egress = data["egress"]
+    assert egress["enabled"] is True
+    assert egress["mode"] == "egress"
+    assert egress["endpoints_count"] == 3
+    assert egress["healthy_count"] == 1
+    assert egress["regions"] == {
+        "http://eu.proxy:8080": "eu",
+        "https://us.proxy:8443": "us",
+    }
+    assert [item["safe_url"] for item in egress["endpoints"]] == [
+        "http://eu.proxy:8080",
+        "https://us.proxy:8443",
+        "socks5://sg.proxy:1080",
+    ]
+    assert all(item["egress_auth"] == "direct" for item in data["providers"])
+
+    script = _ui_static_text("settings.js")
+    assert 'apiGet("/ui/api/providers")' in script
+    assert "renderEgress(data && data.egress" in script
+    assert "endpoint.safe_url" in script
+    assert "endpoint.last_error" in script
+    assert "innerHTML" not in script
 
 
 @pytest.mark.asyncio
-async def test_ui_providers_egress_never_renders_credentials() -> None:
+async def test_ui_api_providers_reports_egress_policy_fields_without_secrets() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
@@ -2290,11 +2152,72 @@ async def test_ui_providers_egress_never_renders_credentials() -> None:
     async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
         await _loopback_csrf(client)
         app.state.egress_pool = pool
-        page = await client.get("/ui/providers")
+        app.state.runtimes["glm"].config = app.state.runtimes["glm"].config.model_copy(
+            update={
+                "egress_proxy": True,
+                "egress_allow_hosts": ["glm.test", "*.glm.test"],
+                "egress_region": "eu",
+            }
+        )
+        app.state.runtimes["qwen"].config = app.state.runtimes["qwen"].config.model_copy(
+            update={"native": "qwen", "egress_proxy": True, "egress_browser": True}
+        )
+        app.state.runtimes["deepseek"].config = app.state.runtimes["deepseek"].config.model_copy(
+            update={"enabled": False, "egress_proxy": True}
+        )
         api = await client.get("/ui/api/providers")
+        page = await client.get("/ui/settings")
 
-    for body in (page.text, api.text):
+    assert api.status_code == 200
+    data = api.json()
+    by_id = {item["id"]: item for item in data["providers"]}
+    assert by_id["glm"]["egress_proxy"] is True
+    assert by_id["glm"]["egress_allow_hosts"] == ["glm.test", "*.glm.test"]
+    assert by_id["glm"]["egress_region"] == "eu"
+    assert by_id["qwen"]["egress_browser"] is True
+    assert by_id["deepseek"]["enabled"] is False
+    assert all(item["egress_auth"] == "direct" for item in data["providers"])
+
+    egress = data["egress"]
+    endpoint = egress["endpoints"][0]
+    assert endpoint["safe_url"] == "http://proxy:8080"
+    assert endpoint["healthy"] is False
+    assert endpoint["cooldown_remaining"] > 0
+    assert "[redacted]" in endpoint["last_error"]
+    assert "username" not in endpoint
+    assert "password" not in endpoint
+
+    for body in (api.text, page.text):
         assert "sentinel-user" not in body
         assert "sentinel-pass" not in body
-    assert "http://proxy:8080" in page.text
-    assert "[redacted]" in page.text
+
+
+@pytest.mark.asyncio
+async def test_ui_settings_egress_disabled_state_is_read_only() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        await _loopback_csrf(client)
+        page = await client.get("/ui/settings")
+        api = await client.get("/ui/api/providers")
+
+    assert page.status_code == 200
+    assert "data-settings-egress" in page.text
+    assert "Прокси для браузера" in page.text
+    assert api.status_code == 200
+    egress = api.json()["egress"]
+    assert egress == {
+        "enabled": False,
+        "mode": "off",
+        "endpoints_count": 0,
+        "healthy_count": 0,
+        "cooldown_count": 0,
+        "unchecked_count": 0,
+        "regions": {},
+        "endpoints": [],
+    }
+    assert all(item["egress_auth"] == "direct" for item in api.json()["providers"])
+    script = _ui_static_text("settings.js")
+    assert "if (!enabled)" in script
+    assert "Запросы идут к сервисам напрямую." in script

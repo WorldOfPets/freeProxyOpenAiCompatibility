@@ -1,117 +1,58 @@
 {% extends "base.html" %}
-{% from "icons.html" import icon %}
-{% block title %}Логи — FreeProxyAPI{% endblock %}
+{% block title %}Журнал — FreeProxyAPI{% endblock %}
 {% block content %}
-<div class="page-head">
-  <div>
-    <p class="eyebrow">Наблюдаемость</p>
-    <h1>Логи</h1>
-    <p class="lead">
-      Ring buffer в памяти процесса. Ниже — снимок последних записей; секреты,
-      cookies и промпты в буфер не попадают — сообщения проходят redaction.
-    </p>
+<div class="page page--logs" data-screen="logs">
+  <div class="page-head">
+    <div>
+      <h1>Журнал</h1>
+      <p class="lead">Последние события шлюза. Ключи, токены и тексты переписки сюда не попадают.</p>
+    </div>
   </div>
-</div>
 
-<div class="logs-toolbar" data-requires-js>
-  <div class="toolbar-field">
-    <label for="log-level">Уровень</label>
-    <select id="log-level" data-log-level>
-      <option value="">все</option>
-      <option value="debug">debug</option>
-      <option value="info">info</option>
-      <option value="warning">warning</option>
-      <option value="error">error</option>
-    </select>
+  <div class="logs-toolbar">
+    <label class="check" for="logs-errors">
+      <input id="logs-errors" type="checkbox" data-logs-errors>
+      <span>Только ошибки</span>
+    </label>
+    <label class="switch" for="logs-auto">
+      <input id="logs-auto" type="checkbox" data-logs-auto checked>
+      <span class="switch__track" aria-hidden="true"></span>
+      <span class="switch__label">Обновлять автоматически</span>
+    </label>
+    <div class="logs-toolbar__actions">
+      <button type="button" class="button button--secondary button--sm" data-logs-refresh>
+        <span class="button__spinner" aria-hidden="true"></span>
+        <span>Обновить</span>
+      </button>
+      <button type="button" class="button button--ghost button--sm" data-logs-copy disabled>
+        <span class="button__spinner" aria-hidden="true"></span>
+        <span>Скопировать</span>
+      </button>
+    </div>
+    <p class="inline-status logs-status" data-logs-status role="status">Обновляется</p>
+    <p class="inline-status logs-copy-status" data-logs-copy-status role="status"></p>
   </div>
-  <div class="toolbar-field toolbar-field--grow">
-    <label for="log-provider">Провайдер</label>
-    <input id="log-provider" data-log-provider type="text" placeholder="например, glm"
-           autocomplete="off" spellcheck="false">
-  </div>
-  <label class="switch" for="log-follow">
-    <input id="log-follow" data-log-follow type="checkbox" checked>
-    <span class="switch__track" aria-hidden="true"></span>
-    <span class="switch__label">Следить</span>
-  </label>
-  <div class="toolbar-actions">
-    <button type="button" class="button button--secondary button--sm" data-log-refresh>
-      {{ icon("refresh", 15) }}<span>Обновить</span>
+
+  <div class="inline-error" role="alert" data-logs-error hidden>
+    <p data-logs-error-text>Не удалось загрузить журнал. Проверьте связь со шлюзом.</p>
+    <button type="button" class="button button--secondary button--sm" data-logs-retry>
+      <span class="button__spinner" aria-hidden="true"></span>
+      <span>Повторить</span>
     </button>
-    <button type="button" class="button button--ghost button--sm" data-log-clear>
-      {{ icon("trash", 15) }}<span>Очистить вид</span>
-    </button>
   </div>
-  <div class="live" data-log-live role="status">
-    <span class="state-dot state-dot--ok" aria-hidden="true"></span>
-    <span data-log-live-text>в реальном времени</span>
+
+  <div data-logs-list aria-busy="true">
+    <span class="visually-hidden">Загрузка…</span>
+    <div class="skeleton-list" aria-hidden="true">
+      <div class="skeleton skeleton--row-40"></div>
+      <div class="skeleton skeleton--row-40"></div>
+      <div class="skeleton skeleton--row-40"></div>
+      <div class="skeleton skeleton--row-40"></div>
+      <div class="skeleton skeleton--row-40"></div>
+      <div class="skeleton skeleton--row-40"></div>
+      <div class="skeleton skeleton--row-40"></div>
+      <div class="skeleton skeleton--row-40"></div>
+    </div>
   </div>
-  <span class="log-count" data-log-count>{{ entries|length }} в снимке</span>
 </div>
-
-<div class="callout callout--bad" data-log-error role="alert" hidden>
-  <span class="callout__icon">{{ icon("alert", 18) }}</span>
-  <p data-log-error-text>Не удалось обновить логи.</p>
-</div>
-
-<div class="table-wrap logs-wrap">
-  <table class="table table--logs">
-    <thead>
-      <tr>
-        <th scope="col" class="col-seq">Seq</th>
-        <th scope="col" class="col-time">Время (UTC)</th>
-        <th scope="col" class="col-level">Уровень</th>
-        <th scope="col" class="col-logger">Логгер</th>
-        <th scope="col">Сообщение</th>
-      </tr>
-    </thead>
-    <tbody data-log-endpoint="/ui/api/logs" data-log-after="{{ next_after }}">
-      {% for entry in entries %}
-      <tr class="log-row">
-        <td data-label="Seq" class="col-seq"><span class="seq">{{ entry.seq }}</span></td>
-        <td data-label="Время" class="col-time">
-          <time datetime="{{ entry.ts }}" title="{{ entry.ts }}">{{ entry.ts[11:19] }}</time>
-        </td>
-        <td data-label="Уровень" class="col-level">
-          {% if entry.level == "warning" %}
-          <span class="badge badge--warn">warning</span>
-          {% elif entry.level in ("error", "critical") %}
-          <span class="badge badge--bad">{{ entry.level }}</span>
-          {% elif entry.level == "info" %}
-          <span class="badge badge--info">info</span>
-          {% else %}
-          <span class="badge badge--plain">{{ entry.level }}</span>
-          {% endif %}
-        </td>
-        <td data-label="Логгер" class="col-logger"><code>{{ entry.logger }}</code></td>
-        <td data-label="Сообщение" class="col-message">
-          <div class="log-cell">
-            <span class="log-message">{{ entry.message }}</span>
-            <span class="log-badges">
-              {% if entry.provider %}<span class="badge badge--tag">{{ entry.provider }}</span>{% endif %}
-              {% if entry.status_code %}<span class="badge badge--tag">{{ entry.status_code }}</span>{% endif %}
-              {% if entry.exception_type %}<span class="badge badge--bad">{{ entry.exception_type }}</span>{% endif %}
-            </span>
-          </div>
-        </td>
-      </tr>
-      {% else %}
-      <tr data-log-empty>
-        <td colspan="5">
-          <div class="empty-state empty-state--compact">
-            <span class="empty-state__icon">{{ icon("list", 20) }}</span>
-            <strong>Пока нет записей</strong>
-            <span>Новые строки появятся здесь автоматически.</span>
-          </div>
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-</div>
-
-<p class="field__hint">
-  Обновление — каждые 2 секунды при включённом «Следить». «Очистить вид» не удаляет
-  серверный буфер: новые записи продолжат приходить.
-</p>
 {% endblock %}

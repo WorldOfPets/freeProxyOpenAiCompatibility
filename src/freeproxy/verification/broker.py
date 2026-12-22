@@ -474,6 +474,21 @@ class VerificationBroker:
         sessions.sort(key=lambda session: session.created_at, reverse=True)
         return sessions[: max(1, min(limit, 500))]
 
+    async def list_active_sessions(
+        self,
+        *,
+        provider: str | None = None,
+        limit: int = 100,
+    ) -> list[VerificationSession]:
+        """Return only active sessions, independent of recent terminal history."""
+        async with self._lock:
+            self._cleanup_locked()
+            sessions = [session for session in self._sessions.values() if session.is_active]
+        if provider is not None:
+            sessions = [session for session in sessions if session.provider == provider]
+        sessions.sort(key=lambda session: session.created_at, reverse=True)
+        return sessions[: max(1, min(limit, 500))]
+
     async def stats(self) -> dict[str, Any]:
         async with self._lock:
             self._cleanup_locked()

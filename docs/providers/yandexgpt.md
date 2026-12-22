@@ -15,8 +15,8 @@ Yandex Cloud с AI Studio; API-ключ сервисного аккаунта с
 `login yandex`; `login yandex --headless` спрашивает ключ/folder ID без браузера.
 
 `"auto_enable": true`: старт включает провайдера при ключе и folder ID (env/config важнее store); после
-`login yandex` перезапуск. `/ui/models` и раздел «Чат» (бывший Playground) показывают `yandex/...`; `/ui/auth`: `API key: есть/нет`,
-`Folder ID: есть/нет`, `Источник` (`env`/`config`/`store`). `"enabled": false` перебивает `auto_enable`; без
+`login yandex` перезапуск. `/ui/models` и раздел «Чат» (бывший Playground) показывают `yandex/...`; «Сервисы»
+(`/ui/providers`) показывают статус входа и команду `uv run freeproxy-auth login yandex` (поля `has_api_key`/`has_folder_id`/`source` — только в `/ui/api/auth`, не в экране). `"enabled": false` перебивает `auto_enable`; без
 полных credentials выключен.
 
 ## Настройка через `.env` (альтернатива)

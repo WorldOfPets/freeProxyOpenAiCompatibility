@@ -437,6 +437,7 @@ class ProviderRuntime:
                 "status_code": self._health.status_code,
                 "latency_ms": self._health.latency_ms,
                 "detail": self._health.detail,
+                "checked": self._health_checked_at > 0,
             },
             "breaker": self.breaker.status(),
             "rpm": {

@@ -1,14 +1,14 @@
 (function () {
   "use strict";
 
-  var theme = "system";
+  var theme = "dark";
   try {
     var stored = window.localStorage.getItem("fp-ui-theme");
-    if (stored === "system" || stored === "light" || stored === "dark") {
+    if (stored === "light" || stored === "dark") {
       theme = stored;
     }
   } catch (error) {
-    theme = "system";
+    theme = "dark";
   }
   document.documentElement.dataset.theme = theme;
 })();

@@ -24,6 +24,12 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Changed
 
+- The local `/ui` console is redesigned: dark theme by default with a light toggle in
+  Settings, a 232px sidebar with the gateway block, client-rendered ES modules under
+  `static/ui/`, new `/ui/settings`, `/ui/auth` redirecting to `/ui/providers`, full-screen
+  Chat with safe fenced-code markdown, stop/restore, `chat_reuse` hints, and new read/action
+  UI endpoints (`provider check`, `opencode status`, read-only verifications, `browser`
+  readiness) (#213).
 - Provider metadata and release documentation now cover all supported providers
   and define the version, CHANGELOG and portable-snapshot process.
 - GigaChat and egress proxy TLS trust now use an `ssl.SSLContext` built from
@@ -63,12 +69,9 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   chromium` still only prefers a system Chromium. The automation browser may
   not pass Qwen Access Verification or captcha, so use this mode deliberately
   (#212).
-- UI navigation now puts the **«Чат»** item (formerly Playground) first as an
-  accented icon button; the `/ui/playground` URL and internal names are
-  unchanged. Assistant replies in the chat render safe basic markdown (`**`/
-  `__` bold and `*`/`_` italic, including nested/`***` combinations) without
-  interpreting HTML or links; user text is not formatted, and copy/history keep
-  the original text (#212).
+- Assistant replies in the chat render safe basic markdown (`**`/`__` bold and
+  `*`/`_` italic, including nested/`***` combinations) without interpreting HTML or
+  links; user text is not formatted, and copy/history keep the original text (#212).
 - CI now also type-checks the Windows code paths with `mypy --platform win32`
   against a dedicated `mypy-baseline-win32.txt`, and the Linux baseline no
   longer records the Windows-only `ctypes.WinDLL`/`get_last_error` errors after

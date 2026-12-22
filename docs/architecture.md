@@ -127,7 +127,7 @@ POST /v1/chat/completions   (или /v1/responses)
 |`verification/`|детектор captcha/WAF/auth, single-flight broker, профили/CLI/audit|
 |`middleware.py`/`logging.py`/`sanitize.py`/`metrics.py`|request ID/security headers/access log; redacted JSON/text + bounded `LogBuffer` UI; `safe_url`/`safe_path`/`redact_text`; счётчики попыток/ошибок/токенов|
 |`api/admin.py`/`services/admin_ops.py`|состояние/статистика/сброс/auth; операции `/admin`/`/ui`|
-|`ui/`/`templates/ui/`/`static/ui/`|`/ui` роутер (сессии/CSRF/CSP, SSE test-chat), Jinja2 + локальные CSS/JS без CDN/сборки|
+|`ui/`/`templates/ui/`/`static/ui/`|`/ui` роутер (сессии/CSRF/CSP, SSE test-chat, `/ui/settings`, `/ui/auth`→`/ui/providers`), Jinja2-каркас + ES-модули/CSS без CDN/сборки|
 |`auth/`|Playwright-захват/token store/native export/encrypted profile export/import/audit|
 
 ### Авторизация upstream'ов
@@ -141,12 +141,14 @@ JWT/HTTP-подпись, Arena: cookies `arena-auth-prod-v1.*`. GigaChat: OAuth 
 
 ## Веб-интерфейс `/ui`
 
-`/ui`: отдельный HTML/Jinja2-роутер (`src/freeproxy/ui/`) с JSON API `/ui/api/*`; не меняет `/v1/*`/`/admin/*`. Роуты вне OpenAPI
-(`include_in_schema=False`), данные: runtime + `services/admin_ops.py`. HTML/JSON/SSE: ASGI middleware с CSP/security-заголовками только
-`/ui*`, без буферизации. Сессии/CSRF/throttling: в памяти; cookie `fp_ui_session` (`HttpOnly`/`SameSite=Lax`/`Path=/ui`/`Secure` на HTTPS):
-случайный ID, авторизация/CSRF-токен: на сервере. «Чат» (бывший Playground): `POST /v1/chat/completions` через `StreamingASGITransport` с первым клиентским
-ключом, SSE→`meta/delta/reasoning/usage/done/error`, upstream/client закрыты в `finally`; ключи в браузер не попадают. `configure_logging`:
-ring buffer (`deque(maxlen=500)`), записи через `sanitize.redact_text`, только `exception_type` без traceback, тела не сохранены. Stdout
+`/ui`: HTML/Jinja2-роутер (`src/freeproxy/ui/`) с JSON API `/ui/api/*`; не меняет `/v1/*`/`/admin/*`. Роуты вне OpenAPI
+(`include_in_schema=False`), данные: runtime + `services/admin_ops.py`. Шаблоны — каркас, состояния рисуют ES-модули
+`static/ui/`; `/ui/settings` (тема/диагностика/экспорт), `/ui/auth` → `303 /ui/providers`. HTML/JSON/SSE: ASGI middleware с
+CSP/security-заголовками только `/ui*`, без буферизации. Сессии/CSRF/throttling: в памяти; cookie `fp_ui_session`
+(`HttpOnly`/`SameSite=Lax`/`Path=/ui`/`Secure` на HTTPS): случайный ID, авторизация/CSRF-токен: на сервере. «Чат» (бывший
+Playground): `POST /v1/chat/completions` через `StreamingASGITransport` с первым клиентским ключом, SSE→`meta/delta/reasoning/usage/done/error`,
+upstream/client закрыты в `finally`; ключи в браузер не попадают. `configure_logging`: ring buffer (`deque(maxlen=500)`),
+записи через `sanitize.redact_text`, только `exception_type` без traceback, тела не сохранены. Stdout
 `JsonFormatter`/`TextFormatter` редактируют message/extras/traceback (`stack_info`: `TextFormatter`) через `redact_text`;
 `request_id`/`verification_id` сохранены. [ui.md](ui.md).
 

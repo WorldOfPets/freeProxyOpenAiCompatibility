@@ -75,7 +75,8 @@ namespace. Shared-key/multi-agent: уникальный `X-Agent-Session` на �
 
 Native streaming добавляет `X-FreeProxy-Chat-Reused: true|false` только при `X-FreeProxy-Chat-Key`: `true` delta, `false` полный prompt. Без ключа заголовка нет; клиенту только это значение native-target.
 
-SSE `meta` UI: `chat_reused: true|false|null` (`true` delta, `false` полный prompt, `null` нет/неприменимо). Индикатор `reuse` в разделе «Чат» показывает это для полученного ответа.
+SSE `meta` UI: `chat_reused: true|false|null` (`true` delta, `false` полный prompt, `null` нет/неприменимо); UI его не
+рендерит, а показывает статическую подсказку по `chat_reuse` из `/ui/api/models` до отправки.
 
 ## Probe
 ```bash

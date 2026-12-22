@@ -1045,7 +1045,7 @@ def _is_executable_file(path: Path) -> bool:
     """True when *path* is a regular executable file for the current OS."""
     try:
         info = path.stat()
-    except OSError:
+    except (OSError, ValueError):
         return False
     if not stat.S_ISREG(info.st_mode):
         return False
@@ -1486,6 +1486,103 @@ def _browser_findings(raw: dict[str, str]) -> list[Finding]:
                 )
             )
     return findings
+
+
+def _browser_override_paths(env: Mapping[str, str]) -> list[Path]:
+    """Return both browser overrides individually, skipping malformed ones.
+
+    The runtime tries ``FP_AUTH_CHROME_PATH`` and ``CHROME_PATH`` one by one, so
+    an invalid first value must not hide a valid second one.
+    """
+    paths: list[Path] = []
+    for name in ("FP_AUTH_CHROME_PATH", "CHROME_PATH"):
+        raw = (env_value(env, name) or "").strip()
+        if not raw:
+            continue
+        try:
+            candidate = Path(raw).expanduser()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+        if candidate not in paths:
+            paths.append(candidate)
+    return paths
+
+
+def browser_readiness(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Return a lightweight browser availability summary without spawning anything.
+
+    Mirrors the runtime channel selection (``chrome``/``chromium`` try both
+    overrides, system candidates and PATH names; ``playwright``/``bundled`` use
+    only bundled Chromium), checks only file existence/executable bits, never
+    imports Playwright and never returns filesystem paths. Any unexpected
+    environment/path error degrades to ``unavailable`` instead of a 500.
+    """
+    raw = os.environ if env is None else env
+    try:
+        raw_channel = (env_value(raw, "FP_AUTH_BROWSER_CHANNEL") or "").strip()
+        channel = raw_channel.lower() or "chrome"
+        if channel not in _BROWSER_CHANNELS:
+            return {"available": False, "channel": None}
+        cache_dir = _playwright_cache_dir(env=raw)
+        try:
+            chromium_dirs = sorted(cache_dir.glob("chromium-*")) if cache_dir.is_dir() else []
+        except (OSError, ValueError):
+            chromium_dirs = []
+        bundled_executable = _bundled_chromium_executable(chromium_dirs)
+        if channel in {"chrome", "chromium"}:
+            overrides = _browser_override_paths(raw)
+            for override in overrides:
+                if _is_executable_file(override):
+                    return {"available": True, "channel": channel}
+            try:
+                candidates = _chrome_candidates(env=raw)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                candidates = []
+            for path in candidates:
+                if path in overrides:
+                    continue
+                try:
+                    if path.is_file() and _is_executable_file(path):
+                        return {"available": True, "channel": channel}
+                except (OSError, ValueError):
+                    continue
+            path_env = env_value(raw, "PATH")
+            if path_env:
+                names = (
+                    (
+                        "chromium",
+                        "chromium-browser",
+                        "google-chrome",
+                        "google-chrome-stable",
+                        "microsoft-edge",
+                    )
+                    if channel == "chromium"
+                    else (
+                        "google-chrome",
+                        "google-chrome-stable",
+                        "chromium",
+                        "chromium-browser",
+                        "microsoft-edge",
+                    )
+                )
+                for name in names:
+                    try:
+                        found = shutil.which(name, path=path_env)
+                    except (OSError, TypeError, ValueError):
+                        found = None
+                    if found and _is_executable_file(Path(found)):
+                        return {"available": True, "channel": channel}
+            if bundled_executable is not None:
+                return {
+                    "available": True,
+                    "channel": "bundled" if channel == "chrome" else channel,
+                }
+            return {"available": False, "channel": None}
+        if bundled_executable is not None:
+            return {"available": True, "channel": channel}
+        return {"available": False, "channel": None}
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return {"available": False, "channel": None}
 
 
 def _resolve_path(cwd: Path, value: Path | str) -> Path:

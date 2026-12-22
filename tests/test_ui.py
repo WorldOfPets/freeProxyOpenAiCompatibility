@@ -35,6 +35,9 @@ CLIENT_KEY = "test-key-0123456789abcdef"
 CSRF_META = re.compile(r'name="csrf-token" content="([^"]+)"')
 CSRF_INPUT = re.compile(r'name="csrf_token" value="([^"]+)"')
 SESSION_COOKIE = "fp_ui_session"
+CHAT_JS_SOURCE = (
+    Path(payloads.__file__).resolve().parent.parent / "static" / "ui" / "chat.js"
+).read_text(encoding="utf-8")
 
 
 def _meta_csrf(html: str) -> str:
@@ -107,7 +110,7 @@ async def test_admin_key_mode_requires_login_and_does_not_echo_key() -> None:
         page = await client.get("/ui")
         assert page.status_code == 200
         assert "Ключ администратора" in page.text
-        assert "Обзор" not in page.text
+        assert 'data-screen="dashboard"' not in page.text
         assert ADMIN_KEY not in page.text
         assert CLIENT_KEY not in page.text
 
@@ -127,7 +130,8 @@ async def test_admin_key_mode_requires_login_and_does_not_echo_key() -> None:
         csrf = await _login(client)
         dashboard = await client.get("/ui")
         assert dashboard.status_code == 200
-        assert "Обзор" in dashboard.text
+        assert 'data-screen="dashboard"' in dashboard.text
+        assert "Главная" in dashboard.text
         assert csrf in dashboard.text
 
 
@@ -140,19 +144,14 @@ async def test_login_page_hints_how_to_open_localhost_without_admin_key() -> Non
         page = await client.get("/ui")
 
         assert page.status_code == 200
-        assert 'class="page page--login"' in page.text
+        assert 'class="auth-page"' in page.text
         assert 'action="/ui/login"' in page.text
         assert "Ключ администратора" in page.text
         assert "FP_ADMIN_API_KEY" in page.text
-        assert "По умолчанию установка создаёт admin key" not in page.text
-        assert "uv run freeproxy-up" in page.text
-        assert "--keyless-ui" in page.text
-        assert "--local-ui" not in page.text
-        assert "127.0.0.1" in page.text
-        assert "окружении процесса" in page.text
-        assert "reverse proxy" in page.text
-        assert "перезапустите gateway" in page.text
-        assert "с бэкапом" in page.text
+        assert "FP_LOCAL_UI=1" in page.text
+        assert "loopback" in page.text
+        assert "не сохраняется" in page.text
+        assert 'name="csrf_token"' in page.text
         # A hint only: no loopback bypass button, form or query flag.
         assert "local=1" not in page.text
         assert 'name="local"' not in page.text
@@ -253,7 +252,7 @@ async def test_loopback_mode_bootstraps_without_key_and_rejects_forwarding() -> 
     async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
         page = await client.get("/ui")
         assert page.status_code == 200
-        assert "Обзор" in page.text
+        assert 'data-screen="dashboard"' in page.text
         assert page.headers.get("set-cookie")
 
         forwarded = await client.get("/ui", headers={"X-Forwarded-For": "203.0.113.10"})
@@ -408,7 +407,15 @@ async def test_static_asset_and_traversal() -> None:
         assert chat_format.status_code == 200
         media_type = chat_format.headers["content-type"].split(";", 1)[0].strip().lower()
         assert media_type in {"text/javascript", "application/javascript"}
-        assert "FreeProxyChatFormat" in chat_format.text
+        assert "export default api" in chat_format.text
+        assert "export function parseInline" in chat_format.text
+        assert "renderMarkdown" in chat_format.text
+
+        for name in ("api.js", "chat.js", "settings.js", "providers.js", "dashboard.js"):
+            module = await client.get(f"/ui/static/{name}")
+            assert module.status_code == 200, name
+            media_type = module.headers["content-type"].split(";", 1)[0].strip().lower()
+            assert media_type in {"text/javascript", "application/javascript"}, name
 
         assert (await client.get("/ui/static/missing.js")).status_code == 404
         assert (await client.get("/ui/static/../app.css")).status_code == 404
@@ -677,11 +684,12 @@ async def test_yandex_auth_page_and_models_are_visible(
         await _loopback_csrf(client)
 
         auth_page = await client.get("/ui/auth")
-        assert auth_page.status_code == 200
-        assert "API key" in auth_page.text
-        assert "Folder ID" in auth_page.text
-        assert "test-yandex-key" not in auth_page.text
-        assert "folder-1" not in auth_page.text
+        assert auth_page.status_code == 303
+        assert auth_page.headers["location"] == "/ui/providers"
+        providers_page = await client.get("/ui/providers")
+        assert providers_page.status_code == 200
+        assert "test-yandex-key" not in providers_page.text
+        assert "folder-1" not in providers_page.text
 
         auth = (await client.get("/ui/api/auth")).json()
         yandex_auth = next(item for item in auth["providers"] if item["provider"] == "yandex")
@@ -729,13 +737,12 @@ async def test_yandex_auth_env_only_is_visible_without_secrets(
         assert "env-folder" not in serialized
 
         page = await client.get("/ui/auth")
-        assert page.status_code == 200
-        assert "API key" in page.text
-        assert "Folder ID" in page.text
-        assert "Источник" in page.text
-        assert "<code>env</code>" in page.text
-        assert "env-yandex-key" not in page.text
-        assert "env-folder" not in page.text
+        assert page.status_code == 303
+        assert page.headers["location"] == "/ui/providers"
+        providers_page = await client.get("/ui/providers")
+        assert providers_page.status_code == 200
+        assert "env-yandex-key" not in providers_page.text
+        assert "env-folder" not in providers_page.text
 
 
 @pytest.mark.asyncio
@@ -934,7 +941,7 @@ async def test_secrets_never_reach_html_json_or_logs(tmp_path: Path) -> None:
             "/ui",
             "/ui/providers",
             "/ui/models",
-            "/ui/auth",
+            "/ui/settings",
             "/ui/logs",
             "/ui/playground",
             "/ui/opencode",
@@ -944,10 +951,19 @@ async def test_secrets_never_reach_html_json_or_logs(tmp_path: Path) -> None:
             "/ui/api/auth",
             "/ui/api/logs",
             "/ui/api/opencode-config",
+            "/ui/api/opencode/status",
+            "/ui/api/verifications",
         ):
             response = await client.get(path)
             assert response.status_code == 200, (path, response.text)
             responses.append(response.text)
+
+        checked = await client.post(
+            "/ui/api/providers/glm/check",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert checked.status_code == 200
+        responses.append(checked.text)
 
         exported = await client.post(
             "/ui/api/auth/export",
@@ -987,12 +1003,30 @@ def test_packaged_templates_and_static_assets() -> None:
     text = template.read_text(encoding="utf-8")
     chat_format = package / "static" / "ui" / "chat-format.js"
     assert chat_format.is_file()
-    assert "FreeProxyChatFormat" in chat_format.read_text(encoding="utf-8")
+    chat_format_text = chat_format.read_text(encoding="utf-8")
+    assert "export default api" in chat_format_text
+    assert "export function parseInline" in chat_format_text
+    assert "renderMarkdown" in chat_format_text
     assert "csrf-token" in text
-    assert "/ui/static/app.js" in text
-    assert "/ui/static/chat-format.js" in text
+    assert 'type="module" src="/ui/static/app.js"' in text
     assert "/ui/static/theme-init.js" in text
     assert "fp-ui-theme" in theme_init.read_text(encoding="utf-8")
+    for name in (
+        "api.js",
+        "chat.js",
+        "dashboard.js",
+        "logs.js",
+        "models.js",
+        "opencode.js",
+        "providers.js",
+        "settings.js",
+        "shell.js",
+        "state.js",
+        "storage.js",
+        "ui.js",
+    ):
+        assert (package / "static" / "ui" / name).is_file(), name
+    assert (package / "templates" / "ui" / "settings.html").is_file()
 
 
 def test_ui_fonts_are_self_hosted_and_licensed() -> None:
@@ -1039,15 +1073,20 @@ async def test_ui_font_asset_is_served_locally() -> None:
     assert response.content[:4] == b"wOF2"
 
 
-def test_dashboard_ships_gateway_pause_hooks() -> None:
+def test_shell_and_settings_ship_gateway_pause_hooks() -> None:
     package = importlib.resources.files("freeproxy")
-    dashboard = (package / "templates" / "ui" / "dashboard.html").read_text(encoding="utf-8")
-    assert "data-gateway-pause" in dashboard
-    assert "data-gateway-pause-input" in dashboard
-    assert "data-gateway-pause-status" in dashboard
-    assert "Пауза шлюза" in dashboard
-    assert "Клиентские API" in dashboard
-    assert "/readyz" in dashboard
+    base = (package / "templates" / "ui" / "base.html").read_text(encoding="utf-8")
+    settings = (package / "templates" / "ui" / "settings.html").read_text(encoding="utf-8")
+    shell = (package / "static" / "ui" / "shell.js").read_text(encoding="utf-8")
+    settings_js = (package / "static" / "ui" / "settings.js").read_text(encoding="utf-8")
+
+    assert "data-gateway-block" in base
+    assert "data-gateway-pause-toggle" in base
+    assert "data-gateway-pause-label" in base
+    assert 'apiPost("/ui/api/gateway-pause", { paused' in shell
+    assert "data-settings-pause-input" in settings
+    assert "Пауза шлюза" in settings
+    assert 'apiPost("/ui/api/gateway-pause", { paused: target })' in settings_js
 
 
 @pytest.mark.asyncio
@@ -1096,20 +1135,25 @@ async def test_overview_reports_sticky_chat_counts_without_identifiers() -> None
 
 
 @pytest.mark.asyncio
-async def test_dashboard_sticky_chat_is_disabled_without_chat_reuse() -> None:
+async def test_chat_sticky_hint_is_disabled_without_chat_reuse() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
     async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
-        page = await client.get("/ui")
+        await _loopback_csrf(client)
+        page = await client.get("/ui/playground")
+        overview = (await client.get("/ui/api/overview")).json()
 
     assert page.status_code == 200
-    assert "Sticky chat" in page.text
-    assert "<dd>выключен</dd>" in page.text
+    assert "data-chat-sticky-hint" in page.text
+    assert overview["chat_sessions"]["enabled_providers"] == []
+    chat_js = CHAT_JS_SOURCE
+    assert "entry.chat_reuse === true" in chat_js
+    assert "Продолжение на стороне сервиса не используется" in chat_js
 
 
 @pytest.mark.asyncio
-async def test_dashboard_sticky_chat_renders_entries_and_active_leases() -> None:
+async def test_chat_sticky_hint_and_overview_counts_without_identifiers() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
@@ -1119,25 +1163,32 @@ async def test_dashboard_sticky_chat_renders_entries_and_active_leases() -> None
     ) as (app, client):
         qwen = app.state.runtimes["qwen"]
         qwen.config = qwen.config.model_copy(update={"chat_reuse": True})
-        page = await client.get("/ui")
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/overview")
+        page = await client.get("/ui/playground")
 
+    assert response.status_code == 200
+    assert response.json()["chat_sessions"] == {
+        "enabled_providers": ["qwen"],
+        "entries": 4,
+        "active_leases": 2,
+        "max_entries": 64,
+        "loaded": True,
+    }
+    for sentinel in (
+        "/tmp/chat_sessions.json",
+        "upstream-chat-sentinel",
+        "fp-conversation-sentinel",
+        "covered-hash-sentinel",
+        "salt-sentinel",
+    ):
+        assert sentinel not in response.text
+        assert sentinel not in page.text
     assert page.status_code == 200
-    assert "Sticky chat" in page.text
-    visible = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", page.text))
-    assert "4 / 64" in visible
-    assert "2 активн." in visible
-    assert "<dd>выключен</dd>" not in page.text
-
-
-STRIP_SECTION = re.compile(r'<section[^>]*class="status-strip[^"]*"[^>]*>(.*?)</section>', re.S)
-NOTICE_LIST = re.compile(r'<ul[^>]*class="notice-list[^"]*"')
-
-
-def _status_strip(html: str) -> tuple[str, str]:
-    """Return (whole status strip, its inner markup) from rendered dashboard HTML."""
-    match = STRIP_SECTION.search(html)
-    assert match is not None, "dashboard has no status strip"
-    return match.group(0), match.group(1)
+    assert "data-chat-sticky-hint" in page.text
+    chat_js = CHAT_JS_SOURCE
+    assert "Сервис продолжает диалог на своей стороне" in chat_js
+    assert "aliases.some" in chat_js
 
 
 # Mirrors the consecutive-failure threshold in providers/base.py so raising it
@@ -1153,36 +1204,35 @@ def _warn_state(app: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_dashboard_keeps_a_single_notice_layer_inside_the_status_strip() -> None:
+async def test_dashboard_uses_a_single_home_status_panel_without_attention_card() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
+    package = importlib.resources.files("freeproxy")
+    dashboard_js = (package / "static" / "ui" / "dashboard.js").read_text(encoding="utf-8")
     async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
         _warn_state(app)
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/overview")
         page = await client.get("/ui")
-        assert page.status_code == 200
-        strip, inner = _status_strip(page.text)
-        tag = strip.split(">", 1)[0]
 
-        assert "status-strip--warn" in tag
-        # One notice layer only, and it lives inside the status strip rather
-        # than in a separate "Требует внимания" card.
-        assert len(NOTICE_LIST.findall(page.text)) == 1
-        assert len(NOTICE_LIST.findall(inner)) == 1
-        open_breakers = sum(
-            1 for runtime in app.state.runtimes.values() if runtime.breaker.status()["open"]
-        )
-        assert open_breakers == 1
-        assert f"Breaker открыт: {open_breakers}" in inner
-        assert "Требует внимания" not in page.text
-        assert 'id="attention-title"' not in page.text
+    assert page.status_code == 200
+    assert response.status_code == 200
+    assert response.json()["providers"]["breaker_open"] == 1
+    assert 'className: "panel home-status"' in dashboard_js
+    assert dashboard_js.count('className: "panel home-status"') == 1
+    assert "attention-title" not in dashboard_js
+    assert "Требует внимания" not in page.text
+    assert 'id="attention-title"' not in page.text
 
 
 @pytest.mark.asyncio
-async def test_dashboard_keeps_status_strip_notices_when_paused() -> None:
+async def test_dashboard_paused_state_is_rendered_by_the_home_status_panel() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
+    package = importlib.resources.files("freeproxy")
+    dashboard_js = (package / "static" / "ui" / "dashboard.js").read_text(encoding="utf-8")
     async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
         _warn_state(app)
         csrf = await _loopback_csrf(client)
@@ -1193,77 +1243,68 @@ async def test_dashboard_keeps_status_strip_notices_when_paused() -> None:
         )
         assert paused.status_code == 200
         assert paused.json() == {"paused": True}
-
+        response = await client.get("/ui/api/overview")
         page = await client.get("/ui")
-        assert page.status_code == 200
-        strip, inner = _status_strip(page.text)
-        tag = strip.split(">", 1)[0]
 
-        assert "status-strip--warn" in tag
-        assert "status-strip--paused" in tag
-        assert len(NOTICE_LIST.findall(page.text)) == 1
-        assert len(NOTICE_LIST.findall(inner)) == 1
-        assert "Требует внимания" not in page.text
-        assert 'id="attention-title"' not in page.text
+    assert page.status_code == 200
+    assert response.json()["gateway_paused"] is True
+    assert "data-home-status-pill" in dashboard_js
+    assert "subscribeGateway(applyGateway)" in dashboard_js
+    assert "const paused = Boolean(snapshot && snapshot.paused);" in dashboard_js
+    assert 'label.textContent = paused ? "На паузе" : "Работает";' in dashboard_js
+    assert "renderPrimary(paused);" in dashboard_js
+    assert "overview.gateway_paused" in dashboard_js
+    assert "attention-title" not in dashboard_js
+    assert "Требует внимания" not in page.text
 
 
-def test_dashboard_rate_limit_status_keeps_short_label_and_full_message() -> None:
-    """The fixed desktop slot holds a short label; the sentence stays available."""
+def test_settings_rate_limit_controls_keep_facts_and_warning() -> None:
+    """Settings owns the rate-limit profile; facts and the max warning stay in sync."""
     package = importlib.resources.files("freeproxy")
-    dashboard = (package / "templates" / "ui" / "dashboard.html").read_text(encoding="utf-8")
-    script = (package / "static" / "ui" / "app.js").read_text(encoding="utf-8")
+    settings = (package / "templates" / "ui" / "settings.html").read_text(encoding="utf-8")
+    script = (package / "static" / "ui" / "settings.js").read_text(encoding="utf-8")
 
-    # One status region holds the aria-hidden short label and the full sentence
-    # for the live region. Without aria-hidden the region would announce
-    # "Готово: balancedПрофиль balanced применён." as one string.
-    assert (
-        '<span class="profile-control__status" data-rate-limit-status role="status">'
-        '<span data-rate-limit-status-text aria-hidden="true"></span>'
-        '<span class="visually-hidden" data-rate-limit-status-detail></span>'
-        "</span>"
-    ) in dashboard
-    # The tooltip sits on the aria-hidden label, not on role="status": a title
-    # on the region would become its accessible name and duplicate the text.
-    assert "setText(statusDetail, full)" in script
-    assert "statusText.title = full" in script
-    assert "status.title = full" not in script
-    # Every call site must pass a non-empty full sentence, so the tooltip and
-    # the live region never fall back to the short label or to nothing.
-    calls = [
-        call
-        for call in re.findall(r"setStatus\(([^)]*)\)", script)
-        if call.strip() != "short, full, tone"
-    ]
-    assert len(calls) == 4
-    for call in calls:
-        args = re.match(
-            r'\s*(?:`[^`]*`|"[^"]*")\s*,\s*(?:`([^`]*)`|"([^"]*)")',
-            call,
-        )
-        assert args is not None, call
-        assert (args.group(1) or args.group(2) or "").strip(), call
+    for value in ('value="safe"', 'value="balanced"', 'value="max"'):
+        assert value in settings
+    assert "data-limit-input" in settings
+    assert "data-limit-facts" in settings
+    assert "data-limit-warning" in settings
+    assert "data-limit-error" in settings
+    assert "Профиль лимитов" in settings
+    assert "Новый профиль применится после текущих запросов." in settings
+    assert 'apiPost("/ui/api/rate-limit", { profile: target })' in script
+    assert 'limitWarning.hidden = activeProfile !== "max"' in script
+    assert "rate.limits" in script
+    assert "limitError.hidden = false" in script
+    assert "item.checked = item.value === activeProfile" in script
 
 
-def test_theme_bootstrap_precedes_stylesheet_and_css_supports_explicit_themes() -> None:
+def test_theme_bootstrap_precedes_stylesheet_and_dark_is_default() -> None:
     package = importlib.resources.files("freeproxy")
     base = (package / "templates" / "ui" / "base.html").read_text(encoding="utf-8")
     css = (package / "static" / "ui" / "app.css").read_text(encoding="utf-8")
+    theme_init = (package / "static" / "ui" / "theme-init.js").read_text(encoding="utf-8")
+    settings = (package / "templates" / "ui" / "settings.html").read_text(encoding="utf-8")
 
-    assert '<html lang="ru" data-theme="system">' in base
+    assert '<html lang="ru" data-theme="dark">' in base
     bootstrap = '<script src="/ui/static/theme-init.js"></script>'
     stylesheet = '<link rel="stylesheet" href="/ui/static/app.css">'
     assert bootstrap in base
     assert stylesheet in base
     assert base.index(bootstrap) < base.index(stylesheet)
-    assert "data-theme-toggle" in base
-
+    assert 'var theme = "dark";' in theme_init
+    assert 'stored === "light" || stored === "dark"' in theme_init
+    assert "data-theme-toggle" not in base
     assert ':root[data-theme="dark"]' in css
-    assert "@media (prefers-color-scheme: dark)" in css
-    assert ':root[data-theme="system"]' in css
+    assert ':root[data-theme="light"]' in css
+    assert "color-scheme: dark" in css
+    assert "data-theme-input" in settings
+    assert 'value="dark"' in settings and 'value="light"' in settings
+    assert "Тёмная тема включена по умолчанию." in settings
 
 
 @pytest.mark.asyncio
-async def test_chat_nav_is_first_and_playground_page_is_renamed() -> None:
+async def test_navigation_routes_and_playground_page_are_renamed() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")
 
@@ -1273,68 +1314,65 @@ async def test_chat_nav_is_first_and_playground_page_is_renamed() -> None:
     ):
         dashboard = await client.get("/ui")
         assert dashboard.status_code == 200
-        nav_start = dashboard.text.index('<nav class="nav" id="main-nav"')
+        nav_start = dashboard.text.index('<nav class="nav"')
         nav = dashboard.text[nav_start : dashboard.text.index("</nav>", nav_start)]
-        assert 'class="nav__link nav__link--chat" href="/ui/playground"' in nav
-        assert "<span>Чат</span>" in nav
-        assert nav.index('href="/ui/playground"') < nav.index('href="/ui"')
-        assert nav.index('href="/ui/playground"') < nav.index('href="/ui/providers"')
+        expected_nav = (
+            ("/ui", "Главная"),
+            ("/ui/providers", "Сервисы"),
+            ("/ui/models", "Модели"),
+            ("/ui/playground", "Чат"),
+            ("/ui/opencode", "OpenCode"),
+            ("/ui/logs", "Журнал"),
+        )
+        for href, label in expected_nav:
+            assert f'href="{href}"' in nav
+            assert f">{label}</a>" in nav
+        assert 'href="/ui/settings"' in dashboard.text
+        assert ">Настройки</a>" in dashboard.text
+        assert nav.index('href="/ui"') < nav.index('href="/ui/providers"')
+        assert nav.index('href="/ui/providers"') < nav.index('href="/ui/models"')
 
         chat = await client.get("/ui/playground")
         assert chat.status_code == 200
         assert "<title>Чат — FreeProxyAPI</title>" in chat.text
         assert "<h1>Чат</h1>" in chat.text
         assert "Тестовый чат" not in chat.text
-        assert (
-            'class="nav__link nav__link--chat" href="/ui/playground" aria-current="page"'
-            in chat.text
-        )
-
-
-@pytest.mark.asyncio
-async def test_theme_toggle_present_on_login_and_dashboard_in_both_access_modes() -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("no upstream call expected")
-
-    async with gateway(make_settings(), make_config(), handler) as (_app, client):
-        page = await client.get("/ui/login")
-        assert 'data-theme="system"' in page.text
-        assert "data-theme-toggle" in page.text
-        assert 'aria-label="Тема: авто. Переключить"' in page.text
-
-        await _login(client)
-        dashboard = await client.get("/ui")
-        assert 'data-theme="system"' in dashboard.text
-        assert "data-theme-toggle" in dashboard.text
-
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
-        dashboard = await client.get("/ui")
-        assert 'data-theme="system"' in dashboard.text
-        assert "data-theme-toggle" in dashboard.text
+        assert 'class="nav__link" href="/ui/playground" aria-current="page"' in chat.text
 
 
 def test_pages_have_no_inline_script_or_style() -> None:
     template_dir = importlib.resources.files("freeproxy") / "templates" / "ui"
-    for name in (
-        "base.html",
-        "login.html",
-        "dashboard.html",
-        "providers.html",
-        "models.html",
-        "auth.html",
-        "logs.html",
-        "playground.html",
-        "opencode.html",
-        "error.html",
-    ):
+    names = sorted(
+        entry.name
+        for entry in template_dir.iterdir()
+        if entry.is_file() and entry.name.endswith(".html")
+    )
+    assert "base.html" in names
+    assert "settings.html" in names
+    assert "icons.html" in names
+    assert "auth.html" not in names
+    for name in names:
         text = (template_dir / name).read_text(encoding="utf-8")
-        assert "<style" not in text
-        assert "style=" not in text
-        assert "onclick=" not in text
+        assert "<style" not in text, name
+        assert "style=" not in text, name
+        assert "onclick=" not in text, name
+        assert "onerror=" not in text, name
+        assert "onload=" not in text, name
         for match in re.finditer(r"<script\b[^>]*>", text):
-            assert "src=" in match.group(0)
-        assert "http://cdn" not in text
-        assert "https://cdn" not in text
+            assert "src=" in match.group(0), name
+        assert "http://cdn" not in text, name
+        assert "https://cdn" not in text, name
+
+
+def test_all_ui_templates_parse() -> None:
+    template_dir = importlib.resources.files("freeproxy") / "templates" / "ui"
+    for entry in sorted(template_dir.iterdir(), key=lambda item: item.name):
+        if not entry.is_file() or not entry.name.endswith(".html"):
+            continue
+        rendering.templates.env.parse(
+            entry.read_text(encoding="utf-8"),
+            name=entry.name,
+        )
 
 
 def test_log_buffer_ring_and_redaction() -> None:
@@ -1604,7 +1642,7 @@ async def test_native_form_login_accepts_null_origin() -> None:
 
         dashboard = await client.get("/ui")
         assert dashboard.status_code == 200
-        assert "Обзор" in dashboard.text
+        assert 'data-screen="dashboard"' in dashboard.text
 
 
 @pytest.mark.asyncio
@@ -1735,7 +1773,7 @@ async def test_admin_session_survives_preauth_flood() -> None:
         assert app.state.ui_sessions.get(admin_session) is not None
         dashboard = await client.get("/ui")
         assert dashboard.status_code == 200
-        assert "Обзор" in dashboard.text
+        assert 'data-screen="dashboard"' in dashboard.text
 
 
 @pytest.mark.asyncio

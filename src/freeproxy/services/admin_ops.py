@@ -6,6 +6,7 @@ sanitized view on top of the same operations so the two cannot drift apart.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import replace
 from typing import Any
@@ -15,9 +16,20 @@ from ..auth.paths import AuthPaths
 from ..auth.store import TokenStore
 from ..auth.yandex_state import yandex_auth_state
 from ..config import RateLimitProfile, env_value
-from ..errors import ProviderNotFound
+from ..errors import (
+    InvalidRequest,
+    ProviderNotFound,
+    VerificationConflict,
+    VerificationNotFound,
+)
 from ..profiles import build_client_policy, build_provider_policy
-from ..sanitize import safe_path
+from ..sanitize import redact_text, safe_path
+from ..verification.broker import (
+    VerificationNotFound as BrokerSessionNotFound,
+)
+from ..verification.broker import VerificationStateError
+from ..verification.browser import instructions_for
+from ..verification.models import VerificationSession, VerificationStatus
 
 
 def egress_payload(state: Any) -> dict[str, Any]:
@@ -166,6 +178,142 @@ def reset_provider(state: Any, provider_id: str) -> dict[str, Any]:
     return {"ok": True, "provider": provider_id, "reset": ["breaker", "rpm", "daily"]}
 
 
+def _health_summary(health: Any) -> dict[str, Any]:
+    if isinstance(health, dict):
+        return {
+            "ok": bool(health.get("ok")),
+            "status_code": health.get("status_code"),
+            "latency_ms": health.get("latency_ms"),
+            "checked": (
+                bool(health.get("checked"))
+                if "checked" in health
+                else health.get("detail") not in (None, "not checked")
+            ),
+        }
+    return {
+        "ok": bool(health.ok),
+        "status_code": health.status_code,
+        "latency_ms": health.latency_ms,
+        "checked": True,
+    }
+
+
+_UI_PROVIDER_CHECK_COOLDOWN_SECONDS = 2.0
+
+
+async def check_provider_health(state: Any, provider_id: str) -> dict[str, Any]:
+    """Force-refresh one enabled provider's health; never probe a disabled one.
+
+    Repeated/concurrent UI checks within the short cooldown return the cached
+    health instead of queueing another upstream probe. Other
+    ``check_health(force=True)`` callers are unaffected.
+    """
+    runtime = state.runtimes.get(provider_id)
+    if runtime is None:
+        raise ProviderNotFound(provider_id)
+    if bool(runtime.config.enabled):
+        lock = getattr(runtime, "_ui_check_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            runtime._ui_check_lock = lock  # noqa: SLF001 - per-runtime UI guard
+        async with lock:
+            now = time.monotonic()
+            last = float(getattr(runtime, "_ui_check_at", 0.0) or 0.0)
+            if now - last < _UI_PROVIDER_CHECK_COOLDOWN_SECONDS:
+                health = runtime.status().get("health", {})
+            else:
+                health = await runtime.check_health(force=True)
+                runtime._ui_check_at = time.monotonic()  # noqa: SLF001
+    else:
+        health = runtime.status().get("health", {})
+    return {
+        "ok": True,
+        "provider": provider_id,
+        "health": _health_summary(health),
+    }
+
+
+def _sanitized_last_error(value: object) -> str | None:
+    if value is None:
+        return None
+    cleaned = redact_text(value, limit=200).strip()
+    return cleaned or None
+
+
+def verification_session_payload(session: VerificationSession) -> dict[str, Any]:
+    """Safe verification session view shared by admin and UI routes."""
+    payload = session.to_dict()
+    payload["last_error"] = _sanitized_last_error(session.last_error)
+    payload["command"] = session.command()
+    payload["instruction"] = instructions_for(session)
+    return payload
+
+
+async def list_verification_sessions(
+    state: Any,
+    *,
+    status: str | None = None,
+    provider: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    broker = state.verification_broker
+    if status is not None and status not in {item.value for item in VerificationStatus}:
+        raise InvalidRequest(
+            f"Unknown verification status '{status}'",
+            code="invalid_verification_status",
+        )
+    sessions = await broker.list_sessions(status=status, provider=provider, limit=limit)
+    return [verification_session_payload(session) for session in sessions]
+
+
+async def list_active_verification_sessions(
+    state: Any,
+    *,
+    provider: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Active verification sessions for the read-only UI list.
+
+    Terminal history (possibly hundreds of recent entries) cannot push an older
+    active session out of this list.
+    """
+    broker = state.verification_broker
+    sessions = await broker.list_active_sessions(provider=provider, limit=limit)
+    return [verification_session_payload(session) for session in sessions]
+
+
+async def complete_verification_session(
+    state: Any,
+    session_id: str,
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    broker = state.verification_broker
+    try:
+        session = await broker.complete(session_id, actor=actor)
+    except BrokerSessionNotFound:
+        raise VerificationNotFound(session_id) from None
+    except VerificationStateError as exc:
+        raise VerificationConflict(str(exc)) from None
+    return verification_session_payload(session)
+
+
+async def cancel_verification_session(
+    state: Any,
+    session_id: str,
+    *,
+    actor: str = "cli",
+) -> dict[str, Any]:
+    broker = state.verification_broker
+    try:
+        session = await broker.cancel(session_id, actor=actor)
+    except BrokerSessionNotFound:
+        raise VerificationNotFound(session_id) from None
+    except VerificationStateError as exc:
+        raise VerificationConflict(str(exc)) from None
+    return verification_session_payload(session)
+
+
 async def reset_provider_chat_sessions(state: Any, provider_id: str) -> int | None:
     """Drop local sticky-chat records for one provider.
 
@@ -240,11 +388,17 @@ def export_auth_payload(
 __all__ = [
     "apply_rate_limit_profile",
     "auth_status_payload",
+    "cancel_verification_session",
+    "check_provider_health",
+    "complete_verification_session",
     "egress_payload",
     "export_auth_payload",
+    "list_active_verification_sessions",
+    "list_verification_sessions",
     "providers_payload",
     "reset_provider",
     "reset_provider_chat_sessions",
     "status_payload",
     "store_status",
+    "verification_session_payload",
 ]
