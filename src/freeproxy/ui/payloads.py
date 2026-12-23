@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any
 
+from .. import opencode
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
 from ..auth.yandex_state import yandex_auth_state
 from ..config import env_value
+from ..doctor import browser_readiness
 from ..sanitize import safe_path, safe_url
 from ..services import admin_ops
 
@@ -20,6 +24,23 @@ _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
 
 def _provider_status(runtime: Any) -> dict[str, Any]:
     return runtime.status()
+
+
+def _chat_reuse(runtime: Any | None) -> bool:
+    if runtime is None:
+        return False
+    return bool(getattr(getattr(runtime, "config", None), "chat_reuse", False))
+
+
+def _alias_chat_reuse(state: Any, alias: str) -> bool:
+    """True when the alias' primary (first enabled) target supports sticky chat."""
+    for raw_target in state.proxy_config.aliases.get(alias, []):
+        provider_id = raw_target.partition("/")[0]
+        runtime = state.runtimes.get(provider_id)
+        if runtime is None or not getattr(runtime.config, "enabled", True):
+            continue
+        return _chat_reuse(runtime)
+    return False
 
 
 def _egress_summary(state: Any) -> dict[str, Any]:
@@ -45,6 +66,15 @@ def _egress_summary(state: Any) -> dict[str, Any]:
     }
 
 
+def _auth_kind(provider_id: str) -> str:
+    """Auth flow kind so the UI never offers auth CLI for unsupported providers."""
+    if provider_id == "giga":
+        return "giga"
+    if provider_id in _STORE_PROVIDERS:
+        return "store"
+    return "none"
+
+
 def _provider_view(runtime: Any, *, verification_enabled: bool) -> dict[str, Any]:
     status = _provider_status(runtime)
     config = runtime.config
@@ -56,6 +86,8 @@ def _provider_view(runtime: Any, *, verification_enabled: bool) -> dict[str, Any
         "prefix": status["prefix"],
         "enabled": status["enabled"],
         "native": config.native,
+        "auth_kind": _auth_kind(str(status["id"])),
+        "chat_reuse": bool(getattr(config, "chat_reuse", False)),
         "default_model": status["default_model"],
         "models_count": len(status.get("models", [])),
         "base_url": "native" if config.native is not None else safe_url(status.get("base_url", "")),
@@ -63,6 +95,11 @@ def _provider_view(runtime: Any, *, verification_enabled: bool) -> dict[str, Any
             "ok": bool(health.get("ok")),
             "status_code": health.get("status_code"),
             "latency_ms": health.get("latency_ms"),
+            "checked": (
+                bool(health.get("checked"))
+                if "checked" in health
+                else health.get("detail") not in (None, "not checked")
+            ),
         },
         "breaker": {
             "open": bool(breaker.get("open")),
@@ -104,9 +141,26 @@ def providers_payload(state: Any) -> dict[str, Any]:
 
 def models_payload(state: Any) -> dict[str, Any]:
     aliases = state.proxy_config.aliases
+    alias_chat_reuse = {alias: _alias_chat_reuse(state, alias) for alias in aliases}
+    models: list[dict[str, Any]] = []
+    for item in state.router.available_models():
+        entry = dict(item)
+        provider_id = entry.get("provider")
+        if provider_id == "auto":
+            entry["chat_reuse"] = alias_chat_reuse.get(str(entry.get("id")), False)
+        else:
+            entry["chat_reuse"] = _chat_reuse(state.runtimes.get(str(provider_id)))
+        models.append(entry)
     return {
-        "aliases": [{"name": alias, "targets": list(aliases[alias])} for alias in sorted(aliases)],
-        "models": state.router.available_models(),
+        "aliases": [
+            {
+                "name": alias,
+                "targets": list(aliases[alias]),
+                "chat_reuse": alias_chat_reuse.get(alias, False),
+            }
+            for alias in sorted(aliases)
+        ],
+        "models": models,
         "default_alias": state.settings.default_alias,
         "strict_models": state.settings.strict_models,
     }
@@ -319,7 +373,20 @@ async def _chat_sessions_summary(state: Any) -> dict[str, Any]:
     }
 
 
+def _browser_env(state: Any) -> dict[str, str]:
+    """Merged .env snapshot plus live process environment (process wins)."""
+    env = dict(getattr(state, "yandex_env", {}) or {})
+    env.update(os.environ)
+    return env
+
+
 async def overview_payload(state: Any) -> dict[str, Any]:
+    """Overview snapshot for the Home screen.
+
+    ``providers.auth_required`` counts enabled providers whose ``auth_kind`` is
+    not ``none`` (auth-store providers and GigaChat); disabled and no-auth
+    providers such as Pollinations/custom demos are excluded.
+    """
     settings = state.settings
     broker = getattr(state, "verification_broker", None)
     runtime_statuses = [runtime.status() for runtime in state.runtimes.values()]
@@ -328,6 +395,11 @@ async def overview_payload(state: Any) -> dict[str, Any]:
         or state.proxy.pending_global_concurrency
         or any(runtime.rate_limit_pending for runtime in state.runtimes.values())
     )
+    enabled_statuses = [item for item in runtime_statuses if item.get("enabled")]
+    checked = sum(1 for item in enabled_statuses if bool(item.get("health", {}).get("checked")))
+    auth_required = sum(
+        1 for item in enabled_statuses if _auth_kind(str(item.get("id", ""))) != "none"
+    )
     return {
         "service": settings.app_name,
         "version": settings.version,
@@ -335,6 +407,7 @@ async def overview_payload(state: Any) -> dict[str, Any]:
         "uptime_seconds": round(time.time() - state.started_at, 2),
         "default_alias": settings.default_alias,
         "gateway_paused": bool(getattr(state, "gateway_paused", False)),
+        "browser": await asyncio.to_thread(browser_readiness, _browser_env(state)),
         "rate_limit": {
             "profile": state.client_policy.profile.value,
             "desired": settings.rate_limit_profile.value,
@@ -345,12 +418,11 @@ async def overview_payload(state: Any) -> dict[str, Any]:
         },
         "providers": {
             "total": len(runtime_statuses),
-            "enabled": sum(1 for item in runtime_statuses if item.get("enabled")),
-            "healthy": sum(
-                1
-                for item in runtime_statuses
-                if item.get("enabled") and item.get("health", {}).get("ok")
-            ),
+            "enabled": len(enabled_statuses),
+            "healthy": sum(1 for item in enabled_statuses if item.get("health", {}).get("ok")),
+            "checked": checked,
+            "unchecked": max(0, len(enabled_statuses) - checked),
+            "auth_required": auth_required,
             "breaker_open": sum(
                 1 for item in runtime_statuses if item.get("breaker", {}).get("open")
             ),
@@ -369,6 +441,7 @@ def logs_payload(
     limit: int = 100,
     level: str | None = None,
     provider: str | None = None,
+    tail: bool = False,
 ) -> dict[str, Any]:
     if buffer is None:
         return {
@@ -381,12 +454,39 @@ def logs_payload(
         limit=limit,
         level=level,
         provider=provider,
+        tail=tail,
     )
     return {
         "entries": entries,
         "next_after": next_after,
         "buffer_size": size,
     }
+
+
+OPENCODE_SETTINGS_ERROR = "Не удалось прочитать настройки шлюза."
+
+
+def _opencode_status_sync(state: Any) -> dict[str, Any]:
+    binary = shutil.which("opencode")
+    snapshot = opencode.status_snapshot(binary=binary, settings=state.settings)
+    return {
+        "found": binary is not None,
+        "binary": Path(binary).name if binary is not None else None,
+        "version": snapshot["version"],
+        "config": snapshot["config"],
+        "plugin": snapshot["plugin"],
+        "base_url": snapshot["base_url"],
+        "client_key_configured": snapshot["client_key_configured"],
+        "anonymous": snapshot["anonymous"],
+        "settings_error": (
+            OPENCODE_SETTINGS_ERROR if snapshot["settings_error"] is not None else None
+        ),
+    }
+
+
+async def opencode_status_payload(state: Any) -> dict[str, Any]:
+    """Read-only OpenCode status; never spawns ``opencode`` or returns key values."""
+    return await asyncio.to_thread(_opencode_status_sync, state)
 
 
 def _gateway_base_url(settings: Any) -> str:
@@ -470,6 +570,7 @@ __all__ = [
     "logs_payload",
     "models_payload",
     "opencode_config_payload",
+    "opencode_status_payload",
     "overview_payload",
     "providers_payload",
 ]

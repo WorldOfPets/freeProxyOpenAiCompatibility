@@ -30,8 +30,13 @@ requires_node = pytest.mark.skipif(NODE is None, reason="node is not installed")
 
 def _run_node(script: str) -> Any:
     assert NODE is not None
+    script = script.replace(
+        "const format = require(process.argv[1]);",
+        "import { pathToFileURL } from 'node:url';\n"
+        "const format = (await import(pathToFileURL(process.argv[1]).href)).default;",
+    )
     result = subprocess.run(
-        [NODE, "-e", script, str(CHAT_FORMAT)],
+        [NODE, "--input-type=module", "-e", script, str(CHAT_FORMAT)],
         capture_output=True,
         text=True,
         check=False,
@@ -266,6 +271,151 @@ process.stdout.write(JSON.stringify(out));
         assert result["renderMs"] < 2000, (name, result["renderMs"])
 
 
+@requires_node
+def test_unclosed_fence_keeps_inline_markers_literal_and_stays_fast() -> None:
+    script = """
+const format = require(process.argv[1]);
+class FakeNode {
+  constructor(kind, value) { this.kind = kind; this.value = value; this.children = []; this.className = ""; this.textContent = ""; }
+  appendChild(child) { this.children.push(child); return child; }
+}
+const document = {
+  createTextNode: (text) => new FakeNode("text", text),
+  createElement: (tag) => new FakeNode("element", tag),
+  createDocumentFragment: () => new FakeNode("fragment", "#fragment"),
+};
+function makeContainer() {
+  return {
+    ownerDocument: document,
+    textContent: "",
+    children: [],
+    replaceChildren(fragment) { this.children = [fragment]; },
+  };
+}
+function nodeText(node) {
+  if (node.kind === "text") return node.value;
+  if (node.kind === "element" && node.value === "code") return node.textContent;
+  return node.children.map(nodeText).join("");
+}
+function nodeTags(node, tags = new Set()) {
+  if (node.kind === "element") tags.add(node.value);
+  for (const child of node.children || []) nodeTags(child, tags);
+  return tags;
+}
+const unclosedSource = "```js\\n**bold** and *it*";
+const unclosed = makeContainer();
+format.renderMarkdown(unclosed, unclosedSource);
+const closed = makeContainer();
+format.renderMarkdown(closed, "```js\\n**bold** and *it*\\n```\\n**inline** *em*");
+const inline = makeContainer();
+format.renderMarkdown(inline, "**bold** and *it*");
+const manySource = "``` **bold** *it*\\n".repeat(20000);
+const many = makeContainer();
+const start = performance.now();
+format.renderMarkdown(many, manySource);
+const elapsedMs = performance.now() - start;
+process.stdout.write(JSON.stringify({
+  unclosedTags: Array.from(nodeTags(unclosed.children[0])),
+  unclosedText: nodeText(unclosed.children[0]),
+  closedTags: Array.from(nodeTags(closed.children[0])),
+  closedText: nodeText(closed.children[0]),
+  closedPre: JSON.stringify(closed.children[0].children.find((child) => child.value === "pre") || null),
+  inlineTags: Array.from(nodeTags(inline.children[0])),
+  inlineText: nodeText(inline.children[0]),
+  manyTags: Array.from(nodeTags(many.children[0])),
+  manyPreserved: nodeText(many.children[0]) === manySource,
+  manyElapsedMs: elapsedMs,
+}));
+"""
+    result = _run_node(script)
+    assert "strong" not in result["unclosedTags"]
+    assert "em" not in result["unclosedTags"]
+    assert "pre" not in result["unclosedTags"]
+    assert "code" not in result["unclosedTags"]
+    assert result["unclosedText"] == "```js\n**bold** and *it*"
+
+    assert {"pre", "code", "strong", "em"} <= set(result["closedTags"])
+    assert result["closedText"] == "**bold** and *it*inline em"
+    assert result["closedPre"] is not None
+    assert '"textContent":"**bold** and *it*"' in result["closedPre"]
+
+    assert set(result["inlineTags"]) == {"strong", "em"}
+    assert result["inlineText"] == "bold and it"
+
+    assert result["manyTags"] == []
+    assert result["manyPreserved"] is True
+    assert result["manyElapsedMs"] < 500, result["manyElapsedMs"]
+
+
+@requires_node
+def test_render_markdown_renders_fences_and_keeps_unclosed_fence_literal() -> None:
+    script = """
+const format = require(process.argv[1]);
+class FakeNode {
+  constructor(kind, value) { this.kind = kind; this.value = value; this.children = []; this.className = ""; this.textContent = ""; }
+  appendChild(child) { this.children.push(child); return child; }
+}
+const document = {
+  createTextNode: (text) => new FakeNode("text", text),
+  createElement: (tag) => new FakeNode("element", tag),
+  createDocumentFragment: () => new FakeNode("fragment", "#fragment"),
+};
+function makeContainer() {
+  return {
+    ownerDocument: document,
+    textContent: "",
+    children: [],
+    replaceChildren(fragment) { this.children = [fragment]; },
+  };
+}
+function serialize(node) {
+  if (node.kind === "text") return { kind: "text", text: node.value };
+  const out = { kind: node.kind, children: node.children.map(serialize) };
+  if (node.kind === "element") { out.tag = node.value; out.className = node.className; out.textContent = node.textContent; }
+  return out;
+}
+function nodeText(node) {
+  if (node.kind === "text") return node.value;
+  if (node.kind === "element" && node.value === "code") return node.textContent;
+  return node.children.map(nodeText).join("");
+}
+function nodeTags(node, tags = new Set()) {
+  if (node.kind === "element") tags.add(node.value);
+  for (const child of node.children || []) nodeTags(child, tags);
+  return tags;
+}
+const fenced = makeContainer();
+format.renderMarkdown(fenced, "before **bold** *it*\\n```js\\n<b>hi</b>\\n```\\nafter <script>x</script>");
+const unclosed = makeContainer();
+format.renderMarkdown(unclosed, "```js\\nconst x = 1");
+const plain = makeContainer();
+format.renderMarkdown(plain, "**bold** and *it*");
+process.stdout.write(JSON.stringify({
+  fenced: serialize(fenced.children[0]),
+  fencedText: nodeText(fenced.children[0]),
+  fencedTags: Array.from(nodeTags(fenced.children[0])),
+  unclosed: serialize(unclosed.children[0]),
+  unclosedText: nodeText(unclosed.children[0]),
+  unclosedTags: Array.from(nodeTags(unclosed.children[0])),
+  plainTags: Array.from(nodeTags(plain.children[0])),
+}));
+"""
+    result = _run_node(script)
+    assert set(result["fencedTags"]) == {"strong", "em", "pre", "code"}
+    assert result["fencedText"] == "before bold it<b>hi</b>after <script>x</script>"
+    pre = next(child for child in result["fenced"]["children"] if child.get("tag") == "pre")
+    assert pre["className"] == "code-block"
+    assert pre["children"][0]["tag"] == "code"
+    assert pre["children"][0]["textContent"] == "<b>hi</b>"
+    # An unclosed fence stays literal text: no pre/code node is created.
+    assert "pre" not in result["unclosedTags"]
+    assert "code" not in result["unclosedTags"]
+    assert result["unclosedText"] == "```js\nconst x = 1"
+    assert set(result["plainTags"]) <= {"fragment", "strong", "em"}
+    assert "script" not in result["fencedTags"]
+    assert "img" not in result["fencedTags"]
+
+
 def test_chat_format_script_never_uses_html_string_sinks() -> None:
     source = CHAT_FORMAT.read_text(encoding="utf-8")
     assert "innerHTML" not in source
@@ -281,63 +431,57 @@ def test_chat_format_script_never_uses_html_string_sinks() -> None:
     assert "textContent = value" in render
 
 
-def test_base_loads_chat_format_before_app_and_app_formats_assistant() -> None:
+def test_base_loads_app_module_and_chat_uses_es_chat_format() -> None:
     base = BASE_TEMPLATE.read_text(encoding="utf-8")
-    chat_tag = '<script src="/ui/static/chat-format.js" defer></script>'
-    app_tag = '<script src="/ui/static/app.js" defer></script>'
-    assert chat_tag in base
+    app_tag = '<script type="module" src="/ui/static/app.js"></script>'
     assert app_tag in base
-    assert base.index(chat_tag) < base.index(app_tag)
+    assert "/ui/static/chat-format.js" not in base
 
-    script = APP_JS.read_text(encoding="utf-8")
-    assert "window.FreeProxyChatFormat" in script
-    assert "renderChatText" in script
-    create = script[
-        script.index("function createTurn(") : script.index("function ensureAssistantTurn(")
-    ]
-    assert "function renderAssistantText(" in script
-    assert 'if (role === "assistant")' in create
-    assert "renderAssistantText(text, content)" in create
-    assert "text.textContent = content;" in create
-    append = script[
-        script.index("function appendAssistant(") : script.index("function clearReasoning(")
-    ]
-    # Raw markdown stays in turn.content (history, copy, storage) and the whole
-    # bubble is re-rendered on each delta so split markers collapse correctly.
-    assert "turn.content += content;" in append
-    assert "renderAssistantText(turn.text, turn.content);" in append
-    assert "turn.text.append(" not in append
+    app = APP_JS.read_text(encoding="utf-8")
+    chat = (CHAT_FORMAT.parent / "chat.js").read_text(encoding="utf-8")
+    assert 'import { initChat } from "./chat.js";' in app
+    assert 'import { renderMarkdown } from "./chat-format.js";' in chat
+    assert "renderMarkdown(textEl, content);" in chat
+    assert "renderMarkdown(turn.textEl, turn.rawContent);" in chat
+    assert "turn.rawContent += chunk;" in chat
+    assert 'history.push({ role: "assistant", content: turn.rawContent });' in chat
+    assert "rawAnswers.set(turn.article, turn.rawContent);" in chat
+    assert "innerHTML" not in chat
+    assert "innerHTML" not in app
 
 
-def test_navigation_marks_chat_first_and_highlights_it() -> None:
+def test_navigation_contains_chat_and_settings_routes() -> None:
     base = BASE_TEMPLATE.read_text(encoding="utf-8")
     nav_items = base[base.index("{% set nav_items = [") : base.index("] %}")]
-    assert nav_items.index('"key": "playground"') < nav_items.index('"key": "dashboard"')
-    assert '{"key": "playground", "href": "/ui/playground", "label": "Чат", "primary": true}' in (
-        nav_items
-    )
-    assert "nav__link nav__link--chat" in base
-    assert '{{ icon("chat", 16) }}' in base
+    for key, href, label in (
+        ("dashboard", "/ui", "Главная"),
+        ("providers", "/ui/providers", "Сервисы"),
+        ("models", "/ui/models", "Модели"),
+        ("playground", "/ui/playground", "Чат"),
+        ("opencode", "/ui/opencode", "OpenCode"),
+        ("logs", "/ui/logs", "Журнал"),
+    ):
+        assert f'"key": "{key}", "href": "{href}", "label": "{label}"' in nav_items
+    assert 'href="/ui/settings"' in base
+    assert ">Настройки</a>" in base
     assert 'aria-current="page"' in base
 
     playground = PLAYGROUND_TEMPLATE.read_text(encoding="utf-8")
     assert "{% block title %}Чат — FreeProxyAPI{% endblock %}" in playground
     assert "<h1>Чат</h1>" in playground
-    assert "Чат требует JavaScript" in playground
+    assert "data-chat-transcript" in playground
+    assert "data-chat-model" in playground
 
     css = APP_CSS.read_text(encoding="utf-8")
-    chat_link = css[css.index(".nav__link--chat {") : css.index(".topbar__side {")]
-    assert "background: var(--accent);" in chat_link
-    assert "color: var(--accent-ink);" in chat_link
-    assert ".nav__link--chat:hover" in chat_link
-    assert '.nav__link--chat[aria-current="page"]' in chat_link
-    assert ".nav__link--chat:focus-visible" in chat_link
-    text_rules = css[css.index(".chat-turn__text {") :]
-    assert ".chat-turn__text strong" in text_rules
-    assert ".chat-turn__text em" in text_rules
+    assert ".chat-turn__text strong" in css
+    assert ".chat-turn__text em" in css
+    assert ".chat-turn__text .code-block" in css
 
 
 def test_packaged_chat_format_asset_exists() -> None:
     resource = importlib.resources.files("freeproxy") / "static" / "ui" / "chat-format.js"
     assert resource.is_file()
-    assert "FreeProxyChatFormat" in resource.read_text(encoding="utf-8")
+    text = resource.read_text(encoding="utf-8")
+    assert "export default api" in text
+    assert "export function parseInline" in text
+    assert "export function renderMarkdown" in text

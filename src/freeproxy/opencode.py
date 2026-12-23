@@ -24,6 +24,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -34,7 +35,9 @@ from .auth.fslinks import is_link_like
 from .cli_io import make_output_robust
 from .config import Settings, validation_errors
 from .http_safety import InsecureHTTPError, check_http_key_safety
+from .opencode_plugin import PLUGIN_RELATIVE_PATH
 from .opencode_plugin import ensure_plugin as _ensure_plugin
+from .sanitize import safe_path
 from .setup.backup import atomic_write_bytes
 from .tty import can_launch_tui
 
@@ -177,6 +180,57 @@ def load_settings(cwd: Path | None = None) -> Settings:
             "cannot read .env while loading settings.",
             f"Check the file permissions and encoding ({type(exc).__name__}).",
         ) from None
+
+
+def status_snapshot(
+    root: Path | None = None,
+    *,
+    binary: str | None = None,
+    version: str | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Read-only OpenCode workspace status without key values.
+
+    This helper never writes files and never spawns a process: callers that
+    want the version probe resolve ``binary`` and run it themselves, then pass
+    the result here. The UI endpoint intentionally leaves ``version`` unset.
+    When *settings* is supplied (for example ``app.state.settings`` from the
+    UI), it is used for ``base_url``/key/anonymous state instead of loading
+    ``.env`` from the workspace; config/plugin/binary paths stay workspace-based.
+    """
+    workspace = _workspace(root).resolve()
+    config_path = workspace / CONFIG_NAME
+    plugin_path = workspace / PLUGIN_RELATIVE_PATH
+    base_url: str | None = None
+    settings_error: str | None = None
+    key_configured = False
+    anonymous = False
+    resolved = settings
+    if resolved is None:
+        try:
+            resolved = load_settings(workspace)
+        except OpenCodeError as exc:
+            settings_error = exc.message
+    if resolved is not None:
+        try:
+            base_url = gateway_base(resolved)
+        except (OSError, TypeError, ValueError):
+            settings_error = "Не удалось прочитать настройки шлюза."
+        else:
+            keys = resolved.api_key_list
+            key_configured = bool(keys)
+            anonymous = not keys and resolved.allow_anonymous
+    return {
+        "cwd": safe_path(workspace),
+        "config": {"path": safe_path(config_path), "exists": config_path.is_file()},
+        "plugin": {"path": safe_path(plugin_path), "exists": plugin_path.is_file()},
+        "base_url": base_url,
+        "client_key_configured": key_configured,
+        "anonymous": anonymous,
+        "settings_error": settings_error,
+        "binary": safe_path(binary) if binary is not None else None,
+        "version": version,
+    }
 
 
 def _load_settings() -> Settings:

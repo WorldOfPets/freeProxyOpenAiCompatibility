@@ -14,7 +14,6 @@ from ..auth.paths import AuthPaths
 from ..auth.store import TokenStore
 from ..config import RateLimitProfile
 from ..errors import (
-    InvalidRequest,
     ProviderUnavailable,
     VerificationConflict,
     VerificationNotFound,
@@ -34,10 +33,7 @@ router = APIRouter(prefix="/admin", tags=["Admin"], dependencies=[Depends(requir
 
 
 def _session_payload(session: VerificationSession) -> dict[str, Any]:
-    payload = session.to_dict()
-    payload["command"] = session.command()
-    payload["instruction"] = instructions_for(session)
-    return payload
+    return admin_ops.verification_session_payload(session)
 
 
 _PREPARE_PROFILE_KEYS = (
@@ -127,15 +123,14 @@ async def list_verifications(
     provider: str | None = None,
     limit: int = 100,
 ) -> dict[str, Any]:
-    broker = request.app.state.verification_broker
-    if status is not None and status not in {item.value for item in VerificationStatus}:
-        raise InvalidRequest(
-            f"Unknown verification status '{status}'",
-            code="invalid_verification_status",
-        )
-    sessions = await broker.list_sessions(status=status, provider=provider, limit=limit)
+    sessions = await admin_ops.list_verification_sessions(
+        request.app.state,
+        status=status,
+        provider=provider,
+        limit=limit,
+    )
     return {
-        "verifications": [_session_payload(session) for session in sessions],
+        "verifications": sessions,
         "count": len(sessions),
     }
 
@@ -215,26 +210,18 @@ async def prepare_verification(request: Request, session_id: str) -> dict[str, A
 
 @router.post("/verifications/{session_id}/complete")
 async def complete_verification(request: Request, session_id: str) -> dict[str, Any]:
-    broker = request.app.state.verification_broker
-    try:
-        session = await broker.complete(session_id, actor="cli")
-    except BrokerSessionNotFound:
-        raise VerificationNotFound(session_id) from None
-    except VerificationStateError as exc:
-        raise VerificationConflict(str(exc)) from None
-    return {"ok": True, "session": _session_payload(session)}
+    session = await admin_ops.complete_verification_session(
+        request.app.state, session_id, actor="cli"
+    )
+    return {"ok": True, "session": session}
 
 
 @router.post("/verifications/{session_id}/cancel")
 async def cancel_verification(request: Request, session_id: str) -> dict[str, Any]:
-    broker = request.app.state.verification_broker
-    try:
-        session = await broker.cancel(session_id, actor="cli")
-    except BrokerSessionNotFound:
-        raise VerificationNotFound(session_id) from None
-    except VerificationStateError as exc:
-        raise VerificationConflict(str(exc)) from None
-    return {"ok": True, "session": _session_payload(session)}
+    session = await admin_ops.cancel_verification_session(
+        request.app.state, session_id, actor="cli"
+    )
+    return {"ok": True, "session": session}
 
 
 @router.get("/auth")

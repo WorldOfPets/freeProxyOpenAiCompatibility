@@ -541,44 +541,17 @@ def opencode_status_command(args: argparse.Namespace) -> tuple[dict[str, Any], l
     del args
     warnings: list[str] = []
     root = paths.working_dir().resolve()
-    config_path = root / opencode.CONFIG_NAME
-    plugin_path = root / PLUGIN_RELATIVE_PATH
-    base_url: str | None = None
-    settings_error: str | None = None
-    key_configured = False
-    anonymous = False
     with capture_streams() as (_out, err):
-        try:
-            settings = opencode.load_settings(root)
-        except opencode.OpenCodeError as exc:
-            settings_error = exc.message
-        else:
-            base_url = opencode.gateway_base(settings)
-            keys = settings.api_key_list
-            key_configured = bool(keys)
-            anonymous = not keys and settings.allow_anonymous
         binary = shutil.which("opencode")
         version: str | None = None
         if binary is not None:
             version, version_warning = _probe_opencode_version(binary)
             if version_warning is not None:
                 warnings.append(version_warning)
+        data = opencode.status_snapshot(root, binary=binary, version=version)
     secrets = secret_values()
     warnings.extend(captured_warnings(err, secrets=secrets))
-    return (
-        {
-            "cwd": safe_path(root),
-            "config": {"path": safe_path(config_path), "exists": config_path.is_file()},
-            "plugin": {"path": safe_path(plugin_path), "exists": plugin_path.is_file()},
-            "base_url": base_url,
-            "client_key_configured": key_configured,
-            "anonymous": anonymous,
-            "settings_error": settings_error,
-            "binary": safe_path(binary) if binary is not None else None,
-            "version": version,
-        },
-        warnings,
-    )
+    return data, warnings
 
 
 def opencode_configure_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:

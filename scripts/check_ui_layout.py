@@ -1,21 +1,34 @@
 #!/usr/bin/env python
-"""Check that the /ui console keeps its layout when dynamic states change.
+"""Check that the redesigned /ui console keeps its layout in dynamic states.
 
 The script starts the same synthetic app as ``ui_screenshots.py`` (MockTransport
 upstream, temporary auth store, no real accounts) and measures bounding boxes
 before, during and after:
 
-- theme system -> dark -> light in light and dark OS colour schemes;
-- gateway pause on/off;
-- rate-limit profile switch and the pending concurrency badge, including the
-  visible status text width against its slot;
-- provider filter and reset-breaker action;
-- auth export status;
-- logs refresh counter.
+- dark theme default and the Settings theme radio switch;
+- gateway pause on/off in the sidebar, including Home pill/primary updates;
+- Settings rate-limit profile switch and facts;
+- provider unchecked health, row check opening details, checked failed health
+  rendering, failed recheck recovery and reset-counters action;
+- GigaChat `GIGA_*` hint and pending verification command DOM;
+- non-auth-store providers (`auth_kind: none`) health-only states without
+  login commands;
+- Home fresh/checked/failed provider readiness copy and primary actions;
+- Settings pause failure error and sidebar pause success resync;
+- Settings auth export confirmation and status;
+- logs initial latest load (`tail=1`), catch-up pages, stalled-poll abort by
+  manual refresh and latest-window copy;
+- models direct-only count without aliases/duplicates and filter;
+- chat confirmation dialog returns focus to the message input;
+- legacy chat storage keys are cleared on reload without a session marker;
+- 401 session expiry redirects to /ui/login, clears chat storage and keeps the
+  gateway pill online;
+- console/page errors and external requests at every viewport.
 
-Viewports: 360, 600, 768 and 1440 px. It exits non-zero when a measured
-control or column moves horizontally, a reserved status line changes height,
-or the visible rate-limit status text no longer fits its slot.
+Viewports: 360x844, 600x900, 768x900, 960x640, 1180x780 and 1440x900 px.
+It exits non-zero when a measured
+control, panel or column shifts horizontally or a reserved status line changes
+height.
 
 Usage:
 
@@ -29,11 +42,13 @@ Playwright's Chromium is required once:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from ui_screenshots import (
@@ -74,68 +89,74 @@ RECT_JS = """
 }
 """
 
-THEME_RECTS = {
-    "topbar": ".topbar__inner",
+SHELL_RECTS = {
+    "topbar": ".topbar",
     "brand": ".brand",
-    "nav": "#main-nav",
+    "nav": ".nav",
     "side": ".topbar__side",
-    "toggle": "[data-theme-toggle]",
-    "mode": ".topbar__side .mode",
+    "mode": ".access-mode",
     "logout": "[data-logout-form]",
     "nav_toggle": "[data-nav-toggle]",
+    "sidebar": "[data-sidebar]",
+}
+
+SETTINGS_THEME_RECTS = {
+    "theme_panel": 'section[aria-labelledby="settings-theme-title"]',
+    "choices": "[data-theme-choices]",
+    "status": "[data-theme-status]",
+    "topbar": ".topbar",
+    "sidebar": "[data-sidebar]",
+    "nav": ".nav",
 }
 
 PAUSE_RECTS = {
-    "strip": ".status-strip",
-    "main": ".status-strip__main",
-    "switch": ".gateway-switch",
-    "toggle": ".gateway-switch .switch",
-    "status": "[data-gateway-pause-status]",
-    "profile": ".profile-control",
-    "facts": ".status-strip__facts",
+    "block": "[data-gateway-block]",
+    "pill": "[data-gateway-pill]",
+    "toggle": "[data-gateway-pause-toggle]",
+    "label": "[data-gateway-pause-label]",
+    "status": "[data-gateway-action-status]",
+    "dock": "[data-gateway-dock]",
 }
 
 RATE_RECTS = {
-    "control": ".profile-control",
-    "seg": ".profile-seg",
-    "pending": "[data-rate-limit-pending-badge]",
-    "label": ".profile-control__label",
-    "status": ".profile-control__status",
-    "switch": ".gateway-switch",
-    "facts": ".status-strip__facts",
-    "main": ".status-strip__main",
+    "panel": 'section[aria-labelledby="settings-limits-title"]',
+    "choices": "[data-limit-choices]",
+    "facts": "[data-limit-facts]",
+    "warning": "[data-limit-warning]",
+    "error": "[data-limit-error]",
 }
 
 PROVIDER_RECTS = {
-    "filterbar": ".filterbar",
-    "table": ".provider-table",
-    "action_col": ".provider-table thead th:last-child",
-    "chipbar": ".chipbar",
-    "chip_all": '[data-provider-filter="all"]',
-    "chip_healthy": '[data-provider-filter="healthy"]',
-    "chip_degraded": '[data-provider-filter="degraded"]',
-    "chip_disabled": '[data-provider-filter="disabled"]',
-    "deepseek_row": 'tr[data-provider-card]:has([data-provider-reset="deepseek"])',
-    "deepseek_cell": 'tr[data-provider-card]:has([data-provider-reset="deepseek"]) td:last-child',
-    "deepseek_actions": 'tr[data-provider-card]:has([data-provider-reset="deepseek"]) .row-actions',
-    "deepseek_button": '[data-provider-reset="deepseek"]',
-    "deepseek_status": '[data-provider-reset-status="deepseek"]',
+    "head": ".page-head",
+    "list": ".providers-list",
+    "row": '[data-provider-row="deepseek"]',
+    "pill": '[data-provider-row="deepseek"] .provider-row__pill',
+    "action": '[data-provider-row="deepseek"] .provider-row__action',
+    "details": '[data-provider-details="deepseek"]',
+    "reset": '[data-provider-reset="deepseek"]',
+    "reset_status": '[data-provider-row="deepseek"] [data-provider-reset-status]',
 }
 
 AUTH_RECTS = {
-    "head": ".page-head",
+    "section": 'section[aria-labelledby="settings-auth-title"]',
+    "button": "[data-auth-export-open]",
     "status": "[data-auth-export-status]",
-    "button": "[data-auth-export]",
-    "section": 'section[aria-labelledby="providers-auth-title"]',
-    "table": "table.auth-table",
+    "error": "[data-auth-export-error]",
 }
 
 LOG_RECTS = {
     "toolbar": ".logs-toolbar",
-    "count": "[data-log-count]",
-    "refresh": "[data-log-refresh]",
-    "clear": "[data-log-clear]",
-    "wrap": ".logs-wrap",
+    "status": "[data-logs-status]",
+    "refresh": "[data-logs-refresh]",
+    "copy": "[data-logs-copy]",
+    "list": "[data-logs-list]",
+}
+
+MODEL_RECTS = {
+    "head": ".page-head",
+    "section": ".models-section",
+    "filter": ".model-filter",
+    "list": ".sheet-list",
 }
 
 
@@ -186,39 +207,6 @@ def measure(page: Any, rects: dict[str, str]) -> dict[str, Any]:
     return page.evaluate(RECT_JS, rects)
 
 
-def status_text_metrics(page: Any) -> dict[str, Any]:
-    """Width, line count and clipping of the visible rate-limit status text.
-
-    Desktop shows a short label inside a 9em one-liner; below 721px the full
-    sentence replaces it and may wrap, so ``clipped`` compares the rendered box
-    with the slot instead of comparing raw text width with the slot width.
-    """
-    return page.evaluate(
-        """() => {
-          const short = document.querySelector('[data-rate-limit-status-text]');
-          const detail = document.querySelector('[data-rate-limit-status-detail]');
-          const slot = document.querySelector('[data-rate-limit-status]');
-          const visible = short && short.getClientRects().length ? short : detail;
-          if (!visible || !slot) {
-            return { width: -1, lines: 0, clipped: false };
-          }
-          const range = document.createRange();
-          range.selectNodeContents(visible);
-          const box = visible.getBoundingClientRect();
-          const bounds = slot.getBoundingClientRect();
-          return {
-            width: range.getBoundingClientRect().width,
-            lines: range.getClientRects().length,
-            clipped:
-              box.width > bounds.width + 1 ||
-              box.height > bounds.height + 1 ||
-              visible.scrollWidth > visible.clientWidth + 1 ||
-              visible.scrollHeight > visible.clientHeight + 1,
-          };
-        }"""
-    )
-
-
 def wait_pending(page: Any, bucket: list[Any], *, label: str) -> Any:
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -236,6 +224,57 @@ def fulfill_json(route: Any, payload: dict[str, Any]) -> None:
     )
 
 
+def expect_condition(
+    page: Any,
+    expression: str,
+    *,
+    label: str,
+    report: Report,
+    arg: Any = None,
+) -> bool:
+    try:
+        page.wait_for_function(expression, arg=arg, timeout=5000)
+    except Exception as exc:  # noqa: BLE001 - Playwright timeout/error text is the report
+        report.fail(f"{label}: {str(exc).splitlines()[0]}")
+        return False
+    print(f"  ok   {label}")
+    return True
+
+
+_EXPECTED_CONSOLE_ERRORS: list[str] = []
+
+
+def expect_console_error(fragment: str) -> None:
+    """Allow one console error produced by a deliberately failed test route."""
+    _EXPECTED_CONSOLE_ERRORS.append(fragment)
+
+
+def watch_runtime_errors(page: Any, context: Any, base: str) -> list[str]:
+    errors: list[str] = []
+
+    def on_console(message: Any) -> None:
+        if message.type == "error":
+            for expected in list(_EXPECTED_CONSOLE_ERRORS):
+                if expected in message.text:
+                    _EXPECTED_CONSOLE_ERRORS.remove(expected)
+                    return
+            errors.append(f"console error: {message.text}")
+
+    def on_pageerror(error: Any) -> None:
+        errors.append(f"page error: {error}")
+
+    def on_request(request: Any) -> None:
+        url = request.url
+        if url.startswith(base) or url.startswith(("data:", "blob:")):
+            return
+        errors.append(f"external request: {url}")
+
+    page.on("console", on_console)
+    page.on("pageerror", on_pageerror)
+    context.on("request", on_request)
+    return errors
+
+
 def wait_fonts(page: Any) -> None:
     page.evaluate(
         """async () => {
@@ -249,371 +288,384 @@ def wait_fonts(page: Any) -> None:
     )
 
 
-def check_theme(page: Any, base: str, report: Report) -> None:
+def check_shell_theme(page: Any, base: str, report: Report) -> None:
     page.goto(f"{base}/ui", wait_until="load")
-    page.wait_for_selector(".status-strip")
+    page.wait_for_selector(".home-status")
     wait_fonts(page)
+    assert page.evaluate("document.documentElement.dataset.theme") == "dark"
 
-    states: dict[str, dict[str, Any]] = {}
-    states["system"] = measure(page, THEME_RECTS)
-    for expected in ("dark", "light", "system"):
-        page.click("[data-theme-toggle]")
+    states: dict[str, dict[str, Any]] = {"dark": measure(page, SHELL_RECTS)}
+    page.goto(f"{base}/ui/settings", wait_until="load")
+    page.wait_for_selector(".settings-stack")
+    wait_fonts(page)
+    theme_states: dict[str, dict[str, Any]] = {"dark": measure(page, SETTINGS_THEME_RECTS)}
+    for theme in ("light", "dark"):
+        page.locator(f'input[data-theme-input][value="{theme}"]').check(force=True)
         page.wait_for_function(
-            "(value) => document.documentElement.dataset.theme === value", arg=expected
+            "(value) => document.documentElement.dataset.theme === value", arg=theme
         )
-        states[expected] = measure(page, THEME_RECTS)
-    report.stable("theme", states, tuple(THEME_RECTS))
+        theme_states[theme] = measure(page, SETTINGS_THEME_RECTS)
+        states[theme] = measure(page, SHELL_RECTS)
+
+    report.stable("shell layout across themes", states, tuple(SHELL_RECTS), axes=("x", "width"))
+    report.stable(
+        "settings theme controls",
+        theme_states,
+        ("theme_panel", "choices", "status", "topbar", "sidebar", "nav"),
+        axes=("x", "width"),
+    )
 
 
 def check_gateway_pause(page: Any, base: str, report: Report) -> None:
     page.goto(f"{base}/ui", wait_until="load")
-    page.wait_for_selector("[data-gateway-pause]")
+    page.wait_for_selector(".home-status")
+    toggle = page.locator("[data-gateway-pause-toggle]")
+    if not toggle.is_visible():
+        nav_toggle = page.locator("[data-nav-toggle]")
+        if nav_toggle.is_visible():
+            nav_toggle.click()
+    page.wait_for_selector("[data-gateway-pause-toggle]:not([disabled])")
     wait_fonts(page)
 
-    checkbox = page.locator("#gateway-pause")
-    target = not checkbox.is_checked()
     bucket: list[Any] = []
     page.route("**/ui/api/gateway-pause", lambda route: bucket.append(route))
-    states: dict[str, dict[str, Any]] = {"before": measure(page, PAUSE_RECTS)}
-    page.evaluate(
-        """(target) => {
-          const input = document.querySelector('#gateway-pause');
-          input.checked = target;
-          input.dispatchEvent(new Event('change', {bubbles: true}));
-        }""",
-        target,
+    expect_condition(
+        page,
+        "() => document.querySelector('[data-home-status-pill] .status-pill__label')?.textContent === 'Работает'",
+        label="home pill running before pause",
+        report=report,
     )
+    states: dict[str, dict[str, Any]] = {"before": measure(page, PAUSE_RECTS)}
+    page.click("[data-gateway-pause-toggle]")
     route = wait_pending(page, bucket, label="gateway pause")
     states["during"] = measure(page, PAUSE_RECTS)
-    fulfill_json(route, {"paused": target})
+    fulfill_json(route, {"paused": True})
     page.wait_for_function(
-        "(text) => document.querySelector('[data-gateway-pause-status]')?.textContent === text",
-        arg="Пауза включена." if target else "Пауза снята.",
+        "() => document.querySelector('[data-gateway-pause-label]')?.textContent === 'Продолжить'"
     )
-    states["after"] = measure(page, PAUSE_RECTS)
+    expect_condition(
+        page,
+        "() => document.querySelector('[data-home-status-pill]')?.dataset.state === 'warn'"
+        " && document.querySelector('[data-home-status-pill] .status-pill__label')?.textContent === 'На паузе'",
+        label="home pill updates to paused",
+        report=report,
+    )
+    expect_condition(
+        page,
+        "() => (document.querySelector('[data-dashboard-primary]')?.textContent || '').includes('Продолжить работу')",
+        label="home primary button updates to resume",
+        report=report,
+    )
+    states["paused"] = measure(page, PAUSE_RECTS)
 
-    # Error path: a long server message must stay inside the two reserved lines.
     bucket.clear()
-    page.evaluate(
-        """(target) => {
-          const input = document.querySelector('#gateway-pause');
-          input.checked = target;
-          input.dispatchEvent(new Event('change', {bubbles: true}));
-        }""",
-        not target,
-    )
-    route = wait_pending(page, bucket, label="gateway pause error")
-    route.fulfill(
-        status=500,
-        content_type="application/json",
-        body=json.dumps(
-            {
-                "error": {
-                    "message": (
-                        "Слишком много активных запросов: дождитесь завершения "
-                        "и повторите попытку позже."
-                    )
-                }
-            },
-            ensure_ascii=False,
-        ),
-    )
+    page.click("[data-gateway-pause-toggle]")
+    route = wait_pending(page, bucket, label="gateway resume")
+    fulfill_json(route, {"paused": False})
     page.wait_for_function(
-        "() => document.querySelector('[data-gateway-pause-status]')"
-        "?.textContent?.startsWith('Не удалось изменить паузу')"
+        "() => document.querySelector('[data-gateway-pause-label]')?.textContent === 'Пауза'"
     )
-    states["error"] = measure(page, PAUSE_RECTS)
+    expect_condition(
+        page,
+        "() => document.querySelector('[data-home-status-pill]')?.dataset.state === 'ok'"
+        " && document.querySelector('[data-home-status-pill] .status-pill__label')?.textContent === 'Работает'",
+        label="home pill updates back to running",
+        report=report,
+    )
+    expect_condition(
+        page,
+        "() => !(document.querySelector('[data-dashboard-primary]')?.textContent || '').includes('Продолжить работу')",
+        label="home primary button restores",
+        report=report,
+    )
+    states["resumed"] = measure(page, PAUSE_RECTS)
     page.unroute("**/ui/api/gateway-pause")
 
     report.stable(
         "gateway pause controls",
-        {
-            "before": states["before"],
-            "during": states["during"],
-            "after": states["after"],
-        },
-        ("strip", "main", "switch", "toggle", "status"),
+        states,
+        ("block", "pill", "toggle", "dock"),
         axes=("x", "width"),
     )
     report.stable(
         "gateway pause status line",
-        {"after": states["after"], "error": states["error"]},
+        states,
         ("status",),
         axes=("height",),
     )
-    report.stable(
-        "gateway pause error layout",
-        {"after": states["after"], "error": states["error"]},
-        ("switch", "facts", "main"),
-        axes=("y", "height"),
-    )
 
 
-def check_rate_limit(page: Any, base: str, report: Report, *, width: int) -> None:
-    page.goto(f"{base}/ui", wait_until="load")
-    page.wait_for_selector("[data-rate-limit]")
+def check_rate_limit(page: Any, base: str, report: Report) -> None:
+    page.goto(f"{base}/ui/settings", wait_until="load")
+    page.wait_for_selector(".settings-stack")
+    page.wait_for_selector("[data-settings-additional] summary")
+    if not page.eval_on_selector("[data-settings-additional]", "el => el.open"):
+        page.click("[data-settings-additional] summary")
+    page.wait_for_selector("[data-limit-input]:not([disabled])")
     wait_fonts(page)
 
-    current = page.eval_on_selector('input[name="rate-limit-profile"]:checked', "el => el.value")
+    current = page.eval_on_selector('input[name="limit-profile"]:checked', "el => el.value")
     target = "safe" if current != "safe" else "max"
     bucket: list[Any] = []
     page.route("**/ui/api/rate-limit", lambda route: bucket.append(route))
-    states: dict[str, dict[str, Any]] = {}
-    widths: dict[str, dict[str, Any]] = {}
-    meta: dict[str, dict[str, str | None]] = {}
-
-    def capture(name: str) -> None:
-        states[name] = measure(page, RATE_RECTS)
-        widths[name] = status_text_metrics(page)
-        meta[name] = page.eval_on_selector(
-            "[data-rate-limit-status]",
-            """(el) => ({
-              text: el.querySelector('[data-rate-limit-status-text]')?.textContent ?? '',
-              detail: el.querySelector('[data-rate-limit-status-detail]')?.textContent ?? '',
-              title: el.querySelector('[data-rate-limit-status-text]')?.getAttribute('title'),
-            })""",
-        )
-
-    capture("before")
-    page.locator(f'input[name="rate-limit-profile"][value="{target}"]').check(force=True)
+    states: dict[str, dict[str, Any]] = {"before": measure(page, RATE_RECTS)}
+    page.locator(f'input[name="limit-profile"][value="{target}"]').check(force=True)
     route = wait_pending(page, bucket, label="rate limit")
-    capture("during")
+    states["during"] = measure(page, RATE_RECTS)
     fulfill_json(
         route,
         {
             "profile": target,
-            "client_limits": {},
-            "status": "partial",
-            "restart_required": ["concurrency"],
-        },
-    )
-    page.wait_for_function(
-        "() => !document.querySelector('[data-rate-limit-pending-badge]')?.hidden"
-    )
-    capture("after")
-
-    # Restore the original profile so later viewports start from the same state.
-    bucket.clear()
-    page.locator(f'input[name="rate-limit-profile"][value="{current}"]').check(force=True)
-    route = wait_pending(page, bucket, label="rate limit restore")
-    fulfill_json(
-        route,
-        {
-            "profile": current,
-            "client_limits": {},
+            "profile_desired": target,
+            "client_limits": {
+                "rpm": 1000,
+                "daily_requests": 10000,
+                "global_rpm": 10000,
+                "client_max_concurrency": 2,
+                "global_max_concurrency": 10,
+            },
             "status": "ok",
             "restart_required": [],
         },
     )
     page.wait_for_function(
-        "(text) => document.querySelector('[data-rate-limit-status-text]')?.textContent === text",
-        arg=f"Готово: {current}",
+        "(value) => document.querySelector('input[name=\"limit-profile\"]:checked')?.value === value",
+        arg=target,
     )
-    capture("success")
+    page.wait_for_selector(f'input[name="limit-profile"][value="{current}"]:not([disabled])')
+    states["after"] = measure(page, RATE_RECTS)
 
-    # Error path: the shortest label must still carry the failure through the
-    # tooltip and the hidden live region, and the controls must not move.
     bucket.clear()
-    page.locator(f'input[name="rate-limit-profile"][value="{target}"]').check(force=True)
-    route = wait_pending(page, bucket, label="rate limit error")
-    route.fulfill(
-        status=500,
-        content_type="application/json",
-        body=json.dumps(
-            {"error": {"message": "Профиль недоступен, попробуйте позже."}},
-            ensure_ascii=False,
-        ),
+    page.locator(f'input[name="limit-profile"][value="{current}"]').check(force=True)
+    route = wait_pending(page, bucket, label="rate limit restore")
+    fulfill_json(
+        route,
+        {
+            "profile": current,
+            "profile_desired": current,
+            "client_limits": {
+                "rpm": 1000,
+                "daily_requests": 10000,
+                "global_rpm": 10000,
+                "client_max_concurrency": 2,
+                "global_max_concurrency": 10,
+            },
+            "status": "ok",
+            "restart_required": [],
+        },
     )
     page.wait_for_function(
-        "() => document.querySelector('[data-rate-limit-status-text]')?.textContent === 'Ошибка'"
+        "(value) => document.querySelector('input[name=\"limit-profile\"]:checked')?.value === value",
+        arg=current,
     )
-    capture("error")
+    page.wait_for_selector(f'input[name="limit-profile"][value="{target}"]:not([disabled])')
+    states["restored"] = measure(page, RATE_RECTS)
     page.unroute("**/ui/api/rate-limit")
 
-    report.stable("rate limit badge", states, ("seg", "pending", "label"))
     report.stable(
-        "rate limit surrounding layout",
+        "settings rate-limit controls",
         states,
-        ("control", "status", "switch", "facts", "main"),
-        axes=("y", "height"),
-    )
-    print(
-        "  info status strip main height: "
-        + ", ".join(f"{name}={state['main']['height']:.1f}" for name, state in states.items())
-    )
-
-    if width >= 768:
-        for name, state in states.items():
-            if abs(state["control"]["y"] - state["switch"]["y"]) > 1.5:
-                report.fail(
-                    f"desktop controls row: profile and switch differ in y during {name} "
-                    f"({state['control']['y']:.2f} vs {state['switch']['y']:.2f})"
-                )
-    if width >= 1440:
-        for name, state in states.items():
-            if state["main"]["height"] > 110:
-                report.fail(
-                    f"desktop status strip is too tall during {name}: "
-                    f"{state['main']['height']:.2f}px > 110px"
-                )
-
-    report.stable(
-        "rate limit controls",
-        states,
-        ("seg", "pending", "label", "switch"),
-        axes=("x", "y", "width"),
-    )
-    # Below 721px the control itself is as wide as its longest row (the status
-    # gets its own full-width line), so only its position must stay put.
-    report.stable("rate limit control position", states, ("control",), axes=("x", "y"))
-    for name, metrics in widths.items():
-        slot = states[name]["status"]
-        if metrics["width"] < 0:
-            report.fail(f"rate limit status: visible text is missing during {name}")
-        elif metrics["clipped"]:
-            report.fail(
-                f"rate limit status is clipped during {name}: "
-                f"text {metrics['width']:.1f}px over {metrics['lines']} line(s) "
-                f"in a {slot['width']:.1f}x{slot['height']:.1f} slot"
-            )
-    print(
-        "  info rate limit status label width: "
-        + ", ".join(f"{name}={value['width']:.1f}" for name, value in widths.items())
-        + f" (slot {states['before']['status']['width']:.1f}"
-        + f"x{states['before']['status']['height']:.1f})"
-    )
-
-    # The full sentence must stay reachable in every non-empty state.
-    for name, info in meta.items():
-        if name == "before":
-            if info["text"] or info["detail"] or info["title"]:
-                report.fail(f"rate limit idle status is not empty: {info!r}")
-        elif not info["detail"] or info["title"] != info["detail"]:
-            report.fail(f"rate limit status during {name} lost the full message: {info!r}")
-
-
-def check_providers(page: Any, base: str, report: Report, *, stacked: bool) -> None:
-    page.goto(f"{base}/ui/providers", wait_until="load")
-    page.wait_for_selector(".provider-table")
-    wait_fonts(page)
-
-    filter_states: dict[str, dict[str, Any]] = {}
-    for value in ("all", "healthy", "degraded", "disabled", "all"):
-        page.click(f'[data-provider-filter="{value}"]')
-        filter_states[value] = measure(page, PROVIDER_RECTS)
-    filter_keys = ("filterbar", "table") if stacked else ("filterbar", "table", "action_col")
-    report.stable(
-        "provider filter columns",
-        filter_states,
-        filter_keys,
+        ("panel", "choices", "facts", "warning", "error"),
         axes=("x", "width"),
     )
     report.stable(
-        "provider filter vertical layout",
-        filter_states,
-        ("filterbar", "table"),
-        axes=("y",),
-    )
-    report.stable(
-        "provider filter bar height",
-        filter_states,
-        ("filterbar",),
+        "settings rate-limit panel height",
+        states,
+        ("panel", "choices", "facts"),
         axes=("height",),
     )
-    heights = ", ".join(
-        f"{name}={state['table']['height']:.1f}" for name, state in filter_states.items()
-    )
-    print(f"  info provider table heights by filter: {heights}")
 
-    # Count-change state: the chip must keep its slot when a count grows from
-    # one digit to two (the real refresh path uses the same updateFilterCounts).
-    chip_states: dict[str, dict[str, Any]] = {"before": measure(page, PROVIDER_RECTS)}
-    page.evaluate(
-        """() => {
-          const count = document.querySelector('[data-provider-filter="all"] .chip__count');
-          count.dataset.previous = count.textContent || '';
-          count.textContent = '15';
-        }"""
+
+def check_providers(page: Any, base: str, report: Report) -> None:
+    page.goto(f"{base}/ui/providers", wait_until="load")
+    page.wait_for_selector(".provider-row")
+    wait_fonts(page)
+
+    unchecked = page.evaluate(
+        """() => Array.from(document.querySelectorAll('[data-provider-row]'))
+          .filter((row) => (row.textContent || '').includes('Не проверялось'))
+          .map((row) => row.getAttribute('data-provider-row'))"""
     )
-    chip_states["changed"] = measure(page, PROVIDER_RECTS)
-    page.evaluate(
-        """() => {
-          const count = document.querySelector('[data-provider-filter="all"] .chip__count');
-          count.textContent = count.dataset.previous || '';
-          delete count.dataset.previous;
-        }"""
+    if unchecked:
+        print(f"  ok   provider unchecked health shows «Не проверялось»: {', '.join(unchecked)}")
+    else:
+        report.fail("provider unchecked health: no row renders «Не проверялось»")
+
+    states: dict[str, dict[str, Any]] = {"before": measure(page, PROVIDER_RECTS)}
+    page.click('[data-provider-details="deepseek"] summary')
+    page.wait_for_function(
+        "() => document.querySelector('[data-provider-details=\"deepseek\"]')?.open === true"
     )
-    report.stable(
-        "provider chip counts",
-        chip_states,
-        ("chipbar", "chip_all", "chip_healthy", "chip_degraded", "chip_disabled"),
-        axes=("x", "width"),
-    )
+    states["details"] = measure(page, PROVIDER_RECTS)
 
     button = page.locator('[data-provider-reset="deepseek"]')
     if button.count() == 0:
         report.fail("provider reset: deepseek reset button is not rendered")
         return
     bucket: list[Any] = []
-    page.route("**/ui/api/providers/*/reset", lambda route: bucket.append(route))
-    states: dict[str, dict[str, Any]] = {"before": measure(page, PROVIDER_RECTS)}
+    page.route("**/ui/api/providers/deepseek/reset", lambda route: bucket.append(route))
     button.click()
     route = wait_pending(page, bucket, label="provider reset")
     states["during"] = measure(page, PROVIDER_RECTS)
-    # Let the real endpoint close the breaker, so "after" covers the actual
-    # button -> "—" transition instead of a mocked response.
-    route.continue_()
-    page.wait_for_function(
-        "() => document.querySelector('[data-provider-reset-status=\"deepseek\"]')"
-        "?.textContent?.startsWith('Сброшено')"
+    fulfill_json(
+        route,
+        {"ok": True, "provider": "deepseek", "reset": ["breaker", "rpm", "daily"]},
     )
     page.wait_for_function(
-        "() => document.querySelector('[data-provider-reset=\"deepseek\"]')?.hidden === true"
+        "() => document.querySelector('[data-provider-row=\"deepseek\"] [data-provider-reset-status]')"
+        "?.textContent?.startsWith('Счётчики сброшены')"
     )
     states["after"] = measure(page, PROVIDER_RECTS)
-    page.unroute("**/ui/api/providers/*/reset")
-    reset_keys = (
-        ("table", "deepseek_cell", "deepseek_actions")
-        if stacked
-        else ("table", "action_col", "deepseek_cell", "deepseek_actions")
+    page.unroute("**/ui/api/providers/deepseek/reset")
+
+    report.stable(
+        "provider reset action",
+        states,
+        ("reset",),
+        axes=("x", "width"),
     )
-    report.stable("provider reset action", states, reset_keys, axes=("x", "width"))
-    report.stable("provider reset row height", states, ("deepseek_actions",), axes=("height",))
+
+    # A row-level "Проверить связь" click must open the provider details and
+    # show the sanitized health result there.
+    qwen_details = page.locator('[data-provider-details="qwen"]')
+    if qwen_details.count() == 0:
+        report.fail("provider row check: qwen details are not rendered")
+        return
+    if qwen_details.evaluate("el => el.open"):
+        page.click('[data-provider-details="qwen"] summary')
+        page.wait_for_function(
+            "() => document.querySelector('[data-provider-details=\"qwen\"]')?.open === false"
+        )
+    check_bucket: list[Any] = []
+    page.route("**/ui/api/providers/qwen/check", lambda route: check_bucket.append(route))
+    page.click('[data-provider-row="qwen"] [data-provider-action="check"]')
+    check_route = wait_pending(page, check_bucket, label="provider row check")
+    fulfill_json(
+        check_route,
+        {
+            "ok": True,
+            "provider": "qwen",
+            "health": {"ok": True, "status_code": 200, "latency_ms": 12.5},
+        },
+    )
+    expect_condition(
+        page,
+        "() => document.querySelector('[data-provider-details=\"qwen\"]')?.open === true",
+        label="provider row check opens details",
+        report=report,
+    )
+    expect_condition(
+        page,
+        "() => (document.querySelector('[data-provider-row=\"qwen\"] [data-provider-check-status]')?.textContent || '').includes('Проверка выполнена')",
+        label="provider row check reports success",
+        report=report,
+    )
+    page.unroute("**/ui/api/providers/qwen/check")
+
+    # A checked failed network health payload is rendered as a failed check
+    # with latency and a "Нет ответа" last error, not as "Не проверялось".
+    failed_bucket: list[Any] = []
+    page.route("**/ui/api/providers/qwen/check", lambda route: failed_bucket.append(route))
+    page.click('[data-provider-row="qwen"] [data-provider-check="qwen"]')
+    failed_route = wait_pending(page, failed_bucket, label="provider failed network check")
+    fulfill_json(
+        failed_route,
+        {
+            "ok": True,
+            "provider": "qwen",
+            "health": {
+                "ok": False,
+                "status_code": None,
+                "latency_ms": 235,
+                "checked": True,
+            },
+        },
+    )
+    expect_condition(
+        page,
+        "() => { const text = document.querySelector('[data-provider-row=\"qwen\"] [data-provider-health]')?.textContent || ''; return text.includes('Не отвечает') && text.includes('235 мс'); }",
+        label="checked failed health shows «Не отвечает · 235 мс»",
+        report=report,
+    )
+    expect_condition(
+        page,
+        "() => document.querySelector('[data-provider-row=\"qwen\"] [data-provider-last-error]')?.textContent === 'Нет ответа'",
+        label="checked failed health shows «Нет ответа» last error",
+        report=report,
+    )
+    page.unroute("**/ui/api/providers/qwen/check")
+
+    # A failed recheck must re-enable the button and clear busy/spin state.
+    def fail_provider_load(route: Any) -> None:
+        if route.request.method == "GET":
+            expect_console_error("status of 500")
+            route.fulfill(
+                status=500,
+                content_type="application/json",
+                body=json.dumps({"error": {"message": "recheck failed"}}),
+            )
+        else:
+            route.continue_()
+
+    page.route("**/ui/api/providers", fail_provider_load)
+    page.click('[data-provider-row="deepseek"] [data-provider-recheck="deepseek"]')
+    expect_condition(
+        page,
+        "() => { const box = document.querySelector('[data-provider-row=\"deepseek\"] [data-provider-error]'); return Boolean(box && !box.hidden && (box.textContent || '').includes('Не удалось проверить статус')); }",
+        label="failed provider recheck shows row error",
+        report=report,
+    )
+    expect_condition(
+        page,
+        "() => { const b = document.querySelector('[data-provider-row=\"deepseek\"] [data-provider-recheck=\"deepseek\"]'); return Boolean(b && !b.disabled && !b.dataset.busy && !b.dataset.spin && !b.hasAttribute('aria-busy')); }",
+        label="failed provider recheck re-enables button without busy/spin",
+        report=report,
+    )
+    page.unroute("**/ui/api/providers")
 
 
 def check_auth_export(page: Any, base: str, report: Report) -> None:
-    page.goto(f"{base}/ui/auth", wait_until="load")
-    page.wait_for_selector(".auth-table")
+    page.goto(f"{base}/ui/settings", wait_until="load")
+    page.wait_for_selector(".settings-stack")
+    page.wait_for_selector("[data-auth-export-open]")
     wait_fonts(page)
 
     bucket: list[Any] = []
     page.route("**/ui/api/auth/export", lambda route: bucket.append(route))
-    page.once("dialog", lambda dialog: dialog.accept())
     states: dict[str, dict[str, Any]] = {"before": measure(page, AUTH_RECTS)}
-    page.click("[data-auth-export]")
+    page.click("[data-auth-export-open]")
+    page.wait_for_selector("[data-auth-export-dialog][open]")
+    states["dialog"] = measure(page, AUTH_RECTS)
+    page.click("[data-auth-export-confirm]")
     route = wait_pending(page, bucket, label="auth export")
     states["during"] = measure(page, AUTH_RECTS)
     fulfill_json(
         route,
         {
+            "ok": True,
             "exported": [
                 {"provider": provider, "name": "tokens.json"}
                 for provider in ("glm", "qwen", "deepseek", "arena", "yandex")
-            ]
+            ],
         },
     )
     page.wait_for_function(
         "() => document.querySelector('[data-auth-export-status]')"
-        "?.textContent?.startsWith('Экспортировано')"
+        "?.textContent?.startsWith('Файлы входа экспортированы')"
     )
     states["after"] = measure(page, AUTH_RECTS)
     page.unroute("**/ui/api/auth/export")
-    report.stable("auth export status", states, ("status", "button", "section", "table"))
+    report.stable(
+        "auth export status",
+        states,
+        ("section", "button", "status", "error"),
+        axes=("x", "width"),
+    )
 
 
 def check_logs(page: Any, base: str, report: Report) -> None:
     page.goto(f"{base}/ui/logs", wait_until="load")
-    page.wait_for_selector(".logs-wrap")
+    page.wait_for_selector(".log-row")
     wait_fonts(page)
 
     armed = {"value": False}
@@ -628,7 +680,7 @@ def check_logs(page: Any, base: str, report: Report) -> None:
     page.route("**/ui/api/logs*", handler)
     states: dict[str, dict[str, Any]] = {"before": measure(page, LOG_RECTS)}
     armed["value"] = True
-    page.click("[data-log-clear]")
+    page.click("[data-logs-refresh]")
     route = wait_pending(page, bucket, label="logs refresh")
     states["during"] = measure(page, LOG_RECTS)
     entries = [
@@ -654,50 +706,786 @@ def check_logs(page: Any, base: str, report: Report) -> None:
             "message": "third new entry",
         },
     ]
-    fulfill_json(route, {"entries": entries, "next_after": 103})
-    page.wait_for_function(
-        "() => document.querySelector('[data-log-count]')?.textContent?.startsWith('3')"
-    )
+    fulfill_json(route, {"entries": entries, "next_after": 103, "buffer_size": 3})
+    page.wait_for_function("() => document.querySelectorAll('.log-row').length >= 3")
     states["after"] = measure(page, LOG_RECTS)
     page.unroute("**/ui/api/logs*")
-    report.stable("logs toolbar", states, ("toolbar", "count", "refresh", "clear"))
+    report.stable(
+        "logs toolbar",
+        states,
+        ("toolbar", "status", "refresh", "copy", "list"),
+        axes=("x", "width"),
+    )
+    report.stable(
+        "logs toolbar height",
+        states,
+        ("toolbar", "status", "refresh", "copy"),
+        axes=("height",),
+    )
+
+
+def check_logs_tail_and_catchup(page: Any, base: str, report: Report) -> None:
+    all_entries = [
+        {
+            "seq": seq,
+            "ts": "2026-01-01T00:00:00",
+            "level": "warning" if seq % 10 == 0 else "info",
+            "logger": "freeproxy.gateway",
+            "message": f"entry {seq}",
+            "provider": "glm",
+        }
+        for seq in range(1, 251)
+    ]
+    polls: list[tuple[int, int]] = []
+
+    def logs_route(route: Any) -> None:
+        query = parse_qs(urlsplit(route.request.url).query)
+        tail = query.get("tail", ["0"])[0]
+        after = int(query.get("after", ["0"])[0] or 0)
+        limit = int(query.get("limit", ["100"])[0] or 100)
+        if tail in {"1", "true", "True"}:
+            window = all_entries[-limit:]
+            fulfill_json(
+                route,
+                {
+                    "entries": window,
+                    "next_after": all_entries[-1]["seq"],
+                    "buffer_size": len(all_entries),
+                },
+            )
+            return
+        polls.append((after, limit))
+        pending = [entry for entry in all_entries if entry["seq"] > after][:limit]
+        next_after = pending[-1]["seq"] if pending else after
+        fulfill_json(
+            route,
+            {"entries": pending, "next_after": next_after, "buffer_size": len(all_entries)},
+        )
+
+    page.route("**/ui/api/logs*", logs_route)
+    try:
+        page.goto(f"{base}/ui/logs", wait_until="load")
+        page.wait_for_function("() => document.querySelectorAll('.log-row').length === 200")
+        wait_fonts(page)
+        first_message = page.evaluate(
+            "() => document.querySelector('.log-row .log-row__message')?.textContent || ''"
+        )
+        last_message = page.evaluate(
+            "() => { const rows = document.querySelectorAll('.log-row'); return rows[rows.length - 1]?.querySelector('.log-row__message')?.textContent || ''; }"
+        )
+        if "entry 51" in first_message and "entry 250" in last_message:
+            print("  ok   logs initial request renders latest tail window (51..250)")
+        else:
+            report.fail(f"logs initial tail window mismatch: {first_message!r} .. {last_message!r}")
+
+        page.locator("[data-logs-auto]").uncheck(force=True)
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-logs-status]')?.textContent === 'Автообновление выключено'",
+            label="logs auto refresh switched off",
+            report=report,
+        )
+        page.wait_for_timeout(100)
+        all_entries.extend(
+            {
+                "seq": seq,
+                "ts": "2026-01-01T00:00:00",
+                "level": "warning" if seq % 10 == 0 else "info",
+                "logger": "freeproxy.gateway",
+                "message": f"entry {seq}",
+                "provider": "glm",
+            }
+            for seq in range(251, 701)
+        )
+        polls.clear()
+        page.click("[data-logs-refresh]")
+        expect_condition(
+            page,
+            "() => document.querySelectorAll('.log-row').length === 500",
+            label="logs manual refresh catches up all pages and trims to 500",
+            report=report,
+        )
+        expect_condition(
+            page,
+            "() => { const rows = document.querySelectorAll('.log-row'); return rows.length === 500 && (rows[0]?.textContent || '').includes('entry 201') && (rows[rows.length - 1]?.textContent || '').includes('entry 700'); }",
+            label="logs latest 500 entries are 201..700",
+            report=report,
+        )
+        if polls == [(250, 200), (450, 200), (650, 200)]:
+            print("  ok   logs catch-up polled after=250,450,650")
+        else:
+            report.fail(f"logs catch-up requests mismatch: {polls}")
+
+        page.evaluate(
+            """() => {
+              window.__copiedLogs = "";
+              Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: { writeText: async (text) => { window.__copiedLogs = String(text); } },
+              });
+            }"""
+        )
+        page.click("[data-logs-copy]")
+        page.wait_for_function("() => (window.__copiedLogs || '').length > 0")
+        copied = page.evaluate("() => window.__copiedLogs")
+        lines = copied.splitlines()
+        if (
+            len(lines) == 500
+            and "entry 201" in lines[0]
+            and "entry 700" in lines[-1]
+            and "entry 200" not in copied
+        ):
+            print("  ok   logs copy uses the latest 500-entry window")
+        else:
+            report.fail(
+                f"logs copy window mismatch: lines={len(lines)} first={lines[:1]!r} last={lines[-1:]!r}"
+            )
+    finally:
+        page.unroute("**/ui/api/logs*")
+
+
+def check_logs_stalled_poll_abort(page: Any, base: str, report: Report) -> None:
+    all_entries = [
+        {
+            "seq": seq,
+            "ts": "2026-01-01T00:00:00",
+            "level": "info",
+            "logger": "freeproxy.gateway",
+            "message": f"entry {seq}",
+            "provider": "glm",
+        }
+        for seq in range(1, 7)
+    ]
+    stalled_routes: list[Any] = []
+    stalled = {"value": False}
+    requests: list[tuple[int, int]] = []
+
+    def logs_route(route: Any) -> None:
+        query = parse_qs(urlsplit(route.request.url).query)
+        tail = query.get("tail", ["0"])[0]
+        after = int(query.get("after", ["0"])[0] or 0)
+        limit = int(query.get("limit", ["100"])[0] or 100)
+        if tail in {"1", "true", "True"}:
+            initial = all_entries[:3]
+            fulfill_json(
+                route,
+                {"entries": initial, "next_after": initial[-1]["seq"], "buffer_size": 3},
+            )
+            return
+        requests.append((after, limit))
+        if after == 3 and not stalled["value"]:
+            stalled["value"] = True
+            stalled_routes.append(route)
+            return
+        pending = [entry for entry in all_entries if entry["seq"] > after][:limit]
+        next_after = pending[-1]["seq"] if pending else after
+        fulfill_json(
+            route,
+            {"entries": pending, "next_after": next_after, "buffer_size": len(all_entries)},
+        )
+
+    page.route("**/ui/api/logs*", logs_route)
+    try:
+        page.goto(f"{base}/ui/logs", wait_until="load")
+        page.wait_for_function("() => document.querySelectorAll('.log-row').length === 3")
+        page.locator("[data-logs-auto]").uncheck(force=True)
+        page.locator("[data-logs-auto]").check(force=True)
+        deadline = time.monotonic() + 5.0
+        while not stalled_routes and time.monotonic() < deadline:
+            page.wait_for_timeout(20)
+        if not stalled_routes:
+            report.fail("stalled logs poll: initial poll request was not observed")
+            return
+
+        page.click("[data-logs-refresh]")
+        expect_condition(
+            page,
+            "() => { const rows = document.querySelectorAll('.log-row'); return rows.length === 6 && (rows[rows.length - 1]?.textContent || '').includes('entry 6'); }",
+            label="stalled logs poll aborted by manual refresh and caught up latest entries",
+            report=report,
+        )
+        expect_condition(
+            page,
+            "() => { const error = document.querySelector('[data-logs-error]'); return Boolean(error && error.hidden); }",
+            label="stalled logs poll manual refresh does not show timeout error",
+            report=report,
+        )
+        if len(requests) >= 2 and requests[0] == (3, 200) and requests[1] == (3, 200):
+            print("  ok   stalled logs poll restarted from committed after=3 cursor")
+        else:
+            report.fail(f"stalled logs poll request sequence mismatch: {requests}")
+    finally:
+        for stalled_route in stalled_routes:
+            with contextlib.suppress(Exception):
+                stalled_route.abort()
+        with contextlib.suppress(Exception):
+            page.locator("[data-logs-auto]").uncheck(force=True)
+        page.unroute("**/ui/api/logs*")
+
+
+def check_dashboard_checked_states(page: Any, base: str, report: Report) -> None:
+    state = {
+        "checked": 0,
+        "healthy": 0,
+        "auth_required": 2,
+        "configured": 2,
+    }
+
+    def overview_route(route: Any) -> None:
+        enabled = 2
+        checked = state["checked"]
+        healthy = state["healthy"]
+        fulfill_json(
+            route,
+            {
+                "service": "FreeProxyAPI",
+                "version": "0.1.0",
+                "environment": "local",
+                "uptime_seconds": 12.0,
+                "default_alias": "auto",
+                "gateway_paused": False,
+                "browser": {"available": True, "channel": "chrome"},
+                "providers": {
+                    "total": 3,
+                    "enabled": enabled,
+                    "healthy": healthy,
+                    "checked": checked,
+                    "unchecked": enabled - checked,
+                    "auth_required": state["auth_required"],
+                    "breaker_open": 0,
+                },
+                "auth": {"configured": state["configured"], "giga": "MISSING"},
+                "chat_sessions": {},
+                "metrics": {},
+            },
+        )
+
+    page.route("**/ui/api/overview", overview_route)
+    try:
+        cases = (
+            (0, 0, 2, 2, "Проверка не выполнялась", "Открыть чат"),
+            (2, 2, 2, 2, "Готовы 2 из 2", "Открыть чат"),
+            (2, 0, 2, 2, "Готовы 0 из 2", "Открыть сервисы"),
+            # Only no-auth providers enabled: auth is satisfied without store login.
+            (2, 2, 0, 0, "Готовы 2 из 2", "Открыть чат"),
+            (0, 0, 1, 0, "Вход не выполнен", "Открыть сервисы"),
+        )
+        for checked, healthy, auth_required, configured, expected_status, expected_primary in cases:
+            state["checked"] = checked
+            state["healthy"] = healthy
+            state["auth_required"] = auth_required
+            state["configured"] = configured
+            page.goto(f"{base}/ui", wait_until="load")
+            page.wait_for_selector(".home-row")
+            expect_condition(
+                page,
+                """(expected) => {
+                  const row = Array.from(document.querySelectorAll('.home-row'))
+                    .find((item) => (item.querySelector('.home-row__title')?.textContent || '') === 'Сервисы');
+                  return (row?.querySelector('.home-row__status')?.textContent || '').trim() === expected;
+                }""",
+                label=(
+                    f"home services status checked={checked} healthy={healthy} "
+                    f"auth_required={auth_required} configured={configured}: {expected_status}"
+                ),
+                report=report,
+                arg=expected_status,
+            )
+            expect_condition(
+                page,
+                "(expected) => (document.querySelector('[data-dashboard-primary]')?.textContent || '').includes(expected)",
+                label=(
+                    f"home primary checked={checked} healthy={healthy} "
+                    f"auth_required={auth_required} configured={configured}: {expected_primary}"
+                ),
+                report=report,
+                arg=expected_primary,
+            )
+    finally:
+        page.unroute("**/ui/api/overview")
+
+
+def check_models(page: Any, base: str, report: Report) -> None:
+    page.goto(f"{base}/ui/models", wait_until="load")
+    page.wait_for_selector(".alias-row")
+    wait_fonts(page)
+
+    def model_state() -> dict[str, Any]:
+        return page.evaluate(
+            """() => {
+              const rows = Array.from(document.querySelectorAll('.model-row'));
+              const ids = rows.map((row) =>
+                (row.querySelector('.model-id code')?.textContent || '').trim()
+              );
+              const aliasNames = Array.from(
+                document.querySelectorAll('.alias-row .alias-row__name code')
+              ).map((node) => (node.textContent || '').trim());
+              const count = (document.querySelector('.model-filter__count')?.textContent || '').trim();
+              const match = /Показано (\\d+) из (\\d+)/.exec(count);
+              return {
+                ids,
+                aliasNames,
+                shown: match ? Number(match[1]) : null,
+                total: match ? Number(match[2]) : null,
+                count,
+              };
+            }"""
+        )
+
+    initial = model_state()
+    if initial["shown"] is None or initial["total"] is None:
+        report.fail(f"models count: unexpected text {initial['count']!r}")
+    elif initial["shown"] != len(initial["ids"]) or initial["total"] != len(initial["ids"]):
+        report.fail(
+            f"models count mismatch: {initial['count']!r} vs {len(initial['ids'])} rendered rows"
+        )
+    elif len(set(initial["ids"])) != len(initial["ids"]):
+        report.fail(f"models list contains duplicate ids: {initial['ids']}")
+    elif set(initial["ids"]) & set(initial["aliasNames"]):
+        report.fail(
+            "models list renders aliases as models: "
+            f"{sorted(set(initial['ids']) & set(initial['aliasNames']))}"
+        )
+    else:
+        print(f"  ok   models direct-only count: {initial['count']}")
+
+    states: dict[str, dict[str, Any]] = {"before": measure(page, MODEL_RECTS)}
+    page.fill("[data-models-filter]", "deepseek")
+    page.wait_for_function(
+        "() => (document.querySelector('.model-filter__count')?.textContent || '').startsWith('Показано')"
+    )
+    filtered = model_state()
+    if filtered["shown"] != len(filtered["ids"]) or filtered["total"] != initial["total"]:
+        report.fail(
+            f"models filtered count mismatch: {filtered['count']!r} vs {len(filtered['ids'])} rows"
+        )
+    else:
+        print(f"  ok   models filtered count: {filtered['count']}")
+    states["filtered"] = measure(page, MODEL_RECTS)
+    page.fill("[data-models-filter]", "")
+    states["cleared"] = measure(page, MODEL_RECTS)
+    report.stable(
+        "models filter layout",
+        states,
+        ("head", "section", "filter", "list"),
+        axes=("x", "width"),
+    )
+
+
+def check_provider_commands(page: Any, base: str, report: Report) -> None:
+    providers_payload = {
+        "providers": [
+            {
+                "id": "giga",
+                "name": "GigaChat",
+                "enabled": True,
+                "auth_kind": "giga",
+                "health": {
+                    "ok": False,
+                    "status_code": None,
+                    "latency_ms": 0,
+                    "checked": False,
+                },
+                "breaker": {},
+                "models_count": 1,
+                "chat_reuse": False,
+                "verification": {"enabled": True, "pending": False},
+            },
+            {
+                "id": "qwen",
+                "name": "Qwen",
+                "enabled": True,
+                "auth_kind": "store",
+                "health": {
+                    "ok": False,
+                    "status_code": None,
+                    "latency_ms": 0,
+                    "checked": False,
+                },
+                "breaker": {},
+                "models_count": 1,
+                "chat_reuse": False,
+                "verification": {"enabled": True, "pending": True},
+            },
+            {
+                "id": "pollinations",
+                "name": "Pollinations",
+                "enabled": True,
+                "auth_kind": "none",
+                "health": {
+                    "ok": False,
+                    "status_code": None,
+                    "latency_ms": 0,
+                    "checked": False,
+                },
+                "breaker": {},
+                "models_count": 1,
+                "chat_reuse": False,
+                "verification": {"enabled": True, "pending": True},
+            },
+            {
+                "id": "custom-ok",
+                "name": "Custom OK",
+                "enabled": True,
+                "auth_kind": "none",
+                "health": {
+                    "ok": True,
+                    "status_code": 200,
+                    "latency_ms": 12,
+                    "checked": True,
+                },
+                "breaker": {},
+                "models_count": 1,
+                "chat_reuse": False,
+                "verification": {"enabled": True, "pending": False},
+            },
+            {
+                "id": "custom-fail",
+                "name": "Custom Fail",
+                "enabled": True,
+                "auth_kind": "none",
+                "health": {
+                    "ok": False,
+                    "status_code": None,
+                    "latency_ms": 235,
+                    "checked": True,
+                },
+                "breaker": {},
+                "models_count": 1,
+                "chat_reuse": False,
+                "verification": {"enabled": True, "pending": False},
+            },
+        ],
+        "egress": {},
+    }
+    auth_payload = {
+        "store": "tokens.json",
+        "providers": [],
+        "repos": {},
+        "giga": {"credentials": "MISSING"},
+        "error": None,
+    }
+    page.route("**/ui/api/providers", lambda route: fulfill_json(route, providers_payload))
+    page.route("**/ui/api/auth", lambda route: fulfill_json(route, auth_payload))
+    try:
+        page.goto(f"{base}/ui/providers", wait_until="load")
+        for provider_id in ("giga", "qwen", "pollinations", "custom-ok", "custom-fail"):
+            page.wait_for_selector(f'[data-provider-row="{provider_id}"]')
+        wait_fonts(page)
+        info = page.evaluate(
+            """() => {
+              const text = (id) => document.querySelector(`[data-provider-row="${id}"]`)?.textContent || "";
+              const action = (id) => (document.querySelector(`[data-provider-row="${id}"] [data-provider-action]`)?.textContent || "").trim();
+              const status = (id) => (document.querySelector(`[data-provider-row="${id}"] .status-pill__label`)?.textContent || "").trim();
+              const healthText = (id) => (document.querySelector(`[data-provider-row="${id}"] [data-provider-health]`)?.textContent || "").trim();
+              const lastError = (id) => (document.querySelector(`[data-provider-row="${id}"] [data-provider-last-error]`)?.textContent || "").trim();
+              return {
+                gigaText: text("giga"),
+                gigaAction: action("giga"),
+                qwenText: text("qwen"),
+                qwenAction: action("qwen"),
+                pollinationsText: text("pollinations"),
+                pollinationsAction: action("pollinations"),
+                pollinationsStatus: status("pollinations"),
+                customOkText: text("custom-ok"),
+                customOkAction: action("custom-ok"),
+                customOkStatus: status("custom-ok"),
+                customFailText: text("custom-fail"),
+                customFailAction: action("custom-fail"),
+                customFailStatus: status("custom-fail"),
+                customFailHealth: healthText("custom-fail"),
+                customFailLastError: lastError("custom-fail"),
+              };
+            }"""
+        )
+    finally:
+        page.unroute("**/ui/api/providers")
+        page.unroute("**/ui/api/auth")
+
+    giga_ok = (
+        "GIGA_* в .env" in info["gigaText"]
+        and "GIGA_AUTH_KEY" in info["gigaText"]
+        and "GIGA_CLIENT_SECRET" in info["gigaText"]
+        and "Вход через freeproxy-auth для GigaChat не используется." in info["gigaText"]
+        and "freeproxy-auth login giga" not in info["gigaText"]
+        and info["gigaAction"] == "Как настроить"
+    )
+    if giga_ok:
+        print("  ok   GigaChat provider shows GIGA_* hint without login command")
+    else:
+        report.fail(f"GigaChat provider command DOM mismatch: {info['gigaText']!r}")
+
+    qwen_ok = (
+        "uv run freeproxy-verify --provider qwen" in info["qwenText"]
+        and "freeproxy-auth login qwen" not in info["qwenText"]
+        and info["qwenAction"] == "Команда проверки"
+    )
+    if qwen_ok:
+        print("  ok   pending provider shows verification command")
+    else:
+        report.fail(f"pending provider command DOM mismatch: {info['qwenText']!r}")
+
+    pollinations_ok = (
+        info["pollinationsStatus"] == "Не проверялось"
+        and info["pollinationsAction"] == "Проверить связь"
+        and "Нужен вход" not in info["pollinationsText"]
+        and "freeproxy-auth login pollinations" not in info["pollinationsText"]
+        and "freeproxy-verify --provider pollinations" not in info["pollinationsText"]
+    )
+    if pollinations_ok:
+        print("  ok   auth_kind=none pending provider stays health-only without verify/login")
+    else:
+        report.fail(f"auth_kind=none pending DOM mismatch: {info['pollinationsText']!r}")
+
+    custom_ok = (
+        info["customOkStatus"] == "Готов"
+        and info["customOkAction"] == "Проверить связь"
+        and "Нужен вход" not in info["customOkText"]
+        and "freeproxy-auth login custom-ok" not in info["customOkText"]
+    )
+    if custom_ok:
+        print("  ok   auth_kind=none ready provider shows health-only state")
+    else:
+        report.fail(f"auth_kind=none ready DOM mismatch: {info['customOkText']!r}")
+
+    custom_fail_ok = (
+        info["customFailStatus"] == "Не отвечает"
+        and info["customFailAction"] == "Проверить связь"
+        and "Не отвечает" in info["customFailHealth"]
+        and "235 мс" in info["customFailHealth"]
+        and info["customFailLastError"] == "Нет ответа"
+        and "Нужен вход" not in info["customFailText"]
+        and "freeproxy-auth login custom-fail" not in info["customFailText"]
+    )
+    if custom_fail_ok:
+        print("  ok   auth_kind=none failed provider shows health-only failure")
+    else:
+        report.fail(
+            "auth_kind=none failed DOM mismatch: "
+            f"{info['customFailStatus']!r} / {info['customFailHealth']!r} / "
+            f"{info['customFailLastError']!r} / {info['customFailText']!r}"
+        )
+
+
+def check_settings_pause_sync(page: Any, base: str, report: Report) -> None:
+    page.goto(f"{base}/ui/settings", wait_until="load")
+    page.wait_for_selector(".settings-stack")
+    page.wait_for_selector("[data-settings-additional] summary")
+    if not page.eval_on_selector("[data-settings-additional]", "el => el.open"):
+        page.click("[data-settings-additional] summary")
+    page.wait_for_selector("[data-settings-pause-input]:not([disabled])")
+    wait_fonts(page)
+
+    bucket: list[Any] = []
+    page.route("**/ui/api/gateway-pause", lambda route: bucket.append(route))
+    try:
+        page.locator("[data-settings-pause-input]").check(force=True)
+        route = wait_pending(page, bucket, label="settings pause failure")
+        expect_console_error("status of 500")
+        route.fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({"error": {"message": "pause failed"}}),
+        )
+        expect_condition(
+            page,
+            "() => { const e = document.querySelector('[data-settings-pause-error]'); return Boolean(e && !e.hidden); }",
+            label="settings pause failure shows inline error",
+            report=report,
+        )
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-settings-pause-input]')?.checked === false",
+            label="settings pause failure restores checkbox",
+            report=report,
+        )
+
+        bucket.clear()
+        page.wait_for_function(
+            "() => { const b = document.querySelector('[data-gateway-pause-toggle]'); return Boolean(b && !b.disabled); }"
+        )
+        page.evaluate("() => document.querySelector('[data-gateway-pause-toggle]').click()")
+        route = wait_pending(page, bucket, label="sidebar pause success")
+        fulfill_json(route, {"paused": True})
+        expect_condition(
+            page,
+            "() => { const e = document.querySelector('[data-settings-pause-error]'); const i = document.querySelector('[data-settings-pause-input]'); const s = document.querySelector('[data-settings-pause-state]'); return Boolean(e && e.hidden && i && i.checked === true && (s?.textContent || '').includes('приостановлен')); }",
+            label="sidebar pause success hides stale error and syncs settings",
+            report=report,
+        )
+
+        bucket.clear()
+        page.wait_for_function(
+            "() => { const b = document.querySelector('[data-gateway-pause-toggle]'); return Boolean(b && !b.disabled); }"
+        )
+        page.evaluate("() => document.querySelector('[data-gateway-pause-toggle]').click()")
+        route = wait_pending(page, bucket, label="sidebar resume success")
+        fulfill_json(route, {"paused": False})
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-settings-pause-input]')?.checked === false",
+            label="sidebar resume syncs settings checkbox back",
+            report=report,
+        )
+    finally:
+        page.unroute("**/ui/api/gateway-pause")
+
+
+def check_chat_confirm_focus(page: Any, base: str, report: Report) -> None:
+    page.goto(f"{base}/ui/playground", wait_until="load")
+    page.wait_for_selector("#chat-model:not([disabled])")
+    page.wait_for_selector("[data-chat-new]:not([disabled])")
+    wait_fonts(page)
+    page.fill("#chat-message", "проверка фокуса")
+    page.click("[data-chat-new]")
+    page.wait_for_selector("[data-chat-dialog][open]")
+    page.click("[data-chat-dialog-confirm]")
+    expect_condition(
+        page,
+        "() => !document.querySelector('[data-chat-dialog]')?.open"
+        " && document.activeElement?.id === 'chat-message'",
+        label="chat confirm returns focus to message input",
+        report=report,
+    )
+
+
+def check_legacy_chat_keys(page: Any, report: Report) -> None:
+    page.evaluate(
+        """() => {
+          sessionStorage.clear();
+          sessionStorage.setItem("freeproxy.playground.history", "legacy-history");
+          sessionStorage.setItem("freeproxy.playground.draft", "legacy-draft");
+          sessionStorage.setItem("freeproxy.playground.conversation", "ui-legacy");
+        }"""
+    )
+    page.reload(wait_until="load")
+    page.wait_for_selector(".home-status")
+    state = page.evaluate(
+        """() => ({
+          history: sessionStorage.getItem("freeproxy.playground.history"),
+          draft: sessionStorage.getItem("freeproxy.playground.draft"),
+          conversation: sessionStorage.getItem("freeproxy.playground.conversation"),
+          marker: sessionStorage.getItem("freeproxy.playground.session"),
+        })"""
+    )
+    if state["history"] or state["draft"] or state["conversation"] or not state["marker"]:
+        report.fail(f"legacy chat keys were not cleared on reload: {state}")
+    else:
+        print("  ok   legacy chat keys cleared on reload without marker")
+
+
+def check_session_expiry(
+    browser: Any, base: str, width: int, height: int, scheme: str, report: Report
+) -> None:
+    context = browser.new_context(
+        viewport={"width": width, "height": height},
+        color_scheme=scheme,
+        reduced_motion="reduce",
+    )
+    page = context.new_page()
+    try:
+        _login(page, base)
+        page.evaluate(
+            """() => {
+              sessionStorage.setItem("freeproxy.playground.history", "legacy");
+              sessionStorage.setItem("freeproxy.playground.session", "marker");
+              localStorage.removeItem("__layout_gateway_labels");
+              const record = () => {
+                const label = document.querySelector("[data-gateway-pill-label]");
+                const text = label ? label.textContent : "";
+                if (!text) return;
+                const list = JSON.parse(localStorage.getItem("__layout_gateway_labels") || "[]");
+                if (list[list.length - 1] !== text) {
+                  list.push(text);
+                  localStorage.setItem("__layout_gateway_labels", JSON.stringify(list));
+                }
+              };
+              record();
+              const label = document.querySelector("[data-gateway-pill-label]");
+              if (label) {
+                const observer = new MutationObserver(record);
+                observer.observe(label, { childList: true, characterData: true, subtree: true });
+              }
+            }"""
+        )
+        context.clear_cookies()
+        page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+        page.wait_for_url(f"{base}/ui/login")
+        state = page.evaluate(
+            """() => ({
+              keys: Object.keys(sessionStorage).filter((key) => key.startsWith("freeproxy.playground.")),
+              labels: JSON.parse(localStorage.getItem("__layout_gateway_labels") || "[]"),
+            })"""
+        )
+        if state["keys"]:
+            report.fail(f"session expiry did not clear chat storage: {state['keys']}")
+        elif "Нет связи" in state["labels"]:
+            report.fail(f"session expiry marked gateway offline: {state['labels']}")
+        else:
+            print("  ok   session expiry redirects to /ui/login, clears storage, keeps pill online")
+    finally:
+        context.close()
 
 
 def run_viewport(
-    browser: Any, app: Any, base: str, width: int, scheme: str, report: Report
+    browser: Any, app: Any, base: str, width: int, height: int, scheme: str, report: Report
 ) -> None:
-    mobile = width < 561
+    mobile = width < 900
     context = browser.new_context(
-        viewport={"width": width, "height": 900 if width >= 561 else 844},
+        viewport={"width": width, "height": height},
         color_scheme=scheme,
         reduced_motion="reduce",
         is_mobile=mobile,
         has_touch=mobile,
     )
     page = context.new_page()
+    errors = watch_runtime_errors(page, context, base)
+    _EXPECTED_CONSOLE_ERRORS.clear()
     try:
         _login(page, base)
         wait_fonts(page)
-        print(f"[{width}px/{scheme}]")
-        check_theme(page, base, report)
+        print(f"[{width}x{height}/{scheme}]")
+        check_legacy_chat_keys(page, report)
+        check_shell_theme(page, base, report)
         check_gateway_pause(page, base, report)
-        check_rate_limit(page, base, report, width=width)
-        # Keep the reset-breaker column test deterministic: the synthetic
-        # breaker may have cooled down while the earlier viewports ran.
+        check_dashboard_checked_states(page, base, report)
+        check_settings_pause_sync(page, base, report)
+        check_rate_limit(page, base, report)
         runtime = app.state.runtimes.get("deepseek")
         if runtime is not None:
             for _ in range(3):
                 runtime.record_failure(status_code=503)
-        check_providers(page, base, report, stacked=width < 1024)
+        check_providers(page, base, report)
+        check_provider_commands(page, base, report)
         check_auth_export(page, base, report)
         check_logs(page, base, report)
+        check_logs_tail_and_catchup(page, base, report)
+        check_logs_stalled_poll_abort(page, base, report)
+        check_models(page, base, report)
+        check_chat_confirm_focus(page, base, report)
     finally:
         context.close()
+    if errors:
+        report.fail(f"runtime errors at {width}x{height}/{scheme}: " + "; ".join(errors[:5]))
+    else:
+        print(f"  ok   no console/page errors or external requests at {width}x{height}/{scheme}")
+    _EXPECTED_CONSOLE_ERRORS.clear()
+    check_session_expiry(browser, base, width, height, scheme, report)
+
+
+def _parse_viewport(value: str) -> tuple[int, int]:
+    """Parse ``WIDTH`` or ``WIDTHxHEIGHT`` into a viewport pair."""
+    text = value.strip().lower().replace("×", "x")
+    if "x" in text:
+        width_text, height_text = text.split("x", 1)
+        return int(width_text), int(height_text)
+    width = int(text)
+    return width, 900 if width >= 561 else 844
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--viewport", type=int, action="append", default=[])
+    parser.add_argument("--viewport", type=_parse_viewport, action="append", default=[])
     parser.add_argument("--scheme", choices=("light", "dark"), action="append", default=[])
     args = parser.parse_args()
 
@@ -708,23 +1496,31 @@ def main() -> int:
         print("Playwright не установлен: выполните `uv sync`.")
         return 1
 
-    viewports = args.viewport or [360, 600, 768, 1440]
+    viewports: list[tuple[int, int]] = args.viewport or [
+        (360, 844),
+        (600, 900),
+        (768, 900),
+        (960, 640),
+        (1180, 780),
+        (1440, 900),
+    ]
     schemes = args.scheme or ["light", "dark"]
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
-    app = create_app(
-        _settings(),
-        _config(),
-        http_transport=httpx.MockTransport(_upstream),
-        start_discovery=False,
-        egress_pool=_egress_pool(),
-        # Keep the Yandex source snapshot isolated from the repository .env.
-        yandex_env={},
-    )
     report = Report()
 
     with tempfile.TemporaryDirectory(prefix="freeproxy-ui-layout-") as temp:
-        paths = _auth_paths(Path(temp).resolve())
+        auth_root = Path(temp).resolve()
+        app = create_app(
+            _settings(auth_root=auth_root),
+            _config(),
+            http_transport=httpx.MockTransport(_upstream),
+            start_discovery=False,
+            egress_pool=_egress_pool(),
+            # Keep the Yandex source snapshot isolated from the repository .env.
+            yandex_env={},
+        )
+        paths = _auth_paths(auth_root)
         server, thread = _start_server(app, port)
         try:
             app.state.auth_paths_loader = lambda: paths
@@ -738,9 +1534,9 @@ def main() -> int:
                     print(str(exc).splitlines()[0])
                     return 1
                 try:
-                    for width in viewports:
+                    for width, height in viewports:
                         for scheme in schemes:
-                            run_viewport(browser, app, base, width, scheme, report)
+                            run_viewport(browser, app, base, width, height, scheme, report)
                 finally:
                     browser.close()
         finally:

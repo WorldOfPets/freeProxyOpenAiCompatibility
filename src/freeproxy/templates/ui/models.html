@@ -1,112 +1,30 @@
 {% extends "base.html" %}
-{% from "icons.html" import icon %}
 {% block title %}Модели — FreeProxyAPI{% endblock %}
 {% block content %}
-<div class="page-head">
-  <div>
-    <p class="eyebrow">Роутинг</p>
-    <h1>Модели и алиасы</h1>
-    <p class="lead">
-      Алиасы задают порядок fallback между провайдерами. Поиск работает локально,
-      по уже загруженному списку — без запросов к upstream.
-    </p>
+<div class="page page--models" data-screen="models">
+  <div class="page-head">
+    <div>
+      <h1>Модели</h1>
+      <p class="lead">Какие модели доступны и в каком порядке шлюз выбирает запасные.</p>
+    </div>
+    <div class="page-head__actions">
+      <a class="button button--primary" href="/ui/playground">Открыть чат</a>
+    </div>
+  </div>
+
+  <div data-models-root aria-busy="true">
+    <span class="visually-hidden">Загрузка…</span>
+    <div class="skeleton-list" aria-hidden="true">
+      <div class="skeleton skeleton--row-64"></div>
+      <div class="skeleton skeleton--row-64"></div>
+      <div class="skeleton skeleton--row-64"></div>
+      <div class="skeleton skeleton--row-44"></div>
+      <div class="skeleton skeleton--row-44"></div>
+      <div class="skeleton skeleton--row-44"></div>
+      <div class="skeleton skeleton--row-44"></div>
+      <div class="skeleton skeleton--row-44"></div>
+      <div class="skeleton skeleton--row-44"></div>
+    </div>
   </div>
 </div>
-
-<p class="page-sub">
-  Алиас по умолчанию: <code>{{ default_alias }}</code> ·
-  strict: {% if strict_models %}включён, запросы вне списка отклоняются{% else %}выключен{% endif %}
-</p>
-
-<div class="searchbar" data-requires-js>
-  <label class="search" for="model-search">
-    <span class="search__icon">{{ icon("search", 16) }}</span>
-    <input id="model-search" type="search" data-model-search placeholder="Поиск по алиасу, ID или провайдеру"
-           aria-label="Поиск по моделям" autocomplete="off" spellcheck="false">
-  </label>
-  <p class="muted" data-model-count>Показано {{ models|length }} из {{ models|length }}</p>
-</div>
-
-<section class="section" aria-labelledby="aliases-title">
-  <div class="section-head">
-    <h2 id="aliases-title">Алиасы и fallback</h2>
-    <span class="muted">Алиасов: {{ aliases|length }} · порядок слева направо</span>
-  </div>
-  <ul class="alias-list">
-    {% for alias in aliases %}
-    <li class="alias-row" data-model-item>
-      <div class="alias-row__main">
-        <div class="alias-row__name">
-          <code>{{ alias.name }}</code>
-          {% if alias.name == default_alias %}
-          <span class="badge badge--accent">по умолчанию</span>
-          {% endif %}
-        </div>
-        <div class="chain" aria-label="Порядок fallback">
-          {% for target in alias.targets %}
-          <code class="chain__target">{{ target }}</code>
-          {% if not loop.last %}
-          <span class="chain__arrow" aria-hidden="true">{{ icon("arrow-right", 13) }}</span>
-          {% endif %}
-          {% endfor %}
-          {% if not alias.targets %}<span class="muted">Цепочка пуста</span>{% endif %}
-        </div>
-      </div>
-      <button type="button" class="copy-button" data-requires-js data-copy="{{ alias.name }}"
-              aria-label="Скопировать алиас {{ alias.name }}" title="Скопировать алиас">
-        {{ icon("copy", 15) }}
-      </button>
-    </li>
-    {% endfor %}
-  </ul>
-</section>
-
-<section class="section" aria-labelledby="models-title">
-  <div class="section-head">
-    <h2 id="models-title">Модели по провайдерам</h2>
-    <span class="muted">{{ models|rejectattr('routing')|list|length }} моделей в <code>/v1/models</code></span>
-  </div>
-  <div class="table-wrap">
-    <table class="table table--stack">
-      <thead>
-        <tr>
-          <th scope="col">ID модели</th>
-          <th scope="col">Провайдер</th>
-          <th scope="col">Маршрутизация</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for model in models %}
-        {% if not model.routing %}
-        <tr data-model-item>
-          <td data-label="ID">
-            <span class="id-cell">
-              <code>{{ model.id }}</code>
-              <button type="button" class="copy-button" data-requires-js data-copy="{{ model.id }}"
-                      aria-label="Скопировать ID {{ model.id }}" title="Скопировать ID">
-                {{ icon("copy", 15) }}
-              </button>
-            </span>
-          </td>
-          <td data-label="Провайдер"><span class="badge badge--tag">{{ model.provider }}</span></td>
-          <td data-label="Маршрутизация"><code>{{ model.root or "—" }}</code></td>
-        </tr>
-        {% endif %}
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  <p class="empty-filter" data-model-empty hidden>
-    <strong>Ничего не найдено.</strong>
-    <span>Попробуйте другой запрос или очистите поле поиска.</span>
-  </p>
-</section>
-
-<section class="section" aria-labelledby="how-title">
-  <h2 id="how-title">Как читать fallback</h2>
-  <p class="field__hint">
-    Одна попытка алиаса — один запрос к провайдеру; при ошибке, открытом breaker
-    или исчерпанном лимите запрос уходит следующему target.
-  </p>
-</section>
 {% endblock %}

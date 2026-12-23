@@ -1,97 +1,42 @@
 {% extends "base.html" %}
-{% from "icons.html" import icon %}
 {% block title %}Вход — FreeProxyAPI{% endblock %}
 {% block content %}
-<section class="login-card" aria-labelledby="login-title">
-  <div class="login-card__head">
-    <span class="login-card__mark" aria-hidden="true">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-        <path d="M12 3 4.5 7.2v9.6L12 21l7.5-4.2V7.2L12 3Z" stroke="currentColor" stroke-width="1.6"
-              stroke-linejoin="round"/>
-        <path d="M8.5 12h7M12 8.5v7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-      </svg>
-    </span>
-    <span class="mode">
-      <span class="state-dot state-dot--ok" aria-hidden="true"></span>
-      {% if admin_key_required %}Защищённый доступ{% else %}Локальный доступ{% endif %}
-    </span>
-  </div>
+<div class="auth-page">
+  <section class="panel auth-card" aria-labelledby="login-title">
+    <h1 id="login-title">Вход в консоль</h1>
+    {% if admin_key_required %}
+    <p class="lead">Введите административный ключ из <code>FP_ADMIN_API_KEY</code>.</p>
 
-  <h1 id="login-title">Вход в консоль</h1>
-  <p class="login-card__lead">
-    Введите административный ключ из <code>FP_ADMIN_API_KEY</code>.
-  </p>
-
-  {% if admin_key_required %}
-  <div class="callout callout--info" role="note">
-    <span class="callout__icon">{{ icon("info", 18) }}</span>
-    <p>
-      По умолчанию свежий loopback-запуск <code>uv run freeproxy-up</code>
-      на <code>127.0.0.1</code> открывает keyless UI. Если в <code>.env</code>
-      уже есть реальный <code>FP_ADMIN_API_KEY</code>, он сохраняется. Для
-      одномашинного loopback-режима без ключа выполните
-      <code>uv run freeproxy-up --keyless-ui</code>: команда очистит
-      <code>FP_ADMIN_API_KEY</code> в <code>.env</code> (с бэкапом файла) и
-      запишет <code>FP_LOCAL_UI=1</code>, после чего перезапустите gateway.
-      Можно и вручную: очистить ключ и добавить <code>FP_LOCAL_UI=1</code>.
-      Команда откажется работать, если ключ задан в окружении процесса, и без
-      <code>--force</code> не станет очищать ключ, если <code>FP_HOST</code> или
-      хост из <code>--base-url</code> не loopback, либо при
-      <code>FP_TRUST_PROXY_HEADERS=true</code>. Один и тот же хост reverse proxy
-      не определяется: он может подставить loopback <code>Host</code> и открыть
-      <code>/admin</code>. На общем или проксируемом хосте оставьте ключ.
-      <code>/admin</code> остаётся защищённым, пока ключ задан.
-    </p>
-  </div>
-
-  <noscript>
-    <div class="callout callout--info" role="note">
-      <span class="callout__icon">{{ icon("info", 18) }}</span>
-      <p>JavaScript отключён. Вход всё равно работает через обычную отправку формы,
-        а ошибки покажет сервер. JavaScript добавляет только inline-подсказки и удобство.</p>
+    {% if error %}
+    <div class="inline-error" role="alert">
+      <strong>Не удалось войти.</strong>
+      <p>{{ error }}</p>
     </div>
-  </noscript>
+    {% endif %}
 
-  {% if error %}
-  <div class="callout callout--bad" role="alert">
-    <span class="callout__icon">{{ icon("alert", 18) }}</span>
-    <p>{{ error }}</p>
-  </div>
-  {% endif %}
+    <form method="post" action="/ui/login" class="form-stack" autocomplete="off" data-login-form>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="field">
+        <label class="field__label" for="admin-key">Ключ администратора</label>
+        <input id="admin-key" class="input" name="admin_key" type="password"
+               autocomplete="off" spellcheck="false" required
+               aria-describedby="admin-key-note">
+        <p class="field__hint" id="admin-key-note">Не более 5 неудачных попыток в минуту.</p>
+      </div>
+      <button type="submit" class="button button--primary button--block">
+        <span class="button__spinner" aria-hidden="true"></span>
+        <span>Войти</span>
+      </button>
+    </form>
 
-  <div class="callout callout--bad" role="alert" data-login-error hidden>
-    <span class="callout__icon">{{ icon("alert", 18) }}</span>
-    <p data-login-error-text></p>
-  </div>
-
-  <form method="post" action="/ui/login" class="login-form" autocomplete="off" data-login-form>
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="field">
-      <label for="admin-key">Ключ администратора</label>
-      <input id="admin-key" name="admin_key" type="password" autocomplete="off"
-             spellcheck="false" required aria-describedby="admin-key-note">
-      <p class="field__hint" id="admin-key-note">
-        Не более 5 неудачных попыток в минуту.
-      </p>
-    </div>
-    <button type="submit" class="button button--lg button--block">
-      {{ icon("lock", 18) }}<span>Войти</span>
-    </button>
-  </form>
-
-  <div class="login-card__security">
-    {{ icon("shield", 16) }}
-    <p>
+    <p class="auth-card__note">
       Ключ проверяется на сервере и не сохраняется в браузере или логах.
-      Cookie сессии — <code>HttpOnly</code> и <code>SameSite=Lax</code>.
+      Для локального доступа без ключа включите <code>FP_LOCAL_UI=1</code> на loopback.
     </p>
-  </div>
-  {% else %}
-  <div class="callout callout--info" role="note">
-    <span class="callout__icon">{{ icon("info", 18) }}</span>
-    <p>Ключ не требуется: доступ ограничен loopback-интерфейсом.</p>
-  </div>
-  <a class="button button--lg button--block" href="/ui">{{ icon("arrow-right", 18) }}<span>Открыть консоль</span></a>
-  {% endif %}
-</section>
+    {% else %}
+    <p class="lead">Ключ не требуется: доступ ограничен loopback-интерфейсом.</p>
+    <a class="button button--primary button--block" href="/ui">Открыть консоль</a>
+    {% endif %}
+  </section>
+</div>
 {% endblock %}

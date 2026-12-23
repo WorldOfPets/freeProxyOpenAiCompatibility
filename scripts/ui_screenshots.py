@@ -22,7 +22,6 @@ import asyncio
 import binascii
 import json
 import logging
-import re
 import shutil
 import socket
 import ssl
@@ -43,17 +42,15 @@ from freeproxy.auth.store import TokenStore
 from freeproxy.config import ProviderConfig, ProxyConfig, Settings
 from freeproxy.egress import EgressProxyMode, ProxyEndpoint, ProxyPool, parse_proxy_urls
 from freeproxy.main import create_app
-from freeproxy.ui import payloads as ui_payloads
 
 ADMIN_KEY = "screenshot-admin-key"
 CLIENT_KEY = "screenshot-client-key"
-AUTH_STORE_LABEL = "tokens.json"
 
 ANSWER = (
     "Circuit breaker — это защитный механизм: после серии ошибок он временно "
     "перестаёт отправлять запросы к провайдеру и даёт ему восстановиться. "
     "В FreeProxyAPI breaker открывается автоматически, а сбросить его можно "
-    "на странице «Провайдеры»."
+    "на странице «Сервисы»."
 )
 REASONING = (
     "Нужно дать короткое объяснение и упомянуть, что сброс доступен в локальной "
@@ -206,7 +203,13 @@ def _config() -> ProxyConfig:
     )
 
 
-def _settings(port: int = 8080) -> Settings:
+def _settings(port: int = 8080, *, auth_root: Path | None = None) -> Settings:
+    extra: dict[str, Any] = {}
+    if auth_root is not None:
+        extra = {
+            "auth_store_path": auth_root / "tokens.json",
+            "chat_sessions_file": auth_root / "chat_sessions.json",
+        }
     return Settings(
         _env_file=None,
         host="127.0.0.1",
@@ -246,6 +249,7 @@ def _settings(port: int = 8080) -> Settings:
         giga_client_secret="screenshot-giga-client-secret",
         giga_verify_ssl=True,
         giga_ca_bundle=None,
+        **extra,
     )
 
 
@@ -303,26 +307,6 @@ def _auth_paths(root: Path) -> AuthPaths:
     for provider in ("glm", "qwen"):
         (paths.browser_dir / provider).mkdir(parents=True, exist_ok=True)
     return paths
-
-
-def _pin_auth_store_label(store: Path) -> None:
-    """Keep the /ui/auth store label stable without a fixed on-disk path.
-
-    The real store lives in a per-run temporary directory, so its absolute
-    path changes between runs. Only the rendered label is pinned; every
-    filesystem read and write still uses *store*.
-    """
-    original = ui_payloads.safe_path
-
-    def display(value: str | Path) -> str:
-        try:
-            if Path(value) == store:
-                return AUTH_STORE_LABEL
-        except (TypeError, ValueError):
-            pass
-        return original(value)
-
-    ui_payloads.safe_path = display
 
 
 def _add_log(
@@ -468,31 +452,6 @@ def _prime_app(app: Any, base_url: str) -> None:
         _seed_logs(buffer)
 
 
-def _check_auth_store_label(base_url: str) -> None:
-    """Fail fast if /ui/auth stops rendering the pinned auth store label."""
-    with httpx.Client(
-        base_url=base_url, timeout=30, trust_env=False, follow_redirects=True
-    ) as client:
-        login_page = client.get("/ui/login")
-        login_page.raise_for_status()
-        match = re.search(r'name="csrf_token" value="([^"]+)"', login_page.text)
-        if match is None:
-            raise SystemExit("/ui/login did not expose a CSRF token")
-        login = client.post(
-            "/ui/login",
-            data={"admin_key": ADMIN_KEY, "csrf_token": match.group(1)},
-        )
-        login.raise_for_status()
-        auth_page = client.get("/ui/auth")
-        auth_page.raise_for_status()
-
-    label = f'<code class="auth-store__path">{AUTH_STORE_LABEL}</code>'
-    if label not in auth_page.text:
-        raise SystemExit(
-            f"/ui/auth did not render the pinned auth store label {AUTH_STORE_LABEL!r}"
-        )
-
-
 def _optimize_png(path: Path) -> None:
     """Recompress PNG IDAT with zlib level 9 without extra dependencies."""
     data = path.read_bytes()
@@ -531,7 +490,7 @@ def _login(page: Any, base_url: str) -> None:
     page.fill("#admin-key", ADMIN_KEY)
     page.click("button[type=submit]")
     page.wait_for_url(f"{base_url}/ui")
-    page.wait_for_selector(".status-strip")
+    page.wait_for_selector(".home-status")
 
 
 def _open(page: Any, base_url: str, path: str, selector: str) -> None:
@@ -545,23 +504,23 @@ def _capture(page: Any, output: Path, slug: str, device: str) -> Path:
     return path
 
 
-def _capture_playground(page: Any, output: Path, device: str, base_url: str) -> None:
+def _capture_chat(page: Any, output: Path, device: str, base_url: str) -> None:
     page.goto(f"{base_url}/ui/playground", wait_until="load")
-    page.fill("#playground-prompt", "Объясни коротко, что такое circuit breaker.")
-    page.select_option("#playground-model", "auto")
-    page.click("#playground-form button[type=submit]")
+    page.wait_for_selector("#chat-model:not([disabled])")
+    page.fill("#chat-message", "Объясни коротко, что такое circuit breaker.")
+    page.select_option("#chat-model", "auto")
+    page.click("[data-chat-form] button[type=submit]")
     page.wait_for_function(
-        "() => document.querySelector('[data-test-chat-status-badge]')?.textContent?.startsWith('готово')"
+        "() => document.querySelector('[data-chat-status]')?.textContent?.includes('Ответ готов')"
     )
     page.wait_for_function(
-        "() => (document.querySelector('[data-test-chat-output]')?.textContent || '').length > 80"
+        "() => (document.querySelector('[data-chat-transcript]')?.textContent || '').length > 80"
     )
     page.evaluate(
-        "() => document.querySelector('.output-card')?.scrollIntoView({block: 'start', behavior: 'instant'})"
+        "() => document.querySelector('.chat-turn--assistant')?.scrollIntoView({block: 'end', behavior: 'instant'})"
     )
-    page.evaluate("window.scrollBy({top: -72, behavior: 'instant'})")
     page.wait_for_timeout(120)
-    _capture(page, output, "playground", device)
+    _capture(page, output, "chat", device)
 
 
 def _run_browser(base_url: str, output: Path) -> int:
@@ -587,23 +546,24 @@ def _run_browser(base_url: str, output: Path) -> int:
                 color_scheme="light",
                 reduced_motion="reduce",
             )
+            desktop.add_init_script("try{localStorage.setItem('fp-ui-theme','light')}catch(e){}")
             page = desktop.new_page()
             page.goto(f"{base_url}/ui/login", wait_until="load")
             _capture(page, output, "login", "desktop")
             _login(page, base_url)
 
-            _open(page, base_url, "/ui", ".status-strip")
+            _open(page, base_url, "/ui", ".home-status")
             _capture(page, output, "dashboard", "desktop")
-            _open(page, base_url, "/ui/providers", ".provider-table")
+            _open(page, base_url, "/ui/providers", ".provider-row")
             _capture(page, output, "providers", "desktop")
-            _open(page, base_url, "/ui/models", ".alias-list")
+            _open(page, base_url, "/ui/models", ".alias-row")
             _capture(page, output, "models", "desktop")
-            _open(page, base_url, "/ui/auth", ".auth-table")
-            _capture(page, output, "auth", "desktop")
-            _open(page, base_url, "/ui/logs", ".logs-wrap")
+            _open(page, base_url, "/ui/settings", ".settings-stack")
+            _capture(page, output, "settings", "desktop")
+            _open(page, base_url, "/ui/logs", ".log-row")
             _capture(page, output, "logs", "desktop")
-            _capture_playground(page, output, "desktop", base_url)
-            _open(page, base_url, "/ui/opencode", ".code-block")
+            _capture_chat(page, output, "desktop", base_url)
+            _open(page, base_url, "/ui/opencode", ".opencode-state")
             page.wait_for_timeout(150)
             _capture(page, output, "opencode", "desktop")
             desktop.close()
@@ -616,28 +576,27 @@ def _run_browser(base_url: str, output: Path) -> int:
                 color_scheme="light",
                 reduced_motion="reduce",
             )
+            mobile.add_init_script("try{localStorage.setItem('fp-ui-theme','light')}catch(e){}")
             page = mobile.new_page()
             page.goto(f"{base_url}/ui/login", wait_until="load")
             _capture(page, output, "login", "mobile")
             _login(page, base_url)
 
-            _open(page, base_url, "/ui", ".status-strip")
+            _open(page, base_url, "/ui", ".home-status")
             _capture(page, output, "dashboard", "mobile")
-            _open(page, base_url, "/ui/providers", ".provider-table")
-            # The enabled egress card is taller than the standard 390x844
-            # viewport; capture the whole read-only card for the docs.
+            _open(page, base_url, "/ui/providers", ".provider-row")
+            _capture(page, output, "providers", "mobile")
+            _open(page, base_url, "/ui/models", ".alias-row")
+            _capture(page, output, "models", "mobile")
+            _open(page, base_url, "/ui/settings", ".settings-stack")
             page.set_viewport_size({"width": 390, "height": 1400})
             page.wait_for_timeout(100)
-            _capture(page, output, "providers", "mobile")
+            _capture(page, output, "settings", "mobile")
             page.set_viewport_size({"width": 390, "height": 844})
-            _open(page, base_url, "/ui/models", ".alias-list")
-            _capture(page, output, "models", "mobile")
-            _open(page, base_url, "/ui/auth", ".auth-table")
-            _capture(page, output, "auth", "mobile")
-            _open(page, base_url, "/ui/logs", ".logs-wrap")
+            _open(page, base_url, "/ui/logs", ".log-row")
             _capture(page, output, "logs", "mobile")
-            _capture_playground(page, output, "mobile", base_url)
-            _open(page, base_url, "/ui/opencode", ".code-block")
+            _capture_chat(page, output, "mobile", base_url)
+            _open(page, base_url, "/ui/opencode", ".opencode-state")
             page.wait_for_timeout(150)
             _capture(page, output, "opencode", "mobile")
             mobile.close()
@@ -649,8 +608,6 @@ def _run_browser(base_url: str, output: Path) -> int:
             )
             page = dark.new_page()
             _login(page, base_url)
-            page.wait_for_selector("[data-theme-toggle]", state="visible")
-            page.click("[data-theme-toggle]")
             page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
             _capture(page, output, "dashboard", "dark")
             dark.close()
@@ -674,11 +631,14 @@ def main() -> int:
 
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
+    # Each run gets its own auth/chat-session root, so parallel runs cannot
+    # collide and the real secrets/ directory is never touched.
+    auth_root = Path(tempfile.mkdtemp(prefix="freeproxy-ui-screenshots-")).resolve()
     # Bind a free port but advertise the normal local URL in generated configs,
     # so repeated screenshot runs produce stable images.
     egress_pool = _egress_pool()
     app = create_app(
-        _settings(),
+        _settings(auth_root=auth_root),
         _config(),
         http_transport=httpx.MockTransport(_upstream),
         start_discovery=False,
@@ -686,12 +646,8 @@ def main() -> int:
         # Keep the Yandex source snapshot isolated from the repository .env.
         yandex_env={},
     )
-
-    # Each run gets its own auth root, so parallel runs cannot collide.
-    auth_root = Path(tempfile.mkdtemp(prefix="freeproxy-ui-screenshots-")).resolve()
     try:
         paths = _auth_paths(auth_root)
-        _pin_auth_store_label(paths.store)
 
         server, thread = _start_server(app, port)
         try:
@@ -699,7 +655,6 @@ def main() -> int:
             # only after startup so screenshots never touch the real auth store.
             app.state.auth_paths_loader = lambda: paths
             _prime_app(app, base_url)
-            _check_auth_store_label(base_url)
             print(f"UI: {base_url}/ui")
             code = _run_browser(base_url, output)
         finally:

@@ -54,8 +54,8 @@ endpoints региона есть в `FP_PROXY_URLS`; unknown key: ошибка 
 
 **By design**: `freeproxy-auth`/`freeproxy-verify`: отдельные CLI, без пула; Chrome/Playwright с `--no-proxy-server`. `--cdp-url` у `freeproxy-auth login`: ручной внешний Chrome. `egress_browser` управляет браузером шлюза Qwen/Arena.
 
-Проверка: `uv run freeproxy-status --json`: `egress_proxy.provider_policies[]` opted-in провайдера `"auth": "direct"`; `/ui/providers`:
-карточка «Детали egress», `Auth` = `direct` + hint про auth/verification; `uv run freeproxy-doctor`: WARNING «auth and verification stay direct» при активном пуле; `/admin/providers`: `egress_proxy`/`egress_browser` (поля `auth` нет).
+Проверка: `uv run freeproxy-status --json`: `egress_proxy.provider_policies[]` opted-in провайдера `"auth": "direct"`; `/ui/settings` →
+«Дополнительно»: read-only «Прокси для браузера» (режим, endpoints; provider auth policy hints там нет); `uv run freeproxy-doctor`: WARNING «auth and verification stay direct» при активном пуле; `/admin/providers`: `egress_proxy`/`egress_browser` (поля `auth` нет).
 
 Действия: прямой IP: убрать `egress_proxy`/`egress_browser` у Qwen/Arena (или `FP_PROXY_MODE=off`), перезапуск; login через
 прокси: авто-egress auth нет, Chrome с `--proxy-server` + `freeproxy-auth login <provider> --cdp-url` (у `freeproxy-verify` флага

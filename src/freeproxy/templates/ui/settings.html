@@ -1,0 +1,185 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Настройки — FreeProxyAPI{% endblock %}
+{% block content %}
+<div class="page page--settings" data-screen="settings">
+  <div class="page-head">
+    <div>
+      <h1>Настройки</h1>
+      <p class="lead">Оформление, диагностика и копия данных входа.</p>
+    </div>
+  </div>
+
+  <div class="inline-error" role="alert" data-settings-overview-error hidden>
+    <p>Не удалось загрузить настройки. Проверьте связь со шлюзом.</p>
+    <button type="button" class="button button--secondary button--sm" data-settings-overview-retry>
+      <span class="button__spinner" aria-hidden="true"></span>
+      <span>Повторить</span>
+    </button>
+  </div>
+
+  <div class="settings-stack">
+    <section class="panel" aria-labelledby="settings-theme-title">
+      <h2 id="settings-theme-title">Тема</h2>
+      <fieldset class="choice-group" data-theme-choices>
+        <legend class="visually-hidden">Тема оформления</legend>
+        <label class="choice">
+          <input type="radio" name="theme" value="dark" data-theme-input>
+          <span>Тёмная</span>
+        </label>
+        <label class="choice">
+          <input type="radio" name="theme" value="light" data-theme-input>
+          <span>Светлая</span>
+        </label>
+      </fieldset>
+      <p class="field__hint">Тёмная тема включена по умолчанию.</p>
+      <p class="inline-status" data-theme-status role="status"></p>
+    </section>
+
+    <section class="panel" aria-labelledby="settings-diagnostics-title" data-settings-diagnostics>
+      <h2 id="settings-diagnostics-title">Диагностика</h2>
+      <div data-diagnostics-body aria-busy="true">
+        <span class="visually-hidden">Загрузка…</span>
+        <div class="skeleton-list" aria-hidden="true">
+          <div class="skeleton skeleton--row-32"></div>
+          <div class="skeleton skeleton--row-32"></div>
+          <div class="skeleton skeleton--row-32"></div>
+          <div class="skeleton skeleton--row-32"></div>
+          <div class="skeleton skeleton--row-32"></div>
+        </div>
+      </div>
+      <div class="inline-error" role="alert" data-diagnostics-error hidden>
+        <p>Не удалось загрузить диагностику.</p>
+        <button type="button" class="button button--secondary button--sm" data-diagnostics-retry>
+          <span class="button__spinner" aria-hidden="true"></span>
+          <span>Повторить</span>
+        </button>
+      </div>
+      <div class="actions-row">
+        <button type="button" class="button button--secondary" data-diagnostics-copy disabled>
+          <span class="button__spinner" aria-hidden="true"></span>
+          <span>Скопировать диагностику</span>
+        </button>
+        <span class="inline-status" data-diagnostics-status role="status"></span>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="settings-auth-title">
+      <h2 id="settings-auth-title">Данные входа</h2>
+      <p>Создаёт копии файлов входа. В них есть токены, поэтому храните копии в защищённом месте. Значения в интерфейсе не показываются.</p>
+      <div class="actions-row">
+        <button type="button" class="button button--secondary" data-auth-export-open>
+          <span>Экспортировать данные входа</span>
+        </button>
+      </div>
+      <p class="inline-status" data-auth-export-status role="status"></p>
+      <div class="inline-error" role="alert" data-auth-export-error hidden>
+        <p>Не удалось экспортировать данные входа. Проверьте доступ к папке и повторите.</p>
+      </div>
+    </section>
+
+    <details class="panel details-panel" data-settings-additional>
+      <summary>Дополнительно</summary>
+      <div class="additional-stack">
+        <section class="additional-section" aria-labelledby="settings-pause-title">
+          <h3 id="settings-pause-title">Пауза шлюза</h3>
+          <label class="switch" for="settings-pause">
+            <input id="settings-pause" type="checkbox" data-settings-pause-input disabled>
+            <span class="switch__track" aria-hidden="true"></span>
+            <span class="switch__label">Пауза шлюза</span>
+          </label>
+          <p class="field__hint" data-settings-pause-state role="status">Проверка…</p>
+          <div class="inline-error" role="alert" data-settings-pause-error hidden>
+            <p>Не удалось изменить паузу. Проверьте связь со шлюзом и повторите.</p>
+          </div>
+        </section>
+
+        <section class="additional-section" aria-labelledby="settings-limits-title" data-settings-limits>
+          <h3 id="settings-limits-title">Профиль лимитов</h3>
+          <fieldset class="choice-group" data-limit-choices>
+            <legend class="visually-hidden">Профиль лимитов</legend>
+            <label class="choice">
+              <input type="radio" name="limit-profile" value="safe" data-limit-input disabled>
+              <span>Бережный</span>
+            </label>
+            <label class="choice">
+              <input type="radio" name="limit-profile" value="balanced" data-limit-input disabled>
+              <span>Обычный</span>
+            </label>
+            <label class="choice">
+              <input type="radio" name="limit-profile" value="max" data-limit-input disabled>
+              <span>Максимум</span>
+            </label>
+          </fieldset>
+          <div data-limit-facts aria-busy="true">
+            <span class="visually-hidden">Загрузка…</span>
+            <div class="skeleton skeleton--row-44" aria-hidden="true"></div>
+          </div>
+          <p class="field__hint">Новый профиль применится после текущих запросов.</p>
+          <div class="inline-warning" role="note" data-limit-warning hidden>
+            <p>Ограничения шлюза по частоте отключены. Ограничения сервисов остаются.</p>
+          </div>
+          <div class="inline-error" role="alert" data-limit-error hidden>
+            <p>Не удалось применить профиль лимитов. Проверьте связь со шлюзом и повторите.</p>
+          </div>
+        </section>
+
+        <section class="additional-section" aria-labelledby="settings-egress-title" data-settings-egress>
+          <h3 id="settings-egress-title">Прокси для браузера</h3>
+          <div data-egress-body aria-busy="true">
+            <span class="visually-hidden">Загрузка…</span>
+            <div class="skeleton skeleton--row-44" aria-hidden="true"></div>
+          </div>
+          <div class="inline-error" role="alert" data-egress-error hidden>
+            <p>Не удалось загрузить настройки. Проверьте связь со шлюзом.</p>
+            <button type="button" class="button button--secondary button--sm" data-settings-overview-retry>
+              <span class="button__spinner" aria-hidden="true"></span>
+              <span>Повторить</span>
+            </button>
+          </div>
+          <p class="field__hint">Только чтение: настройка в <code>.env</code> и <code>config/providers.json</code>.</p>
+        </section>
+
+        <section class="additional-section" aria-labelledby="settings-verifications-title" data-settings-verifications>
+          <h3 id="settings-verifications-title">Проверка входа</h3>
+          <div data-verifications-body aria-busy="true">
+            <span class="visually-hidden">Загрузка…</span>
+            <div class="skeleton skeleton--row-44" aria-hidden="true"></div>
+          </div>
+          <div class="inline-error" role="alert" data-verifications-error hidden>
+            <p>Не удалось загрузить проверки входа. Проверьте связь со шлюзом.</p>
+            <button type="button" class="button button--secondary button--sm" data-verifications-retry>
+              <span class="button__spinner" aria-hidden="true"></span>
+              <span>Повторить</span>
+            </button>
+          </div>
+          <p class="field__hint">Пройдите проверку в браузере вручную. Капча не обходится.</p>
+          <div class="command-row">
+            <div class="command">
+              <code>uv run freeproxy-verify</code>
+              <button type="button" class="icon-button copy-button" data-copy="uv run freeproxy-verify"
+                      aria-label="Скопировать команду проверки" title="Скопировать команду">
+                {{ icon("copy", 15) }}
+              </button>
+            </div>
+            <span class="inline-status copy-status" data-copy-status role="status"></span>
+          </div>
+        </section>
+      </div>
+    </details>
+  </div>
+
+  <dialog class="dialog" id="auth-export-dialog" data-auth-export-dialog
+          aria-labelledby="auth-export-dialog-title">
+    <h2 id="auth-export-dialog-title">Экспортировать данные входа?</h2>
+    <p>Будут созданы копии файлов входа. В них есть токены. Не пересылайте копии другим людям.</p>
+    <div class="dialog__actions">
+      <button type="button" class="button button--secondary" data-auth-export-cancel>Отмена</button>
+      <button type="button" class="button button--primary dialog__confirm" data-auth-export-confirm>
+        <span class="button__spinner" aria-hidden="true"></span>
+        <span data-auth-export-confirm-label>Экспортировать</span>
+      </button>
+    </div>
+  </dialog>
+</div>
+{% endblock %}

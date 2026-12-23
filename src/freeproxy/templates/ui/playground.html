@@ -2,158 +2,90 @@
 {% from "icons.html" import icon %}
 {% block title %}Чат — FreeProxyAPI{% endblock %}
 {% block content %}
-<div class="page-head">
-  <div>
-    <p class="eyebrow">Чат</p>
-    <h1>Чат</h1>
-    <p class="lead">
-      Запрос идёт через <code>POST /v1/chat/completions</code> с SSE-стримингом и
-      обычным роутингом алиасов. Клиентский ключ остаётся на сервере.
-    </p>
-  </div>
-  <div class="page-head__actions">
-    <button type="button" class="button button--secondary" data-test-chat-new data-requires-js>
-      {{ icon("refresh", 16) }}<span>Новый диалог</span>
-    </button>
-    <a class="button button--secondary" href="/ui/models">{{ icon("layers", 16) }}<span>Модели</span></a>
-  </div>
-</div>
-
-<noscript>
-  <div class="callout callout--info" role="note">
-    <span class="callout__icon">{{ icon("info", 18) }}</span>
-    <p>Чат требует JavaScript: форма скрыта, потому что запрос выполняется
-      через <code>fetch</code> и SSE.</p>
-  </div>
-</noscript>
-
-<div class="playground">
-  <form id="playground-form" class="card composer" data-test-chat-endpoint="/ui/api/test-chat"
-        data-requires-js>
-    <div class="card__head">
-      <div>
-        <h2 class="card__title">Запрос</h2>
-        <p class="card__hint">История диалога хранится только в этой вкладке
-          (sessionStorage) и не логируется.</p>
+<div class="chat-screen" data-chat-screen
+     data-endpoint="/ui/api/test-chat"
+     data-max-tokens="{{ max_tokens|default(256) }}"
+     data-default-max-tokens="{{ default_max_tokens|default(256) }}"
+     data-default-alias="{{ default_alias|default('') }}">
+  <header class="chat-header">
+    <div class="chat-header__inner">
+      <div class="chat-header__title">
+        <h1>Чат</h1>
+        <p class="chat-hint" data-chat-sticky-hint></p>
+      </div>
+      <div class="chat-header__controls">
+        <div class="field field--inline">
+          <label class="field__label" for="chat-model">Модель</label>
+          <select id="chat-model" class="select chat-model" data-chat-model disabled>
+            <option value="">Загрузка…</option>
+          </select>
+        </div>
+        <button type="button" class="button button--secondary chat-new" data-chat-new disabled>
+          <span class="button__spinner" aria-hidden="true"></span>
+          <span>Новый диалог</span>
+        </button>
       </div>
     </div>
+  </header>
 
-    <div class="field">
-      <label for="playground-model">Модель</label>
-      <select id="playground-model" name="model">
-        <optgroup label="Алиасы">
-          {% for model in models if model.routing %}
-          <option value="{{ model.id }}"{% if model.id == default_alias %} selected{% endif %}>{{ model.id }}</option>
-          {% endfor %}
-        </optgroup>
-        <optgroup label="Провайдеры">
-          {% for model in models if not model.routing %}
-          <option value="{{ model.id }}">{{ model.id }}</option>
-          {% endfor %}
-        </optgroup>
-      </select>
-      <p class="field__hint">Алиас выбирает провайдера по цепочке fallback.</p>
-      <p class="field__hint">Sticky-продолжение гарантировано только у провайдеров с
-        <code>chat_reuse</code>. Для проверки DeepSeek выбирайте
-        <code>deepseek/deepseek-chat</code>, а не <code>auto</code>: алиас может уйти
-        на другого провайдера.</p>
-    </div>
-
-    <div class="field">
-      <label for="playground-prompt">Промпт</label>
-      <textarea id="playground-prompt" name="prompt" rows="8" maxlength="32000"
-                placeholder="Например: объясни в двух предложениях, что такое circuit breaker"
-                required></textarea>
-      <p class="field__hint"><span data-prompt-count>0</span> / 32 000 символов ·
-        <kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>Enter</kbd></p>
-    </div>
-
-    <div class="field field--narrow">
-      <label for="playground-max-tokens">max_tokens</label>
-      <input id="playground-max-tokens" name="max_tokens" type="number" min="1"
-             max="{{ max_tokens }}" value="{{ default_max_tokens }}" inputmode="numeric">
-      <p class="field__hint">От 1 до {{ max_tokens }}.</p>
-    </div>
-
-    <div class="composer__actions">
-      <button type="submit" class="button button--lg">
-        {{ icon("play", 16) }}<span>Отправить</span>
-      </button>
-      <button type="button" class="button button--danger button--lg" data-test-chat-stop hidden>
-        {{ icon("stop", 16) }}<span>Стоп</span>
+  <div class="chat-body">
+    <div class="chat-transcript-wrap">
+      <div class="chat-transcript" data-chat-transcript role="log"
+           aria-label="История диалога" aria-live="off">
+        <div class="chat-empty" data-chat-empty>
+          <h2>Начните диалог</h2>
+          <p>Напишите сообщение, ответ появится здесь.</p>
+          <p class="chat-empty__example">Например: Объясни в двух предложениях, что такое circuit breaker</p>
+        </div>
+      </div>
+      <button type="button" class="button button--secondary chat-jump" data-chat-jump hidden>
+        К последнему сообщению
       </button>
     </div>
-    <p class="visually-hidden" data-test-chat-status>Готов к запросу</p>
-  </form>
 
-  <section class="card output-card" aria-labelledby="output-title">
-    <div class="card__head output-card__head">
-      <div>
-        <h2 class="card__title" id="output-title">Диалог</h2>
-        <p class="card__hint">Реплики добавляются в историю, ответ модели обновляется по мере
-          поступления delta-событий.</p>
+    <div class="chat-error-slot">
+      <div class="inline-error" role="alert" data-chat-error hidden>
+        <p data-chat-error-text></p>
+        <button type="button" class="button button--secondary button--sm" data-chat-retry hidden>
+          <span class="button__spinner" aria-hidden="true"></span>
+          <span>Повторить</span>
+        </button>
       </div>
-      <span class="badge badge--plain" data-test-chat-status-badge role="status">ожидание</span>
     </div>
 
-    <div class="stream-meta" data-test-chat-meta>
-      <span class="badge badge--tag" data-chat-provider hidden></span>
-      <span class="badge badge--tag" data-chat-model hidden></span>
-      <span class="badge badge--plain" data-test-chat-sticky data-chat-sticky>sticky: —</span>
-      <span class="visually-hidden" data-chat-finish aria-hidden="true" hidden></span>
-      <span class="stream-meta__request" data-chat-conversation
-            data-test-chat-conversation hidden></span>
-      <span class="stream-meta__request" data-chat-request hidden></span>
-    </div>
-
-    <dl class="usage" data-test-chat-usage hidden>
-      <div>
-        <dt>prompt</dt>
-        <dd data-chat-prompt>—</dd>
+    <form class="chat-composer" data-chat-form novalidate>
+      <div class="chat-composer__inner">
+        <label class="field__label" for="chat-message">Сообщение</label>
+        <textarea id="chat-message" class="chat-input" data-chat-input rows="2"
+                  maxlength="32000" spellcheck="false"
+                  placeholder="Например: Объясни в двух предложениях, что такое circuit breaker"
+                  aria-describedby="chat-composer-hint chat-count"></textarea>
+        <div class="chat-composer__meta">
+          <span class="field__hint" id="chat-composer-hint">
+            Enter — отправить, Shift+Enter — новая строка.
+          </span>
+          <span class="chat-count num" id="chat-count" data-chat-count>0 / 32 000</span>
+        </div>
+        <div class="chat-composer__actions">
+          <p class="chat-status" data-chat-status role="status" aria-live="polite"></p>
+          <button type="submit" class="button button--primary chat-send" data-chat-send disabled>
+            <span class="chat-send__icon" data-chat-icon-send>{{ icon("arrow-right", 16) }}</span>
+            <span class="chat-send__icon" data-chat-icon-stop hidden>{{ icon("stop", 16) }}</span>
+            <span data-chat-send-label>Отправить</span>
+          </button>
+        </div>
       </div>
-      <div>
-        <dt>completion</dt>
-        <dd data-chat-completion>—</dd>
-      </div>
-      <div>
-        <dt>total</dt>
-        <dd data-chat-total>—</dd>
-      </div>
-    </dl>
+    </form>
+  </div>
 
-    <div class="stream-wrap">
-      <div class="stream-placeholder" data-chat-placeholder>
-        <span class="stream-placeholder__icon">{{ icon("terminal", 20) }}</span>
-        <strong>Диалог начнётся здесь</strong>
-        <span>Выберите модель, введите сообщение и отправьте запрос.</span>
-      </div>
-      <div class="stream chat-transcript" data-test-chat-output role="log" aria-live="polite"
-           aria-relevant="additions text" aria-label="История диалога с моделью"></div>
+  <dialog class="dialog" data-chat-dialog aria-labelledby="chat-dialog-title">
+    <h2 id="chat-dialog-title">Начать новый диалог?</h2>
+    <p>История и черновик будут очищены.</p>
+    <p class="field__hint" data-chat-dialog-note hidden></p>
+    <div class="dialog__actions">
+      <button type="button" class="button button--secondary" data-chat-dialog-cancel>Отмена</button>
+      <button type="button" class="button button--primary" data-chat-dialog-confirm>Начать новый диалог</button>
     </div>
-
-    <div class="callout callout--bad" data-test-chat-error role="alert" hidden>
-      <span class="callout__icon">{{ icon("alert", 18) }}</span>
-      <p data-test-chat-error-text></p>
-    </div>
-
-    <details class="reasoning" data-chat-reasoning-box hidden>
-      <summary>
-        <span class="reasoning__chevron" aria-hidden="true"></span>
-        <span>Рассуждение</span>
-        <span class="badge badge--plain" data-chat-reasoning-count>0 символов</span>
-      </summary>
-      <pre class="reasoning__text" data-test-chat-reasoning></pre>
-    </details>
-
-    <div class="output-card__foot">
-      <button type="button" class="button button--secondary button--sm" data-requires-js
-              data-copy-target="[data-chat-last-answer]" data-copy-empty="Ответа пока нет">
-        {{ icon("copy", 15) }}<span>Скопировать последний ответ</span>
-      </button>
-      <span hidden data-chat-last-answer></span>
-      <span class="field__hint">Провайдер, request_id и sticky-статус приходят в событии
-        <code>meta</code>.</span>
-    </div>
-  </section>
+  </dialog>
 </div>
 {% endblock %}

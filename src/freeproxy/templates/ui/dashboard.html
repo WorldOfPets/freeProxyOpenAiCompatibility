@@ -1,281 +1,32 @@
 {% extends "base.html" %}
-{% from "icons.html" import icon %}
-{% block title %}Обзор — FreeProxyAPI{% endblock %}
+{% block title %}Главная — FreeProxyAPI{% endblock %}
 {% block content %}
-{% set state = "ok" %}
-{% if overview.providers.enabled == 0 %}
-  {% set state = "bad" %}
-{% elif overview.providers.breaker_open or overview.auth.expired or overview.auth.store_error
-        or overview.providers.healthy < overview.providers.enabled %}
-  {% set state = "warn" %}
-{% endif %}
-{% set paused = overview.gateway_paused|default(false) %}
-{% set running_label = "Шлюз работает" if state == "ok"
-  else ("Шлюз работает с предупреждениями" if state == "warn" else "Нет активных провайдеров") %}
-{% set gateway_label = "Шлюз на паузе" if paused else running_label %}
+<div class="page page--dashboard" data-screen="dashboard">
+  <div class="page-head">
+    <div>
+      <h1 class="h1--long">Шлюз на этом компьютере</h1>
+      <p class="lead">Состояние и что сделать дальше.</p>
+    </div>
+    <div class="page-head__actions" data-dashboard-primary>
+      <span class="skeleton skeleton--button" aria-hidden="true"></span>
+    </div>
+  </div>
 
-<div class="page-head">
-  <div>
-    <h1>Состояние системы</h1>
-    <p class="lead">Локальный OpenAI-совместимый шлюз. Статус на момент загрузки страницы.</p>
+  <div data-dashboard-root aria-busy="true">
+    <span class="visually-hidden">Загрузка…</span>
+    <div class="dashboard-layout" aria-hidden="true">
+      <div class="dashboard-main">
+        <div class="skeleton skeleton--block-88"></div>
+        <div class="skeleton-list">
+          <div class="skeleton skeleton--row-56"></div>
+          <div class="skeleton skeleton--row-56"></div>
+          <div class="skeleton skeleton--row-56"></div>
+        </div>
+      </div>
+      <div class="dashboard-aside">
+        <div class="skeleton skeleton--block-160"></div>
+      </div>
+    </div>
   </div>
 </div>
-
-<section class="status-strip{% if state == 'warn' %} status-strip--warn{% endif %}{% if paused %} status-strip--paused{% endif %}" aria-labelledby="system-status">
-  <div class="status-strip__main">
-    <span class="state-dot state-dot--{{ 'warn' if paused else state }}"
-          data-gateway-state-dot data-default-class="state-dot state-dot--{{ state }}" aria-hidden="true"></span>
-    <h2 class="status-strip__state" id="system-status">
-      <span data-gateway-state data-default-label="{{ running_label }}">{{ gateway_label }}</span>
-    </h2>
-    <span class="status-strip__version">v{{ overview.version }}</span>
-
-    <div class="status-strip__controls">
-      <div class="profile-control" data-requires-js>
-        <span class="profile-control__label">Профиль лимитов</span>
-        <fieldset class="profile-seg" aria-describedby="rate-limit-help">
-          <legend class="visually-hidden">Выберите профиль лимитов</legend>
-          {% set profiles = ["safe", "balanced", "max"] %}
-          {% for value in profiles %}
-          <label class="profile-seg__item">
-            <input type="radio" name="rate-limit-profile" value="{{ value }}" data-rate-limit
-                   {% if overview.rate_limit.profile == value %}checked{% endif %}>
-            <span class="profile-seg__label">{{ value }}</span>
-          </label>
-          {% endfor %}
-        </fieldset>
-        <span class="badge badge--warn" data-rate-limit-pending-badge data-rate-limit-hero-pending
-              title="concurrency ждёт завершения активных запросов"
-              {% if not overview.rate_limit.pending %}hidden{% endif %}>concurrency ждёт</span>
-        <span class="profile-control__status" data-rate-limit-status role="status"><span data-rate-limit-status-text aria-hidden="true"></span><span class="visually-hidden" data-rate-limit-status-detail></span></span>
-        <span class="visually-hidden" data-rate-limit-profile-badge data-rate-limit-hero-profile aria-hidden="true">{{ overview.rate_limit.profile }}</span>
-      </div>
-
-      <div class="gateway-switch" data-gateway-pause data-requires-js>
-        <label class="switch" for="gateway-pause">
-          <input id="gateway-pause" type="checkbox" data-gateway-pause-input
-                 aria-describedby="gateway-pause-hint" {% if paused %}checked{% endif %}>
-          <span class="switch__track" aria-hidden="true"></span>
-          <span class="switch__label">Пауза шлюза</span>
-        </label>
-        <span class="gateway-switch__status" data-gateway-pause-status role="status"></span>
-        <span class="gateway-switch__hint" id="gateway-pause-hint">
-          Клиентские API и <code>/readyz</code> получают 503; UI и <code>/health</code> работают.
-        </span>
-      </div>
-    </div>
-  </div>
-  <dl class="status-strip__facts">
-    <div>
-      <dt>Окружение</dt>
-      <dd><code>{{ overview.environment }}</code></dd>
-    </div>
-    <div>
-      <dt>Uptime</dt>
-      <dd>{{ overview.uptime_seconds|duration }}</dd>
-    </div>
-    <div>
-      <dt>Алиас по умолчанию</dt>
-      <dd><code>{{ overview.default_alias }}</code></dd>
-    </div>
-    <div>
-      <dt>Sticky chat</dt>
-      {% if overview.chat_sessions.enabled_providers %}
-      <dd>
-        <span class="nowrap"><span class="num">{{ overview.chat_sessions.entries|num }}</span> / {{ overview.chat_sessions.max_entries|num }}</span>
-        {% if overview.chat_sessions.active_leases %}
-        <span class="register__note nowrap">· {{ overview.chat_sessions.active_leases|num }} активн.</span>
-        {% endif %}
-      </dd>
-      {% else %}
-      <dd>выключен</dd>
-      {% endif %}
-    </div>
-  </dl>
-  <dl class="status-strip__limits">
-    <div>
-      <dt>RPM клиента</dt>
-      <dd data-limit="rpm">{{ overview.rate_limit.limits.rpm|num if overview.rate_limit.limits.rpm else "∞" }}</dd>
-    </div>
-    <div>
-      <dt>Суточная квота</dt>
-      <dd data-limit="daily">{{ overview.rate_limit.limits.daily_requests|num if overview.rate_limit.limits.daily_requests else "∞" }}</dd>
-    </div>
-    <div>
-      <dt>Общий RPM</dt>
-      <dd data-limit="global_rpm">{{ overview.rate_limit.limits.global_rpm|num if overview.rate_limit.limits.global_rpm else "∞" }}</dd>
-    </div>
-    <div>
-      <dt>Concurrency</dt>
-      <dd>
-        <span class="nowrap"><span data-limit="concurrency">{{ overview.rate_limit.limits.client_max_concurrency|num }}</span> <span class="muted">клиент</span></span>
-        <span aria-hidden="true">·</span>
-        <span class="nowrap"><span data-limit="global_concurrency">{{ overview.rate_limit.limits.global_max_concurrency|num }}</span> <span class="muted">общий</span></span>
-      </dd>
-    </div>
-  </dl>
-  <div class="callout callout--warn" data-rate-limit-warning role="note"
-       {% if overview.rate_limit.profile != "max" %}hidden{% endif %}>
-    <span class="callout__icon">{{ icon("alert", 18) }}</span>
-    <p><strong>Профиль max.</strong> Лимиты шлюза по RPM и суточные квоты отключены.
-      Квоты провайдеров, <code>429</code> и <code>Retry-After</code> продолжают действовать,
-      риск блокировки аккаунта реален.</p>
-  </div>
-  <p class="field__hint status-strip__hint" id="rate-limit-help">
-    Профиль применяется на лету; для постоянного эффекта задайте
-    <code>FP_RATE_LIMIT_PROFILE</code>. <code>0</code> в лимите означает
-    «без ограничения». Источник: <code>{{ overview.rate_limit.source }}</code>.
-    {% if overview.rate_limit.desired and overview.rate_limit.desired != overview.rate_limit.profile %}
-    Желаемый профиль: <code>{{ overview.rate_limit.desired }}</code>.
-    {% endif %}
-  </p>
-  {% if overview.providers.breaker_open or overview.auth.expired or overview.auth.store_error
-        or overview.providers.healthy < overview.providers.enabled
-        or (overview.verifications and (overview.verifications.get("pending", 0) or overview.verifications.get("awaiting_human", 0)))
-        or overview.rate_limit.pending %}
-  <ul class="notice-list">
-    {% if overview.providers.breaker_open %}
-    <li class="notice notice--bad">
-      <span class="state-dot state-dot--bad" aria-hidden="true"></span>
-      <div class="notice__body">
-        <strong>Breaker открыт: {{ overview.providers.breaker_open }}</strong>
-        <p>Запросы к этим провайдерам временно не отправляются. Проверьте health и при необходимости сбросьте breaker.</p>
-      </div>
-      <a class="notice__link" href="/ui/providers">Провайдеры {{ icon("arrow-right", 14) }}</a>
-    </li>
-    {% endif %}
-    {% if overview.providers.enabled > 0 and overview.providers.healthy < overview.providers.enabled %}
-    <li class="notice notice--warn">
-      <span class="state-dot state-dot--warn" aria-hidden="true"></span>
-      <div class="notice__body">
-        <strong>Health check: {{ overview.providers.healthy }} из {{ overview.providers.enabled }}</strong>
-        <p>Часть провайдеров не отвечает.</p>
-      </div>
-      <a class="notice__link" href="/ui/providers">Подробнее {{ icon("arrow-right", 14) }}</a>
-    </li>
-    {% endif %}
-    {% if overview.auth.expired %}
-    <li class="notice notice--bad">
-      <span class="state-dot state-dot--bad" aria-hidden="true"></span>
-      <div class="notice__body">
-        <strong>Истекли токены: {{ overview.auth.expired }}</strong>
-        <p>Обновите авторизацию вручную через CLI: капча и WAF не обходятся автоматически.</p>
-      </div>
-      <a class="notice__link" href="/ui/auth">Авторизация {{ icon("arrow-right", 14) }}</a>
-    </li>
-    {% endif %}
-    {% if overview.auth.store_error %}
-    <li class="notice notice--warn">
-      <span class="state-dot state-dot--warn" aria-hidden="true"></span>
-      <div class="notice__body">
-        <strong>Auth store не читается</strong>
-        <p>Статус токенов может быть неполным. Проверьте файл авторизации.</p>
-      </div>
-      <a class="notice__link" href="/ui/auth">Открыть {{ icon("arrow-right", 14) }}</a>
-    </li>
-    {% endif %}
-    {% if overview.verifications and (overview.verifications.get("pending", 0) or overview.verifications.get("awaiting_human", 0)) %}
-    <li class="notice notice--warn">
-      <span class="state-dot state-dot--warn" aria-hidden="true"></span>
-      <div class="notice__body">
-        <strong>Активные верификации: {{ overview.verifications.get("active", 0) }}</strong>
-        <p>В ожидании: {{ overview.verifications.get("pending", 0) }} ·
-          у человека: {{ overview.verifications.get("awaiting_human", 0) }}.
-          Завершите вход через <code>freeproxy-verify</code>.</p>
-      </div>
-    </li>
-    {% endif %}
-    {% if overview.rate_limit.pending %}
-    <li class="notice notice--warn">
-      <span class="state-dot state-dot--warn" aria-hidden="true"></span>
-      <div class="notice__body">
-        <strong>Новый профиль лимитов применяется частично</strong>
-        <p>Concurrency изменится после завершения активных запросов.</p>
-      </div>
-    </li>
-    {% endif %}
-  </ul>
-  {% endif %}
-</section>
-
-<section class="section" aria-labelledby="metrics-title">
-  <div class="section-head">
-    <h2 id="metrics-title">Сводка</h2>
-    <span class="muted">с запуска процесса</span>
-  </div>
-  <dl class="register">
-    <div class="register__row">
-      <dt>Провайдеры</dt>
-      <dd>
-        <span class="num">{{ overview.providers.enabled }}</span> из {{ overview.providers.total }} включено
-        <span class="register__note">здоровы: {{ overview.providers.healthy }} · выключено: {{ overview.providers.total - overview.providers.enabled }}</span>
-      </dd>
-    </div>
-    <div class="register__row">
-      <dt>Health</dt>
-      <dd>
-        <span class="num">{{ overview.providers.healthy }}</span> из {{ overview.providers.enabled or 0 }}
-        {% if overview.providers.enabled == 0 %}
-        <span class="register__note">нет включённых</span>
-        {% endif %}
-      </dd>
-    </div>
-    <div class="register__row">
-      <dt>Breaker</dt>
-      <dd>
-        <span class="num">{{ overview.providers.breaker_open }}</span> из {{ overview.providers.enabled }}
-        <span class="register__note">открыт</span>
-      </dd>
-    </div>
-    <div class="register__row">
-      <dt>Авторизация</dt>
-      <dd>
-        <span class="num">{{ overview.auth.configured }}</span> настроено
-        {% if overview.auth.expired %}
-        <span class="register__note">истекло: {{ overview.auth.expired }}</span>
-        {% else %}
-        <span class="register__note">без истечений</span>
-        {% endif %}
-        {% if overview.auth.giga %}
-        <span class="register__note">GigaChat:
-          {% if overview.auth.giga == "SET" %}настроен
-          {% elif overview.auth.giga == "INCOMPLETE" %}неполные данные
-          {% else %}не настроен{% endif %}</span>
-        {% endif %}
-      </dd>
-    </div>
-    <div class="register__row">
-      <dt>Запросы</dt>
-      <dd>
-        <span class="num">{{ overview.metrics.gateway_requests|num }}</span>
-        <span class="register__note">клиентских 429: {{ overview.metrics.client_rate_limited|num }}</span>
-      </dd>
-    </div>
-    <div class="register__row">
-      <dt>Ошибки шлюза</dt>
-      <dd>
-        <span class="num">{{ overview.metrics.gateway_errors|num }}</span>
-        <span class="register__note">включая верификацию: {{ overview.metrics.verification_required_errors|num }}</span>
-      </dd>
-    </div>
-    <div class="register__row">
-      <dt>Токены</dt>
-      <dd>
-        <span class="num">{{ (overview.metrics.prompt_tokens + overview.metrics.completion_tokens)|num }}</span>
-        <span class="register__note">prompt {{ overview.metrics.prompt_tokens|num }} · completion {{ overview.metrics.completion_tokens|num }}</span>
-      </dd>
-    </div>
-    <div class="register__row">
-      <dt>Верификации</dt>
-      <dd>
-        {% if overview.verifications %}
-        <span class="num">{{ overview.verifications.get("pending", 0) }}</span> в ожидании
-        <span class="register__note">человек: {{ overview.verifications.get("awaiting_human", 0) }} · активных: {{ overview.verifications.get("active", 0) }}</span>
-        {% else %}
-        <span class="muted">брокер выключен</span>
-        {% endif %}
-      </dd>
-    </div>
-  </dl>
-</section>
 {% endblock %}

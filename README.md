@@ -78,9 +78,9 @@ uv run freeproxy-up
 ```
 
 Ожидается `Gateway is up at http://127.0.0.1:8080.`. На свежем `.env` на безопасном loopback (этот же компьютер, адрес 127.0.0.1)
-команда включает локальный UI без admin-ключа (пароль для защищённого доступа к локальной панели) и открывает «Обзор»
+команда включает локальный UI без admin-ключа (пароль для защищённого доступа к локальной панели) и открывает «Главная»
 (`http://127.0.0.1:8080/ui`) в браузере (если браузер не открылся, откройте адрес сами); существующий реальный
-`FP_ADMIN_API_KEY` сохраняется. Нажмите акцентную кнопку «Чат» в верхнем меню (или откройте `http://127.0.0.1:8080/ui/playground`),
+`FP_ADMIN_API_KEY` сохраняется. Нажмите «Чат» в боковом меню (или откройте `http://127.0.0.1:8080/ui/playground`),
 напишите сообщение и получите ответ. Подробности — [docs/ui.md](docs/ui.md). Остановить шлюз — `uv run freeproxy-down`, посмотреть
 логи — `uv run freeproxy-logs`.
 
@@ -111,7 +111,7 @@ Python 3.12+, [uv](https://docs.astral.sh/uv/), Chrome/Chromium для вход�
   `auto`/`fast`/`coding`/`reasoning`/`vision`/`arena-ai` с fallback ([docs/providers.md](docs/providers.md)); ключи
   `Bearer`/`X-API-Key`, лимиты RPM/сутки/concurrency, очередь, circuit breaker, `Retry-After`
   ([docs/rate-limiting.md](docs/rate-limiting.md)); авторизация/HITL ([docs/auth.md](docs/auth.md),
-  [docs/verification.md](docs/verification.md)); `/ui` ([docs/ui.md](docs/ui.md): первая кнопка «Чат» с безопасным markdown `**жирный**`/`*курсив*`), egress-прокси
+  [docs/verification.md](docs/verification.md)); `/ui` ([docs/ui.md](docs/ui.md): «Чат» с безопасным markdown `**жирный**`/`*курсив*`, тёмная тема и настройки), egress-прокси
   ([docs/egress-proxy.md](docs/egress-proxy.md)), конфиги OpenCode включая `examples/opencode-multi-agent.jsonc`
   ([docs/opencode.md](docs/opencode.md)), `freeproxy-setup` для других агентов.
 
