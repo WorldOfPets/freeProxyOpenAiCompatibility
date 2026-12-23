@@ -21,6 +21,7 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
+from . import state
 from .auth.store import AuthStoreError, TokenStore
 from .auth.yandex_state import yandex_auth_state
 from .cli_io import JsonErrorArgumentParser, json_dumps, make_output_robust
@@ -306,6 +307,9 @@ def _empty_gateway(base_url: str) -> dict[str, Any]:
         "ready_reason": None,
         "source": "none",
         "model_count": None,
+        "paused": None,
+        "pid": None,
+        "stale_pid": None,
         "admin": {
             "configured": False,
             "status": None,
@@ -314,6 +318,38 @@ def _empty_gateway(base_url: str) -> dict[str, Any]:
             "provider_count": None,
         },
     }
+
+
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+        port = parts.port
+        scheme = parts.scheme.lower()
+    except ValueError:
+        return None
+    if scheme not in {"http", "https"} or not host:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+def _gateway_process_fields() -> dict[str, int | None]:
+    """Return ``pid`` for a live recorded process and ``stale_pid`` otherwise."""
+    try:
+        pid = state.read_pid(state.pid_path())
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return {"pid": None, "stale_pid": None}
+    if pid is None:
+        return {"pid": None, "stale_pid": None}
+    try:
+        alive = state.pid_alive(pid)
+    except (OSError, OverflowError, TypeError, ValueError):
+        alive = False
+    if alive:
+        return {"pid": pid, "stale_pid": None}
+    return {"pid": None, "stale_pid": pid}
 
 
 def _probe_gateway(
@@ -338,6 +374,8 @@ def _probe_gateway(
 
             gateway["up"] = 200 <= health.status_code < 300
             body = _json_body(health)
+            if body is not None:
+                gateway["paused"] = False
             if isinstance(body, dict):
                 status = body.get("status")
                 if isinstance(status, str) and status:
@@ -348,6 +386,8 @@ def _probe_gateway(
                 uptime = body.get("uptime_seconds")
                 if isinstance(uptime, (int, float)) and not isinstance(uptime, bool):
                     gateway["uptime_seconds"] = uptime
+                paused = body.get("paused")
+                gateway["paused"] = paused if isinstance(paused, bool) else False
                 providers = body.get("providers")
                 if isinstance(providers, int) and not isinstance(providers, bool):
                     gateway["provider_count"] = providers
@@ -792,6 +832,9 @@ def collect(
     else:
         gateway = _empty_gateway(url)
         admin_providers = {}
+    local_origin = _url_origin(_gateway_base(host, port))
+    if local_origin is not None and _url_origin(url) == local_origin:
+        gateway.update(_gateway_process_fields())
 
     if settings is not None:
         limits = {

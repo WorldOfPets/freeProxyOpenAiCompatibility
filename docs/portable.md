@@ -1,21 +1,17 @@
 # Portable-релизы (Windows и Linux)
 
-Portable-архив: `uv`, лаунчер и wheel FreeProxyAPI без администратора, `sudo`, Python/Node.js/Go; состояние в домашнем каталоге.
+Portable-архив: `uv`, лаунчер и wheel FreeProxyAPI без администратора/`sudo`/Python/Node.js/Go; состояние в домашнем каталоге.
 
 ## Запуск
 
-1. Скачайте Releases: `freeproxyapi-<version>-windows-x64-core.zip` (Windows) или `freeproxyapi-<version>-linux-x64-core.tar.gz` (Linux) и `SHA256SUMS`.
-2. Проверьте checksum: `Get-FileHash -Algorithm SHA256 <файл>` (Windows) или `sha256sum -c SHA256SUMS` (Linux).
-3. Распакуйте в записываемый каталог; запустите `freeproxy-up.cmd` (Windows) / `./freeproxy-up` (Linux).
-4. Данные: `%LOCALAPPDATA%\FreeProxyAPI` (Windows) / `~/.local/share/freeproxy` (Linux); `secrets/` пуст до `freeproxy-auth login <provider>`. Проверьте `/health` и тест (чек-лист ниже); стоп/логи — `freeproxy-down`, `freeproxy-logs`.
+1. Скачайте `freeproxyapi-<version>-{windows-x64-core.zip,linux-x64-core.tar.gz}` и `SHA256SUMS`; проверьте SHA-256 (`Get-FileHash`/`sha256sum -c`).
+2. Распакуйте в записываемый каталог; запустите `freeproxy-up.cmd`/`./freeproxy-up`. Данные: `%LOCALAPPDATA%\FreeProxyAPI`/`~/.local/share/freeproxy`; `secrets/` пуст до логина; `/health` - чек-лист ниже; стоп/логи - `freeproxy-down`, `freeproxy-logs`.
 
-`core` без Chromium: `./install-browser` (`install-browser.cmd`) ставит его в `$FP_HOME/ms-playwright` (или системный Chrome). `browser`: Chromium в `$ROOT/ms-playwright` для офлайн-машин; лаунчеры предпочитают его и не копируют в `FP_HOME`.
+`core` без Chromium: `install-browser` ставит в `$FP_HOME/ms-playwright`/системный Chrome. `browser`: Chromium в `$ROOT/ms-playwright` для офлайна; лаунчеры предпочитают его.
 
 ## Почему uv-bootstrap + wheel
 
-PyInstaller one-folder, Nuitka и Briefcase отклонены: uv-bootstrap + wheel: один код Windows/Linux, hash-locked зависимости. Первый запуск
-берёт `uv` из архива (или `FP_UV`), создаёт venv и Python в `FP_HOME`, ставит wheel и зависимости `requirements.txt` (SHA-256), запускает
-`python -m freeproxy...`; `uv`/Python/кэш — в `FP_HOME`, повторные запуски — без сети.
+PyInstaller one-folder, Nuitka и Briefcase отклонены: uv-bootstrap + wheel: один код Windows/Linux, hash-locked зависимости. Первый запуск берёт `uv` из архива (или `FP_UV`), создаёт venv/Python/зависимости в `FP_HOME`; повторно - без сети.
 
 ## Где лежат данные
 
@@ -43,9 +39,7 @@ ms-playwright/           Chromium для Qwen (core: ./install-browser)
 
 `FP_STATE_DIR` меняет только `state/`; `XDG_STATE_HOME` на Linux работает.
 
-Лаунчер не экспортирует `FP_PROVIDERS_FILE`, `FP_AUTH_STORE_PATH`, `FP_AUTH_BROWSER_DIR`: пути из `$FP_HOME/.env` или дефолтов Python от
-`FP_HOME`. `PLAYWRIGHT_BROWSERS_PATH`: непустая переменная процесса; иначе непустое значение из `$FP_HOME/.env` (`KEY=value` без
-shell/раскрытия переменных); иначе встроенный `ms-playwright` или `$FP_HOME/ms-playwright`.
+Лаунчер берёт пути из `$FP_HOME/.env`/дефолтов Python, не экспортируя `FP_PROVIDERS_FILE`, `FP_AUTH_STORE_PATH`, `FP_AUTH_BROWSER_DIR`. `PLAYWRIGHT_BROWSERS_PATH`: непустая process env; иначе непустая из `$FP_HOME/.env`; иначе встроенный `ms-playwright`/`$FP_HOME/ms-playwright`.
 
 ## Сборка
 
@@ -63,44 +57,37 @@ uv run python packaging/build_portable.py --browser
 uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
 ```
 
-Скрипт распаковывает архив во временный каталог, задаёт `FP_HOME`, запускает `freeproxy-doctor --help` через лаунчер (first-run: bundled `uv`, venv, хэши, wheel, импорт). Ошибки путей/path traversal/опасных членов/битых архивов: `error: ...` в stderr, код `1`; неверные аргументы: `2`, без traceback.
+Скрипт распаковывает архив во временный каталог, задаёт `FP_HOME`, запускает `freeproxy-doctor --help` через лаунчер. Ошибки путей/опасных членов/архивов: `error: ...` в stderr, код `1`; аргументы: `2`, без traceback.
 
-### Чек-лист на чистой виртуальной машине
+### Чек-лист на чистой VM
 
 1. VM без Python/uv/Node.js и прав администратора.
-2. Скачать `*-core.zip`/`*-core.tar.gz` и `SHA256SUMS`, проверить checksum, распаковать в записываемый каталог, запустить `freeproxy-up.cmd` / `./freeproxy-up`.
-3. Проверить `%LOCALAPPDATA%\FreeProxyAPI`/`~/.local/share/freeproxy`; `secrets/` пуст до `freeproxy-auth login <provider>`.
-4. Тест:
+2. Скачать `*-core.zip`/`*-core.tar.gz` и `SHA256SUMS`, сверить checksum, распаковать в записываемый каталог, запустить `freeproxy-up.cmd` / `./freeproxy-up`.
+3. Проверить `%LOCALAPPDATA%\FreeProxyAPI`/`~/.local/share/freeproxy`; `secrets/` пуст до `freeproxy-auth login <provider>`; `/health` и `/v1/chat/completions` (Bearer-ключ).
+4. `freeproxy-down`, `freeproxy-logs`; Linux - `./install-systemd.sh`, `systemctl --user status freeproxy.service`.
 
-   ```bash
-   curl -H "Authorization: Bearer <ключ>" \
-        -H "Content-Type: application/json" \
-        -d '{"model":"auto","messages":[{"role":"user","content":"ping"}]}' \
-        http://127.0.0.1:8080/v1/chat/completions
-   ```
-
-5. `freeproxy-down`, `freeproxy-logs`; Linux — `./install-systemd.sh`, `systemctl --user status freeproxy.service`.
-
-Windows: нужен PowerShell; `FP_HOME` (`%LOCALAPPDATA%\FreeProxyAPI`) только NTFS (exFAT/FAT32 без ACL). Блокировка PowerShell/ACL политикой останавливает лаунчер, а не запускает приложение с незащищёнными секретами.
+Windows: нужен PowerShell; `FP_HOME` только NTFS (exFAT/FAT32 без ACL). Блокировка PowerShell/ACL останавливает лаунчер, а не запускает приложение без защиты.
 
 ## Systemd --user (Linux)
 
-`install-systemd.sh`: unit `~/.config/systemd/user/freeproxy.service` (пути к лаунчеру и `FP_HOME`), затем `systemctl --user enable --now`; root не нужен. Логи: `journalctl --user -u freeproxy.service -f`.
+`install-systemd.sh`: unit `~/.config/systemd/user/freeproxy.service` (лаунчер и `FP_HOME`), `systemctl --user enable --now`. Логи: `journalctl --user -u freeproxy.service -f`.
 
 ## Безопасность
 
 - В архивах нет `.env`, токенов, ключей; `secrets/` при первом логине; `config/providers.json` с пустыми `api_key`.
-- `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), каталог состояния `0700`, `gateway.log` `0600`, без symlink (симлинк/не-каталог/не-обычный
-  файл отклоняются). Windows mode bits не применяет; portable launcher защищает ACL `FP_HOME`, рекурсивно нормализует ACL дочерних файлов
-  при первом запуске; reparse points отклоняются.
-- Завершение процессов проверяет командную строку (`/proc/<pid>/cmdline`, `Win32_Process` или `ps` на macOS/без `/proc`); на macOS дополнительно
-  сверяется реальный исполняемый файл из `ps -o comm=` (`python*`/`freeproxy`), поэтому `tail`/`git`/`cat` с `freeproxy` в аргументах не
-  принимаются за шлюз. Чужие не затрагиваются.
+- `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), state `0700`, `gateway.log` `0600`, symlink/не-каталог/не-обычный файл отклоняются. Windows mode bits не применяет; portable launcher защищает ACL `FP_HOME` и нормализует ACL дочерних файлов; reparse points отклоняются.
+- Завершение процессов сверяет командную строку (`/proc/<pid>/cmdline`, `Win32_Process`, `ps`); на macOS - `ps -o comm=` (`python*`/`freeproxy`), чтобы `tail`/`git`/`cat` с `freeproxy` не считались шлюзом.
 
 ## CI и релизы
 
-`.github/workflows/release.yml` (тег `v*`, Windows + Linux): lint/format/тесты, core/browser-архивы, smoke core, публикация архивов,
-`SHA256SUMS`, CycloneDX SBOM в GitHub Release. `ci.yml`: тесты на `ubuntu-latest`, `windows-latest` и hosted Intel-раннере `macos-15-intel`
-(отдельный job `test-macos`), core-архивы собираются/проверяются только на Windows и Linux; POSIX-тесты помечены `requires_posix`
-и пропускаются на Windows. macOS в CI проверяется только тестами — portable-сборка для macOS не выпускается.
+`.github/workflows/release.yml` (тег `v*`, Windows + Linux): lint/format/тесты, core/browser-архивы, smoke core, публикация, `SHA256SUMS`, CycloneDX SBOM. `ci.yml`: тесты `ubuntu-latest`, `windows-latest`, `macos-15-intel` (`test-macos`); POSIX-тесты помечены `requires_posix` (skip на Windows); macOS только тестами.
 Версионирование, CHANGELOG, пересборка snapshot: [CONTRIBUTING.md](../CONTRIBUTING.md#releases).
+
+## Desktop runtime (офлайн)
+
+```bash
+uv run python packaging/desktop/build_runtime.py
+uv run python packaging/desktop/smoke_runtime.py --relocate
+```
+
+Пины PBS: `packaging/desktop/runtime_pins.json` (Windows/Linux x64, CPython 3.12.16, `install_only_stripped`); URL только `https://github.com/astral-sh/python-build-standalone/releases/download/...` (редиректы только GitHub hosts). Архив: `packaging/desktop/dist/<platform>/runtime.zip`; entrypoint: `python/python.exe` (Windows) / `python/bin/python3` (Linux); `runtime_manifest.json` без секретов; кэш gitignored; лимиты распаковки ≤10000 членов/1 GiB. Smoke распаковывает во временный путь с allowlist env (без секретов/прокси), задаёт `FP_HOME`, проверяет `freeproxy.contract.cli status --no-network` и импорт.

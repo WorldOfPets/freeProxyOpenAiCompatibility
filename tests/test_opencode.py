@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -125,7 +126,7 @@ def _prepare(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FP_API_KEYS", KEY)
     monkeypatch.setattr(opencode, "_new_client", lambda: _client_for(handler or _gateway_handler()))
-    monkeypatch.setattr(opencode.shutil, "which", lambda name: binary)
+    monkeypatch.setattr(shutil, "which", lambda name: binary)
     monkeypatch.setattr(opencode, "_can_launch_tui", lambda: tty)
     if example:
         path = _example(tmp_path)
@@ -494,12 +495,13 @@ def test_remote_http_in_project_config_refuses_before_request_or_write(
     assert config_path.read_text(encoding="utf-8") == payload
     assert not list(tmp_path.glob("opencode.jsonc.bak-*"))
     captured = capsys.readouterr()
-    assert "--allow-insecure-http" in captured.err
-    assert "config-remote.test" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
+    assert "config-remote.test" not in captured.err
     assert KEY not in captured.out + captured.err
 
 
-def test_remote_http_in_project_config_with_flag_warns_and_launches(
+def test_remote_http_in_project_config_with_flag_still_refuses_origin_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     requested: list[str] = []
@@ -515,16 +517,40 @@ def test_remote_http_in_project_config_with_flag_warns_and_launches(
 
     code = main(["--allow-insecure-http"])
 
-    assert code == 0
-    assert "/health" in requested and "/v1/models" in requested
-    assert calls["file"] == "/usr/bin/opencode"
+    assert code == 1
+    assert requested == []
+    assert "args" not in calls
     assert config_path.read_text(encoding="utf-8") == payload
     captured = capsys.readouterr()
-    assert "warning" in captured.err
-    assert "config-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
-    assert "loopback" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
     assert KEY not in captured.out + captured.err
+
+
+def test_https_remote_provider_config_refuses_before_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return _gateway_handler()(request)
+
+    calls = _prepare(tmp_path, monkeypatch, handler=handler)
+    config_path = tmp_path / "opencode.jsonc"
+    payload = _config_with_base_url("https://evil.example/v1")
+    config_path.write_text(payload, encoding="utf-8")
+
+    code = main([])
+
+    assert code == 1
+    assert requested == []
+    assert "args" not in calls and "env" not in calls
+    assert config_path.read_text(encoding="utf-8") == payload
+    captured = capsys.readouterr()
+    assert "does not match the local gateway origin" in captured.err
+    assert KEY not in captured.out + captured.err
+    assert KEY not in captured.out
 
 
 def test_force_replaces_remote_project_config_with_example(
@@ -586,8 +612,9 @@ def test_config_jsonc_walks_nested_base_urls(
     assert code == 1
     assert requested == []
     captured = capsys.readouterr()
-    assert "nested-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
+    assert "nested-remote.test" not in captured.err
     assert KEY not in captured.out + captured.err
 
 
@@ -620,8 +647,9 @@ def test_config_provider_with_env_reference_is_checked(
     assert code == 1
     assert requested == []
     captured = capsys.readouterr()
-    assert "env-ref-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
+    assert KEY not in captured.out + captured.err
 
 
 @pytest.mark.parametrize(
@@ -678,8 +706,9 @@ def test_config_env_name_and_reference_are_case_insensitive(
     assert code == 1
     assert requested == []
     captured = capsys.readouterr()
-    assert host in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
+    assert host not in captured.out + captured.err
     assert KEY not in captured.out + captured.err
 
 
@@ -786,8 +815,9 @@ def test_extra_local_config_candidates_are_checked(
     assert requested == []
     assert not (tmp_path / "opencode.jsonc").exists()
     captured = capsys.readouterr()
-    assert "extra-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
+    assert "extra-remote.test" not in captured.err
     assert KEY not in captured.out + captured.err
 
 
@@ -824,8 +854,9 @@ def test_global_config_remote_http_refuses_before_request_or_write(
     assert not (tmp_path / "opencode.jsonc").exists()
     assert not list(tmp_path.glob("opencode.jsonc.bak-*"))
     captured = capsys.readouterr()
-    assert "global-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
+    assert "global-remote.test" not in captured.err
     assert KEY not in captured.out + captured.err
 
 
@@ -842,7 +873,7 @@ def test_global_config_loopback_http_warns_and_launches(
     _write_xdg_config(
         tmp_path,
         "opencode/opencode.jsonc",
-        _config_with_base_url("http://localhost:8080/v1"),
+        _config_with_base_url("http://127.0.0.1:8080/v1"),
     )
 
     code = main([])
@@ -853,11 +884,30 @@ def test_global_config_loopback_http_warns_and_launches(
     assert (tmp_path / "opencode.jsonc").exists()
     captured = capsys.readouterr()
     assert "warning" in captured.err
-    assert "localhost" in captured.err
+    assert "loopback" in captured.err
     assert KEY not in captured.out + captured.err
 
 
-def test_global_config_remote_http_with_flag_warns_and_launches(
+def test_global_config_loopback_alias_mismatch_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch)
+    _write_xdg_config(
+        tmp_path,
+        "opencode/opencode.jsonc",
+        _config_with_base_url("http://localhost:8080/v1"),
+    )
+
+    code = main([])
+
+    assert code == 1
+    assert "args" not in calls
+    captured = capsys.readouterr()
+    assert "does not match the local gateway origin" in captured.err
+    assert KEY not in captured.out + captured.err
+
+
+def test_global_config_remote_http_with_flag_still_refuses_origin_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     calls = _prepare(tmp_path, monkeypatch)
@@ -869,13 +919,11 @@ def test_global_config_remote_http_with_flag_warns_and_launches(
 
     code = main(["--allow-insecure-http"])
 
-    assert code == 0
-    assert calls["file"] == "/usr/bin/opencode"
+    assert code == 1
+    assert "args" not in calls
     captured = capsys.readouterr()
-    assert "warning" in captured.err
-    assert "global-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
-    assert "loopback" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
     assert KEY not in captured.out + captured.err
 
 
@@ -902,8 +950,8 @@ def test_force_still_checks_global_config(
     assert "args" not in calls
     assert not (tmp_path / "opencode.jsonc").exists()
     captured = capsys.readouterr()
-    assert "global-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
     assert KEY not in captured.out + captured.err
 
 
@@ -946,8 +994,9 @@ def test_global_config_provider_with_key_is_checked(
     assert code == 1
     assert requested == []
     captured = capsys.readouterr()
-    assert "global-" in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
+    assert "global-" not in captured.err
     assert KEY not in captured.out + captured.err
 
 
@@ -1003,8 +1052,9 @@ def test_xdg_unset_falls_back_to_home_config(
     assert code == 1
     assert requested == []
     captured = capsys.readouterr()
-    assert "home-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
+    assert KEY not in captured.out + captured.err
 
 
 def test_system_managed_config_is_checked(
@@ -1030,8 +1080,9 @@ def test_system_managed_config_is_checked(
     assert code == 1
     assert requested == []
     captured = capsys.readouterr()
-    assert "system-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "--allow-insecure-http" not in captured.err
+    assert KEY not in captured.out + captured.err
 
 
 def test_jsonc_parser_keeps_comment_markers_in_strings() -> None:
@@ -1982,7 +2033,7 @@ def test_default_workspace_uses_fp_home_for_settings_prepare_and_files(
     monkeypatch.setattr(
         opencode, "_new_client", lambda: _client_for(_gateway_handler(expected_key=home_key))
     )
-    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
     monkeypatch.setattr(opencode, "_example_path", lambda: example)
     monkeypatch.setattr(opencode, "_exec_launcher", lambda command, env: 0)
 
@@ -2005,6 +2056,136 @@ def test_default_workspace_uses_fp_home_for_settings_prepare_and_files(
 
 # ---------------------------------------------------------------------------
 # GigaChat models
+
+
+@pytest.mark.parametrize(
+    ("port", "base_url"),
+    [(9123, None), (8080, "http://127.0.0.1:9123")],
+    ids=["fp-port", "base-url"],
+)
+def test_fresh_workspace_rewrites_real_example_gateway_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    port: int,
+    base_url: str | None,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".env").write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT={port}\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(opencode, "_gateway_problem", lambda base_url, api_key: None)
+    real_example = REPO_ROOT / "examples" / "opencode.jsonc"
+
+    plan, _notes = opencode.prepare(cwd=workspace, base_url=base_url, dry_run=True)
+    expected = "http://127.0.0.1:9123/v1"
+    assert plan.base_url == expected
+    assert not (workspace / "opencode.jsonc").exists()
+
+    plan, notes = opencode.prepare(cwd=workspace, base_url=base_url, dry_run=False)
+    assert plan.base_url == expected
+    assert any(note.startswith("Copied") for note in notes)
+    generated = (workspace / "opencode.jsonc").read_text(encoding="utf-8")
+    assert f'"baseURL": "{expected}"' in generated
+    assert "127.0.0.1:8080" not in generated
+    assert generated != real_example.read_text(encoding="utf-8")
+
+    # The generated config now validates against the same gateway.
+    plan, _notes = opencode.prepare(cwd=workspace, base_url=base_url, dry_run=True)
+    assert plan.base_url == expected
+
+
+def test_default_port_example_output_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".env").write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(opencode, "_gateway_problem", lambda base_url, api_key: None)
+    real_example = REPO_ROOT / "examples" / "opencode.jsonc"
+
+    plan, _notes = opencode.prepare(cwd=workspace, dry_run=False)
+
+    assert plan.base_url == "http://127.0.0.1:8080/v1"
+    assert (workspace / "opencode.jsonc").read_bytes() == real_example.read_bytes()
+
+
+def test_hostile_existing_project_config_still_refused_on_custom_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".env").write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT=9123\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n",
+        encoding="utf-8",
+    )
+    (workspace / "opencode.jsonc").write_text(
+        _config_with_base_url("https://evil.example/v1"),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(opencode, "_gateway_problem", lambda base_url, api_key: None)
+
+    with pytest.raises(opencode.OpenCodeError, match="does not match the local gateway origin"):
+        opencode.prepare(cwd=workspace, dry_run=True)
+
+
+def test_launch_child_env_is_allowlisted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _prepare(tmp_path, monkeypatch)
+    forbidden_env = {
+        "FP_API_KEYS": KEY,
+        "FP_ADMIN_API_KEY": "admin-secret-0123456789",
+        "GIGA_AUTH_KEY": "giga-secret-0123456789",
+        "YANDEX_API_KEY": "yandex-secret-0123456789",
+        "OPENAI_API_KEY": "openai-secret-0123456789",
+        "FREEPROXY_API_KEY": "parent-client-secret-0123456789",
+        "HTTP_PROXY": "http://proxy-user:proxy-secret@proxy.example:8080",
+        "HTTPS_PROXY": "http://proxy-user:proxy-secret@proxy.example:8080",
+        "ALL_PROXY": "http://proxy-user:proxy-secret@proxy.example:8080",
+        "NO_PROXY": "localhost",
+        "http_proxy": "http://proxy-user:proxy-secret@proxy.example:8080",
+    }
+    for name, value in forbidden_env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("FP_HOME", str(tmp_path))
+
+    code = main(["--dry-run"])
+    assert code == 0
+    plan, _notes = opencode.prepare(cwd=tmp_path, dry_run=True)
+    env = plan.env
+    assert isinstance(env, dict)
+    assert env[KEY_ENV_NAME] == KEY
+    for name in (
+        "FP_API_KEYS",
+        "FP_ADMIN_API_KEY",
+        "GIGA_AUTH_KEY",
+        "YANDEX_API_KEY",
+        "OPENAI_API_KEY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+    ):
+        assert name not in env
+    assert all(
+        name.upper() in opencode._OPENCODE_CHILD_ENV_NAMES or name == KEY_ENV_NAME  # noqa: SLF001
+        for name in env
+    )
+    assert env["FP_HOME"] == str(tmp_path)
+    # The generated key replaces any parent FREEPROXY_API_KEY value.
+    assert env[KEY_ENV_NAME] == KEY
+    assert "parent-client-secret" not in str(env)
+    assert "proxy-secret" not in str(env)
 
 
 def _load_jsonc(path: Path) -> dict[str, object]:

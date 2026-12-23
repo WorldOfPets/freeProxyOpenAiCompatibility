@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import getpass
+import io
 import json
 import os
 import shutil
@@ -10,7 +11,6 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -48,7 +48,7 @@ def clean_contract_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr("builtins.input", _no_input)
     monkeypatch.setattr(getpass, "getpass", _no_input)
     monkeypatch.setattr(opencode, "_SYSTEM_CONFIG_PATHS", ())
-    monkeypatch.setattr(commands.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
 
 
 class _NoBrowser:
@@ -80,6 +80,42 @@ def _run_ctl(
     assert captured.out.count("\n") == 1
     payload = json.loads(captured.out)
     return code, payload, captured.out, captured.err
+
+
+def _fake_probe_popen(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    output: bytes = b"",
+    returncode: int | None = 0,
+    calls: list[tuple[list[str], dict[str, Any]]] | None = None,
+) -> list[Any]:
+    created: list[Any] = []
+
+    class FakePopen:
+        def __init__(self, command: list[str], **kwargs: Any) -> None:
+            self.command = list(command)
+            self.kwargs = dict(kwargs)
+            self.stdout = io.BytesIO(output)
+            self.returncode = returncode
+            self.killed = 0
+            if calls is not None:
+                calls.append((self.command, self.kwargs))
+            created.append(self)
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired(self.command, timeout or 0)
+            return self.returncode
+
+        def kill(self) -> None:
+            self.killed += 1
+            self.returncode = -9
+
+    monkeypatch.setattr(commands.subprocess, "Popen", FakePopen)
+    return created
 
 
 def _serve_up(
@@ -1186,13 +1222,8 @@ def test_opencode_status_reports_version_from_mocked_binary(
     secret = "client-secret-0123456789abcdef"
     monkeypatch.setenv("FP_API_KEYS", secret)
     calls: list[tuple[list[str], dict[str, Any]]] = []
-    monkeypatch.setattr(commands.shutil, "which", lambda name: "/usr/bin/opencode")
-
-    def fake_run(command: list[str], **kwargs: Any) -> SimpleNamespace:
-        calls.append((command, kwargs))
-        return SimpleNamespace(returncode=0, stdout="opencode 1.2.3\n", stderr="debug secret?")
-
-    monkeypatch.setattr(commands.subprocess, "run", fake_run)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
+    _fake_probe_popen(monkeypatch, output=b"opencode 1.2.3\n", calls=calls)
 
     code, payload, out, _ = _run_ctl(capsys, "opencode", "status")
 
@@ -1206,7 +1237,6 @@ def test_opencode_status_reports_version_from_mocked_binary(
     assert len(calls) == 1
     assert calls[0][0] == ["/usr/bin/opencode", "--version"]
     kwargs = calls[0][1]
-    assert kwargs["timeout"] == commands.OPENCODE_VERSION_TIMEOUT_SECONDS
     assert "FP_API_KEYS" not in kwargs["env"]
     assert secret not in out
     assert "debug secret?" not in out
@@ -1218,12 +1248,9 @@ def test_opencode_status_version_timeout_is_warning(
     monkeypatch.chdir(tmp_path)
     secret = "client-secret-0123456789abcdef"
     monkeypatch.setenv("FP_API_KEYS", secret)
-    monkeypatch.setattr(commands.shutil, "which", lambda name: "/usr/bin/opencode")
-
-    def timeout(command: list[str], **kwargs: Any) -> SimpleNamespace:
-        raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 0))
-
-    monkeypatch.setattr(commands.subprocess, "run", timeout)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(commands, "OPENCODE_VERSION_TIMEOUT_SECONDS", 0.05)
+    created = _fake_probe_popen(monkeypatch, returncode=None)
 
     code, payload, out, _ = _run_ctl(capsys, "opencode", "status")
 
@@ -1231,6 +1258,7 @@ def test_opencode_status_version_timeout_is_warning(
     assert payload["data"]["binary"] == "opencode"
     assert payload["data"]["version"] is None
     assert payload["warnings"] == ["opencode --version timed out"]
+    assert created and created[0].killed >= 1
     assert secret not in out
 
 
@@ -1240,12 +1268,12 @@ def test_opencode_status_version_failure_is_safe(
     monkeypatch.chdir(tmp_path)
     secret = "client-secret-0123456789abcdef"
     monkeypatch.setenv("FP_API_KEYS", secret)
-    monkeypatch.setattr(commands.shutil, "which", lambda name: "/usr/bin/opencode")
-
-    def failing(command: list[str], **kwargs: Any) -> SimpleNamespace:
-        return SimpleNamespace(returncode=1, stdout=f"token={secret} 1.2.3", stderr=secret)
-
-    monkeypatch.setattr(commands.subprocess, "run", failing)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
+    _fake_probe_popen(
+        monkeypatch,
+        output=f"token={secret} 1.2.3".encode(),
+        returncode=1,
+    )
 
     code, payload, out, _ = _run_ctl(capsys, "opencode", "status")
 
@@ -1254,6 +1282,25 @@ def test_opencode_status_version_failure_is_safe(
     assert payload["warnings"] == ["opencode --version exited with code 1"]
     assert secret not in out
     assert "1.2.3" not in out
+
+
+def test_opencode_status_version_overflow_kills_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
+    created = _fake_probe_popen(
+        monkeypatch,
+        output=b"1.2.3\n" + b"x" * (commands.OPENCODE_VERSION_OUTPUT_LIMIT + 100),
+        returncode=None,
+    )
+
+    code, payload, _out, _ = _run_ctl(capsys, "opencode", "status")
+
+    assert code == 0
+    assert payload["data"]["version"] is None
+    assert payload["warnings"] == ["opencode --version output exceeded limit"]
+    assert created and created[0].killed >= 1
 
 
 def test_opencode_launch_plan_reports_env_names_only(
@@ -1272,7 +1319,7 @@ def test_opencode_launch_plan_reports_env_names_only(
     )
     monkeypatch.setattr(opencode, "_gateway_problem", lambda base_url, api_key: None)
     binary = tmp_path / "bin" / "opencode.CMD"
-    monkeypatch.setattr(opencode.shutil, "which", lambda name: str(binary))
+    monkeypatch.setattr(shutil, "which", lambda name: str(binary))
 
     code, payload, out, _ = _run_ctl(capsys, "opencode", "launch-plan")
 
@@ -1314,7 +1361,7 @@ def test_opencode_launch_plan_launcher_args(
         lambda root, *, force_config, dry_run: [],
     )
     monkeypatch.setattr(opencode, "_gateway_problem", lambda base_url, api_key: None)
-    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
 
     code, payload, out, _ = _run_ctl(
         capsys,
@@ -1423,7 +1470,7 @@ def test_opencode_launch_plan_reads_fp_home_not_cwd(
         return None
 
     monkeypatch.setattr(opencode, "_gateway_problem", fake_problem)
-    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
 
     code, payload, out, _ = _run_ctl(capsys, "opencode", "launch-plan")
 
@@ -2132,6 +2179,21 @@ def test_opencode_launch_plan_is_executable_with_fake_binary(
             f"FP_HOST=127.0.0.1\nFP_PORT={port}\nFP_API_KEYS={KEY}\nFP_ALLOW_ANONYMOUS=false\n",
             encoding="utf-8",
         )
+        (workspace / "opencode.jsonc").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "freeproxy": {
+                            "env": ["FREEPROXY_API_KEY"],
+                            "settings": {
+                                "baseURL": f"http://127.0.0.1:{port}/v1",
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
         other = tmp_path / "other"
         other.mkdir()
         bin_dir = tmp_path / "bin"
@@ -2140,13 +2202,14 @@ def test_opencode_launch_plan_is_executable_with_fake_binary(
         if os.name == "nt":
             fake = bin_dir / "opencode.cmd"
             fake.write_text(
-                '@echo off\r\necho %FREEPROXY_API_KEY% > "%FAKE_OPENCODE_MARKER%"\r\nexit /b 0\r\n',
+                f'@echo off\r\necho %FREEPROXY_API_KEY% > "{marker}"\r\nexit /b 0\r\n',
                 encoding="ascii",
             )
         else:
             fake = bin_dir / "opencode"
+            quoted_marker = "'" + str(marker).replace("'", "'\"'\"'") + "'"
             fake.write_text(
-                '#!/bin/sh\nprintf "%s" "$FREEPROXY_API_KEY" > "$FAKE_OPENCODE_MARKER"\nexit 0\n',
+                f'#!/bin/sh\nprintf "%s" "$FREEPROXY_API_KEY" > {quoted_marker}\nexit 0\n',
                 encoding="utf-8",
             )
             fake.chmod(0o755)
@@ -2154,7 +2217,7 @@ def test_opencode_launch_plan_is_executable_with_fake_binary(
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
         monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
         monkeypatch.chdir(other)
-        monkeypatch.setattr(commands.shutil, "which", REAL_WHICH)
+        monkeypatch.setattr(shutil, "which", REAL_WHICH)
 
         code, payload, out, _ = _run_ctl(
             capsys, "opencode", "launch-plan", "--model", "freeproxy/test"
@@ -2172,6 +2235,7 @@ def test_opencode_launch_plan_is_executable_with_fake_binary(
         assert data["launcher"] == "freeproxy-opencode"
         assert data["tty_required"] is True
         assert data["non_tty_flag"] == "--allow-non-tty"
+        assert data["portable"] is True
         assert data["launcher_args"] == ["--model", "freeproxy/test"]
         assert data["command"].lower().startswith("opencode")
         assert json.dumps(workspace_text)[1:-1] in out
@@ -2180,7 +2244,6 @@ def test_opencode_launch_plan_is_executable_with_fake_binary(
         env = dict(os.environ)
         env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg-subprocess")
         env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-        env["FAKE_OPENCODE_MARKER"] = str(marker)
         src = str(ROOT / "src")
         env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         command = [
@@ -2608,7 +2671,7 @@ def test_launch_plan_preserves_long_workspace_segment_and_redacts_seeded_secret(
         lambda root, *, force_config, dry_run: [],
     )
     monkeypatch.setattr(opencode, "_gateway_problem", lambda base_url, api_key: None)
-    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
 
     code, payload, out, _ = _run_ctl(capsys, "opencode", "launch-plan")
 

@@ -43,4 +43,6 @@ Thumbs.db
 # Build artifacts
 dist/
 build/
+packaging/desktop/cache/
+packaging/desktop/dist/
 *.egg-info/

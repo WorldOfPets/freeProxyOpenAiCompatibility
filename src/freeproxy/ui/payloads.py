@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -467,8 +466,13 @@ OPENCODE_SETTINGS_ERROR = "Не удалось прочитать настрой
 
 
 def _opencode_status_sync(state: Any) -> dict[str, Any]:
-    binary = shutil.which("opencode")
-    snapshot = opencode.status_snapshot(binary=binary, settings=state.settings)
+    resolution = opencode.resolve_binary()
+    binary = resolution.path
+    snapshot = opencode.status_snapshot(
+        binary=binary,
+        settings=state.settings,
+        source=resolution.source,
+    )
     return {
         "found": binary is not None,
         "binary": Path(binary).name if binary is not None else None,

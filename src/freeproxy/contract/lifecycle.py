@@ -150,12 +150,14 @@ def _start_unlocked(
     *,
     timeout: float,
     allow_insecure_http: bool,
+    force: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     with capture_streams() as (out, err):
         try:
             result = up.run_noninteractive(
                 timeout=timeout,
                 allow_insecure_http=allow_insecure_http,
+                force=force,
             )
         except up.UpError as exc:
             raise _start_error(exc, timeout=timeout) from None
@@ -186,9 +188,14 @@ def _start_unlocked(
 def start_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     timeout = float(getattr(args, "timeout", up.DEFAULT_TIMEOUT))
     allow_insecure_http = bool(getattr(args, "allow_insecure_http", False))
+    force = bool(getattr(args, "force", False))
     lock_timeout = _resolve_lock_timeout(args, timeout)
     with _gateway_lock(lock_timeout):
-        return _start_unlocked(timeout=timeout, allow_insecure_http=allow_insecure_http)
+        return _start_unlocked(
+            timeout=timeout,
+            allow_insecure_http=allow_insecure_http,
+            force=force,
+        )
 
 
 def stop_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
@@ -200,6 +207,7 @@ def stop_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
 def restart_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     timeout = float(getattr(args, "timeout", up.DEFAULT_TIMEOUT))
     allow_insecure_http = bool(getattr(args, "allow_insecure_http", False))
+    force = bool(getattr(args, "force", False))
     lock_timeout = _resolve_lock_timeout(args, timeout)
     with _gateway_lock(lock_timeout):
         try:
@@ -214,6 +222,7 @@ def restart_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]
         start_data, warnings = _start_unlocked(
             timeout=timeout,
             allow_insecure_http=allow_insecure_http,
+            force=force,
         )
     return {**start_data, "stop": stop_data}, warnings
 
