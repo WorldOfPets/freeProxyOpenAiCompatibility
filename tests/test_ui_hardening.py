@@ -619,6 +619,9 @@ async def test_overview_healthy_counts_only_enabled_providers() -> None:
     assert body["providers"]["total"] == 3
     assert body["providers"]["enabled"] == 2
     assert body["providers"]["healthy"] == 1
+    # The SimpleNamespace health fakes carry no ``checked`` marker.
+    assert body["providers"]["checked"] == 0
+    assert body["providers"]["unchecked"] == 2
 
 
 def test_log_buffer_page_returns_one_consistent_view() -> None:

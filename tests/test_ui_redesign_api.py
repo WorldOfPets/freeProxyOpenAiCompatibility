@@ -31,7 +31,7 @@ from freeproxy.verification.models import (
     VerificationSession,
 )
 
-from .conftest import gateway, make_config, make_settings
+from .conftest import gateway, make_config, make_provider, make_settings
 
 CSRF_META = re.compile(r'name="csrf-token" content="([^"]+)"')
 CSRF_INPUT = re.compile(r'name="csrf_token" value="([^"]+)"')
@@ -128,6 +128,193 @@ async def test_ui_models_and_providers_report_chat_reuse() -> None:
         after_disable = (await client.get("/ui/api/models")).json()
         auto = next(item for item in after_disable["aliases"] if item["name"] == "auto")
         assert auto["chat_reuse"] is False
+
+
+@pytest.mark.asyncio
+async def test_ui_overview_provider_readiness_checked_and_unchecked() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"healthy": True})
+
+    base = make_config()
+    disabled = base.providers[0].model_copy(update={"enabled": False})
+    config = ProxyConfig(providers=[disabled, *base.providers[1:]], aliases=base.aliases)
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (app, client):
+        csrf = await _loopback_csrf(client)
+        fresh = (await client.get("/ui/api/overview")).json()["providers"]
+        assert fresh == {
+            "total": 3,
+            "enabled": 2,
+            "healthy": 0,
+            "checked": 0,
+            "unchecked": 2,
+            "auth_required": 2,
+            "breaker_open": 0,
+        }
+
+        # A disabled provider's health never contributes to checked/healthy.
+        disabled_runtime = app.state.runtimes["glm"]
+        disabled_runtime._health = HealthResult(  # noqa: SLF001
+            ok=True, status_code=200, latency_ms=1.0
+        )
+        disabled_runtime._health_checked_at = time.monotonic()  # noqa: SLF001
+        with_disabled_checked = (await client.get("/ui/api/overview")).json()["providers"]
+        assert with_disabled_checked["checked"] == 0
+        assert with_disabled_checked["healthy"] == 0
+        assert with_disabled_checked["unchecked"] == 2
+        assert with_disabled_checked["auth_required"] == 2
+
+        checked = await client.post(
+            "/ui/api/providers/qwen/check",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert checked.status_code == 200
+        after = (await client.get("/ui/api/overview")).json()["providers"]
+        assert after["enabled"] == 2
+        assert after["checked"] == 1
+        assert after["unchecked"] == 1
+        assert after["healthy"] == 1
+
+
+@pytest.mark.asyncio
+async def test_ui_overview_provider_auth_required_counts_enabled_non_none() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    pollinations = make_provider(
+        "pollinations",
+        base_url="https://text.pollinations.ai",
+        prefix="pollinations",
+        models=["openai-fast"],
+        default_model="openai-fast",
+        auth_mode="none",
+        demo=True,
+        health_url="https://text.pollinations.ai/models",
+    )
+    custom = make_provider(
+        "custom",
+        base_url="https://custom.test/v1",
+        prefix="custom",
+        models=["custom-1"],
+        default_model="custom-1",
+        auth_required=False,
+    )
+    only_no_auth = ProxyConfig(
+        providers=[pollinations, custom],
+        aliases={"auto": ["pollinations/openai-fast", "custom/custom-1"]},
+    )
+    async with gateway(make_settings(admin_api_key=""), only_no_auth, handler) as (
+        _app,
+        client,
+    ):
+        await _loopback_csrf(client)
+        fresh = (await client.get("/ui/api/overview")).json()["providers"]
+        assert fresh["enabled"] == 2
+        assert fresh["auth_required"] == 0
+        assert fresh["unchecked"] == 2
+
+    base = make_config()
+    disabled_store = base.providers[0].model_copy(update={"enabled": False})
+    giga = make_provider(
+        "giga",
+        base_url="http://giga.native",
+        prefix="giga",
+        models=["GigaChat-3-Ultra"],
+        default_model="GigaChat-3-Ultra",
+        auth_mode="none",
+        health_url="http://giga.native/health",
+    )
+    disabled_arena = make_provider(
+        "arena",
+        base_url="https://arena.test/v1",
+        prefix="arena",
+        models=["arena-chat"],
+        default_model="arena-chat",
+        auth_mode="none",
+    ).model_copy(update={"enabled": False})
+    mixed = ProxyConfig(
+        providers=[
+            disabled_store,
+            *base.providers[1:],
+            giga,
+            disabled_arena,
+            pollinations,
+            custom,
+        ],
+        aliases={"auto": ["qwen/qwen3.7-max", "deepseek/deepseek-chat"]},
+    )
+    async with gateway(make_settings(admin_api_key=""), mixed, handler) as (_app, client):
+        await _loopback_csrf(client)
+        summary = (await client.get("/ui/api/overview")).json()["providers"]
+        assert summary["total"] == 7
+        assert summary["enabled"] == 5  # qwen, deepseek, giga, pollinations, custom
+        assert summary["auth_required"] == 3  # qwen, deepseek, giga
+
+
+@pytest.mark.asyncio
+async def test_ui_providers_auth_kind_for_store_giga_and_custom() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    base = make_config()
+    extras = [
+        make_provider(
+            "giga",
+            base_url="http://giga.native",
+            prefix="giga",
+            models=["GigaChat-3-Ultra"],
+            default_model="GigaChat-3-Ultra",
+            auth_mode="none",
+            health_url="http://giga.native/health",
+        ).model_copy(update={"enabled": False}),
+        make_provider(
+            "arena",
+            base_url="https://arena.test/v1",
+            prefix="arena",
+            models=["arena-chat"],
+            default_model="arena-chat",
+            auth_mode="none",
+        ).model_copy(update={"enabled": False}),
+        make_provider(
+            "yandex",
+            base_url="https://yandex.test/v1",
+            prefix="yandex",
+            models=["yandexgpt-5.1"],
+            default_model="yandexgpt-5.1",
+            auth_mode="api-key",
+            auth_required=False,
+        ).model_copy(update={"enabled": False}),
+        make_provider(
+            "pollinations",
+            base_url="https://text.pollinations.ai",
+            prefix="pollinations",
+            models=["openai-fast"],
+            default_model="openai-fast",
+            auth_mode="none",
+            demo=True,
+            health_url="https://text.pollinations.ai/models",
+        ).model_copy(update={"enabled": False}),
+        make_provider(
+            "custom",
+            base_url="https://custom.test/v1",
+            prefix="custom",
+            models=["custom-1"],
+            default_model="custom-1",
+            auth_required=False,
+        ).model_copy(update={"enabled": False}),
+    ]
+    config = ProxyConfig(providers=[*base.providers, *extras], aliases=base.aliases)
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (_app, client):
+        await _loopback_csrf(client)
+        data = (await client.get("/ui/api/providers")).json()
+
+    by_id = {item["id"]: item for item in data["providers"]}
+    for provider_id in ("deepseek", "qwen", "glm", "arena", "yandex"):
+        assert by_id[provider_id]["auth_kind"] == "store", provider_id
+    assert by_id["giga"]["auth_kind"] == "giga"
+    assert by_id["pollinations"]["auth_kind"] == "none"
+    assert by_id["custom"]["auth_kind"] == "none"
+    assert "auth_kind" in by_id["pollinations"]
+    assert "auth_kind" in by_id["custom"]
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,9 @@ import {
 
 const POLL_MS = 2000;
 const MAX_ENTRIES = 500;
+const PAGE_LIMIT = 200;
+const MAX_CATCHUP_PAGES = 5;
+const MAX_FORCE_PAGES = 50;
 
 function levelInfo(level) {
   const value = String(level || "").toLowerCase();
@@ -98,6 +101,9 @@ export function initLogs() {
   let inFlight = false;
   let token = 0;
   let listElement = null;
+  let pollGeneration = 0;
+  let activeController = null;
+  let activePollPromise = null;
 
   const updateStatus = () => {
     if (statusNode) {
@@ -202,9 +208,19 @@ export function initLogs() {
     updateCopyButton();
   };
 
-  const appendEntries = (fresh) => {
+  const mergeEntries = (fresh) => {
     if (!fresh.length) {
       return;
+    }
+    const seen = new Set(entries.map((entry) => entry.seq));
+    const unique = fresh.filter((entry) => !seen.has(entry.seq));
+    if (!unique.length) {
+      return;
+    }
+    entries.push(...unique);
+    const overflow = entries.length - MAX_ENTRIES;
+    if (overflow > 0) {
+      entries.splice(0, overflow);
     }
     if (!listElement || !listElement.isConnected) {
       renderAll();
@@ -214,29 +230,56 @@ export function initLogs() {
     if (empty) {
       empty.remove();
     }
-    for (const entry of fresh) {
+    for (const entry of unique) {
       listElement.append(buildRow(entry));
     }
-    while (entries.length > MAX_ENTRIES) {
-      entries.shift();
-      if (listElement.firstElementChild) {
-        listElement.firstElementChild.remove();
+    if (overflow > 0) {
+      for (let index = 0; index < overflow; index += 1) {
+        if (listElement.firstElementChild) {
+          listElement.firstElementChild.remove();
+        }
       }
     }
     updateCopyButton();
   };
 
-  const buildUrl = () => {
+  const buildInitialUrl = () => {
     const params = new URLSearchParams();
-    params.set("after", String(after));
-    params.set("limit", "200");
+    params.set("tail", "1");
+    params.set("limit", String(PAGE_LIMIT));
     if (filterErrors) {
       params.set("level", "error");
     }
     return `/ui/api/logs?${params.toString()}`;
   };
 
+  const buildPollUrl = (cursor) => {
+    const params = new URLSearchParams();
+    params.set("after", String(cursor));
+    params.set("limit", String(PAGE_LIMIT));
+    if (filterErrors) {
+      params.set("level", "error");
+    }
+    return `/ui/api/logs?${params.toString()}`;
+  };
+
+  const invalidateActivePoll = () => {
+    const controller = activeController;
+    activeController = null;
+    activePollPromise = null;
+    inFlight = false;
+    pollGeneration += 1;
+    if (controller) {
+      try {
+        controller.abort();
+      } catch (error) {
+        // Abort may fail if the request already finished.
+      }
+    }
+  };
+
   const loadInitial = async () => {
+    invalidateActivePoll();
     token += 1;
     const current = token;
     filterErrors = Boolean(errorsInput && errorsInput.checked);
@@ -245,7 +288,7 @@ export function initLogs() {
     after = 0;
     renderSkeleton();
     try {
-      const data = await apiGet(buildUrl());
+      const data = await apiGet(buildInitialUrl());
       if (current !== token) {
         return;
       }
@@ -264,50 +307,116 @@ export function initLogs() {
     }
   };
 
-  const poll = async (options = {}) => {
+  const poll = (options = {}) => {
     const force = Boolean(options && options.force);
-    if (inFlight || (!auto && !force) || (document.hidden && !force)) {
-      return;
+    if ((!force && inFlight) || (!auto && !force) || (document.hidden && !force)) {
+      return Promise.resolve();
     }
     if (!listElement) {
-      return;
+      return Promise.resolve();
     }
+    const generation = ++pollGeneration;
+    const controller = new AbortController();
+    activeController = controller;
     inFlight = true;
     const current = token;
-    try {
-      const data = await apiGet(buildUrl());
-      if (current !== token) {
-        return;
-      }
-      const fresh = Array.isArray(data.entries) ? data.entries : [];
-      if (fresh.length) {
-        const seen = new Set(entries.map((entry) => entry.seq));
-        const unique = fresh.filter((entry) => !seen.has(entry.seq));
-        entries.push(...unique);
-        const overflow = entries.length - MAX_ENTRIES;
-        if (overflow > 0) {
-          entries.splice(0, overflow);
-        }
-        if (listElement) {
-          if (overflow > 0) {
-            for (let index = 0; index < overflow; index += 1) {
-              if (listElement.firstElementChild) {
-                listElement.firstElementChild.remove();
-              }
-            }
+    const maxPages = force ? MAX_FORCE_PAGES : MAX_CATCHUP_PAGES;
+    const run = (async () => {
+      const collected = [];
+      try {
+        let cursor = after;
+        let pages = 0;
+        while (pages < maxPages) {
+          const data = await apiGet(buildPollUrl(cursor), { signal: controller.signal });
+          if (
+            generation !== pollGeneration ||
+            controller.signal.aborted ||
+            current !== token
+          ) {
+            return;
           }
-          appendEntries(unique);
+          pages += 1;
+          const pageEntries = Array.isArray(data.entries) ? data.entries : [];
+          for (const entry of pageEntries) {
+            collected.push(entry);
+          }
+          const next = Number(data.next_after);
+          const nextCursor = Number.isFinite(next) && next >= cursor ? next : cursor;
+          const progressed = nextCursor > cursor || pageEntries.length > 0;
+          cursor = nextCursor;
+          if (pageEntries.length < PAGE_LIMIT) {
+            break;
+          }
+          if (!progressed) {
+            break;
+          }
+        }
+        if (
+          generation !== pollGeneration ||
+          controller.signal.aborted ||
+          current !== token
+        ) {
+          return;
+        }
+        after = cursor;
+        mergeEntries(collected);
+        hideError();
+        updateCopyButton();
+      } catch (error) {
+        if (
+          controller.signal.aborted ||
+          (error && error.name === "AbortError") ||
+          generation !== pollGeneration ||
+          current !== token
+        ) {
+          return;
+        }
+        showError("Не удалось загрузить журнал. Проверьте связь со шлюзом.");
+      } finally {
+        if (generation === pollGeneration) {
+          inFlight = false;
+          if (activeController === controller) {
+            activeController = null;
+          }
         }
       }
-      after = Number(data.next_after) || after;
-      hideError();
-      updateCopyButton();
-    } catch (error) {
-      showError("Не удалось загрузить журнал. Проверьте связь со шлюзом.");
-    } finally {
-      inFlight = false;
-    }
+    })();
+    activePollPromise = run;
+    run.then(
+      () => {
+        if (activePollPromise === run) {
+          activePollPromise = null;
+        }
+      },
+      () => {
+        if (activePollPromise === run) {
+          activePollPromise = null;
+        }
+      },
+    );
+    return run;
   };
+
+  const waitForSettlement = (promise, timeoutMs) =>
+    new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (value) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timer !== null) {
+          window.clearTimeout(timer);
+        }
+        resolve(value);
+      };
+      timer = window.setTimeout(() => finish(false), timeoutMs);
+      promise.then(
+        () => finish(true),
+        () => finish(true),
+      );
+    });
 
   const manualRefresh = async () => {
     if (!listElement) {
@@ -315,7 +424,25 @@ export function initLogs() {
       return;
     }
     hideError();
-    inFlight = false;
+    const running = activePollPromise;
+    if (running) {
+      const controller = activeController;
+      if (controller) {
+        try {
+          controller.abort();
+        } catch (error) {
+          // Abort may fail if the request already finished.
+        }
+      }
+      const settled = await waitForSettlement(running, 1500);
+      if (!settled) {
+        invalidateActivePoll();
+        showError(
+          "Не удалось обновить журнал: предыдущий запрос не завершился. Повторите попытку.",
+        );
+        return;
+      }
+    }
     await poll({ force: true });
   };
 

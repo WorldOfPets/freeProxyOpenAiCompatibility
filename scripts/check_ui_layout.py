@@ -11,9 +11,13 @@ before, during and after:
 - provider unchecked health, row check opening details, checked failed health
   rendering, failed recheck recovery and reset-counters action;
 - GigaChat `GIGA_*` hint and pending verification command DOM;
+- non-auth-store providers (`auth_kind: none`) health-only states without
+  login commands;
+- Home fresh/checked/failed provider readiness copy and primary actions;
 - Settings pause failure error and sidebar pause success resync;
 - Settings auth export confirmation and status;
-- logs refresh;
+- logs initial latest load (`tail=1`), catch-up pages, stalled-poll abort by
+  manual refresh and latest-window copy;
 - models direct-only count without aliases/duplicates and filter;
 - chat confirmation dialog returns focus to the message input;
 - legacy chat storage keys are cleared on reload without a session marker;
@@ -38,11 +42,13 @@ Playwright's Chromium is required once:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from ui_screenshots import (
@@ -718,6 +724,287 @@ def check_logs(page: Any, base: str, report: Report) -> None:
     )
 
 
+def check_logs_tail_and_catchup(page: Any, base: str, report: Report) -> None:
+    all_entries = [
+        {
+            "seq": seq,
+            "ts": "2026-01-01T00:00:00",
+            "level": "warning" if seq % 10 == 0 else "info",
+            "logger": "freeproxy.gateway",
+            "message": f"entry {seq}",
+            "provider": "glm",
+        }
+        for seq in range(1, 251)
+    ]
+    polls: list[tuple[int, int]] = []
+
+    def logs_route(route: Any) -> None:
+        query = parse_qs(urlsplit(route.request.url).query)
+        tail = query.get("tail", ["0"])[0]
+        after = int(query.get("after", ["0"])[0] or 0)
+        limit = int(query.get("limit", ["100"])[0] or 100)
+        if tail in {"1", "true", "True"}:
+            window = all_entries[-limit:]
+            fulfill_json(
+                route,
+                {
+                    "entries": window,
+                    "next_after": all_entries[-1]["seq"],
+                    "buffer_size": len(all_entries),
+                },
+            )
+            return
+        polls.append((after, limit))
+        pending = [entry for entry in all_entries if entry["seq"] > after][:limit]
+        next_after = pending[-1]["seq"] if pending else after
+        fulfill_json(
+            route,
+            {"entries": pending, "next_after": next_after, "buffer_size": len(all_entries)},
+        )
+
+    page.route("**/ui/api/logs*", logs_route)
+    try:
+        page.goto(f"{base}/ui/logs", wait_until="load")
+        page.wait_for_function("() => document.querySelectorAll('.log-row').length === 200")
+        wait_fonts(page)
+        first_message = page.evaluate(
+            "() => document.querySelector('.log-row .log-row__message')?.textContent || ''"
+        )
+        last_message = page.evaluate(
+            "() => { const rows = document.querySelectorAll('.log-row'); return rows[rows.length - 1]?.querySelector('.log-row__message')?.textContent || ''; }"
+        )
+        if "entry 51" in first_message and "entry 250" in last_message:
+            print("  ok   logs initial request renders latest tail window (51..250)")
+        else:
+            report.fail(f"logs initial tail window mismatch: {first_message!r} .. {last_message!r}")
+
+        page.locator("[data-logs-auto]").uncheck(force=True)
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-logs-status]')?.textContent === 'Автообновление выключено'",
+            label="logs auto refresh switched off",
+            report=report,
+        )
+        page.wait_for_timeout(100)
+        all_entries.extend(
+            {
+                "seq": seq,
+                "ts": "2026-01-01T00:00:00",
+                "level": "warning" if seq % 10 == 0 else "info",
+                "logger": "freeproxy.gateway",
+                "message": f"entry {seq}",
+                "provider": "glm",
+            }
+            for seq in range(251, 701)
+        )
+        polls.clear()
+        page.click("[data-logs-refresh]")
+        expect_condition(
+            page,
+            "() => document.querySelectorAll('.log-row').length === 500",
+            label="logs manual refresh catches up all pages and trims to 500",
+            report=report,
+        )
+        expect_condition(
+            page,
+            "() => { const rows = document.querySelectorAll('.log-row'); return rows.length === 500 && (rows[0]?.textContent || '').includes('entry 201') && (rows[rows.length - 1]?.textContent || '').includes('entry 700'); }",
+            label="logs latest 500 entries are 201..700",
+            report=report,
+        )
+        if polls == [(250, 200), (450, 200), (650, 200)]:
+            print("  ok   logs catch-up polled after=250,450,650")
+        else:
+            report.fail(f"logs catch-up requests mismatch: {polls}")
+
+        page.evaluate(
+            """() => {
+              window.__copiedLogs = "";
+              Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: { writeText: async (text) => { window.__copiedLogs = String(text); } },
+              });
+            }"""
+        )
+        page.click("[data-logs-copy]")
+        page.wait_for_function("() => (window.__copiedLogs || '').length > 0")
+        copied = page.evaluate("() => window.__copiedLogs")
+        lines = copied.splitlines()
+        if (
+            len(lines) == 500
+            and "entry 201" in lines[0]
+            and "entry 700" in lines[-1]
+            and "entry 200" not in copied
+        ):
+            print("  ok   logs copy uses the latest 500-entry window")
+        else:
+            report.fail(
+                f"logs copy window mismatch: lines={len(lines)} first={lines[:1]!r} last={lines[-1:]!r}"
+            )
+    finally:
+        page.unroute("**/ui/api/logs*")
+
+
+def check_logs_stalled_poll_abort(page: Any, base: str, report: Report) -> None:
+    all_entries = [
+        {
+            "seq": seq,
+            "ts": "2026-01-01T00:00:00",
+            "level": "info",
+            "logger": "freeproxy.gateway",
+            "message": f"entry {seq}",
+            "provider": "glm",
+        }
+        for seq in range(1, 7)
+    ]
+    stalled_routes: list[Any] = []
+    stalled = {"value": False}
+    requests: list[tuple[int, int]] = []
+
+    def logs_route(route: Any) -> None:
+        query = parse_qs(urlsplit(route.request.url).query)
+        tail = query.get("tail", ["0"])[0]
+        after = int(query.get("after", ["0"])[0] or 0)
+        limit = int(query.get("limit", ["100"])[0] or 100)
+        if tail in {"1", "true", "True"}:
+            initial = all_entries[:3]
+            fulfill_json(
+                route,
+                {"entries": initial, "next_after": initial[-1]["seq"], "buffer_size": 3},
+            )
+            return
+        requests.append((after, limit))
+        if after == 3 and not stalled["value"]:
+            stalled["value"] = True
+            stalled_routes.append(route)
+            return
+        pending = [entry for entry in all_entries if entry["seq"] > after][:limit]
+        next_after = pending[-1]["seq"] if pending else after
+        fulfill_json(
+            route,
+            {"entries": pending, "next_after": next_after, "buffer_size": len(all_entries)},
+        )
+
+    page.route("**/ui/api/logs*", logs_route)
+    try:
+        page.goto(f"{base}/ui/logs", wait_until="load")
+        page.wait_for_function("() => document.querySelectorAll('.log-row').length === 3")
+        page.locator("[data-logs-auto]").uncheck(force=True)
+        page.locator("[data-logs-auto]").check(force=True)
+        deadline = time.monotonic() + 5.0
+        while not stalled_routes and time.monotonic() < deadline:
+            page.wait_for_timeout(20)
+        if not stalled_routes:
+            report.fail("stalled logs poll: initial poll request was not observed")
+            return
+
+        page.click("[data-logs-refresh]")
+        expect_condition(
+            page,
+            "() => { const rows = document.querySelectorAll('.log-row'); return rows.length === 6 && (rows[rows.length - 1]?.textContent || '').includes('entry 6'); }",
+            label="stalled logs poll aborted by manual refresh and caught up latest entries",
+            report=report,
+        )
+        expect_condition(
+            page,
+            "() => { const error = document.querySelector('[data-logs-error]'); return Boolean(error && error.hidden); }",
+            label="stalled logs poll manual refresh does not show timeout error",
+            report=report,
+        )
+        if len(requests) >= 2 and requests[0] == (3, 200) and requests[1] == (3, 200):
+            print("  ok   stalled logs poll restarted from committed after=3 cursor")
+        else:
+            report.fail(f"stalled logs poll request sequence mismatch: {requests}")
+    finally:
+        for stalled_route in stalled_routes:
+            with contextlib.suppress(Exception):
+                stalled_route.abort()
+        with contextlib.suppress(Exception):
+            page.locator("[data-logs-auto]").uncheck(force=True)
+        page.unroute("**/ui/api/logs*")
+
+
+def check_dashboard_checked_states(page: Any, base: str, report: Report) -> None:
+    state = {
+        "checked": 0,
+        "healthy": 0,
+        "auth_required": 2,
+        "configured": 2,
+    }
+
+    def overview_route(route: Any) -> None:
+        enabled = 2
+        checked = state["checked"]
+        healthy = state["healthy"]
+        fulfill_json(
+            route,
+            {
+                "service": "FreeProxyAPI",
+                "version": "0.1.0",
+                "environment": "local",
+                "uptime_seconds": 12.0,
+                "default_alias": "auto",
+                "gateway_paused": False,
+                "browser": {"available": True, "channel": "chrome"},
+                "providers": {
+                    "total": 3,
+                    "enabled": enabled,
+                    "healthy": healthy,
+                    "checked": checked,
+                    "unchecked": enabled - checked,
+                    "auth_required": state["auth_required"],
+                    "breaker_open": 0,
+                },
+                "auth": {"configured": state["configured"], "giga": "MISSING"},
+                "chat_sessions": {},
+                "metrics": {},
+            },
+        )
+
+    page.route("**/ui/api/overview", overview_route)
+    try:
+        cases = (
+            (0, 0, 2, 2, "Проверка не выполнялась", "Открыть чат"),
+            (2, 2, 2, 2, "Готовы 2 из 2", "Открыть чат"),
+            (2, 0, 2, 2, "Готовы 0 из 2", "Открыть сервисы"),
+            # Only no-auth providers enabled: auth is satisfied without store login.
+            (2, 2, 0, 0, "Готовы 2 из 2", "Открыть чат"),
+            (0, 0, 1, 0, "Вход не выполнен", "Открыть сервисы"),
+        )
+        for checked, healthy, auth_required, configured, expected_status, expected_primary in cases:
+            state["checked"] = checked
+            state["healthy"] = healthy
+            state["auth_required"] = auth_required
+            state["configured"] = configured
+            page.goto(f"{base}/ui", wait_until="load")
+            page.wait_for_selector(".home-row")
+            expect_condition(
+                page,
+                """(expected) => {
+                  const row = Array.from(document.querySelectorAll('.home-row'))
+                    .find((item) => (item.querySelector('.home-row__title')?.textContent || '') === 'Сервисы');
+                  return (row?.querySelector('.home-row__status')?.textContent || '').trim() === expected;
+                }""",
+                label=(
+                    f"home services status checked={checked} healthy={healthy} "
+                    f"auth_required={auth_required} configured={configured}: {expected_status}"
+                ),
+                report=report,
+                arg=expected_status,
+            )
+            expect_condition(
+                page,
+                "(expected) => (document.querySelector('[data-dashboard-primary]')?.textContent || '').includes(expected)",
+                label=(
+                    f"home primary checked={checked} healthy={healthy} "
+                    f"auth_required={auth_required} configured={configured}: {expected_primary}"
+                ),
+                report=report,
+                arg=expected_primary,
+            )
+    finally:
+        page.unroute("**/ui/api/overview")
+
+
 def check_models(page: Any, base: str, report: Report) -> None:
     page.goto(f"{base}/ui/models", wait_until="load")
     page.wait_for_selector(".alias-row")
@@ -792,6 +1079,7 @@ def check_provider_commands(page: Any, base: str, report: Report) -> None:
                 "id": "giga",
                 "name": "GigaChat",
                 "enabled": True,
+                "auth_kind": "giga",
                 "health": {
                     "ok": False,
                     "status_code": None,
@@ -807,6 +1095,7 @@ def check_provider_commands(page: Any, base: str, report: Report) -> None:
                 "id": "qwen",
                 "name": "Qwen",
                 "enabled": True,
+                "auth_kind": "store",
                 "health": {
                     "ok": False,
                     "status_code": None,
@@ -817,6 +1106,54 @@ def check_provider_commands(page: Any, base: str, report: Report) -> None:
                 "models_count": 1,
                 "chat_reuse": False,
                 "verification": {"enabled": True, "pending": True},
+            },
+            {
+                "id": "pollinations",
+                "name": "Pollinations",
+                "enabled": True,
+                "auth_kind": "none",
+                "health": {
+                    "ok": False,
+                    "status_code": None,
+                    "latency_ms": 0,
+                    "checked": False,
+                },
+                "breaker": {},
+                "models_count": 1,
+                "chat_reuse": False,
+                "verification": {"enabled": True, "pending": True},
+            },
+            {
+                "id": "custom-ok",
+                "name": "Custom OK",
+                "enabled": True,
+                "auth_kind": "none",
+                "health": {
+                    "ok": True,
+                    "status_code": 200,
+                    "latency_ms": 12,
+                    "checked": True,
+                },
+                "breaker": {},
+                "models_count": 1,
+                "chat_reuse": False,
+                "verification": {"enabled": True, "pending": False},
+            },
+            {
+                "id": "custom-fail",
+                "name": "Custom Fail",
+                "enabled": True,
+                "auth_kind": "none",
+                "health": {
+                    "ok": False,
+                    "status_code": None,
+                    "latency_ms": 235,
+                    "checked": True,
+                },
+                "breaker": {},
+                "models_count": 1,
+                "chat_reuse": False,
+                "verification": {"enabled": True, "pending": False},
             },
         ],
         "egress": {},
@@ -832,18 +1169,32 @@ def check_provider_commands(page: Any, base: str, report: Report) -> None:
     page.route("**/ui/api/auth", lambda route: fulfill_json(route, auth_payload))
     try:
         page.goto(f"{base}/ui/providers", wait_until="load")
-        page.wait_for_selector('[data-provider-row="giga"]')
-        page.wait_for_selector('[data-provider-row="qwen"]')
+        for provider_id in ("giga", "qwen", "pollinations", "custom-ok", "custom-fail"):
+            page.wait_for_selector(f'[data-provider-row="{provider_id}"]')
         wait_fonts(page)
         info = page.evaluate(
             """() => {
               const text = (id) => document.querySelector(`[data-provider-row="${id}"]`)?.textContent || "";
               const action = (id) => (document.querySelector(`[data-provider-row="${id}"] [data-provider-action]`)?.textContent || "").trim();
+              const status = (id) => (document.querySelector(`[data-provider-row="${id}"] .status-pill__label`)?.textContent || "").trim();
+              const healthText = (id) => (document.querySelector(`[data-provider-row="${id}"] [data-provider-health]`)?.textContent || "").trim();
+              const lastError = (id) => (document.querySelector(`[data-provider-row="${id}"] [data-provider-last-error]`)?.textContent || "").trim();
               return {
                 gigaText: text("giga"),
                 gigaAction: action("giga"),
                 qwenText: text("qwen"),
                 qwenAction: action("qwen"),
+                pollinationsText: text("pollinations"),
+                pollinationsAction: action("pollinations"),
+                pollinationsStatus: status("pollinations"),
+                customOkText: text("custom-ok"),
+                customOkAction: action("custom-ok"),
+                customOkStatus: status("custom-ok"),
+                customFailText: text("custom-fail"),
+                customFailAction: action("custom-fail"),
+                customFailStatus: status("custom-fail"),
+                customFailHealth: healthText("custom-fail"),
+                customFailLastError: lastError("custom-fail"),
               };
             }"""
         )
@@ -873,6 +1224,47 @@ def check_provider_commands(page: Any, base: str, report: Report) -> None:
         print("  ok   pending provider shows verification command")
     else:
         report.fail(f"pending provider command DOM mismatch: {info['qwenText']!r}")
+
+    pollinations_ok = (
+        info["pollinationsStatus"] == "Не проверялось"
+        and info["pollinationsAction"] == "Проверить связь"
+        and "Нужен вход" not in info["pollinationsText"]
+        and "freeproxy-auth login pollinations" not in info["pollinationsText"]
+        and "freeproxy-verify --provider pollinations" not in info["pollinationsText"]
+    )
+    if pollinations_ok:
+        print("  ok   auth_kind=none pending provider stays health-only without verify/login")
+    else:
+        report.fail(f"auth_kind=none pending DOM mismatch: {info['pollinationsText']!r}")
+
+    custom_ok = (
+        info["customOkStatus"] == "Готов"
+        and info["customOkAction"] == "Проверить связь"
+        and "Нужен вход" not in info["customOkText"]
+        and "freeproxy-auth login custom-ok" not in info["customOkText"]
+    )
+    if custom_ok:
+        print("  ok   auth_kind=none ready provider shows health-only state")
+    else:
+        report.fail(f"auth_kind=none ready DOM mismatch: {info['customOkText']!r}")
+
+    custom_fail_ok = (
+        info["customFailStatus"] == "Не отвечает"
+        and info["customFailAction"] == "Проверить связь"
+        and "Не отвечает" in info["customFailHealth"]
+        and "235 мс" in info["customFailHealth"]
+        and info["customFailLastError"] == "Нет ответа"
+        and "Нужен вход" not in info["customFailText"]
+        and "freeproxy-auth login custom-fail" not in info["customFailText"]
+    )
+    if custom_fail_ok:
+        print("  ok   auth_kind=none failed provider shows health-only failure")
+    else:
+        report.fail(
+            "auth_kind=none failed DOM mismatch: "
+            f"{info['customFailStatus']!r} / {info['customFailHealth']!r} / "
+            f"{info['customFailLastError']!r} / {info['customFailText']!r}"
+        )
 
 
 def check_settings_pause_sync(page: Any, base: str, report: Report) -> None:
@@ -1056,6 +1448,7 @@ def run_viewport(
         check_legacy_chat_keys(page, report)
         check_shell_theme(page, base, report)
         check_gateway_pause(page, base, report)
+        check_dashboard_checked_states(page, base, report)
         check_settings_pause_sync(page, base, report)
         check_rate_limit(page, base, report)
         runtime = app.state.runtimes.get("deepseek")
@@ -1066,6 +1459,8 @@ def run_viewport(
         check_provider_commands(page, base, report)
         check_auth_export(page, base, report)
         check_logs(page, base, report)
+        check_logs_tail_and_catchup(page, base, report)
+        check_logs_stalled_poll_abort(page, base, report)
         check_models(page, base, report)
         check_chat_confirm_focus(page, base, report)
     finally:

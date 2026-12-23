@@ -1418,6 +1418,45 @@ def test_log_buffer_ring_and_redaction() -> None:
     assert buffer.page(after=0)[1] == 5
 
 
+def test_log_buffer_tail_returns_latest_matching_window() -> None:
+    buffer = LogBuffer(maxlen=500)
+
+    for index in range(1, 251):
+        level = logging.ERROR if index % 10 == 0 else logging.INFO
+        provider = "qwen" if index % 2 == 0 else "glm"
+        item = logging.LogRecord("freeproxy.test", level, __file__, 1, f"m{index}", (), None)
+        item.provider = provider
+        buffer.add(item)
+
+    entries, next_after, size = buffer.page(tail=True, limit=200)
+    assert [entry["seq"] for entry in entries] == list(range(51, 251))
+    assert next_after == 250
+    assert size == 250
+
+    errors, errors_after, _ = buffer.page(tail=True, limit=5, level="error")
+    assert [entry["seq"] for entry in errors] == [210, 220, 230, 240, 250]
+    assert errors_after == 250
+
+    qwen, qwen_after, _ = buffer.page(tail=True, limit=3, provider="qwen")
+    assert [entry["seq"] for entry in qwen] == [246, 248, 250]
+    assert qwen_after == 250
+
+    empty, empty_after, _ = buffer.page(tail=True, limit=5, provider="missing")
+    assert empty == []
+    assert empty_after == 250
+
+    tail_with_after, after_value, _ = buffer.page(tail=True, limit=2, after=300)
+    assert [entry["seq"] for entry in tail_with_after] == [249, 250]
+    assert after_value == 300
+
+    default, default_after, _ = buffer.page(after=0, limit=200)
+    assert [entry["seq"] for entry in default] == list(range(1, 201))
+    assert default_after == 200
+
+    empty_buffer = LogBuffer()
+    assert empty_buffer.page(tail=True, after=7) == ([], 7, 0)
+
+
 @pytest.mark.asyncio
 async def test_logs_api_filters_and_after() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -1455,6 +1494,45 @@ async def test_logs_api_filters_and_after() -> None:
 
         tail = await client.get("/ui/api/logs", params={"after": glm.json()["next_after"]})
         assert tail.json()["entries"] == []
+
+
+@pytest.mark.asyncio
+async def test_logs_api_tail_returns_latest_and_default_stays_chronological() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(
+        make_settings(admin_api_key="", log_level="ERROR"), make_config(), handler
+    ) as (app, client):
+        await _loopback_csrf(client)
+        buffer = app.state.log_buffer
+        for index in range(1, 6):
+            item = logging.LogRecord(
+                "freeproxy.test", logging.INFO, __file__, 1, f"m{index}", (), None
+            )
+            buffer.add(item)
+
+        default = await client.get("/ui/api/logs", params={"limit": 2})
+        assert default.status_code == 200
+        assert [entry["message"] for entry in default.json()["entries"]] == ["m1", "m2"]
+
+        tail = await client.get("/ui/api/logs", params={"tail": 1, "limit": 2})
+        assert tail.status_code == 200
+        body = tail.json()
+        assert [entry["message"] for entry in body["entries"]] == ["m4", "m5"]
+        assert body["next_after"] == body["entries"][-1]["seq"]
+
+        poll = await client.get("/ui/api/logs", params={"after": body["next_after"]})
+        assert poll.json()["entries"] == []
+
+        item = logging.LogRecord("freeproxy.test", logging.INFO, __file__, 1, "m6", (), None)
+        buffer.add(item)
+        newer = await client.get("/ui/api/logs", params={"after": body["next_after"]})
+        assert [entry["message"] for entry in newer.json()["entries"]] == ["m6"]
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, authed_client):
+        unauthorized = await authed_client.get("/ui/api/logs", params={"tail": 1})
+        assert unauthorized.status_code == 401
 
 
 @pytest.mark.asyncio

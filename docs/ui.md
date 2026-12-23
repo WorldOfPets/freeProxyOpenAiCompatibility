@@ -65,19 +65,19 @@ Middleware — ASGI, SSE не буферизуется. CSP нет на `/docs`,
 ## Страницы и оболочка
 
 Сайдбар 232px (узкие — выдвижное меню): бренд, **Главная, Сервисы, Модели, Чат, OpenCode, Журнал**,
-внизу **Настройки**, блок состояния шлюза и кнопка паузы; сверху — режим доступа и выход. Шаблоны отдают
-каркас/скелетоны, данные и состояния рисуют ES-модули `static/ui/` (`app.js`, `api.js`, `chat.js`,
+внизу **Настройки**, блок состояния шлюза и кнопка паузы; сверху — режим доступа и выход. Шаблоны — каркас,
+состояния рисуют ES-модули `static/ui/` (`app.js`, `api.js`, `chat.js`,
 `chat-format.js`, `dashboard.js`, `logs.js`, `models.js`, `opencode.js`, `providers.js`, `settings.js`, `shell.js`,
 `state.js`, `storage.js`, `theme-init.js`, `ui.js`), без сборки и CDN; без JavaScript — предупреждение `<noscript>`.
 
 | Путь | Назначение |
 |---|---|
-| `/ui` | Главная: статус шлюза/провайдеров, готовность браузера и OpenCode, адрес API, паспорт, пауза |
-| `/ui/providers` | Сервисы: статус входа, команда `freeproxy-auth login <id>` (pending — `freeproxy-verify --provider <id>`; GigaChat — подсказка про `GIGA_*`), проверка связи, сброс счётчиков |
+| `/ui` | Главная: статус шлюза, готовность сервисов (`checked`/`healthy`), браузера и OpenCode, адрес API, паспорт, пауза |
+| `/ui/providers` | Сервисы: вход (`freeproxy-auth login <id>`; pending — `freeproxy-verify --provider <id>`; GigaChat — `GIGA_*`; `auth_kind=none` — только проверка связи), сброс счётчиков |
 | `/ui/models` | Алиасы/fallback, фильтр прямых моделей (без алиасов/дублей) |
 | `/ui/playground` | «Чат» (бывший Playground): многоходовой SSE-чат |
 | `/ui/opencode` | Статус OpenCode и `opencode.jsonc` без ключа |
-| `/ui/logs` | Журнал: фильтр ошибок, автообновление, копирование |
+| `/ui/logs` | Журнал: последние записи (`tail=1`), догон страниц, ручное «Обновить» прерывает зависший poll, фильтр ошибок, автообновление, копирование |
 | `/ui/settings` | Настройки: тема, диагностика (включая «Браузер»), экспорт входа, «Дополнительно»: пауза, лимиты, egress, проверки входа |
 | `/ui/auth` | `303` → `/ui/providers` (вход перенесён в «Сервисы») |
 | `/ui/login` | admin key (loopback → `/ui`) |
@@ -153,8 +153,7 @@ uv run python scripts/ui_screenshots.py
 uv run python scripts/check_ui_layout.py
 ```
 
-Скрипт падает при сдвиге контролов/колонок или изменении высоты зарезервированных
-строк; проверяет тему, паузу в сайдбаре, лимиты, детали/сброс провайдера, экспорт входа,
+Падает при сдвиге контролов/колонок или высоты строк; проверяет тему, паузу в сайдбаре, лимиты, детали/сброс провайдера, экспорт входа,
 журнал и фильтр моделей на 360/600/768/960×640/1180×780/1440px в светлой и тёмной схемах (`--viewport WxH`, `--scheme`), без `.env`.
 Workflow `UI layout` (`.github/workflows/ui-layout.yml`) — не в PR CI; `workflow_dispatch`; без браузера — код 1.
 
@@ -171,14 +170,14 @@ CJK/эмодзи → `422 messages_too_long`, >4MiB → `413`. 413/408 `/ui/api`
 | Метод | Путь | Назначение |
 |---|---|---|
 | `GET` | `/ui/api/session` | `authenticated,admin_key_required,csrf_token,expires_at`; pre-auth — страница входа |
-| `GET` | `/ui/api/overview` | service/version/environment/uptime/alias/limits/`gateway_paused`/`browser`/провайдеры/auth/`chat_sessions`/verification/metrics |
-| `GET` | `/ui/api/providers` | провайдеры (санитизированы, `chat_reuse`)/egress |
+| `GET` | `/ui/api/overview` | service/version/environment/uptime/alias/limits/`gateway_paused`/`browser`/провайдеры (`checked`/`unchecked`/`auth_required`)/auth/`chat_sessions`/verification/metrics |
+| `GET` | `/ui/api/providers` | провайдеры (санитизированы, `chat_reuse`, `auth_kind`)/egress |
 | `POST` | `/ui/api/providers/{id}/reset` | сброс breaker/RPM/квоты и sticky-записей |
 | `POST` | `/ui/api/providers/{id}/check` | force-health включённого; выключенный — кэш; ok/status_code/latency_ms/checked |
 | `GET` | `/ui/api/models` | alias'ы/`available_models()`/`default_alias`/`strict_models`; `chat_reuse` |
 | `GET` | `/ui/api/auth` | auth store/профили/GigaChat/безопасный путь store |
 | `POST` | `/ui/api/auth/export` | экспорт auth-файлов; только basename |
-| `GET` | `/ui/api/logs` | `after` (> `seq`)/`limit` (1..200)/`level`/`provider` |
+| `GET` | `/ui/api/logs` | `after` (> `seq`)/`tail` (последние)/`limit` (1..200)/`level`/`provider` |
 | `POST` | `/ui/api/rate-limit` | `{"profile": "safe|balanced|max"}`; `202` при pending concurrency |
 | `POST` | `/ui/api/gateway-pause` | `{"paused": true\|false}` → `{"paused": bool}` |
 | `POST` | `/ui/api/test-chat` | SSE-тест многоходового чата |
@@ -187,7 +186,8 @@ CJK/эмодзи → `422 messages_too_long`, >4MiB → `413`. 413/408 `/ui/api`
 | `GET` | `/ui/api/verifications` | read-only `{sessions:[...]}` активных проверок (`pending`/`awaiting_human`/`verifying`); без profile-путей/токенов |
 
 `overview.browser` — `{"available": bool, "channel": "chrome"|"chromium"|"playwright"|"bundled"|null}`: проверка
-override/кандидатов/встроенного Chromium без запуска браузера/Playwright; пути не возвращаются.
+override/кандидатов/встроенного Chromium без запуска; пути скрыты. `providers.auth_required` — включённые
+store/GigaChat; `0` — без входа.
 
 `providers` скрывают `health.detail`, `breaker.last_error`, ключи, cookies; `base_url` → `safe_url`. Auth API:
 путь store через `safe_path` (CWD/home/basename); GigaChat — `SET|INCOMPLETE|MISSING`/CA bundle; Yandex —
@@ -258,9 +258,9 @@ DeepSeek — `deepseek/deepseek-chat`, не `auto`. История/настро�
 ## Логи
 
 `LogBuffer` в памяти: `deque(maxlen=500)`, монотонный `seq`; запись — `ts,level,logger,message,seq`, allowlisted
-extras (`request_id,provider,status_code,route,duration_ms,event,verification_id,reason,action,status,actor,attempt,rate_limit_profile`
-и др.), `exception_type` без traceback; тела/промпты/`exc_info` не хранятся. UI: фильтр ошибок, автообновление,
-«Обновить», «Скопировать»; self-poll `GET /ui/api/logs` в ring buffer не пишется (polling 2с), но в stdout.
+extras (`request_id,provider,status_code,route,duration_ms,event,verification_id,reason,action,status,actor,attempt,rate_limit_profile`),
+`exception_type` без traceback; тела/промпты/`exc_info` не хранятся. UI: фильтр ошибок, автообновление,
+«Обновить», «Скопировать»; self-poll `GET /ui/api/logs` в ring buffer не пишется, но в stdout.
 
 `JsonFormatter`/`TextFormatter` редактируют message/extras/traceback через `redact_text`; `TextFormatter` — ещё
 `stack_info` и control-escaping. `redact_text` вырезает `Authorization`/`Cookie`, `Bearer`/токены/секреты/пароли/`sk-...`;
@@ -287,12 +287,11 @@ extras (`request_id,provider,status_code,route,duration_ms,event,verification_id
 | `503 ui_capacity` | 256 слотов заняты; рестарт сбрасывает сессии. |
 | `413 payload_too_large`/`408 request_timeout` | См. «Сессии, CSRF и cookie», «JSON API». |
 | «Чат»: `400 invalid_model`,`422 messages_too_long`,`422 invalid_max_tokens`, SSE `error` (`gateway_paused` при паузе) | См. «Чат»; пауза — сайдбар или «Настройки → Дополнительно». |
-| Логи не обновляются | Автообновление включено? см. «Логи». |
 | Скрипт вёрстки | См. «Проверка стабильности вёрстки» (`chromium`, код 1). |
 
 ## Ограничения
 
-- Сессии/ring buffer теряются при рестарте; multi-worker нет. UI не делает clear-all авторизации.
+- Сессии/ring buffer теряются при рестарте; multi-worker нет.
 - Логин в провайдеры — CLI `freeproxy-auth login ...` (GigaChat — `GIGA_*` в `.env`); капча/WAF не автоматизируются;
   web UI не открывает браузеры/терминалы/Playwright/OpenCode.
 - Завершение/отмена verification-сессий — только `/admin/verifications`/CLI; UI показывает активные сессии и

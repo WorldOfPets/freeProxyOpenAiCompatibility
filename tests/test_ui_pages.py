@@ -310,3 +310,121 @@ def test_settings_diagnostics_browser_row_and_egress_counts() -> None:
     assert "const unchecked = Number(egress.unchecked_count) || 0;" in script
     assert "summary += `, cooldown ${formatNumber(cooldown)}`;" in script
     assert "summary += `, не проверено ${formatNumber(unchecked)}`;" in script
+
+
+def test_logs_script_loads_latest_tail_and_catches_up_pages() -> None:
+    script = _static_ui("logs.js")
+    assert "const PAGE_LIMIT = 200;" in script
+    assert "const MAX_ENTRIES = 500;" in script
+    assert "const MAX_CATCHUP_PAGES = 5;" in script
+    assert "const MAX_FORCE_PAGES = 50;" in script
+    assert 'params.set("tail", "1");' in script
+    assert 'params.set("limit", String(PAGE_LIMIT));' in script
+    assert 'params.set("after", String(cursor));' in script
+    assert 'if (filterErrors) {\n      params.set("level", "error");' in script
+    assert "const maxPages = force ? MAX_FORCE_PAGES : MAX_CATCHUP_PAGES;" in script
+    assert "const nextCursor = Number.isFinite(next) && next >= cursor ? next : cursor;" in script
+    assert "if (pageEntries.length < PAGE_LIMIT) {" in script
+    assert "after = cursor;" in script
+    assert (
+        "entries = Array.isArray(data.entries) ? data.entries.slice(-MAX_ENTRIES) : [];" in script
+    )
+    assert "const seen = new Set(entries.map((entry) => entry.seq));" in script
+    assert "const unique = fresh.filter((entry) => !seen.has(entry.seq));" in script
+    assert "const overflow = entries.length - MAX_ENTRIES;" in script
+    assert "entries.splice(0, overflow);" in script
+    assert "await copyText(buildCopyText(entries));" in script
+    assert "Скопировано записей: ${entries.length}." in script
+    assert "manualRefresh" in script
+    assert "poll({ force: true });" in script
+    assert (
+        "if ((!force && inFlight) || (!auto && !force) || (document.hidden && !force)) {" in script
+    )
+    assert "let pollGeneration = 0;" in script
+    assert "let activeController = null;" in script
+    assert "let activePollPromise = null;" in script
+    assert "const generation = ++pollGeneration;" in script
+    assert "const controller = new AbortController();" in script
+    assert "apiGet(buildPollUrl(cursor), { signal: controller.signal })" in script
+    assert "generation !== pollGeneration ||" in script
+    assert "controller.signal.aborted ||" in script
+    assert "const invalidateActivePoll = () => {" in script
+    assert "pollGeneration += 1;" in script
+    assert "controller.abort();" in script
+    assert "const waitForSettlement = (promise, timeoutMs) =>" in script
+    assert "await waitForSettlement(running, 1500);" in script
+    assert "if (!settled) {" in script
+    assert (
+        '"Не удалось обновить журнал: предыдущий запрос не завершился. Повторите попытку.",'
+        in script
+    )
+    assert 'error && error.name === "AbortError"' in script
+    assert "invalidateActivePoll();" in script
+    # The cursor is committed only after the full catch-up loop finishes.
+    poll_body = script[
+        script.index("const poll = (options = {}) => {") : script.index("const waitForSettlement")
+    ]
+    assert poll_body.index("after = cursor;") > poll_body.index("while (pages < maxPages)")
+    assert (
+        "after = cursor;"
+        not in poll_body[
+            poll_body.index("while (pages < maxPages)") : poll_body.index("after = cursor;")
+        ]
+    )
+    assert "loadInitial();" in script
+    assert "window.setInterval(() => {" in script
+
+
+def test_dashboard_script_uses_checked_unchecked_and_auth_configured() -> None:
+    script = _static_ui("dashboard.js")
+    assert "function providerCounts(overview) {" in script
+    assert "if (providers.checked !== undefined && providers.checked !== null) {" in script
+    assert "checked = Math.max(0, Number(providers.checked) || 0);" in script
+    assert (
+        "checked = Math.max(0, enabled - Math.max(0, Number(providers.unchecked) || 0));" in script
+    )
+    assert "checked = healthy > 0 ? enabled : 0;" in script
+    assert "function authConfigured(overview) {" in script
+    assert (
+        "if (providers.auth_required !== undefined && providers.auth_required !== null) {" in script
+    )
+    assert "const authRequired = Math.max(0, Number(providers.auth_required) || 0);" in script
+    assert "if (authRequired === 0) {\n      return true;\n    }" in script
+    assert 'return configured > 0 || auth.giga === "SET";' in script
+    assert 'if (checked === 0) {\n    return "Проверка не выполнялась";' in script
+    assert "return `Готовы ${healthy} из ${enabled}`;" in script
+    assert "return checked > 0 && healthy === 0;" in script
+    assert 'text: "Открыть чат"' in script
+    assert 'text: "Открыть сервисы"' in script
+
+
+def test_provider_script_handles_auth_kind_none_without_login_command() -> None:
+    script = _static_ui("providers.js")
+    assert (
+        'const authKind = provider.auth_kind || (provider.id === "giga" ? "giga" : "store");'
+        in script
+    )
+    none_branch = script[
+        script.index('if (authKind === "none") {') : script.index(
+            "if (provider.verification && provider.verification.pending) {"
+        )
+    ]
+    assert "if (health.checked !== true) {" in none_branch
+    assert 'kind: "none_unchecked", label: "Не проверялось"' in none_branch
+    assert "if (health.ok) {" in none_branch
+    assert 'kind: "none_ready", label: "Готов"' in none_branch
+    assert 'kind: "none_failed", label: "Не отвечает"' in none_branch
+    assert "freeproxy-auth" not in none_branch
+    assert "login" not in none_branch
+    # auth_kind none wins over a pending verification marker: health only, no verify command.
+    assert script.index('if (authKind === "none") {') < script.index(
+        "if (provider.verification && provider.verification.pending) {"
+    )
+    assert 'if (kind === "ready" || kind === "none_ready") {' in script
+    assert 'if (kind === "disabled" || kind === "none_unchecked") {' in script
+    assert 'if (kind === "none_failed") {' in script
+    # Non-auth providers are not in UNFINISHED, so their row action is a health check.
+    assert (
+        'const UNFINISHED = new Set(["needs_login", "expired", "pending", "giga_unconfigured"]);'
+        in script
+    )

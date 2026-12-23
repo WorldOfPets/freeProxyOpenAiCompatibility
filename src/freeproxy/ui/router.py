@@ -329,20 +329,7 @@ async def logs_page(request: Request) -> Any:
     session = _require_page_auth(request)
     if isinstance(session, RedirectResponse):
         return session
-    buffer = getattr(request.app.state, "log_buffer", None)
-    entries = buffer.snapshot()[-50:] if buffer is not None else []
-    after = entries[-1]["seq"] if entries else 0
-    return render(
-        request,
-        "logs.html",
-        _page_context(
-            session,
-            "logs",
-            entries=entries,
-            next_after=after,
-            buffer_size=buffer.size if buffer is not None else 0,
-        ),
-    )
+    return render(request, "logs.html", _page_context(session, "logs"))
 
 
 @router.get("/playground", response_class=HTMLResponse)
@@ -524,6 +511,7 @@ async def api_logs(
     limit: int = 100,
     level: str | None = None,
     provider: str | None = None,
+    tail: bool = False,
 ) -> dict[str, Any]:
     buffer = getattr(request.app.state, "log_buffer", None)
     return payloads.logs_payload(
@@ -532,6 +520,7 @@ async def api_logs(
         limit=max(1, min(limit, 200)),
         level=level,
         provider=provider,
+        tail=tail,
     )
 
 

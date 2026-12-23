@@ -125,6 +125,17 @@ export function initProviders() {
     if (!provider.enabled) {
       return { kind: "disabled", label: "Выключен", detail: "Выключен в настройках шлюза." };
     }
+    const authKind = provider.auth_kind || (provider.id === "giga" ? "giga" : "store");
+    if (authKind === "none") {
+      const health = provider.health || {};
+      if (health.checked !== true) {
+        return { kind: "none_unchecked", label: "Не проверялось", detail: "Проверьте связь." };
+      }
+      if (health.ok) {
+        return { kind: "none_ready", label: "Готов", detail: "Отвечает." };
+      }
+      return { kind: "none_failed", label: "Не отвечает", detail: "Проверьте связь и настройки." };
+    }
     if (provider.verification && provider.verification.pending) {
       return {
         kind: "pending",
@@ -132,7 +143,7 @@ export function initProviders() {
         detail: "Вход не завершён. Пройдите проверку в браузере ещё раз.",
       };
     }
-    if (provider.id === "giga") {
+    if (authKind === "giga") {
       const giga = auth.giga || {};
       if (giga.credentials === "SET") {
         return { kind: "ready", label: "Готов", detail: "GigaChat настроен." };
@@ -169,11 +180,14 @@ export function initProviders() {
   };
 
   const pillStateFor = (kind) => {
-    if (kind === "ready") {
+    if (kind === "ready" || kind === "none_ready") {
       return "ok";
     }
-    if (kind === "disabled") {
+    if (kind === "disabled" || kind === "none_unchecked") {
       return "checking";
+    }
+    if (kind === "none_failed") {
+      return "bad";
     }
     return "warn";
   };
@@ -365,6 +379,11 @@ export function initProviders() {
       attrs: { "data-provider-recheck": id },
     });
 
+  const computeFirstUnfinishedId = () => {
+    const unfinished = providers.find((provider) => UNFINISHED.has(providerStatus(provider).kind));
+    return unfinished ? String(unfinished.id) : "";
+  };
+
   const renderList = () => {
     root.setAttribute("aria-busy", "false");
     clear(root);
@@ -372,8 +391,7 @@ export function initProviders() {
       renderEmpty();
       return;
     }
-    const unfinished = providers.find((provider) => UNFINISHED.has(providerStatus(provider).kind));
-    const firstUnfinishedId = unfinished ? String(unfinished.id) : "";
+    const firstUnfinishedId = computeFirstUnfinishedId();
     const list = el("ul", { className: "providers-list", attrs: { role: "list" } });
     for (const provider of providers) {
       list.append(buildRow(provider, firstUnfinishedId));
@@ -482,14 +500,39 @@ export function initProviders() {
     }
     try {
       const result = await apiPostEmpty(`/ui/api/providers/${encodeURIComponent(id)}/check`);
-      if (result && result.health) {
-        const provider = providers.find((item) => String(item.id) === id);
-        if (provider) {
-          provider.health = result.health;
+      let activeRow = row;
+      const provider = providers.find((item) => String(item.id) === id);
+      if (result && result.health && provider) {
+        const before = providerStatus(provider);
+        provider.health = result.health;
+        const after = providerStatus(provider);
+        const changed =
+          before.kind !== after.kind ||
+          before.label !== after.label ||
+          before.detail !== after.detail;
+        if (changed) {
+          openDetailsFor(row, id);
+          const replacement = buildRow(provider, computeFirstUnfinishedId());
+          row.replaceWith(replacement);
+          activeRow = replacement;
+          const checkSelector = button.hasAttribute("data-provider-check")
+            ? "[data-provider-check]"
+            : "[data-provider-action='check']";
+          const focusTarget =
+            replacement.querySelector(checkSelector) ||
+            replacement.querySelector("[data-provider-check], [data-provider-action='check']");
+          if (focusTarget) {
+            focusTarget.focus();
+          }
+        } else {
           updateProviderHealthDom(row, provider);
         }
       }
-      if (status) {
+      const activeStatus = activeRow.querySelector("[data-provider-check-status]");
+      if (activeStatus) {
+        activeStatus.textContent = "Проверка выполнена.";
+      }
+      if (status && activeRow === row) {
         status.textContent = "Проверка выполнена.";
       }
     } catch (error) {

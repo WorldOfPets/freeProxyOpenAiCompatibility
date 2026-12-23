@@ -43,31 +43,58 @@ function factRow(label, valueNode) {
   ]);
 }
 
-function serviceStatusText(overview) {
+function providerCounts(overview) {
+  const providers = overview.providers || {};
+  const total = Math.max(0, Number(providers.total) || 0);
+  const enabled = Math.max(0, Number(providers.enabled) || 0);
+  const healthy = Math.max(0, Number(providers.healthy) || 0);
+  let checked;
+  if (providers.checked !== undefined && providers.checked !== null) {
+    checked = Math.max(0, Number(providers.checked) || 0);
+  } else if (providers.unchecked !== undefined && providers.unchecked !== null) {
+    checked = Math.max(0, enabled - Math.max(0, Number(providers.unchecked) || 0));
+  } else {
+    checked = healthy > 0 ? enabled : 0;
+  }
+  return { total, enabled, healthy, checked };
+}
+
+function authConfigured(overview) {
   const providers = overview.providers || {};
   const auth = overview.auth || {};
-  const total = Number(providers.total) || 0;
-  if (total === 0) {
-    return "Не настроены";
+  if (providers.auth_required !== undefined && providers.auth_required !== null) {
+    const authRequired = Math.max(0, Number(providers.auth_required) || 0);
+    if (authRequired === 0) {
+      return true;
+    }
   }
   const configured = Number(auth.configured) || 0;
-  const gigaSet = auth.giga === "SET";
-  if (configured === 0 && !gigaSet) {
+  return configured > 0 || auth.giga === "SET";
+}
+
+function serviceStatusText(overview) {
+  const { total, enabled, healthy, checked } = providerCounts(overview);
+  if (total === 0 || enabled === 0) {
+    return "Не настроены";
+  }
+  if (!authConfigured(overview)) {
     return "Вход не выполнен";
   }
-  const healthy = Number(providers.healthy) || 0;
-  return `Готовы ${healthy} из ${total}`;
+  if (checked === 0) {
+    return "Проверка не выполнялась";
+  }
+  return `Готовы ${healthy} из ${enabled}`;
 }
 
 function needsSetup(overview) {
-  const providers = overview.providers || {};
-  const auth = overview.auth || {};
-  const total = Number(providers.total) || 0;
-  const enabled = Number(providers.enabled) || 0;
-  const healthy = Number(providers.healthy) || 0;
-  const configured = Number(auth.configured) || 0;
-  const gigaSet = auth.giga === "SET";
-  return total === 0 || enabled === 0 || healthy === 0 || (configured === 0 && !gigaSet);
+  const { total, enabled, healthy, checked } = providerCounts(overview);
+  if (total === 0 || enabled === 0) {
+    return true;
+  }
+  if (!authConfigured(overview)) {
+    return true;
+  }
+  return checked > 0 && healthy === 0;
 }
 
 function browserStatus(overview) {

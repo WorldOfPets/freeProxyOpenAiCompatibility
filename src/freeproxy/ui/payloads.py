@@ -66,6 +66,15 @@ def _egress_summary(state: Any) -> dict[str, Any]:
     }
 
 
+def _auth_kind(provider_id: str) -> str:
+    """Auth flow kind so the UI never offers auth CLI for unsupported providers."""
+    if provider_id == "giga":
+        return "giga"
+    if provider_id in _STORE_PROVIDERS:
+        return "store"
+    return "none"
+
+
 def _provider_view(runtime: Any, *, verification_enabled: bool) -> dict[str, Any]:
     status = _provider_status(runtime)
     config = runtime.config
@@ -77,6 +86,7 @@ def _provider_view(runtime: Any, *, verification_enabled: bool) -> dict[str, Any
         "prefix": status["prefix"],
         "enabled": status["enabled"],
         "native": config.native,
+        "auth_kind": _auth_kind(str(status["id"])),
         "chat_reuse": bool(getattr(config, "chat_reuse", False)),
         "default_model": status["default_model"],
         "models_count": len(status.get("models", [])),
@@ -371,6 +381,12 @@ def _browser_env(state: Any) -> dict[str, str]:
 
 
 async def overview_payload(state: Any) -> dict[str, Any]:
+    """Overview snapshot for the Home screen.
+
+    ``providers.auth_required`` counts enabled providers whose ``auth_kind`` is
+    not ``none`` (auth-store providers and GigaChat); disabled and no-auth
+    providers such as Pollinations/custom demos are excluded.
+    """
     settings = state.settings
     broker = getattr(state, "verification_broker", None)
     runtime_statuses = [runtime.status() for runtime in state.runtimes.values()]
@@ -378,6 +394,11 @@ async def overview_payload(state: Any) -> dict[str, Any]:
         state.client_limiter.pending_concurrency
         or state.proxy.pending_global_concurrency
         or any(runtime.rate_limit_pending for runtime in state.runtimes.values())
+    )
+    enabled_statuses = [item for item in runtime_statuses if item.get("enabled")]
+    checked = sum(1 for item in enabled_statuses if bool(item.get("health", {}).get("checked")))
+    auth_required = sum(
+        1 for item in enabled_statuses if _auth_kind(str(item.get("id", ""))) != "none"
     )
     return {
         "service": settings.app_name,
@@ -397,12 +418,11 @@ async def overview_payload(state: Any) -> dict[str, Any]:
         },
         "providers": {
             "total": len(runtime_statuses),
-            "enabled": sum(1 for item in runtime_statuses if item.get("enabled")),
-            "healthy": sum(
-                1
-                for item in runtime_statuses
-                if item.get("enabled") and item.get("health", {}).get("ok")
-            ),
+            "enabled": len(enabled_statuses),
+            "healthy": sum(1 for item in enabled_statuses if item.get("health", {}).get("ok")),
+            "checked": checked,
+            "unchecked": max(0, len(enabled_statuses) - checked),
+            "auth_required": auth_required,
             "breaker_open": sum(
                 1 for item in runtime_statuses if item.get("breaker", {}).get("open")
             ),
@@ -421,6 +441,7 @@ def logs_payload(
     limit: int = 100,
     level: str | None = None,
     provider: str | None = None,
+    tail: bool = False,
 ) -> dict[str, Any]:
     if buffer is None:
         return {
@@ -433,6 +454,7 @@ def logs_payload(
         limit=limit,
         level=level,
         provider=provider,
+        tail=tail,
     )
     return {
         "entries": entries,

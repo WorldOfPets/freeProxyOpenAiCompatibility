@@ -194,8 +194,15 @@ class LogBuffer:
         limit: int = 100,
         level: str | None = None,
         provider: str | None = None,
+        tail: bool = False,
     ) -> tuple[list[dict[str, Any]], int, int]:
-        """Return entries, next cursor and buffer size from one locked view."""
+        """Return entries, next cursor and buffer size from one locked view.
+
+        ``tail=True`` returns the newest matching window in chronological
+        order (highest ``seq`` last) and advances the cursor to the buffer's
+        latest ``seq`` so a later ``after=<next_after>`` poll only sees newer
+        entries.
+        """
         limit = max(1, min(int(limit), 200))
         wanted_level = (level or "").strip().lower()
         if wanted_level and wanted_level not in _LEVELS:
@@ -203,6 +210,19 @@ class LogBuffer:
         wanted_provider = (provider or "").strip()
         with self._lock:
             result: list[dict[str, Any]] = []
+            if tail:
+                matches: list[dict[str, Any]] = []
+                for entry in reversed(self._entries):
+                    if wanted_level and entry["level"] != wanted_level:
+                        continue
+                    if wanted_provider and str(entry.get("provider") or "") != wanted_provider:
+                        continue
+                    matches.append(dict(entry))
+                    if len(matches) >= limit:
+                        break
+                result = list(reversed(matches))
+                next_after = self._entries[-1]["seq"] if self._entries else after
+                return result, max(after, next_after), len(self._entries)
             for entry in self._entries:
                 if entry["seq"] <= after:
                     continue
