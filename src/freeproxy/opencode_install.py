@@ -34,7 +34,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from . import paths, state
-from .auth.fslinks import chmod_no_follow, is_link_like
+from .auth.fslinks import chmod_no_follow, fchmod_fd, is_link_like
 from .sanitize import safe_path
 
 RELEASE_URL = "https://opencode.ai/update/api/latest/cli/opencode"
@@ -298,8 +298,7 @@ def _atomic_write_bytes(path: Path, payload: bytes, *, code: str, mode: int = 0o
         ) from None
     temp_path = Path(temp_name)
     try:
-        with suppress(AttributeError, OSError, NotImplementedError):
-            os.fchmod(descriptor, mode)
+        fchmod_fd(descriptor, mode)
         handle = os.fdopen(descriptor, "wb")
         descriptor = -1
         with handle:
@@ -947,8 +946,7 @@ def _copy_archive_member(
         ) from None
     temp_path = Path(temp_name)
     try:
-        with suppress(AttributeError, OSError, NotImplementedError):
-            os.fchmod(descriptor, 0o600)
+        fchmod_fd(descriptor, 0o600)
         handle = os.fdopen(descriptor, "wb")
         descriptor = -1
         written = 0
@@ -1287,8 +1285,7 @@ def _download_to_temp(
         throttle = _ProgressThrottle()
         downloaded = 0
         try:
-            with suppress(AttributeError, OSError, NotImplementedError):
-                os.fchmod(descriptor, 0o600)
+            fchmod_fd(descriptor, 0o600)
             handle = os.fdopen(descriptor, "wb")
             descriptor = -1
             hasher = hashlib.sha256()

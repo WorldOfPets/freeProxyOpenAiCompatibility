@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import doctor, opencode_install, paths, state, status
-from ..auth.fslinks import chmod_no_follow, is_link_like
+from ..auth.fslinks import chmod_no_follow, fchmod_fd, is_link_like
 
 SETTINGS_FILENAME = "desktop.json"
 SETTINGS_LOCK_FILENAME = "desktop.lock"
@@ -305,8 +305,7 @@ def _write_settings(path: Path, data: Mapping[str, Any]) -> None:
         ) from None
     temp_path = Path(temp_name)
     try:
-        with suppress(AttributeError, OSError, NotImplementedError):
-            os.fchmod(descriptor, 0o600)
+        fchmod_fd(descriptor, 0o600)
         handle = os.fdopen(descriptor, "wb")
         descriptor = -1
         with handle:

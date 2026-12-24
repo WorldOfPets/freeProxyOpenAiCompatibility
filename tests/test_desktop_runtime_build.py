@@ -19,6 +19,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_DIR = ROOT / "packaging" / "desktop"
 
+pytestmark = pytest.mark.skipif(
+    sys.platform not in ("win32", "linux"),
+    reason="desktop runtime builds only on Windows and Linux",
+)
+
 
 def _load(name: str, filename: str) -> Any:
     path = DESKTOP_DIR / filename

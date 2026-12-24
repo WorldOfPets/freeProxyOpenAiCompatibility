@@ -1287,9 +1287,27 @@ def test_symlink_to_valid_project_config_is_read_and_checked(
     assert requested == []
     assert target.read_text(encoding="utf-8") == payload
     captured = capsys.readouterr()
-    assert "symlink-remote.test" in captured.err
-    assert "--allow-insecure-http" in captured.err
+    assert "does not match the local gateway origin" in captured.err
+    assert "Point every provider that uses FREEPROXY_API_KEY" in captured.err
+    assert "symlink-remote.test" not in captured.err
+    assert "--allow-insecure-http" not in captured.err
     assert KEY not in captured.out + captured.err
+
+
+def test_symlink_to_valid_local_project_config_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _prepare(tmp_path, monkeypatch)
+    target = tmp_path / "real-opencode.jsonc"
+    payload = _config_with_base_url("http://127.0.0.1:8080/v1")
+    target.write_text(payload, encoding="utf-8")
+    _symlink_or_skip(tmp_path / "opencode.jsonc", target)
+
+    code = main([])
+
+    assert code == 0
+    assert calls["file"] == "/usr/bin/opencode"
+    assert target.read_text(encoding="utf-8") == payload
 
 
 def test_malformed_config_base_url_does_not_suggest_insecure_flag(

@@ -80,7 +80,8 @@ Windows: нужен PowerShell; `FP_HOME` только NTFS (exFAT/FAT32 без 
 
 ## CI и релизы
 
-`.github/workflows/release.yml` (тег `v*`, Windows + Linux): lint/format/тесты, core/browser-архивы, smoke core, публикация, `SHA256SUMS`, CycloneDX SBOM. `ci.yml`: тесты `ubuntu-latest`, `windows-latest`, `macos-15-intel` (`test-macos`); POSIX-тесты помечены `requires_posix` (skip на Windows); macOS только тестами.
+`.github/workflows/release.yml` (тег `v*`, Windows + Linux): lint/format/тесты, core/browser-архивы, smoke core, публикация, `SHA256SUMS`, CycloneDX SBOM. `ci.yml`: тесты `ubuntu-latest`, `windows-latest`, `macos-15-intel` (`test-macos`); POSIX-тесты помечены `requires_posix`
+(skip на Windows); macOS только тестами.
 Версионирование, CHANGELOG, пересборка snapshot: [CONTRIBUTING.md](../CONTRIBUTING.md#releases).
 
 ## Desktop runtime (офлайн)
@@ -90,4 +91,6 @@ uv run python packaging/desktop/build_runtime.py
 uv run python packaging/desktop/smoke_runtime.py --relocate
 ```
 
-Пины PBS: `packaging/desktop/runtime_pins.json` (Windows/Linux x64, CPython 3.12.16, `install_only_stripped`); URL только `https://github.com/astral-sh/python-build-standalone/releases/download/...` (редиректы только GitHub hosts). Архив: `packaging/desktop/dist/<platform>/runtime.zip`; entrypoint: `python/python.exe` (Windows) / `python/bin/python3` (Linux); `runtime_manifest.json` без секретов; кэш gitignored; лимиты распаковки ≤10000 членов/1 GiB. Smoke распаковывает во временный путь с allowlist env (без секретов/прокси), задаёт `FP_HOME`, проверяет `freeproxy.contract.cli status --no-network` и импорт.
+Пины PBS: `packaging/desktop/runtime_pins.json` (Windows/Linux x64, CPython 3.12.16, `install_only_stripped`); URL только `https://github.com/astral-sh/python-build-standalone/releases/download/...` (редиректы только GitHub hosts). Архив:
+`packaging/desktop/dist/<platform>/runtime.zip`; entrypoint: `python/python.exe` (Windows) / `python/bin/python3` (Linux); `runtime_manifest.json` без секретов; кэш gitignored; лимиты распаковки ≤10000 членов/1 GiB. Smoke распаковывает во временный путь с allowlist env (без
+секретов/прокси), задаёт `FP_HOME`, проверяет `freeproxy.contract.cli status --no-network` и импорт.

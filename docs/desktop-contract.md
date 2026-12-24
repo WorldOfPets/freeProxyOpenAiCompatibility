@@ -19,7 +19,9 @@
 Поля: `schema_version` (`1`), `ok`, `command` (`status`, `auth login`, ...), `data`/`error` (`code`, `message`, `hint`, `details`), `warnings`.
 Коды: `0` - даже при плохом состоянии (шлюз не запущен, doctor ERROR, check не прошёл); `1` - ошибка; `2` - аргументы; `130` - `Ctrl+C`.
 
-Секреты (ключи, токены, cookies, пароли, `.env`) не выводятся. Env, `.env`, userinfo, `config/providers.json` (`${VAR:-default}`) -> `<redacted>`; `sk-`, `Bearer`, заголовки, пути чистятся в `data` (ID целы; глубина >64 -> `null`, warning/`details.truncated`); ошибки/warnings - длинные токены. Пути `data` - `safe_path`, текст - `[path]`; userinfo удаляется. Секреты с 4 символов; `localhost` цел; placeholder/`local` (`FREEPROXY_API_KEY`) пропускаются. `--help` - JSON `command:"help"`. `logs`: хвост 256 KiB/200x1000 (частичная первая строка режется), symlink/junction/не-файл отклоняются; ID целы.
+Секреты (ключи, токены, cookies, пароли, `.env`) не выводятся. Env, `.env`, userinfo, `config/providers.json` (`${VAR:-default}`) -> `<redacted>`; `sk-`, `Bearer`, заголовки, пути чистятся в `data` (ID целы; глубина >64 -> `null`, warning/`details.truncated`); ошибки/warnings -
+длинные токены. Пути `data` - `safe_path`, текст - `[path]`; userinfo удаляется. Секреты с 4 символов; `localhost` цел; placeholder/`local` (`FREEPROXY_API_KEY`) пропускаются. `--help` - JSON `command:"help"`. `logs`: хвост 256 KiB/200x1000 (частичная первая строка режется),
+symlink/junction/не-файл отклоняются; ID целы.
 
 ## Команды
 
@@ -55,7 +57,10 @@
 
 ## Ошибки и конкурентность
 
-Коды: `usage_error`, `insecure_http` (код `2`); `start_timeout`, `start_blocked`, `port_in_use`, `start_conflict`, `start_failed`; `stop_refused`, `stop_failed`; `restart_stop_failed`; `state_error`, `state_busy`; `init_failed`; `logs_unavailable`; `models_error`; `invalid_gateway_url`; `auth_failed`, `interactive_required`; `opencode_error`, `opencode_release_failed`, `opencode_checksum_failed`, `opencode_download_failed`, `opencode_install_failed`, `opencode_invalid_binary`, `opencode_launch_failed`, `download_busy`, `download_cancelled`,
+Коды: `usage_error`, `insecure_http` (код `2`); `start_timeout`, `start_blocked`, `port_in_use`, `start_conflict`, `start_failed`; `stop_refused`, `stop_failed`; `restart_stop_failed`; `state_error`, `state_busy`; `init_failed`; `logs_unavailable`; `models_error`;
+`invalid_gateway_url`; `auth_failed`, `interactive_required`; `opencode_error`, `opencode_release_failed`, `opencode_checksum_failed`, `opencode_download_failed`, `opencode_install_failed`, `opencode_invalid_binary`, `opencode_launch_failed`, `download_busy`,
+`download_cancelled`,
 `browser_download_failed`, `browser_deps_failed`; `settings_error`; `verify_failed`; `internal_error`; `interrupted` (`130`).
 
-`start`, `stop`, `restart`, `freeproxy-up`/`-down` сериализуются на `gateway.lock` (рядом `gateway.pid`/`gateway.log`); таймаут - `state_busy` (`1`). `--lock-timeout` только у `freeproxy-ctl` (людям 120 с); `--dry-run` лок не открывает. Каталог - 0700 (POSIX); link/junction ниже workspace/app home отклоняются. `start` - `UpError.code` (`start_timeout`/`start_blocked`/`port_in_use`/`start_conflict`/`insecure_http`), иначе `start_failed`. Загрузки сериализуются OS-lock на fd (файл не удаляется); `settings set`/`opencode set-path` - `desktop.lock`.
+`start`, `stop`, `restart`, `freeproxy-up`/`-down` сериализуются на `gateway.lock` (рядом `gateway.pid`/`gateway.log`); таймаут - `state_busy` (`1`). `--lock-timeout` только у `freeproxy-ctl` (людям 120 с); `--dry-run` лок не открывает. Каталог - 0700 (POSIX); link/junction ниже
+workspace/app home отклоняются. `start` - `UpError.code` (`start_timeout`/`start_blocked`/`port_in_use`/`start_conflict`/`insecure_http`), иначе `start_failed`. Загрузки сериализуются OS-lock на fd (файл не удаляется); `settings set`/`opencode set-path` - `desktop.lock`.

@@ -25,7 +25,11 @@ uv run freeproxy-opencode --dry-run
 uv run freeproxy-opencode --model freeproxy/giga-ultra
 ```
 
-Лаунчер проверяет `/health`, `/v1/models`; создаёт `opencode.jsonc` из [`examples/opencode.jsonc`](../examples/opencode.jsonc); ставит плагин `.opencode/plugins/freeproxy-sticky/index.ts` (маркер `Managed by FreeProxyAPI`; чужой/ссылку не трогает); задаёт `FREEPROXY_API_KEY` потомку (не печатая); запускает `opencode --standalone`; шлюз не стартует. Флаги: `--model`, `--base-url`, `--dry-run`, `--force` (только `opencode.jsonc`), `--no-standalone`, `--allow-insecure-http`, `--allow-non-tty`; после `--` - аргументы OpenCode. До probe/поиска/записи проверяются адрес и `baseURL` провайдера с ключом (`opencode.jsonc`, `.opencode/opencode.json(c)`, `opencode.json`, глобальные/системные; `--force` - пример): origin = resolved gateway origin, иначе отказ/код `1`; не-loopback `http://` с ключом без `--allow-insecure-http` - ошибка; loopback - warning до probe; битый/>1 MiB/вложенный JSONC - отказ; placeholder не ключ. `--dry-run` - план без записи. Без `--force` конфиг не меняется; с `--force` - бэкап `.bak-YYYYMMDD-HHMMSS` (`-1`, ...), symlink/не-файл - ошибка, read-only режим сохраняется; сбой удаляет temp/бэкап. Коды: `0` - запуск/`--dry-run`, `1` - ошибка/не-TTY, `2` - аргументы; TUI требует TTY.
+Лаунчер проверяет `/health`, `/v1/models`; создаёт `opencode.jsonc` из [`examples/opencode.jsonc`](../examples/opencode.jsonc); ставит плагин `.opencode/plugins/freeproxy-sticky/index.ts` (маркер `Managed by FreeProxyAPI`; чужой/ссылку не трогает); задаёт `FREEPROXY_API_KEY`
+потомку (не печатая); запускает `opencode --standalone`; шлюз не стартует. Флаги: `--model`, `--base-url`, `--dry-run`, `--force` (только `opencode.jsonc`), `--no-standalone`, `--allow-insecure-http`, `--allow-non-tty`; после `--` - аргументы OpenCode. До probe/поиска/записи
+проверяются адрес и `baseURL` провайдера с ключом (`opencode.jsonc`, `.opencode/opencode.json(c)`, `opencode.json`, глобальные/системные; `--force` - пример): origin = resolved gateway origin, иначе отказ/код `1`; не-loopback `http://` с ключом без `--allow-insecure-http` -
+ошибка; loopback - warning до probe; битый/>1 MiB/вложенный JSONC - отказ; placeholder не ключ. `--dry-run` - план без записи. Без `--force` конфиг не меняется; с `--force` - бэкап `.bak-YYYYMMDD-HHMMSS` (`-1`, ...), symlink/не-файл - ошибка, read-only режим сохраняется; сбой
+удаляет temp/бэкап. Коды: `0` - запуск/`--dry-run`, `1` - ошибка/не-TTY, `2` - аргументы; TUI требует TTY.
 
 Полная генерация — `freeproxy-setup --agent opencode`. Демо-лаунчеры `Запустить_демо.cmd`/`./start-demo.sh` —
 [демо](#демо-без-входа-и-ключа-десктопный-opencode): loopback, анонимно, 5/сутки, `FP_DEMO_ONLY=1`, без `FP_API_KEYS`/CORS. Это V2
@@ -74,7 +78,8 @@ Bridge-процессы не нужны ([auth.md](auth.md)). `401` на `/v1/mo
 `deepseek-reasoner`, `giga-ultra`, `giga-3-pro`, `giga-3-lightning`, `giga-2-max`, `giga-2-pro`, `giga-2`. Удалённый шлюз: замените
 `127.0.0.1:8080` (нужен reverse proxy).
 
-`settings.baseURL` - с `/v1`; ключ - `FREEPROXY_API_KEY`; `modelID` - ID шлюза (`auto` или `glm/glm-4.7` без fallback); `capabilities`: `tools: true`, `freeform: []`, у `arena-ai` - `tools: false`; `compatibility`: `maxTokensField: max_tokens`, `reasoningField: reasoning_content`; `limit.*` - для UI.
+`settings.baseURL` - с `/v1`; ключ - `FREEPROXY_API_KEY`; `modelID` - ID шлюза (`auto` или `glm/glm-4.7` без fallback); `capabilities`: `tools: true`, `freeform: []`, у `arena-ai` - `tools: false`; `compatibility`: `maxTokensField: max_tokens`, `reasoningField:
+reasoning_content`; `limit.*` - для UI.
 
 ## 3. Переменная с ключом
 
@@ -198,9 +203,11 @@ Web-сессия/лимит: `/readyz`, `freeproxy-auth status`, переавт�
 
 Демо для свежей установки: без команд Windows, `.env`, входа и API-ключа.
 
-`Запустить_демо.cmd` / `./start-demo.sh`: демо-режим, `127.0.0.1`, очистка ключей, 5 анонимных запросов/сутки. `.env` читается из корня как шлюз (`python-dotenv`: `export`, BOM, табы); пути - от корня. Процессу: `FP_HOST=127.0.0.1`, `FP_ALLOW_ANONYMOUS=true`, `FP_ANONYMOUS_DAILY_REQUESTS=5`, пустые `FP_API_KEYS`/`FP_CORS_ORIGINS`, `FP_DEMO_ONLY=1`. `FP_PORT`/`FP_PROVIDERS_FILE` не меняются; `FP_DEMO_PROVIDER` вне `1`/`true`/`yes`/`on`/`t`/`y` - отказ.
+`Запустить_демо.cmd` / `./start-demo.sh`: демо-режим, `127.0.0.1`, очистка ключей, 5 анонимных запросов/сутки. `.env` читается из корня как шлюз (`python-dotenv`: `export`, BOM, табы); пути - от корня. Процессу: `FP_HOST=127.0.0.1`, `FP_ALLOW_ANONYMOUS=true`,
+`FP_ANONYMOUS_DAILY_REQUESTS=5`, пустые `FP_API_KEYS`/`FP_CORS_ORIGINS`, `FP_DEMO_ONLY=1`. `FP_PORT`/`FP_PROVIDERS_FILE` не меняются; `FP_DEMO_PROVIDER` вне `1`/`true`/`yes`/`on`/`t`/`y` - отказ.
 
-[`examples/opencode.demo.jsonc`](../examples/opencode.demo.jsonc) (`FP_DEMO_PROVIDER=true`) добавляет `freeproxy-demo` (`FreeProxyAPI Demo (no auth)` → `pollinations-demo`): без входа/ключа, без SLA; ставит `opencode.jsonc` (обычный - `opencode.jsonc.normal-backup-N`), `FP_ANONYMOUS_DAILY_REQUESTS=5`, агент `demo` без инструментов/компактации.
+[`examples/opencode.demo.jsonc`](../examples/opencode.demo.jsonc) (`FP_DEMO_PROVIDER=true`) добавляет `freeproxy-demo` (`FreeProxyAPI Demo (no auth)` → `pollinations-demo`): без входа/ключа, без SLA; ставит `opencode.jsonc` (обычный - `opencode.jsonc.normal-backup-N`),
+`FP_ANONYMOUS_DAILY_REQUESTS=5`, агент `demo` без инструментов/компактации.
 
 ### Что реально подключено
 
