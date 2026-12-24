@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import ctypes
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +19,8 @@ import pytest
 
 from freeproxy import browser_install, opencode_install
 from freeproxy.contract import cli as contract_cli
+
+_REAL_POPEN = subprocess.Popen
 
 
 @pytest.fixture(autouse=True)
@@ -1002,9 +1008,6 @@ def test_taskkill_missing_binary_falls_back_to_process_kill(
 
 
 def test_pump_output_bounds_line_length_and_queue() -> None:
-    import queue
-    import threading
-
     lines: queue.Queue[str] = queue.Queue(maxsize=1)
     done = threading.Event()
     browser_install._pump_output(  # noqa: SLF001
@@ -1016,3 +1019,152 @@ def test_pump_output_bounds_line_length_and_queue() -> None:
     assert lines.qsize() == 1
     item = lines.get_nowait()
     assert len(item) <= browser_install.MAX_OUTPUT_LINE_CHARS
+
+
+def test_pump_output_decodes_incremental_utf8_chunks() -> None:
+    text = "a" * 4095 + "■\n" + "x" * (browser_install.MAX_OUTPUT_LINE_CHARS + 25)
+    lines: queue.Queue[str] = queue.Queue()
+    done = threading.Event()
+
+    browser_install._pump_output(  # noqa: SLF001
+        io.BytesIO(text.encode("utf-8")),
+        lines,
+        done,
+    )
+
+    assert done.is_set()
+    first = lines.get_nowait()
+    assert first == "a" * 4095 + "■"
+    second = lines.get_nowait()
+    assert len(second) == browser_install.MAX_OUTPUT_LINE_CHARS
+    third = lines.get_nowait()
+    assert len(third) == 25
+
+
+def _process_alive(pid: int) -> bool:
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(0x1000, 0, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if not Path("/proc").is_dir():
+        return True
+    try:
+        stat_line = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    closing = stat_line.rfind(")")
+    return not (
+        closing >= 0 and len(stat_line) > closing + 2 and stat_line[closing + 2] in {"Z", "X"}
+    )
+
+
+def _wait_process_dead(pid: int, *, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while _process_alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def test_browser_download_reports_progress_before_child_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = "import time\nprint('50% of 100.0 MiB', flush=True)\ntime.sleep(1.5)\n"
+    monkeypatch.setattr(
+        browser_install,
+        "_playwright_install_command",
+        lambda: [sys.executable, "-I", "-c", script],
+    )
+    monkeypatch.setattr(browser_install.subprocess, "Popen", _REAL_POPEN)
+    results: list[tuple[dict[str, Any], list[str]]] = []
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            results.append(
+                browser_install.download_browser(
+                    status_func=lambda: {"available": True, "channel": "bundled"}
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    progress_path = Path(os.environ["FP_STATE_DIR"]) / "download.json"
+    expected = round(round(100.0 * 1024 * 1024) * 0.5)
+    observed_while_running = False
+    deadline = time.monotonic() + 8.0
+    try:
+        while time.monotonic() < deadline:
+            try:
+                data = json.loads(progress_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            if data.get("state") == "downloading" and data.get("downloaded_bytes") == expected:
+                observed_while_running = thread.is_alive()
+                break
+            if not thread.is_alive():
+                break
+            time.sleep(0.02)
+    finally:
+        thread.join(timeout=10.0)
+
+    assert not thread.is_alive()
+    assert not errors
+    assert observed_while_running
+    assert results and results[0][0]["installed"] is True
+
+
+def test_browser_download_nonzero_wrapper_cleans_child_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "spawn_child.py"
+    child_pid_file = tmp_path / "child.pid"
+    parent.write_text(
+        "import pathlib, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-I', '-c', "
+        "'import time; time.sleep(30)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        browser_install,
+        "_playwright_install_command",
+        lambda: [sys.executable, "-I", str(parent), str(child_pid_file)],
+    )
+    monkeypatch.setattr(browser_install.subprocess, "Popen", _REAL_POPEN)
+
+    with pytest.raises(opencode_install.OpenCodeInstallError) as excinfo:
+        browser_install.download_browser()
+
+    assert excinfo.value.code == "browser_download_failed"
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    assert _wait_process_dead(child_pid)

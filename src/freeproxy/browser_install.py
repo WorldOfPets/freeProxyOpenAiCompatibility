@@ -9,6 +9,8 @@ commands.
 
 from __future__ import annotations
 
+import codecs
+import ctypes
 import importlib.util
 import json
 import os
@@ -237,17 +239,21 @@ def _browser_status_for_env(merged: Mapping[str, str]) -> dict[str, Any]:
     return {"available": available, "channel": channel, "version": version}
 
 
+def browser_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return merged ``.env`` and process/source environment for browser checks."""
+    return _merged_env(source)
+
+
 def browser_status() -> dict[str, Any]:
     """Read-only browser readiness without launching or probing a browser."""
-    return _browser_status_for_env(_merged_env())
+    return _browser_status_for_env(browser_env())
 
 
 def _poll_process(process: Any) -> int | None:
     poll = getattr(process, "poll", None)
     if callable(poll):
         returncode = poll()
-        if returncode is not None:
-            return int(returncode)
+        return int(returncode) if returncode is not None else None
     wait = getattr(process, "wait", None)
     if callable(wait):
         try:
@@ -321,21 +327,113 @@ def _signal_posix_group(pid: int, *, force: bool) -> None:
             killpg(pid, sig)
 
 
+def _kernel32() -> Any:
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        raise OSError("Windows API is unavailable")
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32
+
+
+class _WindowsJob:
+    """Kill-on-demand Windows Job Object holding a browser installer tree."""
+
+    def __init__(self, handle: int) -> None:
+        self._handle: int | None = handle
+
+    @classmethod
+    def attach(cls, process: Any) -> _WindowsJob | None:
+        if os.name != "nt":
+            return None
+        raw_handle = getattr(process, "_handle", None)
+        if raw_handle is None:
+            return None
+        job_handle: Any = None
+        try:
+            kernel32 = _kernel32()
+            job_handle = kernel32.CreateJobObjectW(None, None)
+            if not job_handle:
+                return None
+            if not kernel32.AssignProcessToJobObject(job_handle, int(raw_handle)):
+                kernel32.CloseHandle(job_handle)
+                return None
+        except (AttributeError, OSError, TypeError, ValueError):
+            if job_handle:
+                with suppress(AttributeError, OSError, TypeError, ValueError):
+                    _kernel32().CloseHandle(job_handle)
+            return None
+        return cls(int(job_handle))
+
+    def terminate(self) -> bool:
+        handle = self._handle
+        if handle is None:
+            return False
+        try:
+            return bool(_kernel32().TerminateJobObject(handle, 137))
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False
+
+    def close(self) -> None:
+        handle = self._handle
+        if handle is None:
+            return
+        self._handle = None
+        with suppress(AttributeError, OSError, TypeError, ValueError):
+            _kernel32().CloseHandle(handle)
+
+
+def _posix_group_alive(pid: int) -> bool:
+    killpg = getattr(os, "killpg", None)
+    if not callable(killpg):
+        return False
+    try:
+        killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _wait_posix_group_gone(pid: int, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        if not _posix_group_alive(pid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_SECONDS)
+
+
 def _terminate_process(
     process: Any,
     *,
     windows: bool | None = None,
     force: bool | None = None,
+    job: _WindowsJob | None = None,
 ) -> None:
-    """Terminate a child (and its process tree when a PID is available)."""
+    """Terminate a child and its process tree on cancel, timeout or failure."""
     is_windows = (os.name == "nt") if windows is None else windows
     hard = False if force is None else force
     pid = getattr(process, "pid", None)
     pid_value = pid if isinstance(pid, int) and pid > 0 else None
     fallback_killed = False
+    job_terminated = False
+    if is_windows and job is not None:
+        job_terminated = job.terminate()
     if pid_value is not None:
         if is_windows:
-            if not _taskkill_tree(pid_value):
+            if not job_terminated and not _taskkill_tree(pid_value):
                 kill = getattr(process, "kill", None)
                 if callable(kill):
                     with suppress(OSError):
@@ -344,30 +442,63 @@ def _terminate_process(
         else:
             _signal_posix_group(pid_value, force=hard)
     terminate = getattr(process, "terminate", None)
-    if callable(terminate) and not hard and not fallback_killed:
+    if callable(terminate) and not hard and not fallback_killed and not job_terminated:
         with suppress(OSError):
             terminate()
     wait = getattr(process, "wait", None)
-    if not callable(wait):
+    force_needed = False
+    if callable(wait):
+        try:
+            wait(timeout=CANCEL_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            force_needed = True
+        except OSError:
+            pass
+    if force_needed:
+        if pid_value is not None:
+            if is_windows:
+                if not job_terminated:
+                    _taskkill_tree(pid_value)
+            else:
+                _signal_posix_group(pid_value, force=True)
+        kill = getattr(process, "kill", None)
+        if callable(kill):
+            with suppress(OSError):
+                kill()
+        with suppress(OSError, subprocess.TimeoutExpired, TypeError):
+            if callable(wait):
+                wait(timeout=CANCEL_WAIT_SECONDS)
+    if not is_windows and pid_value is not None and not _wait_posix_group_gone(pid_value, 1.0):
+        _signal_posix_group(pid_value, force=True)
+        _wait_posix_group_gone(pid_value, CANCEL_WAIT_SECONDS)
+
+
+def _stream_chunks(stream: Any) -> Any:
+    fileno = getattr(stream, "fileno", None)
+    if callable(fileno):
+        try:
+            descriptor = fileno()
+        except (AttributeError, OSError, ValueError):
+            descriptor = None
+        if isinstance(descriptor, int) and descriptor >= 0:
+            while True:
+                try:
+                    chunk = os.read(descriptor, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                yield chunk
+            return
+    read = getattr(stream, "read", None)
+    if callable(read):
+        while True:
+            chunk = read(4096)
+            if not chunk:
+                break
+            yield chunk
         return
-    try:
-        wait(timeout=CANCEL_WAIT_SECONDS)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    except OSError:
-        return
-    if pid_value is not None:
-        if is_windows:
-            _taskkill_tree(pid_value)
-        else:
-            _signal_posix_group(pid_value, force=True)
-    kill = getattr(process, "kill", None)
-    if callable(kill):
-        with suppress(OSError):
-            kill()
-    with suppress(OSError, subprocess.TimeoutExpired, TypeError):
-        wait(timeout=CANCEL_WAIT_SECONDS)
+    yield from stream
 
 
 def _pump_output(
@@ -375,44 +506,41 @@ def _pump_output(
     lines: queue.Queue[str],
     done: threading.Event | None = None,
 ) -> None:
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    buffer = ""
+
     def emit(text: str) -> None:
+        if not text:
+            return
         if len(text) > MAX_OUTPUT_LINE_CHARS:
             text = text[:MAX_OUTPUT_LINE_CHARS]
         with suppress(queue.Full):
             lines.put_nowait(text)
 
+    def feed(text: str) -> None:
+        nonlocal buffer
+        buffer += text
+        while True:
+            match = re.search(r"[\r\n]", buffer)
+            if match is None:
+                if len(buffer) > MAX_OUTPUT_LINE_CHARS:
+                    emit(buffer[:MAX_OUTPUT_LINE_CHARS])
+                    buffer = buffer[MAX_OUTPUT_LINE_CHARS:]
+                break
+            end = match.start()
+            if end:
+                emit(buffer[:end])
+            buffer = buffer[end + 1 :]
+
     try:
-        read = getattr(stream, "read", None)
-        if callable(read):
-            buffer = ""
-            while True:
-                chunk = read(4096)
-                if not chunk:
-                    break
-                text = (
-                    chunk.decode("utf-8", errors="replace")
-                    if isinstance(chunk, bytes)
-                    else str(chunk)
-                )
-                buffer += text
-                while True:
-                    match = re.search(r"[\r\n]", buffer)
-                    if match is None:
-                        if len(buffer) > MAX_OUTPUT_LINE_CHARS:
-                            emit(buffer[:MAX_OUTPUT_LINE_CHARS])
-                            buffer = buffer[MAX_OUTPUT_LINE_CHARS:]
-                        break
-                    end = match.start()
-                    emit(buffer[:end])
-                    buffer = buffer[end + 1 :]
-            if buffer:
-                emit(buffer)
-        else:
-            for raw in stream:
-                text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
-                for part in re.split(r"[\r\n]+", text):
-                    if part:
-                        emit(part)
+        for chunk in _stream_chunks(stream):
+            if isinstance(chunk, bytes):
+                feed(decoder.decode(chunk))
+            else:
+                feed(str(chunk))
+        feed(decoder.decode(b"", final=True))
+        if buffer:
+            emit(buffer)
     except Exception:  # noqa: BLE001 - stream teardown must not kill the reader thread
         pass
     finally:
@@ -449,7 +577,8 @@ def download_browser(
     state_dir = paths.state_dir()
     lock = opencode_install.acquire_download_lock(state_dir)
     process: Any = None
-    process_finished = False
+    job: _WindowsJob | None = None
+    clean_exit = False
     reader: threading.Thread | None = None
     parser = _ProgressParser()
     throttle = _ProgressThrottle()
@@ -468,10 +597,7 @@ def download_browser(
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "stdin": subprocess.DEVNULL,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "bufsize": 1,
+            "bufsize": 0,
             "env": child_env,
         }
         if os.name == "nt":
@@ -487,6 +613,8 @@ def download_browser(
                 f"cannot start the Playwright browser installer ({type(exc).__name__}).",
                 "Check that Playwright is installed in this Python environment.",
             ) from None
+        if os.name == "nt":
+            job = _WindowsJob.attach(process)
         lines: queue.Queue[str] = queue.Queue(maxsize=MAX_OUTPUT_QUEUE)
         done = threading.Event()
         stream = getattr(process, "stdout", None)
@@ -502,8 +630,6 @@ def download_browser(
         returncode: int | None = None
         while True:
             if opencode_install.cancel_requested(state_dir):
-                _terminate_process(process)
-                process_finished = True
                 opencode_install.write_download_progress(
                     "browser",
                     "cancelled",
@@ -516,8 +642,6 @@ def download_browser(
                     "Run `freeproxy-ctl browser download` again when ready.",
                 )
             if time.monotonic() - started > DOWNLOAD_TIMEOUT_SECONDS:
-                _terminate_process(process)
-                process_finished = True
                 opencode_install.write_download_progress(
                     "browser",
                     "failed",
@@ -535,20 +659,36 @@ def download_browser(
                 except queue.Empty:
                     if done.is_set():
                         output_done = True
-                    continue
-                if payload and parser.feed(payload) and throttle.should_write():
-                    opencode_install.write_download_progress(
-                        "browser",
-                        "downloading",
-                        parser.downloaded_bytes,
-                        parser.total_bytes,
-                    )
-                continue
+                else:
+                    if payload and parser.feed(payload) and throttle.should_write():
+                        opencode_install.write_download_progress(
+                            "browser",
+                            "downloading",
+                            parser.downloaded_bytes,
+                            parser.total_bytes,
+                        )
+            else:
+                time.sleep(POLL_SECONDS)
             returncode = _poll_process(process)
             if returncode is not None:
-                process_finished = True
+                # A failed wrapper can leave descendants holding stdout open;
+                # do not wait for their EOF before cleaning up the tree.
+                if reader is not None:
+                    done.wait(timeout=0.2)
+                while True:
+                    try:
+                        payload = lines.get_nowait()
+                    except queue.Empty:
+                        break
+                    if payload and parser.feed(payload) and throttle.should_write():
+                        opencode_install.write_download_progress(
+                            "browser",
+                            "downloading",
+                            parser.downloaded_bytes,
+                            parser.total_bytes,
+                        )
+                clean_exit = returncode == 0
                 break
-            time.sleep(POLL_SECONDS)
         if returncode != 0:
             opencode_install.write_download_progress(
                 "browser",
@@ -622,9 +762,9 @@ def download_browser(
         raise
     finally:
         try:
-            if process is not None and not process_finished:
+            if process is not None and not clean_exit:
                 with suppress(Exception):
-                    _terminate_process(process)
+                    _terminate_process(process, job=job)
             if process is not None:
                 stream = getattr(process, "stdout", None)
                 if stream is not None:
@@ -635,6 +775,8 @@ def download_browser(
             with suppress(opencode_install.OpenCodeInstallError, OSError):
                 opencode_install.clear_download_cancel(state_dir)
         finally:
+            if job is not None:
+                job.close()
             lock.release()
 
 

@@ -22,7 +22,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from .. import doctor, opencode_install, paths, state, status
+from .. import browser_install, doctor, opencode_install, paths, state, status
 from ..auth.fslinks import chmod_no_follow, fchmod_fd, is_link_like
 
 SETTINGS_FILENAME = "desktop.json"
@@ -31,7 +31,8 @@ SETTINGS_SCHEMA_VERSION = 1
 MAX_SETTINGS_BYTES = 64 * 1024
 MAX_SETTINGS_PATH_LENGTH = 4096
 SETTINGS_LOCK_TIMEOUT_SECONDS = 30.0
-SETTINGS_REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.3, 0.35)
+SETTINGS_REPLACE_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.3, 0.5, 0.75)
+SETTINGS_READ_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.2)
 SETTABLE_KEYS = ("wizard_completed", "wizard_step", "default_provider", "opencode_path")
 _SAFE_PROVIDER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _WINDOWS_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -105,17 +106,28 @@ def _read_bytes(path: Path) -> bytes | None:
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_BINARY", 0)
     )
-    try:
-        descriptor = os.open(path, flags)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise _link_error() from None
-        raise SettingsError(
-            f"cannot read the desktop settings file ({exc.strerror or type(exc).__name__}).",
-            "Check the state directory permissions.",
-        ) from None
+    descriptor = -1
+    for attempt in range(len(SETTINGS_READ_RETRY_DELAYS) + 1):
+        try:
+            descriptor = os.open(path, flags)
+            break
+        except FileNotFoundError:
+            return None
+        except PermissionError as exc:
+            if attempt >= len(SETTINGS_READ_RETRY_DELAYS):
+                raise SettingsError(
+                    "cannot read the desktop settings file "
+                    f"({exc.strerror or type(exc).__name__}).",
+                    "Check the state directory permissions.",
+                ) from None
+            time.sleep(SETTINGS_READ_RETRY_DELAYS[attempt])
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise _link_error() from None
+            raise SettingsError(
+                f"cannot read the desktop settings file ({exc.strerror or type(exc).__name__}).",
+                "Check the state directory permissions.",
+            ) from None
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
@@ -232,21 +244,8 @@ def _load_settings_record_unlocked() -> tuple[dict[str, Any], bool]:
 
 
 def _load_settings_record() -> tuple[dict[str, Any], bool]:
-    """Lock around reading the settings file so Windows replace is safe."""
-    directory = paths.state_dir()
-    try:
-        directory_exists = directory.exists()
-    except OSError as exc:
-        raise SettingsError(
-            f"cannot inspect the state directory ({exc.strerror or type(exc).__name__}).",
-            "Check the state directory permissions.",
-        ) from None
-    if not directory_exists:
-        return _load_settings_record_unlocked()
-    lock_path = directory / SETTINGS_LOCK_FILENAME
-    _reject_links(lock_path)
-    with _acquire_settings_lock(lock_path):
-        return _load_settings_record_unlocked()
+    """Read the atomically replaced settings file without creating lock files."""
+    return _load_settings_record_unlocked()
 
 
 def load_settings() -> dict[str, Any]:
@@ -438,7 +437,7 @@ def wizard_state(cwd: Path | None = None) -> dict[str, Any]:
                 auth_configured.append(str(provider_id))
     auth_configured.sort()
 
-    browser = doctor.browser_readiness()
+    browser = doctor.browser_readiness(env=browser_install.browser_env())
     browser_ready = bool(browser.get("available")) if isinstance(browser, dict) else False
     manual_path = stored.get("opencode_path")
     resolution = opencode_install.resolve_binary(

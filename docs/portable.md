@@ -11,7 +11,7 @@ Portable-архив: `uv`, лаунчер и wheel FreeProxyAPI без адми�
 
 ## Почему uv-bootstrap + wheel
 
-PyInstaller one-folder, Nuitka и Briefcase отклонены: uv-bootstrap + wheel: один код Windows/Linux, hash-locked зависимости. Первый запуск берёт `uv` из архива (или `FP_UV`), создаёт venv/Python/зависимости в `FP_HOME`; повторно - без сети.
+PyInstaller/Nuitka/Briefcase отклонены: uv-bootstrap + wheel: один код Windows/Linux, hash-locked зависимости. Первый запуск берёт `uv` из архива (или `FP_UV`), создаёт venv/Python/зависимости в `FP_HOME`; повторно - без сети.
 
 ## Где лежат данные
 
@@ -39,7 +39,7 @@ ms-playwright/           Chromium для Qwen (core: ./install-browser)
 
 `FP_STATE_DIR` меняет только `state/`; `XDG_STATE_HOME` на Linux работает.
 
-Лаунчер берёт пути из `$FP_HOME/.env`/дефолтов Python, не экспортируя `FP_PROVIDERS_FILE`, `FP_AUTH_STORE_PATH`, `FP_AUTH_BROWSER_DIR`. `PLAYWRIGHT_BROWSERS_PATH`: непустая process env; иначе непустая из `$FP_HOME/.env`; иначе встроенный `ms-playwright`/`$FP_HOME/ms-playwright`.
+Лаунчер берёт пути из `$FP_HOME/.env`/дефолтов, не экспортируя `FP_PROVIDERS_FILE`, `FP_AUTH_STORE_PATH`, `FP_AUTH_BROWSER_DIR`. `PLAYWRIGHT_BROWSERS_PATH`: непустая process env; иначе непустая из `$FP_HOME/.env`; иначе встроенный `ms-playwright`/`$FP_HOME/ms-playwright`.
 
 ## Сборка
 
@@ -57,7 +57,7 @@ uv run python packaging/build_portable.py --browser
 uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
 ```
 
-Скрипт распаковывает архив во временный каталог, задаёт `FP_HOME`, запускает `freeproxy-doctor --help` через лаунчер. Ошибки путей/опасных членов/архивов: `error: ...` в stderr, код `1`; аргументы: `2`, без traceback.
+Скрипт распаковывает архив во временный каталог, задаёт `FP_HOME`, запускает `freeproxy-doctor --help` через лаунчер. Ошибки путей/архивов: `error: ...` в stderr, код `1`; аргументы: `2`, без traceback.
 
 ### Чек-лист на чистой VM
 
@@ -70,18 +70,18 @@ Windows: нужен PowerShell; `FP_HOME` только NTFS (exFAT/FAT32 без 
 
 ## Systemd --user (Linux)
 
-`install-systemd.sh`: unit `~/.config/systemd/user/freeproxy.service` (лаунчер и `FP_HOME`), `systemctl --user enable --now`. Логи: `journalctl --user -u freeproxy.service -f`.
+`install-systemd.sh`: unit `~/.config/systemd/user/freeproxy.service`, `systemctl --user enable --now`. Логи: `journalctl --user -u freeproxy.service -f`.
 
 ## Безопасность
 
 - В архивах нет `.env`, токенов, ключей; `secrets/` при первом логине; `config/providers.json` с пустыми `api_key`.
-- `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), state `0700`, `gateway.log` `0600`, symlink/не-каталог/не-обычный файл отклоняются. Windows mode bits не применяет; portable launcher защищает ACL `FP_HOME` и нормализует ACL дочерних файлов; reparse points отклоняются.
+- `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), state `0700`, `gateway.log` `0600`, symlink/не-каталог/не-обычный файл отклоняются. Windows mode bits игнорирует; portable launcher защищает и нормализует ACL `FP_HOME`/детей; reparse points отклоняются.
 - Завершение процессов сверяет командную строку (`/proc/<pid>/cmdline`, `Win32_Process`, `ps`); на macOS - `ps -o comm=` (`python*`/`freeproxy`), чтобы `tail`/`git`/`cat` с `freeproxy` не считались шлюзом.
 
 ## CI и релизы
 
 `.github/workflows/release.yml` (тег `v*`, Windows + Linux): lint/format/тесты, core/browser-архивы, smoke core, публикация, `SHA256SUMS`, CycloneDX SBOM. `ci.yml`: тесты `ubuntu-latest`, `windows-latest`, `macos-15-intel` (`test-macos`); POSIX-тесты помечены `requires_posix`
-(skip на Windows); macOS только тестами.
+(skip на Windows); macOS только тестами; `desktop-runtime`: build+smoke (Ubuntu/Windows).
 Версионирование, CHANGELOG, пересборка snapshot: [CONTRIBUTING.md](../CONTRIBUTING.md#releases).
 
 ## Desktop runtime (офлайн)
@@ -92,5 +92,5 @@ uv run python packaging/desktop/smoke_runtime.py --relocate
 ```
 
 Пины PBS: `packaging/desktop/runtime_pins.json` (Windows/Linux x64, CPython 3.12.16, `install_only_stripped`); URL только `https://github.com/astral-sh/python-build-standalone/releases/download/...` (редиректы только GitHub hosts). Архив:
-`packaging/desktop/dist/<platform>/runtime.zip`; entrypoint: `python/python.exe` (Windows) / `python/bin/python3` (Linux); `runtime_manifest.json` без секретов; кэш gitignored; лимиты распаковки ≤10000 членов/1 GiB. Smoke распаковывает во временный путь с allowlist env (без
+`packaging/desktop/dist/<platform>/runtime.zip`; entrypoint: `python/python.exe` (Windows) / `python/bin/python3` (Linux); `runtime_manifest.json` без секретов; кэш gitignored; лимиты распаковки ≤10000 членов/1 GiB. Smoke распаковывает временно с allowlist env (без
 секретов/прокси), задаёт `FP_HOME`, проверяет `freeproxy.contract.cli status --no-network` и импорт.

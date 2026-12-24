@@ -21,7 +21,7 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
-from . import state
+from . import down, state
 from .auth.store import AuthStoreError, TokenStore
 from .auth.yandex_state import yandex_auth_state
 from .cli_io import JsonErrorArgumentParser, json_dumps, make_output_robust
@@ -335,8 +335,13 @@ def _url_origin(url: str) -> tuple[str, str, int] | None:
     return scheme, host, port
 
 
+def _is_gateway_process(pid: int) -> bool:
+    """Reuse ``freeproxy-down`` PID verification for status reporting."""
+    return down._is_gateway_process(pid)  # noqa: SLF001
+
+
 def _gateway_process_fields() -> dict[str, int | None]:
-    """Return ``pid`` for a live recorded process and ``stale_pid`` otherwise."""
+    """Return ``pid`` only for a live verified gateway; else ``stale_pid``."""
     try:
         pid = state.read_pid(state.pid_path())
     except (OSError, RuntimeError, TypeError, ValueError):
@@ -348,7 +353,11 @@ def _gateway_process_fields() -> dict[str, int | None]:
     except (OSError, OverflowError, TypeError, ValueError):
         alive = False
     if alive:
-        return {"pid": pid, "stale_pid": None}
+        try:
+            if _is_gateway_process(pid):
+                return {"pid": pid, "stale_pid": None}
+        except (OSError, RuntimeError, TypeError, ValueError):
+            pass
     return {"pid": None, "stale_pid": pid}
 
 

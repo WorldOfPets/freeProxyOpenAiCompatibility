@@ -93,6 +93,30 @@ def test_settings_get_missing_returns_defaults_read_only(
     assert not (tmp_path / "state").exists()
 
 
+def test_settings_get_and_wizard_state_do_not_create_settings_lock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    lock_path = state_dir / desktop.SETTINGS_LOCK_FILENAME
+
+    code, payload, _out = _run_ctl(capsys, "settings", "get")
+    assert code == 0
+    assert payload["data"]["settings"] == DEFAULTS
+    assert not lock_path.exists()
+
+    _write_settings(tmp_path, {**DEFAULTS, "default_provider": "qwen"})
+    code, payload, _out = _run_ctl(capsys, "settings", "get")
+    assert code == 0
+    assert payload["data"]["settings"]["default_provider"] == "qwen"
+    assert not lock_path.exists()
+
+    code, payload, _out = _run_ctl(capsys, "wizard", "state")
+    assert code == 0
+    assert payload["data"]["provider"] == "qwen"
+    assert not lock_path.exists()
+
+
 def test_settings_set_roundtrip_partial_atomic_and_private(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -381,6 +405,45 @@ def test_wizard_state_fresh_is_read_only(
         "opencode_found": False,
     }
     assert not _settings_file(tmp_path).exists()
+    assert not (tmp_path / "state").exists()
+
+
+def test_wizard_state_uses_env_file_for_browser_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env_path = _write_env(tmp_path)
+    env_path.write_text(
+        env_path.read_text(encoding="utf-8")
+        + "PLAYWRIGHT_BROWSERS_PATH=/from-env-browsers\n"
+        + "FP_AUTH_BROWSER_CHANNEL=chromium\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    seen: list[dict[str, str]] = []
+
+    def readiness(env: Any = None) -> dict[str, Any]:
+        values = dict(env or {})
+        seen.append(values)
+        return {
+            "available": values.get("PLAYWRIGHT_BROWSERS_PATH") == "/from-env-browsers"
+            and values.get("FP_AUTH_BROWSER_CHANNEL") == "chromium",
+            "channel": "chromium",
+        }
+
+    monkeypatch.setattr(desktop.doctor, "browser_readiness", readiness)
+
+    code, payload, _out = _run_ctl(capsys, "wizard", "state")
+    assert code == 0
+    assert payload["data"]["browser_ready"] is True
+    assert seen[-1]["PLAYWRIGHT_BROWSERS_PATH"] == "/from-env-browsers"
+    assert seen[-1]["FP_AUTH_BROWSER_CHANNEL"] == "chromium"
+
+    code, payload, _out = _run_ctl(capsys, "browser", "status")
+    assert code == 0
+    assert payload["data"]["available"] is True
+    assert payload["data"]["channel"] == "chromium"
+    assert seen[-1]["PLAYWRIGHT_BROWSERS_PATH"] == "/from-env-browsers"
+    assert seen[-1]["FP_AUTH_BROWSER_CHANNEL"] == "chromium"
 
 
 def test_wizard_state_uses_configured_helpers_and_stored_step(
@@ -505,6 +568,7 @@ def test_status_gateway_reports_live_pid_and_paused(
     from freeproxy import status
 
     monkeypatch.setattr(status.state, "pid_alive", lambda pid: pid == 12345)
+    monkeypatch.setattr(status, "_is_gateway_process", lambda pid: pid == 12345)
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/health":
@@ -879,7 +943,7 @@ def test_settings_replace_permission_error_exhausted_is_busy_error(
         pass
 
 
-def test_settings_reader_waits_for_settings_lock(tmp_path: Path) -> None:
+def test_settings_reader_does_not_wait_for_settings_lock(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     path = state_dir / "desktop.json"
@@ -889,13 +953,53 @@ def test_settings_reader_waits_for_settings_lock(tmp_path: Path) -> None:
     reader = threading.Thread(target=lambda: result.append(desktop.load_settings()))
     try:
         reader.start()
-        time.sleep(0.15)
-        assert reader.is_alive()
+        reader.join(timeout=2.0)
+        assert not reader.is_alive()
     finally:
         holder.release()
-    reader.join(timeout=5)
-    assert not reader.is_alive()
     assert result and result[0]["default_provider"] == "qwen"
+
+
+def test_settings_reader_retries_transient_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_settings(tmp_path, {**DEFAULTS, "default_provider": "qwen"})
+    real_open = desktop.os.open
+    attempts = 0
+    sleeps: list[float] = []
+
+    def flaky_open(*args: Any, **kwargs: Any) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError(13, "busy")
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(desktop.os, "open", flaky_open)
+    monkeypatch.setattr(desktop.time, "sleep", sleeps.append)
+
+    assert desktop.load_settings()["default_provider"] == "qwen"
+    assert attempts == 2
+    assert sleeps == [desktop.SETTINGS_READ_RETRY_DELAYS[0]]
+
+
+def test_settings_reader_permission_error_exhausted_is_settings_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_settings(tmp_path, {**DEFAULTS, "default_provider": "qwen"})
+    sleeps: list[float] = []
+
+    def always_denied(*args: Any, **kwargs: Any) -> int:
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(desktop.os, "open", always_denied)
+    monkeypatch.setattr(desktop.time, "sleep", sleeps.append)
+
+    with pytest.raises(desktop.SettingsError) as excinfo:
+        desktop.load_settings()
+
+    assert "cannot read the desktop settings file" in excinfo.value.message
+    assert len(sleeps) == len(desktop.SETTINGS_READ_RETRY_DELAYS)
 
 
 def test_settings_concurrent_reader_and_writer_do_not_fail(tmp_path: Path) -> None:
@@ -965,6 +1069,7 @@ def test_status_pid_fields_only_for_local_default_origin(
     state_dir.mkdir()
     (state_dir / "gateway.pid").write_text("12345\n", encoding="utf-8")
     monkeypatch.setattr(status.state, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(status, "_is_gateway_process", lambda pid: pid == 12345)
 
     remote = status.collect(
         cwd=tmp_path,
@@ -980,6 +1085,43 @@ def test_status_pid_fields_only_for_local_default_origin(
         base_url="http://127.0.0.1:8080",
     )
     assert local["gateway"]["pid"] == 12345
+
+
+def test_status_current_python_pid_is_not_reported_as_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "gateway.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    monkeypatch.setattr(status.state, "pid_alive", lambda pid: pid == os.getpid())
+
+    data = status.collect(
+        cwd=tmp_path,
+        include_network=False,
+        base_url="http://127.0.0.1:8080",
+    )
+
+    assert data["gateway"]["pid"] is None
+    assert data["gateway"]["stale_pid"] == os.getpid()
+
+
+def test_status_live_foreign_pid_is_reported_as_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "gateway.pid").write_text("12345\n", encoding="utf-8")
+    monkeypatch.setattr(status.state, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(status, "_is_gateway_process", lambda pid: False)
+
+    data = status.collect(
+        cwd=tmp_path,
+        include_network=False,
+        base_url="http://127.0.0.1:8080",
+    )
+
+    assert data["gateway"]["pid"] is None
+    assert data["gateway"]["stale_pid"] == 12345
 
 
 def test_status_paused_false_for_reachable_json_without_bool(

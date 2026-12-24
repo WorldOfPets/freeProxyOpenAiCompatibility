@@ -2203,7 +2203,7 @@ def test_opencode_launch_plan_is_executable_with_fake_binary(
             fake = bin_dir / "opencode.cmd"
             fake.write_text(
                 f'@echo off\r\necho %FREEPROXY_API_KEY% > "{marker}"\r\nexit /b 0\r\n',
-                encoding="ascii",
+                encoding="utf-8",
             )
         else:
             fake = bin_dir / "opencode"

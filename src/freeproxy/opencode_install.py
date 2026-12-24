@@ -531,29 +531,20 @@ def _validate_asset_entry(name: str, entry: object) -> dict[str, Any]:
     return {"url": url, "sha256": sha.lower(), "size": size}
 
 
-def parse_release_metadata(data: object) -> dict[str, Any]:
-    """Validate release metadata and return ``{version, assets}``."""
-    if not isinstance(data, dict):
-        raise OpenCodeInstallError(
-            "opencode_release_failed", "OpenCode release metadata is not a JSON object."
-        )
-    version = data.get("version")
-    if not isinstance(version, str) or not _SAFE_VERSION_RE.fullmatch(version):
-        raise OpenCodeInstallError(
-            "opencode_release_failed", "OpenCode release metadata has an invalid version."
-        )
-    assets_raw = data.get("assets")
+def _parse_asset_container(
+    raw: object, *, field: str, allow_list: bool
+) -> dict[str, dict[str, Any]]:
     assets: dict[str, dict[str, Any]] = {}
-    if isinstance(assets_raw, dict):
-        for name, entry in assets_raw.items():
+    if isinstance(raw, dict):
+        for name, entry in raw.items():
             if not isinstance(name, str) or not name or len(name) > 200:
                 raise OpenCodeInstallError(
                     "opencode_release_failed",
                     "OpenCode release metadata has an invalid asset name.",
                 )
             assets[name] = _validate_asset_entry(name, entry)
-    elif isinstance(assets_raw, list):
-        for item in assets_raw:
+    elif allow_list and isinstance(raw, list):
+        for item in raw:
             if not isinstance(item, dict):
                 raise OpenCodeInstallError(
                     "opencode_release_failed",
@@ -568,11 +559,58 @@ def parse_release_metadata(data: object) -> dict[str, Any]:
             assets[name] = _validate_asset_entry(name, item)
     else:
         raise OpenCodeInstallError(
-            "opencode_release_failed", "OpenCode release metadata has an invalid assets field."
+            "opencode_release_failed", f"OpenCode release metadata has an invalid {field} field."
         )
     if not assets:
         raise OpenCodeInstallError(
             "opencode_release_failed", "OpenCode release metadata has no assets."
+        )
+    return assets
+
+
+def parse_release_metadata(data: object) -> dict[str, Any]:
+    """Validate release metadata and return ``{version, assets}``.
+
+    The current OpenCode endpoint nests assets under ``metadata.files``; older
+    metadata used a top-level ``assets`` object or list.  ``metadata.files`` is
+    primary and the legacy field remains a fallback when no files map is given.
+    """
+    if not isinstance(data, dict):
+        raise OpenCodeInstallError(
+            "opencode_release_failed", "OpenCode release metadata is not a JSON object."
+        )
+    version = data.get("version")
+    if not isinstance(version, str) or not _SAFE_VERSION_RE.fullmatch(version):
+        raise OpenCodeInstallError(
+            "opencode_release_failed", "OpenCode release metadata has an invalid version."
+        )
+    if "name" in data:
+        name = data.get("name")
+        if not isinstance(name, str) or name != "cli":
+            raise OpenCodeInstallError(
+                "opencode_release_failed", "OpenCode release metadata has an invalid name."
+            )
+    if "distribution" in data:
+        distribution = data.get("distribution")
+        if not isinstance(distribution, str) or distribution != "opencode":
+            raise OpenCodeInstallError(
+                "opencode_release_failed",
+                "OpenCode release metadata has an invalid distribution.",
+            )
+    metadata = data.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise OpenCodeInstallError(
+            "opencode_release_failed", "OpenCode release metadata has an invalid metadata field."
+        )
+    if isinstance(metadata, dict) and "files" in metadata:
+        assets = _parse_asset_container(
+            metadata.get("files"), field="metadata.files", allow_list=False
+        )
+    elif "assets" in data:
+        assets = _parse_asset_container(data.get("assets"), field="assets", allow_list=True)
+    else:
+        raise OpenCodeInstallError(
+            "opencode_release_failed", "OpenCode release metadata has an invalid assets field."
         )
     return {"version": version, "assets": assets}
 

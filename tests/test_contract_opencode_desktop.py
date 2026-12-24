@@ -118,6 +118,47 @@ def _metadata(
     }
 
 
+def _real_metadata(
+    payload: bytes,
+    *,
+    version: str = "2.6.7",
+    sha256: str | None = None,
+    size: int | None = None,
+) -> dict[str, Any]:
+    digest = sha256 if sha256 is not None else hashlib.sha256(payload).hexdigest()
+    actual_size = size if size is not None else len(payload)
+    names = (
+        opencode_install.LINUX_X64_ASSET,
+        opencode_install.LINUX_X64_BASELINE_ASSET,
+        opencode_install.WINDOWS_X64_ASSET,
+        opencode_install.WINDOWS_X64_BASELINE_ASSET,
+    )
+    return {
+        "channel": "latest",
+        "name": "cli",
+        "distribution": "opencode",
+        "version": version,
+        "metadata": {
+            "files": {
+                name: {
+                    "url": f"https://opencode.ai/files/bin/{version}/{name}",
+                    "sha256": digest,
+                    "size": actual_size,
+                }
+                for name in names
+            }
+        },
+    }
+
+
+def _transport_asset_entries(metadata: dict[str, Any]) -> dict[str, Any]:
+    block = metadata.get("metadata")
+    if isinstance(block, dict) and isinstance(block.get("files"), dict):
+        return block["files"]
+    assets = metadata.get("assets", {})
+    return assets if isinstance(assets, dict) else {}
+
+
 def _mock_http(
     monkeypatch: pytest.MonkeyPatch,
     handler: Any,
@@ -147,8 +188,8 @@ def _install_transport(
             if metadata_raw is not None:
                 return httpx.Response(metadata_status, content=metadata_raw)
             return httpx.Response(metadata_status, json=metadata)
-        assets = metadata.get("assets", {})
-        for entry in assets.values() if isinstance(assets, dict) else ():
+        assets = _transport_asset_entries(metadata)
+        for entry in assets.values():
             if not isinstance(entry, dict):
                 continue
             url = download_url or entry.get("url")
@@ -320,6 +361,60 @@ def test_release_info_success_fields_and_cli(
     assert str(tmp_path) not in _out
 
 
+def test_release_info_accepts_metadata_files_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asset = opencode_install.LINUX_X64_ASSET
+    payload = b"release-binary"
+    metadata = _real_metadata(payload)
+    entry = metadata["metadata"]["files"][asset]
+    monkeypatch.setattr(opencode_install, "select_asset_name", lambda: asset)
+    _mock_http(monkeypatch, _install_transport(metadata, payload=payload))
+
+    code, result, _out = _run_ctl(capsys, "opencode", "release-info")
+
+    assert code == 0
+    assert result["command"] == "opencode release-info"
+    assert result["data"] == {
+        "version": "2.6.7",
+        "asset": asset,
+        "url": entry["url"],
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "size": len(payload),
+        "install_dir": safe_path(opencode_install.managed_root() / "2.6.7"),
+        "installed": False,
+        "installed_version": None,
+    }
+    assert str(tmp_path) not in _out
+
+
+def test_release_metadata_uses_metadata_files_primary_and_validates_envelope() -> None:
+    payload = b"x"
+    data = _real_metadata(payload)
+    data["assets"] = {
+        opencode_install.LINUX_X64_ASSET: {
+            "url": "https://github.com/legacy.example/asset",
+            "sha256": "f" * 64,
+            "size": 999,
+        }
+    }
+
+    parsed = opencode_install.parse_release_metadata(data)
+
+    expected = data["metadata"]["files"]
+    assert parsed == {"version": "2.6.7", "assets": expected}
+
+    for bad in (
+        {**data, "name": "desktop"},
+        {**data, "distribution": "other"},
+        {**data, "metadata": {"files": []}},
+        {**data, "metadata": "bad"},
+    ):
+        with pytest.raises(opencode_install.OpenCodeInstallError) as excinfo:
+            opencode_install.parse_release_metadata(bad)
+        assert excinfo.value.code == "opencode_release_failed"
+
+
 @pytest.mark.parametrize(
     ("metadata_raw", "needle"),
     [
@@ -462,6 +557,31 @@ def test_install_tar_success_writes_current_and_resolves_managed(
     assert code == 0
     assert info_out["data"]["installed"] is True
     assert info_out["data"]["installed_version"] == "2.3.4"
+
+
+def test_install_tar_success_with_metadata_files_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asset = opencode_install.LINUX_X64_ASSET
+    payload = _tar_bytes([("package/bin/opencode", b"real-schema-binary", "file")])
+    metadata = _real_metadata(payload)
+    monkeypatch.setattr(opencode_install, "select_asset_name", lambda: asset)
+    _mock_http(monkeypatch, _install_transport(metadata, payload=payload))
+    _fake_probe_popen(monkeypatch, output=b"opencode 2.6.7\n")
+
+    code, payload_out, out = _run_ctl(capsys, "opencode", "install")
+
+    assert code == 0
+    entry = metadata["metadata"]["files"][asset]
+    data = payload_out["data"]
+    assert data["version"] == "2.6.7"
+    assert data["asset"] == asset
+    assert data["url"] == entry["url"]
+    assert data["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert data["size"] == len(payload)
+    target = opencode_install.managed_binary_path("2.6.7")
+    assert target.read_text(encoding="utf-8") == "real-schema-binary"
+    assert str(tmp_path) not in out
 
 
 def test_install_zip_success_uses_opencode_exe_entry(
