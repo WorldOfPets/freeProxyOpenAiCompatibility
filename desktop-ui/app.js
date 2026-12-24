@@ -3,6 +3,8 @@
 
 const STEP_NAMES = ["Начало", "Сервис", "Вход", "Браузер", "Проверка"];
 const PROVIDER_LABELS = { deepseek: "DeepSeek", qwen: "Qwen", glm: "GLM" };
+const WIZARD_PROVIDERS = ["deepseek", "qwen", "glm"];
+const DOWNLOAD_BUSY_TEXT = "Другая загрузка уже идёт. Дождитесь её окончания и повторите.";
 const DEFAULT_PORT = "8080";
 
 const LOGIN_LINES = {
@@ -381,6 +383,20 @@ function startupErrorInfo(result, context) {
       detail: "Нет связи с приложением. Перезапустите окно.",
     };
   }
+  if (code === "init_failed") {
+    return {
+      pillState: "bad",
+      pillLabel: "Ошибка",
+      detail: "Не удалось подготовить настройки. Проверьте папку данных и повторите.",
+    };
+  }
+  if (code === "backend_timeout") {
+    return {
+      pillState: "bad",
+      pillLabel: "Ошибка",
+      detail: "Шлюз не ответил вовремя. Попробуйте ещё раз.",
+    };
+  }
   return {
     pillState: "bad",
     pillLabel: "Ошибка",
@@ -422,6 +438,18 @@ function mapGatewayStartError(result, gateway) {
         pillLabel: "Ошибка запуска",
         detail: "Шлюз не ответил вовремя. Нажмите «Запустить» ещё раз.",
       };
+    case "backend_timeout":
+      return {
+        pillState: "bad",
+        pillLabel: "Ошибка запуска",
+        detail: "Шлюз не ответил вовремя. Нажмите «Запустить» ещё раз.",
+      };
+    case "init_failed":
+      return {
+        pillState: "bad",
+        pillLabel: "Ошибка запуска",
+        detail: "Не удалось подготовить настройки. Проверьте папку данных и повторите.",
+      };
     case "state_busy":
       return {
         pillState: "bad",
@@ -451,6 +479,10 @@ function step5ErrorText(result, gateway) {
       return `Шлюз не запустился. Проверьте, что порт ${port} свободен, и нажмите «Проверить снова».`;
     case "start_timeout":
       return "Шлюз не ответил вовремя. Нажмите «Проверить снова» ещё раз.";
+    case "backend_timeout":
+      return "Шлюз не ответил вовремя. Попробуйте ещё раз.";
+    case "init_failed":
+      return "Не удалось подготовить настройки. Проверьте папку данных и повторите.";
     case "state_busy":
       return "Шлюз занят другой операцией. Подождите и повторите.";
     case "start_conflict":
@@ -482,22 +514,14 @@ function downloadFailureText(result) {
   }
   const code = errCode(result);
   const details = result.error && result.error.details ? result.error.details : {};
-  if (typeof details.reason === "string" && details.reason.trim() && details.reason.length <= 200) {
-    return details.reason.trim();
-  }
-  if (code === "backend_unavailable" || code === "gateway_missing") {
-    return "Проверьте приложение и попробуйте снова.";
-  }
-  if (
-    code === "download_failed" ||
-    code === "browser_download_failed" ||
-    code === "disk_full" ||
-    code === "permission_denied"
-  ) {
-    const message = result.error && typeof result.error.message === "string" ? result.error.message.trim() : "";
-    if (message && message.length <= 200 && !message.includes("\n")) {
-      return message;
+  if (typeof details.reason === "string") {
+    const reason = details.reason.trim();
+    if (reason && reason.length <= 200 && /[\u0400-\u04FF]/.test(reason)) {
+      return reason;
     }
+  }
+  if (code === "backend_unavailable" || code === "gateway_missing" || code === "init_failed") {
+    return "Проверьте приложение и попробуйте снова.";
   }
   return "Проверьте интернет и попробуйте снова.";
 }
@@ -1002,7 +1026,7 @@ function renderStep2(token) {
       if (
         !provider ||
         typeof provider.id !== "string" ||
-        !provider.id ||
+        !WIZARD_PROVIDERS.includes(provider.id) ||
         provider.enabled === false ||
         seen.has(provider.id)
       ) {
@@ -1011,8 +1035,7 @@ function renderStep2(token) {
       seen.add(provider.id);
       items.push(provider);
     }
-    const rank = (id) => (id === "deepseek" ? 0 : id === "qwen" ? 1 : id === "glm" ? 2 : 3);
-    items.sort((a, b) => rank(a.id) - rank(b.id));
+    items.sort((a, b) => WIZARD_PROVIDERS.indexOf(a.id) - WIZARD_PROVIDERS.indexOf(b.id));
     if (!items.length) {
       providerState = { status: "empty", items: [] };
       renderRegion();
@@ -1105,6 +1128,9 @@ function renderStep3(token) {
     }
   };
 
+  const startRunning = (result) =>
+    Boolean(result && result.ok && result.data && result.data.running === true);
+
   const schedulePoll = (delay, gen) => {
     if (stopped || gen !== pollGen) {
       return;
@@ -1195,7 +1221,7 @@ function renderStep3(token) {
       setStage("error", LOGIN_LINES.error);
       return;
     }
-    if (jobData.running) {
+    if (jobData.running === true) {
       setStage("waiting", LOGIN_LINES.waiting);
       schedulePoll(1000, gen);
       return;
@@ -1212,6 +1238,10 @@ function renderStep3(token) {
       }
       if (!started.ok) {
         handleStartError(started);
+        return;
+      }
+      if (!startRunning(started)) {
+        setStage("error", LOGIN_LINES.error);
         return;
       }
       setStage("waiting", LOGIN_LINES.waiting);
@@ -1266,6 +1296,10 @@ function renderStep3(token) {
     }
     if (!result.ok) {
       handleStartError(result);
+      return;
+    }
+    if (!startRunning(result)) {
+      setStage("error", LOGIN_LINES.error);
       return;
     }
     setStage("waiting", LOGIN_LINES.waiting);
@@ -1460,6 +1494,15 @@ function renderStep4(token) {
 
   const updateErrorRegion = () => {
     errorRegion.replaceChildren();
+    if (s4.download === "busy") {
+      errorRegion.append(
+        h("div", { class: "inline-warning", role: "status" }, [
+          h("p", { text: DOWNLOAD_BUSY_TEXT }),
+        ]),
+      );
+      announce(DOWNLOAD_BUSY_TEXT);
+      return;
+    }
     if (s4.download === "failed") {
       const text = s4.downloadFailure || "Проверьте интернет и попробуйте снова.";
       errorRegion.append(
@@ -1694,7 +1737,7 @@ function renderStep4(token) {
       return;
     }
     const jobData = job.data || {};
-    if (jobData.running) {
+    if (jobData.running === true) {
       idlePolls = 0;
       scheduleDownloadPoll(500, gen);
       return;
@@ -1753,7 +1796,7 @@ function renderStep4(token) {
       return;
     }
     const jobData = job.data || {};
-    if (jobData.running) {
+    if (jobData.running === true) {
       depsIdlePolls = 0;
       scheduleDepsPoll(1000, gen);
       return;
@@ -1821,7 +1864,21 @@ function renderStep4(token) {
       return;
     }
     downloadStarting = false;
-    if (!result.ok && errCode(result) !== "download_busy") {
+    if (!result.ok) {
+      if (errCode(result) === "download_busy") {
+        downloadToken += 1;
+        s4.download = "busy";
+        s4.downloadFailure = null;
+        s4.progress = null;
+        updateErrorRegion();
+        updateProgressSlot();
+        updateFooter4();
+        return;
+      }
+      failDownload(result, gen);
+      return;
+    }
+    if (!result.data || result.data.running !== true) {
       failDownload(result, gen);
       return;
     }
@@ -1864,7 +1921,7 @@ function renderStep4(token) {
       return;
     }
     depsStarting = false;
-    if (!result.ok) {
+    if (!result.ok || !result.data || result.data.running !== true) {
       failDeps("Не удалось установить библиотеки. Проверьте приложение и повторите.");
       return;
     }
@@ -1939,7 +1996,7 @@ function renderStep4(token) {
     if (!alive()) {
       return;
     }
-    if (download.ok && download.data && download.data.running && s4.download !== "downloading") {
+    if (download.ok && download.data && download.data.running === true && s4.download !== "downloading") {
       s4.download = "downloading";
       s4.downloadFailure = null;
       idlePolls = 0;
@@ -1948,7 +2005,7 @@ function renderStep4(token) {
       updateAll();
       scheduleDownloadPoll(200, gen);
     }
-    if (deps.ok && deps.data && deps.data.running && s4.depsInstall !== "installing") {
+    if (deps.ok && deps.data && deps.data.running === true && s4.depsInstall !== "installing") {
       s4.depsInstall = "installing";
       s4.depsErrorText = null;
       depsIdlePolls = 0;

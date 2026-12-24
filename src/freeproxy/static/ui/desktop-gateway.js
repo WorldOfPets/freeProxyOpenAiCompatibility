@@ -1,4 +1,10 @@
-import { isDesktopRuntime, call, asDesktopError, fireAndForget } from "./desktop-ipc.js";
+import {
+  isDesktopRuntime,
+  call,
+  asDesktopError,
+  fireAndForget,
+  DESKTOP_ERROR_COPY,
+} from "./desktop-ipc.js";
 import { updateGateway } from "./state.js";
 import { clear, el, qs } from "./ui.js";
 
@@ -35,6 +41,8 @@ const DETAILS = {
   backend_unreachable: "Нет связи с приложением. Перезапустите окно.",
   already_running: "Шлюз уже работает.",
   already_stopped: "Шлюз уже остановлен.",
+  init_failed: DESKTOP_ERROR_COPY.init_failed,
+  backend_timeout: DESKTOP_ERROR_COPY.backend_timeout,
 };
 
 const TRANSITION_PHASE = {
@@ -285,6 +293,10 @@ export function initDesktopGateway() {
       const port = parsePort(error.details, state.url);
       state.port = port;
       setPhase("port_busy", `Порт ${port} занят. Освободите его и нажмите «Запустить».`);
+    } else if (error.code === "init_failed") {
+      setPhase("error", DETAILS.init_failed);
+    } else if (error.code === "backend_timeout") {
+      setPhase("error", DETAILS.backend_timeout);
     } else if (error.code === "state_busy") {
       setPhase("error", DETAILS.busy);
     } else if (error.code === "backend_unavailable") {
@@ -329,6 +341,16 @@ export function initDesktopGateway() {
     }
     if (code === "backend_unavailable") {
       setPhase("backend_unreachable", DETAILS.backend_unreachable);
+      render();
+      return;
+    }
+    if (code === "init_failed") {
+      setPhase("error", DETAILS.init_failed);
+      render();
+      return;
+    }
+    if (code === "backend_timeout") {
+      setPhase("error", DETAILS.backend_timeout);
       render();
       return;
     }

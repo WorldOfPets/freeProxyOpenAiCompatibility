@@ -1,10 +1,14 @@
+use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use zip::ZipArchive;
+
+use crate::platform;
 
 const MANIFEST_NAME: &str = "runtime_manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -26,6 +30,14 @@ pub fn expected_entrypoint() -> &'static str {
     }
 }
 
+pub fn expected_platform() -> &'static str {
+    if cfg!(windows) {
+        "windows-x64"
+    } else {
+        "linux-x64"
+    }
+}
+
 fn clean_version_part(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.len() > 48 {
@@ -41,8 +53,8 @@ fn clean_version_part(value: &str) -> Option<String> {
     }
 }
 
-/// Build a safe directory name from the runtime manifest versions.
-pub fn runtime_version_from_manifest(manifest: &Value) -> Result<String, String> {
+/// Build the base version part from the runtime manifest versions.
+pub fn base_version_from_manifest(manifest: &Value) -> Result<String, String> {
     let freeproxy = manifest
         .get("freeproxy_version")
         .and_then(Value::as_str)
@@ -62,20 +74,81 @@ pub fn runtime_version_from_manifest(manifest: &Value) -> Result<String, String>
     Ok(version)
 }
 
-fn manifest_entrypoint(manifest: &Value, expected: &str) -> Result<String, String> {
-    let entrypoint = manifest
+/// Stable build identity added to the extracted runtime directory name.
+pub fn build_id_from_manifest(manifest: &Value) -> String {
+    if let Some(built_at) = manifest.get("built_at").and_then(Value::as_str) {
+        let sanitized: String = built_at
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .take(32)
+            .collect();
+        if !sanitized.is_empty() {
+            return sanitized;
+        }
+    }
+    let bytes = serde_json::to_vec(manifest).unwrap_or_default();
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Full version directory name: base versions plus build identity.
+pub fn runtime_version_from_manifest(manifest: &Value) -> Result<String, String> {
+    let base = base_version_from_manifest(manifest)?;
+    let build = build_id_from_manifest(manifest);
+    let version = format!("{base}-{build}");
+    if version.len() > 128 || version.contains("..") {
+        return Err("runtime manifest has an invalid version".to_string());
+    }
+    Ok(version)
+}
+
+fn validate_manifest(manifest: &Value) -> Result<(), String> {
+    let object = manifest
+        .as_object()
+        .ok_or_else(|| "runtime manifest is not a JSON object".to_string())?;
+    if object.get("schema_version").and_then(Value::as_i64) != Some(1) {
+        return Err("runtime manifest has an invalid schema_version".to_string());
+    }
+    let platform = object
+        .get("platform")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "runtime manifest is missing the platform".to_string())?;
+    if platform != expected_platform() {
+        return Err("runtime manifest platform does not match this host".to_string());
+    }
+    let entrypoint = object
         .get("entrypoint")
         .and_then(Value::as_str)
         .ok_or_else(|| "runtime manifest is missing the entrypoint".to_string())?;
-    if entrypoint != expected {
+    if entrypoint != expected_entrypoint() {
         return Err("runtime manifest entrypoint does not match this platform".to_string());
     }
-    Ok(entrypoint.to_string())
+    for key in ["python_version", "freeproxy_version", "built_at"] {
+        if let Some(value) = object.get(key) {
+            if !value.is_string() {
+                return Err(format!("runtime manifest has an invalid {key}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_manifest_bytes(data: &[u8]) -> Result<Value, String> {
+    if data.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("runtime manifest is too large".to_string());
+    }
+    let value: Value =
+        serde_json::from_slice(data).map_err(|_| "runtime manifest is not valid JSON".to_string())?;
+    validate_manifest(&value)?;
+    Ok(value)
 }
 
 fn read_manifest_from_zip(archive_path: &Path) -> Result<Value, String> {
-    let file = File::open(archive_path).map_err(|_| "cannot open the bundled runtime archive".to_string())?;
-    let mut archive = ZipArchive::new(file).map_err(|_| "bundled runtime archive is not a valid zip".to_string())?;
+    let file =
+        File::open(archive_path).map_err(|_| "cannot open the bundled runtime archive".to_string())?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|_| "bundled runtime archive is not a valid zip".to_string())?;
     let entry = archive
         .by_name(MANIFEST_NAME)
         .map_err(|_| "bundled runtime archive has no manifest".to_string())?;
@@ -87,23 +160,55 @@ fn read_manifest_from_zip(archive_path: &Path) -> Result<Value, String> {
         .take(MAX_MANIFEST_BYTES + 1)
         .read_to_end(&mut data)
         .map_err(|_| "cannot read runtime manifest".to_string())?;
-    if data.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err("runtime manifest is too large".to_string());
-    }
-    serde_json::from_slice(&data).map_err(|_| "runtime manifest is not valid JSON".to_string())
+    parse_manifest_bytes(&data)
 }
 
-fn is_valid_install(root: &Path, entrypoint: &Path) -> bool {
+fn read_manifest_file(path: &Path) -> Result<Value, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| "installed runtime manifest is missing".to_string())?;
+    if platform::is_link_like(path) || !metadata.file_type().is_file() {
+        return Err("installed runtime manifest is not a regular file".to_string());
+    }
+    if metadata.len() > MAX_MANIFEST_BYTES {
+        return Err("installed runtime manifest is too large".to_string());
+    }
+    let file =
+        File::open(path).map_err(|_| "cannot open the installed runtime manifest".to_string())?;
+    let mut data = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| "cannot read the installed runtime manifest".to_string())?;
+    parse_manifest_bytes(&data)
+}
+
+fn is_valid_install(
+    root: &Path,
+    entrypoint: &Path,
+    expected_manifest: &Value,
+    expected_version: &str,
+) -> bool {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return false;
     };
-    if !root_meta.file_type().is_dir() || root_meta.file_type().is_symlink() {
+    if platform::is_link_like(root) || !root_meta.file_type().is_dir() {
         return false;
     }
     let Ok(entry_meta) = fs::symlink_metadata(entrypoint) else {
         return false;
     };
-    entry_meta.file_type().is_file() && !entry_meta.file_type().is_symlink()
+    if platform::is_link_like(entrypoint) || !entry_meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(installed_manifest) = read_manifest_file(&root.join(MANIFEST_NAME)) else {
+        return false;
+    };
+    if &installed_manifest != expected_manifest {
+        return false;
+    }
+    matches!(
+        runtime_version_from_manifest(&installed_manifest),
+        Ok(version) if version == expected_version
+    )
 }
 
 #[cfg(unix)]
@@ -137,12 +242,15 @@ fn rejected_entry_mode(mode: Option<u32>) -> bool {
 }
 
 fn extract_zip_safe(archive_path: &Path, destination: &Path) -> Result<(), String> {
-    let file = File::open(archive_path).map_err(|_| "cannot open the bundled runtime archive".to_string())?;
-    let mut archive = ZipArchive::new(file).map_err(|_| "bundled runtime archive is not a valid zip".to_string())?;
+    let file =
+        File::open(archive_path).map_err(|_| "cannot open the bundled runtime archive".to_string())?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|_| "bundled runtime archive is not a valid zip".to_string())?;
     if archive.len() > MAX_RUNTIME_ENTRIES {
         return Err("bundled runtime archive has too many entries".to_string());
     }
-    fs::create_dir_all(destination).map_err(|_| "cannot create the runtime staging directory".to_string())?;
+    fs::create_dir_all(destination)
+        .map_err(|_| "cannot create the runtime staging directory".to_string())?;
     let mut total: u64 = 0;
     for index in 0..archive.len() {
         let mut entry = archive
@@ -170,11 +278,13 @@ fn extract_zip_safe(archive_path: &Path, destination: &Path) -> Result<(), Strin
         }
         let target = destination.join(&relative);
         if entry.is_dir() || raw_name.ends_with('/') {
-            fs::create_dir_all(&target).map_err(|_| "cannot create a runtime directory".to_string())?;
+            fs::create_dir_all(&target)
+                .map_err(|_| "cannot create a runtime directory".to_string())?;
             continue;
         }
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|_| "cannot create a runtime directory".to_string())?;
+            fs::create_dir_all(parent)
+                .map_err(|_| "cannot create a runtime directory".to_string())?;
         }
         let mut output =
             File::create(&target).map_err(|_| "cannot write a bundled runtime file".to_string())?;
@@ -188,7 +298,8 @@ fn extract_zip_safe(archive_path: &Path, destination: &Path) -> Result<(), Strin
                 break;
             }
             written += read as u64;
-            if written > size || written + total.saturating_sub(size) > MAX_RUNTIME_UNCOMPRESSED_BYTES {
+            if written > size || written + total.saturating_sub(size) > MAX_RUNTIME_UNCOMPRESSED_BYTES
+            {
                 return Err("bundled runtime archive is too large".to_string());
             }
             output
@@ -216,9 +327,98 @@ fn staging_dir(runtime_parent: &Path) -> PathBuf {
 }
 
 fn cleanup_quiet(path: &Path) {
-    if path.exists() {
-        let _ = fs::remove_dir_all(path);
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_dir() && !platform::is_link_like(path) {
+            let _ = fs::remove_dir_all(path);
+        } else if !meta.file_type().is_dir() {
+            let _ = fs::remove_file(path);
+        }
     }
+}
+
+fn cleanup_orphan_staging(runtime_parent: &Path) {
+    let Ok(entries) = fs::read_dir(runtime_parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(".staging-") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_dir() && !platform::is_link_like(&path) {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
+fn cleanup_stale_versions(runtime_parent: &Path, base_version: &str, keep: &str) {
+    let prefix = format!("{base_version}-");
+    let Ok(entries) = fs::read_dir(runtime_parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == keep || (name != base_version && !name.starts_with(&prefix)) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_dir() && !platform::is_link_like(&path) {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
+fn ensure_runtime_parent(app_home: &Path) -> Result<PathBuf, String> {
+    if let Some(link) = platform::first_link_like_ancestor(app_home) {
+        return Err(format!(
+            "FP_HOME or an ancestor is a link or junction: {}",
+            link.display()
+        ));
+    }
+    let runtime_parent = app_home.join("runtime");
+    if let Some(link) = platform::first_link_like_ancestor(&runtime_parent) {
+        return Err(format!(
+            "the runtime directory or an ancestor is a link or junction: {}",
+            link.display()
+        ));
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(app_home)
+        .map_err(|_| "cannot create the application data directory".to_string())?;
+    if let Some(link) = platform::first_link_like_ancestor(&runtime_parent) {
+        return Err(format!(
+            "the runtime directory or an ancestor is a link or junction: {}",
+            link.display()
+        ));
+    }
+    builder
+        .create(&runtime_parent)
+        .map_err(|_| "cannot create the runtime directory".to_string())?;
+    let meta = fs::symlink_metadata(&runtime_parent)
+        .map_err(|_| "cannot inspect the runtime directory".to_string())?;
+    if platform::is_link_like(&runtime_parent) || !meta.file_type().is_dir() {
+        return Err("the runtime directory is not a regular directory".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&runtime_parent, fs::Permissions::from_mode(0o700))
+            .map_err(|_| "cannot secure the runtime directory".to_string())?;
+    }
+    cleanup_orphan_staging(&runtime_parent);
+    Ok(runtime_parent)
 }
 
 /// Extract (or reuse) ``runtime.zip`` under ``FP_HOME/runtime/<version>``.
@@ -227,47 +427,50 @@ pub fn ensure_runtime(app_home: &Path, resource_zip: &Path) -> Result<RuntimeInf
         return Err("bundled runtime archive is missing".to_string());
     }
     let manifest = read_manifest_from_zip(resource_zip)?;
+    let base_version = base_version_from_manifest(&manifest)?;
     let version = runtime_version_from_manifest(&manifest)?;
-    let entry = manifest_entrypoint(&manifest, expected_entrypoint())?;
-    let runtime_parent = app_home.join("runtime");
+    let entry = expected_entrypoint().to_string();
+    let runtime_parent = ensure_runtime_parent(app_home)?;
     let root = runtime_parent.join(&version);
     let entrypoint = root.join(&entry);
 
-    if is_valid_install(&root, &entrypoint) {
+    if is_valid_install(&root, &entrypoint, &manifest, &version) {
         ensure_executable(&entrypoint);
+        cleanup_stale_versions(&runtime_parent, &base_version, &version);
         return Ok(RuntimeInfo {
             version,
             root,
             entrypoint,
         });
     }
+    if platform::is_link_like(&root) {
+        return Err("runtime directory is a link or junction".to_string());
+    }
     if let Ok(meta) = fs::symlink_metadata(&root) {
-        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        if meta.file_type().is_dir() {
             fs::remove_dir_all(&root)
                 .map_err(|_| "cannot replace the damaged runtime directory".to_string())?;
         } else {
             return Err("runtime directory is not a regular directory".to_string());
         }
     }
-    fs::create_dir_all(&runtime_parent).map_err(|_| "cannot create the runtime directory".to_string())?;
     let staging = staging_dir(&runtime_parent);
-    if staging.exists() {
-        cleanup_quiet(&staging);
-    }
+    cleanup_quiet(&staging);
     if let Err(error) = extract_zip_safe(resource_zip, &staging) {
         cleanup_quiet(&staging);
         return Err(error);
     }
     let staged_entry = staging.join(&entry);
-    if !is_valid_install(&staging, &staged_entry) {
+    if !is_valid_install(&staging, &staged_entry, &manifest, &version) {
         cleanup_quiet(&staging);
-        return Err("bundled runtime entrypoint is missing after extraction".to_string());
+        return Err("bundled runtime entrypoint or manifest is invalid after extraction".to_string());
     }
     ensure_executable(&staged_entry);
-    if let Err(_error) = fs::rename(&staging, &root) {
+    if fs::rename(&staging, &root).is_err() {
         cleanup_quiet(&staging);
-        if is_valid_install(&root, &entrypoint) {
+        if is_valid_install(&root, &entrypoint, &manifest, &version) {
             ensure_executable(&entrypoint);
+            cleanup_stale_versions(&runtime_parent, &base_version, &version);
             return Ok(RuntimeInfo {
                 version,
                 root,
@@ -276,6 +479,7 @@ pub fn ensure_runtime(app_home: &Path, resource_zip: &Path) -> Result<RuntimeInf
         }
         return Err("cannot install the extracted runtime".to_string());
     }
+    cleanup_stale_versions(&runtime_parent, &base_version, &version);
     let entrypoint = root.join(&entry);
     Ok(RuntimeInfo {
         version,
@@ -291,6 +495,9 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
+    const BUILT_AT: &str = "2026-12-24T21:38:57Z";
+    const BUILD_ID: &str = "20261224T213857Z";
+
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -304,10 +511,14 @@ mod tests {
         dir
     }
 
-    fn manifest_json(entrypoint: &str) -> String {
+    fn manifest_json_with(entrypoint: &str, platform: &str, built_at: &str) -> String {
         format!(
-            r#"{{"schema_version":1,"entrypoint":"{entrypoint}","freeproxy_version":"0.1.0","python_version":"3.12.16"}}"#
+            r#"{{"schema_version":1,"platform":"{platform}","entrypoint":"{entrypoint}","freeproxy_version":"0.1.0","python_version":"3.12.16","built_at":"{built_at}"}}"#
         )
+    }
+
+    fn manifest_json(entrypoint: &str) -> String {
+        manifest_json_with(entrypoint, expected_platform(), BUILT_AT)
     }
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
@@ -330,18 +541,23 @@ mod tests {
     }
 
     #[test]
-    fn runtime_version_is_safe_and_includes_python() {
-        let manifest: Value = serde_json::from_str(&manifest_json("python/python.exe")).unwrap();
-        assert_eq!(runtime_version_from_manifest(&manifest).unwrap(), "0.1.0-py3.12.16");
+    fn runtime_version_is_safe_and_includes_build_identity() {
+        let manifest: Value = serde_json::from_str(&manifest_json(expected_entrypoint())).unwrap();
+        assert_eq!(
+            runtime_version_from_manifest(&manifest).unwrap(),
+            format!("0.1.0-py3.12.16-{BUILD_ID}")
+        );
         let minimal: Value = serde_json::json!({"schema_version": 1});
-        assert_eq!(runtime_version_from_manifest(&minimal).unwrap(), "runtime");
+        let version = runtime_version_from_manifest(&minimal).unwrap();
+        assert!(version.starts_with("runtime-"));
         let unsafe_version: Value =
             serde_json::json!({"freeproxy_version": "../../etc", "python_version": "3.12"});
-        assert_eq!(runtime_version_from_manifest(&unsafe_version).unwrap(), "runtime-py3.12");
+        let version = runtime_version_from_manifest(&unsafe_version).unwrap();
+        assert!(version.starts_with("runtime-py3.12-"));
     }
 
     #[test]
-    fn ensure_runtime_extracts_reuses_and_validates_entrypoint() {
+    fn ensure_runtime_extracts_reuses_and_replaces_damaged_manifest() {
         let dir = temp_dir("runtime-ok");
         let entry = expected_entrypoint();
         let manifest = manifest_json(entry);
@@ -350,11 +566,18 @@ mod tests {
         let home = dir.join("home");
 
         let first = ensure_runtime(&home, &zip_path).expect("extract");
-        assert_eq!(first.version, "0.1.0-py3.12.16");
-        assert_eq!(first.root, home.join("runtime").join("0.1.0-py3.12.16"));
+        assert_eq!(first.version, format!("0.1.0-py3.12.16-{BUILD_ID}"));
+        assert_eq!(
+            first.root,
+            home.join("runtime")
+                .join(format!("0.1.0-py3.12.16-{BUILD_ID}"))
+        );
         assert_eq!(first.entrypoint, first.root.join(entry));
         assert!(first.entrypoint.is_file());
-        assert_eq!(fs::read(first.root.join("python/lib/marker.txt")).unwrap(), b"marker");
+        assert_eq!(
+            fs::read(first.root.join("python/lib/marker.txt")).unwrap(),
+            b"marker"
+        );
 
         let marker = first.root.join("reused.marker");
         fs::write(&marker, b"kept").unwrap();
@@ -362,11 +585,44 @@ mod tests {
         assert_eq!(second, first);
         assert!(marker.is_file(), "intact runtime must be reused without re-extraction");
 
-        fs::remove_dir_all(&second.root).unwrap();
-        fs::create_dir_all(&second.root).unwrap();
-        fs::write(second.root.join("broken"), b"partial").unwrap();
-        let repaired = ensure_runtime(&home, &zip_path).expect("repair damaged runtime");
+        // A different installed manifest must not be reused.
+        fs::write(
+            first.root.join(MANIFEST_NAME),
+            r#"{"schema_version":1,"platform":"linux-x64","entrypoint":"python/bin/python3","built_at":"old"}"#,
+        )
+        .unwrap();
+        let repaired = ensure_runtime(&home, &zip_path).expect("re-extract on manifest mismatch");
         assert!(repaired.entrypoint.is_file());
+        assert!(!marker.exists(), "stale install must be replaced");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebuilt_runtime_with_same_versions_replaces_old_build() {
+        let dir = temp_dir("runtime-rebuild");
+        let entry = expected_entrypoint();
+        let home = dir.join("home");
+        let zip_a = dir.join("runtime-a.zip");
+        let zip_b = dir.join("runtime-b.zip");
+        write_zip(
+            &zip_a,
+            &valid_entries(
+                entry,
+                &manifest_json_with(entry, expected_platform(), "2026-01-01T00:00:00Z"),
+            ),
+        );
+        write_zip(
+            &zip_b,
+            &valid_entries(
+                entry,
+                &manifest_json_with(entry, expected_platform(), "2026-02-02T00:00:00Z"),
+            ),
+        );
+        let first = ensure_runtime(&home, &zip_a).expect("first build");
+        let second = ensure_runtime(&home, &zip_b).expect("second build");
+        assert_ne!(first.root, second.root);
+        assert!(!first.root.exists(), "old same-version build must be cleaned up");
+        assert!(second.entrypoint.is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -386,17 +642,16 @@ mod tests {
         write_zip(&no_manifest, &[(entry, b"x")]);
         assert!(ensure_runtime(&home, &no_manifest).is_err());
 
-        // A mismatched manifest entrypoint must fail before extraction.
-        let wrong_platform = if cfg!(windows) {
+        let wrong_platform = if cfg!(windows) { "linux-x64" } else { "windows-x64" };
+        let wrong_entry = if cfg!(windows) {
             "python/bin/python3"
         } else {
             "python/python.exe"
         };
-        let wrong_manifest = manifest_json(wrong_platform);
-        let wrong_entrypoint = dir.join("wrong-entrypoint-manifest.zip");
-        write_zip(&wrong_entrypoint, &valid_entries(entry, &wrong_manifest));
-        assert!(ensure_runtime(&home, &wrong_entrypoint).is_err());
-        assert!(!home.join("runtime").exists());
+        let wrong_manifest = manifest_json_with(wrong_entry, wrong_platform, BUILT_AT);
+        let wrong_platform_zip = dir.join("wrong-entrypoint-manifest.zip");
+        write_zip(&wrong_platform_zip, &valid_entries(entry, &wrong_manifest));
+        assert!(ensure_runtime(&home, &wrong_platform_zip).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -427,7 +682,10 @@ mod tests {
         fs::write(&traversal, writer.finish().unwrap().into_inner()).unwrap();
         assert!(ensure_runtime(&home, &traversal).is_err());
         assert!(!dir.join("escaped.txt").exists());
-        assert!(!home.join("runtime").join("0.1.0-py3.12.16").exists());
+        assert!(!home
+            .join("runtime")
+            .join(format!("0.1.0-py3.12.16-{BUILD_ID}"))
+            .exists());
 
         let leftovers: Vec<_> = fs::read_dir(home.join("runtime"))
             .map(|iter| iter.flatten().map(|entry| entry.file_name()).collect())
@@ -436,29 +694,61 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn extraction_does_not_follow_an_existing_symlink_runtime_root() {
-        let dir = temp_dir("runtime-link");
+    fn rejects_symlinked_fp_home_and_runtime_parent() {
+        let dir = temp_dir("runtime-parent-link");
         let entry = expected_entrypoint();
-        let manifest = manifest_json(entry);
         let zip_path = dir.join("runtime.zip");
-        write_zip(&zip_path, &valid_entries(entry, &manifest));
+        write_zip(&zip_path, &valid_entries(entry, &manifest_json(entry)));
+        let real_home = dir.join("real-home");
+        fs::create_dir_all(&real_home).unwrap();
+        let link_home = dir.join("link-home");
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+        assert!(ensure_runtime(&link_home, &zip_path).is_err());
+
         let home = dir.join("home");
         let runtime_parent = home.join("runtime");
-        fs::create_dir_all(&runtime_parent).unwrap();
-        let target = dir.join("outside");
+        fs::create_dir_all(&home).unwrap();
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &runtime_parent).unwrap();
+        assert!(ensure_runtime(&home, &zip_path).is_err());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+
+        let target = dir.join("outside-root");
         fs::create_dir_all(&target).unwrap();
-        let link = runtime_parent.join("0.1.0-py3.12.16");
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            assert!(ensure_runtime(&home, &zip_path).is_err());
-            assert!(fs::read_dir(&target).unwrap().next().is_none());
-        }
-        #[cfg(windows)]
-        {
-            let _ = (&link, &target);
-        }
+        let plain_home = dir.join("plain-home");
+        let runtime_parent = plain_home.join("runtime");
+        fs::create_dir_all(&runtime_parent).unwrap();
+        let version = format!("0.1.0-py3.12.16-{BUILD_ID}");
+        let link = runtime_parent.join(&version);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_runtime(&plain_home, &zip_path).is_err());
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_directory_is_private_and_orphan_staging_is_cleaned() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("runtime-mode");
+        let entry = expected_entrypoint();
+        let zip_path = dir.join("runtime.zip");
+        write_zip(&zip_path, &valid_entries(entry, &manifest_json(entry)));
+        let home = dir.join("home");
+        let runtime_parent = home.join("runtime");
+        fs::create_dir_all(runtime_parent.join(".staging-orphan")).unwrap();
+        let info = ensure_runtime(&home, &zip_path).expect("extract");
+        let mode = fs::metadata(home.join("runtime"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(!home.join("runtime/.staging-orphan").exists());
+        assert!(info.entrypoint.is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,9 @@
-import { isDesktopRuntime, call, asDesktopError } from "./desktop-ipc.js";
+import {
+  isDesktopRuntime,
+  call,
+  asDesktopError,
+  DESKTOP_ERROR_COPY,
+} from "./desktop-ipc.js";
 import { clear, el, qs } from "./ui.js";
 
 const AUTH_KINDS = new Set(["needs_login", "expired", "pending"]);
@@ -65,17 +70,35 @@ export function initDesktopProviders() {
       pillState = "bad";
       pillLabel = "Нет связи";
       statusText = "Нет связи с сервисом. Проверьте интернет и нажмите «Проверить снова».";
+    } else if (state.status === "timeout") {
+      pillState = "bad";
+      pillLabel = "Ошибка";
+      statusText = DESKTOP_ERROR_COPY.backend_timeout;
     }
-    view.pill.dataset.state = pillState;
-    view.pillLabel.textContent = pillLabel;
-    view.statusText.textContent = statusText;
+    if (view.pill.dataset.state !== pillState) {
+      view.pill.dataset.state = pillState;
+    }
+    if (view.pillLabel.textContent !== pillLabel) {
+      view.pillLabel.textContent = pillLabel;
+    }
+    if (view.statusText.textContent !== statusText) {
+      view.statusText.textContent = statusText;
+    }
     const busy = Boolean(state.busy || state.pollBusy);
     if (busy) {
-      view.openButton.setAttribute("aria-disabled", "true");
-      view.checkButton.setAttribute("aria-busy", "true");
+      if (view.openButton.getAttribute("aria-disabled") !== "true") {
+        view.openButton.setAttribute("aria-disabled", "true");
+      }
+      if (view.checkButton.getAttribute("aria-busy") !== "true") {
+        view.checkButton.setAttribute("aria-busy", "true");
+      }
     } else {
-      view.openButton.removeAttribute("aria-disabled");
-      view.checkButton.removeAttribute("aria-busy");
+      if (view.openButton.hasAttribute("aria-disabled")) {
+        view.openButton.removeAttribute("aria-disabled");
+      }
+      if (view.checkButton.hasAttribute("aria-busy")) {
+        view.checkButton.removeAttribute("aria-busy");
+      }
     }
   };
 
@@ -225,6 +248,9 @@ export function initDesktopProviders() {
       if (failure.code === "backend_unavailable") {
         state.status = "offline";
         stopPolling(state);
+      } else if (failure.code === "backend_timeout") {
+        state.status = "timeout";
+        stopPolling(state);
       } else {
         state.status = "error";
       }
@@ -249,7 +275,12 @@ export function initDesktopProviders() {
         if (generation !== state.pollGeneration) {
           return;
         }
-        if (state.status === "success" || state.status === "error" || state.status === "offline") {
+        if (
+          state.status === "success" ||
+          state.status === "error" ||
+          state.status === "offline" ||
+          state.status === "timeout"
+        ) {
           return;
         }
         schedule(1200);
@@ -280,6 +311,8 @@ export function initDesktopProviders() {
       const failure = asDesktopError(error);
       if (failure.code === "backend_unavailable") {
         state.status = "offline";
+      } else if (failure.code === "backend_timeout") {
+        state.status = "timeout";
       } else {
         state.status = "error";
       }
@@ -345,29 +378,35 @@ export function initDesktopProviders() {
   };
 
   let scheduled = false;
+  const observer = new MutationObserver(() => {
+    if (enhancing) {
+      return;
+    }
+    scheduleEnhance();
+  });
+  const runEnhance = () => {
+    if (enhancing) {
+      return;
+    }
+    enhancing = true;
+    observer.disconnect();
+    try {
+      enhanceAll();
+    } finally {
+      enhancing = false;
+      observer.observe(root, { childList: true, subtree: true });
+    }
+  };
   const scheduleEnhance = () => {
-    if (scheduled) {
+    if (scheduled || enhancing) {
       return;
     }
     scheduled = true;
     window.setTimeout(() => {
       scheduled = false;
-      if (enhancing) {
-        return;
-      }
-      enhancing = true;
-      try {
-        enhanceAll();
-      } finally {
-        enhancing = false;
-      }
+      runEnhance();
     }, 0);
   };
-
-  const observer = new MutationObserver(() => {
-    scheduleEnhance();
-  });
-  observer.observe(root, { childList: true, subtree: true });
 
   root.addEventListener(
     "click",
@@ -388,5 +427,5 @@ export function initDesktopProviders() {
     true,
   );
 
-  enhanceAll();
+  runEnhance();
 }

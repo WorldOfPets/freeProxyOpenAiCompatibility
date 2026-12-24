@@ -67,18 +67,35 @@ function isDesktopRuntime() {
   return document.documentElement.dataset.runtime === "desktop";
 }
 
-function loadDesktopModule(path, callback) {
+function loadDesktopModule(path, callback, fallback) {
+  let settled = false;
+  const fail = (error) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    console.error(error);
+    if (typeof fallback === "function") {
+      try {
+        fallback();
+      } catch (fallbackError) {
+        console.error(fallbackError);
+      }
+    }
+  };
   import(path)
     .then((module) => {
+      if (settled) {
+        return;
+      }
       try {
         callback(module);
+        settled = true;
       } catch (error) {
-        console.error(error);
+        fail(error);
       }
     })
-    .catch((error) => {
-      console.error(error);
-    });
+    .catch(fail);
 }
 
 function main() {
@@ -108,7 +125,11 @@ function main() {
     initChat();
   } else if (page === "opencode") {
     if (desktop) {
-      loadDesktopModule("./desktop-opencode.js", (module) => module.initDesktopOpencode());
+      loadDesktopModule(
+        "./desktop-opencode.js",
+        (module) => module.initDesktopOpencode(),
+        () => initOpencode(),
+      );
     } else {
       initOpencode();
     }
@@ -116,10 +137,14 @@ function main() {
     initLogs();
   } else if (page === "settings") {
     if (desktop) {
-      loadDesktopModule("./desktop-settings.js", (module) => {
-        module.initDesktopSettings();
-        initSettings();
-      });
+      loadDesktopModule(
+        "./desktop-settings.js",
+        (module) => {
+          module.initDesktopSettings();
+          initSettings();
+        },
+        () => initSettings(),
+      );
     } else {
       initSettings();
     }

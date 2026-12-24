@@ -1,9 +1,11 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::envelope;
+use crate::process::{self, BoundedOutcome, MAX_OUTPUT_BYTES};
 use crate::AppState;
 
 const CLI_MODULE: &str = "freeproxy.contract.cli";
@@ -98,24 +100,67 @@ pub fn map_ctl_output(stdout: &[u8], command_name: &str) -> Value {
     }
 }
 
+/// Outer timeout for one `freeproxy-ctl` invocation.
+pub fn timeout_for_command(command_name: &str) -> Duration {
+    match command_name {
+        "gateway_start" | "gateway_restart" => Duration::from_secs(240),
+        "gateway_status" => Duration::from_secs(30),
+        "settings_get" | "settings_set" => Duration::from_secs(15),
+        "browser_deps_check" => Duration::from_secs(60),
+        "opencode_release_info" => Duration::from_secs(30),
+        _ => Duration::from_secs(60),
+    }
+}
+
+pub fn timeout_error(command_name: &str, timeout: Duration) -> Value {
+    let seconds = timeout.as_secs();
+    if matches!(command_name, "gateway_start" | "gateway_restart") {
+        envelope::error(
+            command_name,
+            "start_timeout",
+            "freeproxy-ctl start did not finish in time.",
+            Some("Check the gateway log and retry, or restart the application window."),
+            json!({"timeout_seconds": seconds}),
+        )
+    } else {
+        envelope::error(
+            command_name,
+            "backend_timeout",
+            "freeproxy-ctl did not finish in time.",
+            Some("Retry the operation or restart the application window."),
+            json!({"timeout_seconds": seconds}),
+        )
+    }
+}
+
 /// Run ``freeproxy-ctl`` synchronously and forward its envelope verbatim.
 pub fn run_ctl(state: &AppState, args: &[String], command_name: &str) -> Value {
     let runtime = match state.runtime() {
         Ok(runtime) => runtime,
         Err(message) => return gateway_missing(command_name, &message),
     };
+    let timeout = timeout_for_command(command_name);
     let mut command = ctl_command(&runtime.entrypoint, &state.app_home, args);
     hide_console(&mut command);
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(_) => {
-            return backend_unavailable(
-                command_name,
-                "cannot start the bundled freeproxy-ctl process.",
-            )
+    match process::run_command_bounded(&mut command, timeout, MAX_OUTPUT_BYTES) {
+        BoundedOutcome::Completed(output) => {
+            let _ = (&output.stderr, output.success);
+            map_ctl_output(&output.stdout, command_name)
         }
-    };
-    map_ctl_output(&output.stdout, command_name)
+        BoundedOutcome::TimedOut => timeout_error(command_name, timeout),
+        BoundedOutcome::OutputLimitExceeded => backend_unavailable(
+            command_name,
+            "freeproxy-ctl output exceeded the 4 MiB limit.",
+        ),
+        BoundedOutcome::SpawnFailed => backend_unavailable(
+            command_name,
+            "cannot start the bundled freeproxy-ctl process.",
+        ),
+        BoundedOutcome::WaitFailed => backend_unavailable(
+            command_name,
+            "cannot wait for the bundled freeproxy-ctl process.",
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +226,36 @@ mod tests {
         assert_eq!(direct["error"]["code"], "gateway_missing");
         let backend = backend_unavailable("open_ui", "cannot navigate");
         assert_eq!(backend["error"]["code"], "backend_unavailable");
+    }
+
+    #[test]
+    fn timeouts_match_the_contract() {
+        assert_eq!(timeout_for_command("gateway_start"), Duration::from_secs(240));
+        assert_eq!(timeout_for_command("gateway_restart"), Duration::from_secs(240));
+        assert_eq!(timeout_for_command("gateway_status"), Duration::from_secs(30));
+        assert_eq!(timeout_for_command("settings_get"), Duration::from_secs(15));
+        assert_eq!(timeout_for_command("settings_set"), Duration::from_secs(15));
+        assert_eq!(
+            timeout_for_command("browser_deps_check"),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            timeout_for_command("opencode_release_info"),
+            Duration::from_secs(30)
+        );
+        assert_eq!(timeout_for_command("opencode_status"), Duration::from_secs(60));
+
+        let start = timeout_error("gateway_start", Duration::from_secs(240));
+        assert_eq!(start["ok"], false);
+        assert_eq!(start["command"], "gateway_start");
+        assert_eq!(start["error"]["code"], "start_timeout");
+        assert_eq!(start["error"]["details"]["timeout_seconds"], 240);
+
+        let restart = timeout_error("gateway_restart", Duration::from_secs(240));
+        assert_eq!(restart["error"]["code"], "start_timeout");
+
+        let status = timeout_error("gateway_status", Duration::from_secs(30));
+        assert_eq!(status["error"]["code"], "backend_timeout");
+        assert_eq!(status["error"]["details"]["timeout_seconds"], 30);
     }
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from pathlib import Path
@@ -12,6 +13,34 @@ TEMPLATES_UI = ROOT / "src" / "freeproxy" / "templates" / "ui"
 DESKTOP_UI = ROOT / "desktop-ui"
 TAURI_DIR = ROOT / "src-tauri"
 TAURI_SRC = TAURI_DIR / "src"
+
+REMOTE_COMMANDS = {
+    "app_info",
+    "auth_login_start",
+    "browser_deps_cancel",
+    "browser_deps_check",
+    "browser_deps_install_start",
+    "browser_download_start",
+    "browser_status",
+    "download_cancel",
+    "download_progress",
+    "gateway_restart",
+    "gateway_start",
+    "gateway_status",
+    "gateway_stop",
+    "job_state",
+    "opencode_clear_path",
+    "opencode_configure",
+    "opencode_install_start",
+    "opencode_launch",
+    "opencode_release_info",
+    "opencode_set_path",
+    "opencode_status",
+    "pick_executable",
+    "settings_get",
+    "show_launcher",
+    "wizard_state",
+}
 
 DESKTOP_STATIC_FILES = (
     "runtime.js",
@@ -31,14 +60,24 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _rust_command_names() -> list[str]:
+def _rust_names(const_name: str) -> list[str]:
     text = _read(TAURI_SRC / "command_names.rs")
-    match = re.search(r"COMMAND_NAMES\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", text, re.S)
-    assert match is not None, "COMMAND_NAMES array not found"
+    match = re.search(rf"{const_name}\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];", text, re.S)
+    assert match is not None, f"{const_name} array not found"
     names = re.findall(r'"([a-z0-9_]+)"', match.group(1))
-    assert names, "COMMAND_NAMES is empty"
-    assert len(names) == len(set(names)), "duplicate command name"
+    assert names, f"{const_name} is empty"
+    assert len(names) == len(set(names)), f"duplicate name in {const_name}"
     return names
+
+
+def _rust_command_names() -> list[str]:
+    return _rust_names("COMMAND_NAMES")
+
+
+def _rust_source_without_tests(path: Path) -> str:
+    text = _read(path)
+    marker = "#[cfg(test)]"
+    return text.split(marker, 1)[0]
 
 
 def test_base_template_loads_theme_then_runtime_before_app_module() -> None:
@@ -187,16 +226,25 @@ def test_desktop_ipc_calls_match_rust_commands_and_capabilities() -> None:
 
     capability = json.loads(_read(TAURI_DIR / "capabilities" / "launcher.json"))
     assert capability["local"] is True
-    assert capability["windows"] == ["main"]
     assert "remote" not in capability
+    windows = capability["windows"]
+    assert windows and "*" not in windows
+    for label in ("main", "main-1", "main-2"):
+        assert any(fnmatch.fnmatchcase(label, pattern) for pattern in windows), label
     expected_permissions = {f"allow-{name.replace('_', '-')}" for name in names}
     assert set(capability["permissions"]) == expected_permissions
     assert all(":" not in permission for permission in capability["permissions"])
 
+    remote = set(_rust_names("REMOTE_COMMAND_NAMES"))
+    assert remote == REMOTE_COMMANDS
+    assert remote < name_set
+    assert {"settings_set", "open_ui", "auth_login_state"}.isdisjoint(remote)
 
-def test_rust_handler_and_remote_capability_cover_all_command_names() -> None:
+
+def test_rust_handler_and_remote_capability_cover_only_remote_commands() -> None:
     names = _rust_command_names()
-    expected_permissions = {f"allow-{name.replace('_', '-')}" for name in names}
+    remote = _rust_names("REMOTE_COMMAND_NAMES")
+    expected_remote_permissions = {f"allow-{name.replace('_', '-')}" for name in remote}
     rs_files = sorted(TAURI_SRC.glob("*.rs"))
     all_rs = "\n".join(_read(path) for path in rs_files)
 
@@ -206,17 +254,31 @@ def test_rust_handler_and_remote_capability_cover_all_command_names() -> None:
     assert handlers == set(names)
 
     builder_files = [
-        (path, re.sub(r"\s+", " ", _read(path)))
+        (path, re.sub(r"\s+", " ", _rust_source_without_tests(path)))
         for path in rs_files
-        if "CapabilityBuilder::new" in _read(path)
+        if "CapabilityBuilder::new" in _rust_source_without_tests(path)
     ]
     assert builder_files, "dynamic remote capability builder not found"
     for _path, compact in builder_files:
-        assert "COMMAND_NAMES" in compact
+        assert "REMOTE_COMMAND_NAMES" in compact
+        assert not re.search(r"\bCOMMAND_NAMES\b", compact)
         assert ".remote(" in compact and ".local(false)" in compact
+        assert ".window(label)" in compact or ".window(&label)" in compact
         uses_loop = "allow-{}" in compact and "replace('_', \"-\")" in compact
-        lists_all = all(permission in compact for permission in expected_permissions)
+        lists_all = all(permission in compact for permission in expected_remote_permissions)
         assert uses_loop or lists_all
+
+    commands_src = _rust_source_without_tests(TAURI_SRC / "commands.rs")
+    assert "ensure_initialized_with" in commands_src
+    assert "init_args" in commands_src
+    assert "next_label" in commands_src
+    assert "build_window" in commands_src
+    assert "WindowKind::Remote" in commands_src
+    assert "WindowKind::Launcher" in commands_src
+    assert "WebviewUrl::External" in commands_src
+    assert ".navigate(" not in commands_src
+    assert "REMOTE_COMMAND_NAMES" in commands_src
+    assert not re.search(r"\bCOMMAND_NAMES\b", commands_src)
 
 
 def test_tauri_config_and_window_contract() -> None:
@@ -250,13 +312,16 @@ def test_tauri_config_and_window_contract() -> None:
     assert "appimage" in bundle["targets"]
     assert bundle["resources"] == {"runtime/runtime.zip": "runtime.zip"}
 
-    lib = re.sub(r"\s+", " ", _read(TAURI_SRC / "lib.rs"))
-    assert ".inner_size(1180.0, 780.0)" in lib
-    assert ".min_inner_size(960.0, 640.0)" in lib
+    lib = re.sub(r"\s+", " ", _rust_source_without_tests(TAURI_SRC / "lib.rs"))
+    assert re.search(r"\.inner_size\(\s*1180(?:\.0)?\s*,\s*780(?:\.0)?\s*\)", lib)
+    assert re.search(r"\.min_inner_size\(\s*960(?:\.0)?\s*,\s*640(?:\.0)?\s*\)", lib)
+    assert re.search(r"\.title\(\s*\"FreeProxyAPI\"\s*\)", lib)
     assert ".center()" in lib
-    assert '.title("FreeProxyAPI")' in lib
     assert ".on_navigation(" in lib
     assert ".on_new_window(" in lib
     assert "NewWindowResponse::Deny" in lib
-    assert 'WebviewUrl::App("index.html".into())' in lib
+    assert re.search(r'WebviewUrl::App\(\s*"index\.html"', lib)
     assert "tauri_plugin_single_instance::init" in lib
+    assert 'format!("main-{id}")' in lib
+    assert "get_webview_window(&label)" in lib
+    assert ".navigate(" not in lib

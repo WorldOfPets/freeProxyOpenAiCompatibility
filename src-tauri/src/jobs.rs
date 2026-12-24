@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::ctl;
 use crate::envelope;
-
-#[cfg(windows)]
-use std::process::{Command, Stdio};
+use crate::process;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JobKind {
@@ -59,7 +59,55 @@ pub struct JobSnapshot {
     pub result: Option<Value>,
 }
 
-#[derive(Debug, Clone, Default)]
+struct JobControl {
+    stop: AtomicBool,
+    done: Mutex<bool>,
+    done_cv: Condvar,
+}
+
+impl JobControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stop: AtomicBool::new(false),
+            done: Mutex::new(false),
+            done_cv: Condvar::new(),
+        })
+    }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_done(&self) {
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done = true;
+        self.done_cv.notify_all();
+    }
+
+    fn wait_done(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*done {
+            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+                return false;
+            };
+            let (guard, _) = match self.done_cv.wait_timeout(done, remaining) {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            done = guard;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Default)]
 struct JobRecord {
     generation: u64,
     running: bool,
@@ -67,6 +115,7 @@ struct JobRecord {
     pid: Option<u32>,
     result: Option<Value>,
     cancel_requested: bool,
+    control: Option<Arc<JobControl>>,
 }
 
 #[derive(Default)]
@@ -89,60 +138,14 @@ fn lock_jobs(inner: &Mutex<JobsState>) -> MutexGuard<'_, JobsState> {
     inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(any(windows, test))]
-pub fn taskkill_args(pid: u32) -> Vec<String> {
-    vec![
-        "/PID".to_string(),
-        pid.to_string(),
-        "/T".to_string(),
-        "/F".to_string(),
-    ]
-}
-
-#[cfg(windows)]
-fn taskkill_command(pid: u32) -> (std::path::PathBuf, Vec<String>) {
-    let system_root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    let executable = system_root.join("System32").join("taskkill.exe");
-    let program = if executable.is_file() {
-        executable
-    } else {
-        std::path::PathBuf::from("taskkill")
-    };
-    (program, taskkill_args(pid))
-}
-
-pub fn kill_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        let (program, args) = taskkill_command(pid);
-        let mut command = Command::new(program);
-        command
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        ctl::hide_console(&mut command);
-        let _ = command.status();
-    }
-    #[cfg(unix)]
-    {
-        let target = -(pid as i32);
-        unsafe {
-            libc::kill(target, libc::SIGTERM);
-        }
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            unsafe {
-                libc::kill(target, libc::SIGKILL);
-            }
-        });
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = pid;
-    }
+fn failure_envelope(command: &str, message: &str) -> Value {
+    envelope::error(
+        command,
+        "backend_unavailable",
+        message,
+        Some("Restart the application window."),
+        json!({}),
+    )
 }
 
 impl Jobs {
@@ -173,12 +176,16 @@ impl Jobs {
 
     pub fn any_running(&self, kinds: &[JobKind]) -> bool {
         let state = lock_jobs(&self.inner);
-        kinds
-            .iter()
-            .any(|kind| state.records.get(kind).map(|record| record.running).unwrap_or(false))
+        kinds.iter().any(|kind| {
+            state
+                .records
+                .get(kind)
+                .map(|record| record.running)
+                .unwrap_or(false)
+        })
     }
 
-    /// Spawn a background ctl job. ``restart`` kills the previous tree first.
+    /// Spawn a background ctl job. ``restart`` stops the previous tree first.
     pub fn start(
         &self,
         kind: JobKind,
@@ -190,37 +197,54 @@ impl Jobs {
     ) -> Result<(), String> {
         let mut state = lock_jobs(&self.inner);
         let record = state.records.entry(kind).or_default();
-        let old_pid = if restart { record.pid.take() } else { None };
-        let generation = record.generation.wrapping_add(1);
-        record.generation = generation;
+        if restart {
+            if let Some(old_control) = record.control.take() {
+                old_control.request_stop();
+                old_control.wait_done(Duration::from_secs(4));
+            }
+        }
+        record.generation = record.generation.wrapping_add(1);
         record.running = false;
         record.pid = None;
         record.provider = None;
         record.result = None;
         record.cancel_requested = false;
-        if let Some(pid) = old_pid {
-            kill_tree(pid);
-        }
+        record.control = None;
+        let generation = record.generation;
         let mut command = ctl::job_command(entrypoint, app_home, args);
         let child = command
             .spawn()
             .map_err(|_| "cannot start the bundled freeproxy-ctl process.".to_string())?;
         let pid = child.id();
-        record.generation = generation.wrapping_add(1);
-        let generation = record.generation;
+        let control = JobControl::new();
         record.running = true;
         record.provider = provider;
         record.pid = Some(pid);
         record.result = None;
         record.cancel_requested = false;
+        record.control = Some(control.clone());
         drop(state);
         let jobs = self.clone();
-        std::thread::spawn(move || jobs.wait_for(kind, generation, child));
+        std::thread::spawn(move || jobs.wait_for(kind, generation, child, control));
         Ok(())
     }
 
-    fn wait_for(&self, kind: JobKind, generation: u64, child: std::process::Child) {
-        let output = child.wait_with_output();
+    fn wait_for(
+        &self,
+        kind: JobKind,
+        generation: u64,
+        mut child: std::process::Child,
+        control: Arc<JobControl>,
+    ) {
+        let outcome = process::wait_child_bounded(
+            &mut child,
+            None,
+            process::MAX_OUTPUT_BYTES,
+            Some(&control.stop),
+            process::KillMode::Tree,
+        );
+        drop(child);
+        control.mark_done();
         let mut state = lock_jobs(&self.inner);
         let record = state.records.entry(kind).or_default();
         if record.generation != generation {
@@ -228,6 +252,7 @@ impl Jobs {
         }
         record.running = false;
         record.pid = None;
+        record.control = None;
         let result = if record.cancel_requested && kind == JobKind::BrowserDeps {
             envelope::error(
                 kind.ctl_command(),
@@ -237,23 +262,31 @@ impl Jobs {
                 json!({}),
             )
         } else {
-            match output {
-                Ok(output) => match envelope::parse_ctl_envelope(&output.stdout) {
-                    Some(value) => value,
-                    None => envelope::error(
-                        kind.ctl_command(),
-                        "backend_unavailable",
-                        "freeproxy-ctl did not return a valid JSON envelope.",
-                        Some("Restart the application window."),
-                        json!({}),
-                    ),
-                },
-                Err(_) => envelope::error(
+            match outcome {
+                process::BoundedOutcome::Completed(output) => {
+                    match envelope::parse_ctl_envelope(&output.stdout) {
+                        Some(value) => value,
+                        None => failure_envelope(
+                            kind.ctl_command(),
+                            "freeproxy-ctl did not return a valid JSON envelope.",
+                        ),
+                    }
+                }
+                process::BoundedOutcome::OutputLimitExceeded => failure_envelope(
                     kind.ctl_command(),
-                    "backend_unavailable",
-                    "cannot read the freeproxy-ctl response.",
-                    Some("Restart the application window."),
-                    json!({}),
+                    "freeproxy-ctl output exceeded the 4 MiB limit.",
+                ),
+                process::BoundedOutcome::TimedOut => failure_envelope(
+                    kind.ctl_command(),
+                    "freeproxy-ctl did not finish in time.",
+                ),
+                process::BoundedOutcome::SpawnFailed => failure_envelope(
+                    kind.ctl_command(),
+                    "cannot start the bundled freeproxy-ctl process.",
+                ),
+                process::BoundedOutcome::WaitFailed => failure_envelope(
+                    kind.ctl_command(),
+                    "cannot wait for the bundled freeproxy-ctl process.",
                 ),
             }
         };
@@ -261,8 +294,8 @@ impl Jobs {
         record.cancel_requested = false;
     }
 
-    /// Kill the running browser-deps installation tree; the result becomes
-    /// ``browser_deps_cancelled`` when the waiter finishes.
+    /// Ask the running browser-deps installation tree to stop; the waiter
+    /// reaps it and records ``browser_deps_cancelled``.
     pub fn cancel_browser_deps(&self) -> bool {
         let mut state = lock_jobs(&self.inner);
         let Some(record) = state.records.get_mut(&JobKind::BrowserDeps) else {
@@ -271,25 +304,32 @@ impl Jobs {
         if !record.running {
             return false;
         }
-        let Some(pid) = record.pid else {
+        let Some(control) = record.control.clone() else {
             return false;
         };
         record.cancel_requested = true;
-        kill_tree(pid);
+        control.request_stop();
         true
     }
 
-    /// Kill every background job tree on application exit. The gateway itself
-    /// is not a job and is never stopped here.
+    /// Stop every background job tree on application exit and wait briefly for
+    /// the waiter threads to kill and reap them. The gateway is not a job and is
+    /// never stopped here.
     pub fn kill_all(&self) {
         let mut state = lock_jobs(&self.inner);
+        let mut controls = Vec::new();
         for record in state.records.values_mut() {
             record.generation = record.generation.wrapping_add(1);
             record.running = false;
+            record.pid = None;
             record.cancel_requested = false;
-            if let Some(pid) = record.pid.take() {
-                kill_tree(pid);
+            if let Some(control) = record.control.take() {
+                control.request_stop();
+                controls.push(control);
             }
+        }
+        for control in controls {
+            let _ = control.wait_done(Duration::from_secs(4));
         }
     }
 }
@@ -354,7 +394,14 @@ mod tests {
     }
 
     #[test]
-    fn taskkill_args_target_tree_forcefully() {
-        assert_eq!(taskkill_args(42), vec!["/PID", "42", "/T", "/F"]);
+    fn job_control_wakes_waiters() {
+        let control = JobControl::new();
+        let notifier = control.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            notifier.mark_done();
+        });
+        assert!(control.wait_done(Duration::from_secs(2)));
+        handle.join().unwrap();
     }
 }

@@ -1,5 +1,11 @@
 import { apiGet } from "./api.js";
-import { isDesktopRuntime, call, asDesktopError, formatVersion } from "./desktop-ipc.js";
+import {
+  isDesktopRuntime,
+  call,
+  asDesktopError,
+  formatVersion,
+  DESKTOP_ERROR_COPY,
+} from "./desktop-ipc.js";
 import { createProgressSlot } from "./desktop-progress.js";
 import {
   clear,
@@ -280,6 +286,8 @@ export function initDesktopOpencode() {
           showManualError("Этот файл не запускается. Выберите исполняемый файл OpenCode.");
         } else if (failure.code === "backend_unavailable") {
           showManualError("Нет связи с приложением. Перезапустите окно.");
+        } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
+          showManualError(DESKTOP_ERROR_COPY[failure.code]);
         } else {
           showManualError("Не удалось сохранить путь. Попробуйте ещё раз.");
         }
@@ -307,6 +315,8 @@ export function initDesktopOpencode() {
           showManualError("Не удалось открыть выбор файла. Повторите попытку.");
         } else if (failure.code === "backend_unavailable") {
           showManualError("Нет связи с приложением. Перезапустите окно.");
+        } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
+          showManualError(DESKTOP_ERROR_COPY[failure.code]);
         } else if (failure.code === "opencode_invalid_binary") {
           showManualError("Этот файл не запускается. Выберите исполняемый файл OpenCode.");
         } else {
@@ -338,6 +348,8 @@ export function initDesktopOpencode() {
         const failure = asDesktopError(error);
         if (failure.code === "backend_unavailable") {
           showManualError("Нет связи с приложением. Перезапустите окно.");
+        } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
+          showManualError(DESKTOP_ERROR_COPY[failure.code]);
         } else {
           showManualError("Не удалось сбросить путь. Попробуйте ещё раз.");
         }
@@ -1015,6 +1027,12 @@ export function initDesktopOpencode() {
           text: COPY.installFailedText,
           retryLabel: "Повторить",
         };
+      } else if (code === "backend_timeout" || code === "init_failed") {
+        view.installError = {
+          heading: COPY.downloadFailedHeading,
+          text: DESKTOP_ERROR_COPY[code],
+          retryLabel: "Повторить",
+        };
       } else {
         view.installError = {
           heading: COPY.downloadFailedHeading,
@@ -1127,6 +1145,12 @@ export function initDesktopOpencode() {
           text: "Нет связи с приложением. Перезапустите окно.",
           retryLabel: "Повторить",
         };
+      } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
+        view.installError = {
+          heading: COPY.downloadFailedHeading,
+          text: DESKTOP_ERROR_COPY[failure.code],
+          retryLabel: "Повторить",
+        };
       } else {
         view.installError = {
           heading: COPY.downloadFailedHeading,
@@ -1153,6 +1177,9 @@ export function initDesktopOpencode() {
       if (failure.code === "backend_unavailable") {
         view.statusMessage = "Нет связи с приложением. Перезапустите окно.";
         renderStatusContent();
+      } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
+        view.statusMessage = DESKTOP_ERROR_COPY[failure.code];
+        renderStatusContent();
       }
     } finally {
       view.cancelBusy = false;
@@ -1177,9 +1204,13 @@ export function initDesktopOpencode() {
     try {
       await call("opencode_configure", force ? { options: { force: true } } : undefined);
     } catch (error) {
+      const failure = asDesktopError(error);
       view.configuring = false;
       view.installJustFinished = false;
-      view.configureError = COPY.configFailed;
+      view.configureError =
+        failure.code === "backend_timeout" || failure.code === "init_failed"
+          ? DESKTOP_ERROR_COPY[failure.code]
+          : COPY.configFailed;
       renderAll();
       return;
     }
@@ -1201,7 +1232,7 @@ export function initDesktopOpencode() {
     }
     view.statusMessage = view.installJustFinished
       ? "OpenCode установлен, настройки записаны. Ключ передаётся автоматически."
-      : "Настройки записаны. Ключ передаётся автоматически.";
+      : "Настройки записаны.";
     view.installJustFinished = false;
     renderAll();
   }
@@ -1233,6 +1264,14 @@ export function initDesktopOpencode() {
     } catch (error) {
       view.actionBusy = null;
       const failure = asDesktopError(error);
+      if (failure.code === "backend_timeout" || failure.code === "init_failed") {
+        view.fallbackCommand = "";
+        view.launchFailed = false;
+        view.launchNote = "";
+        view.statusMessage = DESKTOP_ERROR_COPY[failure.code];
+        renderAll();
+        return;
+      }
       const details = failure.details || {};
       let command = "";
       if (typeof details.fallback_command === "string") {

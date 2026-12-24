@@ -1,17 +1,18 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::ipc::CapabilityBuilder;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, WebviewUrl};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::command_names::COMMAND_NAMES;
+use crate::command_names::REMOTE_COMMAND_NAMES;
 use crate::ctl;
 use crate::envelope;
 use crate::jobs::JobKind;
 use crate::platform;
-use crate::AppState;
+use crate::{build_window, AppState, WindowKind};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -53,10 +54,8 @@ pub struct OpencodeConfigureOptions {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct OpencodeLaunchOptions {
-    pub base_url: Option<String>,
     pub model: Option<String>,
     pub no_standalone: bool,
-    pub allow_insecure_http: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -188,22 +187,16 @@ pub fn opencode_clear_path_args() -> Vec<String> {
     vec!["opencode".to_string(), "clear-path".to_string()]
 }
 
+/// IPC launch arguments never accept a client base_url or insecure-HTTP opt-in.
 pub fn opencode_launch_args(options: Option<&OpencodeLaunchOptions>) -> Vec<String> {
     let mut args = vec!["opencode".to_string(), "launch".to_string()];
     if let Some(options) = options {
-        if let Some(base_url) = &options.base_url {
-            args.push("--base-url".to_string());
-            args.push(base_url.clone());
-        }
         if let Some(model) = &options.model {
             args.push("--model".to_string());
             args.push(model.clone());
         }
         if options.no_standalone {
             args.push("--no-standalone".to_string());
-        }
-        if options.allow_insecure_http {
-            args.push("--allow-insecure-http".to_string());
         }
     }
     args
@@ -280,59 +273,137 @@ fn valid_provider_id(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
 }
 
-fn apply_status_origin(state: &AppState, value: &Value) {
-    let parsed = value
-        .pointer("/data/gateway/url")
-        .and_then(Value::as_str)
-        .and_then(platform::parse_gateway_origin);
-    state.set_gateway_origin(parsed);
+fn needs_initialization(app_home: &Path) -> bool {
+    !(app_home.join(".env").is_file()
+        && app_home.join("config").join("providers.json").is_file())
+}
+
+fn ensure_initialized_with<F>(state: &AppState, run_init: F) -> Result<(), Value>
+where
+    F: FnOnce() -> Value,
+{
+    if !needs_initialization(&state.app_home) {
+        return Ok(());
+    }
+    let _guard = state
+        .init_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !needs_initialization(&state.app_home) {
+        return Ok(());
+    }
+    let value = run_init();
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err(value)
+    }
+}
+
+fn init_args() -> Vec<String> {
+    vec!["init".to_string()]
+}
+
+fn apply_status_origin(state: &AppState, value: &Value, full_status: bool) {
+    let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
+    if ok && value.pointer("/data/gateway/up").and_then(Value::as_bool) == Some(true) {
+        let parsed = value
+            .pointer("/data/gateway/url")
+            .and_then(Value::as_str)
+            .and_then(platform::parse_gateway_origin);
+        state.set_gateway_origin(parsed);
+    } else if full_status {
+        state.set_gateway_origin(None);
+    }
 }
 
 fn apply_start_origin(state: &AppState, value: &Value) {
-    if let Some(origin) = value
-        .pointer("/data/origin")
-        .and_then(Value::as_str)
-        .and_then(platform::parse_gateway_origin)
-    {
-        state.set_gateway_origin(Some(origin));
+    let origin = if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        value
+            .pointer("/data/origin")
+            .and_then(Value::as_str)
+            .and_then(platform::parse_gateway_origin)
+    } else {
+        None
+    };
+    state.set_gateway_origin(origin);
+}
+
+fn gateway_status_flow<F, S>(
+    state: &AppState,
+    options: Option<&GatewayStatusOptions>,
+    run_init: F,
+    run_status: S,
+) -> Value
+where
+    F: FnOnce() -> Value,
+    S: FnOnce(&[String]) -> Value,
+{
+    let full_status = options.map(|options| !options.no_network).unwrap_or(true);
+    if let Err(value) = ensure_initialized_with(state, run_init) {
+        if full_status {
+            state.set_gateway_origin(None);
+        }
+        return value;
     }
+    let args = gateway_status_args(options);
+    let value = run_status(&args);
+    apply_status_origin(state, &value, full_status);
+    value
+}
+
+fn gateway_lifecycle_flow<F, S>(
+    state: &AppState,
+    busy_command: &str,
+    options: Option<&GatewayOptions>,
+    build_args: fn(Option<&GatewayOptions>) -> Vec<String>,
+    run_init: F,
+    run_ctl: S,
+) -> Value
+where
+    F: FnOnce() -> Value,
+    S: FnOnce(&[String]) -> Value,
+{
+    let Some(_guard) = state.acquire_lifecycle() else {
+        return state_busy(busy_command);
+    };
+    if let Err(value) = ensure_initialized_with(state, run_init) {
+        return value;
+    }
+    let args = build_args(options);
+    let value = run_ctl(&args);
+    apply_start_origin(state, &value);
+    value
+}
+
+fn stop_result(state: &AppState, value: Value) -> Value {
+    // Stopping (or a not-running/refused stop) invalidates the confirmed origin.
+    state.set_gateway_origin(None);
+    value
 }
 
 fn success_envelope(command: &str, data: Value) -> Value {
     envelope::success(command, data)
 }
 
-fn remote_capability_id(origin: &str) -> String {
-    let mut id = String::from("remote-ui-");
-    for ch in origin.chars() {
-        if ch.is_ascii_alphanumeric() {
-            id.push(ch.to_ascii_lowercase());
-        } else {
-            id.push('-');
-        }
-    }
-    id
+fn remote_capability_id(label: &str) -> String {
+    format!("remote-ui-{label}")
 }
 
 fn ensure_remote_capability(
     app: &AppHandle,
-    state: &AppState,
+    label: &str,
     origin: &platform::GatewayOrigin,
 ) -> Result<(), String> {
-    if state.has_remote_origin(&origin.origin) {
-        return Ok(());
-    }
-    let mut builder = CapabilityBuilder::new(remote_capability_id(&origin.origin))
+    let mut builder = CapabilityBuilder::new(remote_capability_id(label))
         .local(false)
         .remote(origin.origin.clone())
-        .window("main");
-    for name in COMMAND_NAMES {
+        .window(label);
+    for name in REMOTE_COMMAND_NAMES {
         builder = builder.permission(format!("allow-{}", name.replace('_', "-")));
     }
     app.add_capability(builder)
-        .map_err(|_| "cannot authorize the gateway UI origin.".to_string())?;
-    state.remember_remote_origin(origin.origin.clone());
-    Ok(())
+        .map_err(|_| "cannot authorize the gateway UI origin.".to_string())
 }
 
 // ---------- gateway lifecycle ----------
@@ -341,15 +412,12 @@ fn ensure_remote_capability(
 pub async fn gateway_status(app: AppHandle, options: Option<GatewayStatusOptions>) -> Value {
     let state = state_from_app(&app);
     run_blocking("gateway_status", move || {
-        let Some(_guard) = state.acquire_lifecycle() else {
-            return state_busy("gateway_status");
-        };
-        let args = gateway_status_args(options.as_ref());
-        let value = ctl::run_ctl(&state, &args, "gateway_status");
-        if value.get("ok").and_then(Value::as_bool) == Some(true) {
-            apply_status_origin(&state, &value);
-        }
-        value
+        gateway_status_flow(
+            &state,
+            options.as_ref(),
+            || ctl::run_ctl(&state, &init_args(), "init"),
+            |args| ctl::run_ctl(&state, args, "gateway_status"),
+        )
     })
     .await
 }
@@ -358,15 +426,14 @@ pub async fn gateway_status(app: AppHandle, options: Option<GatewayStatusOptions
 pub async fn gateway_start(app: AppHandle, options: Option<GatewayOptions>) -> Value {
     let state = state_from_app(&app);
     run_blocking("gateway_start", move || {
-        let Some(_guard) = state.acquire_lifecycle() else {
-            return state_busy("gateway_start");
-        };
-        let args = gateway_start_args(options.as_ref());
-        let value = ctl::run_ctl(&state, &args, "gateway_start");
-        if value.get("ok").and_then(Value::as_bool) == Some(true) {
-            apply_start_origin(&state, &value);
-        }
-        value
+        gateway_lifecycle_flow(
+            &state,
+            "gateway_start",
+            options.as_ref(),
+            gateway_start_args,
+            || ctl::run_ctl(&state, &init_args(), "init"),
+            |args| ctl::run_ctl(&state, args, "gateway_start"),
+        )
     })
     .await
 }
@@ -379,7 +446,8 @@ pub async fn gateway_stop(app: AppHandle) -> Value {
             return state_busy("gateway_stop");
         };
         let args = gateway_stop_args();
-        ctl::run_ctl(&state, &args, "gateway_stop")
+        let value = ctl::run_ctl(&state, &args, "gateway_stop");
+        stop_result(&state, value)
     })
     .await
 }
@@ -388,15 +456,14 @@ pub async fn gateway_stop(app: AppHandle) -> Value {
 pub async fn gateway_restart(app: AppHandle, options: Option<GatewayOptions>) -> Value {
     let state = state_from_app(&app);
     run_blocking("gateway_restart", move || {
-        let Some(_guard) = state.acquire_lifecycle() else {
-            return state_busy("gateway_restart");
-        };
-        let args = gateway_restart_args(options.as_ref());
-        let value = ctl::run_ctl(&state, &args, "gateway_restart");
-        if value.get("ok").and_then(Value::as_bool) == Some(true) {
-            apply_start_origin(&state, &value);
-        }
-        value
+        gateway_lifecycle_flow(
+            &state,
+            "gateway_restart",
+            options.as_ref(),
+            gateway_restart_args,
+            || ctl::run_ctl(&state, &init_args(), "init"),
+            |args| ctl::run_ctl(&state, args, "gateway_restart"),
+        )
     })
     .await
 }
@@ -790,7 +857,15 @@ pub async fn app_info(app: AppHandle) -> Value {
                 "runtime_dir": runtime.root.to_string_lossy(),
             }),
         ),
-        Err(message) => gateway_missing("app_info", &message),
+        Err(_) => success_envelope(
+            "app_info",
+            json!({
+                "version": version,
+                "fp_home": state.app_home.to_string_lossy(),
+                "runtime_version": "",
+                "runtime_dir": state.app_home.join("runtime").to_string_lossy(),
+            }),
+        ),
     })
     .await
 }
@@ -798,16 +873,17 @@ pub async fn app_info(app: AppHandle) -> Value {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_ui(app: AppHandle, request: OpenUiRequest) -> Value {
     let state = state_from_app(&app);
+    let screen = request.screen.unwrap_or_else(|| "home".to_string());
+    let mut flow = state.lock_window_flow();
     let Some(origin) = state.gateway_origin() else {
         return envelope::error(
             "open_ui",
             "gateway_unavailable",
-            "the gateway origin is not known yet.",
-            Some("Refresh the gateway status and try again."),
+            "the gateway origin is not confirmed yet.",
+            Some("Start the gateway and refresh its status, then try again."),
             json!({}),
         );
     };
-    let screen = request.screen.unwrap_or_else(|| "home".to_string());
     let url = match platform::open_ui_url(&origin.origin, Some(screen.as_str())) {
         Ok(url) => url,
         Err(()) => {
@@ -820,37 +896,80 @@ pub async fn open_ui(app: AppHandle, request: OpenUiRequest) -> Value {
             )
         }
     };
-    if let Err(message) = ensure_remote_capability(&app, &state, &origin) {
-        return backend_unavailable("open_ui", &message);
-    }
     let parsed = match tauri::Url::parse(&url) {
         Ok(parsed) => parsed,
         Err(_) => return backend_unavailable("open_ui", "cannot build the gateway UI URL."),
     };
-    let Some(window) = app.get_webview_window("main") else {
-        return backend_unavailable("open_ui", "the main window is not available.");
-    };
-    match window.navigate(parsed) {
-        Ok(()) => success_envelope("open_ui", json!({"url": url})),
-        Err(_) => backend_unavailable("open_ui", "cannot navigate to the gateway UI."),
+    let old_label = flow.current_label.clone();
+    let label = flow.next_label();
+    if let Err(message) = ensure_remote_capability(&app, &label, &origin) {
+        return backend_unavailable("open_ui", &message);
     }
+    let window = match build_window(
+        &app,
+        &state,
+        &label,
+        WebviewUrl::External(parsed),
+        false,
+    ) {
+        Ok(window) => window,
+        Err(_) => return backend_unavailable("open_ui", "cannot create the gateway UI window."),
+    };
+    if window.show().is_err() {
+        let _ = window.close();
+        return backend_unavailable("open_ui", "cannot show the gateway UI window.");
+    }
+    let _ = window.set_focus();
+    if let Some(old) = app.get_webview_window(&old_label) {
+        let _ = old.close();
+    }
+    flow.current_label = label;
+    flow.kind = WindowKind::Remote(origin.origin.clone());
+    success_envelope("open_ui", json!({"url": url}))
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn show_launcher(app: AppHandle) -> Value {
-    let Some(window) = app.get_webview_window("main") else {
-        return backend_unavailable("show_launcher", "the main window is not available.");
-    };
+    let state = state_from_app(&app);
+    let mut flow = state.lock_window_flow();
     let url = platform::launcher_url();
-    match window.navigate(url.clone()) {
-        Ok(()) => success_envelope("show_launcher", json!({"url": url.as_str()})),
-        Err(_) => backend_unavailable("show_launcher", "cannot navigate to the launcher."),
+    if flow.kind == WindowKind::Launcher {
+        if let Some(window) = app.get_webview_window(&flow.current_label) {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        return success_envelope("show_launcher", json!({"url": url.as_str()}));
     }
+    let old_label = flow.current_label.clone();
+    let label = flow.next_label();
+    let window = match build_window(
+        &app,
+        &state,
+        &label,
+        WebviewUrl::App("index.html".into()),
+        false,
+    ) {
+        Ok(window) => window,
+        Err(_) => return backend_unavailable("show_launcher", "cannot create the launcher window."),
+    };
+    if window.show().is_err() {
+        let _ = window.close();
+        return backend_unavailable("show_launcher", "cannot show the launcher window.");
+    }
+    let _ = window.set_focus();
+    if let Some(old) = app.get_webview_window(&old_label) {
+        let _ = old.close();
+    }
+    flow.current_label = label;
+    flow.kind = WindowKind::Launcher;
+    success_envelope("show_launcher", json!({"url": url.as_str()}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command_names::COMMAND_NAMES;
 
     #[test]
     fn gateway_arg_builders_match_contract() {
@@ -972,24 +1091,30 @@ mod tests {
         assert_eq!(opencode_clear_path_args(), vec!["opencode", "clear-path"]);
         assert_eq!(opencode_launch_args(None), vec!["opencode", "launch"]);
         let options = OpencodeLaunchOptions {
-            base_url: Some("http://127.0.0.1:8080".to_string()),
             model: Some("deepseek-chat".to_string()),
             no_standalone: true,
-            allow_insecure_http: true,
         };
         assert_eq!(
             opencode_launch_args(Some(&options)),
             vec![
                 "opencode",
                 "launch",
-                "--base-url",
-                "http://127.0.0.1:8080",
                 "--model",
                 "deepseek-chat",
                 "--no-standalone",
-                "--allow-insecure-http",
             ]
         );
+        // Client-supplied base_url and allow_insecure_http are ignored.
+        let ignored: OpencodeLaunchOptions = serde_json::from_value(json!({
+            "base_url": "http://evil.example/v1",
+            "allow_insecure_http": true,
+            "model": "m",
+        }))
+        .expect("unknown fields are ignored");
+        let args = opencode_launch_args(Some(&ignored));
+        assert!(!args.iter().any(|arg| arg == "--base-url"));
+        assert!(!args.iter().any(|arg| arg == "--allow-insecure-http"));
+        assert!(!args.iter().any(|arg| arg.contains("evil.example")));
     }
 
     #[test]
@@ -1004,11 +1129,37 @@ mod tests {
 
     #[test]
     fn remote_capability_identifier_is_acl_safe() {
-        let id = remote_capability_id("http://127.0.0.1:8080");
-        assert!(id.starts_with("remote-ui-"));
+        let id = remote_capability_id("main-3");
+        assert_eq!(id, "remote-ui-main-3");
         assert!(id
             .chars()
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'));
+    }
+
+    #[test]
+    fn remote_command_names_are_an_exact_subset_of_local_commands() {
+        let local: std::collections::HashSet<&str> = COMMAND_NAMES.iter().copied().collect();
+        let remote: std::collections::HashSet<&str> =
+            REMOTE_COMMAND_NAMES.iter().copied().collect();
+        assert_eq!(remote.len(), REMOTE_COMMAND_NAMES.len());
+        assert!(remote.is_subset(&local));
+        assert_eq!(local.len(), 28);
+        assert_eq!(remote.len(), 25);
+        for excluded in ["settings_set", "open_ui", "auth_login_state"] {
+            assert!(local.contains(excluded));
+            assert!(!remote.contains(excluded), "{excluded}");
+        }
+        for included in [
+            "gateway_status",
+            "gateway_start",
+            "gateway_stop",
+            "gateway_restart",
+            "pick_executable",
+            "show_launcher",
+            "opencode_launch",
+        ] {
+            assert!(remote.contains(included), "{included}");
+        }
     }
 
     #[test]
@@ -1016,8 +1167,16 @@ mod tests {
         let raw = include_str!("../capabilities/launcher.json");
         let value: Value = serde_json::from_str(raw).expect("valid capability JSON");
         assert_eq!(value["local"], true);
-        assert_eq!(value["windows"], json!(["main"]));
         assert!(value.get("remote").is_none());
+        let windows: Vec<&str> = value["windows"]
+            .as_array()
+            .expect("windows array")
+            .iter()
+            .map(|entry| entry.as_str().expect("window pattern"))
+            .collect();
+        assert!(windows.iter().any(|pattern| {
+            pattern == &"*" || pattern == &"main*"
+        }));
         let listed: Vec<&str> = value["permissions"]
             .as_array()
             .expect("permissions array")
@@ -1033,6 +1192,252 @@ mod tests {
         listed_sorted.sort();
         assert_eq!(listed_sorted, expected);
         assert!(listed_sorted.iter().all(|permission| !permission.contains(':')));
+    }
+
+    #[test]
+    fn initialization_creates_missing_files_once_with_fake_runner() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-rust-init-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let state = AppState::new(home.clone(), None);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let result = ensure_initialized_with(&state, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            envelope::success("init", json!({}))
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Success of init is trusted for ordering; the helper does not rewrite files itself.
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::write(home.join(".env"), "FP_HOST=127.0.0.1\n").unwrap();
+        std::fs::write(home.join("config").join("providers.json"), "{}\n").unwrap();
+        let result = ensure_initialized_with(&state, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            envelope::success("init", json!({}))
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn initialization_failure_envelope_blocks_start_and_status() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-rust-init-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let state = AppState::new(home.clone(), None);
+        let failure = envelope::error("init", "init_failed", "init failed", None, json!({}));
+        let mut ctl_called = false;
+        let result = gateway_lifecycle_flow(
+            &state,
+            "gateway_start",
+            None,
+            gateway_start_args,
+            || failure.clone(),
+            |_| {
+                ctl_called = true;
+                envelope::success("start", json!({}))
+            },
+        );
+        assert!(!ctl_called);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["command"], "init");
+        assert_eq!(result["error"]["code"], "init_failed");
+        assert!(state.acquire_lifecycle().is_some(), "lifecycle guard must be released");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn initialization_runs_before_status_and_start_in_order() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-rust-init-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let state = AppState::new(home.clone(), None);
+        let events = std::sync::Mutex::new(Vec::<&'static str>::new());
+        let status = gateway_status_flow(
+            &state,
+            None,
+            || {
+                events.lock().unwrap().push("init");
+                envelope::success("init", json!({}))
+            },
+            |_| {
+                events.lock().unwrap().push("status");
+                envelope::success(
+                    "status",
+                    json!({"gateway": {"up": true, "url": "http://127.0.0.1:8080"}}),
+                )
+            },
+        );
+        assert_eq!(*events.lock().unwrap(), vec!["init", "status"]);
+        assert_eq!(status["ok"], true);
+        assert_eq!(
+            state.gateway_origin().map(|origin| origin.origin),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn status_clears_origin_only_on_full_unconfirmed_status() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        state.set_gateway_origin(Some(origin.clone()));
+        let full_down = gateway_status_flow(
+            &state,
+            Some(&GatewayStatusOptions { no_network: false }),
+            || envelope::success("init", json!({})),
+            |_| envelope::success("status", json!({"gateway": {"up": false}})),
+        );
+        assert_eq!(full_down["ok"], true);
+        assert!(state.gateway_origin().is_none(), "full status down clears origin");
+
+        // no_network status without a confirmed up does not clear a known origin.
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-rust-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::write(home.join(".env"), "FP_HOST=127.0.0.1\n").unwrap();
+        std::fs::write(home.join("config").join("providers.json"), "{}\n").unwrap();
+        let state = AppState::new(home.clone(), None);
+        state.set_gateway_origin(Some(origin.clone()));
+        let _ = gateway_status_flow(
+            &state,
+            Some(&GatewayStatusOptions { no_network: true }),
+            || panic!("both files exist; init must be skipped"),
+            |_| envelope::success("status", json!({"gateway": {"up": null}})),
+        );
+        assert_eq!(state.gateway_origin(), Some(origin));
+        let status = gateway_status_flow(
+            &state,
+            None,
+            || panic!("both files exist; init must be skipped"),
+            |_| envelope::error("status", "backend_unavailable", "failed", None, json!({})),
+        );
+        assert_eq!(status["ok"], false);
+        assert!(state.gateway_origin().is_none(), "full status error clears origin");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn status_is_not_blocked_by_gateway_lifecycle_guard() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-rust-status-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::write(home.join(".env"), "FP_HOST=127.0.0.1\n").unwrap();
+        std::fs::write(home.join("config").join("providers.json"), "{}\n").unwrap();
+        let state = AppState::new(home.clone(), None);
+        let guard = state.acquire_lifecycle().expect("hold lifecycle guard");
+        let status = gateway_status_flow(
+            &state,
+            None,
+            || panic!("both files exist; init must be skipped"),
+            |_| envelope::success("status", json!({"gateway": {"up": false}})),
+        );
+        assert_ne!(status["error"]["code"], "state_busy");
+        assert_eq!(status["ok"], true);
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn start_origin_clears_on_parse_failure_and_stop_helper() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        state.set_gateway_origin(Some(origin.clone()));
+        apply_start_origin(
+            &state,
+            &envelope::success("start", json!({"origin": "not a url"})),
+        );
+        assert!(state.gateway_origin().is_none());
+        state.set_gateway_origin(Some(origin));
+        apply_start_origin(
+            &state,
+            &envelope::error("start", "start_failed", "failed", None, json!({})),
+        );
+        assert!(state.gateway_origin().is_none());
+    }
+
+    #[test]
+    fn stop_clears_confirmed_origin_for_success_and_not_running() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        for value in [
+            envelope::success("stop", json!({"stopped": true})),
+            envelope::success("stop", json!({"stopped": false})),
+            envelope::error("stop", "stop_refused", "refused", None, json!({})),
+        ] {
+            state.set_gateway_origin(Some(origin.clone()));
+            let returned = stop_result(&state, value.clone());
+            assert_eq!(returned, value);
+            assert!(state.gateway_origin().is_none());
+        }
+    }
+
+    #[test]
+    fn initialization_is_serialized_across_threads() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-rust-init-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let state = AppState::new(home.clone(), None);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let state = state.clone();
+            let calls = calls.clone();
+            let home = home.clone();
+            handles.push(std::thread::spawn(move || {
+                ensure_initialized_with(&state, || {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::fs::create_dir_all(home.join("config")).unwrap();
+                    std::fs::write(home.join(".env"), "FP_HOST=127.0.0.1\n").unwrap();
+                    std::fs::write(home.join("config").join("providers.json"), "{}\n").unwrap();
+                    envelope::success("init", json!({}))
+                })
+                .expect("init succeeds");
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

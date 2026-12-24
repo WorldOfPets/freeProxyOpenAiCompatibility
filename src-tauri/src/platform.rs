@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -30,18 +31,20 @@ fn env_trimmed(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<Strin
         .filter(|value| !value.is_empty())
 }
 
-fn expand_tilde(value: &str, get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+fn expand_tilde(value: &str, get: &dyn Fn(&str) -> Option<String>, windows: bool) -> PathBuf {
+    let home = || {
+        if windows {
+            env_trimmed(get, "USERPROFILE").or_else(|| env_trimmed(get, "HOME"))
+        } else {
+            env_trimmed(get, "HOME").or_else(|| env_trimmed(get, "USERPROFILE"))
+        }
+        .unwrap_or_else(|| ".".to_string())
+    };
     if value == "~" {
-        let home = env_trimmed(get, "HOME")
-            .or_else(|| env_trimmed(get, "USERPROFILE"))
-            .unwrap_or_else(|| ".".to_string());
-        return PathBuf::from(home);
+        return PathBuf::from(home());
     }
     if let Some(rest) = value.strip_prefix("~/").or_else(|| value.strip_prefix("~\\")) {
-        let home = env_trimmed(get, "HOME")
-            .or_else(|| env_trimmed(get, "USERPROFILE"))
-            .unwrap_or_else(|| ".".to_string());
-        return PathBuf::from(home).join(rest);
+        return PathBuf::from(home()).join(rest);
     }
     PathBuf::from(value)
 }
@@ -49,29 +52,69 @@ fn expand_tilde(value: &str, get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
 /// Mirror ``freeproxy.paths.app_home`` for the active platform.
 pub fn app_home_from(get: &dyn Fn(&str) -> Option<String>, windows: bool) -> PathBuf {
     if let Some(explicit) = env_trimmed(get, HOME_ENV) {
-        return expand_tilde(&explicit, get);
+        return expand_tilde(&explicit, get, windows);
     }
     if windows {
         let root = match env_trimmed(get, "LOCALAPPDATA") {
-            Some(local) => expand_tilde(&local, get),
+            Some(local) => expand_tilde(&local, get, windows),
             None => {
-                let home = env_trimmed(get, "USERPROFILE")
-                    .or_else(|| env_trimmed(get, "HOME"))
-                    .unwrap_or_else(|| ".".to_string());
-                expand_tilde(&home, get).join("AppData").join("Local")
+                let home = env_trimmed(get, "USERPROFILE").unwrap_or_else(|| ".".to_string());
+                expand_tilde(&home, get, windows)
+                    .join("AppData")
+                    .join("Local")
             }
         };
         root.join(APP_DIR_NAME)
     } else {
         let root = match env_trimmed(get, "XDG_DATA_HOME") {
-            Some(data) => expand_tilde(&data, get),
+            Some(data) => expand_tilde(&data, get, windows),
             None => {
                 let home = env_trimmed(get, "HOME").unwrap_or_else(|| ".".to_string());
-                expand_tilde(&home, get).join(".local").join("share")
+                expand_tilde(&home, get, windows)
+                    .join(".local")
+                    .join("share")
             }
         };
         root.join(POSIX_APP_NAME)
     }
+}
+
+/// Match Python's ``auth.fslinks.is_link_like``: symlinks and junctions only.
+pub(crate) fn is_link_like(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Junctions/mount points are reparse points that `read_link` resolves;
+        // cloud placeholders do not expose a link target.
+        return fs::read_link(path).is_ok();
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Return the first link-like path component in *path* or its ancestors.
+pub(crate) fn first_link_like_ancestor(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    for candidate in absolute.ancestors() {
+        if candidate.as_os_str().is_empty() {
+            break;
+        }
+        if is_link_like(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    None
 }
 
 pub fn current_app_home() -> PathBuf {
@@ -217,10 +260,27 @@ pub fn read_download_progress(app_home: &Path) -> Value {
 
 fn read_regular_limited(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() || metadata.len() > limit {
+    if is_link_like(path) || !metadata.file_type().is_file() || metadata.len() > limit {
         return None;
     }
-    fs::read(path).ok()
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > limit {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > limit {
+        return None;
+    }
+    Some(data)
 }
 
 /// Strip the Windows verbatim prefix added by ``std::fs::canonicalize``.
@@ -267,6 +327,14 @@ mod tests {
             home_from(&fallback, true),
             PathBuf::from(r"C:\Users\me").join("AppData").join("Local").join("FreeProxyAPI")
         );
+        // Python Path.home() on Windows uses USERPROFILE, never HOME.
+        let home_ignored = env_map(&[("USERPROFILE", r"C:\Users\me"), ("HOME", r"C:\other")]);
+        assert_eq!(
+            home_from(&home_ignored, true),
+            PathBuf::from(r"C:\Users\me").join("AppData").join("Local").join("FreeProxyAPI")
+        );
+        let explicit_tilde = env_map(&[("FP_HOME", r"~\data"), ("USERPROFILE", r"C:\Users\me")]);
+        assert_eq!(home_from(&explicit_tilde, true), PathBuf::from(r"C:\Users\me").join("data"));
     }
 
     #[test]
@@ -493,6 +561,13 @@ mod tests {
         assert_eq!(value["state"], "done");
         assert_eq!(value["kind"], "browser");
         assert_eq!(value["downloaded_bytes"], 7);
+
+        fs::remove_file(state_dir.join("download.json")).unwrap();
+        fs::create_dir(state_dir.join("download.json")).unwrap();
+        assert_eq!(read_download_progress(&home)["state"], "idle");
+        fs::remove_dir(state_dir.join("download.json")).unwrap();
+        fs::write(state_dir.join("download.json"), vec![b' '; 64 * 1024 + 1]).unwrap();
+        assert_eq!(read_download_progress(&home)["state"], "idle");
         let _ = fs::remove_dir_all(&home);
     }
 

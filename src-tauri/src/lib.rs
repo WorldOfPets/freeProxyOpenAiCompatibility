@@ -4,9 +4,9 @@ mod ctl;
 mod envelope;
 mod jobs;
 mod platform;
+mod process;
 mod runtime;
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,7 +15,28 @@ use jobs::Jobs;
 use runtime::RuntimeInfo;
 use tauri::path::BaseDirectory;
 use tauri::webview::NewWindowResponse;
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowKind {
+    Launcher,
+    Remote(String),
+}
+
+#[derive(Debug)]
+pub struct WindowState {
+    pub current_label: String,
+    pub kind: WindowKind,
+    pub next_id: u64,
+}
+
+impl WindowState {
+    pub(crate) fn next_label(&mut self) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("main-{id}")
+    }
+}
 
 pub struct AppState {
     pub app_home: PathBuf,
@@ -23,8 +44,9 @@ pub struct AppState {
     pub jobs: Jobs,
     runtime: Mutex<Option<RuntimeInfo>>,
     lifecycle_busy: Arc<AtomicBool>,
+    pub(crate) init_lock: Mutex<()>,
     gateway_origin: Mutex<Option<platform::GatewayOrigin>>,
-    remote_origins: Mutex<HashSet<String>>,
+    window_flow: Mutex<WindowState>,
 }
 
 pub struct LifecycleGuard {
@@ -49,8 +71,13 @@ impl AppState {
             jobs: Jobs::new(),
             runtime: Mutex::new(None),
             lifecycle_busy: Arc::new(AtomicBool::new(false)),
+            init_lock: Mutex::new(()),
             gateway_origin: Mutex::new(None),
-            remote_origins: Mutex::new(HashSet::new()),
+            window_flow: Mutex::new(WindowState {
+                current_label: "main".to_string(),
+                kind: WindowKind::Launcher,
+                next_id: 1,
+            }),
         })
     }
 
@@ -83,24 +110,74 @@ impl AppState {
         lock(&self.gateway_origin).clone()
     }
 
+    /// Update the confirmed gateway origin under the window-flow lock so a
+    /// concurrent open_ui/stop cannot race capability registration.
     pub fn set_gateway_origin(&self, origin: Option<platform::GatewayOrigin>) {
+        let _flow = lock(&self.window_flow);
         *lock(&self.gateway_origin) = origin;
     }
 
-    pub fn has_remote_origin(&self, origin: &str) -> bool {
-        lock(&self.remote_origins).contains(origin)
+    pub fn lock_window_flow(&self) -> MutexGuard<'_, WindowState> {
+        lock(&self.window_flow)
     }
 
-    pub fn remember_remote_origin(&self, origin: String) {
-        lock(&self.remote_origins).insert(origin);
+    pub fn current_window_label(&self) -> String {
+        lock(&self.window_flow).current_label.clone()
     }
+}
+
+/// Build one shell window. Every transition uses a fresh, never-reused label.
+pub(crate) fn build_window(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    label: &str,
+    url: WebviewUrl,
+    visible: bool,
+) -> tauri::Result<WebviewWindow> {
+    let state_for_nav = state.clone();
+    let app_for_nav = app.clone();
+    let app_for_new_window = app.clone();
+    WebviewWindowBuilder::new(app, label, url)
+        .title("FreeProxyAPI")
+        .inner_size(1180.0, 780.0)
+        .min_inner_size(960.0, 640.0)
+        .center()
+        .visible(visible)
+        .on_navigation(move |url| {
+            if platform::navigation_allowed(url, state_for_nav.gateway_origin().as_ref()) {
+                return true;
+            }
+            if let Some(external) = platform::external_browser_url(url) {
+                let handle = app_for_nav.clone();
+                tauri::async_runtime::spawn(async move {
+                    use tauri_plugin_opener::OpenerExt;
+                    let _ = handle.opener().open_url(external, None::<&str>);
+                });
+            }
+            false
+        })
+        .on_new_window(move |url, _features| {
+            if let Some(external) = platform::external_browser_url(&url) {
+                let handle = app_for_new_window.clone();
+                tauri::async_runtime::spawn(async move {
+                    use tauri_plugin_opener::OpenerExt;
+                    let _ = handle.opener().open_url(external, None::<&str>);
+                });
+            }
+            NewWindowResponse::Deny
+        })
+        .build()
 }
 
 /// Tauri application entry point.
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
+            let label = app
+                .try_state::<Arc<AppState>>()
+                .map(|state| state.inner().current_window_label())
+                .unwrap_or_else(|| "main".to_string());
+            if let Some(window) = app.get_webview_window(&label) {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -113,44 +190,13 @@ pub fn run() {
             let runtime_zip = app.path().resolve("runtime.zip", BaseDirectory::Resource).ok();
             let state = AppState::new(app_home, runtime_zip);
             app.manage(state.clone());
-
-            // One window label ("main") is used for both the local launcher and
-            // the remote gateway UI. The static launcher capability is local-only;
-            // open_ui registers an exact-origin remote capability before
-            // navigating. Same-label navigation keeps the window alive, so the
-            // app never exits on launcher <-> /ui switches.
-            let state_for_nav = state.clone();
-            let app_for_nav = app.handle().clone();
-            let app_for_new_window = app.handle().clone();
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("FreeProxyAPI")
-                .inner_size(1180.0, 780.0)
-                .min_inner_size(960.0, 640.0)
-                .center()
-                .on_navigation(move |url| {
-                    if platform::navigation_allowed(url, state_for_nav.gateway_origin().as_ref()) {
-                        return true;
-                    }
-                    if let Some(external) = platform::external_browser_url(url) {
-                        let handle = app_for_nav.clone();
-                        tauri::async_runtime::spawn(async move {
-                            use tauri_plugin_opener::OpenerExt;
-                            let _ = handle.opener().open_url(external, None::<&str>);
-                        });
-                    }
-                    false
-                })
-                .on_new_window(move |url, _features| {
-                    if let Some(external) = platform::external_browser_url(&url) {
-                        let handle = app_for_new_window.clone();
-                        tauri::async_runtime::spawn(async move {
-                            use tauri_plugin_opener::OpenerExt;
-                            let _ = handle.opener().open_url(external, None::<&str>);
-                        });
-                    }
-                    NewWindowResponse::Deny
-                })
-                .build()?;
+            build_window(
+                app.handle(),
+                &state,
+                "main",
+                WebviewUrl::App("index.html".into()),
+                true,
+            )?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -225,5 +271,15 @@ mod tests {
         assert_eq!(state.gateway_origin(), Some(origin));
         state.set_gateway_origin(None);
         assert!(state.gateway_origin().is_none());
+    }
+
+    #[test]
+    fn window_state_allocates_never_reused_labels() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        let mut flow = state.lock_window_flow();
+        assert_eq!(flow.current_label, "main");
+        assert_eq!(flow.kind, WindowKind::Launcher);
+        assert_eq!(flow.next_label(), "main-1");
+        assert_eq!(flow.next_label(), "main-2");
     }
 }

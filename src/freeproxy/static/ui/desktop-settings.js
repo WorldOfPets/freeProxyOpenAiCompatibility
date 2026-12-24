@@ -1,4 +1,9 @@
-import { isDesktopRuntime, call, asDesktopError } from "./desktop-ipc.js";
+import {
+  isDesktopRuntime,
+  call,
+  asDesktopError,
+  DESKTOP_ERROR_COPY,
+} from "./desktop-ipc.js";
 import { createProgressSlot } from "./desktop-progress.js";
 import { refreshDiagnostics, setDiagnosticsExtension } from "./settings.js";
 import { subscribeGateway } from "./state.js";
@@ -446,6 +451,12 @@ export function initDesktopSettings() {
       if (code === "download_cancelled") {
         browserState.error = null;
         browserState.message = "Загрузка отменена. Можно скачать заново.";
+      } else if (code === "backend_timeout" || code === "init_failed") {
+        browserState.error = {
+          heading: "Не удалось скачать Chromium",
+          text: DESKTOP_ERROR_COPY[code],
+        };
+        browserState.message = "";
       } else {
         browserState.error = {
           heading: "Не удалось скачать Chromium",
@@ -530,6 +541,11 @@ export function initDesktopSettings() {
           heading: "Не удалось скачать Chromium",
           text: "Другая загрузка уже идёт. Дождитесь её окончания и повторите.",
         };
+      } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
+        browserState.error = {
+          heading: "Не удалось скачать Chromium",
+          text: DESKTOP_ERROR_COPY[failure.code],
+        };
       } else {
         browserState.error = {
           heading: "Не удалось скачать Chromium",
@@ -599,6 +615,12 @@ export function initDesktopSettings() {
           if (code === "browser_deps_cancelled") {
             browserState.message = "Установка отменена. Без библиотек Chromium не запустится.";
             browserState.error = null;
+          } else if (code === "backend_timeout" || code === "init_failed") {
+            browserState.error = {
+              heading: "Не удалось установить библиотеки",
+              text: DESKTOP_ERROR_COPY[code],
+            };
+            browserState.message = "";
           } else {
             browserState.error = {
               heading: "Не удалось установить библиотеки",
@@ -632,10 +654,14 @@ export function initDesktopSettings() {
     try {
       await call("browser_deps_install_start");
     } catch (error) {
+      const failure = asDesktopError(error);
       browserState.depsInstalling = false;
       browserState.error = {
         heading: "Не удалось установить библиотеки",
-        text: "Проверьте подключение и повторите попытку.",
+        text:
+          failure.code === "backend_timeout" || failure.code === "init_failed"
+            ? DESKTOP_ERROR_COPY[failure.code]
+            : "Проверьте подключение и повторите попытку.",
       };
       renderBrowserPanel();
       return;
@@ -652,10 +678,14 @@ export function initDesktopSettings() {
     try {
       await call("browser_deps_cancel");
     } catch (error) {
+      const failure = asDesktopError(error);
       browserState.depsCancelBusy = false;
       browserState.error = {
         heading: "Не удалось установить библиотеки",
-        text: "Проверьте подключение и повторите попытку.",
+        text:
+          failure.code === "backend_timeout" || failure.code === "init_failed"
+            ? DESKTOP_ERROR_COPY[failure.code]
+            : "Проверьте подключение и повторите попытку.",
       };
       renderBrowserPanel();
     }
@@ -701,13 +731,17 @@ export function initDesktopSettings() {
         }
       }
     } catch (error) {
+      const failure = asDesktopError(error);
       browserState.loading = false;
       browserState.failed = true;
       browserState.available = false;
       browserState.deps = null;
       browserState.error = {
         heading: "Не удалось проверить браузер",
-        text: "Проверьте связь с приложением и повторите.",
+        text:
+          failure.code === "backend_timeout" || failure.code === "init_failed"
+            ? DESKTOP_ERROR_COPY[failure.code]
+            : "Проверьте связь с приложением и повторите.",
       };
     }
     renderBrowserPanel();
