@@ -26,7 +26,7 @@ from .envelope import (
     success,
 )
 
-_NESTED = {"auth", "verify", "opencode"}
+_NESTED = {"auth", "verify", "opencode", "settings", "wizard", "download", "browser"}
 
 
 class UsageError(Exception):
@@ -86,6 +86,26 @@ def _opencode_url_argument(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _bool_argument(value: str) -> bool:
+    lowered = value.strip().lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    raise argparse.ArgumentTypeError("expected true or false")
+
+
+def _add_opencode_plan_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--base-url", type=_opencode_url_argument)
+    parser.add_argument("--model")
+    parser.add_argument("--allow-insecure-http", action="store_true")
+    parser.add_argument(
+        "--no-standalone",
+        action="store_true",
+        help="do not pass --standalone to OpenCode",
+    )
+
+
 def build_parser(json_help: bool = False) -> argparse.ArgumentParser:
     if json_help:
 
@@ -116,6 +136,11 @@ def build_parser(json_help: bool = False) -> argparse.ArgumentParser:
             help="seconds to wait for /health after starting",
         )
         lifecycle_parser.add_argument("--allow-insecure-http", action="store_true")
+        lifecycle_parser.add_argument(
+            "--force",
+            action="store_true",
+            help="continue past doctor ERROR findings",
+        )
         lifecycle_parser.add_argument(
             "--lock-timeout",
             type=_timeout_argument,
@@ -179,6 +204,11 @@ def build_parser(json_help: bool = False) -> argparse.ArgumentParser:
         dest="opencode_command", required=True, parser_class=parser_class
     )
     opencode_sub.add_parser("status", help="show OpenCode config/plugin status")
+    opencode_sub.add_parser("release-info", help="show latest OpenCode release metadata")
+    opencode_sub.add_parser("install", help="download and verify a managed OpenCode binary")
+    opencode_set_path = opencode_sub.add_parser("set-path", help="use a manual OpenCode binary")
+    opencode_set_path.add_argument("path", metavar="PATH")
+    opencode_sub.add_parser("clear-path", help="clear the manual OpenCode binary path")
     opencode_configure = opencode_sub.add_parser(
         "configure", help="write opencode.jsonc and the sticky-chat plugin"
     )
@@ -186,14 +216,42 @@ def build_parser(json_help: bool = False) -> argparse.ArgumentParser:
     opencode_plan = opencode_sub.add_parser(
         "launch-plan", help="print the launch command and env var names"
     )
-    opencode_plan.add_argument("--base-url", type=_opencode_url_argument)
-    opencode_plan.add_argument("--model")
-    opencode_plan.add_argument("--allow-insecure-http", action="store_true")
-    opencode_plan.add_argument(
-        "--no-standalone",
-        action="store_true",
-        help="do not pass --standalone to OpenCode",
+    _add_opencode_plan_arguments(opencode_plan)
+    opencode_launch = opencode_sub.add_parser("launch", help="open OpenCode in a system terminal")
+    _add_opencode_plan_arguments(opencode_launch)
+
+    settings_parser = sub.add_parser("settings", help="non-secret desktop settings")
+    settings_sub = settings_parser.add_subparsers(
+        dest="settings_command", required=True, parser_class=parser_class
     )
+    settings_sub.add_parser("get", help="show desktop settings")
+    settings_set = settings_sub.add_parser("set", help="update desktop settings partially")
+    settings_set.add_argument("--wizard-completed", type=_bool_argument, default=argparse.SUPPRESS)
+    settings_set.add_argument("--wizard-step", type=int, default=argparse.SUPPRESS)
+    settings_set.add_argument("--default-provider", metavar="ID|null", default=argparse.SUPPRESS)
+    settings_set.add_argument("--opencode-path", metavar="PATH|null", default=argparse.SUPPRESS)
+
+    wizard_parser = sub.add_parser("wizard", help="first-run wizard state")
+    wizard_sub = wizard_parser.add_subparsers(
+        dest="wizard_command", required=True, parser_class=parser_class
+    )
+    wizard_sub.add_parser("state", help="show read-only wizard state")
+
+    download_parser = sub.add_parser("download", help="OpenCode download progress")
+    download_sub = download_parser.add_subparsers(
+        dest="download_command", required=True, parser_class=parser_class
+    )
+    download_sub.add_parser("status", help="show current download progress")
+    download_sub.add_parser("cancel", help="request cancellation of the active download")
+
+    browser_parser = sub.add_parser("browser", help="Chromium browser readiness and setup")
+    browser_sub = browser_parser.add_subparsers(
+        dest="browser_command", required=True, parser_class=parser_class
+    )
+    browser_sub.add_parser("status", help="show browser readiness without launching it")
+    browser_sub.add_parser("download", help="download Playwright Chromium")
+    browser_sub.add_parser("deps-check", help="report missing Linux browser libraries")
+    browser_sub.add_parser("deps-install", help="install Linux browser libraries via pkexec")
 
     sub.add_parser("init", help="non-interactive first-run .env/config bootstrap")
     return parser
@@ -221,6 +279,14 @@ def _canonical_command(args: argparse.Namespace) -> str:
         return f"verify {args.verify_command}"
     if command == "opencode":
         return f"opencode {args.opencode_command}"
+    if command == "settings":
+        return f"settings {args.settings_command}"
+    if command == "wizard":
+        return f"wizard {args.wizard_command}"
+    if command == "download":
+        return f"download {args.download_command}"
+    if command == "browser":
+        return f"browser {args.browser_command}"
     return command
 
 
@@ -245,9 +311,37 @@ def _dispatch(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     if command == "opencode":
         if args.opencode_command == "status":
             return commands.opencode_status_command(args)
+        if args.opencode_command == "release-info":
+            return commands.opencode_release_info_command(args)
+        if args.opencode_command == "install":
+            return commands.opencode_install_command(args)
+        if args.opencode_command == "set-path":
+            return commands.opencode_set_path_command(args)
+        if args.opencode_command == "clear-path":
+            return commands.opencode_clear_path_command(args)
         if args.opencode_command == "configure":
             return commands.opencode_configure_command(args)
-        return commands.opencode_launch_plan_command(args)
+        if args.opencode_command == "launch-plan":
+            return commands.opencode_launch_plan_command(args)
+        return commands.opencode_launch_command(args)
+    if command == "download":
+        if args.download_command == "status":
+            return commands.download_status_command(args)
+        return commands.download_cancel_command(args)
+    if command == "browser":
+        if args.browser_command == "status":
+            return commands.browser_status_command(args)
+        if args.browser_command == "download":
+            return commands.browser_download_command(args)
+        if args.browser_command == "deps-check":
+            return commands.browser_deps_check_command(args)
+        return commands.browser_deps_install_command(args)
+    if command == "settings":
+        if args.settings_command == "get":
+            return commands.settings_get_command(args)
+        return commands.settings_set_command(args)
+    if command == "wizard":
+        return commands.wizard_state_command(args)
     if command == "start":
         return lifecycle.start_command(args)
     if command == "stop":

@@ -42,6 +42,15 @@ def is_link_like(path: Path) -> bool:
     return tag in (_JUNCTION_TAG, _SYMLINK_TAG)
 
 
+def fchmod_fd(descriptor: int, mode: int) -> None:
+    """Set POSIX mode bits on an open descriptor when the host supports it."""
+    fchmod = getattr(os, "fchmod", None)
+    if fchmod is None:
+        return
+    with suppress(AttributeError, OSError, NotImplementedError):
+        fchmod(descriptor, mode)
+
+
 def chmod_no_follow(path: Path, mode: int) -> None:
     """Tighten permissions on *path* without following or acting on a link."""
     if is_link_like(path):

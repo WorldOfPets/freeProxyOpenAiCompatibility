@@ -20,18 +20,22 @@ _DEFAULT_YANDEX_ENV = object()
 
 
 @pytest.fixture(autouse=True)
-def _clear_giga_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clear_giga_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
     """Keep host-level GIGA_* exports out of every test.
 
-    Portable home/state overrides are also cleared so tests never redirect
-    fixture data into a developer's real portable installation. Other FP_*
-    variables stay available because some tests rely on them.
+    Portable home/state overrides and XDG state/data roots are isolated so
+    tests never redirect fixture data into a developer's real installation.
+    Other FP_* variables stay available because some tests rely on them.
     """
     for name in list(os.environ):
         if name.upper().startswith(("GIGA_", "FP_GIGA_", "YANDEX_", "FP_YANDEX_")):
             monkeypatch.delenv(name, raising=False)
     for name in ("FP_HOME", "FP_STATE_DIR"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("xdg-state")))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path_factory.mktemp("xdg-data")))
 
 
 def make_provider(

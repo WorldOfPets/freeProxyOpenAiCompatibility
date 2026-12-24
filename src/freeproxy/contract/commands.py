@@ -6,16 +6,30 @@ import argparse
 import asyncio
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from .. import check, doctor, logs, models, opencode, paths, state, status
+from .. import (
+    browser_install,
+    check,
+    doctor,
+    logs,
+    models,
+    opencode,
+    opencode_install,
+    opencode_launch,
+    paths,
+    state,
+    status,
+)
 from ..auth.capture import AuthCaptureError, capture
 from ..auth.fslinks import is_link_like
 from ..auth.manual import MANUAL_LOGIN_SPECS
@@ -27,6 +41,7 @@ from ..sanitize import safe_path
 from ..verification import cli as verification_cli
 from ..verification.browser import CaptureOutcome, capture_provider
 from ..verification.cli import AdminClient, VerifyCliError
+from . import desktop
 from .envelope import (
     EXIT_USAGE,
     ContractError,
@@ -43,6 +58,7 @@ MAX_LOG_LINE_CHARS = 1000
 MAX_LOG_TAIL_BYTES = 256 * 1024
 
 OPENCODE_VERSION_TIMEOUT_SECONDS = 5.0
+OPENCODE_VERSION_OUTPUT_LIMIT = 4096
 _VERSION_RE = re.compile(r"(?P<version>v?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]{1,32})?)")
 _VERSION_PROBE_ENV_NAMES = frozenset(
     {
@@ -111,6 +127,57 @@ def _status_warning(root: Path, *, allow_insecure_http: bool) -> str | None:
         if httpx_rejects_url(target_url):
             return None
         raise _insecure_http_error(exc) from None
+
+
+def _settings_error(exc: desktop.SettingsError) -> ContractError:
+    return ContractError("settings_error", exc.message, hint=exc.hint)
+
+
+def _settings_payload(data: dict[str, Any]) -> dict[str, Any]:
+    settings_data = dict(data)
+    opencode_path = settings_data.get("opencode_path")
+    if isinstance(opencode_path, str):
+        settings_data["opencode_path"] = ExecutablePath(opencode_path)
+    return {"path": safe_path(desktop.settings_path()), "settings": settings_data}
+
+
+def settings_get_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    try:
+        data = desktop.load_settings()
+    except desktop.SettingsError as exc:
+        raise _settings_error(exc) from None
+    return _settings_payload(data), []
+
+
+def settings_set_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    changes: dict[str, Any] = {}
+    if hasattr(args, "wizard_completed"):
+        changes["wizard_completed"] = args.wizard_completed
+    if hasattr(args, "wizard_step"):
+        changes["wizard_step"] = args.wizard_step
+    if hasattr(args, "default_provider"):
+        raw_provider = args.default_provider
+        changes["default_provider"] = None if raw_provider == "null" else raw_provider
+    if hasattr(args, "opencode_path"):
+        raw_path = args.opencode_path
+        changes["opencode_path"] = None if raw_path == "null" else raw_path
+    try:
+        data = desktop.update_settings(changes)
+    except desktop.SettingsError as exc:
+        raise _settings_error(exc) from None
+    return _settings_payload(data), []
+
+
+def wizard_state_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    with capture_streams() as (_out, err):
+        try:
+            data = desktop.wizard_state(paths.working_dir().resolve())
+        except desktop.SettingsError as exc:
+            raise _settings_error(exc) from None
+    secrets = secret_values()
+    return data, captured_warnings(err, secrets=secrets)
 
 
 def status_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
@@ -512,29 +579,115 @@ def _parse_opencode_version(output: str) -> str | None:
 
 
 def _probe_opencode_version(binary: str) -> tuple[str | None, str | None]:
-    """Run ``opencode --version`` safely; return (version, safe warning)."""
+    """Run ``opencode --version`` with bounded output; return (version, warning)."""
+    limit = OPENCODE_VERSION_OUTPUT_LIMIT
+    output = bytearray()
+    overflow = threading.Event()
     try:
-        completed = subprocess.run(
+        process: Any = subprocess.Popen(
             [binary, "--version"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=OPENCODE_VERSION_TIMEOUT_SECONDS,
-            check=False,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             env=_version_probe_env(),
         )
-    except subprocess.TimeoutExpired:
-        return None, "opencode --version timed out"
     except (OSError, subprocess.SubprocessError, ValueError):
         return None, "opencode --version failed"
-    if completed.returncode != 0:
-        return None, f"opencode --version exited with code {completed.returncode}"
-    version = _parse_opencode_version(completed.stdout or "")
+
+    def read_output() -> None:
+        stream = getattr(process, "stdout", None)
+        if stream is None:
+            return
+        try:
+            while len(output) <= limit:
+                remaining = limit + 1 - len(output)
+                chunk = stream.read(min(4096, remaining))
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", errors="replace")
+                output.extend(chunk)
+                if len(output) > limit:
+                    overflow.set()
+                    return
+        except (OSError, ValueError):
+            return
+
+    reader = threading.Thread(
+        target=read_output,
+        name="freeproxy-opencode-version",
+        daemon=True,
+    )
+    reader.start()
+    deadline = time.monotonic() + OPENCODE_VERSION_TIMEOUT_SECONDS
+    timed_out = False
+    returncode: int | None = None
+    try:
+        while True:
+            if overflow.is_set():
+                with suppress(OSError):
+                    process.kill()
+                break
+            returncode = process.poll()
+            if returncode is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                with suppress(OSError):
+                    process.kill()
+                break
+            time.sleep(min(0.02, remaining))
+        try:
+            returncode = process.wait(timeout=1.0)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                process.kill()
+            try:
+                returncode = process.wait(timeout=1.0)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                returncode = None
+    finally:
+        reader.join(timeout=1.0)
+        stream = getattr(process, "stdout", None)
+        if stream is not None:
+            with suppress(OSError, ValueError, AttributeError):
+                stream.close()
+    if timed_out:
+        return None, "opencode --version timed out"
+    if overflow.is_set() or len(output) > limit:
+        return None, "opencode --version output exceeded limit"
+    if returncode is None:
+        return None, "opencode --version failed"
+    if returncode != 0:
+        return None, f"opencode --version exited with code {returncode}"
+    text = bytes(output).decode("utf-8", errors="replace")
+    version = _parse_opencode_version(text)
     if version is None:
         return None, "opencode --version returned an unrecognized version"
     return version, None
+
+
+def _install_error(exc: opencode_install.OpenCodeInstallError) -> ContractError:
+    return ContractError(exc.code, exc.message, hint=exc.hint)
+
+
+def _opencode_status_data(root: Path, warnings: list[str]) -> dict[str, Any]:
+    resolution = opencode.resolve_binary()
+    if resolution.warning:
+        warnings.append(resolution.warning)
+    binary = resolution.path
+    version: str | None = None
+    if binary is not None:
+        version, version_warning = _probe_opencode_version(binary)
+        if version_warning is not None:
+            warnings.append(version_warning)
+    return opencode.status_snapshot(
+        root,
+        binary=binary,
+        version=version,
+        source=resolution.source,
+    )
 
 
 def opencode_status_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
@@ -542,16 +695,144 @@ def opencode_status_command(args: argparse.Namespace) -> tuple[dict[str, Any], l
     warnings: list[str] = []
     root = paths.working_dir().resolve()
     with capture_streams() as (_out, err):
-        binary = shutil.which("opencode")
-        version: str | None = None
-        if binary is not None:
-            version, version_warning = _probe_opencode_version(binary)
-            if version_warning is not None:
-                warnings.append(version_warning)
-        data = opencode.status_snapshot(root, binary=binary, version=version)
+        data = _opencode_status_data(root, warnings)
+    secrets = secret_values()
+    safe_warnings = [redact_message(item, secrets, limit=1000) for item in warnings]
+    safe_warnings.extend(captured_warnings(err, secrets=secrets))
+    return data, safe_warnings
+
+
+def opencode_set_path_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    raw_path = str(args.path)
+    canonical = opencode_install.canonical_binary_path(raw_path)
+    if canonical is None:
+        raise ContractError(
+            "opencode_invalid_binary",
+            "opencode path must be an absolute existing regular executable file "
+            "without symlinks or junctions.",
+            hint="Pass the full path to a working `opencode` executable (not a directory or link).",
+        )
+    version, probe_warning = _probe_opencode_version(str(canonical))
+    if version is None:
+        raise ContractError(
+            "opencode_invalid_binary",
+            f"the selected OpenCode binary failed --version ({probe_warning or 'invalid output'}).",
+            hint="Check that the path points to a working OpenCode executable.",
+        )
+    if opencode_install.canonical_binary_path(str(canonical)) != canonical:
+        raise ContractError(
+            "opencode_invalid_binary",
+            "the selected OpenCode binary changed or became a link during validation.",
+            hint="Pass the full path to a stable regular executable file.",
+        )
+    try:
+        desktop.update_settings({"opencode_path": str(canonical)})
+    except desktop.SettingsError as exc:
+        raise _settings_error(exc) from None
+    warnings: list[str] = []
+    root = paths.working_dir().resolve()
+    with capture_streams() as (_out, err):
+        data = opencode.status_snapshot(
+            root,
+            binary=str(canonical),
+            version=version,
+            source="manual",
+        )
     secrets = secret_values()
     warnings.extend(captured_warnings(err, secrets=secrets))
     return data, warnings
+
+
+def opencode_clear_path_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    try:
+        desktop.update_settings({"opencode_path": None})
+    except desktop.SettingsError as exc:
+        raise _settings_error(exc) from None
+    warnings: list[str] = []
+    root = paths.working_dir().resolve()
+    with capture_streams() as (_out, err):
+        data = _opencode_status_data(root, warnings)
+    secrets = secret_values()
+    safe_warnings = [redact_message(item, secrets, limit=1000) for item in warnings]
+    safe_warnings.extend(captured_warnings(err, secrets=secrets))
+    return data, safe_warnings
+
+
+def opencode_release_info_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    try:
+        data = opencode_install.release_info()
+    except opencode_install.OpenCodeInstallError as exc:
+        raise _install_error(exc) from None
+    return data, []
+
+
+def opencode_install_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    try:
+        data = opencode_install.install_opencode()
+    except opencode_install.OpenCodeInstallError as exc:
+        raise _install_error(exc) from None
+    return data, []
+
+
+def download_status_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    try:
+        data = opencode_install.read_download_progress()
+    except opencode_install.OpenCodeInstallError as exc:
+        raise _install_error(exc) from None
+    return data, []
+
+
+def download_cancel_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    try:
+        data = opencode_install.request_download_cancel()
+    except opencode_install.OpenCodeInstallError as exc:
+        raise _install_error(exc) from None
+    return data, []
+
+
+def browser_status_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    return browser_install.browser_status(), []
+
+
+def browser_download_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    try:
+        data, warnings = browser_install.download_browser()
+    except opencode_install.OpenCodeInstallError as exc:
+        raise _install_error(exc) from None
+    secrets = secret_values()
+    return data, [redact_message(item, secrets, limit=1000) for item in warnings]
+
+
+def _browser_deps_data(data: dict[str, Any]) -> dict[str, Any]:
+    manual = data.get("manual_command")
+    if isinstance(manual, str):
+        return {**data, "manual_command": ExecutablePath(manual)}
+    return data
+
+
+def browser_deps_check_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    try:
+        data = browser_install.deps_check()
+    except opencode_install.OpenCodeInstallError as exc:
+        raise _install_error(exc) from None
+    return _browser_deps_data(data), []
+
+
+def browser_deps_install_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    del args
+    try:
+        data = browser_install.deps_install()
+    except opencode_install.OpenCodeInstallError as exc:
+        raise _install_error(exc) from None
+    return _browser_deps_data(data), []
 
 
 def opencode_configure_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
@@ -612,9 +893,11 @@ def opencode_configure_command(args: argparse.Namespace) -> tuple[dict[str, Any]
     )
 
 
-def opencode_launch_plan_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+def _opencode_launch_plan_data(
+    args: argparse.Namespace,
+    root: Path,
+) -> tuple[dict[str, Any], list[str]]:
     warnings: list[str] = []
-    root = paths.working_dir().resolve()
     base_url_arg = getattr(args, "base_url", None)
     model_arg = getattr(args, "model", None)
     no_standalone = bool(getattr(args, "no_standalone", False))
@@ -654,6 +937,7 @@ def opencode_launch_plan_command(args: argparse.Namespace) -> tuple[dict[str, An
     python_path = (
         sys.executable if os.path.isabs(sys.executable) else os.path.abspath(sys.executable)
     )
+    portable = root == paths.app_home().resolve()
     data: dict[str, Any] = {
         "command": binary_name,
         "binary": safe_path(binary),
@@ -668,6 +952,7 @@ def opencode_launch_plan_command(args: argparse.Namespace) -> tuple[dict[str, An
         "launcher_args": launcher_args,
         "cwd": ExecutablePath(str(root)),
         "workspace": ExecutablePath(str(root)),
+        "portable": portable,
         "tty_required": True,
         "non_tty_flag": "--allow-non-tty",
     }
@@ -676,3 +961,24 @@ def opencode_launch_plan_command(args: argparse.Namespace) -> tuple[dict[str, An
     warnings.extend(captured_warnings(err, secrets=secrets))
     safe_warnings = [redact_message(item, secrets, limit=1000) for item in warnings]
     return data, safe_warnings
+
+
+def opencode_launch_plan_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    root = paths.working_dir().resolve()
+    return _opencode_launch_plan_data(args, root)
+
+
+def opencode_launch_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    root = paths.working_dir().resolve()
+    plan_data, warnings = _opencode_launch_plan_data(args, root)
+    try:
+        data = opencode_launch.launch_in_terminal(plan_data)
+    except Exception as exc:  # noqa: BLE001 - typed launch failure, no secret text
+        raise ContractError(
+            "opencode_launch_failed",
+            f"cannot open a terminal for OpenCode ({type(exc).__name__}).",
+            hint="Use the command from `opencode launch-plan` or `opencode launch` fallback.",
+        ) from None
+    if data.get("opened") is False and isinstance(data.get("fallback_command"), str):
+        data = {**data, "fallback_command": ExecutablePath(data["fallback_command"])}
+    return data, warnings

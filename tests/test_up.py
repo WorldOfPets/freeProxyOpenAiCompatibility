@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 from collections.abc import Callable
@@ -3915,7 +3916,7 @@ def test_opencode_forwards_allow_insecure_http(
     ]
 
 
-def test_launch_opencode_gates_project_config_and_forwards_flag(
+def test_launch_opencode_gates_project_config_origin_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -3932,7 +3933,7 @@ def test_launch_opencode_gates_project_config_and_forwards_flag(
         encoding="utf-8",
     )
     monkeypatch.setattr(opencode, "_gateway_problem", lambda base_url, api_key: None)
-    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/opencode")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/opencode")
     spawned: list[list[str]] = []
 
     def fake_popen(args: list[str], **kwargs: object) -> object:
@@ -3944,25 +3945,10 @@ def test_launch_opencode_gates_project_config_and_forwards_flag(
     with pytest.raises(up.UpError) as excinfo:
         up.launch_opencode(origin="http://127.0.0.1:8080", cwd=tmp_path)
 
-    assert "allow-insecure-http" in excinfo.value.message
+    assert "does not match the local gateway origin" in excinfo.value.message
     assert spawned == []
     assert capsys.readouterr().err == ""
-
-    already_warned = check_http_key_safety("http://127.0.0.1:8080", has_secret=True)
-    up.launch_opencode(
-        origin="http://127.0.0.1:8080",
-        cwd=tmp_path,
-        allow_insecure_http=True,
-        already_warned=already_warned,
-    )
-
-    assert len(spawned) == 1
-    assert spawned[0][0] == "/usr/bin/opencode"
-    captured = capsys.readouterr()
-    assert "warning:" in captured.err
-    assert "192.0.2.10" in captured.err
-    assert "127.0.0.1" not in captured.err
-    assert KEY not in captured.out + captured.err
+    assert KEY not in excinfo.value.message
 
 
 def test_opencode_skipped_in_non_interactive(

@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import ValidationError
 
-from . import paths
+from . import opencode_install, paths
 from .auth.fslinks import is_link_like
 from .cli_io import make_output_robust
 from .config import Settings, validation_errors
@@ -46,6 +46,46 @@ EXAMPLE_RELATIVE = Path("examples") / CONFIG_NAME
 KEY_ENV_NAME = "FREEPROXY_API_KEY"
 _KEY_ENV_NAME_CASEFOLD = KEY_ENV_NAME.casefold()
 _KEY_ENV_REFERENCE_CASEFOLD = f"{{env:{KEY_ENV_NAME}}}".casefold()
+_OPENCODE_CHILD_ENV_NAMES = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "TERM",
+        "COLORTERM",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "FP_HOME",
+    }
+)
 _MAX_CONFIG_BYTES = 1024 * 1024
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -136,6 +176,26 @@ def _base_url_argument(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _url_origin(value: str) -> tuple[str, str, int] | None:
+    """Return normalized ``(scheme, host, port)`` or ``None`` when malformed."""
+    try:
+        parts = urlsplit(value.strip())
+        if "@" in parts.netloc or "\\" in parts.netloc:
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return None
+    if scheme not in {"http", "https"} or not host:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
 def gateway_base(settings: Settings) -> str:
     host = settings.host.strip() or "127.0.0.1"
     if host in _WILDCARD_HOSTS:
@@ -182,12 +242,36 @@ def load_settings(cwd: Path | None = None) -> Settings:
         ) from None
 
 
+def _manual_opencode_path() -> tuple[str | None, str | None]:
+    try:
+        from .contract.desktop import SettingsError, load_settings
+    except ImportError:  # pragma: no cover - contract package is always available
+        return None, None
+    try:
+        data = load_settings()
+    except SettingsError:
+        return None, "desktop settings are unreadable; ignoring opencode_path."
+    value = data.get("opencode_path")
+    if value is None:
+        return None, None
+    if not isinstance(value, str):
+        return None, "configured opencode_path is invalid; ignoring it."
+    return value, None
+
+
+def resolve_binary() -> opencode_install.BinaryResolution:
+    """Resolve the OpenCode binary from manual settings, managed data, then PATH."""
+    manual, warning = _manual_opencode_path()
+    return opencode_install.resolve_binary(manual_path=manual, warning=warning)
+
+
 def status_snapshot(
     root: Path | None = None,
     *,
     binary: str | None = None,
     version: str | None = None,
     settings: Settings | None = None,
+    source: str | None = None,
 ) -> dict[str, Any]:
     """Read-only OpenCode workspace status without key values.
 
@@ -228,6 +312,8 @@ def status_snapshot(
         "client_key_configured": key_configured,
         "anonymous": anonymous,
         "settings_error": settings_error,
+        "found": binary is not None,
+        "source": source if binary is not None else None,
         "binary": safe_path(binary) if binary is not None else None,
         "version": version,
     }
@@ -474,6 +560,63 @@ def _config_base_urls(data: object) -> list[str]:
     return urls
 
 
+def _replace_gateway_base_urls(value: object, gateway_url: str) -> None:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str) and key.lower() == "baseurl" and isinstance(child, str):
+                    item[key] = gateway_url
+                else:
+                    stack.append(child)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _rewrite_example_data(data: object, gateway_url: str) -> object:
+    """Point providers using the client key at the resolved local gateway URL."""
+    if not isinstance(data, dict):
+        return data
+    providers = data.get("providers")
+    if not isinstance(providers, dict):
+        return data
+    for provider_id, block in providers.items():
+        if isinstance(block, dict) and _provider_uses_client_key(provider_id, block):
+            _replace_gateway_base_urls(block, gateway_url)
+    return data
+
+
+def _rewrite_example_payload(payload: bytes, gateway_url: str) -> bytes:
+    """Rewrite the trusted example template's gateway baseURL for this build."""
+    has_bom = payload.startswith(b"\xef\xbb\xbf")
+    try:
+        text = payload.decode("utf-8-sig")
+        data = _parse_jsonc(text)
+    except (UnicodeError, ValueError, RecursionError):
+        return payload
+    old_urls = _config_base_urls(data)
+    if not old_urls:
+        return payload
+    rewritten = text
+    changed = False
+    for old_url in old_urls:
+        if old_url == gateway_url:
+            continue
+        old_literal = json.dumps(old_url)
+        if old_literal in rewritten:
+            rewritten = rewritten.replace(old_literal, json.dumps(gateway_url))
+            changed = True
+    if not changed or rewritten == text:
+        return payload
+    encoded = rewritten.encode("utf-8")
+    return (b"\xef\xbb\xbf" + encoded) if has_bom else encoded
+
+
+def _same_config_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+
 def _read_config_jsonc(path: Path) -> object:
     flags = os.O_RDONLY | _O_BINARY | _O_NONBLOCK
     try:
@@ -597,10 +740,20 @@ def _opencode_config_paths(root: Path, *, force_config: bool, dry_run: bool) -> 
     return unique
 
 
-def _opencode_config_base_urls(root: Path, *, force_config: bool, dry_run: bool) -> list[str]:
+def _opencode_config_base_urls(
+    root: Path,
+    *,
+    force_config: bool,
+    dry_run: bool,
+    gateway_base_url: str | None = None,
+) -> list[str]:
     urls: list[str] = []
+    example = _example_path() if gateway_base_url is not None else None
     for path in _opencode_config_paths(root, force_config=force_config, dry_run=dry_run):
-        urls.extend(_config_base_urls(_read_config_jsonc(path)))
+        data = _read_config_jsonc(path)
+        if example is not None and _same_config_path(path, example):
+            data = _rewrite_example_data(data, gateway_base_url or "")
+        urls.extend(_config_base_urls(data))
     return urls
 
 
@@ -704,7 +857,20 @@ def _refuse_unsafe_target(target: Path) -> None:
         )
 
 
-def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
+def _config_gateway_url(cwd: Path | None = None) -> str | None:
+    try:
+        settings = load_settings(cwd) if cwd is not None else _load_settings()
+        return normalise_base_url(gateway_base(settings))
+    except (OpenCodeError, ValueError):
+        return None
+
+
+def ensure_config(
+    *,
+    force: bool,
+    cwd: Path | None = None,
+    gateway_base_url: str | None = None,
+) -> list[str]:
     """Create the project config from the example; never overwrite silently."""
     root = _workspace(cwd)
     target = root / CONFIG_NAME
@@ -724,6 +890,9 @@ def ensure_config(*, force: bool, cwd: Path | None = None) -> list[str]:
     backup: Path | None = None
     try:
         payload = example.read_bytes()
+        resolved_gateway = gateway_base_url or _config_gateway_url(cwd)
+        if resolved_gateway:
+            payload = _rewrite_example_payload(payload, resolved_gateway)
         if target.exists():
             backup = _write_backup(target)
             notes.append(f"Backed up {target} -> {backup}")
@@ -757,12 +926,20 @@ def ensure_plugin(*, cwd: Path | None = None) -> list[str]:
 
 
 def build_command(
-    binary: str,
+    binary: str | None = None,
     *,
     model: str | None,
     standalone: bool,
     passthrough: Sequence[str] = (),
 ) -> list[str]:
+    if binary is None:
+        resolution = resolve_binary()
+        binary = resolution.path
+        if binary is None:
+            raise OpenCodeError(
+                "the `opencode` binary was not found (manual path, managed install or PATH).",
+                INSTALL_HINT,
+            )
     command = [binary]
     if standalone:
         command.append("--standalone")
@@ -816,23 +993,67 @@ def prepare(
     root = _workspace(cwd)
     settings = load_settings(cwd) if cwd is not None else _load_settings()
     try:
-        resolved = base_url or normalise_base_url(gateway_base(settings))
+        if base_url:
+            try:
+                resolved = normalise_base_url(base_url)
+            except ValueError:
+                resolved = base_url
+        else:
+            resolved = normalise_base_url(gateway_base(settings))
     except ValueError as exc:
         # urlsplit raises ValueError for a malformed bracketed host. Settings
         # rejects most of these first; this keeps direct prepare() callers and
         # any future bind-host form from printing a traceback.
         raise OpenCodeError(f"invalid gateway URL: {exc}") from None
     api_key, is_client_key = _client_key(settings)
-    config_urls = _opencode_config_base_urls(root, force_config=force_config, dry_run=dry_run)
-    safety_urls: list[str] = []
-    for url in (resolved, *config_urls):
-        if url not in safety_urls:
-            safety_urls.append(url)
+    try:
+        config_urls = _opencode_config_base_urls(
+            root,
+            force_config=force_config,
+            dry_run=dry_run,
+            gateway_base_url=resolved,
+        )
+    except TypeError:
+        config_urls = _opencode_config_base_urls(
+            root,
+            force_config=force_config,
+            dry_run=dry_run,
+        )
+    resolved_origin = _url_origin(resolved)
+    if resolved_origin is None:
+        raise OpenCodeError("invalid gateway URL: malformed base URL") from None
     # Gate before the gateway probe, binary lookup and config write: never send
-    # the client key over plaintext HTTP to a non-loopback host without opt-in.
-    # OpenCode sends FREEPROXY_API_KEY to baseURLs in local, global and system configs too.
+    # the client key over plaintext HTTP to a non-loopback host without opt-in,
+    # and never export it to a provider config whose origin differs from the
+    # resolved local gateway origin. OpenCode sends FREEPROXY_API_KEY to
+    # baseURLs in local, global and system configs too.
     warnings: list[str] = []
-    for url in safety_urls:
+    for url in (resolved, *config_urls):
+        if url != resolved:
+            origin = _url_origin(url)
+            if origin is None:
+                try:
+                    check_http_key_safety(
+                        url,
+                        has_secret=is_client_key,
+                        allow_insecure_http=allow_insecure_http,
+                    )
+                except InsecureHTTPError as exc:
+                    raise OpenCodeError(str(exc), code="insecure_http") from None
+                raise OpenCodeError(
+                    "refusing to export FREEPROXY_API_KEY: an OpenCode provider "
+                    "config baseURL is malformed.",
+                    "Point every provider that uses FREEPROXY_API_KEY at the local gateway URL.",
+                    code="opencode_config_origin",
+                ) from None
+            if origin != resolved_origin:
+                raise OpenCodeError(
+                    "refusing to export FREEPROXY_API_KEY: an OpenCode provider "
+                    "config baseURL does not match the local gateway origin.",
+                    "Point every provider that uses FREEPROXY_API_KEY at the local "
+                    "gateway URL, or remove the key reference.",
+                    code="opencode_config_origin",
+                ) from None
         try:
             item = check_http_key_safety(
                 url,
@@ -862,17 +1083,31 @@ def prepare(
     if problem is not None:
         raise OpenCodeError(*problem)
 
-    binary = shutil.which("opencode")
+    resolution = resolve_binary()
+    if resolution.warning and on_warning is not None:
+        on_warning(resolution.warning)
+    binary = resolution.path
     if binary is None:
-        raise OpenCodeError("the `opencode` binary was not found on PATH.", INSTALL_HINT)
+        raise OpenCodeError(
+            "the `opencode` binary was not found (manual path, managed install or PATH).",
+            INSTALL_HINT,
+        )
 
     if dry_run:
         notes: list[str] = []
     else:
-        notes = ensure_config(force=force_config, cwd=root)
+        notes = ensure_config(
+            force=force_config,
+            cwd=root,
+            gateway_base_url=resolved,
+        )
         notes.extend(ensure_plugin(cwd=root))
     command = build_command(binary, model=model, standalone=standalone, passthrough=passthrough)
-    env = os.environ.copy()
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name.upper() in _OPENCODE_CHILD_ENV_NAMES
+    }
     env[KEY_ENV_NAME] = api_key
     return LaunchPlan(
         command=command,

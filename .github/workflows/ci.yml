@@ -93,6 +93,36 @@ jobs:
       - name: Tests
         run: uv run pytest -q
 
+  desktop-runtime:
+    name: Desktop runtime (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+          - os: windows-latest
+            platform: windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build desktop runtime
+        run: uv run python packaging/desktop/build_runtime.py --force
+
+      - name: Smoke-test desktop runtime
+        run: uv run python packaging/desktop/smoke_runtime.py packaging/desktop/dist/${{ matrix.platform }}/runtime.zip --relocate
+
   typecheck:
     name: Type check
     runs-on: ubuntu-latest

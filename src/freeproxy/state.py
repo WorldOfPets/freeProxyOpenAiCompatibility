@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Any
 
 from . import paths
 from .auth.fslinks import chmod_no_follow, is_link_like
@@ -87,6 +89,139 @@ def first_link_like_ancestor(
             break
         current = parent
     return None
+
+
+class FileLockError(RuntimeError):
+    """An OS advisory lock file could not be opened or used."""
+
+
+class FileLockBusy(FileLockError):
+    """Another holder owns the OS advisory lock."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"lock is busy: {path}")
+        self.path = path
+
+
+class FileLock:
+    """An acquired cross-platform OS advisory lock held on an open handle."""
+
+    def __init__(self, path: Path, handle: Any) -> None:
+        self.path = path
+        self._handle = handle
+
+    def release(self) -> None:
+        handle = self._handle
+        if handle is None:
+            return
+        self._handle = None
+        with suppress(OSError):
+            if os.name == "posix":
+                import fcntl
+
+                flock = getattr(fcntl, "flock")  # noqa: B009
+                lock_un = getattr(fcntl, "LOCK_UN")  # noqa: B009
+                flock(handle.fileno(), lock_un)
+            else:  # pragma: no cover - exercised on Windows
+                import msvcrt
+
+                locking = getattr(msvcrt, "locking")  # noqa: B009
+                unlock = getattr(msvcrt, "LK_UNLCK")  # noqa: B009
+                handle.seek(0)
+                locking(handle.fileno(), unlock, 1)
+        with suppress(OSError):
+            handle.close()
+
+    def __enter__(self) -> FileLock:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+def acquire_file_lock(
+    path: Path,
+    *,
+    timeout_seconds: float = 0.0,
+    poll_seconds: float = GATEWAY_LOCK_POLL_SECONDS,
+) -> FileLock:
+    """Acquire an OS advisory lock on *path* without unlinking the lock file.
+
+    The lock is tied to an open file handle, so a concurrent process observes
+    ``FileLockBusy`` instead of stealing an empty or stale lock file. Link-like
+    paths and non-regular files are rejected.
+    """
+    linked = first_link_like_ancestor(path, is_link_like)
+    if linked is not None:
+        raise FileLockError(f"refusing to lock {path}: link or junction at {linked}")
+    if is_link_like(path):
+        raise FileLockError(f"refusing to lock {path}: link or junction")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise FileLockError(
+            f"cannot open lock file {path} ({exc.strerror or type(exc).__name__})"
+        ) from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise FileLockError(f"lock path is not a regular file: {path}")
+        if os.name == "posix" and info.st_nlink != 1:
+            raise FileLockError(f"lock file has multiple links: {path}")
+        handle = os.fdopen(descriptor, "a+b")
+    except BaseException:
+        with suppress(OSError):
+            os.close(descriptor)
+        raise
+    with suppress(OSError):
+        chmod_no_follow(path, 0o600)
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    acquired = False
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            flock = getattr(fcntl, "flock")  # noqa: B009
+            lock_ex = getattr(fcntl, "LOCK_EX")  # noqa: B009
+            lock_nb = getattr(fcntl, "LOCK_NB")  # noqa: B009
+            while True:
+                try:
+                    flock(handle.fileno(), lock_ex | lock_nb)
+                    acquired = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                        raise FileLockError(
+                            f"cannot lock {path} ({exc.strerror or type(exc).__name__})"
+                        ) from None
+                    if time.monotonic() >= deadline:
+                        raise FileLockBusy(path) from None
+                    time.sleep(poll_seconds)
+        else:  # pragma: no cover - exercised on Windows
+            import msvcrt
+
+            locking = getattr(msvcrt, "locking")  # noqa: B009
+            non_blocking = getattr(msvcrt, "LK_NBLCK")  # noqa: B009
+            while True:
+                try:
+                    handle.seek(0)
+                    locking(handle.fileno(), non_blocking, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise FileLockBusy(path) from None
+                    time.sleep(poll_seconds)
+    except BaseException:
+        with suppress(OSError):
+            handle.close()
+        raise
+    if not acquired:
+        with suppress(OSError):
+            handle.close()
+        raise FileLockBusy(path)
+    return FileLock(path, handle)
 
 
 @contextmanager
