@@ -29,6 +29,7 @@ STATE_ENV = "FP_STATE_DIR"
 
 AUTH_STORE_RELATIVE = Path("secrets") / "tokens.json"
 AUTH_BROWSER_RELATIVE = Path("secrets") / "browser"
+RUNTIME_MANIFEST = "runtime_manifest.json"
 
 
 def _source(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -113,3 +114,37 @@ def auth_browser_dir(env: Mapping[str, str] | None = None) -> Path:
     if is_portable(env):
         return app_home(env) / AUTH_BROWSER_RELATIVE
     return AUTH_BROWSER_RELATIVE
+
+
+def runtime_root() -> Path | None:
+    """Return the extracted bundled runtime root, or ``None`` for a checkout.
+
+    The desktop runtime archive keeps the interpreter under ``python/`` next to
+    ``runtime_manifest.json`` and read-only assets (``config/providers.json``,
+    ``.env.example``, ``examples/``).  ``sys.prefix`` is ``<runtime>/python``,
+    so only a prefix whose parent holds the manifest is treated as a runtime;
+    source checkouts, editable installs and portable archives keep their
+    historical lookup order.
+    """
+    try:
+        candidate = Path(sys.prefix).resolve().parent
+        manifest = candidate / RUNTIME_MANIFEST
+        if manifest.is_file() and not manifest.is_symlink():
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
+def runtime_asset(*parts: str) -> Path | None:
+    """Locate a read-only template or example shipped inside the runtime."""
+    root = runtime_root()
+    if root is None:
+        return None
+    candidate = root.joinpath(*parts)
+    try:
+        if candidate.is_file():
+            return candidate
+    except OSError:
+        return None
+    return None

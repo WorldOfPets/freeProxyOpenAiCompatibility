@@ -31,7 +31,9 @@ uv run freeproxy-opencode --model freeproxy/giga-ultra
 ошибка; loopback - warning до probe; битый/>1 MiB/вложенный JSONC - отказ; placeholder не ключ. `--dry-run` - план без записи. Без `--force` конфиг не меняется; с `--force` - бэкап `.bak-YYYYMMDD-HHMMSS` (`-1`, ...), symlink/не-файл - ошибка, read-only режим сохраняется; сбой
 удаляет temp/бэкап. Коды: `0` - запуск/`--dry-run`, `1` - ошибка/не-TTY, `2` - аргументы; TUI требует TTY.
 
-Полная генерация — `freeproxy-setup --agent opencode`. Демо-лаунчеры `Запустить_демо.cmd`/`./start-demo.sh` —
+Полная генерация — `freeproxy-setup --agent opencode`. В desktop-приложении поиск, скачивание с подтверждением,
+настройка, запуск в терминале и ручной путь доступны из карточки OpenCode ([desktop.md](desktop.md)).
+Демо-лаунчеры `Запустить_демо.cmd`/`./start-demo.sh` —
 [демо](#демо-без-входа-и-ключа-десктопный-opencode): loopback, анонимно, 5/сутки, `FP_DEMO_ONLY=1`, без `FP_API_KEYS`/CORS. Это V2
 (`opencode.jsonc`, `providers`, `models`); V1 — [миграция](https://opencode.ai/docs/migrate-v1).
 

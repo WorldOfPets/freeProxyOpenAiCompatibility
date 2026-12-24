@@ -160,3 +160,62 @@ jobs:
             exit "$status"
           fi
           uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt < /tmp/mypy-win32.out
+
+  desktop-appimage:
+    name: Desktop AppImage (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+          node --version
+
+      - name: Install Linux webview and bundling dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build desktop runtime
+        run: uv run python packaging/desktop/build_runtime.py --force
+
+      - name: Stage desktop runtime resource
+        run: |
+          mkdir -p src-tauri/runtime
+          cp packaging/desktop/dist/linux-x64/runtime.zip src-tauri/runtime/runtime.zip
+          ls -l src-tauri/runtime/runtime.zip
+
+      - name: Run desktop Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build AppImage
+        working-directory: src-tauri
+        run: npx --yes @tauri-apps/cli@2.13.1 build
+
+      - name: Verify AppImage artifact
+        run: |
+          appimage=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -type f | head -n 1)
+          if [ -z "$appimage" ]; then
+            echo "AppImage was not produced" >&2
+            find src-tauri/target/release/bundle -maxdepth 3 -type f || true
+            exit 1
+          fi
+          ls -lh "$appimage"
+          sha256sum "$appimage"

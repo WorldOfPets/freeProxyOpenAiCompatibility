@@ -246,6 +246,13 @@ def _template_text(cwd: Path) -> str:
             return example.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             pass
+
+    runtime_example = paths.runtime_asset(".env.example")
+    if runtime_example is not None:
+        try:
+            return runtime_example.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            pass
     return FALLBACK_ENV
 
 

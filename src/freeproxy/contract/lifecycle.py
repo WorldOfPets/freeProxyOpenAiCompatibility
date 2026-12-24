@@ -232,6 +232,9 @@ def _providers_template(cwd: Path, target: Path) -> Path | None:
     root = up.repo_root(cwd)
     if root is not None:
         candidates.append(root / "config" / "providers.json")
+    runtime_template = paths.runtime_asset("config", "providers.json")
+    if runtime_template is not None:
+        candidates.append(runtime_template)
     candidates.append(Path(__file__).resolve().parents[3] / "config" / "providers.json")
     for candidate in candidates:
         try:

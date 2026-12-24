@@ -103,6 +103,7 @@ Windows — [docs/getting-started.md](docs/getting-started.md); ручная у�
 ## Установка
 
 Python 3.12+, [uv](https://docs.astral.sh/uv/), Chrome/Chromium для входа в веб-чаты и Qwen. Portable/Docker — [docs/portable.md](docs/portable.md), [docker-compose.yml](docker-compose.yml); справка — [docs/installation.md](docs/installation.md).
+Desktop-приложение (Tauri v2, AppImage Linux; Windows NSIS — этап 3c) — [docs/desktop.md](docs/desktop.md).
 
 ## Возможности
 

@@ -94,3 +94,8 @@ uv run python packaging/desktop/smoke_runtime.py --relocate
 Пины PBS: `packaging/desktop/runtime_pins.json` (Windows/Linux x64, CPython 3.12.16, `install_only_stripped`); URL только `https://github.com/astral-sh/python-build-standalone/releases/download/...` (редиректы только GitHub hosts). Архив:
 `packaging/desktop/dist/<platform>/runtime.zip`; entrypoint: `python/python.exe` (Windows) / `python/bin/python3` (Linux); `runtime_manifest.json` без секретов; кэш gitignored; лимиты распаковки ≤10000 членов/1 GiB. Smoke распаковывает временно с allowlist env (без
 секретов/прокси), задаёт `FP_HOME`, проверяет `freeproxy.contract.cli status --no-network` и импорт.
+
+В desktop-приложении ([desktop.md](desktop.md)) `runtime.zip` распаковывается супервизором в `FP_HOME/runtime/<version>/`.
+Python находит корень по обычному `runtime_manifest.json` рядом с `sys.prefix` (`paths.runtime_root`/`runtime_asset`)
+и читает оттуда `.env.example`, `config/providers.json`, `examples/opencode*.jsonc`; в checkout и portable порядок
+поиска прежний.

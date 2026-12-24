@@ -63,6 +63,24 @@ function initSessionChangedListener() {
   });
 }
 
+function isDesktopRuntime() {
+  return document.documentElement.dataset.runtime === "desktop";
+}
+
+function loadDesktopModule(path, callback) {
+  import(path)
+    .then((module) => {
+      try {
+        callback(module);
+      } catch (error) {
+        console.error(error);
+      }
+    })
+    .catch((error) => {
+      console.error(error);
+    });
+}
+
 function main() {
   initCopyDelegation();
   initLoginForm();
@@ -72,21 +90,39 @@ function main() {
     syncChatSessionMarker();
   }
   initShell();
+  const desktop = isDesktopRuntime();
+  if (desktop && qs("[data-shell]")) {
+    loadDesktopModule("./desktop-gateway.js", (module) => module.initDesktopGateway());
+  }
   const page = document.body.dataset.page || "";
   if (page === "dashboard") {
     initDashboard();
   } else if (page === "providers") {
     initProviders();
+    if (desktop) {
+      loadDesktopModule("./desktop-providers.js", (module) => module.initDesktopProviders());
+    }
   } else if (page === "models") {
     initModels();
   } else if (page === "playground") {
     initChat();
   } else if (page === "opencode") {
-    initOpencode();
+    if (desktop) {
+      loadDesktopModule("./desktop-opencode.js", (module) => module.initDesktopOpencode());
+    } else {
+      initOpencode();
+    }
   } else if (page === "logs") {
     initLogs();
   } else if (page === "settings") {
-    initSettings();
+    if (desktop) {
+      loadDesktopModule("./desktop-settings.js", (module) => {
+        module.initDesktopSettings();
+        initSettings();
+      });
+    } else {
+      initSettings();
+    }
   }
 }
 

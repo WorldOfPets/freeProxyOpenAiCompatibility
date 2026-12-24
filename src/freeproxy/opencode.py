@@ -387,7 +387,10 @@ def _gateway_problem(base_url: str, api_key: str) -> tuple[str, str] | None:
 
 
 def _example_path() -> Path | None:
-    """Find ``examples/opencode.jsonc`` in the checkout or above the workspace."""
+    """Find ``examples/opencode.jsonc`` in the runtime, checkout or workspace."""
+    runtime_example = paths.runtime_asset("examples", CONFIG_NAME)
+    if runtime_example is not None:
+        return runtime_example
     package = Path(__file__).resolve()
     cwd = paths.working_dir().resolve()
     seen: set[Path] = set()

@@ -31,8 +31,8 @@ MAX_SESSIONS = 256
 
 CSP_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; "
-    "frame-ancestors 'none'"
+    "font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; "
+    "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 )
 UI_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("content-security-policy", CSP_POLICY),
