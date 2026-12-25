@@ -16,6 +16,19 @@ import {
   setBusy,
 } from "./ui.js";
 
+let diagnosticsExtension = null;
+let activeDiagnosticsRefresh = null;
+
+export function setDiagnosticsExtension(extension) {
+  diagnosticsExtension = extension || null;
+}
+
+export function refreshDiagnostics() {
+  if (typeof activeDiagnosticsRefresh === "function") {
+    activeDiagnosticsRefresh();
+  }
+}
+
 function factRow(label, valueNode) {
   return el("div", { className: "facts__row" }, [
     el("dt", { text: label }),
@@ -202,14 +215,22 @@ export function initSettings() {
     if (!overview) {
       return "";
     }
-    return [
+    const lines = [
       `Сервис: ${overview.service || "Нет данных"}`,
       `Версия: ${overview.version || "Нет данных"}`,
       `Среда: ${overview.environment || "Нет данных"}`,
       `Работает: ${formatDuration(overview.uptime_seconds)}`,
       `Режим доступа: ${accessModeLabel()}`,
       `Браузер: ${browserLabel()}`,
-    ].join("\n");
+    ];
+    if (diagnosticsExtension && typeof diagnosticsExtension.copyLines === "function") {
+      for (const line of diagnosticsExtension.copyLines()) {
+        if (line) {
+          lines.push(String(line));
+        }
+      }
+    }
+    return lines.join("\n");
   };
 
   const renderDiagnostics = () => {
@@ -237,6 +258,13 @@ export function initSettings() {
           : el("span", { text: browserText }),
       ),
     ]);
+    if (diagnosticsExtension && typeof diagnosticsExtension.rows === "function") {
+      for (const row of diagnosticsExtension.rows()) {
+        if (row && row.label) {
+          facts.append(factRow(row.label, row.valueNode || el("span", { text: row.value || "Нет данных" })));
+        }
+      }
+    }
     diagnosticsBody.append(facts);
     if (diagnosticsCopy) {
       diagnosticsCopy.disabled = false;
@@ -832,6 +860,12 @@ export function initSettings() {
   subscribeGateway(() => {
     syncPauseFromGateway({ hideError: true });
   });
+
+  activeDiagnosticsRefresh = () => {
+    if (overview && !overviewLoading && !overviewFailed) {
+      renderDiagnostics();
+    }
+  };
 
   loadAll();
 }

@@ -2783,3 +2783,438 @@ body[data-page="playground"] .main {
     border-top-color: currentColor;
   }
 }
+
+/* Desktop delta: only rendered under html[data-runtime="desktop"] (plus
+   shared progress/disabled primitives that web pages do not use). */
+
+.status-pill[data-state="idle"] {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.status-pill[data-state="idle"] .status-pill__dot {
+  background: var(--muted);
+}
+
+.button[aria-disabled="true"],
+.button[aria-disabled="true"]:hover {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.progress {
+  display: block;
+  inline-size: 100%;
+  block-size: 8px;
+  margin: 0;
+  flex: none;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.progress::-webkit-progress-bar {
+  background: var(--surface-2);
+}
+
+.progress::-webkit-progress-value {
+  background: var(--accent);
+}
+
+.progress::-moz-progress-bar {
+  background: var(--accent);
+}
+
+.desktop-progress-slot {
+  block-size: 44px;
+  min-block-size: 44px;
+  margin-top: 8px;
+  min-inline-size: 0;
+}
+
+.desktop-progress {
+  block-size: 44px;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+}
+
+.desktop-progress__row {
+  block-size: 36px;
+  min-inline-size: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.desktop-progress__spinner {
+  display: inline-block;
+  inline-size: 16px;
+  block-size: 16px;
+  flex: none;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  color: var(--muted);
+  animation: ui-spin 0.9s linear infinite;
+}
+
+.desktop-progress__spinner[hidden] {
+  display: none;
+}
+
+.desktop-progress__label {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.desktop-progress__cancel {
+  flex: none;
+  margin-left: auto;
+  block-size: 36px;
+}
+
+html[data-runtime="desktop"] .gateway-block {
+  block-size: 204px;
+  padding: 8px 11px 8px 12px;
+  gap: 0;
+}
+
+html[data-runtime="desktop"] .gateway-block__status {
+  block-size: 28px;
+  display: flex;
+  align-items: center;
+}
+
+html[data-runtime="desktop"] .gateway-block .status-pill {
+  inline-size: 100%;
+  min-inline-size: 0;
+  width: 100%;
+  block-size: 24px;
+}
+
+html[data-runtime="desktop"] .gateway-block__detail {
+  block-size: 32px;
+  margin: 0 0 8px;
+  max-width: none;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+html[data-runtime="desktop"] .gateway-block__actions {
+  block-size: 116px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+html[data-runtime="desktop"] .gateway-block__action {
+  inline-size: 100%;
+  min-inline-size: 0;
+  block-size: 36px;
+  flex: none;
+}
+
+html[data-runtime="desktop"] .opencode-primary-box {
+  inline-size: 200px;
+  min-inline-size: 200px;
+  flex: none;
+}
+
+html[data-runtime="desktop"] .opencode-primary-box .button,
+html[data-runtime="desktop"] .opencode-primary-box .skeleton--button {
+  inline-size: 200px;
+  min-inline-size: 200px;
+  width: 200px;
+}
+
+html[data-runtime="desktop"] .opencode-primary-box .button {
+  padding: 0 10px;
+  gap: 6px;
+}
+
+html[data-runtime="desktop"] .opencode-primary-box .skeleton--button {
+  margin: 0;
+}
+
+html[data-runtime="desktop"] .opencode-desktop-status {
+  min-block-size: 240px;
+}
+
+html[data-runtime="desktop"] .opencode-desktop-status .opencode-actions {
+  min-block-size: 36px;
+}
+
+html[data-runtime="desktop"] .opencode-desktop-status-line {
+  min-block-size: 18px;
+  margin-top: 8px;
+  color: var(--muted);
+}
+
+html[data-runtime="desktop"] .opencode-desktop-status .desktop-progress-slot {
+  margin-top: 8px;
+}
+
+html[data-runtime="desktop"] .desktop-opencode-fallback {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+html[data-runtime="desktop"] .desktop-opencode-fallback h3 {
+  margin: 0;
+}
+
+html[data-runtime="desktop"] .desktop-opencode-fallback p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 18px;
+  max-width: 68ch;
+}
+
+html[data-runtime="desktop"] .desktop-opencode-fallback .desktop-fallback-label {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+html[data-runtime="desktop"] .desktop-fallback-command {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+html[data-runtime="desktop"] .desktop-fallback-command code {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+html[data-runtime="desktop"] .desktop-error-actions {
+  margin-top: 8px;
+}
+
+html[data-runtime="desktop"] .inline-error .desktop-error-actions .button {
+  margin-top: 0;
+}
+
+html[data-runtime="desktop"] .desktop-manual-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+html[data-runtime="desktop"] .desktop-manual-field {
+  flex: 1 1 320px;
+  min-inline-size: 0;
+}
+
+html[data-runtime="desktop"] .desktop-manual-field .input[readonly] {
+  background: var(--surface-2);
+}
+
+html[data-runtime="desktop"] .desktop-manual-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+html[data-runtime="desktop"] .desktop-opencode-dialog {
+  inline-size: min(480px, calc(100vw - 32px));
+  max-inline-size: calc(100vw - 32px);
+}
+
+html[data-runtime="desktop"] .desktop-dialog-facts {
+  margin-top: 12px;
+}
+
+html[data-runtime="desktop"] .desktop-dialog-note {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+html[data-runtime="desktop"] .desktop-browser-panel .desktop-browser-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  min-block-size: 24px;
+}
+
+html[data-runtime="desktop"] .desktop-browser-channel {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+html[data-runtime="desktop"] .desktop-browser-skeleton {
+  inline-size: 132px;
+  block-size: 24px;
+}
+
+html[data-runtime="desktop"] .desktop-browser-panel .desktop-progress-slot {
+  margin-top: 12px;
+}
+
+html[data-runtime="desktop"] .desktop-browser-panel .actions-row {
+  margin-top: 12px;
+}
+
+html[data-runtime="desktop"] .desktop-browser-libs {
+  margin-top: 12px;
+}
+
+html[data-runtime="desktop"] .desktop-libs-details {
+  margin-top: 8px;
+}
+
+html[data-runtime="desktop"] .desktop-libs-details > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 44px;
+  color: var(--accent);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+html[data-runtime="desktop"] .desktop-libs-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+html[data-runtime="desktop"] .desktop-libs-details > summary::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-left: 5px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  flex: none;
+}
+
+html[data-runtime="desktop"] .desktop-libs-details[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+html[data-runtime="desktop"] .desktop-libs-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+html[data-runtime="desktop"] .desktop-libs-actions {
+  margin-top: 8px;
+}
+
+html[data-runtime="desktop"] .desktop-appdata-panel > p {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 18px;
+  max-width: 68ch;
+}
+
+html[data-runtime="desktop"] .desktop-appdata-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  min-inline-size: 0;
+}
+
+html[data-runtime="desktop"] .desktop-appdata-path {
+  flex: 1 1 240px;
+  min-inline-size: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+html[data-runtime="desktop"] .desktop-appdata-row .copy-control {
+  min-block-size: 36px;
+}
+
+html[data-runtime="desktop"] .desktop-auth-panel {
+  margin: 8px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+html[data-runtime="desktop"] .desktop-auth-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+
+html[data-runtime="desktop"] .desktop-auth-status {
+  margin: 0;
+  flex: 1 1 260px;
+  min-inline-size: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 18px;
+  max-width: 68ch;
+}
+
+html[data-runtime="desktop"] .desktop-auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .desktop-progress__spinner {
+    animation: none;
+    border-top-color: currentColor;
+  }
+}

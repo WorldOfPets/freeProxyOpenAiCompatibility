@@ -160,3 +160,95 @@ jobs:
             exit "$status"
           fi
           uv run mypy-baseline filter --baseline-path mypy-baseline-win32.txt < /tmp/mypy-win32.out
+
+  desktop-appimage:
+    name: Desktop AppImage (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install Rust 1.100.1
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+          node --version
+
+      - name: Install Linux webview and bundling dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build desktop runtime
+        run: uv run python packaging/desktop/build_runtime.py --force
+
+      - name: Stage desktop runtime resource
+        run: |
+          mkdir -p src-tauri/runtime
+          cp packaging/desktop/dist/linux-x64/runtime.zip src-tauri/runtime/runtime.zip
+          ls -l src-tauri/runtime/runtime.zip
+
+      - name: Install Tauri CLI dependencies
+        working-directory: src-tauri
+        run: npm ci
+
+      - name: Run desktop Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build AppImage
+        working-directory: src-tauri
+        run: npm run tauri build
+
+      - name: Verify AppImage artifact
+        run: |
+          appimage=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -type f | head -n 1)
+          if [ -z "$appimage" ]; then
+            echo "AppImage was not produced" >&2
+            find src-tauri/target/release/bundle -maxdepth 3 -type f || true
+            exit 1
+          fi
+          ls -lh "$appimage"
+          sha256sum "$appimage"
+          appimage="$(realpath "$appimage")"
+          extract_dir="$(mktemp -d)"
+          trap 'rm -rf "$extract_dir"' EXIT
+          (cd "$extract_dir" && "$appimage" --appimage-extract >/dev/null)
+          runtime_zips=()
+          while IFS= read -r -d '' zip; do
+            runtime_zips+=("$zip")
+          done < <(find "$extract_dir/squashfs-root" -type f -name runtime.zip -print0)
+          if [ "${#runtime_zips[@]}" -ne 1 ]; then
+            echo "expected exactly one runtime.zip in AppImage, found ${#runtime_zips[@]}" >&2
+            find "$extract_dir/squashfs-root" -name runtime.zip -type f >&2 || true
+            exit 1
+          fi
+          runtime_zip="${runtime_zips[0]}"
+          expected="$(sha256sum src-tauri/runtime/runtime.zip | awk '{print $1}')"
+          actual="$(sha256sum "$runtime_zip" | awk '{print $1}')"
+          if [ "$expected" != "$actual" ]; then
+            echo "runtime.zip checksum mismatch: staged $expected, AppImage $actual" >&2
+            exit 1
+          fi
+          echo "runtime.zip checksum matches staged archive: $actual"
+          uv run python packaging/desktop/smoke_runtime.py "$runtime_zip" --relocate
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freeproxy-desktop-appimage
+          path: src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
