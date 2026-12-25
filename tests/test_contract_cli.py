@@ -1154,6 +1154,41 @@ def test_init_keeps_generated_admin_key_for_non_loopback_process_host(
     assert payload["command"] == "init"
 
 
+def test_init_keeps_generated_admin_key_for_false_process_local_ui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_LOCAL_UI", "0")
+
+    code, payload, out, _ = _run_ctl(capsys, "init")
+
+    assert code == 0
+    values = dotenv_values(tmp_path / ".env")
+    admin_key = values.get("FP_ADMIN_API_KEY")
+    assert admin_key
+    assert admin_key not in out
+    assert values.get("FP_LOCAL_UI") != "1"
+    assert payload["command"] == "init"
+
+
+def test_init_keeps_generated_admin_key_for_process_admin_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_ADMIN_API_KEY", "  process-admin-key-0123456789abcdef  ")
+
+    code, payload, out, _ = _run_ctl(capsys, "init")
+
+    assert code == 0
+    values = dotenv_values(tmp_path / ".env")
+    admin_key = values.get("FP_ADMIN_API_KEY")
+    assert admin_key
+    assert admin_key != "process-admin-key-0123456789abcdef"
+    assert admin_key not in out
+    assert values.get("FP_LOCAL_UI") != "1"
+    assert payload["command"] == "init"
+
+
 def test_init_clear_admin_failure_rolls_back_new_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:

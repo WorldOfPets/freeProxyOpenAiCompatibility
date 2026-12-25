@@ -1,4 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
@@ -252,6 +253,7 @@ fn extract_zip_safe(archive_path: &Path, destination: &Path) -> Result<(), Strin
     fs::create_dir_all(destination)
         .map_err(|_| "cannot create the runtime staging directory".to_string())?;
     let mut total: u64 = 0;
+    let mut seen_paths: HashSet<String> = HashSet::new();
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
@@ -266,6 +268,22 @@ fn extract_zip_safe(archive_path: &Path, destination: &Path) -> Result<(), Strin
         let relative = entry
             .enclosed_name()
             .ok_or_else(|| "bundled runtime archive contains an unsafe path".to_string())?;
+        let mut path_key = Vec::new();
+        for component in relative.components() {
+            match component {
+                std::path::Component::Normal(part) => {
+                    path_key.push(part.to_string_lossy().to_lowercase());
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err("bundled runtime archive contains an unsafe path".to_string());
+                }
+            }
+        }
+        let path_key = path_key.join("/");
+        if !seen_paths.insert(path_key) {
+            return Err("bundled runtime archive contains duplicate paths".to_string());
+        }
         if rejected_entry_mode(entry.unix_mode()) {
             return Err("bundled runtime archive contains a link or special file".to_string());
         }
@@ -354,7 +372,7 @@ fn cleanup_orphan_staging(runtime_parent: &Path) {
     }
 }
 
-fn cleanup_stale_versions(runtime_parent: &Path, base_version: &str, keep: &str) {
+fn remove_stale_siblings(runtime_parent: &Path, base_version: &str, keep: &str) {
     let prefix = format!("{base_version}-");
     let Ok(entries) = fs::read_dir(runtime_parent) else {
         return;
@@ -371,6 +389,39 @@ fn cleanup_stale_versions(runtime_parent: &Path, base_version: &str, keep: &str)
             }
         }
     }
+}
+
+/// Remove sibling runtime directories for the same base version as the
+/// installed manifest at ``keep_root``. Call only when the gateway is
+/// confirmed not running, because a live gateway may use an older build.
+pub fn cleanup_stale_versions(app_home: &Path, keep_root: &Path) -> Result<(), String> {
+    let runtime_parent = app_home.join("runtime");
+    if let Some(link) = platform::first_link_like_below(&runtime_parent, app_home) {
+        return Err(format!(
+            "the runtime directory or a component below it is a link or junction: {}",
+            link.display()
+        ));
+    }
+    let parent_meta = fs::symlink_metadata(&runtime_parent)
+        .map_err(|_| "cannot inspect the runtime directory".to_string())?;
+    if platform::is_link_like(&runtime_parent) || !parent_meta.file_type().is_dir() {
+        return Err("the runtime directory is not a regular directory".to_string());
+    }
+    if keep_root.parent() != Some(runtime_parent.as_path()) {
+        return Err("runtime directory is outside the runtime directory".to_string());
+    }
+    let keep_meta = fs::symlink_metadata(keep_root)
+        .map_err(|_| "cannot inspect the runtime directory".to_string())?;
+    if platform::is_link_like(keep_root) || !keep_meta.file_type().is_dir() {
+        return Err("runtime directory is not a regular directory".to_string());
+    }
+    let Some(keep_name) = keep_root.file_name().and_then(|name| name.to_str()) else {
+        return Err("runtime directory name is invalid".to_string());
+    };
+    let manifest = read_manifest_file(&keep_root.join(MANIFEST_NAME))?;
+    let base_version = base_version_from_manifest(&manifest)?;
+    remove_stale_siblings(&runtime_parent, &base_version, keep_name);
+    Ok(())
 }
 
 fn ensure_runtime_parent(app_home: &Path) -> Result<PathBuf, String> {
@@ -427,7 +478,6 @@ pub fn ensure_runtime(app_home: &Path, resource_zip: &Path) -> Result<RuntimeInf
         return Err("bundled runtime archive is missing".to_string());
     }
     let manifest = read_manifest_from_zip(resource_zip)?;
-    let base_version = base_version_from_manifest(&manifest)?;
     let version = runtime_version_from_manifest(&manifest)?;
     let entry = expected_entrypoint().to_string();
     let runtime_parent = ensure_runtime_parent(app_home)?;
@@ -436,7 +486,6 @@ pub fn ensure_runtime(app_home: &Path, resource_zip: &Path) -> Result<RuntimeInf
 
     if is_valid_install(&root, &entrypoint, &manifest, &version) {
         ensure_executable(&entrypoint);
-        cleanup_stale_versions(&runtime_parent, &base_version, &version);
         return Ok(RuntimeInfo {
             version,
             root,
@@ -470,7 +519,6 @@ pub fn ensure_runtime(app_home: &Path, resource_zip: &Path) -> Result<RuntimeInf
         cleanup_quiet(&staging);
         if is_valid_install(&root, &entrypoint, &manifest, &version) {
             ensure_executable(&entrypoint);
-            cleanup_stale_versions(&runtime_parent, &base_version, &version);
             return Ok(RuntimeInfo {
                 version,
                 root,
@@ -479,7 +527,6 @@ pub fn ensure_runtime(app_home: &Path, resource_zip: &Path) -> Result<RuntimeInf
         }
         return Err("cannot install the extracted runtime".to_string());
     }
-    cleanup_stale_versions(&runtime_parent, &base_version, &version);
     let entrypoint = root.join(&entry);
     Ok(RuntimeInfo {
         version,
@@ -621,8 +668,102 @@ mod tests {
         let first = ensure_runtime(&home, &zip_a).expect("first build");
         let second = ensure_runtime(&home, &zip_b).expect("second build");
         assert_ne!(first.root, second.root);
-        assert!(!first.root.exists(), "old same-version build must be cleaned up");
+        assert!(
+            first.root.is_dir(),
+            "ensure_runtime must keep the previous same-version build"
+        );
+        cleanup_stale_versions(&home, &second.root).expect("cleanup stale builds");
+        assert!(
+            !first.root.exists(),
+            "old same-version build is removed only by explicit cleanup"
+        );
+        assert!(second.root.is_dir());
         assert!(second.entrypoint.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extraction_rejects_duplicate_and_case_colliding_paths_and_cleans_staging() {
+        let dir = temp_dir("runtime-duplicates");
+        let entry = expected_entrypoint();
+        let manifest = manifest_json(entry);
+        let home = dir.join("home");
+
+        let duplicate = dir.join("duplicate.zip");
+        write_zip(
+            &duplicate,
+            &[
+                (MANIFEST_NAME, manifest.as_bytes()),
+                (entry, b"x"),
+                ("python/lib/marker.txt", b"one"),
+                ("python/lib/./marker.txt", b"two"),
+            ],
+        );
+        assert!(ensure_runtime(&home, &duplicate).is_err());
+        assert!(!home
+            .join("runtime")
+            .join(format!("0.1.0-py3.12.16-{BUILD_ID}"))
+            .exists());
+
+        let case_collision = dir.join("case-collision.zip");
+        write_zip(
+            &case_collision,
+            &[
+                (MANIFEST_NAME, manifest.as_bytes()),
+                (entry, b"x"),
+                ("python/lib/Marker.txt", b"one"),
+                ("python/lib/marker.txt", b"two"),
+            ],
+        );
+        assert!(ensure_runtime(&home, &case_collision).is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(home.join("runtime"))
+            .map(|iter| iter.flatten().map(|entry| entry.file_name()).collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "staging must be cleaned: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extraction_rejects_parent_dir_entries_and_cleans_staging() {
+        let dir = temp_dir("runtime-parent-dir");
+        let entry = expected_entrypoint();
+        let manifest = manifest_json(entry);
+        let home = dir.join("home");
+
+        for (label, bad_path) in [
+            ("manifest", "x/../runtime_manifest.json"),
+            ("marker", "x/../python/lib/marker.txt"),
+        ] {
+            let archive = dir.join(format!("{label}.zip"));
+            write_zip(
+                &archive,
+                &[
+                    (MANIFEST_NAME, manifest.as_bytes()),
+                    (entry, b"x"),
+                    ("python/lib/marker.txt", b"ok"),
+                    (bad_path, b"evil"),
+                ],
+            );
+            assert!(
+                ensure_runtime(&home, &archive).is_err(),
+                "parent traversal entry must be rejected: {bad_path}"
+            );
+            assert!(!home
+                .join("runtime")
+                .join(format!("0.1.0-py3.12.16-{BUILD_ID}"))
+                .exists());
+            let leftovers: Vec<_> = fs::read_dir(home.join("runtime"))
+                .map(|iter| iter.flatten().map(|entry| entry.file_name()).collect())
+                .unwrap_or_default();
+            assert!(
+                leftovers.is_empty(),
+                "staging must be cleaned for {bad_path}: {leftovers:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

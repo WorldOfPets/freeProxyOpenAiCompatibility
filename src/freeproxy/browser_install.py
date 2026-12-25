@@ -579,6 +579,7 @@ def download_browser(
     process: Any = None
     job: _WindowsJob | None = None
     clean_exit = False
+    terminated = False
     reader: threading.Thread | None = None
     parser = _ProgressParser()
     throttle = _ProgressThrottle()
@@ -737,6 +738,12 @@ def download_browser(
             parser.total_bytes,
             quiet=True,
         )
+        if process is not None:
+            # SIGTERM interrupts the ctl process; kill the detached session
+            # promptly so cleanup stays inside the desktop stop grace period.
+            with suppress(Exception):
+                _terminate_process(process, force=True, job=job)
+                terminated = True
         raise
     except Exception as exc:  # noqa: BLE001 - typed download failure, no secret text
         opencode_install.write_download_progress(
@@ -762,7 +769,7 @@ def download_browser(
         raise
     finally:
         try:
-            if process is not None and not clean_exit:
+            if process is not None and not clean_exit and not terminated:
                 with suppress(Exception):
                     _terminate_process(process, job=job)
             if process is not None:

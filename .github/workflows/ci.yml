@@ -174,10 +174,10 @@ jobs:
           python-version: "3.12"
           version: "0.13.6"
 
-      - name: Install Rust stable
+      - name: Install Rust 1.100.1
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
           rustc --version
           cargo --version
           node --version
@@ -201,13 +201,17 @@ jobs:
           cp packaging/desktop/dist/linux-x64/runtime.zip src-tauri/runtime/runtime.zip
           ls -l src-tauri/runtime/runtime.zip
 
+      - name: Install Tauri CLI dependencies
+        working-directory: src-tauri
+        run: npm ci
+
       - name: Run desktop Rust tests
         working-directory: src-tauri
         run: cargo test --locked
 
       - name: Build AppImage
         working-directory: src-tauri
-        run: npx --yes @tauri-apps/cli@2.13.1 build
+        run: npm run tauri build
 
       - name: Verify AppImage artifact
         run: |
@@ -219,3 +223,32 @@ jobs:
           fi
           ls -lh "$appimage"
           sha256sum "$appimage"
+          appimage="$(realpath "$appimage")"
+          extract_dir="$(mktemp -d)"
+          trap 'rm -rf "$extract_dir"' EXIT
+          (cd "$extract_dir" && "$appimage" --appimage-extract >/dev/null)
+          runtime_zips=()
+          while IFS= read -r -d '' zip; do
+            runtime_zips+=("$zip")
+          done < <(find "$extract_dir/squashfs-root" -type f -name runtime.zip -print0)
+          if [ "${#runtime_zips[@]}" -ne 1 ]; then
+            echo "expected exactly one runtime.zip in AppImage, found ${#runtime_zips[@]}" >&2
+            find "$extract_dir/squashfs-root" -name runtime.zip -type f >&2 || true
+            exit 1
+          fi
+          runtime_zip="${runtime_zips[0]}"
+          expected="$(sha256sum src-tauri/runtime/runtime.zip | awk '{print $1}')"
+          actual="$(sha256sum "$runtime_zip" | awk '{print $1}')"
+          if [ "$expected" != "$actual" ]; then
+            echo "runtime.zip checksum mismatch: staged $expected, AppImage $actual" >&2
+            exit 1
+          fi
+          echo "runtime.zip checksum matches staged archive: $actual"
+          uv run python packaging/desktop/smoke_runtime.py "$runtime_zip" --relocate
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freeproxy-desktop-appimage
+          path: src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -57,6 +58,12 @@ pub struct JobSnapshot {
     pub running: bool,
     pub provider: Option<String>,
     pub result: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartError {
+    Busy(JobSnapshot),
+    Failed(String),
 }
 
 struct JobControl {
@@ -118,6 +125,16 @@ struct JobRecord {
     control: Option<Arc<JobControl>>,
 }
 
+impl JobRecord {
+    fn snapshot(&self) -> JobSnapshot {
+        JobSnapshot {
+            running: self.running,
+            provider: self.provider.clone(),
+            result: self.result.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct JobsState {
     records: HashMap<JobKind, JobRecord>,
@@ -148,6 +165,16 @@ fn failure_envelope(command: &str, message: &str) -> Value {
     )
 }
 
+fn conflicting_kinds(kind: JobKind) -> &'static [JobKind] {
+    match kind {
+        JobKind::Auth => &[JobKind::Auth],
+        JobKind::BrowserDownload | JobKind::OpencodeInstall => {
+            &[JobKind::BrowserDownload, JobKind::OpencodeInstall]
+        }
+        JobKind::BrowserDeps => &[JobKind::BrowserDeps],
+    }
+}
+
 impl Jobs {
     pub fn new() -> Self {
         let mut records = HashMap::new();
@@ -166,12 +193,11 @@ impl Jobs {
 
     pub fn snapshot(&self, kind: JobKind) -> JobSnapshot {
         let state = lock_jobs(&self.inner);
-        let record = state.records.get(&kind).cloned().unwrap_or_default();
-        JobSnapshot {
-            running: record.running,
-            provider: record.provider,
-            result: record.result,
-        }
+        state
+            .records
+            .get(&kind)
+            .map(JobRecord::snapshot)
+            .unwrap_or_default()
     }
 
     pub fn any_running(&self, kinds: &[JobKind]) -> bool {
@@ -185,7 +211,8 @@ impl Jobs {
         })
     }
 
-    /// Spawn a background ctl job. ``restart`` stops the previous tree first.
+    /// Spawn a background ctl job. Conflict check, record reservation and
+    /// spawn happen under one lock so concurrent starts cannot both spawn.
     pub fn start(
         &self,
         kind: JobKind,
@@ -194,29 +221,66 @@ impl Jobs {
         args: &[String],
         provider: Option<String>,
         restart: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), StartError> {
+        let command = ctl::job_command(entrypoint, app_home, args);
+        self.start_command(kind, command, provider, restart)
+    }
+
+    fn start_command(
+        &self,
+        kind: JobKind,
+        mut command: Command,
+        provider: Option<String>,
+        restart: bool,
+    ) -> Result<(), StartError> {
         let mut state = lock_jobs(&self.inner);
-        let record = state.records.entry(kind).or_default();
-        if restart {
-            if let Some(old_control) = record.control.take() {
-                old_control.request_stop();
-                old_control.wait_done(Duration::from_secs(4));
+        let stopped_old = if restart {
+            let old_control = state
+                .records
+                .get(&kind)
+                .and_then(|record| record.control.clone());
+            match old_control {
+                Some(control) => {
+                    control.request_stop();
+                    control.wait_done(Duration::from_secs(4))
+                }
+                None => true,
             }
-        }
-        record.generation = record.generation.wrapping_add(1);
-        record.running = false;
-        record.pid = None;
-        record.provider = None;
-        record.result = None;
-        record.cancel_requested = false;
-        record.control = None;
-        let generation = record.generation;
-        let mut command = ctl::job_command(entrypoint, app_home, args);
-        let child = command
-            .spawn()
-            .map_err(|_| "cannot start the bundled freeproxy-ctl process.".to_string())?;
+        } else {
+            if let Some(snapshot) = conflicting_kinds(kind).iter().find_map(|conflict| {
+                state
+                    .records
+                    .get(conflict)
+                    .filter(|record| record.running)
+                    .map(JobRecord::snapshot)
+            }) {
+                return Err(StartError::Busy(snapshot));
+            }
+            false
+        };
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                if restart && stopped_old {
+                    let record = state.records.entry(kind).or_default();
+                    record.generation = record.generation.wrapping_add(1);
+                    record.running = false;
+                    record.provider = None;
+                    record.pid = None;
+                    record.result = None;
+                    record.cancel_requested = false;
+                    record.control = None;
+                }
+                return Err(StartError::Failed(
+                    "cannot start the bundled freeproxy-ctl process.".to_string(),
+                ));
+            }
+        };
         let pid = child.id();
         let control = JobControl::new();
+        let record = state.records.entry(kind).or_default();
+        record.generation = record.generation.wrapping_add(1);
+        let generation = record.generation;
         record.running = true;
         record.provider = provider;
         record.pid = Some(pid);
@@ -337,6 +401,34 @@ impl Jobs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
+
+    fn sleeper_command() -> Command {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("ping");
+            command.args(["-n", "30", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            command
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(ctl::CREATE_NO_WINDOW | ctl::CREATE_NEW_PROCESS_GROUP);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
 
     #[test]
     fn job_keys_match_ipc_contract() {
@@ -387,10 +479,95 @@ mod tests {
             Some("deepseek".to_string()),
             false,
         );
-        assert!(result.is_err());
+        assert!(matches!(result, Err(StartError::Failed(_))));
         let snapshot = jobs.snapshot(JobKind::Auth);
         assert!(!snapshot.running);
         assert!(snapshot.result.is_none());
+    }
+
+    #[test]
+    fn spawn_failure_preserves_previous_idle_result() {
+        let jobs = Jobs::new();
+        {
+            let mut state = lock_jobs(&jobs.inner);
+            let record = state.records.get_mut(&JobKind::Auth).unwrap();
+            record.provider = Some("qwen".to_string());
+            record.result = Some(json!({"ok": true, "marker": 1}));
+        }
+        let error = jobs
+            .start_command(
+                JobKind::Auth,
+                Command::new("/definitely/missing/freeproxy-python"),
+                Some("deepseek".to_string()),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(error, StartError::Failed(_)));
+        let snapshot = jobs.snapshot(JobKind::Auth);
+        assert!(!snapshot.running);
+        assert_eq!(snapshot.provider.as_deref(), Some("qwen"));
+        assert_eq!(snapshot.result, Some(json!({"ok": true, "marker": 1})));
+    }
+
+    #[test]
+    fn restart_spawn_failure_stops_old_job_and_leaves_record_not_running() {
+        let jobs = Jobs::new();
+        jobs.start_command(
+            JobKind::Auth,
+            sleeper_command(),
+            Some("qwen".to_string()),
+            false,
+        )
+        .expect("start sleeper job");
+        assert!(jobs.snapshot(JobKind::Auth).running);
+        {
+            let mut state = lock_jobs(&jobs.inner);
+            let record = state.records.get_mut(&JobKind::Auth).unwrap();
+            record.result = Some(json!({"ok": true, "stale": true}));
+        }
+        let error = jobs
+            .start_command(
+                JobKind::Auth,
+                Command::new("/definitely/missing/freeproxy-python"),
+                Some("deepseek".to_string()),
+                true,
+            )
+            .unwrap_err();
+        assert!(matches!(error, StartError::Failed(_)));
+        let snapshot = jobs.snapshot(JobKind::Auth);
+        assert!(!snapshot.running);
+        assert!(snapshot.provider.is_none());
+        assert!(snapshot.result.is_none());
+        jobs.kill_all();
+    }
+
+    #[test]
+    fn concurrent_starts_spawn_at_most_one_child() {
+        let jobs = Jobs::new();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let jobs = jobs.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                jobs.start_command(JobKind::BrowserDownload, sleeper_command(), None, false)
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let started = results.iter().filter(|result| result.is_ok()).count();
+        let busy = results
+            .iter()
+            .filter(|result| matches!(result, Err(StartError::Busy(_))))
+            .count();
+        assert_eq!(started, 1, "results: {results:?}");
+        assert_eq!(busy, 1, "results: {results:?}");
+        assert!(jobs.snapshot(JobKind::BrowserDownload).running);
+        jobs.kill_all();
+        assert!(!jobs.snapshot(JobKind::BrowserDownload).running);
     }
 
     #[test]

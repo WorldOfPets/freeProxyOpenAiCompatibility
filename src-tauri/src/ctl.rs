@@ -31,6 +31,7 @@ pub fn ctl_command(entrypoint: &Path, app_home: &Path, args: &[String]) -> Comma
         .args(ctl_argv(args))
         .current_dir(app_home)
         .env("FP_HOME", app_home)
+        .env("FP_STATE_DIR", app_home.join("state"))
         .env("PYTHONNOUSERSITE", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
@@ -191,6 +192,10 @@ mod tests {
         assert!(envs
             .iter()
             .any(|(key, value)| *key == "FP_HOME" && *value == Some(home.as_os_str())));
+        let state_dir = home.join("state");
+        assert!(envs.iter().any(|(key, value)| {
+            *key == "FP_STATE_DIR" && *value == Some(state_dir.as_os_str())
+        }));
         assert_eq!(command.get_current_dir(), Some(home.as_path()));
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args.len(), 3);

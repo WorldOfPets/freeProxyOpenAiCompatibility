@@ -10,7 +10,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::command_names::REMOTE_COMMAND_NAMES;
 use crate::ctl;
 use crate::envelope;
-use crate::jobs::JobKind;
+use crate::jobs::{JobKind, StartError};
 use crate::platform;
 use crate::{build_window, AppState, WindowKind};
 
@@ -329,6 +329,24 @@ fn apply_start_origin(state: &AppState, value: &Value) {
     state.set_gateway_origin(origin);
 }
 
+/// True only when a status envelope proves the gateway is definitely down.
+fn status_confirms_gateway_down(value: &Value) -> bool {
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let Some(gateway) = value.pointer("/data/gateway") else {
+        return false;
+    };
+    gateway.get("up").and_then(Value::as_bool) == Some(false)
+        && gateway.get("pid").is_some_and(Value::is_null)
+}
+
+/// True only when a stop envelope reports that nothing is running anymore.
+fn stop_confirms_gateway_down(value: &Value) -> bool {
+    value.get("ok").and_then(Value::as_bool) == Some(true)
+        && value.pointer("/data/running").and_then(Value::as_bool) == Some(false)
+}
+
 fn gateway_status_flow<F, S>(
     state: &AppState,
     options: Option<&GatewayStatusOptions>,
@@ -349,6 +367,9 @@ where
     let args = gateway_status_args(options);
     let value = run_status(&args);
     apply_status_origin(state, &value, full_status);
+    if status_confirms_gateway_down(&value) {
+        let _ = state.cleanup_stale_runtime();
+    }
     value
 }
 
@@ -398,8 +419,8 @@ fn remote_capability_id(label: &str) -> String {
     format!("remote-ui-{label}")
 }
 
-fn ensure_remote_capability(
-    app: &AppHandle,
+fn ensure_remote_capability<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     label: &str,
     origin: &platform::GatewayOrigin,
 ) -> Result<(), String> {
@@ -455,7 +476,11 @@ pub async fn gateway_stop(app: AppHandle) -> Value {
         };
         let args = gateway_stop_args();
         let value = ctl::run_ctl(&state, &args, "gateway_stop");
-        stop_result(&state, value)
+        let value = stop_result(&state, value);
+        if stop_confirms_gateway_down(&value) {
+            let _ = state.cleanup_stale_runtime();
+        }
+        value
     })
     .await
 }
@@ -523,17 +548,6 @@ pub async fn auth_login_start(app: AppHandle, request: AuthLoginRequest) -> Valu
                 json!({}),
             );
         }
-        let snapshot = state.jobs.snapshot(JobKind::Auth);
-        if snapshot.running && !request.restart {
-            let provider = snapshot
-                .provider
-                .clone()
-                .unwrap_or_else(|| request.provider.clone());
-            return success_envelope(
-                "auth_login_start",
-                json!({"running": true, "provider": provider}),
-            );
-        }
         let runtime = match state.runtime() {
             Ok(runtime) => runtime,
             Err(message) => return gateway_missing("auth_login_start", &message),
@@ -551,7 +565,16 @@ pub async fn auth_login_start(app: AppHandle, request: AuthLoginRequest) -> Valu
                 "auth_login_start",
                 json!({"running": true, "provider": request.provider}),
             ),
-            Err(message) => backend_unavailable("auth_login_start", &message),
+            Err(StartError::Busy(snapshot)) => {
+                let provider = snapshot
+                    .provider
+                    .unwrap_or_else(|| request.provider.clone());
+                success_envelope(
+                    "auth_login_start",
+                    json!({"running": true, "provider": provider}),
+                )
+            }
+            Err(StartError::Failed(message)) => backend_unavailable("auth_login_start", &message),
         }
     })
     .await
@@ -605,12 +628,6 @@ pub async fn job_state(app: AppHandle, job: String) -> Value {
 pub async fn browser_download_start(app: AppHandle) -> Value {
     let state = state_from_app(&app);
     run_blocking("browser_download_start", move || {
-        if state
-            .jobs
-            .any_running(&[JobKind::BrowserDownload, JobKind::OpencodeInstall])
-        {
-            return download_busy("browser_download_start");
-        }
         let runtime = match state.runtime() {
             Ok(runtime) => runtime,
             Err(message) => return gateway_missing("browser_download_start", &message),
@@ -625,7 +642,10 @@ pub async fn browser_download_start(app: AppHandle) -> Value {
             false,
         ) {
             Ok(()) => success_envelope("browser_download_start", json!({"running": true})),
-            Err(message) => backend_unavailable("browser_download_start", &message),
+            Err(StartError::Busy(_)) => download_busy("browser_download_start"),
+            Err(StartError::Failed(message)) => {
+                backend_unavailable("browser_download_start", &message)
+            }
         }
     })
     .await
@@ -635,12 +655,6 @@ pub async fn browser_download_start(app: AppHandle) -> Value {
 pub async fn opencode_install_start(app: AppHandle) -> Value {
     let state = state_from_app(&app);
     run_blocking("opencode_install_start", move || {
-        if state
-            .jobs
-            .any_running(&[JobKind::BrowserDownload, JobKind::OpencodeInstall])
-        {
-            return download_busy("opencode_install_start");
-        }
         let runtime = match state.runtime() {
             Ok(runtime) => runtime,
             Err(message) => return gateway_missing("opencode_install_start", &message),
@@ -655,7 +669,10 @@ pub async fn opencode_install_start(app: AppHandle) -> Value {
             false,
         ) {
             Ok(()) => success_envelope("opencode_install_start", json!({"running": true})),
-            Err(message) => backend_unavailable("opencode_install_start", &message),
+            Err(StartError::Busy(_)) => download_busy("opencode_install_start"),
+            Err(StartError::Failed(message)) => {
+                backend_unavailable("opencode_install_start", &message)
+            }
         }
     })
     .await
@@ -665,9 +682,6 @@ pub async fn opencode_install_start(app: AppHandle) -> Value {
 pub async fn browser_deps_install_start(app: AppHandle) -> Value {
     let state = state_from_app(&app);
     run_blocking("browser_deps_install_start", move || {
-        if state.jobs.snapshot(JobKind::BrowserDeps).running {
-            return success_envelope("browser_deps_install_start", json!({"running": true}));
-        }
         let runtime = match state.runtime() {
             Ok(runtime) => runtime,
             Err(message) => return gateway_missing("browser_deps_install_start", &message),
@@ -681,8 +695,12 @@ pub async fn browser_deps_install_start(app: AppHandle) -> Value {
             None,
             false,
         ) {
-            Ok(()) => success_envelope("browser_deps_install_start", json!({"running": true})),
-            Err(message) => backend_unavailable("browser_deps_install_start", &message),
+            Ok(()) | Err(StartError::Busy(_)) => {
+                success_envelope("browser_deps_install_start", json!({"running": true}))
+            }
+            Err(StartError::Failed(message)) => {
+                backend_unavailable("browser_deps_install_start", &message)
+            }
         }
     })
     .await
@@ -1166,6 +1184,130 @@ mod tests {
         }
     }
 
+    type MockRuntime = tauri::test::MockRuntime;
+
+    fn mock_acl_app() -> tauri::App<MockRuntime> {
+        tauri::test::mock_builder()
+            .invoke_handler(|invoke: tauri::ipc::Invoke<MockRuntime>| {
+                let cmd = invoke.message.command().to_string();
+                invoke.resolver.resolve(format!("ok:{cmd}"));
+                true
+            })
+            .build(tauri::generate_context!())
+            .expect("mock app with generated context")
+    }
+
+    fn mock_window(
+        app: &tauri::App<MockRuntime>,
+        label: &str,
+        url: tauri::WebviewUrl,
+    ) -> tauri::WebviewWindow<MockRuntime> {
+        tauri::WebviewWindowBuilder::new(app, label, url)
+            .build()
+            .expect("mock window")
+    }
+
+    fn invoke_mock(
+        window: &tauri::WebviewWindow<MockRuntime>,
+        cmd: &str,
+        url: &str,
+    ) -> Result<String, Value> {
+        let response = tauri::test::get_ipc_response(
+            window,
+            tauri::webview::InvokeRequest {
+                cmd: cmd.to_string(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: url.parse().expect("valid invoke url"),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        response.map(|body| body.deserialize::<String>().expect("string response"))
+    }
+
+    fn assert_mock_allowed(window: &tauri::WebviewWindow<MockRuntime>, cmd: &str, url: &str) {
+        let response = invoke_mock(window, cmd, url);
+        assert_eq!(
+            response,
+            Ok(format!("ok:{cmd}")),
+            "command {cmd} from {url} must be allowed"
+        );
+    }
+
+    fn assert_mock_denied(window: &tauri::WebviewWindow<MockRuntime>, cmd: &str, url: &str) {
+        let response = invoke_mock(window, cmd, url);
+        assert!(
+            response.is_err(),
+            "command {cmd} from {url} must be denied, got {response:?}"
+        );
+    }
+
+    #[test]
+    fn mock_acl_local_launcher_allows_declared_commands_and_denies_unknown() {
+        let app = mock_acl_app();
+        let window = mock_window(&app, "main", tauri::WebviewUrl::App("index.html".into()));
+        let url = platform::launcher_url().to_string();
+        for cmd in COMMAND_NAMES {
+            assert_mock_allowed(&window, cmd, &url);
+        }
+        assert_mock_denied(&window, "not_a_real_command", &url);
+    }
+
+    #[test]
+    fn mock_acl_remote_window_without_capability_denies_all_commands() {
+        let app = mock_acl_app();
+        let url = "http://127.0.0.1:8080/ui";
+        let window = mock_window(
+            &app,
+            "main-1",
+            tauri::WebviewUrl::External(url.parse().unwrap()),
+        );
+        for cmd in COMMAND_NAMES {
+            assert_mock_denied(&window, cmd, url);
+        }
+        for cmd in ["settings_set", "open_ui", "auth_login_state"] {
+            assert!(COMMAND_NAMES.contains(&cmd), "{cmd} must be a local command");
+            assert_mock_denied(&window, cmd, url);
+        }
+    }
+
+    #[test]
+    fn mock_acl_remote_capability_scopes_label_and_origin() {
+        let app = mock_acl_app();
+        let ui_url = "http://127.0.0.1:8080/ui";
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        let main2 = mock_window(
+            &app,
+            "main-2",
+            tauri::WebviewUrl::External(ui_url.parse().unwrap()),
+        );
+        let main3 = mock_window(
+            &app,
+            "main-3",
+            tauri::WebviewUrl::External(ui_url.parse().unwrap()),
+        );
+        ensure_remote_capability(app.handle(), "main-2", &origin)
+            .expect("dynamic remote capability");
+
+        for cmd in REMOTE_COMMAND_NAMES {
+            assert_mock_allowed(&main2, cmd, ui_url);
+        }
+        for cmd in ["settings_set", "open_ui", "auth_login_state"] {
+            assert!(
+                !REMOTE_COMMAND_NAMES.contains(&cmd),
+                "{cmd} must stay remote-excluded"
+            );
+            assert_mock_denied(&main2, cmd, ui_url);
+        }
+        for cmd in REMOTE_COMMAND_NAMES {
+            assert_mock_denied(&main3, cmd, ui_url);
+            assert_mock_denied(&main2, cmd, "http://127.0.0.1:8081/ui");
+            assert_mock_denied(&main2, cmd, "http://localhost:8080/ui");
+        }
+    }
+
     #[test]
     fn local_capability_allows_every_command_and_nothing_else() {
         let raw = include_str!("../capabilities/launcher.json");
@@ -1343,6 +1485,111 @@ mod tests {
         );
         assert_eq!(status["ok"], false);
         assert!(state.gateway_origin().is_none(), "full status error clears origin");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn gateway_down_predicates_require_confirmed_down_envelopes() {
+        let live = envelope::success("status", json!({"gateway": {"up": true, "pid": 4242}}));
+        let stopped = envelope::success("status", json!({"gateway": {"up": false, "pid": null}}));
+        let error = envelope::error("status", "backend_unavailable", "failed", None, json!({}));
+        let no_network_running =
+            envelope::success("status", json!({"gateway": {"up": null, "pid": 4242}}));
+        let no_network_stopped =
+            envelope::success("status", json!({"gateway": {"up": null, "pid": null}}));
+        let missing_pid = envelope::success("status", json!({"gateway": {"up": false}}));
+
+        assert!(!status_confirms_gateway_down(&live));
+        assert!(status_confirms_gateway_down(&stopped));
+        assert!(!status_confirms_gateway_down(&error));
+        assert!(!status_confirms_gateway_down(&no_network_running));
+        assert!(!status_confirms_gateway_down(&no_network_stopped));
+        assert!(!status_confirms_gateway_down(&missing_pid));
+
+        assert!(stop_confirms_gateway_down(&envelope::success(
+            "stop",
+            json!({"running": false})
+        )));
+        assert!(!stop_confirms_gateway_down(&envelope::success(
+            "stop",
+            json!({"running": true})
+        )));
+        assert!(!stop_confirms_gateway_down(&envelope::error(
+            "stop",
+            "stop_refused",
+            "refused",
+            None,
+            json!({"running": false})
+        )));
+    }
+
+    fn write_runtime_zip(path: &std::path::Path) {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+        let manifest = format!(
+            r#"{{"schema_version":1,"platform":"{}","entrypoint":"{}","freeproxy_version":"0.1.0","python_version":"3.12.16","built_at":"2026-01-01T00:00:00Z"}}"#,
+            crate::runtime::expected_platform(),
+            crate::runtime::expected_entrypoint()
+        );
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+        for (name, data) in [
+            ("runtime_manifest.json", manifest.as_bytes()),
+            (crate::runtime::expected_entrypoint(), b"x".as_slice()),
+        ] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        std::fs::write(path, writer.finish().unwrap().into_inner()).unwrap();
+    }
+
+    #[test]
+    fn status_flow_cleans_stale_runtime_only_when_gateway_is_confirmed_down() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-rust-status-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::write(home.join(".env"), "FP_HOST=127.0.0.1\n").unwrap();
+        std::fs::write(home.join("config").join("providers.json"), "{}\n").unwrap();
+        let zip = home.join("runtime.zip");
+        write_runtime_zip(&zip);
+        let state = AppState::new(home.clone(), Some(zip));
+        let current = state.runtime().expect("runtime");
+        let old = home
+            .join("runtime")
+            .join("0.1.0-py3.12.16-20250101T000000Z");
+        std::fs::create_dir_all(&old).unwrap();
+        let other_base = home
+            .join("runtime")
+            .join("0.2.0-py3.12.16-20250101T000000Z");
+        std::fs::create_dir_all(&other_base).unwrap();
+
+        gateway_status_flow(
+            &state,
+            None,
+            || panic!("both files exist; init must be skipped"),
+            |_| envelope::success("status", json!({"gateway": {"up": true, "pid": 4242}})),
+        );
+        assert!(old.is_dir(), "live gateway must keep the old build");
+
+        gateway_status_flow(
+            &state,
+            None,
+            || panic!("both files exist; init must be skipped"),
+            |_| envelope::success("status", json!({"gateway": {"up": false, "pid": null}})),
+        );
+        assert!(
+            !old.exists(),
+            "confirmed-down status must clean the old build"
+        );
+        assert!(current.root.is_dir());
+        assert!(other_base.is_dir());
         let _ = std::fs::remove_dir_all(&home);
     }
 

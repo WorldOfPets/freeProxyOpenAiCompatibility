@@ -328,6 +328,17 @@ def _rollback_init_error(
     )
 
 
+def _fresh_key_clear_blocked(plan: up.EnvPlan) -> bool:
+    """Keep a generated admin key when the process env would override it."""
+    process = os.environ
+    if up._loopback_ui_reasons(plan.values, process, None):  # noqa: SLF001
+        return True
+    if (up.env_value(process, "FP_ADMIN_API_KEY") or "").strip():
+        return True
+    local_ui = up.env_value(process, "FP_LOCAL_UI")
+    return local_ui is not None and not up.env_flag(process, "FP_LOCAL_UI")
+
+
 def init_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     del args
     cwd = paths.working_dir().resolve()
@@ -355,9 +366,7 @@ def init_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
                 f"cannot prepare .env ({exc.strerror or type(exc).__name__}).",
                 hint="Check the working directory permissions.",
             ) from None
-        if plan.action == "create" and not up._loopback_ui_reasons(  # noqa: SLF001
-            plan.values, os.environ, None
-        ):
+        if plan.action == "create" and not _fresh_key_clear_blocked(plan):
             try:
                 up.clear_fresh_admin_key(plan.path)
             except up.UpError as exc:

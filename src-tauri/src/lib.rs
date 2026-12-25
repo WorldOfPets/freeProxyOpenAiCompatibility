@@ -97,6 +97,19 @@ impl AppState {
         Ok(info)
     }
 
+    /// Remove stale runtime builds for the cached runtime root. Call only when
+    /// the gateway is confirmed not running.
+    pub fn cleanup_stale_runtime(&self) -> Result<(), String> {
+        let root = {
+            let guard = lock(&self.runtime);
+            let Some(info) = guard.as_ref() else {
+                return Ok(());
+            };
+            info.root.clone()
+        };
+        runtime::cleanup_stale_versions(&self.app_home, &root)
+    }
+
     pub fn acquire_lifecycle(&self) -> Option<LifecycleGuard> {
         self.lifecycle_busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
