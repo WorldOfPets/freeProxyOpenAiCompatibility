@@ -27,10 +27,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-## Tauri desktop shell
-
-`src-tauri/` uses Tauri 2, `tauri-plugin-dialog`, `tauri-plugin-opener`, `tauri-plugin-single-instance` (MIT/Apache-2.0)
-and the Rust crates pinned in `src-tauri/Cargo.lock`, including `zip` and `libc` for runtime extraction and process
-cleanup. Their license texts ship with the crates. The bundled runtime uses CPython 3.12 from python-build-standalone
-(PSF License); its licenses are copied into the archive by `packaging/desktop/build_runtime.py`.

@@ -48,7 +48,7 @@ process-env ключе/явно ложном `FP_LOCAL_UI`, без `--force` —
 Для каждого `/ui`-ответа (вкл. `/ui/static/*`):
 
 ```text
-Content-Security-Policy:default-src 'none';script-src 'self';style-src 'self';img-src 'self' data:;font-src 'self';connect-src 'self' ipc: http://ipc.localhost;form-action 'self';base-uri 'none';frame-ancestors 'none'
+Content-Security-Policy:default-src 'none';script-src 'self';style-src 'self';img-src 'self' data:;font-src 'self';connect-src 'self';form-action 'self';base-uri 'none';frame-ancestors 'none'
 X-Content-Type-Options:nosniff
 Referrer-Policy:no-referrer
 X-Frame-Options:DENY
@@ -82,14 +82,6 @@ Middleware — ASGI, SSE не буферизуется. CSP нет на `/docs`,
 | `/ui/auth` | `303` → `/ui/providers` (вход перенесён в «Сервисы») |
 | `/ui/login` | admin key (loopback → `/ui`) |
 | `/ui/logout` | `POST` + CSRF, конец сессии |
-
-### Десктопный режим
-
-В Tauri-окне (`html[data-runtime="desktop"]`, см. [desktop.md](desktop.md)) есть блок шлюза в сайдбаре
-(старт/стоп/перезапуск; пауза - в «Настройки → Дополнительно»), экран OpenCode с установкой/настройкой/терминалом/ручным
-путём, панели «Браузер» и «Данные приложения», фоновый вход в «Сервисах». В браузере атрибут не ставится: `/ui`
-сохраняет прежние кнопки и read-only статусы; `desktop-*.js` и CSS по атрибуту в вебе скрыты. `base.html` грузит
-`runtime.js` после `theme-init.js` и до `app.js`.
 
 ### Чувствительные действия
 

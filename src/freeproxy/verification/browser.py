@@ -12,9 +12,9 @@ from typing import Any
 
 from ..auth.capture import capture
 from ..auth.exporters import export_provider
+from ..auth.fslinks import ensure_private_dir
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore, has_arena_cookies, sane_expiry
-from ..fslinks import ensure_private_dir
 from .instructions import instruction_for
 from .models import VerificationSession
 

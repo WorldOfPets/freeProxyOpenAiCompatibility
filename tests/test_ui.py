@@ -369,7 +369,7 @@ async def test_security_headers_on_ui_and_static_but_not_health() -> None:
             headers = response.headers
             assert headers["content-security-policy"] == (
                 "default-src 'none'; script-src 'self'; style-src 'self'; "
-                "img-src 'self' data:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; "
+                "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
                 "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
             )
             assert headers["x-content-type-options"] == "nosniff"

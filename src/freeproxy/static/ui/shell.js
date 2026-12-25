@@ -160,9 +160,6 @@ function initCrossTabSession() {
 }
 
 function initGateway() {
-  if (document.documentElement.dataset.runtime === "desktop") {
-    return;
-  }
   const block = qs("[data-gateway-block]");
   if (!block) {
     return;

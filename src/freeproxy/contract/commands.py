@@ -31,10 +31,10 @@ from .. import (
     status,
 )
 from ..auth.capture import AuthCaptureError, capture
+from ..auth.fslinks import is_link_like
 from ..auth.manual import MANUAL_LOGIN_SPECS
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
-from ..fslinks import is_link_like
 from ..http_safety import InsecureHTTPError, check_http_key_safety, httpx_rejects_url
 from ..opencode_plugin import PLUGIN_RELATIVE_PATH
 from ..sanitize import safe_path

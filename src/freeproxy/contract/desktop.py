@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import browser_install, doctor, opencode_install, paths, state, status
-from ..fslinks import chmod_no_follow, fchmod_fd, is_link_like
+from ..auth.fslinks import chmod_no_follow, fchmod_fd, is_link_like
 
 SETTINGS_FILENAME = "desktop.json"
 SETTINGS_LOCK_FILENAME = "desktop.lock"

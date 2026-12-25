@@ -35,6 +35,3 @@ jobs:
 
       - name: Check UI layout
         run: uv run python scripts/check_ui_layout.py
-
-      - name: Check desktop launcher UI
-        run: uv run python scripts/check_desktop_ui.py

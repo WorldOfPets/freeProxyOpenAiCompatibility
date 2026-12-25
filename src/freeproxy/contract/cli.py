@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
-import signal
 import sys
 from collections.abc import Sequence
-from contextlib import suppress
 from typing import Any, NoReturn
 
 from .. import check, opencode, up
@@ -356,47 +353,7 @@ def _dispatch(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     raise ContractError("usage_error", f"unknown command: {command}", exit_code=EXIT_USAGE)
 
 
-def _sigterm_interrupt(signum: int, frame: Any) -> None:
-    del signum, frame
-    raise KeyboardInterrupt
-
-
-def _install_sigterm_handler() -> Any:
-    """Route POSIX SIGTERM through KeyboardInterrupt so finally blocks run.
-
-    Returns the previous handler, or ``None`` when SIGTERM is unavailable or
-    cannot be handled (for example outside the main thread).
-    """
-    if os.name != "posix":
-        return None
-    sigterm = getattr(signal, "SIGTERM", None)
-    if sigterm is None:
-        return None
-    try:
-        return signal.signal(sigterm, _sigterm_interrupt)
-    except (OSError, RuntimeError, ValueError):
-        return None
-
-
-def _restore_sigterm_handler(previous: Any) -> None:
-    if previous is None or os.name != "posix":
-        return
-    sigterm = getattr(signal, "SIGTERM", None)
-    if sigterm is None:
-        return
-    with suppress(OSError, RuntimeError, ValueError):
-        signal.signal(sigterm, previous)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
-    previous_sigterm = _install_sigterm_handler()
-    try:
-        return _main(argv)
-    finally:
-        _restore_sigterm_handler(previous_sigterm)
-
-
-def _main(argv: Sequence[str] | None = None) -> int:
     make_output_robust()
     args_list = list(sys.argv[1:] if argv is None else argv)
     command = _command_label(args_list)

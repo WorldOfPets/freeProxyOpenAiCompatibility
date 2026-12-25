@@ -18,7 +18,7 @@ from contextlib import suppress
 from pathlib import Path
 from types import MappingProxyType
 
-from . import __version__, paths
+from . import __version__
 from .cli_io import make_output_robust
 from .config import _load_env, env_flag, env_value
 from .errors import ConfigurationError
@@ -60,39 +60,23 @@ def _candidate_roots() -> list[Path]:
     """Checkout candidates above the current directory, then above the package."""
     roots: list[Path] = []
     seen: set[Path] = set()
-    runtime_root = paths.runtime_root()
-    runtime_resolved = runtime_root.resolve() if runtime_root is not None else None
-
-    def inside_runtime(path: Path) -> bool:
-        return runtime_resolved is not None and (
-            path == runtime_resolved or runtime_resolved in path.parents
-        )
-
     starts = (Path.cwd().resolve(), Path(__file__).resolve().parent)
     for start in starts:
-        if inside_runtime(start):
-            continue
         for parent in (start, *start.parents):
-            if inside_runtime(parent) or parent in seen:
+            if parent in seen:
                 continue
             seen.add(parent)
             roots.append(parent)
     return roots
 
 
-def _runtime_template() -> Path | None:
-    return paths.runtime_asset(*DEMO_RELATIVE.parts)
-
-
 def _checkout_root() -> Path:
-    """Find the checkout that contains the demo template, or the writable runtime root."""
+    """Find the checkout that contains the demo template."""
     for root in _candidate_roots():
         if (root / DEMO_RELATIVE).is_file():
             return root
-    if _runtime_template() is not None:
-        return paths.working_dir()
     raise DemoError(
-        f"Demo OpenCode config not found in {Path.cwd()} or its parents or in the bundled runtime.",
+        f"Demo OpenCode config not found in {Path.cwd()} or its parents.",
         MISSING_TEMPLATE_HINT,
     )
 
@@ -138,10 +122,6 @@ def install_demo_config(root: Path | None = None) -> None:
     """Install the demo OpenCode config, keeping numbered backups of user files."""
     base = root if root is not None else _checkout_root()
     demo_config = base / DEMO_RELATIVE
-    if not demo_config.exists() and not demo_config.is_symlink():
-        runtime_template = _runtime_template()
-        if runtime_template is not None:
-            demo_config = runtime_template
     root_config = base / CONFIG_NAME
 
     if not demo_config.exists() and not demo_config.is_symlink():

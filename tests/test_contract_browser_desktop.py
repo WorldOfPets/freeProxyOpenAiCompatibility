@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import io
 import json
@@ -8,7 +7,6 @@ import os
 import queue
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -830,7 +828,7 @@ def test_browser_download_keyboard_interrupt_cleans_up(
     with pytest.raises(KeyboardInterrupt):
         browser_install.download_browser()
 
-    assert process.killed == 1
+    assert process.terminated == 1
     _assert_download_lock_free(Path.cwd() / "state")
     progress = json.loads((Path.cwd() / "state" / "download.json").read_text(encoding="utf-8"))
     assert progress["state"] == "cancelled"
@@ -1170,83 +1168,3 @@ def test_browser_download_nonzero_wrapper_cleans_child_tree(
     assert excinfo.value.code == "browser_download_failed"
     child_pid = int(child_pid_file.read_text(encoding="utf-8"))
     assert _wait_process_dead(child_pid)
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX SIGTERM session cleanup")
-def test_browser_download_sigterm_kills_detached_session(tmp_path: Path) -> None:
-    grandchild_pid_file = tmp_path / "grandchild.pid"
-    harness = tmp_path / "harness.py"
-    harness.write_text(
-        """
-import pathlib
-import signal
-import subprocess
-import sys
-
-from freeproxy import browser_install
-from freeproxy.contract import cli
-
-pid_file = pathlib.Path(sys.argv[1])
-real_popen = subprocess.Popen
-
-
-def fake_popen(command, **kwargs):
-    script = (
-        "import pathlib, signal, subprocess, sys\\n"
-        "import time\\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
-        "child = subprocess.Popen([sys.executable, '-I', '-c', "
-        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'], "
-        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\\n"
-        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\\n"
-        "time.sleep(60)\\n"
-    )
-    return real_popen([sys.executable, '-I', '-c', script, str(pid_file)], **kwargs)
-
-
-browser_install.subprocess.Popen = fake_popen
-raise SystemExit(cli.main(['browser', 'download']))
-""",
-        encoding="utf-8",
-    )
-    env = dict(os.environ)
-    env["FP_HOME"] = str(tmp_path / "home")
-    env["FP_STATE_DIR"] = str(tmp_path / "state")
-    child = _REAL_POPEN(
-        [sys.executable, str(harness), str(grandchild_pid_file)],
-        cwd=str(tmp_path),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    grandchild_pid: int | None = None
-    try:
-        deadline = time.monotonic() + 10.0
-        while not grandchild_pid_file.is_file():
-            if child.poll() is not None:
-                out, err = child.communicate()
-                pytest.fail(f"harness exited early ({child.returncode}): {out!r} {err!r}")
-            if time.monotonic() >= deadline:
-                pytest.fail("harness did not start the detached grandchild")
-            time.sleep(0.05)
-        grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8"))
-        time.sleep(0.2)
-        started = time.monotonic()
-        child.send_signal(signal.SIGTERM)
-        out, err = child.communicate(timeout=10.0)
-        elapsed = time.monotonic() - started
-        assert child.returncode == 130, (out, err)
-        payload = json.loads(out.decode("utf-8"))
-        assert payload["error"]["code"] == "interrupted"
-        assert elapsed < 1.5, f"SIGTERM cleanup took {elapsed:.2f}s"
-        assert _wait_process_dead(grandchild_pid, timeout=2.0)
-        progress = json.loads((tmp_path / "state" / "download.json").read_text(encoding="utf-8"))
-        assert progress["state"] == "cancelled"
-        assert not (tmp_path / "state" / "download.cancel").exists()
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait(timeout=5.0)
-        if grandchild_pid is not None and _process_alive(grandchild_pid):
-            with contextlib.suppress(OSError):
-                os.kill(grandchild_pid, signal.SIGKILL)

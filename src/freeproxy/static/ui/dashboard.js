@@ -1,5 +1,4 @@
 import { apiGet, apiPost } from "./api.js";
-import { isDesktopRuntime } from "./desktop-ipc.js";
 import { subscribeGateway, updateGateway } from "./state.js";
 import {
   clear,
@@ -249,17 +248,6 @@ export function initDashboard() {
     if (!pill || !label) {
       return;
     }
-    if (isDesktopRuntime() && snapshot && snapshot.pillLabel) {
-      pill.dataset.state = snapshot.pillState || "checking";
-      label.textContent = snapshot.pillLabel;
-      const note = root.querySelector("[data-home-status-note]");
-      if (note && snapshot.detail && note.textContent !== snapshot.detail) {
-        note.textContent = snapshot.detail;
-      }
-      if (snapshot.status !== "ok" && snapshot.status !== "paused") {
-        return;
-      }
-    }
     if (snapshot && snapshot.status === "offline") {
       pill.dataset.state = "bad";
       label.textContent = "Нет связи";
@@ -268,10 +256,6 @@ export function initDashboard() {
     const paused = Boolean(snapshot && snapshot.paused);
     pill.dataset.state = paused ? "warn" : "ok";
     label.textContent = paused ? "На паузе" : "Работает";
-    if (isDesktopRuntime() && snapshot && snapshot.pillLabel) {
-      pill.dataset.state = snapshot.pillState || pill.dataset.state;
-      label.textContent = snapshot.pillLabel;
-    }
     if (paused !== renderedPaused) {
       renderedPaused = paused;
       currentOverview.gateway_paused = paused;
@@ -296,11 +280,7 @@ export function initDashboard() {
     }, [
       el("div", { className: "home-status__head" }, [
         homePill,
-        el("p", {
-          className: "home-status__note",
-          text: "Работает в фоне, окно можно закрыть.",
-          attrs: { "data-home-status-note": true },
-        }),
+        el("p", { className: "home-status__note", text: "Работает в фоне, окно можно закрыть." }),
       ]),
       el("div", { className: "home-api" }, [
         el("span", { className: "home-api__label", text: "Адрес API" }),

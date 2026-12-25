@@ -34,7 +34,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from . import paths, state
-from .fslinks import chmod_no_follow, fchmod_fd, is_link_like
+from .auth.fslinks import chmod_no_follow, fchmod_fd, is_link_like
 from .sanitize import safe_path
 
 RELEASE_URL = "https://opencode.ai/update/api/latest/cli/opencode"

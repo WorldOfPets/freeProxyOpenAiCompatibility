@@ -63,41 +63,6 @@ function initSessionChangedListener() {
   });
 }
 
-function isDesktopRuntime() {
-  return document.documentElement.dataset.runtime === "desktop";
-}
-
-function loadDesktopModule(path, callback, fallback) {
-  let settled = false;
-  const fail = (error) => {
-    if (settled) {
-      return;
-    }
-    settled = true;
-    console.error(error);
-    if (typeof fallback === "function") {
-      try {
-        fallback();
-      } catch (fallbackError) {
-        console.error(fallbackError);
-      }
-    }
-  };
-  import(path)
-    .then((module) => {
-      if (settled) {
-        return;
-      }
-      try {
-        callback(module);
-        settled = true;
-      } catch (error) {
-        fail(error);
-      }
-    })
-    .catch(fail);
-}
-
 function main() {
   initCopyDelegation();
   initLoginForm();
@@ -107,47 +72,21 @@ function main() {
     syncChatSessionMarker();
   }
   initShell();
-  const desktop = isDesktopRuntime();
-  if (desktop && qs("[data-shell]")) {
-    loadDesktopModule("./desktop-gateway.js", (module) => module.initDesktopGateway());
-  }
   const page = document.body.dataset.page || "";
   if (page === "dashboard") {
     initDashboard();
   } else if (page === "providers") {
     initProviders();
-    if (desktop) {
-      loadDesktopModule("./desktop-providers.js", (module) => module.initDesktopProviders());
-    }
   } else if (page === "models") {
     initModels();
   } else if (page === "playground") {
     initChat();
   } else if (page === "opencode") {
-    if (desktop) {
-      loadDesktopModule(
-        "./desktop-opencode.js",
-        (module) => module.initDesktopOpencode(),
-        () => initOpencode(),
-      );
-    } else {
-      initOpencode();
-    }
+    initOpencode();
   } else if (page === "logs") {
     initLogs();
   } else if (page === "settings") {
-    if (desktop) {
-      loadDesktopModule(
-        "./desktop-settings.js",
-        (module) => {
-          module.initDesktopSettings();
-          initSettings();
-        },
-        () => initSettings(),
-      );
-    } else {
-      initSettings();
-    }
+    initSettings();
   }
 }
 

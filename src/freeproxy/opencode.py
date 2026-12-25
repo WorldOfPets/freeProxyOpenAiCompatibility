@@ -31,9 +31,9 @@ import httpx
 from pydantic import ValidationError
 
 from . import opencode_install, paths
+from .auth.fslinks import is_link_like
 from .cli_io import make_output_robust
 from .config import Settings, validation_errors
-from .fslinks import is_link_like
 from .http_safety import InsecureHTTPError, check_http_key_safety
 from .opencode_plugin import PLUGIN_RELATIVE_PATH
 from .opencode_plugin import ensure_plugin as _ensure_plugin
@@ -387,29 +387,19 @@ def _gateway_problem(base_url: str, api_key: str) -> tuple[str, str] | None:
 
 
 def _example_path() -> Path | None:
-    """Find ``examples/opencode.jsonc`` in the workspace/checkout, then runtime."""
+    """Find ``examples/opencode.jsonc`` in the checkout or above the workspace."""
     package = Path(__file__).resolve()
     cwd = paths.working_dir().resolve()
-    runtime_root = paths.runtime_root()
-    runtime_resolved = runtime_root.resolve() if runtime_root is not None else None
-
-    def inside_runtime(path: Path) -> bool:
-        return runtime_resolved is not None and (
-            path == runtime_resolved or runtime_resolved in path.parents
-        )
-
     seen: set[Path] = set()
-    for start in (cwd, package):
-        if inside_runtime(start):
-            continue
-        for parent in (start, *start.parents):
+    for start in (package, cwd):
+        for parent in start.parents:
             if parent in seen:
                 continue
             seen.add(parent)
             candidate = parent / EXAMPLE_RELATIVE
             if candidate.is_file():
                 return candidate
-    return paths.runtime_asset("examples", CONFIG_NAME)
+    return None
 
 
 def _strip_jsonc_comments(text: str) -> str:
