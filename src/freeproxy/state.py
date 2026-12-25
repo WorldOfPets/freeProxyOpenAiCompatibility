@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from . import paths
-from .auth.fslinks import chmod_no_follow, is_link_like
+from .fslinks import chmod_no_follow, is_link_like
 
 STATE_DIR_NAME = paths.POSIX_APP_NAME
 PID_FILENAME = "gateway.pid"

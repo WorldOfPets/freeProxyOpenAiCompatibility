@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from .. import down, paths, state, up
-from ..auth.fslinks import is_link_like
 from ..config import env_flag
 from ..down import DownError
+from ..fslinks import is_link_like
 from ..sanitize import safe_path
 from ..setup.backup import atomic_write_bytes
 from .envelope import EXIT_USAGE, ContractError, secret_values
@@ -303,6 +303,31 @@ def _remove_new_env(path: Path) -> bool:
     return True
 
 
+def _rollback_init_error(
+    message: str,
+    hint: str | None,
+    plan: up.EnvPlan,
+    config_path: Path,
+    config_dir_existed: bool,
+) -> ContractError:
+    env_created = plan.action == "create"
+    env_removed = _remove_new_env(plan.path) if env_created else False
+    if not config_dir_existed:
+        with suppress(OSError):
+            config_path.parent.rmdir()
+    return ContractError(
+        "init_failed",
+        message,
+        hint=hint,
+        details={
+            "env_created": env_created,
+            "env_removed": env_removed,
+            "config_exists": config_path.is_file(),
+            "providers_file": safe_path(config_path),
+        },
+    )
+
+
 def init_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
     del args
     cwd = paths.working_dir().resolve()
@@ -330,26 +355,22 @@ def init_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
                 f"cannot prepare .env ({exc.strerror or type(exc).__name__}).",
                 hint="Check the working directory permissions.",
             ) from None
+        if plan.action == "create" and not up._loopback_ui_reasons(  # noqa: SLF001
+            plan.values, os.environ, None
+        ):
+            try:
+                up.clear_fresh_admin_key(plan.path)
+            except up.UpError as exc:
+                raise _rollback_init_error(
+                    exc.message, exc.hint, plan, config_path, config_dir_existed
+                ) from None
 
     if template_bytes is not None:
         try:
             _write_providers_config(config_path, template_bytes)
         except ContractError as exc:
-            env_created = plan.action == "create"
-            env_removed = _remove_new_env(plan.path) if env_created else False
-            if not config_dir_existed:
-                with suppress(OSError):
-                    config_path.parent.rmdir()
-            raise ContractError(
-                "init_failed",
-                exc.message,
-                hint=exc.hint,
-                details={
-                    "env_created": env_created,
-                    "env_removed": env_removed,
-                    "config_exists": config_path.is_file(),
-                    "providers_file": safe_path(config_path),
-                },
+            raise _rollback_init_error(
+                exc.message, exc.hint, plan, config_path, config_dir_existed
             ) from None
     config_action = "created" if template is not None else "existing"
     secrets = secret_values()

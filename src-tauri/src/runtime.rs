@@ -374,16 +374,10 @@ fn cleanup_stale_versions(runtime_parent: &Path, base_version: &str, keep: &str)
 }
 
 fn ensure_runtime_parent(app_home: &Path) -> Result<PathBuf, String> {
-    if let Some(link) = platform::first_link_like_ancestor(app_home) {
-        return Err(format!(
-            "FP_HOME or an ancestor is a link or junction: {}",
-            link.display()
-        ));
-    }
     let runtime_parent = app_home.join("runtime");
-    if let Some(link) = platform::first_link_like_ancestor(&runtime_parent) {
+    if let Some(link) = platform::first_link_like_below(&runtime_parent, app_home) {
         return Err(format!(
-            "the runtime directory or an ancestor is a link or junction: {}",
+            "the runtime directory or a component below it is a link or junction: {}",
             link.display()
         ));
     }
@@ -397,15 +391,21 @@ fn ensure_runtime_parent(app_home: &Path) -> Result<PathBuf, String> {
     builder
         .create(app_home)
         .map_err(|_| "cannot create the application data directory".to_string())?;
-    if let Some(link) = platform::first_link_like_ancestor(&runtime_parent) {
+    if let Some(link) = platform::first_link_like_below(&runtime_parent, app_home) {
         return Err(format!(
-            "the runtime directory or an ancestor is a link or junction: {}",
+            "the runtime directory or a component below it is a link or junction: {}",
             link.display()
         ));
     }
     builder
         .create(&runtime_parent)
         .map_err(|_| "cannot create the runtime directory".to_string())?;
+    if let Some(link) = platform::first_link_like_below(&runtime_parent, app_home) {
+        return Err(format!(
+            "the runtime directory or a component below it is a link or junction: {}",
+            link.display()
+        ));
+    }
     let meta = fs::symlink_metadata(&runtime_parent)
         .map_err(|_| "cannot inspect the runtime directory".to_string())?;
     if platform::is_link_like(&runtime_parent) || !meta.file_type().is_dir() {
@@ -696,17 +696,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rejects_symlinked_fp_home_and_runtime_parent() {
+    fn allows_symlinked_trusted_ancestor_and_rejects_runtime_links() {
         let dir = temp_dir("runtime-parent-link");
         let entry = expected_entrypoint();
         let zip_path = dir.join("runtime.zip");
         write_zip(&zip_path, &valid_entries(entry, &manifest_json(entry)));
-        let real_home = dir.join("real-home");
-        fs::create_dir_all(&real_home).unwrap();
-        let link_home = dir.join("link-home");
-        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
-        assert!(ensure_runtime(&link_home, &zip_path).is_err());
 
+        // A link above the trusted FP_HOME boundary (like /home -> /var/home)
+        // is allowed.
+        let real_parent = dir.join("real-parent");
+        fs::create_dir_all(&real_parent).unwrap();
+        let link_parent = dir.join("link-parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let linked_home = link_parent.join("home");
+        let info = ensure_runtime(&linked_home, &zip_path).expect("trusted ancestor link");
+        assert!(info.entrypoint.is_file());
+
+        // A link at runtime/ below FP_HOME is rejected.
         let home = dir.join("home");
         let runtime_parent = home.join("runtime");
         fs::create_dir_all(&home).unwrap();
@@ -716,6 +722,7 @@ mod tests {
         assert!(ensure_runtime(&home, &zip_path).is_err());
         assert!(fs::read_dir(&outside).unwrap().next().is_none());
 
+        // A link at the version root below runtime/ is rejected.
         let target = dir.join("outside-root");
         fs::create_dir_all(&target).unwrap();
         let plain_home = dir.join("plain-home");

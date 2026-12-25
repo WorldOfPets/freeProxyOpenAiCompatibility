@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 
 from . import paths
-from .auth.fslinks import is_link_like
+from .fslinks import is_link_like
 from .setup.backup import atomic_write_bytes
 
 PLUGIN_MARKER = "// Managed by FreeProxyAPI (freeproxy-opencode). Do not edit manually."

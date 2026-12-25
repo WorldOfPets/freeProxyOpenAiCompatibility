@@ -99,22 +99,100 @@ pub(crate) fn is_link_like(path: &Path) -> bool {
     }
 }
 
-/// Return the first link-like path component in *path* or its ancestors.
-pub(crate) fn first_link_like_ancestor(path: &Path) -> Option<PathBuf> {
-    let absolute = if path.is_absolute() {
+fn lexical_absolute(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(path)
     };
-    for candidate in absolute.ancestors() {
-        if candidate.as_os_str().is_empty() {
-            break;
-        }
-        if is_link_like(candidate) {
-            return Some(candidate.to_path_buf());
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
         }
     }
+    if normalized.as_os_str().is_empty() {
+        Some(PathBuf::from("."))
+    } else {
+        Some(normalized)
+    }
+}
+
+fn user_home() -> Option<PathBuf> {
+    let get = |name: &str| std::env::var(name).ok();
+    let value = if cfg!(windows) {
+        env_trimmed(&get, "USERPROFILE").or_else(|| env_trimmed(&get, "HOME"))
+    } else {
+        env_trimmed(&get, "HOME").or_else(|| env_trimmed(&get, "USERPROFILE"))
+    };
+    value.map(PathBuf::from)
+}
+
+fn walk_link_like(path: &Path, stop: Option<&Path>) -> Option<PathBuf> {
+    let mut current = lexical_absolute(path)?;
+    loop {
+        if stop.is_some_and(|stop| current == stop) {
+            break;
+        }
+        if is_link_like(&current) {
+            return Some(current);
+        }
+        let parent = current.parent()?;
+        if parent == current {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
     None
+}
+
+/// Return the first link-like component strictly below the deepest trusted
+/// boundary (cwd, app home, user home or temp dir), mirroring Python
+/// ``state.first_link_like_ancestor``.
+pub(crate) fn first_link_like_ancestor(path: &Path) -> Option<PathBuf> {
+    let target = lexical_absolute(path)?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    candidates.push(current_app_home());
+    if let Some(home) = user_home() {
+        candidates.push(home);
+    }
+    candidates.push(std::env::temp_dir());
+    let mut stop: Option<PathBuf> = None;
+    for candidate in candidates {
+        let Some(root) = lexical_absolute(&candidate) else {
+            continue;
+        };
+        if target.starts_with(&root) {
+            let deeper = stop
+                .as_ref()
+                .map(|current| root.components().count() > current.components().count())
+                .unwrap_or(true);
+            if deeper {
+                stop = Some(root);
+            }
+        }
+    }
+    walk_link_like(&target, stop.as_deref())
+}
+
+/// Check link-like components from *path* up to but excluding *boundary*.
+pub(crate) fn first_link_like_below(path: &Path, boundary: &Path) -> Option<PathBuf> {
+    let target = lexical_absolute(path)?;
+    let Some(boundary) = lexical_absolute(boundary) else {
+        return first_link_like_ancestor(path);
+    };
+    if !target.starts_with(&boundary) {
+        return first_link_like_ancestor(path);
+    }
+    walk_link_like(&target, Some(&boundary))
 }
 
 pub fn current_app_home() -> PathBuf {

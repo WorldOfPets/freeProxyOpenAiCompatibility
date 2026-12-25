@@ -105,6 +105,7 @@ pub fn timeout_for_command(command_name: &str) -> Duration {
     match command_name {
         "gateway_start" | "gateway_restart" => Duration::from_secs(240),
         "gateway_status" => Duration::from_secs(30),
+        "gateway_stop" => Duration::from_secs(180),
         "settings_get" | "settings_set" => Duration::from_secs(15),
         "browser_deps_check" => Duration::from_secs(60),
         "opencode_release_info" => Duration::from_secs(30),
@@ -232,6 +233,7 @@ mod tests {
     fn timeouts_match_the_contract() {
         assert_eq!(timeout_for_command("gateway_start"), Duration::from_secs(240));
         assert_eq!(timeout_for_command("gateway_restart"), Duration::from_secs(240));
+        assert_eq!(timeout_for_command("gateway_stop"), Duration::from_secs(180));
         assert_eq!(timeout_for_command("gateway_status"), Duration::from_secs(30));
         assert_eq!(timeout_for_command("settings_get"), Duration::from_secs(15));
         assert_eq!(timeout_for_command("settings_set"), Duration::from_secs(15));

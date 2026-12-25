@@ -23,7 +23,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from .auth.fslinks import is_link_like
+from .fslinks import is_link_like
 
 APP_DIR_NAME = "FreeProxyAPI"
 POSIX_APP_NAME = "freeproxy"

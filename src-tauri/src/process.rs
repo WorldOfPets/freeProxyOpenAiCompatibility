@@ -120,21 +120,23 @@ pub(crate) fn taskkill_command(pid: u32) -> (std::path::PathBuf, Vec<String>) {
 }
 
 #[cfg(windows)]
-pub(crate) fn kill_process_tree(pid: u32, _force: bool) {
+fn run_taskkill(program: &std::path::Path, args: &[String]) -> bool {
     use std::process::Stdio;
-    let (program, args) = taskkill_command(pid);
     let mut command = Command::new(program);
     command
-        .args(&args)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let _ = command.status();
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x0800_0000);
+    command.status().map(|status| status.success()).unwrap_or(false)
+}
+
+#[cfg(windows)]
+pub(crate) fn kill_process_tree(pid: u32, _force: bool) -> bool {
+    let (program, args) = taskkill_command(pid);
+    run_taskkill(&program, &args)
 }
 
 #[cfg(unix)]
@@ -145,26 +147,25 @@ fn kill_process_tree_unix(pid: u32, force: bool) {
     }
 }
 
-#[cfg(unix)]
-fn kill_child_tree(pid: u32, force: bool) {
-    kill_process_tree_unix(pid, force);
-}
-
-#[cfg(windows)]
-fn kill_child_tree(pid: u32, force: bool) {
-    kill_process_tree(pid, force);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn kill_child_tree(pid: u32, force: bool) {
-    let _ = (pid, force);
-}
-
 fn kill_child(child: &mut Child, pid: u32, mode: KillMode, force: bool) {
     if mode == KillMode::Direct {
         let _ = child.kill();
-    } else {
-        kill_child_tree(pid, force);
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if !kill_process_tree(pid, force) {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(unix)]
+    {
+        kill_process_tree_unix(pid, force);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, force);
+        let _ = child.kill();
     }
 }
 
@@ -364,6 +365,13 @@ mod tests {
         );
         assert!(matches!(outcome, BoundedOutcome::Completed(_)));
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn taskkill_missing_program_reports_failure_for_fallback() {
+        let missing = std::env::temp_dir().join("definitely-missing-taskkill.exe");
+        assert!(!run_taskkill(&missing, &taskkill_args(42)));
     }
 
     #[cfg(windows)]

@@ -31,9 +31,9 @@ import httpx
 from pydantic import ValidationError
 
 from . import opencode_install, paths
-from .auth.fslinks import is_link_like
 from .cli_io import make_output_robust
 from .config import Settings, validation_errors
+from .fslinks import is_link_like
 from .http_safety import InsecureHTTPError, check_http_key_safety
 from .opencode_plugin import PLUGIN_RELATIVE_PATH
 from .opencode_plugin import ensure_plugin as _ensure_plugin

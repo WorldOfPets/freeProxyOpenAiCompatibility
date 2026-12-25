@@ -382,6 +382,14 @@ fn stop_result(state: &AppState, value: Value) -> Value {
     value
 }
 
+fn close_old_window(app: &AppHandle, label: &str) {
+    if let Some(old) = app.get_webview_window(label) {
+        if old.close().is_err() {
+            let _ = old.destroy();
+        }
+    }
+}
+
 fn success_envelope(command: &str, data: Value) -> Value {
     envelope::success(command, data)
 }
@@ -920,9 +928,7 @@ pub async fn open_ui(app: AppHandle, request: OpenUiRequest) -> Value {
         return backend_unavailable("open_ui", "cannot show the gateway UI window.");
     }
     let _ = window.set_focus();
-    if let Some(old) = app.get_webview_window(&old_label) {
-        let _ = old.close();
-    }
+    close_old_window(&app, &old_label);
     flow.current_label = label;
     flow.kind = WindowKind::Remote(origin.origin.clone());
     success_envelope("open_ui", json!({"url": url}))
@@ -958,9 +964,7 @@ pub async fn show_launcher(app: AppHandle) -> Value {
         return backend_unavailable("show_launcher", "cannot show the launcher window.");
     }
     let _ = window.set_focus();
-    if let Some(old) = app.get_webview_window(&old_label) {
-        let _ = old.close();
-    }
+    close_old_window(&app, &old_label);
     flow.current_label = label;
     flow.kind = WindowKind::Launcher;
     success_envelope("show_launcher", json!({"url": url.as_str()}))

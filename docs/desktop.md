@@ -13,7 +13,7 @@
   `window.freeProxy.invoke`; веб без них не меняется, десктопные `desktop-*.js`/CSS скрыты.
 
 Одно видимое окно: `main` при старте, затем `main-<n>` на каждом переходе лаунчер ↔ `/ui` (новое скрытое, показ,
-фокус, закрытие старого; метки не переиспользуются). 1180x780, минимум 960x640, центр, заголовок FreeProxyAPI.
+фокус, закрытие/уничтожение старого; метки не переиспользуются). 1180x780, минимум 960x640, центр, заголовок FreeProxyAPI.
 Навигация - только локальный origin (`tauri://localhost` POSIX, `http://tauri.localhost` Windows) и подтверждённый
 loopback-origin шлюза с `/ui`/`/ui/*`; внешние http(s)-ссылки открывает opener из Rust, новые окна запрещены. закрытие окна не останавливает шлюз.
 
@@ -31,16 +31,16 @@ runtime, а пишет `.env`/`opencode.jsonc` в `paths.working_dir()` (FP_HOME
 Rust: `FP_HOME` = `paths.app_home()` (`%LOCALAPPDATA%\FreeProxyAPI`, `${XDG_DATA_HOME:-~/.local/share}/freeproxy`; явный
 `FP_HOME`). Версия каталога - `<freeproxy_version>-py<python_version>-<build_id>` (`built_at`/хэш манифеста);
 распаковка в `FP_HOME/runtime/<version>/` через staging и атомарное переименование; старые сборки той же базовой версии
-удаляются, переиспользование лишь при совпавших манифесте и версии. Отклоняются link-like `FP_HOME`/`runtime`/root и
-предки, traversal, `\`, `:`, NUL, symlink/особые файлы, шифрование, >50000 записей, >2 GiB распаковки, >64 KiB
+удаляются, переиспользование лишь при совпавших манифесте и версии. Отклоняются link-like `FP_HOME`/`runtime`/root
+ниже cwd/app-home/home/temp, traversal, `\`, `:`, NUL, symlink/особые файлы, шифрование, >50000 записей, >2 GiB распаковки, >64 KiB
 манифеста; entrypoint совпадает с платформой (0755 POSIX). `runtime` - 0700, осиротевшие `.staging-*` чистятся; ошибки -
 `gateway_missing`.
 
 Команды: `<entrypoint> -I -m freeproxy.contract.cli <args>`, cwd и `FP_HOME` в данных; stdout - один JSON-envelope
 (`backend_unavailable` при сбое запуска/разбора), ctl-envelope - как есть, секреты не логируются. stdout/stderr ≤4 MiB
-(`backend_unavailable` при переполнении; у задач тоже). Таймауты: start/restart 240 с (`start_timeout` +
+(`backend_unavailable` при переполнении; у задач тоже). Таймауты: start/restart/stop 240/180 с (`start_timeout` +
 `timeout_seconds`), status 30 с, settings 15 с, deps-check 60 с, release-info 30 с, остальные 60 с (`backend_timeout`);
-процесс убивается, дожидается, потоки чтения не висят.
+процесс убивается, дожидается, чтение не висит.
 
 ## Пользовательские сценарии
 
@@ -75,7 +75,7 @@ capability на метку, `show_launcher` возвращает свежее л
 Права: локальная capability `launcher` (`local: true`, `windows: ["main*"]`) даёт `allow-*` 28 команд для меток
 `main*`; JS-прав shell/fs/dialog/opener нет. Новое удалённое окно получает capability только с 25 командами `/ui` (без
 `settings_set`, `open_ui`, `auth_login_state`) для точного `http://127.0.0.1:<port>`/`localhost:<port>` и уникальной
-метки; старое окно закрывается. Capability в памяти до перезапуска, но привязана к закрытой метке.
+метки; старое окно закрывается/уничтожается. Capability в памяти до перезапуска, но привязана к закрытой метке.
 
 ## Безопасность
 

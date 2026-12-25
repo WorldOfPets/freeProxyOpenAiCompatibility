@@ -1106,11 +1106,75 @@ def test_init_is_non_interactive_and_never_returns_keys(
         value = values.get(name)
         if value:
             assert value not in out
+    assert values.get("FP_ADMIN_API_KEY") in (None, "")
+    assert values.get("FP_LOCAL_UI") == "1"
     assert data["config"]["action"] == "created"
     assert data["cwd"] == safe_path(tmp_path)
     assert data["env"]["path"] == safe_path(tmp_path / ".env")
     assert data["config"]["providers_file"] == safe_path(tmp_path / "config" / "providers.json")
     assert (tmp_path / "config" / "providers.json").is_file()
+
+
+def test_init_preserves_existing_admin_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    admin_key = "admin-existing-0123456789abcdef"
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        f"FP_HOST=127.0.0.1\nFP_PORT=8080\nFP_API_KEYS={KEY}\nFP_ADMIN_API_KEY={admin_key}\n",
+        encoding="utf-8",
+    )
+    before = env_path.read_bytes()
+
+    code, payload, out, _ = _run_ctl(capsys, "init")
+
+    assert code == 0
+    assert payload["data"]["env"]["action"] == "existing"
+    assert env_path.read_bytes() == before
+    assert dotenv_values(env_path).get("FP_ADMIN_API_KEY") == admin_key
+    assert dotenv_values(env_path).get("FP_LOCAL_UI") != "1"
+    assert admin_key not in out
+
+
+def test_init_keeps_generated_admin_key_for_non_loopback_process_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FP_HOST", "0.0.0.0")
+
+    code, payload, out, _ = _run_ctl(capsys, "init")
+
+    assert code == 0
+    values = dotenv_values(tmp_path / ".env")
+    admin_key = values.get("FP_ADMIN_API_KEY")
+    assert admin_key
+    assert admin_key not in out
+    assert values.get("FP_LOCAL_UI") != "1"
+    assert payload["command"] == "init"
+
+
+def test_init_clear_admin_failure_rolls_back_new_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def deny(_path: Path) -> None:
+        raise up.UpError("clear denied", "fix permissions", code="start_failed")
+
+    monkeypatch.setattr(up, "clear_fresh_admin_key", deny)
+
+    code, payload, out, _ = _run_ctl(capsys, "init")
+
+    assert code == 1
+    assert payload["command"] == "init"
+    assert payload["error"]["code"] == "init_failed"
+    assert payload["error"]["details"]["env_created"] is True
+    assert payload["error"]["details"]["env_removed"] is True
+    assert payload["error"]["details"]["config_exists"] is False
+    assert not (tmp_path / ".env").exists()
+    assert not (tmp_path / "config").exists()
+    assert out.count("\n") == 1
 
 
 def test_init_refuses_link_like_config_dir(

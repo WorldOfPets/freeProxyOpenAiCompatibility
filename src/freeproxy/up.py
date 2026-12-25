@@ -612,6 +612,22 @@ def _clear_admin_key(
     return "cleared"
 
 
+def clear_fresh_admin_key(path: Path) -> None:
+    """Clear a just-generated admin key and enable keyless loopback UI.
+
+    Only for a freshly created ``.env``: no backup is written and the file is
+    rewritten atomically with mode 0600. Raises :class:`UpError` if the file is
+    missing or cannot be updated.
+    """
+    result = _clear_admin_key(path, dry_run=False, backup=False)
+    if result not in {"cleared", "unchanged"}:
+        raise UpError(
+            f"cannot enable keyless loopback UI in {path}.",
+            "Re-run init or edit .env manually.",
+            code="start_failed",
+        )
+
+
 def ensure_env(
     cwd: Path,
     *,
