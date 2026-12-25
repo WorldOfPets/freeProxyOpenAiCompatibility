@@ -3,10 +3,12 @@
 
 Serves ``desktop-ui/`` over loopback, injects a fake ``__TAURI__.core.invoke``
 bridge returning contract JSON envelopes, and drives Playwright Chromium
-through: the first-run wizard (provider, login, deps, download, final check
-writing ``wizard_completed``, open chat), startup and stopped-gateway error
-paths, download busy/cancel paths, and footer/button layout at 1180x780,
-960x640 and 360x640. No gateway process, profile, secret or network is used.
+through: the first-run wizard (provider, login, deps including manual
+fallback, download, final check writing ``wizard_completed``, open chat),
+startup and stopped-gateway error paths, download busy/cancel paths, found
+browser with tool-only dependency packages, and footer/button layout at
+1180x780, 960x640 and 360x640. No gateway process, profile, secret or network
+is used.
 
 Usage:
 
@@ -326,7 +328,7 @@ def scenario_wizard_flow(browser: Any, base: str, report: Report) -> None:
         wait_for_text(page, ".status-row__text", "Chromium найден.", timeout=8000)
         wait_for_text(page, '[data-slot="primary"]', "Дальше")
         done_text = text(page, '[data-progress-slot="true"]')
-        report.ok("Chromium сохранён в папке приложения." in done_text, "download done message")
+        report.ok("Chromium сохранён в кэше Playwright." in done_text, "download done message")
 
         page.locator('[data-slot="primary"]').click()
         wait_for_text(page, "h1", "Готово! Шлюз работает")
@@ -487,11 +489,182 @@ def scenario_download_busy_cancel(browser: Any, base: str, report: Report) -> No
         wait_for_text(page, ".status-row__text", "Chromium найден.", timeout=8000)
         wait_for_text(page, '[data-slot="primary"]', "Дальше")
         done_text = text(page, '[data-progress-slot="true"]')
-        report.ok("Chromium сохранён в папке приложения." in done_text, "retry success message")
+        report.ok("Chromium сохранён в кэше Playwright." in done_text, "retry success message")
         warnings = page.locator(".error-region .inline-warning").count()
         report.equal(warnings, 0, "busy warning cleared after retry")
 
     run_scenario(browser, base, report, "download-busy-cancel", handler, body)
+
+
+def scenario_found_browser_with_deps(browser: Any, base: str, report: Report) -> None:
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(
+                cmd, done=False, step=4, provider="deepseek", auth=["deepseek"], ready=True
+            )
+        if cmd == "browser_status":
+            return ok(cmd, {"available": True, "channel": "chrome", "version": "138.0"})
+        if cmd == "browser_deps_check":
+            return ok(
+                cmd,
+                {
+                    "supported": True,
+                    "packages": ["xvfb", "fonts-noto-color-emoji"],
+                    "manual_command": "sudo apt-get install -y xvfb fonts-noto-color-emoji",
+                },
+            )
+        if cmd == "settings_set":
+            return ok(cmd, {"saved": True})
+        if cmd == "job_state":
+            return ok(cmd, {"running": False, "result": None})
+        if cmd == "gateway_status":
+            return gateway_ok(cmd, up=True)
+        if cmd == "gateway_start":
+            return err(cmd, "backend_unavailable", "step 5 gateway start is not part of this test")
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        page.locator("h1").filter(has_text="Браузер для входа").wait_for(timeout=6000)
+        wait_for_text(page, ".status-row__text", "Chrome найден.")
+        report.equal(text(page, '[data-slot="primary"]'), "Дальше", "found browser primary")
+        report.equal(
+            text(page, '[data-slot="secondary"]'), "Проверить снова", "found browser secondary"
+        )
+        warning = page.locator(".warning-region .inline-warning").filter(
+            has_text="Chromium не запустится"
+        )
+        report.ok(warning.is_hidden(), "deps warning hidden for found browser")
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, "[data-top-step]", "Шаг 5 из 5")
+        saved = [
+            args
+            for cmd, args in calls
+            if cmd == "settings_set" and args.get("patch", {}).get("wizard_step") == 5
+        ]
+        report.equal(saved, [{"patch": {"wizard_step": 5}}], "found browser advances to step 5")
+
+    run_scenario(browser, base, report, "found-browser-with-deps", handler, body)
+
+
+def scenario_deps_manual_fallback(browser: Any, base: str, report: Report) -> None:
+    s: dict[str, Any] = {"started": False, "polls": 0}
+
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(
+                cmd, done=False, step=4, provider="deepseek", auth=["deepseek"], ready=False
+            )
+        if cmd == "browser_status":
+            return browser_ok(cmd, False)
+        if cmd == "browser_deps_check":
+            return ok(
+                cmd,
+                {
+                    "supported": True,
+                    "packages": ["libnss3"],
+                    "manual_command": "sudo apt-get install -y libnss3",
+                },
+            )
+        if cmd == "browser_deps_install_start":
+            s["started"] = True
+            return ok(cmd, {"running": True})
+        if cmd == "job_state":
+            if args.get("job") == "browser_deps":
+                if not s["started"]:
+                    return ok(cmd, {"running": False, "result": None})
+                s["polls"] += 1
+                if s["polls"] == 1:
+                    return ok(cmd, {"running": True, "result": None})
+                return ok(
+                    cmd,
+                    {
+                        "running": False,
+                        "result": ok(
+                            "browser_deps_install",
+                            {
+                                "supported": False,
+                                "manual_command": "python -m playwright install-deps chromium",
+                            },
+                        ),
+                    },
+                )
+            return ok(cmd, {"running": False, "result": None})
+        if cmd == "settings_set":
+            return ok(cmd, {"saved": True})
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        page.locator("h1").filter(has_text="Браузер для входа").wait_for(timeout=6000)
+        wait_for_text(page, '[data-slot="primary"]', "Установить библиотеки")
+        warning = page.locator(".warning-region .inline-warning").filter(
+            has_text="Chromium не запустится"
+        )
+        report.ok(warning.is_visible(), "deps warning before unsupported install")
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, '[data-slot="primary"]', "Скачать Chromium", timeout=8000)
+        report.equal(
+            text(page, '[data-slot="primary"]'), "Скачать Chromium", "manual fallback primary"
+        )
+        report.equal(
+            text(page, '[data-slot="secondary"]'), "Проверить снова", "manual fallback secondary"
+        )
+        report.ok(warning.is_visible(), "manual fallback warning visible")
+        report.ok(
+            "python -m playwright install-deps chromium" in text(page, ".warning-region"),
+            "manual command shown",
+        )
+        report.ok(
+            page.locator(".warning-region .copy-button").count() >= 1,
+            "manual command copy button",
+        )
+        report.equal(page.locator(".error-region").inner_text().strip(), "", "fallback error empty")
+
+    run_scenario(browser, base, report, "deps-manual-fallback", handler, body)
+
+
+def scenario_deps_check_manual_fallback(browser: Any, base: str, report: Report) -> None:
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(
+                cmd, done=False, step=4, provider="deepseek", auth=["deepseek"], ready=False
+            )
+        if cmd == "browser_status":
+            return browser_ok(cmd, False)
+        if cmd == "browser_deps_check":
+            return ok(
+                cmd,
+                {
+                    "supported": False,
+                    "packages": [],
+                    "manual_command": "python -m playwright install-deps chromium",
+                },
+            )
+        if cmd == "job_state":
+            return ok(cmd, {"running": False, "result": None})
+        if cmd == "settings_set":
+            return ok(cmd, {"saved": True})
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        page.locator("h1").filter(has_text="Браузер для входа").wait_for(timeout=6000)
+        wait_for_text(page, '[data-slot="primary"]', "Скачать Chromium")
+        warning = page.locator(".warning-region .inline-warning").filter(
+            has_text="Chromium не запустится"
+        )
+        report.ok(warning.is_visible(), "manual check warning visible")
+        report.ok(
+            "python -m playwright install-deps chromium" in text(page, ".warning-region"),
+            "manual check command shown",
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'), "Скачать Chromium", "unsupported distro primary"
+        )
+        report.ok(
+            page.locator(".warning-region .copy-button").count() >= 1,
+            "manual check copy button",
+        )
+
+    run_scenario(browser, base, report, "deps-check-manual-fallback", handler, body)
 
 
 def scenario_layout(browser: Any, base: str, report: Report, width: int, height: int) -> None:
@@ -591,6 +764,9 @@ def main() -> int:
                 scenario_wizard_flow(browser, base, report)
                 scenario_startup_and_gateway(browser, base, report)
                 scenario_download_busy_cancel(browser, base, report)
+                scenario_found_browser_with_deps(browser, base, report)
+                scenario_deps_manual_fallback(browser, base, report)
+                scenario_deps_check_manual_fallback(browser, base, report)
                 for width, height in VIEWPORTS:
                     scenario_layout(browser, base, report, width, height)
             finally:

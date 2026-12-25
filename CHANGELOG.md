@@ -79,6 +79,12 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Fixed
 
+- Desktop launcher browser step and Settings no longer block a found
+  Chrome/Chromium with Playwright-only system packages, show the manual
+  `playwright install-deps` command when automatic dependency installation is
+  unsupported instead of repeating the install button, keep the download action
+  disabled while dependencies install, and describe Chromium downloads as the
+  Playwright cache instead of the application folder (#256).
 - `provider_not_configured` (missing or unreadable token/credentials) is now
   non-parkable: the request does not wait `FP_VERIFICATION_HOLD_SECONDS` (90 s)
   or open a HITL session, but immediately falls back to the next alias target

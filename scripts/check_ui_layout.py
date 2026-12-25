@@ -23,6 +23,9 @@ before, during and after:
 - legacy chat storage keys are cleared on reload without a session marker;
 - 401 session expiry redirects to /ui/login, clears chat storage and keeps the
   gateway pill online;
+- desktop /ui settings browser panel: a found browser hides the tool-deps
+  warning, an unsupported dependency check or install shows the manual command,
+  and the download button is disabled while dependencies install;
 - console/page errors and external requests at every viewport.
 
 Viewports: 360x844, 600x900, 768x900, 960x640, 1180x780 and 1440x900 px.
@@ -1473,6 +1476,244 @@ def run_viewport(
     check_session_expiry(browser, base, width, height, scheme, report)
 
 
+def _desktop_browser_envelope(command: str, data: dict[str, Any]) -> dict[str, Any]:
+    return {"schema_version": 1, "ok": True, "command": command, "data": data, "warnings": []}
+
+
+def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> None:
+    """Desktop /ui settings: deps warnings, manual fallback and install busy state."""
+    print("[desktop-settings/browser]")
+    manual = "python -m playwright install-deps chromium"
+    cases = (
+        (
+            "found-with-deps",
+            {"available": True, "channel": "chrome", "version": "138.0"},
+            {
+                "supported": True,
+                "packages": ["xvfb", "fonts-noto-color-emoji"],
+                "manual_command": "sudo apt-get install -y xvfb fonts-noto-color-emoji",
+            },
+            None,
+        ),
+        (
+            "missing-supported",
+            {"available": False, "channel": None, "version": None},
+            {
+                "supported": True,
+                "packages": ["libnss3"],
+                "manual_command": "sudo apt-get install -y libnss3",
+            },
+            None,
+        ),
+        (
+            "missing-unsupported",
+            {"available": False, "channel": None, "version": None},
+            {"supported": False, "packages": [], "manual_command": manual},
+            None,
+        ),
+        (
+            "install-unsupported",
+            {"available": False, "channel": None, "version": None},
+            {
+                "supported": True,
+                "packages": ["libnss3"],
+                "manual_command": "sudo apt-get install -y libnss3",
+            },
+            manual,
+        ),
+    )
+    for label, browser_data, deps_data, install_manual in cases:
+        page = browser.new_page(viewport={"width": 1180, "height": 780})
+        errors = watch_runtime_errors(page, page.context, base)
+        state: dict[str, Any] = {"installing": False, "polls": 0, "download_started": False}
+
+        def invoke(
+            command: str,
+            args: dict[str, Any],
+            _browser: dict[str, Any] = browser_data,
+            _deps: dict[str, Any] = deps_data,
+            _manual: str | None = install_manual,
+            _state: dict[str, Any] = state,
+        ) -> dict[str, Any]:
+            if command == "app_info":
+                return _desktop_browser_envelope(
+                    command,
+                    {
+                        "version": "0.1.0",
+                        "fp_home": "/tmp/fp-home",
+                        "runtime_version": "test",
+                        "runtime_dir": "/tmp/fp-home/runtime",
+                    },
+                )
+            if command == "opencode_status":
+                return _desktop_browser_envelope(command, {"found": False})
+            if command == "browser_status":
+                return _desktop_browser_envelope(command, _browser)
+            if command == "browser_deps_check":
+                return _desktop_browser_envelope(command, _deps)
+            if command == "browser_deps_install_start":
+                if _manual is None:
+                    return {
+                        "schema_version": 1,
+                        "ok": False,
+                        "command": command,
+                        "error": {"code": "unknown_error", "message": "unexpected install"},
+                        "warnings": [],
+                    }
+                _state["installing"] = True
+                _state["polls"] = 0
+                return _desktop_browser_envelope(command, {"running": True})
+            if command == "job_state":
+                if args.get("job") == "browser_deps" and _state["installing"]:
+                    _state["polls"] += 1
+                    if _state["polls"] == 1:
+                        return _desktop_browser_envelope(command, {"running": True, "result": None})
+                    return _desktop_browser_envelope(
+                        command,
+                        {
+                            "running": False,
+                            "result": _desktop_browser_envelope(
+                                "browser_deps_install",
+                                {"supported": False, "manual_command": _manual},
+                            ),
+                        },
+                    )
+                return _desktop_browser_envelope(command, {"running": False, "result": None})
+            if command == "browser_download_start":
+                _state["download_started"] = True
+                return {
+                    "schema_version": 1,
+                    "ok": False,
+                    "command": command,
+                    "error": {"code": "unknown_error", "message": "unexpected download"},
+                    "warnings": [],
+                }
+            return _desktop_browser_envelope(command, {})
+
+        try:
+            _login(page, base)
+            page.expose_function("fakeInvoke", invoke)
+            page.add_init_script(
+                "window.isTauri = true; window.__TAURI__ = { core: { "
+                "invoke: (c, a) => window.fakeInvoke(c, a || {}) } };"
+            )
+            page.goto(f"{base}/ui/settings", wait_until="load")
+            loaded = expect_condition(
+                page,
+                "() => document.querySelector('[data-desktop-browser]') !== null && "
+                "!document.querySelector('[data-desktop-browser] .desktop-browser-skeleton')",
+                label=f"{label}: browser panel loaded",
+                report=report,
+            )
+            if not loaded:
+                continue
+            warning = "[data-desktop-browser-libs]"
+            download_button = ".desktop-browser-panel .actions-row .button--primary"
+            if label == "found-with-deps":
+                expect_condition(
+                    page,
+                    f"() => document.querySelector('{warning}').hidden === true",
+                    label=f"{label}: hidden warning for found browser",
+                    report=report,
+                )
+                expect_condition(
+                    page,
+                    f"() => document.querySelectorAll('{warning} button').length === 0",
+                    label=f"{label}: no install or copy controls",
+                    report=report,
+                )
+            elif label == "missing-supported":
+                expect_condition(
+                    page,
+                    f"() => {{ const el = document.querySelector('{warning}'); "
+                    "return !el.hidden && el.textContent.includes('Установить библиотеки'); }",
+                    label=f"{label}: warning offers install",
+                    report=report,
+                )
+                expect_condition(
+                    page,
+                    f"() => {{ const b = document.querySelector('{download_button}'); "
+                    "return b !== null && b.getAttribute('aria-disabled') !== 'true'; }",
+                    label=f"{label}: download button enabled",
+                    report=report,
+                )
+            elif label == "missing-unsupported":
+                expect_condition(
+                    page,
+                    f"(command) => {{ const el = document.querySelector('{warning}'); "
+                    "return !el.hidden && el.textContent.includes(command); }",
+                    label=f"{label}: manual command shown",
+                    report=report,
+                    arg=manual,
+                )
+                expect_condition(
+                    page,
+                    f"() => document.querySelectorAll('{warning} .copy-button').length >= 1 && "
+                    f"!Array.from(document.querySelectorAll('{warning} button')).some("
+                    "(b) => b.textContent.includes('Установить библиотеки'))",
+                    label=f"{label}: manual copy and no install button",
+                    report=report,
+                )
+            else:
+                expect_condition(
+                    page,
+                    f"() => {{ const b = document.querySelector('{download_button}'); "
+                    "return b !== null && b.getAttribute('aria-disabled') !== 'true'; }",
+                    label=f"{label}: download enabled before install",
+                    report=report,
+                )
+                install_button = page.locator(f"{warning} button").filter(
+                    has_text="Установить библиотеки"
+                )
+                if install_button.count() == 0:
+                    report.fail(f"{label}: install button missing before install")
+                    continue
+                install_button.first.click(timeout=5000)
+                expect_condition(
+                    page,
+                    f"() => {{ const b = document.querySelector('{download_button}'); "
+                    "return b !== null && b.getAttribute('aria-disabled') === 'true'; }",
+                    label=f"{label}: download disabled while installing",
+                    report=report,
+                )
+                page.evaluate(f"() => document.querySelector('{download_button}').click()")
+                page.wait_for_timeout(150)
+                if state["download_started"]:
+                    report.fail(f"{label}: download started while deps install is running")
+                else:
+                    print(f"  ok   {label}: download click ignored while installing")
+                expect_condition(
+                    page,
+                    f"(command) => {{ const el = document.querySelector('{warning}'); "
+                    "return !el.hidden && el.textContent.includes(command); }",
+                    label=f"{label}: manual command after unsupported install",
+                    report=report,
+                    arg=manual,
+                    # install poll tick runs after 500ms
+                )
+                expect_condition(
+                    page,
+                    f"() => document.querySelectorAll('{warning} .copy-button').length >= 1 && "
+                    f"!Array.from(document.querySelectorAll('{warning} button')).some("
+                    "(b) => b.textContent.includes('Установить библиотеки'))",
+                    label=f"{label}: manual copy and no install button",
+                    report=report,
+                )
+                expect_condition(
+                    page,
+                    f"() => {{ const b = document.querySelector('{download_button}'); "
+                    "return b !== null && b.getAttribute('aria-disabled') !== 'true'; }",
+                    label=f"{label}: download enabled after install result",
+                    report=report,
+                )
+            if errors:
+                report.fail(f"{label}: runtime errors: " + "; ".join(errors[:5]))
+            else:
+                print(f"  ok   {label}: no console/page errors")
+        finally:
+            page.close()
+
+
 def _parse_viewport(value: str) -> tuple[int, int]:
     """Parse ``WIDTH`` or ``WIDTHxHEIGHT`` into a viewport pair."""
     text = value.strip().lower().replace("×", "x")
@@ -1537,6 +1778,7 @@ def main() -> int:
                     for width, height in viewports:
                         for scheme in schemes:
                             run_viewport(browser, app, base, width, height, scheme, report)
+                    check_desktop_browser_settings(browser, base, report)
                 finally:
                     browser.close()
         finally:

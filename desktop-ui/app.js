@@ -1358,22 +1358,63 @@ function renderStep4(token) {
   const errorRegion = h("div", { class: "error-region" });
   const slot = h("div", { class: "progress-slot", dataset: { progressSlot: "true" } });
 
-  const unusableWarning = h("div", { class: "inline-warning", hidden: true }, [
-    h("p", { text: "Chrome найден, но не запустился. Попробуйте скачать Chromium." }),
-  ]);
   const depsList = h("ul", {});
   const depsState = h("p", { class: "deps-state", hidden: true });
-  const depsWarning = h("div", { class: "inline-warning", hidden: true }, [
+  const depsWarningText = h("p", { text: "" });
+  const depsManualCode = h("code", {});
+  const depsManualStatus = h("span", { class: "copy-status", role: "status" });
+  const depsManualCopy = h(
+    "button",
+    {
+      class: "copy-button",
+      type: "button",
+      "aria-label": "Скопировать команду установки библиотек",
+      title: "Скопировать команду установки библиотек",
+    },
+    [copyIcon(15)],
+  );
+  const depsManual = h("div", { class: "deps-manual", hidden: true }, [
     h("p", {
-      text: "Chromium не запустится: в системе не хватает компонентов. Нажмите «Установить библиотеки». Система запросит пароль администратора в своём окне — в приложении он не вводится и не сохраняется.",
+      text: "Автоматическая установка библиотек недоступна. Выполните команду в терминале и нажмите «Проверить снова»:",
     }),
-    h("details", { class: "deps-details" }, [
-      h("summary", { text: "Каких библиотек не хватает" }),
-      depsList,
-    ]),
+    h("div", { class: "api-row" }, [depsManualCode, depsManualCopy]),
+    depsManualStatus,
+  ]);
+  const depsDetails = h("details", { class: "deps-details" }, [
+    h("summary", { text: "Каких библиотек не хватает" }),
+    depsList,
+  ]);
+  const depsWarning = h("div", { class: "inline-warning", hidden: true }, [
+    depsWarningText,
+    depsManual,
+    depsDetails,
     depsState,
   ]);
-  warningRegion.append(unusableWarning, depsWarning);
+  warningRegion.append(depsWarning);
+
+  let depsCopyTimer = null;
+  depsManualCopy.addEventListener("click", async () => {
+    const value = depsManualCode.textContent || "";
+    if (!value) {
+      return;
+    }
+    if (depsCopyTimer) {
+      window.clearTimeout(depsCopyTimer);
+      depsCopyTimer = null;
+    }
+    try {
+      await copyText(value);
+      depsManualStatus.textContent = "Скопировано";
+      depsCopyTimer = window.setTimeout(() => {
+        depsCopyTimer = null;
+        if (depsManualStatus.textContent === "Скопировано") {
+          depsManualStatus.textContent = "";
+        }
+      }, 2000);
+    } catch (error) {
+      depsManualStatus.textContent = "Не удалось скопировать. Выделите текст вручную.";
+    }
+  });
 
   frame.body.append(statusRow, warningRegion, errorRegion, slot);
   setSheet([frame.frame]);
@@ -1389,6 +1430,7 @@ function renderStep4(token) {
     fromDownload: false,
     depsInstall: "idle",
     depsErrorText: null,
+    depsManual: "",
   };
 
   let stopped = false;
@@ -1404,6 +1446,7 @@ function renderStep4(token) {
   let idlePolls = 0;
   let depsIdlePolls = 0;
   let lastDepsKey = "";
+  let lastManualCommand = "";
   let lastStatusText = "";
   let slotKey = "";
 
@@ -1420,6 +1463,10 @@ function renderStep4(token) {
     if (depsTimer) {
       window.clearTimeout(depsTimer);
       depsTimer = null;
+    }
+    if (depsCopyTimer) {
+      window.clearTimeout(depsCopyTimer);
+      depsCopyTimer = null;
     }
   });
 
@@ -1454,27 +1501,37 @@ function renderStep4(token) {
     }
     setPill(pill, "warn", "Не найден");
     setStatusText(
-      "Нужен Chrome или Chromium. Можно скачать Chromium: он установится в папку приложения и не изменит систему.",
+      "Нужен Chrome или Chromium. Можно скачать Chromium в кэш Playwright: системные пакеты и настройки ОС не изменятся.",
     );
   };
 
   const updateWarningUI = () => {
-    const unusable =
-      s4.status === "missing" &&
-      s4.browser &&
-      s4.browser.available !== true &&
-      typeof s4.browser.channel === "string" &&
-      Boolean(s4.browser.channel);
-    unusableWarning.hidden = !unusable;
     const packages = s4.deps && Array.isArray(s4.deps.packages) ? s4.deps.packages : [];
-    const showDeps = packages.length > 0;
+    const manual = s4.depsManual || "";
+    const showDeps = s4.status === "missing" && (packages.length > 0 || Boolean(manual));
     depsWarning.hidden = !showDeps;
     if (!showDeps) {
       depsState.hidden = true;
       depsState.textContent = "";
+      depsManual.hidden = true;
+      depsManualCode.textContent = "";
+      depsManualStatus.textContent = "";
+      depsDetails.hidden = true;
+      depsList.replaceChildren();
       lastDepsKey = "";
+      lastManualCommand = "";
       return;
     }
+    if (manual !== lastManualCommand) {
+      lastManualCommand = manual;
+      depsManualStatus.textContent = "";
+    }
+    depsWarningText.textContent = manual
+      ? "Chromium не запустится: в системе не хватает компонентов, а автоматическая установка библиотек недоступна."
+      : "Chromium не запустится: в системе не хватает компонентов. Нажмите «Установить библиотеки». Система запросит пароль администратора в своём окне — в приложении он не вводится и не сохраняется.";
+    depsManual.hidden = !manual;
+    depsManualCode.textContent = manual;
+    depsDetails.hidden = !packages.length;
     const key = packages.join("\n");
     if (key !== lastDepsKey) {
       lastDepsKey = key;
@@ -1597,7 +1654,7 @@ function renderStep4(token) {
       ];
     } else if (s4.fromDownload && s4.status === "found") {
       key = "done";
-      liveText = "Chromium сохранён в папке приложения.";
+      liveText = "Chromium сохранён в кэше Playwright.";
       nodes = [
         h("p", { class: "progress-line" }, [
           h("span", { class: "progress-line__text", text: liveText }),
@@ -1615,22 +1672,32 @@ function renderStep4(token) {
   };
 
   const applyDepsResult = (result) => {
-    if (
-      result &&
-      result.ok &&
-      result.data &&
-      result.data.supported === true &&
-      Array.isArray(result.data.packages)
-    ) {
-      const packages = result.data.packages
+    const data =
+      result && result.ok && result.data && typeof result.data === "object" ? result.data : null;
+    if (data && data.supported === true && Array.isArray(data.packages)) {
+      const packages = data.packages
         .filter((item) => typeof item === "string" && item.trim())
         .map((item) => item.trim());
       s4.deps = packages.length
-        ? { supported: true, packages, manual_command: result.data.manual_command }
+        ? {
+            supported: true,
+            packages,
+            manual_command: typeof data.manual_command === "string" ? data.manual_command.trim() : "",
+          }
         : null;
-    } else {
-      s4.deps = null;
+      if (!packages.length) {
+        s4.depsManual = "";
+      }
+      return;
     }
+    if (data && data.supported === false) {
+      const manual = typeof data.manual_command === "string" ? data.manual_command.trim() : "";
+      s4.deps = null;
+      s4.depsManual = manual;
+      return;
+    }
+    s4.deps = null;
+    s4.depsManual = "";
   };
 
   const scheduleDownloadPoll = (delay, gen) => {
@@ -1697,9 +1764,10 @@ function renderStep4(token) {
     if (browser.ok && browser.data && browser.data.available === true) {
       s4.browser = browser.data;
       s4.status = "found";
-      applyDepsResult(deps);
+      s4.deps = null;
+      s4.depsManual = "";
       updateAll();
-      announce("Chromium сохранён в папке приложения.");
+      announce("Chromium сохранён в кэше Playwright.");
       return;
     }
     if (!browser.ok) {
@@ -1803,6 +1871,14 @@ function renderStep4(token) {
     }
     if (jobData.result && typeof jobData.result === "object") {
       if (jobData.result.ok === true) {
+        const resultData =
+          jobData.result.data && typeof jobData.result.data === "object"
+            ? jobData.result.data
+            : {};
+        const manual =
+          resultData.supported === false && typeof resultData.manual_command === "string"
+            ? resultData.manual_command.trim()
+            : "";
         depsToken += 1;
         s4.depsInstall = "idle";
         s4.depsErrorText = null;
@@ -1815,13 +1891,28 @@ function renderStep4(token) {
         }
         if (deps.ok) {
           applyDepsResult(deps);
+        } else {
+          s4.deps = null;
+        }
+        if (manual) {
+          s4.depsManual = manual;
         }
         if (browser.ok && browser.data) {
           s4.browser = browser.data;
           s4.status = browser.data.available === true ? "found" : "missing";
+          if (s4.status === "found") {
+            s4.deps = null;
+            s4.depsManual = "";
+          }
         }
         updateAll();
-        announce("Установка библиотек завершена.");
+        if (manual) {
+          announce(
+            "Автоматическая установка библиотек недоступна. Установите их вручную и нажмите «Проверить снова».",
+          );
+        } else {
+          announce("Установка библиотек завершена.");
+        }
         return;
       }
       const code = errCode(jobData.result);
@@ -1984,7 +2075,12 @@ function renderStep4(token) {
         ? browser.data
         : { available: false, channel: null, version: null };
     s4.status = s4.browser.available === true ? "found" : "missing";
-    applyDepsResult(deps);
+    if (s4.status === "found") {
+      s4.deps = null;
+      s4.depsManual = "";
+    } else {
+      applyDepsResult(deps);
+    }
     updateAll();
   };
 
@@ -2065,17 +2161,20 @@ function renderStep4(token) {
       setSlot("secondary", null);
       return;
     }
-    const depsMissing = Boolean(s4.deps && s4.deps.packages && s4.deps.packages.length);
-    if (depsMissing) {
-      setSlot("primary", { label: "Установить библиотеки", action: onStartDeps });
-      setSlot("secondary", { label: "Проверить снова", action: onReload });
-      return;
-    }
     if (s4.status === "found") {
       setSlot("primary", {
         label: "Дальше",
         action: () => transitionFrom(frame.body, "primary", 5, { wizard_step: 5 }),
       });
+      setSlot("secondary", { label: "Проверить снова", action: onReload });
+      return;
+    }
+    const packages = s4.deps && Array.isArray(s4.deps.packages) ? s4.deps.packages : [];
+    const depsMissing = Boolean(
+      s4.deps && s4.deps.supported === true && packages.length && !s4.depsManual,
+    );
+    if (depsMissing) {
+      setSlot("primary", { label: "Установить библиотеки", action: onStartDeps });
       setSlot("secondary", { label: "Проверить снова", action: onReload });
       return;
     }

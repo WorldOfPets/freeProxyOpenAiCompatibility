@@ -10,6 +10,7 @@ import { subscribeGateway } from "./state.js";
 import {
   clear,
   copyWithFeedback,
+  createCopyControl,
   el,
   makeButton,
   makeCopyButton,
@@ -140,7 +141,7 @@ export function initDesktopSettings() {
   );
   const browserHint = el("p", {
     className: "field__hint",
-    text: "Chromium скачивается в папку приложения.",
+    text: "Chromium скачивается в кэш Playwright.",
   });
   const browserProgress = createProgressSlot();
   const browserActions = el("div", { className: "actions-row" });
@@ -233,6 +234,7 @@ export function initDesktopSettings() {
     depsInstalling: false,
     depsCancelBusy: false,
     deps: null,
+    depsManual: "",
   };
   let browserSpinTimers = new WeakMap();
   let browserDownloadTimer = null;
@@ -334,7 +336,11 @@ export function initDesktopSettings() {
     );
     setButtonBusy(browserDownloadButton, browserState.downloading);
     if (!browserState.downloading) {
-      browserDownloadButton.removeAttribute("aria-disabled");
+      if (browserState.depsInstalling) {
+        browserDownloadButton.setAttribute("aria-disabled", "true");
+      } else {
+        browserDownloadButton.removeAttribute("aria-disabled");
+      }
     }
     browserDownloadButton.disabled = false;
     browserRecheckButton.disabled = busy;
@@ -357,69 +363,85 @@ export function initDesktopSettings() {
     clear(browserLibsWarning);
     const deps = browserState.deps;
     const packages = deps && Array.isArray(deps.packages) ? deps.packages : [];
-    if (!packages.length) {
+    const manual = browserState.depsManual || "";
+    if (!packages.length && !manual) {
       browserLibsWarning.hidden = true;
       return;
     }
     browserLibsWarning.hidden = false;
     browserLibsWarning.append(
       el("p", {
-        text: "Chromium не запустится: в системе не хватает компонентов. Нажмите «Установить библиотеки». Система запросит пароль администратора в своём окне — в приложении он не вводится и не сохраняется.",
+        text: manual
+          ? "Chromium не запустится: в системе не хватает компонентов, а автоматическая установка библиотек недоступна. Выполните команду в терминале и нажмите «Проверить снова»:"
+          : "Chromium не запустится: в системе не хватает компонентов. Нажмите «Установить библиотеки». Система запросит пароль администратора в своём окне — в приложении он не вводится и не сохраняется.",
       }),
     );
-    const details = el("details", { className: "desktop-libs-details" }, [
-      el("summary", { text: "Каких библиотек не хватает" }),
-      el("ul", { className: "desktop-libs-list", attrs: { role: "list" } }),
-    ]);
-    const list = qs("ul", details);
-    for (const name of packages) {
-      list.append(el("li", {}, [el("code", { text: String(name) })]));
-    }
-    browserLibsWarning.append(details);
-    const installButton = makeButton({
-      label: browserState.depsInstalling ? "Устанавливаем…" : "Установить библиотеки",
-      className: "button button--primary",
-      spinner: true,
-    });
-    if (browserState.depsInstalling) {
-      setButtonBusy(installButton, true);
-    } else if (browserState.depsCancelBusy) {
-      installButton.setAttribute("aria-disabled", "true");
-    }
-    installButton.addEventListener("click", () => {
-      if (
-        browserState.depsInstalling ||
-        installButton.getAttribute("aria-disabled") === "true"
-      ) {
-        return;
-      }
-      startDepsInstall();
-    });
-    const row = el("div", { className: "actions-row desktop-libs-actions" }, [installButton]);
-    if (browserState.depsInstalling) {
-      row.append(
-        el("p", {
-          className: "inline-status",
-          text: "Ожидаем ввод пароля в системном окне…",
-        }),
+    if (manual) {
+      const copy = createCopyControl(manual, "Скопировать команду установки библиотек");
+      browserLibsWarning.append(
+        el("div", { className: "desktop-fallback-command desktop-libs-manual" }, [
+          el("code", { text: manual }),
+          copy.wrapper,
+        ]),
       );
-      const cancelButton = makeButton({
-        label: "Отменить установку",
-        className: "button button--secondary",
+    }
+    if (packages.length) {
+      const details = el("details", { className: "desktop-libs-details" }, [
+        el("summary", { text: "Каких библиотек не хватает" }),
+        el("ul", { className: "desktop-libs-list", attrs: { role: "list" } }),
+      ]);
+      const list = qs("ul", details);
+      for (const name of packages) {
+        list.append(el("li", {}, [el("code", { text: String(name) })]));
+      }
+      browserLibsWarning.append(details);
+    }
+    if (!manual) {
+      const installButton = makeButton({
+        label: browserState.depsInstalling ? "Устанавливаем…" : "Установить библиотеки",
+        className: "button button--primary",
         spinner: true,
       });
-      if (browserState.depsCancelBusy) {
-        setButtonBusy(cancelButton, true);
+      if (browserState.depsInstalling) {
+        setButtonBusy(installButton, true);
+      } else if (browserState.depsCancelBusy) {
+        installButton.setAttribute("aria-disabled", "true");
       }
-      cancelButton.addEventListener("click", () => {
-        if (cancelButton.getAttribute("aria-disabled") === "true") {
+      installButton.addEventListener("click", () => {
+        if (
+          browserState.depsInstalling ||
+          installButton.getAttribute("aria-disabled") === "true"
+        ) {
           return;
         }
-        cancelDepsInstall();
+        startDepsInstall();
       });
-      row.append(cancelButton);
+      const row = el("div", { className: "actions-row desktop-libs-actions" }, [installButton]);
+      if (browserState.depsInstalling) {
+        row.append(
+          el("p", {
+            className: "inline-status",
+            text: "Ожидаем ввод пароля в системном окне…",
+          }),
+        );
+        const cancelButton = makeButton({
+          label: "Отменить установку",
+          className: "button button--secondary",
+          spinner: true,
+        });
+        if (browserState.depsCancelBusy) {
+          setButtonBusy(cancelButton, true);
+        }
+        cancelButton.addEventListener("click", () => {
+          if (cancelButton.getAttribute("aria-disabled") === "true") {
+            return;
+          }
+          cancelDepsInstall();
+        });
+        row.append(cancelButton);
+      }
+      browserLibsWarning.append(row);
     }
-    browserLibsWarning.append(row);
   };
 
   const renderBrowserPanel = () => {
@@ -468,7 +490,7 @@ export function initDesktopSettings() {
       return;
     }
     browserState.error = null;
-    browserState.message = "Chromium сохранён в папке приложения.";
+    browserState.message = "Chromium сохранён в кэше Playwright.";
     await loadBrowserStatus({ silent: true });
     renderBrowserPanel();
   };
@@ -632,7 +654,16 @@ export function initDesktopSettings() {
         } else {
           browserState.error = null;
           browserState.message = "";
+          const resultData =
+            envelope.data && typeof envelope.data === "object" ? envelope.data : {};
+          const manual =
+            resultData.supported === false && typeof resultData.manual_command === "string"
+              ? resultData.manual_command.trim()
+              : "";
           await checkBrowserDeps();
+          if (manual) {
+            browserState.depsManual = manual;
+          }
           renderBrowserPanel();
         }
         return;
@@ -693,14 +724,27 @@ export function initDesktopSettings() {
 
   async function checkBrowserDeps() {
     const key = `${browserState.available}|${browserState.channel}|${browserState.version}`;
-    if (!browserState.available) {
+    if (browserState.available) {
       browserState.deps = null;
+      browserState.depsManual = "";
       lastDepsKey = "";
       return;
     }
     try {
       const data = await call("browser_deps_check");
-      browserState.deps = data && typeof data === "object" ? data : null;
+      if (data && typeof data === "object" && data.supported === false) {
+        const manual = typeof data.manual_command === "string" ? data.manual_command.trim() : "";
+        browserState.deps = null;
+        browserState.depsManual = manual;
+      } else if (data && typeof data === "object") {
+        browserState.deps = data;
+        const packages = Array.isArray(data.packages) ? data.packages : [];
+        if (!packages.length) {
+          browserState.depsManual = "";
+        }
+      } else {
+        browserState.deps = null;
+      }
       lastDepsKey = key;
     } catch (error) {
       browserState.deps = null;
@@ -721,8 +765,9 @@ export function initDesktopSettings() {
       browserState.version = data && data.version !== undefined ? data.version : null;
       browserState.loading = false;
       browserState.failed = false;
-      if (!browserState.available) {
+      if (browserState.available) {
         browserState.deps = null;
+        browserState.depsManual = "";
         lastDepsKey = "";
       } else if (!browserState.depsInstalling) {
         const key = `${browserState.available}|${browserState.channel}|${browserState.version}`;
