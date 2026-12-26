@@ -26,6 +26,10 @@ from __future__ import annotations
 import contextlib
 import functools
 import http.server
+import json
+import re
+import shlex
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -33,12 +37,32 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1] / "desktop-ui"
 VIEWPORTS = ((1180, 780), (960, 640), (360, 640))
-DEPS_MANUAL_STORAGE_KEY = "freeproxy.desktop.browserDepsManual"
-PLAYWRIGHT_MANUAL_COMMAND = "/usr/bin/python3 -I -m playwright install-deps chromium"
+
+
+def _desktop_storage_key() -> str:
+    source = (ROOT / "app.js").read_text(encoding="utf-8")
+    match = re.search(r'const DEPS_MANUAL_STORAGE_KEY = "([^"]+)";', source)
+    assert match is not None, "DEPS_MANUAL_STORAGE_KEY missing from desktop-ui/app.js"
+    return match.group(1)
+
+
+def _desktop_manual_ttl_ms() -> int:
+    source = (ROOT / "app.js").read_text(encoding="utf-8")
+    match = re.search(r"const DEPS_MANUAL_TTL_MS = (\d+) \* 60 \* 1000;", source)
+    assert match is not None, "DEPS_MANUAL_TTL_MS missing from desktop-ui/app.js"
+    return int(match.group(1)) * 60 * 1000
+
+
+DEPS_MANUAL_STORAGE_KEY = _desktop_storage_key()
+DEPS_MANUAL_TTL_MS = _desktop_manual_ttl_ms()
+DEPS_MANUAL_EXPIRED_MS = DEPS_MANUAL_TTL_MS + 60_000
+PLAYWRIGHT_MANUAL_COMMAND = shlex.join(
+    [sys.executable, "-I", "-m", "playwright", "install-deps", "chromium"]
+)
 
 
 def apt_manual_command(packages: list[str]) -> str:
-    return "sudo apt-get install -y --no-install-recommends " + " ".join(packages)
+    return shlex.join(["sudo", "apt-get", "install", "-y", "--no-install-recommends", *packages])
 
 
 LAYOUT_JS = """
@@ -169,6 +193,7 @@ def run_scenario(
     *,
     width: int = 1180,
     height: int = 780,
+    hang_commands: tuple[str, ...] = (),
 ) -> None:
     calls: list[tuple[str, dict[str, Any]]] = []
     errors: list[str] = []
@@ -177,6 +202,11 @@ def run_scenario(
 
     def bridge(command: str, args: dict[str, Any] | None = None) -> Any:
         recorded = args or {}
+        if command == "__hung_command__":
+            actual = str(recorded.get("command") or "")
+            actual_args = recorded.get("args") if isinstance(recorded.get("args"), dict) else {}
+            calls.append((actual, actual_args))
+            return ok(actual, {"hung": True})
         calls.append((command, recorded))
         return handler(command, recorded)
 
@@ -184,7 +214,12 @@ def run_scenario(
     page = context.new_page()
     page.expose_function("mockInvoke", bridge)
     page.add_init_script(
-        "window.__TAURI__ = { core: { invoke: (c, a) => window.mockInvoke(c, a || {}) } };"
+        f"window.__hangCommands = {json.dumps(list(hang_commands))};"
+        "window.__TAURI__ = { core: { invoke: (c, a) => { "
+        "if (window.__hangCommands.includes(c)) { "
+        "window.mockInvoke('__hung_command__', { command: c, args: a || {} }); "
+        "return new Promise(() => {}); } "
+        "return window.mockInvoke(c, a || {}); } } };"
     )
     page.on(
         "console",
@@ -606,7 +641,15 @@ def scenario_found_browser_with_deps(browser: Any, base: str, report: Report) ->
             "browser_deps_check never called for found browser",
         )
 
-    run_scenario(browser, base, report, "found-browser-with-deps", handler, body)
+    run_scenario(
+        browser,
+        base,
+        report,
+        "found-browser-with-deps",
+        handler,
+        body,
+        hang_commands=("browser_deps_check",),
+    )
 
 
 def scenario_download_success_skips_deps(browser: Any, base: str, report: Report) -> None:
@@ -900,6 +943,33 @@ def scenario_deps_manual_fallback(browser: Any, base: str, report: Report) -> No
         )
         report.equal(s["install_starts"], 1, "recheck does not restart deps install")
 
+        page.evaluate(
+            """() => {
+              const fail = () => { throw new DOMException("blocked", "SecurityError"); };
+              Storage.prototype.getItem = fail;
+              Storage.prototype.setItem = fail;
+              Storage.prototype.removeItem = fail;
+            }"""
+        )
+        checks_before = s["deps_checks"]
+        page.locator('[data-slot="secondary"]').click()
+        page.locator(".warning-region .inline-warning").filter(
+            has_text=PLAYWRIGHT_MANUAL_COMMAND
+        ).wait_for(state="visible", timeout=6000)
+        report.ok(s["deps_checks"] > checks_before, "blocked-storage recheck refreshes deps")
+        report.equal(
+            page.locator("[data-slot='primary']").inner_text().strip(),
+            "Скачать Chromium",
+            "in-memory manual survives blocked sessionStorage",
+        )
+        report.ok(
+            page.locator(".warning-region .inline-warning")
+            .filter(has_text=PLAYWRIGHT_MANUAL_COMMAND)
+            .is_visible(),
+            "manual command stays visible when storage throws",
+        )
+        report.equal(s["install_starts"], 1, "blocked storage does not restart install")
+
         checks_before = s["deps_checks"]
         page.reload(wait_until="load")
         page.locator("h1").filter(has_text="Браузер для входа").wait_for(timeout=6000)
@@ -926,14 +996,14 @@ def scenario_deps_manual_fallback(browser: Any, base: str, report: Report) -> No
         report.equal(s["install_starts"], 1, "step re-entry does not start deps install")
 
         page.evaluate(
-            """(key) => {
+            """({ key, expiredMs }) => {
               const raw = sessionStorage.getItem(key);
               if (!raw) throw new Error("manual fallback missing from session storage");
               const data = JSON.parse(raw);
-              data.savedAt = Date.now() - 11 * 60 * 1000;
+              data.savedAt = Date.now() - expiredMs;
               sessionStorage.setItem(key, JSON.stringify(data));
             }""",
-            DEPS_MANUAL_STORAGE_KEY,
+            {"key": DEPS_MANUAL_STORAGE_KEY, "expiredMs": DEPS_MANUAL_EXPIRED_MS},
         )
         page.reload(wait_until="load")
         page.locator("h1").filter(has_text="Браузер для входа").wait_for(timeout=6000)
@@ -1042,9 +1112,17 @@ def scenario_deps_check_error_clears_manual(browser: Any, base: str, report: Rep
 
         s["fail_deps"] = True
         page.locator('[data-slot="secondary"]').click()
-        page.locator(".error-region .inline-error").filter(
-            has_text="Не удалось проверить библиотеки"
-        ).wait_for(state="visible", timeout=6000)
+        expected_error = "Не удалось проверить библиотеки. Проверьте приложение и повторите."
+        wait_for_text(page, ".error-region", expected_error)
+        report.equal(
+            page.locator(".error-region").inner_text().strip(),
+            expected_error,
+            "deps check error full text",
+        )
+        report.ok(
+            "raw backend dependency failure" not in page.locator("body").inner_text(),
+            "raw deps error hidden",
+        )
         report.ok(warning.is_hidden(), "deps warning hidden on deps check error")
         report.ok(
             PLAYWRIGHT_MANUAL_COMMAND not in (page.locator(".warning-region").text_content() or ""),

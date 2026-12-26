@@ -35,15 +35,16 @@ stdout/stderr ≤4 MiB (`backend_unavailable` при переполнении, �
 
 ## Пользовательские сценарии
 
-- Старт: `wizard_state` только читает. `gateway_status`/`gateway_start`/`gateway_restart` без `FP_HOME/.env` или `config/providers.json` запускают `freeproxy-ctl init` под init-mutex; ошибка - `init_failed`.
+- Старт: `wizard_state` только читает. `gateway_status`/`gateway_start`/`gateway_restart` без `FP_HOME/.env` или `config/providers.json` запускают `freeproxy-ctl init` под init-mutex; ошибка - `init_failed` без старта.
   Мастер: приветствие, сервис (DeepSeek первым, «Рекомендуем»), вход (капча вручную,
-  «Открыть браузер ещё раз»/«Проверить снова»), браузер (лаунчер и `/ui`): найденный Chrome/Chromium
-  сразу даёт «Найден»/«Дальше» без `deps-check`; иначе «Скачать Chromium» в кэш Playwright
-  (`PLAYWRIGHT_BROWSERS_PATH` или `~/.cache/ms-playwright`/`%LOCALAPPDATA%\ms-playwright`) с
-  прогрессом/отменой; Linux: `deps-check`, установка через `pkexec` (пароль в системном окне); при `supported:false` -
-  ручная команда `playwright install-deps` с копированием: выполнить в терминале, нажать «Проверить
-  снова»; fallback - в `sessionStorage` 10 мин (launcher и `/ui` - разные origin), очищается при
-  найденном браузере, пустых пакетах или ошибке проверки; проверка шлюза, адрес API, `state/desktop.json`. `init` сохраняет сгенерированный админ-ключ без `FP_LOCAL_UI=1`, если env `FP_LOCAL_UI` явно false или непустой `FP_ADMIN_API_KEY` (как при небезопасных `FP_HOST`/proxy).
+  «Открыть браузер ещё раз»/«Проверить снова»), браузер: найденный Chrome/Chromium не запускает
+  `deps-check`; в лаунчере «Найден»/«Дальше», в `/ui` - статус «Найден»; иначе «Скачать Chromium» в
+  кэш Playwright (`PLAYWRIGHT_BROWSERS_PATH` или `~/.cache/ms-playwright`/`%LOCALAPPDATA%\ms-playwright`)
+  с прогрессом/отменой; Linux: `deps-check`, установка через `pkexec` (пароль в системном окне); при
+  `supported:false` - ручная команда `playwright install-deps` с копированием: выполнить в терминале,
+  нажать «Проверить снова»; fallback - `sessionStorage` 10 мин (launcher/`/ui` - разные origin), сброс
+  при найденном браузере, пустых пакетах, ошибке проверки; проверка шлюза, адрес API, `state/desktop.json`.
+  `init` сохраняет админ-ключ без `FP_LOCAL_UI=1`, если env `FP_LOCAL_UI` явно false или непустой `FP_ADMIN_API_KEY` (небезопасные `FP_HOST`/proxy).
 - Блок шлюза: статус, запуск/стоп/перезапуск, ошибки (`port_in_use`, `start_timeout`,
   `state_busy`, `gateway_missing`, `backend_unavailable`); пауза - «Настройки -> Дополнительно».
 - OpenCode: статус/версия, подтверждение (URL/файл/SHA-256/каталог), проверка суммы/установка, `opencode.jsonc`/плагин без ключа, терминал (fallback-команда), ручной путь. IPC `opencode_launch` игнорирует `base_url`/`allow_insecure_http`.

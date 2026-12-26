@@ -1366,7 +1366,8 @@ function readStoredDepsManual() {
   try {
     raw = window.sessionStorage.getItem(DEPS_MANUAL_STORAGE_KEY);
   } catch (error) {
-    return "";
+    // Storage is unavailable: return null so callers keep the in-memory fallback.
+    return null;
   }
   if (!raw) {
     return "";
@@ -1553,6 +1554,13 @@ function renderStep4(token) {
     }
     s4.depsManual = text;
     storeDepsManual(text);
+  };
+
+  const restoreDepsManual = () => {
+    const stored = readStoredDepsManual();
+    if (stored !== null) {
+      s4.depsManual = stored;
+    }
   };
 
   const resetDepsState = () => {
@@ -1890,7 +1898,7 @@ function renderStep4(token) {
     s4.download = "failed";
     s4.downloadFailure = "Проверьте интернет и попробуйте снова.";
     s4.fromDownload = false;
-    s4.depsManual = readStoredDepsManual();
+    restoreDepsManual();
     const deps = await invoke("browser_deps_check", {});
     if (!alive()) {
       return;
@@ -2019,7 +2027,7 @@ function renderStep4(token) {
           return;
         }
         s4.status = "missing";
-        s4.depsManual = readStoredDepsManual();
+        restoreDepsManual();
         const deps = await invoke("browser_deps_check", {});
         if (!alive()) {
           return;
@@ -2029,14 +2037,14 @@ function renderStep4(token) {
           rememberDepsManual(manual);
         }
         updateAll();
-        if (s4.depsCheckError) {
-          // applyDepsResult already announced the check error.
-        } else if (s4.depsManual) {
-          announce(
-            "Автоматическая установка библиотек недоступна. Установите их вручную и нажмите «Проверить снова».",
-          );
-        } else {
-          announce("Установка библиотек завершена.");
+        if (!s4.depsCheckError) {
+          if (s4.depsManual) {
+            announce(
+              "Автоматическая установка библиотек недоступна. Установите их вручную и нажмите «Проверить снова».",
+            );
+          } else {
+            announce("Установка библиотек завершена.");
+          }
         }
         return;
       }
@@ -2207,7 +2215,7 @@ function renderStep4(token) {
       return;
     }
     s4.status = "missing";
-    s4.depsManual = readStoredDepsManual();
+    restoreDepsManual();
     const deps = await invoke("browser_deps_check", {});
     if (!alive() || tokenArg !== mainToken) {
       return;

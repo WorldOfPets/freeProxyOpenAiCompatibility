@@ -36,7 +36,8 @@ function readStoredDepsManual() {
   try {
     raw = window.sessionStorage.getItem(DEPS_MANUAL_STORAGE_KEY);
   } catch (error) {
-    return "";
+    // Storage is unavailable: return null so callers keep the in-memory fallback.
+    return null;
   }
   if (!raw) {
     return "";
@@ -877,7 +878,10 @@ export function initDesktopSettings() {
         clearDepsManual();
         lastDepsKey = "";
       } else if (!browserState.depsInstalling) {
-        browserState.depsManual = readStoredDepsManual();
+        const storedManual = readStoredDepsManual();
+        if (storedManual !== null) {
+          browserState.depsManual = storedManual;
+        }
         const key = `${browserState.available}|${browserState.channel}|${browserState.version}`;
         if (forceDeps || key !== lastDepsKey) {
           await checkBrowserDeps(generation);

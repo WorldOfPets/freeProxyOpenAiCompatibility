@@ -49,6 +49,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import shlex
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -56,6 +58,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from check_desktop_ui import DEPS_MANUAL_STORAGE_KEY, DEPS_MANUAL_TTL_MS
 from ui_screenshots import (
     _auth_paths,
     _config,
@@ -1478,8 +1481,11 @@ def run_viewport(
     check_session_expiry(browser, base, width, height, scheme, report)
 
 
-DESKTOP_DEPS_STORAGE_KEY = "freeproxy.desktop.browserDepsManual"
-DESKTOP_PLAYWRIGHT_MANUAL = "/usr/bin/python3 -I -m playwright install-deps chromium"
+DESKTOP_DEPS_STORAGE_KEY = DEPS_MANUAL_STORAGE_KEY
+DESKTOP_DEPS_EXPIRED_MS = DEPS_MANUAL_TTL_MS + 60_000
+DESKTOP_PLAYWRIGHT_MANUAL = shlex.join(
+    [sys.executable, "-I", "-m", "playwright", "install-deps", "chromium"]
+)
 
 
 def _desktop_browser_envelope(command: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -1492,12 +1498,11 @@ def _desktop_browser_error(command: str, code: str, message: str) -> dict[str, A
         "ok": False,
         "command": command,
         "error": {"code": code, "message": message, "hint": None, "details": {}},
-        "warnings": [],
     }
 
 
 def _desktop_apt_command(packages: list[str]) -> str:
-    return "sudo apt-get install -y --no-install-recommends " + " ".join(packages)
+    return shlex.join(["sudo", "apt-get", "install", "-y", "--no-install-recommends", *packages])
 
 
 def _desktop_browser_panel_loaded(page: Any, label: str, report: Report) -> bool:
@@ -1632,6 +1637,7 @@ def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> N
             "installing": False,
             "polls": 0,
             "download_started": False,
+            "download_polls": 0,
             "deps_checks": 0,
             "browser_status_calls": 0,
             "install_starts": 0,
@@ -1710,6 +1716,9 @@ def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> N
                     and _state["allow_download"]
                     and _state["download_started"]
                 ):
+                    _state["download_polls"] += 1
+                    if _state["download_polls"] == 1:
+                        return _desktop_browser_envelope(command, {"running": True, "result": None})
                     _state["browser"] = {
                         "available": True,
                         "channel": "chrome",
@@ -1728,6 +1737,7 @@ def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> N
                 return _desktop_browser_envelope(command, {"running": False, "result": None})
             if command == "browser_download_start":
                 _state["download_started"] = True
+                _state["download_polls"] = 0
                 if _state["allow_download"]:
                     return _desktop_browser_envelope(command, {"running": True})
                 return _desktop_browser_error(command, "unknown_error", "unexpected download")
@@ -1737,12 +1747,17 @@ def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> N
             _login(page, base)
             page.expose_function("fakeInvoke", invoke)
             page.add_init_script(
-                "window.isTauri = true; window.__TAURI__ = { core: { "
+                "window.isTauri = true; window.__delayedDepsResolved = false; "
+                "window.__TAURI__ = { core: { "
                 "invoke: (c, a) => { "
                 "if (c === 'browser_deps_check' && window.__delayDeps) { "
                 "window.__delayDeps = false; "
-                "return new Promise((resolve) => setTimeout(() => "
-                "resolve(window.fakeInvoke(c, a || {})), 700)); } "
+                "return new Promise((resolve) => setTimeout(() => { "
+                "Promise.resolve(window.fakeInvoke(c, a || {})).then((value) => { "
+                "resolve(value); "
+                "Promise.resolve().then(() => { window.__delayedDepsResolved = true; }); "
+                "}); "
+                "}, 1800)); } "
                 "return window.fakeInvoke(c, a || {}); } } };"
             )
             if state["delay_deps_once"]:
@@ -1841,7 +1856,18 @@ def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> N
                         label=f"{label}: browser found while deps check pending",
                         report=report,
                     )
-                    page.wait_for_timeout(1200)
+                    if page.evaluate("() => window.__delayedDepsResolved === true"):
+                        report.fail(
+                            f"{label}: browser was found only after delayed deps check settled"
+                        )
+                    else:
+                        print(f"  ok   {label}: browser found before delayed deps check settled")
+                    expect_condition(
+                        page,
+                        "() => window.__delayedDepsResolved === true",
+                        label=f"{label}: delayed deps check settled",
+                        report=report,
+                    )
                     expect_condition(
                         page,
                         f"(command) => {{ const panel = document.querySelector('[data-desktop-browser]'); "
@@ -1925,6 +1951,35 @@ def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> N
                     )
                     if state["install_starts"] != 1:
                         report.fail(f"{label}: deps install started more than once")
+                    page.evaluate(
+                        """() => {
+                          const fail = () => {
+                            throw new DOMException("blocked", "SecurityError");
+                          };
+                          Storage.prototype.getItem = fail;
+                          Storage.prototype.setItem = fail;
+                          Storage.prototype.removeItem = fail;
+                        }"""
+                    )
+                    checks_before = state["deps_checks"]
+                    page.locator(recheck_button).click(timeout=5000)
+                    if not _desktop_browser_panel_loaded(page, f"{label} blocked-storage", report):
+                        continue
+                    expect_condition(
+                        page,
+                        f"(command) => {{ const el = document.querySelector('{warning}'); "
+                        "if (!el || el.hidden) return false; "
+                        "const buttons = Array.from(el.querySelectorAll('button')); "
+                        "return el.textContent.includes(command) && "
+                        "!buttons.some((b) => b.textContent.includes('Установить библиотеки')); }",
+                        label=f"{label}: manual survives blocked sessionStorage recheck",
+                        report=report,
+                        arg=manual,
+                    )
+                    if state["deps_checks"] <= checks_before:
+                        report.fail(f"{label}: blocked-storage recheck did not refresh deps")
+                    if state["install_starts"] != 1:
+                        report.fail(f"{label}: blocked-storage recheck restarted install")
                     page.reload(wait_until="load")
                     if not _desktop_browser_panel_loaded(page, label, report):
                         continue
@@ -1947,14 +2002,16 @@ def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> N
                     if state["install_starts"] != 1:
                         report.fail(f"{label}: reload restarted deps install")
                     page.evaluate(
-                        """(key) => {
+                        """({ key, expiredMs }) => {
                           const raw = sessionStorage.getItem(key);
-                          if (!raw) throw new Error("manual fallback missing from session storage");
+                          if (!raw) {
+                            throw new Error("manual fallback missing from session storage");
+                          }
                           const data = JSON.parse(raw);
-                          data.savedAt = Date.now() - 11 * 60 * 1000;
+                          data.savedAt = Date.now() - expiredMs;
                           sessionStorage.setItem(key, JSON.stringify(data));
                         }""",
-                        DESKTOP_DEPS_STORAGE_KEY,
+                        {"key": DESKTOP_DEPS_STORAGE_KEY, "expiredMs": DESKTOP_DEPS_EXPIRED_MS},
                     )
                     page.reload(wait_until="load")
                     if not _desktop_browser_panel_loaded(page, label, report):
