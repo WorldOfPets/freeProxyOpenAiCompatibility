@@ -876,6 +876,19 @@ a:hover {
   color: var(--text);
 }
 
+.deps-manual {
+  margin-top: 8px;
+}
+
+.deps-manual .api-row {
+  margin-top: 6px;
+}
+
+.deps-manual .copy-status {
+  display: block;
+  margin-top: 4px;
+}
+
 /* ---------- Step 5: check rows, API address ---------- */
 
 .check-list {

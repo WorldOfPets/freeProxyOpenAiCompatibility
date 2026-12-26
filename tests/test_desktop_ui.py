@@ -325,3 +325,27 @@ def test_tauri_config_and_window_contract() -> None:
     assert 'format!("main-{id}")' in lib
     assert "get_webview_window(&label)" in lib
     assert ".navigate(" not in lib
+
+
+def test_browser_deps_manual_storage_constants_match() -> None:
+    names = (
+        "DEPS_MANUAL_STORAGE_KEY",
+        "DEPS_MANUAL_TTL_MS",
+        "MAX_DEPS_MANUAL_CHARS",
+    )
+
+    def constants(path: Path) -> dict[str, str]:
+        text = _read(path)
+        values: dict[str, str] = {}
+        for name in names:
+            match = re.search(rf"const {name} = ([^;]+);", text)
+            assert match is not None, f"{name} missing from {path}"
+            values[name] = match.group(1).strip()
+        return values
+
+    app = constants(DESKTOP_UI / "app.js")
+    settings = constants(STATIC_UI / "desktop-settings.js")
+    assert app == settings
+    assert app["DEPS_MANUAL_STORAGE_KEY"] == '"freeproxy.desktop.browserDepsManual"'
+    assert app["DEPS_MANUAL_TTL_MS"] == "10 * 60 * 1000"
+    assert app["MAX_DEPS_MANUAL_CHARS"] == "32768"

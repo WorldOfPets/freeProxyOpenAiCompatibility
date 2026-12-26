@@ -79,6 +79,18 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Fixed
 
+- Desktop launcher browser step and Settings no longer block a found
+  Chrome/Chromium with Playwright-only system packages and call
+  `browser_deps_check` only when no browser is available (including
+  `finishDownloadSuccess` and rechecks); unsupported dependency checks or
+  installs show the manual `playwright install-deps` command for terminal use
+  and retry instead of looping, stale manual fallback is cleared on browser/deps
+  errors, and a browser found during install wins with correct status/message;
+  the download action stays disabled while dependencies install, text describes
+  the Playwright cache, and manual fallback lives in `sessionStorage` for 10
+  minutes across step/panel re-entry (cleared on found browser, empty packages
+  or errors). Playwright fixtures use ctl command names and real manual commands
+  (#256, #258).
 - `provider_not_configured` (missing or unreadable token/credentials) is now
   non-parkable: the request does not wait `FP_VERIFICATION_HOLD_SECONDS` (90 s)
   or open a HITL session, but immediately falls back to the next alias target

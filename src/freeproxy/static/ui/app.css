@@ -3145,6 +3145,10 @@ html[data-runtime="desktop"] .desktop-libs-actions {
   margin-top: 8px;
 }
 
+html[data-runtime="desktop"] .desktop-libs-manual {
+  margin-top: 8px;
+}
+
 html[data-runtime="desktop"] .desktop-appdata-panel > p {
   margin-top: 12px;
   color: var(--muted);
