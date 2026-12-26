@@ -24,6 +24,7 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Changed
 
+- Desktop launcher and `/ui` follow-ups for #213: layout stability checks for the launcher gateway states, desktop `/ui` gateway block and OpenCode launch fallback, launcher checks at 768x900 and 1440x900, an optional browser wizard step («Пропустить настройку браузера» / «Продолжить без браузера» with a Qwen/service-login warning), and a `/ui` readiness line backed by `GET /ui/api/readiness` (`/health` and `/readyz`).
 - The local `/ui` console is redesigned: dark theme by default with a light toggle in
   Settings, a 232px sidebar with the gateway block, client-rendered ES modules under
   `static/ui/`, new `/ui/settings`, `/ui/auth` redirecting to `/ui/providers`, full-screen

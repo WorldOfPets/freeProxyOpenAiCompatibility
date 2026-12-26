@@ -1549,6 +1549,32 @@ time,
   min-width: 0;
 }
 
+.home-readiness {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.home-readiness__state {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 18px;
+  max-height: 36px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.home-readiness .button {
+  flex: none;
+  min-width: 112px;
+}
+
 .home-flow {
   border-bottom: 1px solid var(--border);
 }

@@ -486,6 +486,38 @@ a:hover {
   cursor: not-allowed;
 }
 
+.link-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.link-button:hover {
+  color: var(--accent-hover);
+}
+
+.link-button[aria-disabled="true"] {
+  color: var(--muted);
+  text-decoration: none;
+  cursor: wait;
+}
+
+.skip-row {
+  display: flex;
+  justify-content: flex-start;
+}
+
 .button__spinner {
   display: inline-block;
   width: 14px;
@@ -625,6 +657,7 @@ a:hover {
 .status-row__text {
   flex: 1;
   min-width: 0;
+  min-height: 44px;
   max-width: 60ch;
   font-size: 15px;
   line-height: 22px;

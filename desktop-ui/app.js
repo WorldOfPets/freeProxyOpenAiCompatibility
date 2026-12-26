@@ -1417,6 +1417,16 @@ function renderStep4(token) {
   const warningRegion = h("div", { class: "warning-region" });
   const errorRegion = h("div", { class: "error-region" });
   const slot = h("div", { class: "progress-slot", dataset: { progressSlot: "true" } });
+  const skipButton = h(
+    "button",
+    {
+      class: "link-button",
+      type: "button",
+      "data-skip-browser": "true",
+    },
+    [h("span", { text: "Пропустить настройку браузера" })],
+  );
+  const skipRow = h("div", { class: "skip-row", hidden: true }, [skipButton]);
 
   const depsList = h("ul", {});
   const depsState = h("p", { class: "deps-state", hidden: true });
@@ -1476,7 +1486,7 @@ function renderStep4(token) {
     }
   });
 
-  frame.body.append(statusRow, warningRegion, errorRegion, slot);
+  frame.body.append(statusRow, warningRegion, errorRegion, slot, skipRow);
   setSheet([frame.frame]);
   focusHeading();
 
@@ -1512,6 +1522,32 @@ function renderStep4(token) {
   let slotKey = "";
 
   const alive = () => !stopped && token === mainToken;
+
+  let skipBusy = false;
+  skipButton.addEventListener("click", async () => {
+    if (skipBusy || transitionLock) {
+      return;
+    }
+    skipBusy = true;
+    transitionLock = true;
+    clearTransitionError(frame.body);
+    skipButton.setAttribute("aria-disabled", "true");
+    const result = await invoke("settings_set", { patch: { wizard_step: 5 } });
+    transitionLock = false;
+    skipBusy = false;
+    if (!alive()) {
+      return;
+    }
+    if (result.ok) {
+      showStep(5);
+      return;
+    }
+    skipButton.removeAttribute("aria-disabled");
+    showTransitionError(
+      frame.body,
+      "Не удалось сохранить настройки. Проверьте приложение и повторите.",
+    );
+  });
 
   cleanupFns.push(() => {
     stopped = true;
@@ -2069,7 +2105,12 @@ function renderStep4(token) {
   };
 
   const startDownload = async () => {
-    if (downloadStarting || s4.download === "starting" || s4.download === "downloading") {
+    if (
+      transitionLock ||
+      downloadStarting ||
+      s4.download === "starting" ||
+      s4.download === "downloading"
+    ) {
       return;
     }
     downloadStarting = true;
@@ -2130,7 +2171,7 @@ function renderStep4(token) {
   };
 
   const startDepsInstall = async () => {
-    if (depsStarting) {
+    if (transitionLock || depsStarting) {
       return;
     }
     depsStarting = true;
@@ -2261,7 +2302,7 @@ function renderStep4(token) {
   };
 
   const onReload = async () => {
-    if (reloading) {
+    if (transitionLock || reloading) {
       return;
     }
     if (
@@ -2283,7 +2324,17 @@ function renderStep4(token) {
     startDepsInstall();
   };
 
+  const updateSkipUI = () => {
+    const busy =
+      s4.download === "starting" ||
+      s4.download === "downloading" ||
+      s4.download === "busy" ||
+      s4.depsInstall === "installing";
+    skipRow.hidden = !(s4.status === "missing" && !busy);
+  };
+
   const updateFooter4 = () => {
+    updateSkipUI();
     setSlot("back", {
       label: "Назад",
       action: () => transitionFrom(frame.body, "back", 3, { wizard_step: 3 }),
@@ -2407,6 +2458,7 @@ function renderStep5(token) {
 
   let checkGen = 0;
   let checking = false;
+  let continuing = false;
   let opening = false;
   let copyTimer = null;
 
@@ -2491,20 +2543,28 @@ function renderStep5(token) {
     showLoading("Открываем…");
   };
 
-  const showSuccess = async (gateway, gen) => {
-    const genAlive = () => alive() && gen === checkGen;
+  const renderCompleted = (gateway, { savedOk, browserSkipped = false }) => {
     titleEl.textContent = "Готово! Шлюз работает";
     successText.hidden = false;
     const apiUrl = normalizeApiUrl(gateway.url);
     apiCode.textContent = apiUrl || "";
     apiBlock.hidden = false;
     errorRegion.replaceChildren();
-    const saved = await invoke("settings_set", { patch: { wizard_completed: true } });
-    if (!genAlive()) {
-      return;
-    }
     warningRegion.replaceChildren();
-    if (!saved.ok) {
+    if (browserSkipped) {
+      warningRegion.append(
+        h(
+          "div",
+          { class: "inline-warning", role: "status", "data-browser-skipped": "true" },
+          [
+            h("p", {
+              text: "Мастер завершён без браузера. Qwen и вход в сервисы не будут работать, пока не установите Chrome или Chromium.",
+            }),
+          ],
+        ),
+      );
+    }
+    if (!savedOk) {
       warningRegion.append(
         h("div", { class: "inline-warning", role: "status" }, [
           h("p", { text: "Не удалось сохранить настройки. При следующем запуске мастер откроется снова." }),
@@ -2523,7 +2583,43 @@ function renderStep5(token) {
     announce("Готово! Шлюз работает");
   };
 
-  const showIncomplete = (serviceOk, browserOk) => {
+  const showSuccess = async (gateway, gen) => {
+    const genAlive = () => alive() && gen === checkGen;
+    titleEl.textContent = "Готово! Шлюз работает";
+    successText.hidden = false;
+    const apiUrl = normalizeApiUrl(gateway.url);
+    apiCode.textContent = apiUrl || "";
+    apiBlock.hidden = false;
+    errorRegion.replaceChildren();
+    const saved = await invoke("settings_set", { patch: { wizard_completed: true } });
+    if (!genAlive()) {
+      return;
+    }
+    renderCompleted(gateway, { savedOk: saved.ok, browserSkipped: false });
+  };
+
+  const continueWithoutBrowser = async (gateway, gen) => {
+    if (continuing || transitionLock) {
+      return;
+    }
+    continuing = true;
+    transitionLock = true;
+    setSlotBusy("primary", true);
+    const saved = await invoke("settings_set", { patch: { wizard_completed: true } });
+    transitionLock = false;
+    continuing = false;
+    if (!alive() || gen !== checkGen) {
+      return;
+    }
+    if (!saved.ok) {
+      setSlotBusy("primary", false);
+      showStep5Error("Не удалось сохранить настройки. Проверьте приложение и повторите.");
+      return;
+    }
+    renderCompleted(gateway, { savedOk: true, browserSkipped: true });
+  };
+
+  const showIncomplete = (serviceOk, browserOk, gateway, gen) => {
     titleEl.textContent = "Проверка не завершена";
     successText.hidden = true;
     apiBlock.hidden = true;
@@ -2533,7 +2629,7 @@ function renderStep5(token) {
     } else if (!serviceOk) {
       text = `Вход в ${providerLabel(provider)} не выполнен. Вернитесь к шагу 3 и войдите в сервис.`;
     } else {
-      text = "Браузер не готов. Вернитесь к шагу 4 и завершите настройку.";
+      text = "Браузер не готов. Qwen и вход в сервисы требуют Chrome или Chromium. Вернитесь к шагу 4 или продолжите без браузера.";
     }
     errorRegion.replaceChildren(
       h("div", { class: "inline-error", role: "alert" }, [h("p", { text })]),
@@ -2543,10 +2639,17 @@ function renderStep5(token) {
       label: "Назад",
       action: () => backToStep4(),
     });
-    setSlot("primary", {
-      label: "Проверить снова",
-      action: () => runCheck(),
-    });
+    if (serviceOk && !browserOk) {
+      setSlot("primary", {
+        label: "Продолжить без браузера",
+        action: () => continueWithoutBrowser(gateway, gen),
+      });
+    } else {
+      setSlot("primary", {
+        label: "Проверить снова",
+        action: () => runCheck(),
+      });
+    }
     announce(text);
   };
 
@@ -2594,6 +2697,7 @@ function renderStep5(token) {
       return;
     }
     checking = true;
+    continuing = false;
     checkGen += 1;
     const gen = checkGen;
     const genAlive = () => alive() && gen === checkGen;
@@ -2682,7 +2786,7 @@ function renderStep5(token) {
     if (serviceOk && browserOk) {
       await showSuccess(gatewayResult.gateway, gen);
     } else {
-      showIncomplete(serviceOk, browserOk);
+      showIncomplete(serviceOk, browserOk, gatewayResult.gateway, gen);
     }
   };
 

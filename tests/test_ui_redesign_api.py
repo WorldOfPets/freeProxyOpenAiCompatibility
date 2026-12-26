@@ -176,6 +176,154 @@ async def test_ui_overview_provider_readiness_checked_and_unchecked() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ui_readiness_reports_ready_and_hides_secrets() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"healthy": True, "mode": "detail-sentinel"})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is True
+    assert body["health"]["status"] == "ok"
+    assert body["health"]["paused"] is False
+    assert body["readyz"]["status"] == "ready"
+    assert body["readyz"]["status_code"] == 200
+    assert body["readyz"]["rate_limit_profile"]
+    assert body["readyz"]["providers"] == {
+        "glm": {"ok": True},
+        "qwen": {"ok": True},
+        "deepseek": {"ok": True},
+    }
+    for sentinel in (
+        "glm-upstream-key",
+        "deepseek-upstream-key",
+        "test-key-0123456789abcdef",
+        "detail-sentinel",
+    ):
+        assert sentinel not in response.text
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_reports_not_ready_and_hides_probe_error() -> None:
+    secret = "probe-error-sentinel-0123456789"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"ok": False})
+
+    async def failing_check(*, force: bool = False) -> HealthResult:
+        raise RuntimeError(secret)
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        app.state.runtimes["glm"].check_health = failing_check  # type: ignore[method-assign]
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is False
+    assert body["readyz"]["status"] == "not_ready"
+    assert body["readyz"]["status_code"] == 503
+    assert body["readyz"]["providers"] == {
+        "glm": {"ok": False},
+        "qwen": {"ok": False},
+        "deepseek": {"ok": False},
+    }
+    assert secret not in response.text
+    assert "RuntimeError" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_reports_paused_without_probing_upstreams() -> None:
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"healthy": True})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        app.state.gateway_paused = True
+        response = await client.get("/ui/api/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is False
+    assert body["health"]["status"] == "ok"
+    assert body["health"]["paused"] is True
+    assert body["readyz"]["status"] == "paused"
+    assert body["readyz"]["paused"] is True
+    assert body["readyz"]["status_code"] == 503
+    assert body["readyz"]["rate_limit_profile"]
+    assert "providers" not in body["readyz"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_force_flag_reaches_runtime_probe() -> None:
+    seen: list[bool] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("runtime probe is mocked")
+
+    async def probe(*, force: bool = False) -> HealthResult:
+        seen.append(force)
+        return HealthResult(ok=True, status_code=200, latency_ms=1.0)
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        for runtime in app.state.runtimes.values():
+            runtime.check_health = probe  # type: ignore[method-assign]
+        await _loopback_csrf(client)
+        seen.clear()
+        cached = await client.get("/ui/api/readiness")
+        assert cached.status_code == 200
+        assert seen == [False, False, False]
+        seen.clear()
+        forced = await client.get("/ui/api/readiness?force=1")
+        assert forced.status_code == 200
+        assert seen == [True, True, True]
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_with_zero_enabled_providers_is_not_ready() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    base = make_config()
+    disabled = tuple(provider.model_copy(update={"enabled": False}) for provider in base.providers)
+    config = ProxyConfig(providers=disabled, aliases=base.aliases)
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (_app, client):
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is False
+    assert body["readyz"]["status"] == "not_ready"
+    assert body["readyz"]["providers"] == {}
+    assert body["readyz"]["status_code"] == 503
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_requires_auth() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.get("/ui/api/readiness")
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "session_required"
+
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        admin = await client.get("/ui/api/readiness")
+        assert admin.status_code == 401
+        assert admin.json()["error"]["code"] == "not_authenticated"
+
+
+@pytest.mark.asyncio
 async def test_ui_overview_provider_auth_required_counts_enabled_non_none() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError("no upstream call expected")

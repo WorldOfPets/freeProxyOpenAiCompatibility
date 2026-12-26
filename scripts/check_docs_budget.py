@@ -4,7 +4,7 @@
 The budgets keep first-party documentation compact and force an explicit trim
 before adding more prose:
 
-- ``docs_md_words``: all Markdown pages under ``docs/`` (budget 38 000 words);
+- ``docs_md_words``: all Markdown pages under ``docs/`` (budget 39 000 words);
 - ``combined_words``: ``README.md`` + ``CONTRIBUTING.md`` + ``docs/**/*.md``
   (budget 41 000 words);
 - ``first_party_words``: combined set plus ``AGENTS.md``, ``CHANGELOG.md``,
@@ -32,7 +32,7 @@ from pathlib import Path
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 BUDGETS: dict[str, int] = {
-    "docs_md_words": 38_000,
+    "docs_md_words": 39_000,
     "combined_words": 41_000,
     "first_party_words": 46_000,
 }

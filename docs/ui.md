@@ -72,7 +72,7 @@ Middleware — ASGI, SSE не буферизуется. CSP нет на `/docs`,
 
 | Путь | Назначение |
 |---|---|
-| `/ui` | Главная: статус шлюза, готовность сервисов (`checked`/`healthy`), браузера и OpenCode, адрес API, паспорт, пауза |
+| `/ui` | Главная: статус шлюза, готовность сервисов (`checked`/`healthy`), браузера и OpenCode, адрес API, строка готовности `/health` и `/readyz` с кнопкой «Проверить», паспорт, пауза |
 | `/ui/providers` | Сервисы: вход (`freeproxy-auth login <id>`; pending — `freeproxy-verify --provider <id>`; GigaChat — `GIGA_*`; `auth_kind=none` — только проверка связи), сброс счётчиков |
 | `/ui/models` | Алиасы/fallback, фильтр прямых моделей (без алиасов/дублей) |
 | `/ui/playground` | «Чат» (бывший Playground): многоходовой SSE-чат |
@@ -161,8 +161,10 @@ uv run python scripts/ui_screenshots.py
 uv run python scripts/check_ui_layout.py
 ```
 
-Падает при сдвиге контролов/колонок или высоты строк; проверяет тему, паузу в сайдбаре, лимиты, детали/сброс провайдера, экспорт входа,
-журнал и фильтр моделей на 360/600/768/960×640/1180×780/1440px в светлой и тёмной схемах (`--viewport WxH`, `--scheme`), без `.env`.
+Падает при сдвиге контролов/колонок или высоты строк; проверяет тему, паузу в сайдбаре, лимиты, детали/сброс провайдера,
+экспорт входа, журнал, фильтр моделей, строку готовности главной (`loading`/`ready`/`not_ready`/`paused`/`error`),
+десктопный блок шлюза (включая `restart` и геометрию меню сайдбара) и fallback запуска OpenCode на
+360/600/768/960×640/1180×780/1440px в светлой и тёмной схемах (`--viewport WxH`, `--scheme`), без `.env`.
 Workflow `UI layout` (`.github/workflows/ui-layout.yml`) — не в PR CI; `workflow_dispatch`; без браузера — код 1.
 
 ## JSON API
@@ -179,6 +181,7 @@ CJK/эмодзи → `422 messages_too_long`, >4MiB → `413`. 413/408 `/ui/api`
 |---|---|---|
 | `GET` | `/ui/api/session` | `authenticated,admin_key_required,csrf_token,expires_at`; pre-auth — страница входа |
 | `GET` | `/ui/api/overview` | service/version/environment/uptime/alias/limits/`gateway_paused`/`browser`/провайдеры (`checked`/`unchecked`/`auth_required`)/auth/`chat_sessions`/verification/metrics |
+| `GET` | `/ui/api/readiness` | готовность для главной: `health` (`/health`), `readyz` (`status` `ready`/`not_ready`/`paused`, `status_code`, `providers` только `{id: {ok}}`), `ready`; без секретов |
 | `GET` | `/ui/api/providers` | провайдеры (санитизированы, `chat_reuse`, `auth_kind`)/egress |
 | `POST` | `/ui/api/providers/{id}/reset` | сброс breaker/RPM/квоты и sticky-записей |
 | `POST` | `/ui/api/providers/{id}/check` | force-health включённого; выключенный — кэш; ok/status_code/latency_ms/checked |
@@ -192,6 +195,9 @@ CJK/эмодзи → `422 messages_too_long`, >4MiB → `413`. 413/408 `/ui/api`
 | `GET` | `/ui/api/opencode-config` | готовый `opencode.jsonc` |
 | `GET` | `/ui/api/opencode/status` | read-only статус (`version=null` в web, `binary` — basename, `settings_error` — общий текст, без запуска процессов/записи) |
 | `GET` | `/ui/api/verifications` | read-only `{sessions:[...]}` активных проверок (`pending`/`awaiting_human`/`verifying`); без profile-путей/токенов |
+
+`GET /ui/api/readiness` всегда отвечает `200` (готовность — в `readyz.status_code`); кнопка «Проверить» на главной
+запрашивает `?force=1` и перепроверяет провайдеров, первичная загрузка использует кэш `/readyz`.
 
 `overview.browser` — `{"available": bool, "channel": "chrome"|"chromium"|"playwright"|"bundled"|null}`: проверка
 override/кандидатов/встроенного Chromium без запуска; пути скрыты. `providers.auth_required` — включённые

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import opencode
+from ..api.health import health_payload, readyz_payload
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
 from ..auth.yandex_state import yandex_auth_state
@@ -379,6 +380,16 @@ def _browser_env(state: Any) -> dict[str, str]:
     return env
 
 
+async def readiness_payload(state: Any, *, force: bool = False) -> dict[str, Any]:
+    """Readiness snapshot for the /ui Home line; same probes as /readyz."""
+    status_code, readyz = await readyz_payload(state, force=force)
+    return {
+        "health": health_payload(state),
+        "readyz": {**readyz, "status_code": status_code},
+        "ready": status_code == 200,
+    }
+
+
 async def overview_payload(state: Any) -> dict[str, Any]:
     """Overview snapshot for the Home screen.
 
@@ -577,4 +588,5 @@ __all__ = [
     "opencode_status_payload",
     "overview_payload",
     "providers_payload",
+    "readiness_payload",
 ]

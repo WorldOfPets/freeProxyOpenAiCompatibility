@@ -40,6 +40,7 @@ const COPY = {
   launchHeading: "Не удалось открыть терминал",
   launchText:
     "Терминал не открылся. Скопируйте команду и выполните её в терминале вручную.",
+  launchNoCommandText: "Терминал не открылся. Запустите OpenCode в терминале вручную.",
 };
 
 function hasDownloadSource(info) {
@@ -612,7 +613,7 @@ export function initDesktopOpencode() {
     fallbackNode.hidden = false;
     fallbackNode.append(
       el("h3", { text: COPY.launchHeading }),
-      el("p", { text: COPY.launchText }),
+      el("p", { text: view.fallbackCommand ? COPY.launchText : COPY.launchNoCommandText }),
     );
     if (view.fallbackCommand) {
       fallbackNode.append(
