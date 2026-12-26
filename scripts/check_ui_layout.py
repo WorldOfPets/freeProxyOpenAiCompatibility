@@ -23,6 +23,11 @@ before, during and after:
 - legacy chat storage keys are cleared on reload without a session marker;
 - 401 session expiry redirects to /ui/login, clears chat storage and keeps the
   gateway pill online;
+- desktop /ui settings browser panel: a found browser hides the tool-deps
+  warning and skips `browser_deps_check`; missing browsers show packages, a
+  manual command or a check error, clear stale manual fallback on errors and
+  keep it in session storage across reload/expiry; the download button is
+  disabled while dependencies install and a browser found during install wins;
 - console/page errors and external requests at every viewport.
 
 Viewports: 360x844, 600x900, 768x900, 960x640, 1180x780 and 1440x900 px.
@@ -1473,6 +1478,648 @@ def run_viewport(
     check_session_expiry(browser, base, width, height, scheme, report)
 
 
+DESKTOP_DEPS_STORAGE_KEY = "freeproxy.desktop.browserDepsManual"
+DESKTOP_PLAYWRIGHT_MANUAL = "/usr/bin/python3 -I -m playwright install-deps chromium"
+
+
+def _desktop_browser_envelope(command: str, data: dict[str, Any]) -> dict[str, Any]:
+    return {"schema_version": 1, "ok": True, "command": command, "data": data, "warnings": []}
+
+
+def _desktop_browser_error(command: str, code: str, message: str) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "ok": False,
+        "command": command,
+        "error": {"code": code, "message": message, "hint": None, "details": {}},
+        "warnings": [],
+    }
+
+
+def _desktop_apt_command(packages: list[str]) -> str:
+    return "sudo apt-get install -y --no-install-recommends " + " ".join(packages)
+
+
+def _desktop_browser_panel_loaded(page: Any, label: str, report: Report) -> bool:
+    return expect_condition(
+        page,
+        "() => document.querySelector('[data-desktop-browser]') !== null && "
+        "!document.querySelector('[data-desktop-browser] .desktop-browser-skeleton')",
+        label=f"{label}: browser panel loaded",
+        report=report,
+    )
+
+
+def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> None:
+    """Desktop /ui settings: deps warnings, manual fallback, errors and install busy state."""
+    print("[desktop-settings/browser]")
+    manual = DESKTOP_PLAYWRIGHT_MANUAL
+    apt_libnss3 = _desktop_apt_command(["libnss3"])
+    missing_browser = {"available": False, "channel": None, "version": None}
+    cases: tuple[tuple[str, dict[str, Any]], ...] = (
+        (
+            "found-with-deps",
+            {
+                "browser": {"available": True, "channel": "chrome", "version": "138.0"},
+                "deps": {
+                    "supported": True,
+                    "packages": ["xvfb", "fonts-noto-color-emoji"],
+                    "manual_command": _desktop_apt_command(["xvfb", "fonts-noto-color-emoji"]),
+                },
+            },
+        ),
+        (
+            "missing-supported",
+            {
+                "browser": missing_browser,
+                "deps": {
+                    "supported": True,
+                    "packages": ["libnss3"],
+                    "manual_command": apt_libnss3,
+                },
+            },
+        ),
+        (
+            "missing-unsupported",
+            {
+                "browser": missing_browser,
+                "deps": {"supported": False, "packages": [], "manual_command": manual},
+            },
+        ),
+        (
+            "install-unsupported",
+            {
+                "browser": missing_browser,
+                "deps": {
+                    "supported": True,
+                    "packages": ["libnss3"],
+                    "manual_command": apt_libnss3,
+                },
+                "install_result": {"supported": False, "manual_command": manual},
+            },
+        ),
+        (
+            "install-unsupported-packages-done",
+            {
+                "browser": missing_browser,
+                "deps": {
+                    "supported": True,
+                    "packages": ["libnss3"],
+                    "manual_command": apt_libnss3,
+                },
+                "install_result": {"supported": False, "manual_command": manual},
+                "deps_after_install": {
+                    "supported": True,
+                    "packages": [],
+                    "manual_command": None,
+                },
+            },
+        ),
+        (
+            "install-browser-found",
+            {
+                "browser": missing_browser,
+                "deps": {
+                    "supported": True,
+                    "packages": ["libnss3"],
+                    "manual_command": apt_libnss3,
+                },
+                "install_result": {"installed": True, "supported": True},
+                "install_changes_browser": True,
+            },
+        ),
+        (
+            "overlap-found-during-deps-check",
+            {
+                "browser": missing_browser,
+                "deps": {
+                    "supported": True,
+                    "packages": ["libnss3"],
+                    "manual_command": apt_libnss3,
+                },
+                "allow_download": True,
+                "delay_deps_once": True,
+            },
+        ),
+        (
+            "deps-error-clears-manual",
+            {
+                "browser": missing_browser,
+                "deps": {"supported": False, "packages": [], "manual_command": manual},
+            },
+        ),
+        (
+            "browser-error-clears-manual",
+            {
+                "browser": missing_browser,
+                "deps": {"supported": False, "packages": [], "manual_command": manual},
+            },
+        ),
+    )
+    warning = "[data-desktop-browser-libs]"
+    download_button = ".desktop-browser-panel .actions-row .button--primary"
+    recheck_button = ".desktop-browser-panel .actions-row .button--secondary"
+    browser_error = "[data-desktop-browser-error]"
+
+    for label, config in cases:
+        page = browser.new_page(viewport={"width": 1180, "height": 780})
+        errors = watch_runtime_errors(page, page.context, base)
+        state: dict[str, Any] = {
+            "browser": dict(config["browser"]),
+            "deps": dict(config["deps"]),
+            "fail_browser": False,
+            "fail_deps": False,
+            "installing": False,
+            "polls": 0,
+            "download_started": False,
+            "deps_checks": 0,
+            "browser_status_calls": 0,
+            "install_starts": 0,
+            "install_result": config.get("install_result"),
+            "deps_after_install": config.get("deps_after_install"),
+            "install_changes_browser": bool(config.get("install_changes_browser", False)),
+            "allow_download": bool(config.get("allow_download", False)),
+            "delay_deps_once": bool(config.get("delay_deps_once", False)),
+        }
+
+        def invoke(
+            command: str,
+            args: dict[str, Any],
+            _state: dict[str, Any] = state,
+        ) -> dict[str, Any]:
+            if command == "app_info":
+                return _desktop_browser_envelope(
+                    command,
+                    {
+                        "version": "0.1.0",
+                        "fp_home": "/tmp/fp-home",
+                        "runtime_version": "test",
+                        "runtime_dir": "/tmp/fp-home/runtime",
+                    },
+                )
+            if command == "opencode_status":
+                return _desktop_browser_envelope(command, {"found": False})
+            if command == "browser_status":
+                _state["browser_status_calls"] += 1
+                if _state["fail_browser"]:
+                    return _desktop_browser_error(
+                        command, "backend_unavailable", "raw browser status failure"
+                    )
+                return _desktop_browser_envelope(command, _state["browser"])
+            if command == "browser_deps_check":
+                _state["deps_checks"] += 1
+                if _state["fail_deps"]:
+                    return _desktop_browser_error(
+                        command, "browser_deps_failed", "raw deps check failure"
+                    )
+                return _desktop_browser_envelope(command, _state["deps"])
+            if command == "browser_deps_install_start":
+                _state["installing"] = True
+                _state["polls"] = 0
+                _state["install_starts"] += 1
+                return _desktop_browser_envelope(command, {"running": True})
+            if command == "job_state":
+                if args.get("job") == "browser_deps" and _state["installing"]:
+                    _state["polls"] += 1
+                    if _state["polls"] == 1:
+                        return _desktop_browser_envelope(command, {"running": True, "result": None})
+                    _state["installing"] = False
+                    if _state["install_changes_browser"]:
+                        _state["browser"] = {
+                            "available": True,
+                            "channel": "chrome",
+                            "version": "138.0",
+                        }
+                    result_data = _state["install_result"] or {
+                        "installed": True,
+                        "supported": True,
+                    }
+                    if _state["deps_after_install"] is not None:
+                        _state["deps"] = dict(_state["deps_after_install"])
+                    return _desktop_browser_envelope(
+                        command,
+                        {
+                            "running": False,
+                            "result": _desktop_browser_envelope(
+                                "browser deps-install", result_data
+                            ),
+                        },
+                    )
+                if (
+                    args.get("job") == "browser_download"
+                    and _state["allow_download"]
+                    and _state["download_started"]
+                ):
+                    _state["browser"] = {
+                        "available": True,
+                        "channel": "chrome",
+                        "version": "138.0",
+                    }
+                    return _desktop_browser_envelope(
+                        command,
+                        {
+                            "running": False,
+                            "result": _desktop_browser_envelope(
+                                "browser download",
+                                {"installed": True, "available": True, "channel": "chrome"},
+                            ),
+                        },
+                    )
+                return _desktop_browser_envelope(command, {"running": False, "result": None})
+            if command == "browser_download_start":
+                _state["download_started"] = True
+                if _state["allow_download"]:
+                    return _desktop_browser_envelope(command, {"running": True})
+                return _desktop_browser_error(command, "unknown_error", "unexpected download")
+            return _desktop_browser_envelope(command, {})
+
+        try:
+            _login(page, base)
+            page.expose_function("fakeInvoke", invoke)
+            page.add_init_script(
+                "window.isTauri = true; window.__TAURI__ = { core: { "
+                "invoke: (c, a) => { "
+                "if (c === 'browser_deps_check' && window.__delayDeps) { "
+                "window.__delayDeps = false; "
+                "return new Promise((resolve) => setTimeout(() => "
+                "resolve(window.fakeInvoke(c, a || {})), 700)); } "
+                "return window.fakeInvoke(c, a || {}); } } };"
+            )
+            if state["delay_deps_once"]:
+                page.add_init_script("window.__delayDeps = true;")
+            page.goto(f"{base}/ui/settings", wait_until="load")
+            if label == "overlap-found-during-deps-check":
+                expect_condition(
+                    page,
+                    f"() => document.querySelector('{download_button}') !== null",
+                    label=f"{label}: download control rendered while deps check pending",
+                    report=report,
+                )
+            elif not _desktop_browser_panel_loaded(page, label, report):
+                continue
+            if label == "found-with-deps":
+                expect_condition(
+                    page,
+                    f"() => document.querySelector('{warning}').hidden === true",
+                    label=f"{label}: hidden warning for found browser",
+                    report=report,
+                )
+                expect_condition(
+                    page,
+                    f"() => document.querySelectorAll('{warning} button').length === 0",
+                    label=f"{label}: no install or copy controls",
+                    report=report,
+                )
+                if state["deps_checks"] != 0:
+                    report.fail(f"{label}: browser_deps_check called for found browser")
+                else:
+                    print(f"  ok   {label}: browser_deps_check skipped for found browser")
+                calls_before = state["browser_status_calls"]
+                page.locator(recheck_button).click(timeout=5000)
+                if not _desktop_browser_panel_loaded(page, f"{label} recheck", report):
+                    continue
+                expect_condition(
+                    page,
+                    f"() => document.querySelector('{warning}').hidden === true",
+                    label=f"{label}: warning stays hidden after found recheck",
+                    report=report,
+                )
+                if state["browser_status_calls"] <= calls_before:
+                    report.fail(f"{label}: found recheck did not refresh browser_status")
+                else:
+                    print(f"  ok   {label}: found recheck refreshes browser_status")
+                if state["deps_checks"] != 0:
+                    report.fail(f"{label}: found recheck called browser_deps_check")
+                else:
+                    print(f"  ok   {label}: found recheck skips browser_deps_check")
+            elif label == "missing-supported":
+                expect_condition(
+                    page,
+                    f"() => {{ const el = document.querySelector('{warning}'); "
+                    "return !el.hidden && el.textContent.includes('Установить библиотеки'); }",
+                    label=f"{label}: warning offers install",
+                    report=report,
+                )
+                expect_condition(
+                    page,
+                    f"() => {{ const b = document.querySelector('{download_button}'); "
+                    "return b !== null && b.getAttribute('aria-disabled') !== 'true'; }",
+                    label=f"{label}: download button enabled",
+                    report=report,
+                )
+            elif label == "missing-unsupported":
+                expect_condition(
+                    page,
+                    f"(command) => {{ const el = document.querySelector('{warning}'); "
+                    "return !el.hidden && el.textContent.includes(command); }",
+                    label=f"{label}: manual command shown",
+                    report=report,
+                    arg=manual,
+                )
+                expect_condition(
+                    page,
+                    f"() => document.querySelectorAll('{warning} .copy-button').length === 1 && "
+                    f"!Array.from(document.querySelectorAll('{warning} button')).some("
+                    "(b) => b.textContent.includes('Установить библиотеки'))",
+                    label=f"{label}: manual copy and no install button",
+                    report=report,
+                )
+            elif label in (
+                "install-unsupported",
+                "install-unsupported-packages-done",
+                "install-browser-found",
+                "overlap-found-during-deps-check",
+            ):
+                if label == "overlap-found-during-deps-check":
+                    page.evaluate(f"() => document.querySelector('{download_button}').click()")
+                    expect_condition(
+                        page,
+                        "() => { const panel = document.querySelector('[data-desktop-browser]'); "
+                        "const status = panel ? panel.querySelector('.desktop-browser-status') : null; "
+                        "return panel !== null && status !== null && "
+                        "status.textContent.includes('Chrome') && status.textContent.includes('Найден'); }",
+                        label=f"{label}: browser found while deps check pending",
+                        report=report,
+                    )
+                    page.wait_for_timeout(1200)
+                    expect_condition(
+                        page,
+                        f"(command) => {{ const panel = document.querySelector('[data-desktop-browser]'); "
+                        f"const status = panel ? panel.querySelector('.desktop-browser-status') : null; "
+                        f"const el = document.querySelector('{warning}'); "
+                        f"const err = document.querySelector('{browser_error}'); "
+                        "const buttons = panel ? Array.from(panel.querySelectorAll('button')) : []; "
+                        "return status !== null && status.textContent.includes('Chrome') && "
+                        "status.textContent.includes('Найден') && err !== null && err.hidden === true && "
+                        "el !== null && el.hidden === true && "
+                        "!panel.textContent.includes(command) && "
+                        "!buttons.some((b) => b.textContent.includes('Установить библиотеки')); }",
+                        label=f"{label}: stale delayed deps result ignored after found",
+                        report=report,
+                        arg=manual,
+                    )
+                    if state["deps_checks"] != 1:
+                        report.fail(
+                            f"{label}: expected one delayed deps check, got {state['deps_checks']}"
+                        )
+                    else:
+                        print(f"  ok   {label}: only the initial delayed deps check ran")
+                    if (
+                        page.evaluate(
+                            "(key) => sessionStorage.getItem(key)", DESKTOP_DEPS_STORAGE_KEY
+                        )
+                        is not None
+                    ):
+                        report.fail(f"{label}: stale deps result stored manual for found browser")
+                else:
+                    expect_condition(
+                        page,
+                        f"() => {{ const b = document.querySelector('{download_button}'); "
+                        "return b !== null && b.getAttribute('aria-disabled') !== 'true'; }",
+                        label=f"{label}: download enabled before install",
+                        report=report,
+                    )
+                    install_button = page.locator(f"{warning} button").filter(
+                        has_text="Установить библиотеки"
+                    )
+                    if install_button.count() == 0:
+                        report.fail(f"{label}: install button missing before install")
+                        continue
+                    install_button.first.click(timeout=5000)
+                    expect_condition(
+                        page,
+                        f"() => {{ const b = document.querySelector('{download_button}'); "
+                        "return b !== null && b.getAttribute('aria-disabled') === 'true'; }",
+                        label=f"{label}: download disabled while installing",
+                        report=report,
+                    )
+                    page.evaluate(f"() => document.querySelector('{download_button}').click()")
+                    page.wait_for_timeout(150)
+                    if state["download_started"]:
+                        report.fail(f"{label}: download started while deps install is running")
+                    else:
+                        print(f"  ok   {label}: download click ignored while installing")
+                if label == "install-unsupported":
+                    expect_condition(
+                        page,
+                        f"(command) => {{ const el = document.querySelector('{warning}'); "
+                        "return !el.hidden && el.textContent.includes(command); }",
+                        label=f"{label}: manual command after unsupported install",
+                        report=report,
+                        arg=manual,
+                    )
+                    expect_condition(
+                        page,
+                        f"() => document.querySelectorAll('{warning} .copy-button').length === 1 && "
+                        f"!Array.from(document.querySelectorAll('{warning} button')).some("
+                        "(b) => b.textContent.includes('Установить библиотеки'))",
+                        label=f"{label}: manual copy and no install button",
+                        report=report,
+                    )
+                    expect_condition(
+                        page,
+                        f"() => {{ const b = document.querySelector('{download_button}'); "
+                        "return b !== null && b.getAttribute('aria-disabled') !== 'true'; }",
+                        label=f"{label}: download enabled after install result",
+                        report=report,
+                    )
+                    if state["install_starts"] != 1:
+                        report.fail(f"{label}: deps install started more than once")
+                    page.reload(wait_until="load")
+                    if not _desktop_browser_panel_loaded(page, label, report):
+                        continue
+                    expect_condition(
+                        page,
+                        f"(command) => {{ const el = document.querySelector('{warning}'); "
+                        "return !el.hidden && el.textContent.includes(command); }",
+                        label=f"{label}: manual command restored after panel reload",
+                        report=report,
+                        arg=manual,
+                    )
+                    expect_condition(
+                        page,
+                        f"() => document.querySelectorAll('{warning} .copy-button').length === 1 && "
+                        f"!Array.from(document.querySelectorAll('{warning} button')).some("
+                        "(b) => b.textContent.includes('Установить библиотеки'))",
+                        label=f"{label}: reload keeps one manual block without install button",
+                        report=report,
+                    )
+                    if state["install_starts"] != 1:
+                        report.fail(f"{label}: reload restarted deps install")
+                    page.evaluate(
+                        """(key) => {
+                          const raw = sessionStorage.getItem(key);
+                          if (!raw) throw new Error("manual fallback missing from session storage");
+                          const data = JSON.parse(raw);
+                          data.savedAt = Date.now() - 11 * 60 * 1000;
+                          sessionStorage.setItem(key, JSON.stringify(data));
+                        }""",
+                        DESKTOP_DEPS_STORAGE_KEY,
+                    )
+                    page.reload(wait_until="load")
+                    if not _desktop_browser_panel_loaded(page, label, report):
+                        continue
+                    expect_condition(
+                        page,
+                        f"(command) => {{ const el = document.querySelector('{warning}'); "
+                        "if (!el || el.hidden) return false; "
+                        "const buttons = Array.from(el.querySelectorAll('button')); "
+                        "return buttons.some((b) => b.textContent.includes('Установить библиотеки')) && "
+                        "!el.textContent.includes(command) && "
+                        "el.querySelector('.desktop-fallback-command') === null; }",
+                        label=f"{label}: expired manual fallback allows install again",
+                        report=report,
+                        arg=manual,
+                    )
+                    if (
+                        page.evaluate(
+                            "(key) => sessionStorage.getItem(key)", DESKTOP_DEPS_STORAGE_KEY
+                        )
+                        is not None
+                    ):
+                        report.fail(f"{label}: expired manual fallback remained in session storage")
+                elif label == "install-unsupported-packages-done":
+                    expect_condition(
+                        page,
+                        f"(command) => {{ const panel = document.querySelector('[data-desktop-browser]'); "
+                        "if (!panel) return false; "
+                        f"const el = document.querySelector('{warning}'); "
+                        f"const err = document.querySelector('{browser_error}'); "
+                        f"const b = document.querySelector('{download_button}'); "
+                        "const buttons = Array.from(panel.querySelectorAll('button')); "
+                        "return el !== null && el.hidden === true && "
+                        "err !== null && err.hidden === true && "
+                        "b !== null && b.getAttribute('aria-disabled') !== 'true' && "
+                        "!panel.textContent.includes(command) && "
+                        "!buttons.some((item) => item.textContent.includes('Установить библиотеки')); }",
+                        label=f"{label}: empty packages clear unsupported manual fallback",
+                        report=report,
+                        arg=manual,
+                    )
+                    if state["deps_checks"] != 2:
+                        report.fail(
+                            f"{label}: expected refreshed deps check after install, "
+                            f"got {state['deps_checks']}"
+                        )
+                    if (
+                        page.evaluate(
+                            "(key) => sessionStorage.getItem(key)", DESKTOP_DEPS_STORAGE_KEY
+                        )
+                        is not None
+                    ):
+                        report.fail(f"{label}: empty packages left stored manual fallback")
+                elif label == "install-browser-found":
+                    expect_condition(
+                        page,
+                        f"(command) => {{ const panel = document.querySelector('[data-desktop-browser]'); "
+                        "if (!panel) return false; "
+                        "const status = panel.querySelector('.desktop-browser-status'); "
+                        f"const err = document.querySelector('{browser_error}'); "
+                        f"const el = document.querySelector('{warning}'); "
+                        "const buttons = Array.from(panel.querySelectorAll('button')); "
+                        "return status !== null && status.textContent.includes('Chrome') && "
+                        "status.textContent.includes('Найден') && "
+                        "err !== null && err.hidden === true && "
+                        "el !== null && el.hidden === true && "
+                        "!panel.textContent.includes(command) && "
+                        "!buttons.some((b) => b.textContent.includes('Установить библиотеки')); }",
+                        label=f"{label}: found browser shows found state and hides deps fallback",
+                        report=report,
+                        arg=manual,
+                    )
+                    expect_condition(
+                        page,
+                        f"() => {{ const b = document.querySelector('{download_button}'); "
+                        "return b !== null && b.getAttribute('aria-disabled') !== 'true'; }",
+                        label=f"{label}: download enabled after browser found",
+                        report=report,
+                    )
+                    if state["deps_checks"] != 1:
+                        report.fail(
+                            f"{label}: extra browser_deps_check calls after browser found: "
+                            f"{state['deps_checks']}"
+                        )
+                    else:
+                        print(f"  ok   {label}: browser_deps_check skipped for found browser")
+                    if (
+                        page.evaluate(
+                            "(key) => sessionStorage.getItem(key)", DESKTOP_DEPS_STORAGE_KEY
+                        )
+                        is not None
+                    ):
+                        report.fail(f"{label}: manual fallback stored for found browser")
+            elif label in ("deps-error-clears-manual", "browser-error-clears-manual"):
+                expect_condition(
+                    page,
+                    f"(command) => {{ const el = document.querySelector('{warning}'); "
+                    "return el !== null && !el.hidden && el.textContent.includes(command); }",
+                    label=f"{label}: manual command shown before error",
+                    report=report,
+                    arg=manual,
+                )
+                checks_before = state["deps_checks"]
+                if label == "deps-error-clears-manual":
+                    state["fail_deps"] = True
+                    error_fragment = "Не удалось проверить библиотеки"
+                else:
+                    state["fail_browser"] = True
+                    error_fragment = "Не удалось проверить браузер"
+                page.locator(recheck_button).click(timeout=5000)
+                expect_condition(
+                    page,
+                    f"(fragment) => {{ const el = document.querySelector('{browser_error}'); "
+                    "return el !== null && el.hidden === false && el.textContent.includes(fragment); }",
+                    label=f"{label}: error shown after failed check",
+                    report=report,
+                    arg=error_fragment,
+                )
+                expect_condition(
+                    page,
+                    f"() => {{ const el = document.querySelector('{warning}'); "
+                    "const code = document.querySelector('.desktop-fallback-command'); "
+                    "return el !== null && el.hidden === true && code === null; }",
+                    label=f"{label}: warning and manual command hidden on error",
+                    report=report,
+                )
+                if (
+                    page.evaluate("(key) => sessionStorage.getItem(key)", DESKTOP_DEPS_STORAGE_KEY)
+                    is not None
+                ):
+                    report.fail(f"{label}: stale manual remained in session storage after error")
+                else:
+                    print(f"  ok   {label}: error clears stored manual")
+                if label == "browser-error-clears-manual" and state["deps_checks"] != checks_before:
+                    report.fail(f"{label}: browser status error still called browser_deps_check")
+                state["fail_deps"] = False
+                state["fail_browser"] = False
+                page.locator(recheck_button).click(timeout=5000)
+                expect_condition(
+                    page,
+                    f"(command) => {{ const el = document.querySelector('{warning}'); "
+                    "const err = document.querySelector('[data-desktop-browser-error]'); "
+                    "return el !== null && !el.hidden && el.textContent.includes(command) && "
+                    "err !== null && err.hidden === true; }",
+                    label=f"{label}: recovery shows manual command without error",
+                    report=report,
+                    arg=manual,
+                )
+                expect_condition(
+                    page,
+                    f"() => document.querySelectorAll('{warning} .copy-button').length === 1 && "
+                    f"document.querySelectorAll('{warning} .desktop-fallback-command').length === 1 && "
+                    f"!Array.from(document.querySelectorAll('{warning} button')).some("
+                    "(b) => b.textContent.includes('Установить библиотеки'))",
+                    label=f"{label}: recovery keeps single warning and manual block",
+                    report=report,
+                )
+            if errors:
+                report.fail(f"{label}: runtime errors: " + "; ".join(errors[:5]))
+            else:
+                print(f"  ok   {label}: no console/page errors")
+        finally:
+            page.close()
+
+
 def _parse_viewport(value: str) -> tuple[int, int]:
     """Parse ``WIDTH`` or ``WIDTHxHEIGHT`` into a viewport pair."""
     text = value.strip().lower().replace("×", "x")
@@ -1537,6 +2184,7 @@ def main() -> int:
                     for width, height in viewports:
                         for scheme in schemes:
                             run_viewport(browser, app, base, width, height, scheme, report)
+                    check_desktop_browser_settings(browser, base, report)
                 finally:
                     browser.close()
         finally:

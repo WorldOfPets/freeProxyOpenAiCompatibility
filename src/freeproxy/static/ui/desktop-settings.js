@@ -10,6 +10,7 @@ import { subscribeGateway } from "./state.js";
 import {
   clear,
   copyWithFeedback,
+  createCopyControl,
   el,
   makeButton,
   makeCopyButton,
@@ -18,6 +19,64 @@ import {
 
 const BROWSER_DOWNLOAD_JOB = "browser_download";
 const BROWSER_DEPS_JOB = "browser_deps";
+const DEPS_MANUAL_STORAGE_KEY = "freeproxy.desktop.browserDepsManual";
+const DEPS_MANUAL_TTL_MS = 10 * 60 * 1000;
+const MAX_DEPS_MANUAL_CHARS = 32768;
+
+function clearStoredDepsManual() {
+  try {
+    window.sessionStorage.removeItem(DEPS_MANUAL_STORAGE_KEY);
+  } catch (error) {
+    // Storage can be unavailable; the current panel still works.
+  }
+}
+
+function readStoredDepsManual() {
+  let raw = null;
+  try {
+    raw = window.sessionStorage.getItem(DEPS_MANUAL_STORAGE_KEY);
+  } catch (error) {
+    return "";
+  }
+  if (!raw) {
+    return "";
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    const command = parsed && typeof parsed.command === "string" ? parsed.command.trim() : "";
+    const savedAt = parsed && typeof parsed.savedAt === "number" ? parsed.savedAt : NaN;
+    const now = Date.now();
+    if (
+      command &&
+      command.length <= MAX_DEPS_MANUAL_CHARS &&
+      Number.isFinite(savedAt) &&
+      savedAt <= now + 60000 &&
+      now - savedAt <= DEPS_MANUAL_TTL_MS
+    ) {
+      return command;
+    }
+  } catch (error) {
+    // Fall through and drop malformed state.
+  }
+  clearStoredDepsManual();
+  return "";
+}
+
+function storeDepsManual(command) {
+  const text = typeof command === "string" ? command.trim() : "";
+  if (!text || text.length > MAX_DEPS_MANUAL_CHARS) {
+    clearStoredDepsManual();
+    return;
+  }
+  try {
+    window.sessionStorage.setItem(
+      DEPS_MANUAL_STORAGE_KEY,
+      JSON.stringify({ command: text, savedAt: Date.now() }),
+    );
+  } catch (error) {
+    // Cross-render persistence is optional; keep the in-memory fallback.
+  }
+}
 
 function channelLabel(channel) {
   const value = channel === null || channel === undefined ? "" : String(channel).toLowerCase();
@@ -140,7 +199,7 @@ export function initDesktopSettings() {
   );
   const browserHint = el("p", {
     className: "field__hint",
-    text: "Chromium скачивается в папку приложения.",
+    text: "Chromium скачивается в кэш Playwright.",
   });
   const browserProgress = createProgressSlot();
   const browserActions = el("div", { className: "actions-row" });
@@ -233,13 +292,30 @@ export function initDesktopSettings() {
     depsInstalling: false,
     depsCancelBusy: false,
     deps: null,
+    depsManual: "",
   };
   let browserSpinTimers = new WeakMap();
   let browserDownloadTimer = null;
   let browserDownloadGeneration = 0;
   let browserDepsTimer = null;
   let browserDepsGeneration = 0;
+  let browserStatusGen = 0;
   let lastDepsKey = "";
+
+  const clearDepsManual = () => {
+    browserState.depsManual = "";
+    clearStoredDepsManual();
+  };
+
+  const rememberDepsManual = (value) => {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text) {
+      clearDepsManual();
+      return;
+    }
+    browserState.depsManual = text;
+    storeDepsManual(text);
+  };
 
   const setButtonBusy = (button, busy) => {
     if (!button) {
@@ -289,9 +365,10 @@ export function initDesktopSettings() {
       );
       return;
     }
-    const available = browserState.available === true;
-    browserPillParts.pill.dataset.state = available ? "ok" : "warn";
-    browserPillParts.label.textContent = available ? "Найден" : "Не найден";
+    const failed = browserState.failed === true;
+    const available = !failed && browserState.available === true;
+    browserPillParts.pill.dataset.state = failed ? "bad" : available ? "ok" : "warn";
+    browserPillParts.label.textContent = failed ? "Ошибка" : available ? "Найден" : "Не найден";
     let detail = "";
     if (available) {
       const name = channelLabel(browserState.channel) || "Chrome";
@@ -334,7 +411,11 @@ export function initDesktopSettings() {
     );
     setButtonBusy(browserDownloadButton, browserState.downloading);
     if (!browserState.downloading) {
-      browserDownloadButton.removeAttribute("aria-disabled");
+      if (browserState.depsInstalling) {
+        browserDownloadButton.setAttribute("aria-disabled", "true");
+      } else {
+        browserDownloadButton.removeAttribute("aria-disabled");
+      }
     }
     browserDownloadButton.disabled = false;
     browserRecheckButton.disabled = busy;
@@ -357,69 +438,85 @@ export function initDesktopSettings() {
     clear(browserLibsWarning);
     const deps = browserState.deps;
     const packages = deps && Array.isArray(deps.packages) ? deps.packages : [];
-    if (!packages.length) {
+    const manual = browserState.depsManual || "";
+    if (!packages.length && !manual) {
       browserLibsWarning.hidden = true;
       return;
     }
     browserLibsWarning.hidden = false;
     browserLibsWarning.append(
       el("p", {
-        text: "Chromium не запустится: в системе не хватает компонентов. Нажмите «Установить библиотеки». Система запросит пароль администратора в своём окне — в приложении он не вводится и не сохраняется.",
+        text: manual
+          ? "Chromium не запустится: в системе не хватает компонентов, а автоматическая установка библиотек недоступна. Выполните команду в терминале и нажмите «Проверить снова»:"
+          : "Chromium не запустится: в системе не хватает компонентов. Нажмите «Установить библиотеки». Система запросит пароль администратора в своём окне — в приложении он не вводится и не сохраняется.",
       }),
     );
-    const details = el("details", { className: "desktop-libs-details" }, [
-      el("summary", { text: "Каких библиотек не хватает" }),
-      el("ul", { className: "desktop-libs-list", attrs: { role: "list" } }),
-    ]);
-    const list = qs("ul", details);
-    for (const name of packages) {
-      list.append(el("li", {}, [el("code", { text: String(name) })]));
-    }
-    browserLibsWarning.append(details);
-    const installButton = makeButton({
-      label: browserState.depsInstalling ? "Устанавливаем…" : "Установить библиотеки",
-      className: "button button--primary",
-      spinner: true,
-    });
-    if (browserState.depsInstalling) {
-      setButtonBusy(installButton, true);
-    } else if (browserState.depsCancelBusy) {
-      installButton.setAttribute("aria-disabled", "true");
-    }
-    installButton.addEventListener("click", () => {
-      if (
-        browserState.depsInstalling ||
-        installButton.getAttribute("aria-disabled") === "true"
-      ) {
-        return;
-      }
-      startDepsInstall();
-    });
-    const row = el("div", { className: "actions-row desktop-libs-actions" }, [installButton]);
-    if (browserState.depsInstalling) {
-      row.append(
-        el("p", {
-          className: "inline-status",
-          text: "Ожидаем ввод пароля в системном окне…",
-        }),
+    if (manual) {
+      const copy = createCopyControl(manual, "Скопировать команду установки библиотек");
+      browserLibsWarning.append(
+        el("div", { className: "desktop-fallback-command desktop-libs-manual" }, [
+          el("code", { text: manual }),
+          copy.wrapper,
+        ]),
       );
-      const cancelButton = makeButton({
-        label: "Отменить установку",
-        className: "button button--secondary",
+    }
+    if (packages.length) {
+      const details = el("details", { className: "desktop-libs-details" }, [
+        el("summary", { text: "Каких библиотек не хватает" }),
+        el("ul", { className: "desktop-libs-list", attrs: { role: "list" } }),
+      ]);
+      const list = qs("ul", details);
+      for (const name of packages) {
+        list.append(el("li", {}, [el("code", { text: String(name) })]));
+      }
+      browserLibsWarning.append(details);
+    }
+    if (!manual) {
+      const installButton = makeButton({
+        label: browserState.depsInstalling ? "Устанавливаем…" : "Установить библиотеки",
+        className: "button button--primary",
         spinner: true,
       });
-      if (browserState.depsCancelBusy) {
-        setButtonBusy(cancelButton, true);
+      if (browserState.depsInstalling) {
+        setButtonBusy(installButton, true);
+      } else if (browserState.depsCancelBusy) {
+        installButton.setAttribute("aria-disabled", "true");
       }
-      cancelButton.addEventListener("click", () => {
-        if (cancelButton.getAttribute("aria-disabled") === "true") {
+      installButton.addEventListener("click", () => {
+        if (
+          browserState.depsInstalling ||
+          installButton.getAttribute("aria-disabled") === "true"
+        ) {
           return;
         }
-        cancelDepsInstall();
+        startDepsInstall();
       });
-      row.append(cancelButton);
+      const row = el("div", { className: "actions-row desktop-libs-actions" }, [installButton]);
+      if (browserState.depsInstalling) {
+        row.append(
+          el("p", {
+            className: "inline-status",
+            text: "Ожидаем ввод пароля в системном окне…",
+          }),
+        );
+        const cancelButton = makeButton({
+          label: "Отменить установку",
+          className: "button button--secondary",
+          spinner: true,
+        });
+        if (browserState.depsCancelBusy) {
+          setButtonBusy(cancelButton, true);
+        }
+        cancelButton.addEventListener("click", () => {
+          if (cancelButton.getAttribute("aria-disabled") === "true") {
+            return;
+          }
+          cancelDepsInstall();
+        });
+        row.append(cancelButton);
+      }
+      browserLibsWarning.append(row);
     }
-    browserLibsWarning.append(row);
   };
 
   const renderBrowserPanel = () => {
@@ -468,7 +565,7 @@ export function initDesktopSettings() {
       return;
     }
     browserState.error = null;
-    browserState.message = "Chromium сохранён в папке приложения.";
+    browserState.message = "Chromium сохранён в кэше Playwright.";
     await loadBrowserStatus({ silent: true });
     renderBrowserPanel();
   };
@@ -632,7 +729,22 @@ export function initDesktopSettings() {
         } else {
           browserState.error = null;
           browserState.message = "";
-          await checkBrowserDeps();
+          const resultData =
+            envelope.data && typeof envelope.data === "object" ? envelope.data : {};
+          const manual =
+            resultData.supported === false && typeof resultData.manual_command === "string"
+              ? resultData.manual_command.trim()
+              : "";
+          await loadBrowserStatus({ silent: true, forceDeps: true });
+          const packagesEmpty = Boolean(
+            browserState.deps &&
+            browserState.deps.supported === true &&
+            Array.isArray(browserState.deps.packages) &&
+            !browserState.deps.packages.length
+          );
+          if (manual && !browserState.available && !browserState.error && !packagesEmpty) {
+            rememberDepsManual(manual);
+          }
           renderBrowserPanel();
         }
         return;
@@ -691,51 +803,100 @@ export function initDesktopSettings() {
     }
   };
 
-  async function checkBrowserDeps() {
+  async function checkBrowserDeps(generation) {
     const key = `${browserState.available}|${browserState.channel}|${browserState.version}`;
-    if (!browserState.available) {
+    if (browserState.available) {
       browserState.deps = null;
+      clearDepsManual();
       lastDepsKey = "";
-      return;
+      return true;
     }
     try {
       const data = await call("browser_deps_check");
-      browserState.deps = data && typeof data === "object" ? data : null;
+      if (generation !== browserStatusGen) {
+        return false;
+      }
+      if (!data || typeof data !== "object") {
+        throw new Error("malformed browser deps response");
+      }
+      if (data.supported === false) {
+        const manual = typeof data.manual_command === "string" ? data.manual_command.trim() : "";
+        browserState.deps = null;
+        rememberDepsManual(manual);
+      } else if (data.supported === true && Array.isArray(data.packages)) {
+        browserState.deps = data;
+        if (!data.packages.length) {
+          clearDepsManual();
+        }
+      } else {
+        throw new Error("malformed browser deps response");
+      }
+      browserState.error = null;
       lastDepsKey = key;
+      return true;
     } catch (error) {
+      if (generation !== browserStatusGen) {
+        return false;
+      }
       browserState.deps = null;
+      clearDepsManual();
+      const failure = asDesktopError(error);
+      browserState.error = {
+        heading: "Не удалось проверить библиотеки",
+        text:
+          failure.code === "backend_timeout" || failure.code === "init_failed"
+            ? DESKTOP_ERROR_COPY[failure.code]
+            : "Проверьте связь с приложением и повторите.",
+      };
+      lastDepsKey = "";
+      return false;
     }
   }
 
   async function loadBrowserStatus(options = {}) {
     const silent = Boolean(options.silent);
     const forceDeps = Boolean(options.forceDeps);
+    const generation = ++browserStatusGen;
     if (!silent) {
       browserState.loading = true;
       renderBrowserPanel();
     }
     try {
       const data = await call("browser_status");
+      if (generation !== browserStatusGen) {
+        return;
+      }
       browserState.available = Boolean(data && data.available);
       browserState.channel = data && data.channel !== undefined ? data.channel : null;
       browserState.version = data && data.version !== undefined ? data.version : null;
       browserState.loading = false;
       browserState.failed = false;
-      if (!browserState.available) {
+      browserState.error = null;
+      if (browserState.available) {
         browserState.deps = null;
+        clearDepsManual();
         lastDepsKey = "";
       } else if (!browserState.depsInstalling) {
+        browserState.depsManual = readStoredDepsManual();
         const key = `${browserState.available}|${browserState.channel}|${browserState.version}`;
         if (forceDeps || key !== lastDepsKey) {
-          await checkBrowserDeps();
+          await checkBrowserDeps(generation);
         }
       }
     } catch (error) {
+      if (generation !== browserStatusGen) {
+        return;
+      }
       const failure = asDesktopError(error);
       browserState.loading = false;
       browserState.failed = true;
       browserState.available = false;
+      browserState.channel = null;
+      browserState.version = null;
       browserState.deps = null;
+      browserState.message = "";
+      clearDepsManual();
+      lastDepsKey = "";
       browserState.error = {
         heading: "Не удалось проверить браузер",
         text:
@@ -743,6 +904,9 @@ export function initDesktopSettings() {
             ? DESKTOP_ERROR_COPY[failure.code]
             : "Проверьте связь с приложением и повторите.",
       };
+    }
+    if (generation !== browserStatusGen) {
+      return;
     }
     renderBrowserPanel();
   }
