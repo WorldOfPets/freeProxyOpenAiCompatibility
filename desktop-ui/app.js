@@ -6,6 +6,10 @@ const PROVIDER_LABELS = { deepseek: "DeepSeek", qwen: "Qwen", glm: "GLM" };
 const WIZARD_PROVIDERS = ["deepseek", "qwen", "glm"];
 const DOWNLOAD_BUSY_TEXT = "Другая загрузка уже идёт. Дождитесь её окончания и повторите.";
 const DEFAULT_PORT = "8080";
+const DEPS_MANUAL_STORAGE_KEY = "freeproxy.desktop.browserDepsManual";
+const DEPS_MANUAL_TTL_MS = 10 * 60 * 1000;
+const MAX_DEPS_MANUAL_CHARS = 32768;
+const DEPS_CHECK_ERROR_TEXT = "Не удалось проверить библиотеки. Проверьте приложение и повторите.";
 
 const LOGIN_LINES = {
   checking: "Проверяем вход…",
@@ -1349,6 +1353,61 @@ function renderStep3(token) {
 
 /* ---------- Step 4: browser ---------- */
 
+function clearStoredDepsManual() {
+  try {
+    window.sessionStorage.removeItem(DEPS_MANUAL_STORAGE_KEY);
+  } catch (error) {
+    // Storage can be unavailable; the current render still works.
+  }
+}
+
+function readStoredDepsManual() {
+  let raw = null;
+  try {
+    raw = window.sessionStorage.getItem(DEPS_MANUAL_STORAGE_KEY);
+  } catch (error) {
+    return "";
+  }
+  if (!raw) {
+    return "";
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    const command = parsed && typeof parsed.command === "string" ? parsed.command.trim() : "";
+    const savedAt = parsed && typeof parsed.savedAt === "number" ? parsed.savedAt : NaN;
+    const now = Date.now();
+    if (
+      command &&
+      command.length <= MAX_DEPS_MANUAL_CHARS &&
+      Number.isFinite(savedAt) &&
+      savedAt <= now + 60000 &&
+      now - savedAt <= DEPS_MANUAL_TTL_MS
+    ) {
+      return command;
+    }
+  } catch (error) {
+    // Fall through and drop malformed state.
+  }
+  clearStoredDepsManual();
+  return "";
+}
+
+function storeDepsManual(command) {
+  const text = typeof command === "string" ? command.trim() : "";
+  if (!text || text.length > MAX_DEPS_MANUAL_CHARS) {
+    clearStoredDepsManual();
+    return;
+  }
+  try {
+    window.sessionStorage.setItem(
+      DEPS_MANUAL_STORAGE_KEY,
+      JSON.stringify({ command: text, savedAt: Date.now() }),
+    );
+  } catch (error) {
+    // Cross-render persistence is optional; keep the in-memory fallback.
+  }
+}
+
 function renderStep4(token) {
   const frame = buildWizardFrame(4, "Браузер для входа");
   const pill = statusPill("checking", "Проверяем…");
@@ -1430,6 +1489,7 @@ function renderStep4(token) {
     fromDownload: false,
     depsInstall: "idle",
     depsErrorText: null,
+    depsCheckError: null,
     depsManual: "",
   };
 
@@ -1478,6 +1538,27 @@ function renderStep4(token) {
       lastStatusText = text;
       announce(text);
     }
+  };
+
+  const clearDepsManual = () => {
+    s4.depsManual = "";
+    clearStoredDepsManual();
+  };
+
+  const rememberDepsManual = (value) => {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text) {
+      clearDepsManual();
+      return;
+    }
+    s4.depsManual = text;
+    storeDepsManual(text);
+  };
+
+  const resetDepsState = () => {
+    s4.deps = null;
+    s4.depsCheckError = null;
+    clearDepsManual();
   };
 
   const updateBrowserStatusUI = () => {
@@ -1585,6 +1666,14 @@ function renderStep4(token) {
           h("p", { text: s4.depsErrorText }),
         ]),
       );
+      return;
+    }
+    if (s4.depsCheckError) {
+      errorRegion.append(
+        h("div", { class: "inline-error", role: "alert" }, [
+          h("p", { text: s4.depsCheckError }),
+        ]),
+      );
     }
   };
 
@@ -1671,6 +1760,17 @@ function renderStep4(token) {
     }
   };
 
+  const depsCheckReturnedEmpty = (result) => {
+    const data =
+      result && result.ok && result.data && typeof result.data === "object" ? result.data : null;
+    return Boolean(
+      data &&
+      data.supported === true &&
+      Array.isArray(data.packages) &&
+      !data.packages.some((item) => typeof item === "string" && item.trim()),
+    );
+  };
+
   const applyDepsResult = (result) => {
     const data =
       result && result.ok && result.data && typeof result.data === "object" ? result.data : null;
@@ -1686,18 +1786,27 @@ function renderStep4(token) {
           }
         : null;
       if (!packages.length) {
-        s4.depsManual = "";
+        clearDepsManual();
       }
-      return;
+      s4.depsCheckError = null;
+      return true;
     }
     if (data && data.supported === false) {
       const manual = typeof data.manual_command === "string" ? data.manual_command.trim() : "";
       s4.deps = null;
-      s4.depsManual = manual;
-      return;
+      if (manual) {
+        rememberDepsManual(manual);
+      } else {
+        clearDepsManual();
+      }
+      s4.depsCheckError = null;
+      return true;
     }
     s4.deps = null;
-    s4.depsManual = "";
+    clearDepsManual();
+    s4.depsCheckError = DEPS_CHECK_ERROR_TEXT;
+    announce(DEPS_CHECK_ERROR_TEXT);
+    return false;
   };
 
   const scheduleDownloadPoll = (delay, gen) => {
@@ -1750,37 +1859,42 @@ function renderStep4(token) {
     s4.progress = null;
     s4.fromDownload = true;
     s4.status = "loading";
-    updateBrowserStatusUI();
-    updateErrorRegion();
-    updateProgressSlot();
-    updateFooter4();
-    const [browser, deps] = await Promise.all([
-      invoke("browser_status", {}),
-      invoke("browser_deps_check", {}),
-    ]);
+    s4.depsCheckError = null;
+    updateAll();
+    const browser = await invoke("browser_status", {});
     if (!alive()) {
       return;
     }
-    if (browser.ok && browser.data && browser.data.available === true) {
-      s4.browser = browser.data;
+    if (!browser.ok) {
+      s4.browser = null;
+      s4.status = "error";
+      s4.download = "done";
+      s4.downloadFailure = null;
+      s4.fromDownload = false;
+      resetDepsState();
+      updateAll();
+      return;
+    }
+    s4.browser =
+      browser.data && typeof browser.data === "object"
+        ? browser.data
+        : { available: false, channel: null, version: null };
+    if (s4.browser.available === true) {
       s4.status = "found";
-      s4.deps = null;
-      s4.depsManual = "";
+      resetDepsState();
       updateAll();
       announce("Chromium сохранён в кэше Playwright.");
       return;
     }
-    if (!browser.ok) {
-      s4.status = "error";
-      s4.download = "failed";
-      s4.downloadFailure = "Проверьте приложение и попробуйте снова.";
-    } else {
-      s4.browser = browser.data && typeof browser.data === "object" ? browser.data : null;
-      s4.status = "missing";
-      s4.download = "failed";
-      s4.downloadFailure = "Проверьте интернет и попробуйте снова.";
-    }
+    s4.status = "missing";
+    s4.download = "failed";
+    s4.downloadFailure = "Проверьте интернет и попробуйте снова.";
     s4.fromDownload = false;
+    s4.depsManual = readStoredDepsManual();
+    const deps = await invoke("browser_deps_check", {});
+    if (!alive()) {
+      return;
+    }
     applyDepsResult(deps);
     updateAll();
   };
@@ -1882,31 +1996,42 @@ function renderStep4(token) {
         depsToken += 1;
         s4.depsInstall = "idle";
         s4.depsErrorText = null;
-        const [browser, deps] = await Promise.all([
-          invoke("browser_status", {}),
-          invoke("browser_deps_check", {}),
-        ]);
+        s4.depsCheckError = null;
+        const browser = await invoke("browser_status", {});
         if (!alive()) {
           return;
         }
-        if (deps.ok) {
-          applyDepsResult(deps);
-        } else {
-          s4.deps = null;
+        if (!browser.ok) {
+          s4.browser = null;
+          s4.status = "error";
+          resetDepsState();
+          updateAll();
+          return;
         }
-        if (manual) {
-          s4.depsManual = manual;
+        s4.browser =
+          browser.data && typeof browser.data === "object"
+            ? browser.data
+            : { available: false, channel: null, version: null };
+        if (s4.browser.available === true) {
+          s4.status = "found";
+          resetDepsState();
+          updateAll();
+          return;
         }
-        if (browser.ok && browser.data) {
-          s4.browser = browser.data;
-          s4.status = browser.data.available === true ? "found" : "missing";
-          if (s4.status === "found") {
-            s4.deps = null;
-            s4.depsManual = "";
-          }
+        s4.status = "missing";
+        s4.depsManual = readStoredDepsManual();
+        const deps = await invoke("browser_deps_check", {});
+        if (!alive()) {
+          return;
+        }
+        applyDepsResult(deps);
+        if (manual && !s4.depsCheckError && !depsCheckReturnedEmpty(deps)) {
+          rememberDepsManual(manual);
         }
         updateAll();
-        if (manual) {
+        if (s4.depsCheckError) {
+          // applyDepsResult already announced the check error.
+        } else if (s4.depsManual) {
           announce(
             "Автоматическая установка библиотек недоступна. Установите их вручную и нажмите «Проверить снова».",
           );
@@ -1942,6 +2067,7 @@ function renderStep4(token) {
     downloadStarting = true;
     s4.download = "starting";
     s4.downloadFailure = null;
+    s4.depsCheckError = null;
     s4.progress = null;
     s4.fromDownload = false;
     idlePolls = 0;
@@ -2002,6 +2128,7 @@ function renderStep4(token) {
     depsStarting = true;
     s4.depsInstall = "installing";
     s4.depsErrorText = null;
+    s4.depsCheckError = null;
     depsIdlePolls = 0;
     depsToken += 1;
     const gen = depsToken;
@@ -2040,6 +2167,7 @@ function renderStep4(token) {
     s4.status = "loading";
     s4.browser = null;
     s4.deps = null;
+    s4.depsCheckError = null;
     s4.download = "idle";
     s4.downloadFailure = null;
     s4.progress = null;
@@ -2057,16 +2185,14 @@ function renderStep4(token) {
       depsTimer = null;
     }
     updateAll();
-    const [browser, deps] = await Promise.all([
-      invoke("browser_status", {}),
-      invoke("browser_deps_check", {}),
-    ]);
+    const browser = await invoke("browser_status", {});
     if (!alive() || tokenArg !== mainToken) {
       return;
     }
     if (!browser.ok) {
+      s4.browser = null;
       s4.status = "error";
-      applyDepsResult(null);
+      resetDepsState();
       updateAll();
       return;
     }
@@ -2074,13 +2200,19 @@ function renderStep4(token) {
       browser.data && typeof browser.data === "object"
         ? browser.data
         : { available: false, channel: null, version: null };
-    s4.status = s4.browser.available === true ? "found" : "missing";
-    if (s4.status === "found") {
-      s4.deps = null;
-      s4.depsManual = "";
-    } else {
-      applyDepsResult(deps);
+    if (s4.browser.available === true) {
+      s4.status = "found";
+      resetDepsState();
+      updateAll();
+      return;
     }
+    s4.status = "missing";
+    s4.depsManual = readStoredDepsManual();
+    const deps = await invoke("browser_deps_check", {});
+    if (!alive() || tokenArg !== mainToken) {
+      return;
+    }
+    applyDepsResult(deps);
     updateAll();
   };
 
@@ -2101,9 +2233,16 @@ function renderStep4(token) {
       updateAll();
       scheduleDownloadPoll(200, gen);
     }
-    if (deps.ok && deps.data && deps.data.running === true && s4.depsInstall !== "installing") {
+    if (
+      deps.ok &&
+      deps.data &&
+      deps.data.running === true &&
+      s4.depsInstall !== "installing" &&
+      s4.status !== "found"
+    ) {
       s4.depsInstall = "installing";
       s4.depsErrorText = null;
+      s4.depsCheckError = null;
       depsIdlePolls = 0;
       depsToken += 1;
       const gen = depsToken;

@@ -19,6 +19,64 @@ import {
 
 const BROWSER_DOWNLOAD_JOB = "browser_download";
 const BROWSER_DEPS_JOB = "browser_deps";
+const DEPS_MANUAL_STORAGE_KEY = "freeproxy.desktop.browserDepsManual";
+const DEPS_MANUAL_TTL_MS = 10 * 60 * 1000;
+const MAX_DEPS_MANUAL_CHARS = 32768;
+
+function clearStoredDepsManual() {
+  try {
+    window.sessionStorage.removeItem(DEPS_MANUAL_STORAGE_KEY);
+  } catch (error) {
+    // Storage can be unavailable; the current panel still works.
+  }
+}
+
+function readStoredDepsManual() {
+  let raw = null;
+  try {
+    raw = window.sessionStorage.getItem(DEPS_MANUAL_STORAGE_KEY);
+  } catch (error) {
+    return "";
+  }
+  if (!raw) {
+    return "";
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    const command = parsed && typeof parsed.command === "string" ? parsed.command.trim() : "";
+    const savedAt = parsed && typeof parsed.savedAt === "number" ? parsed.savedAt : NaN;
+    const now = Date.now();
+    if (
+      command &&
+      command.length <= MAX_DEPS_MANUAL_CHARS &&
+      Number.isFinite(savedAt) &&
+      savedAt <= now + 60000 &&
+      now - savedAt <= DEPS_MANUAL_TTL_MS
+    ) {
+      return command;
+    }
+  } catch (error) {
+    // Fall through and drop malformed state.
+  }
+  clearStoredDepsManual();
+  return "";
+}
+
+function storeDepsManual(command) {
+  const text = typeof command === "string" ? command.trim() : "";
+  if (!text || text.length > MAX_DEPS_MANUAL_CHARS) {
+    clearStoredDepsManual();
+    return;
+  }
+  try {
+    window.sessionStorage.setItem(
+      DEPS_MANUAL_STORAGE_KEY,
+      JSON.stringify({ command: text, savedAt: Date.now() }),
+    );
+  } catch (error) {
+    // Cross-render persistence is optional; keep the in-memory fallback.
+  }
+}
 
 function channelLabel(channel) {
   const value = channel === null || channel === undefined ? "" : String(channel).toLowerCase();
@@ -241,7 +299,23 @@ export function initDesktopSettings() {
   let browserDownloadGeneration = 0;
   let browserDepsTimer = null;
   let browserDepsGeneration = 0;
+  let browserStatusGen = 0;
   let lastDepsKey = "";
+
+  const clearDepsManual = () => {
+    browserState.depsManual = "";
+    clearStoredDepsManual();
+  };
+
+  const rememberDepsManual = (value) => {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text) {
+      clearDepsManual();
+      return;
+    }
+    browserState.depsManual = text;
+    storeDepsManual(text);
+  };
 
   const setButtonBusy = (button, busy) => {
     if (!button) {
@@ -291,9 +365,10 @@ export function initDesktopSettings() {
       );
       return;
     }
-    const available = browserState.available === true;
-    browserPillParts.pill.dataset.state = available ? "ok" : "warn";
-    browserPillParts.label.textContent = available ? "Найден" : "Не найден";
+    const failed = browserState.failed === true;
+    const available = !failed && browserState.available === true;
+    browserPillParts.pill.dataset.state = failed ? "bad" : available ? "ok" : "warn";
+    browserPillParts.label.textContent = failed ? "Ошибка" : available ? "Найден" : "Не найден";
     let detail = "";
     if (available) {
       const name = channelLabel(browserState.channel) || "Chrome";
@@ -660,9 +735,15 @@ export function initDesktopSettings() {
             resultData.supported === false && typeof resultData.manual_command === "string"
               ? resultData.manual_command.trim()
               : "";
-          await checkBrowserDeps();
-          if (manual) {
-            browserState.depsManual = manual;
+          await loadBrowserStatus({ silent: true, forceDeps: true });
+          const packagesEmpty = Boolean(
+            browserState.deps &&
+            browserState.deps.supported === true &&
+            Array.isArray(browserState.deps.packages) &&
+            !browserState.deps.packages.length
+          );
+          if (manual && !browserState.available && !browserState.error && !packagesEmpty) {
+            rememberDepsManual(manual);
           }
           renderBrowserPanel();
         }
@@ -722,65 +803,100 @@ export function initDesktopSettings() {
     }
   };
 
-  async function checkBrowserDeps() {
+  async function checkBrowserDeps(generation) {
     const key = `${browserState.available}|${browserState.channel}|${browserState.version}`;
     if (browserState.available) {
       browserState.deps = null;
-      browserState.depsManual = "";
+      clearDepsManual();
       lastDepsKey = "";
-      return;
+      return true;
     }
     try {
       const data = await call("browser_deps_check");
-      if (data && typeof data === "object" && data.supported === false) {
+      if (generation !== browserStatusGen) {
+        return false;
+      }
+      if (!data || typeof data !== "object") {
+        throw new Error("malformed browser deps response");
+      }
+      if (data.supported === false) {
         const manual = typeof data.manual_command === "string" ? data.manual_command.trim() : "";
         browserState.deps = null;
-        browserState.depsManual = manual;
-      } else if (data && typeof data === "object") {
+        rememberDepsManual(manual);
+      } else if (data.supported === true && Array.isArray(data.packages)) {
         browserState.deps = data;
-        const packages = Array.isArray(data.packages) ? data.packages : [];
-        if (!packages.length) {
-          browserState.depsManual = "";
+        if (!data.packages.length) {
+          clearDepsManual();
         }
       } else {
-        browserState.deps = null;
+        throw new Error("malformed browser deps response");
       }
+      browserState.error = null;
       lastDepsKey = key;
+      return true;
     } catch (error) {
+      if (generation !== browserStatusGen) {
+        return false;
+      }
       browserState.deps = null;
+      clearDepsManual();
+      const failure = asDesktopError(error);
+      browserState.error = {
+        heading: "Не удалось проверить библиотеки",
+        text:
+          failure.code === "backend_timeout" || failure.code === "init_failed"
+            ? DESKTOP_ERROR_COPY[failure.code]
+            : "Проверьте связь с приложением и повторите.",
+      };
+      lastDepsKey = "";
+      return false;
     }
   }
 
   async function loadBrowserStatus(options = {}) {
     const silent = Boolean(options.silent);
     const forceDeps = Boolean(options.forceDeps);
+    const generation = ++browserStatusGen;
     if (!silent) {
       browserState.loading = true;
       renderBrowserPanel();
     }
     try {
       const data = await call("browser_status");
+      if (generation !== browserStatusGen) {
+        return;
+      }
       browserState.available = Boolean(data && data.available);
       browserState.channel = data && data.channel !== undefined ? data.channel : null;
       browserState.version = data && data.version !== undefined ? data.version : null;
       browserState.loading = false;
       browserState.failed = false;
+      browserState.error = null;
       if (browserState.available) {
         browserState.deps = null;
-        browserState.depsManual = "";
+        clearDepsManual();
         lastDepsKey = "";
       } else if (!browserState.depsInstalling) {
+        browserState.depsManual = readStoredDepsManual();
         const key = `${browserState.available}|${browserState.channel}|${browserState.version}`;
         if (forceDeps || key !== lastDepsKey) {
-          await checkBrowserDeps();
+          await checkBrowserDeps(generation);
         }
       }
     } catch (error) {
+      if (generation !== browserStatusGen) {
+        return;
+      }
       const failure = asDesktopError(error);
       browserState.loading = false;
       browserState.failed = true;
       browserState.available = false;
+      browserState.channel = null;
+      browserState.version = null;
       browserState.deps = null;
+      browserState.message = "";
+      clearDepsManual();
+      lastDepsKey = "";
       browserState.error = {
         heading: "Не удалось проверить браузер",
         text:
@@ -788,6 +904,9 @@ export function initDesktopSettings() {
             ? DESKTOP_ERROR_COPY[failure.code]
             : "Проверьте связь с приложением и повторите.",
       };
+    }
+    if (generation !== browserStatusGen) {
+      return;
     }
     renderBrowserPanel();
   }
