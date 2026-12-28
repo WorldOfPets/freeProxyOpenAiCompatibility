@@ -187,6 +187,31 @@ async def test_paused_chat_completions_with_body_makes_no_upstream_call(
 
 
 @pytest.mark.asyncio
+async def test_readyz_running_reports_exact_keys_without_cache_control() -> None:
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"status": "ok", "healthy": True})
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        ready = await client.get("/readyz")
+
+    assert ready.status_code == 200
+    assert "cache-control" not in ready.headers
+    assert ready.json() == {
+        "status": "ready",
+        "rate_limit_profile": "balanced",
+        "providers": {
+            "glm": {"ok": True},
+            "qwen": {"ok": True},
+            "deepseek": {"ok": True},
+        },
+    }
+    assert sorted(calls) == ["deepseek.test", "glm.test", "qwen.test"]
+
+
+@pytest.mark.asyncio
 async def test_readyz_reports_paused_without_probing_upstreams() -> None:
     calls: list[str] = []
 

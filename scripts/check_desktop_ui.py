@@ -255,6 +255,7 @@ def run_scenario(
     height: int = 780,
     hang_commands: tuple[str, ...] = (),
     defer_commands: tuple[str, ...] = (),
+    init_script: str = "",
 ) -> None:
     calls: list[tuple[str, dict[str, Any]]] = []
     errors: list[str] = []
@@ -294,6 +295,8 @@ def run_scenario(
         "Promise.resolve(window.mockInvoke(c, a || {})).then(resolve); } }); }); } "
         "return window.mockInvoke(c, a || {}); } } };"
     )
+    if init_script:
+        page.add_init_script(init_script)
     page.on(
         "console",
         lambda msg: errors.append(f"console: {msg.text}") if msg.type == "error" else None,
@@ -328,7 +331,7 @@ def run_scenario(
 
 def scenario_wizard_flow(browser: Any, base: str, report: Report) -> None:
     s: dict[str, Any] = {"step": 1, "provider": None, "auth": [], "done": False}
-    s.update(deps="idle", browser_ready=False, download="idle", finish=False)
+    s.update(deps="idle", browser_ready=True, download="idle", finish=False)
 
     def handler(cmd: str, args: dict[str, Any]) -> Any:
         if cmd == "wizard_state":
@@ -435,27 +438,19 @@ def scenario_wizard_flow(browser: Any, base: str, report: Report) -> None:
 
         page.locator('[data-slot="primary"]').click()
         wait_for_text(page, "h1", "Браузер для входа")
-        wait_for_text(page, '[data-slot="primary"]', "Установить библиотеки")
-        warning = page.locator(".inline-warning").filter(has_text="Chromium не запустится")
-        report.ok(warning.is_visible(), "missing libs warning visible")
-        page.locator("details.deps-details summary").click()
-        packages = page.locator("details.deps-details li").all_inner_texts()
-        report.equal(packages, ["libnss3", "libatk1.0-0"], "missing package list")
-        page.locator('[data-slot="primary"]').click()
-        wait_for_text(page, '[data-slot="secondary"]', "Отменить установку")
-        report.equal(text(page, '[data-slot="primary"]'), "Устанавливаем…", "deps install primary")
-        wait_for_text(page, '[data-slot="primary"]', "Скачать Chromium", timeout=8000)
-        report.ok(warning.is_hidden(), "deps warning hidden after install")
-
-        page.locator('[data-slot="primary"]').click()
-        wait_for_visible(page, '[role="progressbar"][aria-valuenow]')
-        report.equal(text(page, ".progress-line"), "Скачано 244,1 КБ из 976,6 КБ", "progress text")
-        report.equal(text(page, '[data-slot="secondary"]'), "Отменить загрузку", "cancel slot")
-        s["finish"] = True
-        wait_for_text(page, ".status-row__text", "Chromium найден.", timeout=8000)
-        wait_for_text(page, '[data-slot="primary"]', "Дальше")
-        done_text = text(page, '[data-progress-slot="true"]')
-        report.ok("Chromium сохранён в кэше Playwright." in done_text, "download done message")
+        wait_for_text(page, ".status-row__text", "Chromium найден.")
+        report.ok(
+            page.locator("[data-skip-browser]").is_hidden(),
+            "browser present: skip link hidden",
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'), "Дальше", "browser present: step 4 primary"
+        )
+        report.equal(
+            [cmd for cmd, _ in calls if cmd == "browser_deps_check"],
+            [],
+            "browser present: step 4 skips browser_deps_check",
+        )
 
         page.locator('[data-slot="primary"]').click()
         wait_for_text(page, "h1", "Готово! Шлюз работает")
@@ -471,6 +466,299 @@ def scenario_wizard_flow(browser: Any, base: str, report: Report) -> None:
         report.equal(opening, [{"request": {"screen": "chat"}}], "open chat calls open_ui")
 
     run_scenario(browser, base, report, "wizard-flow", handler, body)
+
+
+def scenario_clean_profile_without_browser(browser: Any, base: str, report: Report) -> None:
+    s: dict[str, Any] = {
+        "step": 1,
+        "provider": None,
+        "auth": [],
+        "done": False,
+        "browser_ready": False,
+        "deps": "idle",
+        "download": "idle",
+        "finish": False,
+        "fail_setup_save": True,
+        "fail_skip_save": True,
+    }
+
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(
+                cmd,
+                done=s["done"],
+                step=s["step"],
+                provider=s["provider"],
+                auth=s["auth"],
+                ready=s["browser_ready"],
+            )
+        if cmd == "settings_set":
+            patch = args.get("patch") if isinstance(args.get("patch"), dict) else {}
+            if patch.get("wizard_step") == 4 and s["fail_setup_save"]:
+                return err(cmd, "settings_error", "raw setup save failure")
+            if patch.get("wizard_step") == 5 and s["fail_skip_save"]:
+                s["fail_skip_save"] = False
+                return err(cmd, "settings_error", "raw skip save failure")
+            s["step"] = patch.get("wizard_step", s["step"])
+            s["provider"] = patch.get("default_provider", s["provider"])
+            s["done"] = s["done"] or patch.get("wizard_completed") is True
+            return ok(cmd, {"saved": True})
+        if cmd == "gateway_status":
+            if args.get("options", {}).get("no_network"):
+                providers = [{"id": pid, "enabled": True} for pid in ("qwen", "deepseek", "glm")]
+                return gateway_ok(cmd, providers=providers)
+            return gateway_ok(cmd, up=True)
+        if cmd == "auth_login_start":
+            s["auth"] = ["deepseek"]
+            return ok(cmd, {"running": True, "provider": args["request"]["provider"]})
+        if cmd == "job_state":
+            job = args.get("job")
+            if job == "browser_deps":
+                if s["deps"] == "installing":
+                    s["deps"] = "done"
+                    result = ok("browser deps-install", {"installed": True, "supported": True})
+                    return ok(cmd, {"running": False, "result": result})
+                return ok(cmd, {"running": False, "result": None})
+            if job == "browser_download":
+                if s["download"] != "running":
+                    return ok(cmd, {"running": False, "result": None})
+                if s["finish"]:
+                    s["browser_ready"] = True
+                    result = ok(
+                        "browser download",
+                        {"installed": True, "available": True, "channel": "chromium"},
+                    )
+                    return ok(cmd, {"running": False, "result": result})
+                return ok(cmd, {"running": True, "result": None})
+            return ok(cmd, {"running": True, "result": None})
+        if cmd == "browser_status":
+            return browser_ok(cmd, s["browser_ready"])
+        if cmd == "browser_deps_check":
+            if s["deps"] == "done":
+                return ok(cmd, {"supported": True, "packages": [], "manual_command": None})
+            packages = ["libnss3", "libatk1.0-0"]
+            return ok(
+                cmd,
+                {
+                    "supported": True,
+                    "packages": packages,
+                    "manual_command": apt_manual_command(packages),
+                },
+            )
+        if cmd == "browser_deps_install_start":
+            s["deps"] = "installing"
+            return ok(cmd, {"running": True})
+        if cmd == "browser_download_start":
+            s["download"], s["finish"] = "running", False
+            return ok(cmd, {"running": True})
+        if cmd == "download_progress":
+            data = {"kind": "browser", "state": "downloading"}
+            data.update(downloaded_bytes=250_000, total_bytes=1_000_000)
+            return ok(cmd, data)
+        if cmd == "gateway_start":
+            return ok(cmd, {"pid": 1, "origin": "http://127.0.0.1:8080", "action": "started"})
+        if cmd == "open_ui":
+            return ok(cmd, {"url": "http://127.0.0.1:8080/ui/chat"})
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        page.locator("h1").filter(has_text="Добро пожаловать").wait_for(timeout=6000)
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, "h1", "Выберите сервис")
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, "h1", "Войдите в DeepSeek в браузере")
+        wait_for_text(
+            page,
+            ".status-row__text",
+            "Браузер не найден. Настройте браузер, чтобы войти в сервис.",
+        )
+        report.equal(text(page, ".status-pill"), "Нужен браузер", "clean: missing browser pill")
+        report.equal(
+            page.locator(".status-pill").get_attribute("data-state"),
+            "warn",
+            "clean: missing browser pill state",
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'), "Настроить браузер", "clean: browser setup primary"
+        )
+        report.ok(
+            page.locator('[data-slot="secondary"]').is_hidden(),
+            "clean: secondary hidden on missing browser",
+        )
+        report.ok(
+            "Chrome или Chromium" in text(page, ".sheet__body"),
+            "clean: step 3 explains browser requirement",
+        )
+        report.ok(
+            all(cmd != "auth_login_start" for cmd, _ in calls),
+            "clean: no doomed login attempt without browser",
+        )
+
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(
+            page,
+            "[data-transition-error]",
+            "Не удалось сохранить настройки. Проверьте приложение и повторите.",
+        )
+        report.equal(
+            text(page, "h1"),
+            "Войдите в DeepSeek в браузере",
+            "clean: setup save error stays on step 3",
+        )
+        report.equal(s["step"], 3, "clean: setup save error does not persist step 4")
+        report.ok(
+            "raw setup save failure" not in page.locator("body").inner_text(),
+            "clean: raw setup save error hidden",
+        )
+        report.ok(
+            page.locator('[data-slot="primary"]').get_attribute("aria-busy") is None
+            and page.locator('[data-slot="primary"]').get_attribute("aria-disabled") is None,
+            "clean: primary re-enabled after setup save error",
+        )
+
+        s["fail_setup_save"] = False
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, "h1", "Браузер для входа")
+        report.equal(s["step"], 4, "clean: browser setup link saves wizard_step 4")
+        report.ok(
+            {"wizard_step": 4}
+            in [args.get("patch") for cmd, args in calls if cmd == "settings_set"],
+            "clean: browser setup link persists wizard_step 4",
+        )
+        wait_for_text(page, '[data-slot="primary"]', "Установить библиотеки")
+
+        page.locator('[data-slot="back"]').click()
+        wait_for_text(page, "h1", "Войдите в DeepSeek в браузере")
+        wait_for_text(
+            page,
+            ".status-row__text",
+            "Браузер не найден. Настройте браузер, чтобы войти в сервис.",
+        )
+        report.equal(s["step"], 3, "clean: step 4 back returns to step 3")
+
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, "h1", "Браузер для входа")
+        wait_for_text(page, '[data-slot="primary"]', "Установить библиотеки")
+        warning = page.locator(".inline-warning").filter(has_text="Chromium не запустится")
+        report.ok(warning.is_visible(), "clean: missing libs warning visible")
+        page.locator("details.deps-details summary").click()
+        packages = page.locator("details.deps-details li").all_inner_texts()
+        report.equal(packages, ["libnss3", "libatk1.0-0"], "clean: missing package list")
+        page.locator("[data-skip-browser]").click()
+        wait_for_text(
+            page,
+            "[data-transition-error]",
+            "Не удалось сохранить настройки. Проверьте приложение и повторите.",
+        )
+        page.locator('[data-slot="primary"]').click()
+        report.equal(
+            page.locator("[data-transition-error]").count(),
+            0,
+            "clean: starting deps install clears stale transition error",
+        )
+        wait_for_text(page, '[data-slot="secondary"]', "Отменить установку")
+        report.equal(
+            text(page, '[data-slot="primary"]'), "Устанавливаем…", "clean: deps install primary"
+        )
+        wait_for_text(page, '[data-slot="primary"]', "Скачать Chromium", timeout=8000)
+        report.ok(warning.is_hidden(), "clean: deps warning hidden after install")
+
+        page.locator('[data-slot="primary"]').click()
+        wait_for_visible(page, '[role="progressbar"][aria-valuenow]')
+        report.equal(
+            text(page, ".progress-line"), "Скачано 244,1 КБ из 976,6 КБ", "clean: progress text"
+        )
+        report.equal(
+            text(page, '[data-slot="secondary"]'), "Отменить загрузку", "clean: cancel slot"
+        )
+        s["finish"] = True
+        wait_for_text(page, ".status-row__text", "Chromium найден.", timeout=8000)
+        wait_for_text(page, '[data-slot="primary"]', "Дальше")
+        done_text = text(page, '[data-progress-slot="true"]')
+        report.ok(
+            "Chromium сохранён в кэше Playwright." in done_text, "clean: download done message"
+        )
+
+        page.locator('[data-slot="back"]').click()
+        wait_for_text(page, "h1", "Войдите в DeepSeek в браузере")
+        wait_for_text(page, ".status-row__text", "Вход выполнен.")
+        report.equal(
+            [cmd for cmd, _ in calls if cmd == "auth_login_start"],
+            ["auth_login_start"],
+            "clean: login starts after browser setup and back",
+        )
+
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, "h1", "Браузер для входа")
+        wait_for_text(page, ".status-row__text", "Chromium найден.")
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, "h1", "Готово! Шлюз работает")
+        wait_for_text(page, '[data-slot="primary"]', "Открыть чат")
+        report.equal(
+            page.locator(".check-row .tag").all_inner_texts(),
+            ["Готово", "Готово", "Готово"],
+            "clean: step 5 checks pass after browser setup and login",
+        )
+        report.ok(s["done"], "clean: wizard_completed saved after full clean flow")
+        page.locator('[data-slot="primary"]').click()
+        wait_for_visible(page, ".loading-line")
+        opening = [a for c, a in calls if c == "open_ui"]
+        report.equal(opening, [{"request": {"screen": "chat"}}], "clean: open chat calls open_ui")
+
+    run_scenario(browser, base, report, "clean-profile-without-browser", handler, body)
+
+
+def scenario_step3_auth_clears_transition_error(browser: Any, base: str, report: Report) -> None:
+    s = {"fail_next": True}
+
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(
+                cmd,
+                done=False,
+                step=3,
+                provider="deepseek",
+                auth=["deepseek"],
+                ready=True,
+            )
+        if cmd == "settings_set":
+            patch = args.get("patch") if isinstance(args.get("patch"), dict) else {}
+            if patch.get("wizard_step") == 4 and s["fail_next"]:
+                return err(cmd, "settings_error", "raw step 4 save failure")
+            return ok(cmd, {"saved": True})
+        if cmd == "auth_login_start":
+            return ok(cmd, {"running": True, "provider": args["request"]["provider"]})
+        if cmd == "job_state":
+            return ok(cmd, {"running": True, "result": None})
+        if cmd == "gateway_status":
+            return gateway_ok(cmd, up=True)
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        wait_for_text(page, "h1", "Войдите в DeepSeek в браузере")
+        wait_for_text(page, ".status-row__text", "Вход выполнен.")
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(
+            page,
+            "[data-transition-error]",
+            "Не удалось сохранить настройки. Проверьте приложение и повторите.",
+        )
+        page.locator('[data-slot="secondary"]').click()
+        page.wait_for_function(
+            "() => document.querySelectorAll('[data-transition-error]').length === 0",
+            timeout=6000,
+        )
+        report.equal(
+            page.locator("[data-transition-error]").count(),
+            0,
+            "step 3 restart auth clears stale transition error",
+        )
+        report.ok(
+            any(cmd == "auth_login_start" for cmd, _ in calls),
+            "step 3 restart auth starts login",
+        )
+
+    run_scenario(browser, base, report, "step3-auth-clears-transition-error", handler, body)
 
 
 def scenario_startup_and_gateway(browser: Any, base: str, report: Report) -> None:
@@ -798,7 +1086,12 @@ def scenario_skip_browser_errors(browser: Any, base: str, report: Report) -> Non
             page.locator('[data-slot="primary"]').get_attribute("aria-busy") == "true",
             "continue holds primary busy while save is delayed",
         )
-        page.locator('[data-slot="secondary"]').click()
+        report.ok(
+            page.locator('[data-slot="secondary"]').get_attribute("aria-disabled") == "true"
+            and page.locator('[data-slot="secondary"]').get_attribute("aria-busy") == "true",
+            "continue marks footer slots disabled and busy while locked",
+        )
+        page.evaluate("() => document.querySelector('[data-slot=\"secondary\"]').click()")
         page.wait_for_timeout(100)
         report.ok(
             not lock["patches"],
@@ -931,9 +1224,22 @@ def scenario_skip_browser_errors(browser: Any, base: str, report: Report) -> Non
         wait_for_text(page, '[data-slot="secondary"]', "Проверить снова")
         page.locator("[data-skip-browser]").click()
         page.wait_for_function("() => window.__deferredInvokes.length === 1")
+        report.ok(
+            all(
+                page.locator(f'[data-slot="{slot}"]').get_attribute("aria-disabled") == "true"
+                and page.locator(f'[data-slot="{slot}"]').get_attribute("aria-busy") == "true"
+                for slot in ("primary", "secondary")
+            ),
+            "skip save locks footer slots with aria-disabled and busy",
+        )
         before = len(calls)
-        page.locator('[data-slot="primary"]').click()
-        page.locator('[data-slot="secondary"]').click()
+        page.evaluate(
+            """() => {
+              for (const slot of document.querySelectorAll('[data-slot]')) {
+                if (!slot.hidden) slot.click();
+              }
+            }"""
+        )
         page.wait_for_timeout(100)
         follow_up = [cmd for cmd, _ in calls[before:]]
         report.ok(
@@ -1187,6 +1493,275 @@ def scenario_download_busy_cancel(browser: Any, base: str, report: Report) -> No
         report.equal(warnings, 0, "busy warning cleared after retry")
 
     run_scenario(browser, base, report, "download-busy-cancel", handler, body)
+
+
+def scenario_download_busy_reload(browser: Any, base: str, report: Report) -> None:
+    s = {"started": False, "running": False, "status_calls": 0}
+
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(
+                cmd, done=False, step=4, provider="deepseek", auth=["deepseek"], ready=False
+            )
+        if cmd == "browser_status":
+            s["status_calls"] += 1
+            return browser_ok(cmd, False)
+        if cmd == "browser_deps_check":
+            return ok(cmd, {"supported": False, "packages": [], "manual_command": None})
+        if cmd == "job_state":
+            if args.get("job") == "browser_download" and s["running"]:
+                return ok(cmd, {"running": True, "result": None})
+            return ok(cmd, {"running": False, "result": None})
+        if cmd == "download_progress":
+            data = {"kind": "browser", "state": "downloading"}
+            data.update(downloaded_bytes=1024, total_bytes=4096)
+            return ok(cmd, data)
+        if cmd == "browser_download_start":
+            if not s["started"]:
+                s["started"] = True
+                s["running"] = True
+                return err(cmd, "download_busy", "another download already running")
+            return ok(cmd, {"running": True})
+        if cmd == "download_cancel":
+            s["running"] = False
+            return ok(cmd, {"cancelled": True})
+        if cmd == "settings_set":
+            return ok(cmd, {"saved": True})
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        wait_for_text(page, "h1", "Браузер для входа")
+        wait_for_text(page, '[data-slot="primary"]', "Скачать Chromium")
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, ".error-region .inline-warning", "Другая загрузка уже идёт")
+        report.ok(
+            page.locator("[data-skip-browser]").is_hidden(),
+            "busy reload: skip hidden in busy state",
+        )
+        report.equal(
+            text(page, '[data-slot="secondary"]'), "Проверить снова", "busy reload: secondary"
+        )
+
+        status_before = s["status_calls"]
+        page.locator('[data-slot="secondary"]').click()
+        page.wait_for_function(
+            "() => { const skip = document.querySelector('[data-skip-browser]');"
+            " const secondary = document.querySelector('[data-slot=\"secondary\"]');"
+            " const progress = document.querySelector('[role=\"progressbar\"][aria-valuenow]');"
+            " return Boolean(skip && skip.getClientRects().length === 0 && secondary &&"
+            " secondary.textContent.includes('Отменить загрузку') && progress); }",
+            timeout=6000,
+        )
+        report.ok(
+            s["status_calls"] > status_before,
+            "busy reload: reload refreshed browser_status",
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'),
+            "Скачиваем…",
+            "busy reload: download primary restored",
+        )
+        report.equal(
+            [cmd for cmd, _ in calls if cmd == "browser_download_start"],
+            ["browser_download_start"],
+            "busy reload: reload does not start another download",
+        )
+
+    run_scenario(browser, base, report, "download-busy-reload", handler, body)
+
+
+REATTACH_WATCH_JS = """(() => {
+  window.__watchReattach = true;
+  window.__skipSeenVisible = false;
+  window.__footerSeenActive = false;
+  const check = () => {
+    if (!window.__watchReattach) return;
+    const skip = document.querySelector("[data-skip-browser]");
+    if (skip && skip.getClientRects().length > 0) window.__skipSeenVisible = true;
+    const primary = document.querySelector('[data-slot="primary"]');
+    const secondary = document.querySelector('[data-slot="secondary"]');
+    const back = document.querySelector('[data-slot="back"]');
+    if (
+      primary && !primary.hidden &&
+      (primary.getAttribute("aria-busy") !== "true" ||
+        primary.getAttribute("aria-disabled") !== "true")
+    ) {
+      window.__footerSeenActive = true;
+    }
+    if (secondary && !secondary.hidden) window.__footerSeenActive = true;
+    if (back && !back.hidden && back.getAttribute("aria-disabled") !== "true") {
+      window.__footerSeenActive = true;
+    }
+  };
+  const observer = new MutationObserver(check);
+  observer.observe(document, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ["hidden", "aria-busy", "aria-disabled"],
+  });
+  document.addEventListener("DOMContentLoaded", check);
+  check();
+})();"""
+
+
+def scenario_download_reattach_window(browser: Any, base: str, report: Report) -> None:
+    s = {"running": False, "busy_started": False, "skip_fails": True}
+
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(
+                cmd, done=False, step=4, provider="deepseek", auth=["deepseek"], ready=False
+            )
+        if cmd == "browser_status":
+            return browser_ok(cmd, False)
+        if cmd == "browser_deps_check":
+            return ok(cmd, {"supported": False, "packages": [], "manual_command": None})
+        if cmd == "job_state":
+            if args.get("job") == "browser_download" and s["running"]:
+                return ok(cmd, {"running": True, "result": None})
+            return ok(cmd, {"running": False, "result": None})
+        if cmd == "download_progress":
+            data = {"kind": "browser", "state": "downloading"}
+            data.update(downloaded_bytes=1024, total_bytes=4096)
+            return ok(cmd, data)
+        if cmd == "browser_download_start":
+            if not s["busy_started"]:
+                s["busy_started"] = True
+                s["running"] = True
+                return err(cmd, "download_busy", "another download already running")
+            return ok(cmd, {"running": True})
+        if cmd == "download_cancel":
+            s["running"] = False
+            return ok(cmd, {"cancelled": True})
+        if cmd == "settings_set":
+            patch = args.get("patch") if isinstance(args.get("patch"), dict) else {}
+            if patch.get("wizard_step") == 5 and s["skip_fails"]:
+                return err(cmd, "settings_error", "raw skip save failure")
+            return ok(cmd, {"saved": True})
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        page.locator("h1").filter(has_text="Браузер для входа").wait_for(timeout=6000)
+        page.wait_for_function("() => window.__deferredInvokes.length === 1", timeout=6000)
+        report.ok(
+            page.locator("[data-skip-browser]").is_hidden(),
+            "reattach initial: skip hidden while job_state pending",
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'),
+            "Проверяем браузер…",
+            "reattach initial: primary busy label",
+        )
+        report.ok(
+            page.locator('[data-slot="primary"]').get_attribute("aria-busy") == "true"
+            and page.locator('[data-slot="primary"]').get_attribute("aria-disabled") == "true",
+            "reattach initial: primary busy and disabled",
+        )
+        report.ok(
+            page.locator('[data-slot="secondary"]').is_hidden(),
+            "reattach initial: secondary hidden",
+        )
+        report.ok(
+            page.locator('[data-slot="back"]').get_attribute("aria-disabled") == "true",
+            "reattach initial: back disabled",
+        )
+        flags = page.evaluate(
+            "() => ({ skip: window.__skipSeenVisible, footer: window.__footerSeenActive })"
+        )
+        report.ok(
+            not flags["skip"] and not flags["footer"],
+            "reattach initial: skip/footer never active during reattach",
+            flags,
+        )
+        page.evaluate("() => { window.__watchReattach = false; }")
+        page.evaluate("() => window.__releaseDeferred('job_state')")
+        wait_for_text(page, '[data-slot="primary"]', "Скачать Chromium")
+        report.ok(
+            page.locator("[data-skip-browser]").is_visible(),
+            "reattach initial: skip visible after reattach finished",
+        )
+
+        page.locator("[data-skip-browser]").click()
+        wait_for_text(
+            page,
+            "[data-transition-error]",
+            "Не удалось сохранить настройки. Проверьте приложение и повторите.",
+        )
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, ".error-region .inline-warning", "Другая загрузка уже идёт")
+        report.equal(
+            page.locator("[data-transition-error]").count(),
+            0,
+            "start download clears stale transition error",
+        )
+        report.ok(
+            page.locator("[data-skip-browser]").is_hidden(),
+            "reattach busy: skip hidden in busy state",
+        )
+
+        page.evaluate(
+            """() => {
+              window.__skipSeenVisible = false;
+              window.__footerSeenActive = false;
+              window.__watchReattach = true;
+              window.__deferCommands = ["job_state"];
+              document.querySelector('[data-slot="secondary"]').click();
+            }"""
+        )
+        page.wait_for_function("() => window.__deferredInvokes.length === 1", timeout=6000)
+        report.ok(
+            page.locator("[data-skip-browser]").is_hidden(),
+            "reattach reload: skip hidden while job_state pending",
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'),
+            "Проверяем браузер…",
+            "reattach reload: primary busy label",
+        )
+        report.ok(
+            page.locator('[data-slot="primary"]').get_attribute("aria-busy") == "true"
+            and page.locator('[data-slot="primary"]').get_attribute("aria-disabled") == "true",
+            "reattach reload: primary busy and disabled",
+        )
+        report.ok(
+            page.locator('[data-slot="secondary"]').is_hidden(),
+            "reattach reload: secondary hidden",
+        )
+        flags = page.evaluate(
+            "() => ({ skip: window.__skipSeenVisible, footer: window.__footerSeenActive })"
+        )
+        report.ok(
+            not flags["skip"] and not flags["footer"],
+            "reattach reload: skip/footer never active during reattach",
+            flags,
+        )
+        page.evaluate("() => { window.__watchReattach = false; }")
+        page.evaluate("() => window.__releaseDeferred('job_state')")
+        page.wait_for_function(
+            "() => { const skip = document.querySelector('[data-skip-browser]');"
+            " const secondary = document.querySelector('[data-slot=\"secondary\"]');"
+            " const progress = document.querySelector('[role=\"progressbar\"][aria-valuenow]');"
+            " return Boolean(skip && skip.getClientRects().length === 0 && secondary &&"
+            " secondary.textContent.includes('Отменить загрузку') && progress); }",
+            timeout=6000,
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'),
+            "Скачиваем…",
+            "reattach reload: final download primary restored",
+        )
+
+    run_scenario(
+        browser,
+        base,
+        report,
+        "download-reattach-window",
+        handler,
+        body,
+        defer_commands=("job_state",),
+        init_script=REATTACH_WATCH_JS,
+    )
 
 
 def scenario_found_browser_with_deps(browser: Any, base: str, report: Report) -> None:
@@ -2064,7 +2639,7 @@ def scenario_install_packages_done(browser: Any, base: str, report: Report) -> N
 def scenario_layout(browser: Any, base: str, report: Report, width: int, height: int) -> None:
     def handler(cmd: str, args: dict[str, Any]) -> Any:
         if cmd == "wizard_state":
-            return wizard_ok(cmd, done=False, step=2, provider=None, auth=[], ready=False)
+            return wizard_ok(cmd, done=False, step=2, provider=None, auth=[], ready=True)
         if cmd == "settings_set":
             return ok(cmd, {"saved": True})
         if cmd == "gateway_status":
@@ -2156,10 +2731,14 @@ def main() -> int:
                 return 1
             try:
                 scenario_wizard_flow(browser, base, report)
+                scenario_clean_profile_without_browser(browser, base, report)
+                scenario_step3_auth_clears_transition_error(browser, base, report)
                 scenario_startup_and_gateway(browser, base, report)
                 scenario_skip_browser(browser, base, report)
                 scenario_skip_browser_errors(browser, base, report)
                 scenario_download_busy_cancel(browser, base, report)
+                scenario_download_busy_reload(browser, base, report)
+                scenario_download_reattach_window(browser, base, report)
                 scenario_found_browser_with_deps(browser, base, report)
                 scenario_download_success_skips_deps(browser, base, report)
                 scenario_download_browser_error_skips_deps(browser, base, report)

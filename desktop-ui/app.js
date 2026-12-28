@@ -536,6 +536,22 @@ let mainToken = 0;
 let cleanupFns = [];
 let transitionLock = false;
 
+function setTransitionLock(locked) {
+  transitionLock = locked;
+  for (const name of ["back", "secondary", "primary"]) {
+    const button = els.slots[name];
+    if (!button || button.hidden) {
+      continue;
+    }
+    if (locked) {
+      button.setAttribute("aria-disabled", "true");
+      button.setAttribute("aria-busy", "true");
+    } else {
+      clearSpin(button);
+    }
+  }
+}
+
 let wizardInfo = {
   completed: false,
   step: 1,
@@ -827,11 +843,11 @@ async function transitionFrom(body, slotName, target, patch) {
   if (transitionLock) {
     return;
   }
-  transitionLock = true;
+  setTransitionLock(true);
   clearTransitionError(body);
   setSlotBusy(slotName, true);
   const result = await invoke("settings_set", { patch });
-  transitionLock = false;
+  setTransitionLock(false);
   if (result.ok) {
     showStep(target);
     return;
@@ -843,7 +859,7 @@ async function transitionFrom(body, slotName, target, patch) {
 function showStep(stepNumber) {
   const step = clampStep(stepNumber);
   wizardStepNumber = step;
-  transitionLock = false;
+  setTransitionLock(false);
   const token = beginScreen();
   if (step === 1) {
     renderStep1(token);
@@ -1070,20 +1086,34 @@ function renderStep2(token) {
 
 function renderStep3(token) {
   const provider = resolveProvider();
+  const hasBrowser = wizardInfo.browser_ready === true;
   const frame = buildWizardFrame(3, `Войдите в ${providerLabel(provider)} в браузере`);
   const pill = statusPill("checking", "Проверяем…");
   const statusText = h("p", { class: "status-row__text", text: LOGIN_LINES.checking });
   const body = frame.body;
-  body.append(
-    h("p", {
-      text: "Откроется окно браузера. Войдите в аккаунт и пройдите проверку, если она появится. Капчу нужно проходить вручную: приложение её не обходит.",
-    }),
-    h("div", { class: "status-row" }, [pill, statusText]),
-    h("p", {
-      class: "hint",
-      text: "Ключ подставится в программы автоматически. Ничего копировать не нужно.",
-    }),
-  );
+  if (hasBrowser) {
+    body.append(
+      h("p", {
+        text: "Откроется окно браузера. Войдите в аккаунт и пройдите проверку, если она появится. Капчу нужно проходить вручную: приложение её не обходит.",
+      }),
+      h("div", { class: "status-row" }, [pill, statusText]),
+      h("p", {
+        class: "hint",
+        text: "Ключ подставится в программы автоматически. Ничего копировать не нужно.",
+      }),
+    );
+  } else {
+    body.append(
+      h("p", {
+        text: `Для входа в ${providerLabel(provider)} нужен Chrome или Chromium: окно входа открывается в браузере. Сначала настройте браузер на шаге 4, затем вернитесь сюда и войдите в сервис.`,
+      }),
+      h("div", { class: "status-row" }, [pill, statusText]),
+      h("p", {
+        class: "hint",
+        text: "Без браузера войти в сервис не получится. Установка браузера не меняет системные пакеты без вашего подтверждения.",
+      }),
+    );
+  }
   setSheet([frame.frame]);
   focusHeading();
 
@@ -1260,6 +1290,7 @@ function renderStep3(token) {
     if (manualBusy || polling) {
       return;
     }
+    clearTransitionError(body);
     const gen = pollGen;
     await pollOnce(true, gen);
   }
@@ -1275,6 +1306,7 @@ function renderStep3(token) {
       restartBusy = true;
       setSlotBusy("secondary", true);
     }
+    clearTransitionError(body);
     pollGen += 1;
     const gen = pollGen;
     if (pollTimer) {
@@ -1333,6 +1365,17 @@ function renderStep3(token) {
   };
 
   setSlot("back", { label: "Назад", action: onBack });
+  if (!hasBrowser) {
+    setPill(pill, "warn", "Нужен браузер");
+    statusText.textContent = "Браузер не найден. Настройте браузер, чтобы войти в сервис.";
+    announce(statusText.textContent);
+    setSlot("secondary", null);
+    setSlot("primary", {
+      label: "Настроить браузер",
+      action: () => transitionFrom(body, "primary", 4, { wizard_step: 4 }),
+    });
+    return;
+  }
   setSlot("secondary", {
     label: "Открыть браузер ещё раз",
     action: () => {
@@ -1514,6 +1557,7 @@ function renderStep4(token) {
   let depsStarting = false;
   let depsCancelBusy = false;
   let reloading = false;
+  let attaching = false;
   let idlePolls = 0;
   let depsIdlePolls = 0;
   let lastDepsKey = "";
@@ -1523,17 +1567,25 @@ function renderStep4(token) {
 
   const alive = () => !stopped && token === mainToken;
 
+  const rememberBrowser = (browser) => {
+    s4.browser =
+      browser.data && typeof browser.data === "object"
+        ? browser.data
+        : { available: false, channel: null, version: null };
+    wizardInfo.browser_ready = s4.browser.available === true;
+  };
+
   let skipBusy = false;
   skipButton.addEventListener("click", async () => {
     if (skipBusy || transitionLock) {
       return;
     }
     skipBusy = true;
-    transitionLock = true;
+    setTransitionLock(true);
     clearTransitionError(frame.body);
     skipButton.setAttribute("aria-disabled", "true");
     const result = await invoke("settings_set", { patch: { wizard_step: 5 } });
-    transitionLock = false;
+    setTransitionLock(false);
     skipBusy = false;
     if (!alive()) {
       return;
@@ -1919,10 +1971,7 @@ function renderStep4(token) {
       updateAll();
       return;
     }
-    s4.browser =
-      browser.data && typeof browser.data === "object"
-        ? browser.data
-        : { available: false, channel: null, version: null };
+    rememberBrowser(browser);
     if (s4.browser.available === true) {
       s4.status = "found";
       resetDepsState();
@@ -2052,10 +2101,7 @@ function renderStep4(token) {
           updateAll();
           return;
         }
-        s4.browser =
-          browser.data && typeof browser.data === "object"
-            ? browser.data
-            : { available: false, channel: null, version: null };
+        rememberBrowser(browser);
         if (s4.browser.available === true) {
           s4.status = "found";
           resetDepsState();
@@ -2113,6 +2159,7 @@ function renderStep4(token) {
     ) {
       return;
     }
+    clearTransitionError(frame.body);
     downloadStarting = true;
     s4.download = "starting";
     s4.downloadFailure = null;
@@ -2174,6 +2221,7 @@ function renderStep4(token) {
     if (transitionLock || depsStarting) {
       return;
     }
+    clearTransitionError(frame.body);
     depsStarting = true;
     s4.depsInstall = "installing";
     s4.depsErrorText = null;
@@ -2245,10 +2293,8 @@ function renderStep4(token) {
       updateAll();
       return;
     }
-    s4.browser =
-      browser.data && typeof browser.data === "object"
-        ? browser.data
-        : { available: false, channel: null, version: null };
+    clearTransitionError(frame.body);
+    rememberBrowser(browser);
     if (s4.browser.available === true) {
       s4.status = "found";
       resetDepsState();
@@ -2301,6 +2347,21 @@ function renderStep4(token) {
     }
   };
 
+  const reloadBrowserAndAttach = async () => {
+    attaching = true;
+    try {
+      await loadBrowserState(token);
+      if (alive()) {
+        await attachRunningJobs();
+      }
+    } finally {
+      attaching = false;
+      if (alive()) {
+        updateAll();
+      }
+    }
+  };
+
   const onReload = async () => {
     if (transitionLock || reloading) {
       return;
@@ -2313,7 +2374,7 @@ function renderStep4(token) {
       return;
     }
     reloading = true;
-    await loadBrowserState(token);
+    await reloadBrowserAndAttach();
     reloading = false;
   };
 
@@ -2326,6 +2387,7 @@ function renderStep4(token) {
 
   const updateSkipUI = () => {
     const busy =
+      attaching ||
       s4.download === "starting" ||
       s4.download === "downloading" ||
       s4.download === "busy" ||
@@ -2335,6 +2397,12 @@ function renderStep4(token) {
 
   const updateFooter4 = () => {
     updateSkipUI();
+    if (attaching) {
+      setSlot("back", { label: "Назад", disabled: true });
+      setSlot("primary", { label: "Проверяем браузер…", busy: true });
+      setSlot("secondary", null);
+      return;
+    }
     setSlot("back", {
       label: "Назад",
       action: () => transitionFrom(frame.body, "back", 3, { wizard_step: 3 }),
@@ -2392,10 +2460,7 @@ function renderStep4(token) {
   };
 
   (async () => {
-    await loadBrowserState(token);
-    if (alive()) {
-      await attachRunningJobs();
-    }
+    await reloadBrowserAndAttach();
   })();
 }
 
@@ -2603,10 +2668,10 @@ function renderStep5(token) {
       return;
     }
     continuing = true;
-    transitionLock = true;
+    setTransitionLock(true);
     setSlotBusy("primary", true);
     const saved = await invoke("settings_set", { patch: { wizard_completed: true } });
-    transitionLock = false;
+    setTransitionLock(false);
     continuing = false;
     if (!alive() || gen !== checkGen) {
       return;
@@ -2677,10 +2742,10 @@ function renderStep5(token) {
     if (transitionLock) {
       return;
     }
-    transitionLock = true;
+    setTransitionLock(true);
     setSlotBusy("secondary", true);
     const result = await invoke("settings_set", { patch: { wizard_step: 4 } });
-    transitionLock = false;
+    setTransitionLock(false);
     if (!alive()) {
       return;
     }

@@ -1514,15 +1514,24 @@ time,
 
 .home-status__head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
+  min-height: 24px;
+}
+
+.home-status__head > .status-pill {
+  flex: none;
 }
 
 .home-status__note {
+  flex: 1 1 0;
+  min-width: 0;
   color: var(--muted);
   font-size: 13px;
   line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .home-api {
@@ -2596,6 +2605,11 @@ body[data-page="playground"] .main {
     align-items: flex-start;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .home-status__note {
+    flex: none;
+    width: 100%;
   }
 
   .home-api {

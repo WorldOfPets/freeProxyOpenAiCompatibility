@@ -162,9 +162,10 @@ uv run python scripts/check_ui_layout.py
 ```
 
 Падает при сдвиге контролов/колонок или высоты строк; проверяет тему, паузу в сайдбаре, лимиты, детали/сброс провайдера,
-экспорт входа, журнал, фильтр моделей, строку готовности главной (`loading`/`ready`/`not_ready`/`paused`/`error`),
-десктопный блок шлюза (включая `restart` и геометрию меню сайдбара) и fallback запуска OpenCode на
-360/600/768/960×640/1180×780/1440px в светлой и тёмной схемах (`--viewport WxH`, `--scheme`), без `.env`.
+экспорт входа, журнал, фильтр моделей, строку готовности главной (`loading`/`ready`/`not_ready`/`paused`/`error`,
+включая обновление при паузе/возврате) на 360/600/768/960×640/1180×780/1440px в светлой и тёмной схемах
+(`--viewport WxH`, `--scheme`), а десктопные панель браузера, блок шлюза (с `restart` и геометрией меню), главную в
+состояниях запуска и fallback OpenCode — на 1180×780, без `.env`.
 Workflow `UI layout` (`.github/workflows/ui-layout.yml`) — не в PR CI; `workflow_dispatch`; без браузера — код 1.
 
 ## JSON API
@@ -196,8 +197,10 @@ CJK/эмодзи → `422 messages_too_long`, >4MiB → `413`. 413/408 `/ui/api`
 | `GET` | `/ui/api/opencode/status` | read-only статус (`version=null` в web, `binary` — basename, `settings_error` — общий текст, без запуска процессов/записи) |
 | `GET` | `/ui/api/verifications` | read-only `{sessions:[...]}` активных проверок (`pending`/`awaiting_human`/`verifying`); без profile-путей/токенов |
 
-`GET /ui/api/readiness` всегда отвечает `200` (готовность — в `readyz.status_code`); кнопка «Проверить» на главной
-запрашивает `?force=1` и перепроверяет провайдеров, первичная загрузка использует кэш `/readyz`.
+`GET /ui/api/readiness` отвечает `200` для авторизованных валидных запросов (`401` без входа, `422` при неверном
+`force`; готовность — в `readyz.status_code`). Кнопка «Проверить» запрашивает `?force=1`: single-flight и кулдаун 2 с
+на endpoint повторяют последний forced-раунд (отдельно от проверки провайдера). Первичная загрузка и обновление при
+паузе/возврате идут через non-forced `/readyz` с кэшем здоровья 30 с (опрос upstream только при пустом/истёкшем кэше).
 
 `overview.browser` — `{"available": bool, "channel": "chrome"|"chromium"|"playwright"|"bundled"|null}`: проверка
 override/кандидатов/встроенного Chromium без запуска; пути скрыты. `providers.auth_required` — включённые
