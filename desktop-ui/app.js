@@ -188,6 +188,18 @@ const els = {
 
 const slotHandlers = { back: null, secondary: null, primary: null };
 const spinTimers = new WeakMap();
+const buttonVersions = new WeakMap();
+
+function buttonVersion(button) {
+  return buttonVersions.get(button) || 0;
+}
+
+function bumpButtonVersion(button) {
+  if (!button) {
+    return;
+  }
+  buttonVersions.set(button, buttonVersion(button) + 1);
+}
 
 function clearSpinTimer(button) {
   const timer = spinTimers.get(button);
@@ -223,6 +235,7 @@ function setSlot(name, config) {
   slotHandlers[name] = config && typeof config.action === "function" ? config.action : null;
   if (!config) {
     button.hidden = true;
+    bumpButtonVersion(button);
     return;
   }
   button.hidden = false;
@@ -235,6 +248,7 @@ function setSlot(name, config) {
   } else if (config.disabled) {
     button.setAttribute("aria-disabled", "true");
   }
+  bumpButtonVersion(button);
 }
 
 function setSlotBusy(name, busy) {
@@ -244,6 +258,7 @@ function setSlotBusy(name, busy) {
   } else {
     clearSpin(button);
   }
+  bumpButtonVersion(button);
 }
 
 function setButtonBusy(button, busy) {
@@ -255,6 +270,7 @@ function setButtonBusy(button, busy) {
   } else {
     clearSpin(button);
   }
+  bumpButtonVersion(button);
 }
 
 for (const name of ["back", "secondary", "primary"]) {
@@ -535,20 +551,83 @@ function downloadFailureText(result) {
 let mainToken = 0;
 let cleanupFns = [];
 let transitionLock = false;
+let transitionSnapshot = null;
+let step4SkipButton = null;
+
+function restoreButtonAttribute(button, name, value) {
+  if (value === null) {
+    button.removeAttribute(name);
+  } else {
+    button.setAttribute(name, value);
+  }
+}
+
+function restoreButtonData(button, name, value) {
+  if (value === null) {
+    delete button.dataset[name];
+  } else {
+    button.dataset[name] = value;
+  }
+}
+
+function snapshotTransitionButton(button) {
+  return {
+    button,
+    version: buttonVersion(button),
+    hidden: button.hidden,
+    ariaBusy: button.getAttribute("aria-busy"),
+    ariaDisabled: button.getAttribute("aria-disabled"),
+    dataBusy: Object.prototype.hasOwnProperty.call(button.dataset, "busy")
+      ? button.dataset.busy
+      : null,
+    dataSpin: Object.prototype.hasOwnProperty.call(button.dataset, "spin")
+      ? button.dataset.spin
+      : null,
+  };
+}
 
 function setTransitionLock(locked) {
-  transitionLock = locked;
-  for (const name of ["back", "secondary", "primary"]) {
-    const button = els.slots[name];
-    if (!button || button.hidden) {
+  if (locked) {
+    if (!transitionLock) {
+      const targets = [];
+      for (const name of ["back", "secondary", "primary"]) {
+        const button = els.slots[name];
+        if (button) {
+          targets.push(snapshotTransitionButton(button));
+        }
+      }
+      if (step4SkipButton && !step4SkipButton.closest(".skip-row")?.hidden) {
+        targets.push(snapshotTransitionButton(step4SkipButton));
+      }
+      transitionSnapshot = targets;
+    }
+    transitionLock = true;
+    for (const record of transitionSnapshot || []) {
+      if (record.hidden) {
+        continue;
+      }
+      record.button.setAttribute("aria-disabled", "true");
+      record.button.setAttribute("aria-busy", "true");
+    }
+    return;
+  }
+  transitionLock = false;
+  const snapshot = transitionSnapshot;
+  transitionSnapshot = null;
+  if (!snapshot) {
+    return;
+  }
+  for (const record of snapshot) {
+    const button = record.button;
+    if (buttonVersion(button) !== record.version) {
+      // A newer setSlot/setSlotBusy render owns this button; keep its state.
       continue;
     }
-    if (locked) {
-      button.setAttribute("aria-disabled", "true");
-      button.setAttribute("aria-busy", "true");
-    } else {
-      clearSpin(button);
-    }
+    button.hidden = record.hidden;
+    restoreButtonAttribute(button, "aria-busy", record.ariaBusy);
+    restoreButtonAttribute(button, "aria-disabled", record.ariaDisabled);
+    restoreButtonData(button, "busy", record.dataBusy);
+    restoreButtonData(button, "spin", record.dataSpin);
   }
 }
 
@@ -1087,11 +1166,14 @@ function renderStep2(token) {
 function renderStep3(token) {
   const provider = resolveProvider();
   const hasBrowser = wizardInfo.browser_ready === true;
+  const configured =
+    Array.isArray(wizardInfo.auth_configured) && wizardInfo.auth_configured.includes(provider);
+  const showMissingBrowser = !configured && !hasBrowser;
   const frame = buildWizardFrame(3, `Войдите в ${providerLabel(provider)} в браузере`);
   const pill = statusPill("checking", "Проверяем…");
   const statusText = h("p", { class: "status-row__text", text: LOGIN_LINES.checking });
   const body = frame.body;
-  if (hasBrowser) {
+  if (!showMissingBrowser) {
     body.append(
       h("p", {
         text: "Откроется окно браузера. Войдите в аккаунт и пройдите проверку, если она появится. Капчу нужно проходить вручную: приложение её не обходит.",
@@ -1124,6 +1206,7 @@ function renderStep3(token) {
   let polling = false;
   let manualBusy = false;
   let restartBusy = false;
+  let authStarted = false;
 
   const stopPolling = () => {
     stopped = true;
@@ -1307,6 +1390,7 @@ function renderStep3(token) {
       setSlotBusy("secondary", true);
     }
     clearTransitionError(body);
+    authStarted = true;
     pollGen += 1;
     const gen = pollGen;
     if (pollTimer) {
@@ -1357,15 +1441,28 @@ function renderStep3(token) {
   };
 
   const onBack = async () => {
+    const shouldResume = authStarted;
     stopPolling();
     await transitionFrom(body, "back", 2, { wizard_step: 2 });
-    if (token === mainToken) {
+    if (token === mainToken && shouldResume) {
       resumePolling();
     }
   };
 
   setSlot("back", { label: "Назад", action: onBack });
-  if (!hasBrowser) {
+  if (configured) {
+    setSlot("secondary", {
+      label: "Открыть браузер ещё раз",
+      action: () => {
+        startAuth(true);
+      },
+    });
+    setCheckMode();
+    setStage("success", LOGIN_LINES.success);
+    setNextMode();
+    return;
+  }
+  if (showMissingBrowser) {
     setPill(pill, "warn", "Нужен браузер");
     statusText.textContent = "Браузер не найден. Настройте браузер, чтобы войти в сервис.";
     announce(statusText.textContent);
@@ -1383,15 +1480,7 @@ function renderStep3(token) {
     },
   });
   setCheckMode();
-
-  const configured =
-    Array.isArray(wizardInfo.auth_configured) && wizardInfo.auth_configured.includes(provider);
-  if (configured) {
-    setStage("success", LOGIN_LINES.success);
-    setNextMode();
-  } else {
-    startAuth(false);
-  }
+  startAuth(false);
 }
 
 /* ---------- Step 4: browser ---------- */
@@ -1470,6 +1559,7 @@ function renderStep4(token) {
     [h("span", { text: "Пропустить настройку браузера" })],
   );
   const skipRow = h("div", { class: "skip-row", hidden: true }, [skipButton]);
+  step4SkipButton = skipButton;
 
   const depsList = h("ul", {});
   const depsState = h("p", { class: "deps-state", hidden: true });
@@ -1605,6 +1695,9 @@ function renderStep4(token) {
     stopped = true;
     downloadToken += 1;
     depsToken += 1;
+    if (step4SkipButton === skipButton) {
+      step4SkipButton = null;
+    }
     if (downloadTimer) {
       window.clearTimeout(downloadTimer);
       downloadTimer = null;
@@ -2286,6 +2379,7 @@ function renderStep4(token) {
     if (!alive() || tokenArg !== mainToken) {
       return;
     }
+    clearTransitionError(frame.body);
     if (!browser.ok) {
       s4.browser = null;
       s4.status = "error";
@@ -2293,7 +2387,6 @@ function renderStep4(token) {
       updateAll();
       return;
     }
-    clearTransitionError(frame.body);
     rememberBrowser(browser);
     if (s4.browser.available === true) {
       s4.status = "found";

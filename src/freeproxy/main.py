@@ -602,6 +602,7 @@ def create_app(
     app.state.admin_auth_throttle = AuthThrottle()
     # Process-local operator pause, default off and reset on restart.
     app.state.gateway_paused = False
+    app.state.ui_readiness_force = {"lock": None, "at": 0.0, "result": None}
 
     # Gateway pause sits between RequestContext and the router: it runs after
     # request IDs/security headers/access logging are installed, but before

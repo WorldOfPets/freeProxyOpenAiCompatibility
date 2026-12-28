@@ -38,9 +38,6 @@ def health_payload(state: Any) -> dict[str, Any]:
     }
 
 
-_UI_READINESS_FORCE_COOLDOWN_SECONDS = 2.0
-
-
 async def _probe_readyz(state: Any, *, force: bool) -> tuple[int, dict[str, Any]]:
     runtimes = [runtime for runtime in state.runtimes.values() if runtime.config.enabled]
     results = await asyncio.gather(
@@ -65,37 +62,16 @@ async def _probe_readyz(state: Any, *, force: bool) -> tuple[int, dict[str, Any]
     }
 
 
-def _paused_readyz(state: Any) -> tuple[int, dict[str, Any]]:
-    # Do not probe upstreams while the operator paused client traffic.
-    # No providers map: there is nothing to report until resumed.
-    return 503, {
-        "status": "paused",
-        "paused": True,
-        "rate_limit_profile": state.client_policy.profile.value,
-    }
-
-
 async def readyz_payload(state: Any, *, force: bool = False) -> tuple[int, dict[str, Any]]:
     if bool(getattr(state, "gateway_paused", False)):
-        return _paused_readyz(state)
-    if not force:
-        return await _probe_readyz(state, force=False)
-    lock = getattr(state, "_ui_readiness_force_lock", None)
-    if lock is None:
-        lock = asyncio.Lock()
-        state._ui_readiness_force_lock = lock  # noqa: SLF001 - per-app UI guard
-    async with lock:
-        if bool(getattr(state, "gateway_paused", False)):
-            return _paused_readyz(state)
-        now = time.monotonic()
-        last = float(getattr(state, "_ui_readiness_force_at", 0.0) or 0.0)
-        cached = getattr(state, "_ui_readiness_force_result", None)
-        if cached is not None and now - last < _UI_READINESS_FORCE_COOLDOWN_SECONDS:
-            return cached
-        result = await _probe_readyz(state, force=True)
-        state._ui_readiness_force_at = time.monotonic()  # noqa: SLF001
-        state._ui_readiness_force_result = result  # noqa: SLF001
-        return result
+        # Do not probe upstreams while the operator paused client traffic.
+        # No providers map: there is nothing to report until resumed.
+        return 503, {
+            "status": "paused",
+            "paused": True,
+            "rate_limit_profile": state.client_policy.profile.value,
+        }
+    return await _probe_readyz(state, force=force)
 
 
 @router.get("/health", tags=["Operations"], summary="Liveness probe")

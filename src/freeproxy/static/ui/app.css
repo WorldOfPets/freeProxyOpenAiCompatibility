@@ -1516,7 +1516,7 @@ time,
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 24px;
+  min-height: 36px;
 }
 
 .home-status__head > .status-pill {
@@ -1526,12 +1526,16 @@ time,
 .home-status__note {
   flex: 1 1 0;
   min-width: 0;
+  height: 36px;
+  max-height: 36px;
   color: var(--muted);
   font-size: 13px;
   line-height: 18px;
-  white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
 
 .home-api {

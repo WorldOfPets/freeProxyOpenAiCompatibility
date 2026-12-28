@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 from freeproxy import doctor
+from freeproxy.api.health import readyz_payload
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.config import ProxyConfig
 from freeproxy.logging import TextFormatter
@@ -287,7 +288,11 @@ async def test_ui_readiness_force_flag_reaches_runtime_probe() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ui_readiness_force_single_flight_cooldown_and_pause() -> None:
+async def test_ui_readiness_force_single_flight_cooldown_and_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(payloads, "_UI_READINESS_FORCE_COOLDOWN_SECONDS", 3600.0)
+    cooldown = payloads._UI_READINESS_FORCE_COOLDOWN_SECONDS
     calls: list[str] = []
     delay = {"seconds": 0.0}
 
@@ -320,12 +325,12 @@ async def test_ui_readiness_force_single_flight_cooldown_and_pause() -> None:
         assert sorted(calls) == ["deepseek.test", "glm.test", "qwen.test"]
 
         calls.clear()
-        app.state._ui_readiness_force_at = time.monotonic()  # noqa: SLF001 - keep cooldown fresh
+        app.state.ui_readiness_force["at"] = time.monotonic() + cooldown
         rapid = await client.get("/ui/api/readiness?force=1")
         assert rapid.status_code == 200
         assert calls == []
 
-        app.state._ui_readiness_force_at = 0.0  # noqa: SLF001 - expire the cooldown
+        app.state.ui_readiness_force["at"] = time.monotonic() - cooldown - 1.0
         delay["seconds"] = 0.0
         calls.clear()
         after_cooldown = await client.get("/ui/api/readiness?force=1")
@@ -346,7 +351,11 @@ async def test_ui_readiness_force_single_flight_cooldown_and_pause() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ui_readiness_force_caches_round_when_probe_raises() -> None:
+async def test_ui_readiness_force_caches_round_when_probe_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(payloads, "_UI_READINESS_FORCE_COOLDOWN_SECONDS", 3600.0)
+    cooldown = payloads._UI_READINESS_FORCE_COOLDOWN_SECONDS
     upstream_calls: list[str] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -376,7 +385,7 @@ async def test_ui_readiness_force_caches_round_when_probe_raises() -> None:
 
         upstream_calls.clear()
         probe_calls.clear()
-        app.state._ui_readiness_force_at = time.monotonic()  # noqa: SLF001 - keep cooldown fresh
+        app.state.ui_readiness_force["at"] = time.monotonic() + cooldown
         rapid = await client.get("/ui/api/readiness?force=1")
         assert rapid.status_code == 200
         assert rapid.json()["readyz"] == readyz
@@ -391,7 +400,7 @@ async def test_ui_readiness_force_caches_round_when_probe_raises() -> None:
         assert probe_calls == []
         assert upstream_calls == []
 
-        app.state._ui_readiness_force_at = 0.0  # noqa: SLF001 - expire the cooldown
+        app.state.ui_readiness_force["at"] = time.monotonic() - cooldown - 1.0
         later = await client.get("/ui/api/readiness?force=1")
         assert later.status_code == 200
         assert probe_calls == [True]
@@ -440,6 +449,23 @@ async def test_ui_readiness_force_rechecks_pause_while_waiting_lock() -> None:
     assert second_response.status_code == 200
     assert second_response.json()["ready"] is False
     assert second_response.json()["readyz"]["status"] == "paused"
+
+
+@pytest.mark.asyncio
+async def test_readyz_payload_force_is_pure_probe_without_ui_cache() -> None:
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"healthy": True})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, _client):
+        first = await readyz_payload(app.state, force=True)
+        second = await readyz_payload(app.state, force=True)
+
+    assert first[0] == 200
+    assert second[0] == 200
+    assert len(calls) == 6
 
 
 @pytest.mark.asyncio

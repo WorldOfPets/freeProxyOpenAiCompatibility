@@ -380,9 +380,47 @@ def _browser_env(state: Any) -> dict[str, str]:
     return env
 
 
+_UI_READINESS_FORCE_COOLDOWN_SECONDS = 2.0
+
+
+def _readiness_force_state(state: Any) -> dict[str, Any]:
+    holder = getattr(state, "ui_readiness_force", None)
+    if not isinstance(holder, dict):
+        holder = {"lock": None, "at": 0.0, "result": None}
+        state.ui_readiness_force = holder
+    return holder
+
+
+async def _forced_readyz(state: Any) -> tuple[int, dict[str, Any]]:
+    if bool(getattr(state, "gateway_paused", False)):
+        return await readyz_payload(state, force=False)
+    holder = _readiness_force_state(state)
+    raw_lock = holder.get("lock")
+    if isinstance(raw_lock, asyncio.Lock):
+        lock = raw_lock
+    else:
+        lock = asyncio.Lock()
+        holder["lock"] = lock
+    async with lock:
+        if bool(getattr(state, "gateway_paused", False)):
+            return await readyz_payload(state, force=False)
+        now = time.monotonic()
+        last = float(holder.get("at") or 0.0)
+        cached = holder.get("result")
+        if cached is not None and now - last < _UI_READINESS_FORCE_COOLDOWN_SECONDS:
+            return cached
+        result = await readyz_payload(state, force=True)
+        holder["at"] = time.monotonic()
+        holder["result"] = result
+        return result
+
+
 async def readiness_payload(state: Any, *, force: bool = False) -> dict[str, Any]:
     """Readiness snapshot for the /ui Home line; same probes as /readyz."""
-    status_code, readyz = await readyz_payload(state, force=force)
+    if force:
+        status_code, readyz = await _forced_readyz(state)
+    else:
+        status_code, readyz = await readyz_payload(state, force=False)
     return {
         "health": health_payload(state),
         "readyz": {**readyz, "status_code": status_code},

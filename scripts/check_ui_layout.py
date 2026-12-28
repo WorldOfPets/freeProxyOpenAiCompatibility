@@ -2646,6 +2646,7 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
         )
         states: dict[str, dict[str, Any]] = {}
         home_states: dict[str, dict[str, Any]] = {}
+        note_metrics: dict[str, dict[str, Any] | None] = {}
 
         def capture_home(name: str) -> None:
             expect_condition(
@@ -2656,6 +2657,23 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
                 report=report,
             )
             home_states[name] = measure(page, DESKTOP_HOME_RECTS)
+            note_metrics[name] = page.evaluate(
+                """() => {
+                  const n = document.querySelector('[data-home-status-note]');
+                  if (!n) return null;
+                  const range = document.createRange();
+                  range.selectNodeContents(n);
+                  const rects = Array.from(range.getClientRects());
+                  const lines = new Set(rects.map((r) => Math.round(r.top))).size;
+                  return {
+                    scrollHeight: n.scrollHeight,
+                    clientHeight: n.clientHeight,
+                    lines,
+                    text: n.textContent || '',
+                    title: n.title || '',
+                  };
+                }"""
+            )
 
         states["running"] = measure(page, DESKTOP_GATEWAY_RECTS)
         capture_home("running")
@@ -2785,6 +2803,19 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
             and note["title"] == note["text"],
             "desktop home status note exposes full text via title",
             note,
+        )
+        truncated = [
+            name
+            for name, metrics in note_metrics.items()
+            if not isinstance(metrics, dict)
+            or metrics["text"] != metrics["title"]
+            or metrics["scrollHeight"] > metrics["clientHeight"] + 1
+            or metrics["lines"] > 2
+        ]
+        report.ok(
+            not truncated,
+            "desktop home status note fits reserved two lines without truncation",
+            {name: note_metrics.get(name) for name in truncated},
         )
         report.stable(
             "desktop /ui home layout across gateway states",
