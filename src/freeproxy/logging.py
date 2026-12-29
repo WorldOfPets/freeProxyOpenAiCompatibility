@@ -4,7 +4,6 @@ import json
 import logging
 import sys
 import threading
-from collections import deque
 from datetime import UTC, datetime
 from typing import Any
 
@@ -175,23 +174,33 @@ class LogBuffer:
     poll ``after=<seq>`` without gaps.  Tracebacks, pending prompts and request
     bodies are never stored: only the redacted message, allowlisted extras and
     the exception *type*.
+
+    Storage is a fixed-size slot list.  Critical sections only touch integers,
+    slots and a preallocated list, so they never allocate GC-tracked objects or
+    invoke user code.  That invariant matters: a GC finalizer running while
+    this lock is held can log through the root handlers, and the stdout
+    handler's lock has the opposite order with logging that waits for this
+    lock.
     """
 
     def __init__(self, maxlen: int = _LOG_BUFFER_SIZE) -> None:
         if maxlen < 1:
             raise ValueError("maxlen must be >= 1")
-        self._entries: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._maxlen = maxlen
+        self._slots: list[dict[str, Any] | None] = [None] * maxlen
+        self._next = 0
+        self._count = 0
         self._seq = 0
-        # Reentrant: GC finalizers and user ``__str__`` hooks may log again
-        # from the same thread at any allocation point.  Formatting runs
-        # outside this lock; the lock only serializes the sequence number and
-        # the ring append/copy of the entry list.
+        # Reentrant as a defensive guard for same-thread reentry.  Formatting
+        # and all GC-tracked allocations stay outside this lock; the critical
+        # sections below only update fixed slots/counters or copy the fixed
+        # slot list into a buffer allocated by the caller/reader beforehand.
         self._lock = threading.RLock()
 
     @property
     def size(self) -> int:
         with self._lock:
-            return len(self._entries)
+            return self._count
 
     def add(self, record: logging.LogRecord) -> dict[str, Any]:
         # Format and redact before touching shared state.  ``seq`` is a
@@ -207,8 +216,39 @@ class LogBuffer:
             seq = self._seq + 1
             self._seq = seq
             payload["seq"] = seq
-            self._entries.append(payload)
+            index = self._next
+            self._slots[index] = payload
+            index += 1
+            if index == self._maxlen:
+                index = 0
+            self._next = index
+            if self._count < self._maxlen:
+                self._count += 1
         return dict(payload)
+
+    def _snapshot_entries(self) -> list[dict[str, Any]]:
+        """Return the ring in chronological order from one atomic view.
+
+        The copy buffer is allocated outside the lock: list allocation and
+        slicing are GC-tracked operations and may run finalizers that log.
+        Inside the lock only a fixed-size list slice assignment and integer
+        reads happen; neither allocates Python objects nor runs user code.
+        """
+        slots: list[dict[str, Any] | None] = [None] * self._maxlen
+        with self._lock:
+            slots[:] = self._slots
+            count = self._count
+            start = self._next - count
+            if start < 0:
+                start += self._maxlen
+        if count == 0:
+            return []
+        end = start + count
+        if end <= self._maxlen:
+            window = slots[start:end]
+        else:
+            window = slots[start:] + slots[: end - self._maxlen]
+        return [entry for entry in window if entry is not None]
 
     def page(
         self,
@@ -231,11 +271,8 @@ class LogBuffer:
         if wanted_level and wanted_level not in _LEVELS:
             wanted_level = ""
         wanted_provider = (provider or "").strip()
-        # Copy only the ring under the lock.  Entries are immutable after
-        # append, so filtering and dict copies run outside the lock where a
-        # GC finalizer logging re-entrantly cannot disturb this view.
-        with self._lock:
-            entries = self._entries.copy()
+        entries = self._snapshot_entries()
+        size = len(entries)
         result: list[dict[str, Any]] = []
         if tail:
             matches: list[dict[str, Any]] = []
@@ -249,7 +286,7 @@ class LogBuffer:
                     break
             result = list(reversed(matches))
             next_after = entries[-1]["seq"] if entries else after
-            return result, max(after, next_after), len(entries)
+            return result, max(after, next_after), size
         for entry in entries:
             if entry["seq"] <= after:
                 continue
@@ -266,12 +303,10 @@ class LogBuffer:
             next_after = entries[-1]["seq"]
         else:
             next_after = after
-        return result, max(after, next_after), len(entries)
+        return result, max(after, next_after), size
 
     def snapshot(self) -> list[dict[str, Any]]:
-        with self._lock:
-            entries = self._entries.copy()
-        return [dict(entry) for entry in entries]
+        return [dict(entry) for entry in self._snapshot_entries()]
 
 
 _EMIT_STATE = threading.local()

@@ -80,10 +80,10 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Fixed
 
-- `LogBuffer.add` no longer deadlocks when log formatting re-enters logging
-  from the same thread (for example a GC finalizer for a pending asyncio
-  Task), keeps `seq`/ring order and gap-free cursors, and caps recursive
-  `LogBufferHandler` emits (#260).
+- `LogBuffer` no longer deadlocks when log formatting or GC finalizers
+  re-enter logging from the same thread or while readers copy the ring
+  (`add`/`page`/`snapshot`), keeps `seq`/ring order and gap-free cursors, and
+  caps recursive `LogBufferHandler` emits (#260).
 - Desktop launcher browser step and Settings no longer block a found
   Chrome/Chromium with Playwright-only system packages and call
   `browser_deps_check` only when no browser is available (including

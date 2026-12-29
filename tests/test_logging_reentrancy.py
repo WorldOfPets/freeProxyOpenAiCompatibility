@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import logging
 import threading
 import weakref
@@ -21,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from freeproxy.logging import LogBuffer, LogBufferHandler
+from freeproxy.logging import JsonFormatter, LogBuffer, LogBufferHandler
 
 _THREAD_TIMEOUT = 5.0
 
@@ -84,6 +85,64 @@ def _isolated_logger(
         logger.setLevel(previous_level)
         logger.propagate = previous_propagate
         logger.disabled = previous_disabled
+
+
+@contextlib.contextmanager
+def _isolated_root(
+    *handlers: logging.Handler, level: int = logging.DEBUG
+) -> Iterator[logging.Logger]:
+    root = logging.getLogger()
+    previous_handlers = list(root.handlers)
+    previous_level = root.level
+    root.handlers = list(handlers)
+    root.setLevel(level)
+    try:
+        yield root
+    finally:
+        for handler in handlers:
+            # A regression leaves a worker deadlocked while holding one of
+            # these handler locks; make logging.shutdown() able to finish.
+            def _noop_acquire() -> bool:
+                return True
+
+            def _noop_release() -> None:
+                return None
+
+            handler.acquire = _noop_acquire  # type: ignore[method-assign]
+            handler.release = _noop_release  # type: ignore[method-assign]
+        root.handlers = previous_handlers
+        root.setLevel(previous_level)
+
+
+class _ProbeLock:
+    """Hold the real lock while the page thread signals the logging thread."""
+
+    def __init__(
+        self,
+        real: Any,
+        *,
+        block_thread_name: str,
+        held: threading.Event,
+        proceed: threading.Event,
+    ) -> None:
+        self._real = real
+        self._block_thread_name = block_thread_name
+        self._held = held
+        self._proceed = proceed
+        self._armed = True
+
+    def __enter__(self) -> _ProbeLock:
+        self._real.acquire()
+        if self._armed and threading.current_thread().name == self._block_thread_name:
+            self._armed = False
+            self._held.set()
+            if not self._proceed.wait(timeout=_THREAD_TIMEOUT):
+                self._real.release()
+                raise TimeoutError("logging thread never reached the nested log")
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self._real.release()
 
 
 def test_log_buffer_add_is_reentrant_from_same_thread() -> None:
@@ -339,40 +398,94 @@ def test_log_buffer_handler_does_not_block_on_handler_lock() -> None:
     assert [entry["message"] for entry in entries] == ["while handler lock is held"]
 
 
-def test_log_buffer_page_survives_reentrant_add_during_snapshot_copy() -> None:
+@pytest.mark.parametrize("read_method", ["page", "snapshot"])
+def test_log_buffer_read_does_not_log_under_lock(read_method: str) -> None:
+    """A read holding the buffer lock must not wait on the stdout handler lock.
+
+    Thread A holds the root stdout handler lock while formatting its message
+    and performs a nested log (the same shape as a ``__str__`` hook or GC
+    finalizer logging during stdout formatting).  Thread B holds the buffer
+    lock during a page/snapshot.  If the read logged while holding that lock
+    (as the legacy ``deque.copy()`` allocation could), A waits for the buffer
+    lock while B waits for the stdout lock: a permanent deadlock.
+    """
     buffer = LogBuffer(maxlen=5)
     buffer.add(_record("existing"))
     handler = LogBufferHandler(buffer)
-    calls = 0
+    stdout_handler = logging.StreamHandler(io.StringIO())
+    stdout_handler.setFormatter(JsonFormatter())
+    logger = logging.getLogger(f"freeproxy.test.log_reentrancy.root.{read_method}")
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = True
+    logger.disabled = False
 
-    with _isolated_logger("freeproxy.test.log_reentrancy.copy", handler) as logger:
+    legacy_entries = getattr(buffer, "_entries", None)
+    if legacy_entries is not None:
 
-        class _ReentrantCopyDeque(deque[dict[str, Any]]):
+        class _LoggingCopyDeque(deque[dict[str, Any]]):
             def copy(self) -> deque[dict[str, Any]]:
-                nonlocal calls
-                calls += 1
-                if calls == 1:
-                    # Simulate a GC finalizer logging while the bounded ring
-                    # is being copied for a reader.
-                    logger.warning("reentrant during snapshot copy")
+                # Deterministically simulate the GC finalizer log that the
+                # pre-fix code could run inside deque.copy() under the lock.
+                logger.warning("B finalizer log during page copy")
                 return super().copy()
 
-        buffer._entries = _ReentrantCopyDeque(buffer._entries, maxlen=5)  # noqa: SLF001
+        buffer._entries = _LoggingCopyDeque(legacy_entries, maxlen=5)  # noqa: SLF001
 
-        def work() -> None:
-            entries, next_after, size = buffer.page(after=0, limit=10)
-            assert [entry["seq"] for entry in entries] == [1, 2]
-            assert [entry["message"] for entry in entries] == [
-                "existing",
-                "reentrant during snapshot copy",
-            ]
-            assert next_after == 2
-            assert size == 2
+    lock_held = threading.Event()
+    proceed = threading.Event()
+    a_in_str = threading.Event()
+    probe_lock = _ProbeLock(
+        buffer._lock,  # noqa: SLF001
+        block_thread_name="logbuffer-page-holder",
+        held=lock_held,
+        proceed=proceed,
+    )
+    buffer._lock = probe_lock  # noqa: SLF001
+    errors: list[BaseException] = []
 
-        _run_in_thread(work)
+    class _OuterMessage:
+        def __str__(self) -> str:
+            a_in_str.set()
+            assert lock_held.wait(timeout=_THREAD_TIMEOUT)
+            proceed.set()
+            logger.warning("A nested log while root stdout lock is held")
+            return "A outer formatted"
 
-    assert calls == 1
-    assert [entry["seq"] for entry in buffer.snapshot()] == [1, 2]
+    def run_a() -> None:
+        try:
+            logger.warning(_OuterMessage())
+        except BaseException as exc:  # noqa: BLE001 - re-raised via errors
+            errors.append(exc)
+
+    def run_b() -> None:
+        try:
+            if read_method == "page":
+                buffer.page(after=0, limit=10)
+            else:
+                buffer.snapshot()
+        except BaseException as exc:  # noqa: BLE001 - re-raised via errors
+            errors.append(exc)
+
+    with _isolated_root(stdout_handler, handler):
+        try:
+            a = threading.Thread(target=run_a, name="logbuffer-stdout-holder", daemon=True)
+            a.start()
+            assert a_in_str.wait(timeout=_THREAD_TIMEOUT)
+            b = threading.Thread(target=run_b, name="logbuffer-page-holder", daemon=True)
+            b.start()
+            a.join(timeout=_THREAD_TIMEOUT)
+            b.join(timeout=_THREAD_TIMEOUT)
+            assert not a.is_alive() and not b.is_alive(), (
+                "deadlock between LogBuffer read and root stdout logging"
+            )
+            assert errors == []
+        finally:
+            buffer._lock = probe_lock._real  # noqa: SLF001
+
+    entries = buffer.snapshot()
+    assert entries[0]["message"] == "existing"
+    assert "A nested log while root stdout lock is held" in [entry["message"] for entry in entries]
+    assert entries[-1]["message"] == "A outer formatted"
 
 
 def test_log_buffer_handler_restores_depth_after_base_exception() -> None:
