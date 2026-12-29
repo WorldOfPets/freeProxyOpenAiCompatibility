@@ -2661,14 +2661,35 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
                 """() => {
                   const n = document.querySelector('[data-home-status-note]');
                   if (!n) return null;
+                  const style = getComputedStyle(n);
+                  const box = n.getBoundingClientRect();
                   const range = document.createRange();
                   range.selectNodeContents(n);
-                  const rects = Array.from(range.getClientRects());
+                  const rects = Array.from(range.getClientRects()).filter(
+                    (r) => r.width > 0 && r.height > 0
+                  );
                   const lines = new Set(rects.map((r) => Math.round(r.top))).size;
+                  const outside = rects.some(
+                    (r) =>
+                      r.left < box.left - 1 ||
+                      r.right > box.right + 1 ||
+                      r.top < box.top - 1 ||
+                      r.bottom > box.bottom + 1
+                  );
+                  const visible =
+                    n.getClientRects().length > 0 &&
+                    style.display !== 'none' &&
+                    style.visibility !== 'hidden' &&
+                    box.width > 0 &&
+                    box.height > 0;
                   return {
+                    scrollWidth: n.scrollWidth,
+                    clientWidth: n.clientWidth,
                     scrollHeight: n.scrollHeight,
                     clientHeight: n.clientHeight,
                     lines,
+                    outside,
+                    visible,
                     text: n.textContent || '',
                     title: n.title || '',
                   };
@@ -2808,8 +2829,11 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
             name
             for name, metrics in note_metrics.items()
             if not isinstance(metrics, dict)
+            or not metrics["visible"]
             or metrics["text"] != metrics["title"]
+            or metrics["scrollWidth"] > metrics["clientWidth"] + 1
             or metrics["scrollHeight"] > metrics["clientHeight"] + 1
+            or metrics["outside"]
             or metrics["lines"] > 2
         ]
         report.ok(
@@ -2820,8 +2844,15 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
         report.stable(
             "desktop /ui home layout across gateway states",
             home_states,
-            tuple(DESKTOP_HOME_RECTS),
+            tuple(key for key in DESKTOP_HOME_RECTS if key != "note"),
             axes=("x", "y", "width", "height"),
+            tolerance=0.01,
+        )
+        report.stable(
+            "desktop /ui home status note horizontal",
+            home_states,
+            ("note",),
+            axes=("x", "width"),
             tolerance=0.01,
         )
         if errors:

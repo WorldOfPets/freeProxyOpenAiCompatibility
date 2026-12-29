@@ -459,13 +459,38 @@ async def test_readyz_payload_force_is_pure_probe_without_ui_cache() -> None:
         calls.append(request.url.host)
         return httpx.Response(200, json={"healthy": True})
 
-    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, _client):
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        pristine = {"lock": None, "at": 0.0, "result": None}
+        assert app.state.ui_readiness_force == pristine
         first = await readyz_payload(app.state, force=True)
         second = await readyz_payload(app.state, force=True)
+        assert first[0] == 200
+        assert second[0] == 200
+        assert len(calls) == 6
+        assert app.state.ui_readiness_force == pristine
 
-    assert first[0] == 200
-    assert second[0] == 200
-    assert len(calls) == 6
+        await _loopback_csrf(client)
+        calls.clear()
+        ui = await client.get("/ui/api/readiness?force=1")
+        assert ui.status_code == 200
+        assert len(calls) == 3
+        holder = app.state.ui_readiness_force
+        assert isinstance(holder["lock"], asyncio.Lock)
+        assert holder["at"] > 0.0
+        assert holder["result"] is not None
+        lock_ref = holder["lock"]
+        at_ref = holder["at"]
+        result_ref = holder["result"]
+
+        calls.clear()
+        for runtime in app.state.runtimes.values():
+            runtime._health_checked_at = 0.0  # noqa: SLF001 - expire provider health cache
+        readyz = await client.get("/readyz")
+        assert readyz.status_code == 200
+        assert len(calls) == 3
+        assert app.state.ui_readiness_force["lock"] is lock_ref
+        assert app.state.ui_readiness_force["at"] == at_ref
+        assert app.state.ui_readiness_force["result"] is result_ref
 
 
 @pytest.mark.asyncio

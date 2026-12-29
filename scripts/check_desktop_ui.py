@@ -746,8 +746,6 @@ def scenario_clean_profile_without_browser(browser: Any, base: str, report: Repo
 
 
 def scenario_step3_auth_clears_transition_error(browser: Any, base: str, report: Report) -> None:
-    s = {"fail_next": True}
-
     def handler(cmd: str, args: dict[str, Any]) -> Any:
         if cmd == "wizard_state":
             return wizard_ok(
@@ -756,12 +754,12 @@ def scenario_step3_auth_clears_transition_error(browser: Any, base: str, report:
                 step=3,
                 provider="deepseek",
                 auth=["deepseek"],
-                ready=False,
+                ready=True,
             )
         if cmd == "settings_set":
             patch = args.get("patch") if isinstance(args.get("patch"), dict) else {}
-            if patch.get("wizard_step") == 4 and s["fail_next"]:
-                return err(cmd, "settings_error", "raw step 4 save failure")
+            if patch.get("wizard_step") == 2:
+                return err(cmd, "settings_error", "raw back save failure")
             return ok(cmd, {"saved": True})
         if cmd == "auth_login_start":
             return ok(cmd, {"running": True, "provider": args["request"]["provider"]})
@@ -775,41 +773,253 @@ def scenario_step3_auth_clears_transition_error(browser: Any, base: str, report:
         wait_for_text(page, "h1", "Войдите в DeepSeek в браузере")
         wait_for_text(page, ".status-row__text", "Вход выполнен.")
         report.equal(
-            text(page, '[data-slot="primary"]'),
-            "Дальше",
-            "step 3 configured without browser keeps Дальше",
-        )
-        report.ok(
-            "Нужен браузер" not in text(page, ".sheet__body"),
-            "step 3 configured without browser does not show missing-browser branch",
+            text(page, '[data-slot="primary"]'), "Дальше", "configured browser: primary Дальше"
         )
         report.equal(
             text(page, '[data-slot="secondary"]'),
             "Открыть браузер ещё раз",
-            "step 3 configured without browser keeps secondary",
+            "configured browser: keeps restart login secondary",
         )
-        page.locator('[data-slot="primary"]').click()
+        page.locator('[data-slot="back"]').click()
         wait_for_text(
             page,
             "[data-transition-error]",
             "Не удалось сохранить настройки. Проверьте приложение и повторите.",
         )
-        page.locator('[data-slot="secondary"]').click()
-        page.wait_for_function(
-            "() => document.querySelectorAll('[data-transition-error]').length === 0",
-            timeout=6000,
+        report.ok(
+            page.locator('[data-slot="secondary"]').get_attribute("aria-disabled") is None,
+            "configured browser: secondary enabled after failed back",
         )
+        page.locator('[data-slot="secondary"]').click()
+        wait_for_text(page, ".status-row__text", "Ждём, пока вы войдёте…")
         report.equal(
             page.locator("[data-transition-error]").count(),
             0,
-            "step 3 restart auth clears stale transition error",
+            "configured browser: restart auth clears stale transition error",
         )
-        report.ok(
-            any(cmd == "auth_login_start" for cmd, _ in calls),
-            "step 3 restart auth starts login",
+        report.equal(
+            [cmd for cmd, _ in calls if cmd == "auth_login_start"],
+            ["auth_login_start"],
+            "configured browser: secondary starts login after failed back",
         )
 
     run_scenario(browser, base, report, "step3-auth-clears-transition-error", handler, body)
+
+
+def scenario_step3_configured_without_browser(browser: Any, base: str, report: Report) -> None:
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(
+                cmd,
+                done=False,
+                step=3,
+                provider="deepseek",
+                auth=["deepseek"],
+                ready=False,
+            )
+        if cmd == "settings_set":
+            return ok(cmd, {"saved": True})
+        if cmd == "browser_status":
+            return browser_ok(cmd, False)
+        if cmd == "browser_deps_check":
+            return ok(cmd, {"supported": False, "packages": [], "manual_command": None})
+        if cmd == "job_state":
+            return ok(cmd, {"running": False, "result": None})
+        if cmd == "auth_login_start":
+            return ok(cmd, {"running": True, "provider": args["request"]["provider"]})
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        wait_for_text(page, "h1", "Войдите в DeepSeek в браузере")
+        wait_for_text(page, ".status-row__text", "Вход выполнен.")
+        body_text = text(page, ".sheet__body")
+        report.ok(
+            "Вход в DeepSeek уже выполнен" in body_text
+            and "Откроется окно браузера" not in body_text,
+            "configured without browser: neutral copy",
+            body_text,
+        )
+        report.ok(
+            "Нужен браузер" not in body_text,
+            "configured without browser: not missing-browser branch",
+            body_text,
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'),
+            "Дальше",
+            "configured without browser: primary Дальше",
+        )
+        report.equal(
+            text(page, '[data-slot="secondary"]'),
+            "Настроить браузер",
+            "configured without browser: secondary browser setup",
+        )
+        report.equal(
+            [cmd for cmd, _ in calls if cmd == "auth_login_start"],
+            [],
+            "configured without browser: secondary does not start login",
+        )
+        page.locator('[data-slot="secondary"]').click()
+        wait_for_text(page, "h1", "Браузер для входа")
+        report.ok(
+            {"wizard_step": 4}
+            in [args.get("patch") for cmd, args in calls if cmd == "settings_set"],
+            "configured without browser: secondary saves wizard_step 4",
+        )
+        report.equal(
+            [cmd for cmd, _ in calls if cmd == "auth_login_start"],
+            [],
+            "configured without browser: no login start after setup click",
+        )
+
+    run_scenario(browser, base, report, "step3-configured-without-browser", handler, body)
+
+
+def scenario_step2_failed_back_reenables_primary(browser: Any, base: str, report: Report) -> None:
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(cmd, done=False, step=2, provider=None, auth=[], ready=True)
+        if cmd == "settings_set":
+            patch = args.get("patch") if isinstance(args.get("patch"), dict) else {}
+            if patch.get("wizard_step") == 1:
+                return err(cmd, "settings_error", "raw back save failure")
+            return ok(cmd, {"saved": True})
+        if cmd == "gateway_status":
+            if args.get("options", {}).get("no_network"):
+                providers = [{"id": pid, "enabled": True} for pid in ("qwen", "deepseek", "glm")]
+                return gateway_ok(cmd, providers=providers)
+            return gateway_ok(cmd, up=True)
+        if cmd == "gateway_start":
+            return ok(cmd, {"pid": 1, "origin": "http://127.0.0.1:8080", "action": "started"})
+        if cmd == "job_state":
+            return ok(cmd, {"running": False, "result": None})
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        wait_for_text(page, "h1", "Выберите сервис")
+        page.wait_for_function("() => window.__deferredInvokes.length === 1", timeout=6000)
+        page.locator('[data-slot="back"]').click()
+        page.wait_for_function("() => window.__deferredInvokes.length === 2", timeout=6000)
+        page.evaluate("() => window.__releaseDeferred('gateway_status')")
+        wait_for_text(page, ".provider-option", "DeepSeek")
+        page.wait_for_timeout(100)
+        page.evaluate("() => window.__releaseDeferred('settings_set')")
+        wait_for_text(
+            page,
+            "[data-transition-error]",
+            "Не удалось сохранить настройки. Проверьте приложение и повторите.",
+        )
+        report.ok(
+            page.locator('[data-slot="primary"]').get_attribute("aria-disabled") is None
+            and page.locator('[data-slot="primary"]').get_attribute("aria-busy") is None,
+            "step 2 failed back: primary re-enabled after provider list resolves",
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'),
+            "Продолжить",
+            "step 2 failed back: primary label stays Продолжить",
+        )
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, "h1", "Войдите в DeepSeek в браузере")
+        report.ok(
+            any(
+                cmd == "settings_set"
+                and args.get("patch", {}).get("wizard_step") == 3
+                and args.get("patch", {}).get("default_provider") == "deepseek"
+                for cmd, args in calls
+            ),
+            "step 2 failed back: primary advances to step 3",
+        )
+
+    run_scenario(
+        browser,
+        base,
+        report,
+        "step2-failed-back-reenables-primary",
+        handler,
+        body,
+        defer_commands=("gateway_status", "settings_set"),
+    )
+
+
+def scenario_step4_spin_timer_during_lock(browser: Any, base: str, report: Report) -> None:
+    s = {"started": False}
+
+    def handler(cmd: str, args: dict[str, Any]) -> Any:
+        if cmd == "wizard_state":
+            return wizard_ok(
+                cmd,
+                done=False,
+                step=4,
+                provider="deepseek",
+                auth=["deepseek"],
+                ready=False,
+            )
+        if cmd == "settings_set":
+            patch = args.get("patch") if isinstance(args.get("patch"), dict) else {}
+            if patch.get("wizard_step") == 3:
+                return err(cmd, "settings_error", "raw back save failure")
+            return ok(cmd, {"saved": True})
+        if cmd == "browser_status":
+            return browser_ok(cmd, False)
+        if cmd == "browser_deps_check":
+            return ok(cmd, {"supported": False, "packages": [], "manual_command": None})
+        if cmd == "browser_download_start":
+            s["started"] = True
+            return ok(cmd, {"running": True})
+        if cmd == "job_state":
+            if args.get("job") == "browser_download" and s["started"]:
+                return ok(cmd, {"running": True, "result": None})
+            return ok(cmd, {"running": False, "result": None})
+        if cmd == "download_progress":
+            data = {"kind": "browser", "state": "downloading"}
+            data.update(downloaded_bytes=1024, total_bytes=4096)
+            return ok(cmd, data)
+        return err(cmd, "unknown_error", f"unhandled {cmd}")
+
+    def body(page: Any, calls: list[tuple[str, dict[str, Any]]]) -> None:
+        page.locator("h1").filter(has_text="Браузер для входа").wait_for(timeout=6000)
+        wait_for_text(page, '[data-slot="primary"]', "Скачать Chromium")
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, '[data-slot="primary"]', "Скачиваем…")
+        page.locator('[data-slot="back"]').click()
+        page.wait_for_function("() => window.__deferredInvokes.length === 1", timeout=6000)
+        page.wait_for_timeout(500)
+        report.ok(
+            page.locator('[data-slot="primary"]').get_attribute("data-spin") == "true",
+            "spin race: spinner appears during lock",
+        )
+        page.evaluate("() => window.__releaseDeferred('settings_set')")
+        wait_for_text(
+            page,
+            "[data-transition-error]",
+            "Не удалось сохранить настройки. Проверьте приложение и повторите.",
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'),
+            "Скачиваем…",
+            "spin race: primary label preserved",
+        )
+        report.ok(
+            page.locator('[data-slot="primary"]').get_attribute("aria-busy") == "true"
+            and page.locator('[data-slot="primary"]').get_attribute("data-spin") == "true",
+            "spin race: primary keeps busy and data-spin after failed transition",
+        )
+        report.equal(
+            text(page, '[data-slot="secondary"]'),
+            "Отменить загрузку",
+            "spin race: cancel action preserved",
+        )
+
+    run_scenario(
+        browser,
+        base,
+        report,
+        "step4-spin-timer-during-lock",
+        handler,
+        body,
+        defer_commands=("settings_set",),
+    )
 
 
 def scenario_step4_failed_back_restores_state(browser: Any, base: str, report: Report) -> None:
@@ -3151,9 +3361,12 @@ def main() -> int:
             try:
                 scenario_wizard_flow(browser, base, report)
                 scenario_clean_profile_without_browser(browser, base, report)
+                scenario_step2_failed_back_reenables_primary(browser, base, report)
                 scenario_step3_auth_clears_transition_error(browser, base, report)
+                scenario_step3_configured_without_browser(browser, base, report)
                 scenario_step4_failed_back_restores_state(browser, base, report)
                 scenario_step4_transition_rerender_race(browser, base, report)
+                scenario_step4_spin_timer_during_lock(browser, base, report)
                 scenario_startup_and_gateway(browser, base, report)
                 scenario_skip_browser(browser, base, report)
                 scenario_skip_browser_errors(browser, base, report)

@@ -627,7 +627,9 @@ function setTransitionLock(locked) {
     restoreButtonAttribute(button, "aria-busy", record.ariaBusy);
     restoreButtonAttribute(button, "aria-disabled", record.ariaDisabled);
     restoreButtonData(button, "busy", record.dataBusy);
-    restoreButtonData(button, "spin", record.dataSpin);
+    const keepSpin =
+      record.ariaBusy === "true" && button.dataset.spin === "true";
+    restoreButtonData(button, "spin", keepSpin ? "true" : record.dataSpin);
   }
 }
 
@@ -992,20 +994,28 @@ function renderStep2(token) {
   setSheet([frame.frame]);
   setSlot("back", {
     label: "Назад",
-    action: () => transitionFrom(frame.body, "back", 1, { wizard_step: 1 }),
+    action: async () => {
+      await transitionFrom(frame.body, "back", 1, { wizard_step: 1 });
+      if (token === mainToken) {
+        updatePrimary();
+      }
+    },
   });
   setSlot("secondary", null);
   setSlot("primary", {
     label: "Продолжить",
     disabled: true,
-    action: () => {
+    action: async () => {
       if (!chosenProvider) {
         return;
       }
-      transitionFrom(frame.body, "primary", 3, {
+      await transitionFrom(frame.body, "primary", 3, {
         wizard_step: 3,
         default_provider: chosenProvider,
       });
+      if (token === mainToken) {
+        updatePrimary();
+      }
     },
   });
   focusHeading();
@@ -1169,11 +1179,12 @@ function renderStep3(token) {
   const configured =
     Array.isArray(wizardInfo.auth_configured) && wizardInfo.auth_configured.includes(provider);
   const showMissingBrowser = !configured && !hasBrowser;
+  const configuredNoBrowser = configured && !hasBrowser;
   const frame = buildWizardFrame(3, `Войдите в ${providerLabel(provider)} в браузере`);
   const pill = statusPill("checking", "Проверяем…");
   const statusText = h("p", { class: "status-row__text", text: LOGIN_LINES.checking });
   const body = frame.body;
-  if (!showMissingBrowser) {
+  if (!showMissingBrowser && !configuredNoBrowser) {
     body.append(
       h("p", {
         text: "Откроется окно браузера. Войдите в аккаунт и пройдите проверку, если она появится. Капчу нужно проходить вручную: приложение её не обходит.",
@@ -1182,6 +1193,17 @@ function renderStep3(token) {
       h("p", {
         class: "hint",
         text: "Ключ подставится в программы автоматически. Ничего копировать не нужно.",
+      }),
+    );
+  } else if (configuredNoBrowser) {
+    body.append(
+      h("p", {
+        text: `Вход в ${providerLabel(provider)} уже выполнен. Браузер не найден: можно продолжить к следующему шагу или сначала настроить браузер.`,
+      }),
+      h("div", { class: "status-row" }, [pill, statusText]),
+      h("p", {
+        class: "hint",
+        text: "Без браузера Qwen и другие входы работать не будут. Настройка браузера не меняет системные пакеты без вашего подтверждения.",
       }),
     );
   } else {
@@ -1444,19 +1466,30 @@ function renderStep3(token) {
     const shouldResume = authStarted;
     stopPolling();
     await transitionFrom(body, "back", 2, { wizard_step: 2 });
-    if (token === mainToken && shouldResume) {
-      resumePolling();
+    if (token === mainToken) {
+      if (shouldResume) {
+        resumePolling();
+      } else {
+        stopped = false;
+      }
     }
   };
 
   setSlot("back", { label: "Назад", action: onBack });
   if (configured) {
-    setSlot("secondary", {
-      label: "Открыть браузер ещё раз",
-      action: () => {
-        startAuth(true);
-      },
-    });
+    if (configuredNoBrowser) {
+      setSlot("secondary", {
+        label: "Настроить браузер",
+        action: () => transitionFrom(body, "secondary", 4, { wizard_step: 4 }),
+      });
+    } else {
+      setSlot("secondary", {
+        label: "Открыть браузер ещё раз",
+        action: () => {
+          startAuth(true);
+        },
+      });
+    }
     setCheckMode();
     setStage("success", LOGIN_LINES.success);
     setNextMode();
