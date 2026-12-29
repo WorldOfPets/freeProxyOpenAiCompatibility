@@ -18,6 +18,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+if (-not ('FreeproxyLongPathNative' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FreeproxyLongPathNative {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+}
+'@
+}
+
 function Test-PrivateOwnerSid {
     param(
         [Parameter(Mandatory = $true)]
@@ -56,6 +68,46 @@ function Get-NormalizedFullPath {
         return $root
     }
     return $trimmed
+}
+
+function Get-CanonicalLongPath {
+    param([string]$Value)
+
+    $normalized = Get-NormalizedFullPath -Value $Value
+    if ($null -eq $normalized) {
+        return $null
+    }
+    $existing = $normalized
+    $suffix = New-Object System.Collections.ArrayList
+    while ($null -eq (Get-Item -LiteralPath $existing -Force -ErrorAction SilentlyContinue)) {
+        $parent = [System.IO.Path]::GetDirectoryName($existing)
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $existing) {
+            break
+        }
+        $leaf = [System.IO.Path]::GetFileName($existing)
+        if ([string]::IsNullOrEmpty($leaf)) {
+            break
+        }
+        $suffix.Insert(0, $leaf) | Out-Null
+        $existing = $parent
+    }
+    $root = $existing
+    $buffer = New-Object System.Text.StringBuilder 32768
+    $length = [FreeproxyLongPathNative]::GetLongPathNameW(
+        $existing,
+        $buffer,
+        [uint32]$buffer.Capacity
+    )
+    if ($length -gt 0 -and $length -lt $buffer.Capacity) {
+        $candidate = $buffer.ToString(0, [int]$length)
+        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+            $root = $candidate
+        }
+    }
+    foreach ($part in $suffix) {
+        $root = Join-Path $root $part
+    }
+    return Get-NormalizedFullPath -Value $root
 }
 
 function Test-SameOrAncestorPath {
@@ -194,7 +246,10 @@ if ($root.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
     throw "FP_HOME must not be a symbolic link or junction: $Path"
 }
 
-$fullPath = [System.IO.Path]::GetFullPath($root.FullName)
+$fullPath = Get-CanonicalLongPath -Value $root.FullName
+if ([string]::IsNullOrWhiteSpace($fullPath)) {
+    throw "Cannot resolve the canonical path for FP_HOME: $Path"
+}
 $volumeRoot = [System.IO.Path]::GetPathRoot($fullPath)
 $trimChars = [char[]]@('\', '/')
 if ($fullPath.TrimEnd($trimChars) -eq $volumeRoot.TrimEnd($trimChars)) {
@@ -202,10 +257,15 @@ if ($fullPath.TrimEnd($trimChars) -eq $volumeRoot.TrimEnd($trimChars)) {
 }
 
 $protectedPaths = @()
-foreach ($envName in @('USERPROFILE', 'LOCALAPPDATA', 'APPDATA')) {
+foreach ($envName in @('USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP')) {
     $value = [System.Environment]::GetEnvironmentVariable($envName)
     if (-not [string]::IsNullOrWhiteSpace($value)) {
-        $protectedPaths += $value
+        $canonical = Get-CanonicalLongPath -Value $value
+        if (-not [string]::IsNullOrWhiteSpace($canonical)) {
+            $protectedPaths += $canonical
+        } else {
+            $protectedPaths += $value
+        }
     }
 }
 if (Test-DangerousRootPath -Candidate $fullPath -ProtectedPaths $protectedPaths) {
@@ -394,6 +454,17 @@ function Set-InheritedPrivateAcl {
     Assert-PrivateAcl -LiteralPath $LiteralPath
 }
 
+function Remove-LegacyMarker {
+    $legacyMarker = Join-Path $fullPath '.freeproxy-acl-v1'
+    if (Test-Path -LiteralPath $legacyMarker) {
+        $legacyItem = Get-Item -LiteralPath $legacyMarker -Force
+        if (-not $legacyItem.PSIsContainer -and
+            -not ($legacyItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $legacyMarker -Force -ErrorAction Stop
+        }
+    }
+}
+
 # A marker is trusted only when its owner is the current user, SYSTEM or
 # Administrators, its content binds the current user SID, and it has no
 # permissive ACEs. This prevents another writer in a shared FP_HOME from
@@ -430,6 +501,7 @@ if (Test-Path -LiteralPath $marker) {
         # descendants were normalized before this marker was written.
         Set-PrivateRootAcl
         Assert-PrivateAcl -LiteralPath $marker
+        Remove-LegacyMarker
         exit 0
     }
 }
@@ -453,9 +525,13 @@ while ($pending.Count -gt 0) {
         if ($entryItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
             throw "Refusing to change ACLs below FP_HOME containing reparse points: $($entry.FullName)"
         }
-        Set-InheritedPrivateAcl -LiteralPath $entryItem.FullName
+        $entryPath = Get-CanonicalLongPath -Value $entryItem.FullName
+        if ([string]::IsNullOrWhiteSpace($entryPath)) {
+            throw "Cannot resolve the canonical child path below FP_HOME: $($entry.FullName)"
+        }
+        Set-InheritedPrivateAcl -LiteralPath $entryPath
         if ($entryItem.PSIsContainer) {
-            $pending.Push($entryItem.FullName)
+            $pending.Push($entryPath)
         }
     }
 }
@@ -486,11 +562,4 @@ if (-not (Test-MarkerOwnerAllowed -Sid $markerOwner)) {
 }
 Assert-PrivateAcl -LiteralPath $marker
 
-$legacyMarker = Join-Path $fullPath '.freeproxy-acl-v1'
-if (Test-Path -LiteralPath $legacyMarker) {
-    $legacyItem = Get-Item -LiteralPath $legacyMarker -Force
-    if (-not $legacyItem.PSIsContainer -and
-        -not ($legacyItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-        Remove-Item -LiteralPath $legacyMarker -Force -ErrorAction Stop
-    }
-}
+Remove-LegacyMarker

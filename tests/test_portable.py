@@ -706,6 +706,32 @@ def _icacls_exe() -> str:
     return str(executable)
 
 
+def _windows_long_path(path: Path) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.GetLongPathNameW.restype = wintypes.DWORD
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = kernel32.GetLongPathNameW(str(path), buffer, len(buffer))
+    assert length > 0
+    return buffer.value[:length]
+
+
+def _windows_short_path(path: Path) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.GetShortPathNameW.restype = wintypes.DWORD
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+    assert length > 0
+    return buffer.value[:length]
+
+
 def _powershell_acl_command(acl_script: Path, path: Path) -> list[str]:
     return [
         "powershell",
@@ -874,6 +900,9 @@ def test_restrict_acl_script_uses_atomic_acl_marker_v2_and_absolute_icacls() -> 
     assert "Test-PrivateOwnerSid" in text
     assert "Test-MarkerOwnerAllowed" in text
     assert "Assert-NoReparsePointsInPath" in text
+    assert "Get-CanonicalLongPath" in text
+    assert "GetLongPathNameW" in text
+    assert "Remove-LegacyMarker" in text
     assert "New-PrivateRootSecurity" in text
     assert "SetAccessControl" in text
     assert "Test-DangerousRootPath" in text
@@ -907,17 +936,19 @@ def test_windows_acl_dot_source_helpers() -> None:
             '  if (Test-MarkerOwnerAllowed -Sid $sid) { throw "disallowed marker owner accepted: $sid" }\n'
             "}\n"
             "$protected = @('C:\\Users\\alice', 'C:\\Users\\alice\\AppData\\Local', "
-            "'C:\\Users\\alice\\AppData\\Roaming')\n"
+            "'C:\\Users\\alice\\AppData\\Roaming', 'C:\\Users\\alice\\AppData\\Local\\Temp')\n"
             "foreach ($danger in @('C:\\Users\\alice', 'c:\\users\\ALICE', 'C:\\Users', "
             "'C:\\Users\\alice\\AppData', 'C:\\Users\\alice\\AppData\\Local', "
-            "'C:\\Users\\alice\\AppData\\Roaming')) {\n"
+            "'C:\\Users\\alice\\AppData\\Roaming', 'C:\\Users\\alice\\AppData\\Local\\Temp', "
+            "'c:\\users\\alice\\appdata\\local\\temp')) {\n"
             "  if (-not (Test-DangerousRootPath -Candidate $danger -ProtectedPaths $protected)) {\n"
             '    throw "dangerous root not rejected: $danger"\n'
             "  }\n"
             "}\n"
             "foreach ($safe in @('C:\\Users\\alice\\AppData\\Local\\FreeProxyAPI\\data', "
             "'C:\\Users\\alice\\data', 'C:\\Users\\alice2', 'C:\\Users\\alice2\\data', "
-            "'D:\\data\\FreeProxyAPI\\data')) {\n"
+            "'D:\\data\\FreeProxyAPI\\data', "
+            "'C:\\Users\\alice\\AppData\\Local\\Temp\\opencode\\data')) {\n"
             "  if (Test-DangerousRootPath -Candidate $safe -ProtectedPaths $protected) {\n"
             '    throw "safe path rejected: $safe"\n'
             "  }\n"
@@ -982,14 +1013,18 @@ def test_windows_acl_rejects_dangerous_profile_roots_with_synthetic_env() -> Non
         profile = base / "profile"
         local = profile / "AppData" / "Local"
         roaming = profile / "AppData" / "Roaming"
+        temp_root = local / "Temp"
         safe_target = local / "FreeProxyAPI" / "data"
-        for directory in (safe_target, roaming):
+        safe_temp_target = temp_root / "opencode" / "data"
+        for directory in (safe_target, safe_temp_target, roaming):
             directory.mkdir(parents=True, exist_ok=True)
         environment = dict(os.environ)
         environment["USERPROFILE"] = str(profile)
         environment["LOCALAPPDATA"] = str(local)
         environment["APPDATA"] = str(roaming)
-        for dangerous in (profile, local, roaming, profile / "AppData", base):
+        environment["TEMP"] = str(temp_root)
+        environment["TMP"] = str(temp_root)
+        for dangerous in (profile, local, roaming, profile / "AppData", temp_root, base):
             completed = subprocess.run(
                 _powershell_acl_command(acl_script, dangerous),
                 env=environment,
@@ -1001,15 +1036,65 @@ def test_windows_acl_rejects_dangerous_profile_roots_with_synthetic_env() -> Non
             output = (completed.stdout + completed.stderr).lower()
             assert "refusing to change acls" in output, output
             assert not (dangerous / ".freeproxy-acl-v2").exists()
+        for safe in (safe_target, safe_temp_target):
+            completed = subprocess.run(
+                _powershell_acl_command(acl_script, safe),
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode == 0, f"{safe}: {completed.stdout}{completed.stderr}"
+            assert (safe / ".freeproxy-acl-v2").is_file()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL 8.3 alias test")
+def test_windows_acl_dangerous_root_rejects_8dot3_alias() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        profile = base / "profile"
+        local = profile / "AppData" / "Local"
+        roaming = profile / "AppData" / "Roaming"
+        temp_root = local / "Temp"
+        for directory in (local, roaming, temp_root):
+            directory.mkdir(parents=True, exist_ok=True)
+        short_profile = _windows_short_path(profile)
+        if short_profile.lower() == str(profile).lower():
+            pytest.skip("8.3 short path alias was not generated for this temp path")
+        assert short_profile.lower() != str(profile).lower()
+        environment = dict(os.environ)
+        environment["USERPROFILE"] = str(profile)
+        environment["LOCALAPPDATA"] = str(local)
+        environment["APPDATA"] = str(roaming)
+        environment["TEMP"] = str(temp_root)
+        environment["TMP"] = str(temp_root)
+        # Short alias as candidate, long env path.
         completed = subprocess.run(
-            _powershell_acl_command(acl_script, safe_target),
+            _powershell_acl_command(acl_script, Path(short_profile)),
             env=environment,
             capture_output=True,
             text=True,
             timeout=120,
         )
-        assert completed.returncode == 0, completed.stdout + completed.stderr
-        assert (safe_target / ".freeproxy-acl-v2").is_file()
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        assert "refusing to change acls" in (completed.stdout + completed.stderr).lower()
+        assert not (profile / ".freeproxy-acl-v2").exists()
+        # Long candidate, short alias in protected env.
+        short_environment = dict(environment)
+        short_environment["USERPROFILE"] = short_profile
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, profile),
+            env=short_environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        assert "refusing to change acls" in (completed.stdout + completed.stderr).lower()
+        assert not (profile / ".freeproxy-acl-v2").exists()
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -1119,7 +1204,8 @@ def test_windows_acl_cyrillic_marker_v2_and_fast_path() -> None:
         marker_text = raw_marker.decode("utf-8")
         parts = marker_text.rstrip("\n").split("|", 2)
         assert parts[0] == "private-acl-v2"
-        assert parts[2].lower() == str(home).lower()
+        assert os.path.samefile(parts[2], home)
+        assert os.path.normcase(parts[2]) == os.path.normcase(_windows_long_path(home))
         me = _powershell_acl_target_query(
             home,
             "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
@@ -1135,6 +1221,8 @@ def test_windows_acl_cyrillic_marker_v2_and_fast_path() -> None:
             capture_output=True,
             text=True,
         )
+        legacy = home / ".freeproxy-acl-v1"
+        legacy.write_text("private-acl-v1|legacy|old\n", encoding="utf-8")
         assert "S-1-1-0" in _acl_sids(child)
         started = time.monotonic()
         second = subprocess.run(
@@ -1146,8 +1234,9 @@ def test_windows_acl_cyrillic_marker_v2_and_fast_path() -> None:
         second_seconds = time.monotonic() - started
         assert second.returncode == 0, second.stdout + second.stderr
         # A full walk would strip the explicit Everyone ACE; the v2 marker fast
-        # path must leave it alone and finish quickly.
+        # path must leave it alone, finish quickly, and clean up legacy v1.
         assert "S-1-1-0" in _acl_sids(child)
+        assert not legacy.exists()
         assert second_seconds < 5.0, (first_seconds, second_seconds)
         print(f"acl timings: first={first_seconds:.2f}s second={second_seconds:.2f}s")
     finally:
