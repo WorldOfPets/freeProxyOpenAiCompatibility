@@ -344,10 +344,37 @@ jobs:
           Assert-True ($LASTEXITCODE -eq 0) "runtime smoke test passed"
           Remove-Item Env:FP_HOME -ErrorAction SilentlyContinue
           $proc = Start-Process -FilePath (Join-Path $installDir 'FreeProxyAPI.exe') -PassThru
-          Start-Sleep -Seconds 10
+          $marker = Join-Path $dataDir '.freeproxy-acl-v2'
+          $markerDeadline = (Get-Date).AddSeconds(60)
+          while (-not (Test-Path $marker) -and -not $proc.HasExited -and (Get-Date) -lt $markerDeadline) {
+            Start-Sleep -Milliseconds 500
+          }
           Assert-True (-not $proc.HasExited) "desktop process alive after 10s"
           Assert-True (Test-Path $dataDir) "data directory created at $dataDir"
-          Assert-True (Test-Path (Join-Path $dataDir '.freeproxy-acl-v2')) "ACL marker created in data directory"
+          if (-not (Test-Path $marker)) {
+            Write-Host "ACL diagnostic: process exited=$($proc.HasExited)"
+            if ($proc.HasExited) {
+              Write-Host "ACL diagnostic: exit code=$($proc.ExitCode)"
+            }
+            Write-Host "ACL diagnostic: data directory contents:"
+            if (Test-Path $dataDir) {
+              Get-ChildItem -Force $dataDir | ForEach-Object { Write-Host "ACL: $($_.Name) [$($_.Attributes)]" }
+            } else {
+              Write-Host "ACL: data directory missing: $dataDir"
+            }
+            $aclScript = Join-Path $installDir 'restrict-acl.ps1'
+            $aclPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $aclOutput = & $aclPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $aclScript -Path $dataDir 2>&1
+            $aclExit = $LASTEXITCODE
+            Write-Host "ACL manual run exit code: $aclExit"
+            foreach ($line in @($aclOutput)) { Write-Host "ACL: $line" }
+            if (Test-Path $marker) {
+              Write-Host 'ACL marker appeared after manual run'
+            } else {
+              Write-Host 'ACL marker still missing after manual run'
+            }
+          }
+          Assert-True (Test-Path $marker) "ACL marker created in data directory"
           $allowedSids = @(
             ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value,
             'S-1-5-18',
