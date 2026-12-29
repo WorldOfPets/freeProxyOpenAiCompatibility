@@ -143,6 +143,15 @@ def _safe_extra(value: Any, *, redact_bare_tokens: bool = True) -> Any:
 
 
 def _record_payload(record: logging.LogRecord, seq: int) -> dict[str, Any]:
+    """Build the sanitized entry (with a placeholder ``seq`` for ``add``).
+
+    ``LogBuffer.add`` calls this outside its lock: ``record.getMessage()`` and
+    the redaction helpers call ``str()`` on message arguments and extras,
+    which runs user-defined code and allocates.  Any allocation can trigger
+    CPython garbage collection and finalizers (for example a pending asyncio
+    Task's ``__del__``) that log through the same handler; holding a
+    non-reentrant lock across this work deadlocked the logging thread.
+    """
     payload: dict[str, Any] = {
         "seq": seq,
         "ts": _record_ts(record),
@@ -173,7 +182,11 @@ class LogBuffer:
             raise ValueError("maxlen must be >= 1")
         self._entries: deque[dict[str, Any]] = deque(maxlen=maxlen)
         self._seq = 0
-        self._lock = threading.Lock()
+        # Reentrant: GC finalizers and user ``__str__`` hooks may log again
+        # from the same thread at any allocation point.  Formatting runs
+        # outside this lock; the lock only serializes the sequence number and
+        # the ring append/copy of the entry list.
+        self._lock = threading.RLock()
 
     @property
     def size(self) -> int:
@@ -181,11 +194,21 @@ class LogBuffer:
             return len(self._entries)
 
     def add(self, record: logging.LogRecord) -> dict[str, Any]:
+        # Format and redact before touching shared state.  ``seq`` is a
+        # placeholder that keeps the key order (``seq`` first) and is replaced
+        # with the real number under the lock; a record that fails to format
+        # must not consume a sequence number or leave a gap.
+        payload = _record_payload(record, 0)
         with self._lock:
-            self._seq += 1
-            payload = _record_payload(record, self._seq)
+            # Keep this commit block free of user code and GC-tracked
+            # allocations: nothing may run a finalizer between taking a
+            # sequence number and publishing the entry.  The reentrant lock
+            # keeps same-thread reentry safe if that invariant is ever broken.
+            seq = self._seq + 1
+            self._seq = seq
+            payload["seq"] = seq
             self._entries.append(payload)
-            return dict(payload)
+        return dict(payload)
 
     def page(
         self,
@@ -208,42 +231,51 @@ class LogBuffer:
         if wanted_level and wanted_level not in _LEVELS:
             wanted_level = ""
         wanted_provider = (provider or "").strip()
+        # Copy only the ring under the lock.  Entries are immutable after
+        # append, so filtering and dict copies run outside the lock where a
+        # GC finalizer logging re-entrantly cannot disturb this view.
         with self._lock:
-            result: list[dict[str, Any]] = []
-            if tail:
-                matches: list[dict[str, Any]] = []
-                for entry in reversed(self._entries):
-                    if wanted_level and entry["level"] != wanted_level:
-                        continue
-                    if wanted_provider and str(entry.get("provider") or "") != wanted_provider:
-                        continue
-                    matches.append(dict(entry))
-                    if len(matches) >= limit:
-                        break
-                result = list(reversed(matches))
-                next_after = self._entries[-1]["seq"] if self._entries else after
-                return result, max(after, next_after), len(self._entries)
-            for entry in self._entries:
-                if entry["seq"] <= after:
-                    continue
+            entries = self._entries.copy()
+        result: list[dict[str, Any]] = []
+        if tail:
+            matches: list[dict[str, Any]] = []
+            for entry in reversed(entries):
                 if wanted_level and entry["level"] != wanted_level:
                     continue
                 if wanted_provider and str(entry.get("provider") or "") != wanted_provider:
                     continue
-                result.append(dict(entry))
-                if len(result) >= limit:
+                matches.append(dict(entry))
+                if len(matches) >= limit:
                     break
-            if result:
-                next_after = result[-1]["seq"]
-            elif self._entries:
-                next_after = self._entries[-1]["seq"]
-            else:
-                next_after = after
-            return result, max(after, next_after), len(self._entries)
+            result = list(reversed(matches))
+            next_after = entries[-1]["seq"] if entries else after
+            return result, max(after, next_after), len(entries)
+        for entry in entries:
+            if entry["seq"] <= after:
+                continue
+            if wanted_level and entry["level"] != wanted_level:
+                continue
+            if wanted_provider and str(entry.get("provider") or "") != wanted_provider:
+                continue
+            result.append(dict(entry))
+            if len(result) >= limit:
+                break
+        if result:
+            next_after = result[-1]["seq"]
+        elif entries:
+            next_after = entries[-1]["seq"]
+        else:
+            next_after = after
+        return result, max(after, next_after), len(entries)
 
     def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [dict(entry) for entry in self._entries]
+            entries = self._entries.copy()
+        return [dict(entry) for entry in entries]
+
+
+_EMIT_STATE = threading.local()
+_EMIT_DEPTH_LIMIT = 16
 
 
 class LogBufferHandler(logging.Handler):
@@ -253,16 +285,46 @@ class LogBufferHandler(logging.Handler):
         super().__init__()
         self.buffer = buffer
 
+    def handle(  # type: ignore[override]  # typeshed says bool; 3.12 may return the filtered record
+        self, record: logging.LogRecord
+    ) -> bool | logging.LogRecord:
+        # ``logging.Handler.handle`` holds ``self.lock`` across ``emit``.
+        # This handler only writes to the self-locking LogBuffer, but emit
+        # formats user message objects (which may log again) and can run GC
+        # finalizers.  Holding a handler lock would invert lock order with
+        # ``LogBuffer._lock`` on a reader thread (``page``/``snapshot`` copy
+        # while a finalizer logs) and with the root stdout handler.  The
+        # buffer lock and the thread-local depth guard provide the needed
+        # serialization without a handler-level lock.
+        rv = self.filter(record)
+        if isinstance(rv, logging.LogRecord):
+            record = rv
+        if rv:
+            self.emit(record)
+        return rv
+
     def emit(self, record: logging.LogRecord) -> None:
         # The UI polls its own log endpoint every couple of seconds; storing
         # those access-log records would evict real entries from the ring
         # buffer. stdout access logging remains unchanged.
         if getattr(record, "path", "") == "/ui/api/logs":
             return
+        # A message object, finalizer or broken logging helper can log again
+        # while this emission is still formatting the record.  Nested records
+        # are still stored, but cap the depth so recursive logging through
+        # this handler cannot grow the ring without bound.  (The stdout
+        # handler formats records independently and is not covered here.)
+        depth = getattr(_EMIT_STATE, "depth", 0)
+        if depth >= _EMIT_DEPTH_LIMIT:
+            return
+        _EMIT_STATE.depth = depth + 1
         try:
-            self.buffer.add(record)
-        except Exception:  # noqa: BLE001 - logging must never break the caller
-            self.handleError(record)
+            try:
+                self.buffer.add(record)
+            except Exception:  # noqa: BLE001 - logging must never break the caller
+                self.handleError(record)
+        finally:
+            _EMIT_STATE.depth = depth
 
 
 def configure_logging(level: str = "INFO", log_format: str = "json") -> LogBuffer:
