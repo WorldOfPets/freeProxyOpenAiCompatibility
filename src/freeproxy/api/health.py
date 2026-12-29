@@ -26,9 +26,7 @@ async def root(request: Request) -> dict[str, Any]:
     }
 
 
-@router.get("/health", tags=["Operations"], summary="Liveness probe")
-async def health(request: Request) -> dict[str, Any]:
-    state = request.app.state
+def health_payload(state: Any) -> dict[str, Any]:
     return {
         "status": "ok",
         "service": state.settings.app_name,
@@ -40,24 +38,10 @@ async def health(request: Request) -> dict[str, Any]:
     }
 
 
-@router.get("/readyz", tags=["Operations"], summary="Readiness probe for upstreams")
-async def readyz(request: Request) -> JSONResponse:
-    state = request.app.state
-    if bool(getattr(state, "gateway_paused", False)):
-        # Do not probe upstreams while the operator paused client traffic.
-        # No providers map: there is nothing to report until resumed.
-        return JSONResponse(
-            status_code=503,
-            content={
-                "status": "paused",
-                "paused": True,
-                "rate_limit_profile": state.client_policy.profile.value,
-            },
-            headers={"Cache-Control": "no-store"},
-        )
+async def _probe_readyz(state: Any, *, force: bool) -> tuple[int, dict[str, Any]]:
     runtimes = [runtime for runtime in state.runtimes.values() if runtime.config.enabled]
     results = await asyncio.gather(
-        *(runtime.check_health() for runtime in runtimes),
+        *(runtime.check_health(force=force) for runtime in runtimes),
         return_exceptions=True,
     )
     providers: dict[str, Any] = {}
@@ -71,11 +55,32 @@ async def readyz(request: Request) -> JSONResponse:
         providers[runtime.id] = {"ok": result.ok}
         ready = ready or result.ok
     status_code = 200 if ready else 503
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "status": "ready" if ready else "not_ready",
+    return status_code, {
+        "status": "ready" if ready else "not_ready",
+        "rate_limit_profile": state.client_policy.profile.value,
+        "providers": providers,
+    }
+
+
+async def readyz_payload(state: Any, *, force: bool = False) -> tuple[int, dict[str, Any]]:
+    if bool(getattr(state, "gateway_paused", False)):
+        # Do not probe upstreams while the operator paused client traffic.
+        # No providers map: there is nothing to report until resumed.
+        return 503, {
+            "status": "paused",
+            "paused": True,
             "rate_limit_profile": state.client_policy.profile.value,
-            "providers": providers,
-        },
-    )
+        }
+    return await _probe_readyz(state, force=force)
+
+
+@router.get("/health", tags=["Operations"], summary="Liveness probe")
+async def health(request: Request) -> dict[str, Any]:
+    return health_payload(request.app.state)
+
+
+@router.get("/readyz", tags=["Operations"], summary="Readiness probe for upstreams")
+async def readyz(request: Request) -> JSONResponse:
+    status_code, content = await readyz_payload(request.app.state)
+    headers = {"Cache-Control": "no-store"} if content.get("status") == "paused" else None
+    return JSONResponse(status_code=status_code, content=content, headers=headers)

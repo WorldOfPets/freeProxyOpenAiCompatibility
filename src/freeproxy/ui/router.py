@@ -384,6 +384,15 @@ async def api_overview(
     return await payloads.overview_payload(request.app.state)
 
 
+@router.get("/api/readiness")
+async def api_readiness(
+    request: Request,
+    _session: Annotated[UISession, Depends(require_authenticated)],
+    force: bool = False,
+) -> dict[str, Any]:
+    return await payloads.readiness_payload(request.app.state, force=force)
+
+
 class GatewayPauseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

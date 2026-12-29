@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 from freeproxy import doctor
+from freeproxy.api.health import readyz_payload
 from freeproxy.auth.paths import AuthPaths
 from freeproxy.config import ProxyConfig
 from freeproxy.logging import TextFormatter
@@ -173,6 +174,373 @@ async def test_ui_overview_provider_readiness_checked_and_unchecked() -> None:
         assert after["checked"] == 1
         assert after["unchecked"] == 1
         assert after["healthy"] == 1
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_reports_ready_and_hides_secrets() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"healthy": True, "mode": "detail-sentinel"})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is True
+    assert body["health"]["status"] == "ok"
+    assert body["health"]["paused"] is False
+    assert body["readyz"]["status"] == "ready"
+    assert body["readyz"]["status_code"] == 200
+    assert body["readyz"]["rate_limit_profile"]
+    assert body["readyz"]["providers"] == {
+        "glm": {"ok": True},
+        "qwen": {"ok": True},
+        "deepseek": {"ok": True},
+    }
+    for sentinel in (
+        "glm-upstream-key",
+        "deepseek-upstream-key",
+        "test-key-0123456789abcdef",
+        "detail-sentinel",
+    ):
+        assert sentinel not in response.text
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_reports_not_ready_and_hides_probe_error() -> None:
+    secret = "probe-error-sentinel-0123456789"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"ok": False})
+
+    async def failing_check(*, force: bool = False) -> HealthResult:
+        raise RuntimeError(secret)
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        app.state.runtimes["glm"].check_health = failing_check  # type: ignore[method-assign]
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is False
+    assert body["readyz"]["status"] == "not_ready"
+    assert body["readyz"]["status_code"] == 503
+    assert body["readyz"]["providers"] == {
+        "glm": {"ok": False},
+        "qwen": {"ok": False},
+        "deepseek": {"ok": False},
+    }
+    assert secret not in response.text
+    assert "RuntimeError" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_reports_paused_without_probing_upstreams() -> None:
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"healthy": True})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        app.state.gateway_paused = True
+        response = await client.get("/ui/api/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is False
+    assert body["health"]["status"] == "ok"
+    assert body["health"]["paused"] is True
+    assert body["readyz"]["status"] == "paused"
+    assert body["readyz"]["paused"] is True
+    assert body["readyz"]["status_code"] == 503
+    assert body["readyz"]["rate_limit_profile"]
+    assert "providers" not in body["readyz"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_force_flag_reaches_runtime_probe() -> None:
+    seen: list[bool] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("runtime probe is mocked")
+
+    async def probe(*, force: bool = False) -> HealthResult:
+        seen.append(force)
+        return HealthResult(ok=True, status_code=200, latency_ms=1.0)
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        for runtime in app.state.runtimes.values():
+            runtime.check_health = probe  # type: ignore[method-assign]
+        await _loopback_csrf(client)
+        seen.clear()
+        cached = await client.get("/ui/api/readiness")
+        assert cached.status_code == 200
+        assert seen == [False, False, False]
+        seen.clear()
+        forced = await client.get("/ui/api/readiness?force=1")
+        assert forced.status_code == 200
+        assert seen == [True, True, True]
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_force_single_flight_cooldown_and_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(payloads, "_UI_READINESS_FORCE_COOLDOWN_SECONDS", 3600.0)
+    cooldown = payloads._UI_READINESS_FORCE_COOLDOWN_SECONDS
+    calls: list[str] = []
+    delay = {"seconds": 0.0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if delay["seconds"]:
+            await asyncio.sleep(delay["seconds"])
+        return httpx.Response(200, json={"healthy": True})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        cold = await client.get("/ui/api/readiness")
+        assert cold.status_code == 200
+        assert cold.json()["ready"] is True
+        assert sorted(calls) == ["deepseek.test", "glm.test", "qwen.test"]
+
+        calls.clear()
+        cached = await client.get("/ui/api/readiness")
+        assert cached.status_code == 200
+        assert calls == []
+        not_forced = await client.get("/ui/api/readiness?force=0")
+        assert not_forced.status_code == 200
+        assert calls == []
+
+        delay["seconds"] = 0.05
+        calls.clear()
+        forced = await asyncio.gather(*(client.get("/ui/api/readiness?force=1") for _ in range(4)))
+        assert [response.status_code for response in forced] == [200, 200, 200, 200]
+        assert all(response.json()["ready"] is True for response in forced)
+        assert sorted(calls) == ["deepseek.test", "glm.test", "qwen.test"]
+
+        calls.clear()
+        app.state.ui_readiness_force["at"] = time.monotonic() + cooldown
+        rapid = await client.get("/ui/api/readiness?force=1")
+        assert rapid.status_code == 200
+        assert calls == []
+
+        app.state.ui_readiness_force["at"] = time.monotonic() - cooldown - 1.0
+        delay["seconds"] = 0.0
+        calls.clear()
+        after_cooldown = await client.get("/ui/api/readiness?force=1")
+        assert after_cooldown.status_code == 200
+        assert sorted(calls) == ["deepseek.test", "glm.test", "qwen.test"]
+
+        calls.clear()
+        not_forced_again = await client.get("/ui/api/readiness?force=0")
+        assert not_forced_again.status_code == 200
+        assert calls == []
+
+        app.state.gateway_paused = True
+        calls.clear()
+        paused = await client.get("/ui/api/readiness?force=1")
+        assert paused.status_code == 200
+        assert paused.json()["readyz"]["status"] == "paused"
+        assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_force_caches_round_when_probe_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(payloads, "_UI_READINESS_FORCE_COOLDOWN_SECONDS", 3600.0)
+    cooldown = payloads._UI_READINESS_FORCE_COOLDOWN_SECONDS
+    upstream_calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        upstream_calls.append(request.url.host)
+        return httpx.Response(200, json={"healthy": True})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        runtime = app.state.runtimes["glm"]
+        original = runtime.check_health
+        probe_calls: list[bool] = []
+
+        async def probe(*, force: bool = False) -> HealthResult:
+            probe_calls.append(force)
+            if force:
+                raise RuntimeError("forced probe sentinel")
+            return await original(force=force)
+
+        runtime.check_health = probe  # type: ignore[method-assign]
+        first = await client.get("/ui/api/readiness?force=1")
+        assert first.status_code == 200
+        readyz = first.json()["readyz"]
+        assert readyz["providers"]["glm"] == {"ok": False}
+        assert readyz["status"] == "ready"
+        assert probe_calls == [True]
+        assert sorted(upstream_calls) == ["deepseek.test", "qwen.test"]
+
+        upstream_calls.clear()
+        probe_calls.clear()
+        app.state.ui_readiness_force["at"] = time.monotonic() + cooldown
+        rapid = await client.get("/ui/api/readiness?force=1")
+        assert rapid.status_code == 200
+        assert rapid.json()["readyz"] == readyz
+        assert probe_calls == []
+        assert upstream_calls == []
+
+        concurrent = await asyncio.gather(
+            *(client.get("/ui/api/readiness?force=1") for _ in range(3))
+        )
+        assert all(response.status_code == 200 for response in concurrent)
+        assert all(response.json()["readyz"] == readyz for response in concurrent)
+        assert probe_calls == []
+        assert upstream_calls == []
+
+        app.state.ui_readiness_force["at"] = time.monotonic() - cooldown - 1.0
+        later = await client.get("/ui/api/readiness?force=1")
+        assert later.status_code == 200
+        assert probe_calls == [True]
+        assert sorted(upstream_calls) == ["deepseek.test", "qwen.test"]
+
+        app.state.gateway_paused = True
+        upstream_calls.clear()
+        probe_calls.clear()
+        paused = await client.get("/ui/api/readiness?force=1")
+        assert paused.status_code == 200
+        assert paused.json()["readyz"]["status"] == "paused"
+        assert probe_calls == []
+        assert upstream_calls == []
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_force_rechecks_pause_while_waiting_lock() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"healthy": True})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        await _loopback_csrf(client)
+        runtime = app.state.runtimes["glm"]
+        original = runtime.check_health
+
+        async def blocking_probe(*, force: bool = False) -> HealthResult:
+            if force:
+                started.set()
+                await release.wait()
+            return await original(force=force)
+
+        runtime.check_health = blocking_probe  # type: ignore[method-assign]
+        first_task = asyncio.create_task(client.get("/ui/api/readiness?force=1"))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        second_task = asyncio.create_task(client.get("/ui/api/readiness?force=1"))
+        await asyncio.sleep(0.05)
+        app.state.gateway_paused = True
+        release.set()
+        first_response, second_response = await asyncio.gather(first_task, second_task)
+
+    assert first_response.status_code == 200
+    assert first_response.json()["readyz"]["status"] == "ready"
+    assert second_response.status_code == 200
+    assert second_response.json()["ready"] is False
+    assert second_response.json()["readyz"]["status"] == "paused"
+
+
+@pytest.mark.asyncio
+async def test_readyz_payload_force_is_pure_probe_without_ui_cache() -> None:
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"healthy": True})
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (app, client):
+        pristine = {"lock": None, "at": 0.0, "result": None}
+        assert app.state.ui_readiness_force == pristine
+        first = await readyz_payload(app.state, force=True)
+        second = await readyz_payload(app.state, force=True)
+        assert first[0] == 200
+        assert second[0] == 200
+        assert len(calls) == 6
+        assert app.state.ui_readiness_force == pristine
+
+        await _loopback_csrf(client)
+        calls.clear()
+        ui = await client.get("/ui/api/readiness?force=1")
+        assert ui.status_code == 200
+        assert len(calls) == 3
+        holder = app.state.ui_readiness_force
+        assert isinstance(holder["lock"], asyncio.Lock)
+        assert holder["at"] > 0.0
+        assert holder["result"] is not None
+        lock_ref = holder["lock"]
+        at_ref = holder["at"]
+        result_ref = holder["result"]
+
+        calls.clear()
+        for runtime in app.state.runtimes.values():
+            runtime._health_checked_at = 0.0  # noqa: SLF001 - expire provider health cache
+        readyz = await client.get("/readyz")
+        assert readyz.status_code == 200
+        assert len(calls) == 3
+        assert app.state.ui_readiness_force["lock"] is lock_ref
+        assert app.state.ui_readiness_force["at"] == at_ref
+        assert app.state.ui_readiness_force["result"] is result_ref
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_rejects_invalid_force_with_422() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(admin_api_key=""), make_config(), handler) as (_app, client):
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/readiness?force=notabool")
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_with_zero_enabled_providers_is_not_ready() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    base = make_config()
+    disabled = tuple(provider.model_copy(update={"enabled": False}) for provider in base.providers)
+    config = ProxyConfig(providers=disabled, aliases=base.aliases)
+    async with gateway(make_settings(admin_api_key=""), config, handler) as (_app, client):
+        await _loopback_csrf(client)
+        response = await client.get("/ui/api/readiness")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is False
+    assert body["readyz"]["status"] == "not_ready"
+    assert body["readyz"]["providers"] == {}
+    assert body["readyz"]["status_code"] == 503
+
+
+@pytest.mark.asyncio
+async def test_ui_readiness_requires_auth() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no upstream call expected")
+
+    async with gateway(make_settings(), make_config(), handler) as (_app, client):
+        response = await client.get("/ui/api/readiness")
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "session_required"
+
+        page = await client.get("/ui")
+        assert page.status_code == 200
+        admin = await client.get("/ui/api/readiness")
+        assert admin.status_code == 401
+        assert admin.json()["error"]["code"] == "not_authenticated"
 
 
 @pytest.mark.asyncio

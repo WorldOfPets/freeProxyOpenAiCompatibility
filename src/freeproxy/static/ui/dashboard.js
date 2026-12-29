@@ -106,6 +106,42 @@ function browserStatus(overview) {
   return browser.available ? "Найден" : "Не найден";
 }
 
+function readinessSummary(payload) {
+  const health = payload && payload.health ? payload.health : {};
+  const readyz = payload && payload.readyz ? payload.readyz : {};
+  const healthText = health.status === "ok" ? "ок" : "нет данных";
+  const status = typeof readyz.status === "string" ? readyz.status : "";
+  let readyzText;
+  let state;
+  if (status === "ready") {
+    readyzText = "готов";
+    state = "ready";
+  } else if (status === "paused") {
+    readyzText = "не готов — шлюз на паузе";
+    state = "paused";
+  } else if (status === "not_ready") {
+    const providers =
+      readyz.providers && typeof readyz.providers === "object" && !Array.isArray(readyz.providers)
+        ? readyz.providers
+        : null;
+    if (providers === null) {
+      readyzText = "не готов — нет данных";
+    } else if (Object.keys(providers).length === 0) {
+      readyzText = "не готов — нет включённых сервисов";
+    } else {
+      readyzText = "не готов — сервисы недоступны";
+    }
+    state = "not_ready";
+  } else {
+    readyzText = "нет данных";
+    state = "error";
+  }
+  return {
+    state,
+    text: `/health: ${healthText} · /readyz: ${readyzText}`,
+  };
+}
+
 function opencodeStatus(status) {
   if (!status) {
     return "Не проверялось";
@@ -133,11 +169,17 @@ export function initDashboard() {
   let currentOverview = null;
   let renderedPaused = null;
   let ready = false;
+  let lastGatewayStatus = null;
+  let lastGatewayPaused = null;
+  let requestReadiness = null;
 
   const renderLoading = () => {
     ready = false;
     currentOverview = null;
     renderedPaused = null;
+    lastGatewayStatus = null;
+    lastGatewayPaused = null;
+    requestReadiness = null;
     clear(root);
     root.setAttribute("aria-busy", "true");
     root.append(buildLoading());
@@ -164,6 +206,9 @@ export function initDashboard() {
     ready = false;
     currentOverview = null;
     renderedPaused = null;
+    lastGatewayStatus = null;
+    lastGatewayPaused = null;
+    requestReadiness = null;
     root.setAttribute("aria-busy", "false");
     clear(root);
     if (primary) {
@@ -244,6 +289,18 @@ export function initDashboard() {
     if (!ready || !currentOverview) {
       return;
     }
+    const status = snapshot && typeof snapshot.status === "string" ? snapshot.status : "";
+    const paused = Boolean(snapshot && snapshot.paused);
+    if (
+      status !== "checking" &&
+      (status !== lastGatewayStatus || paused !== lastGatewayPaused)
+    ) {
+      lastGatewayStatus = status;
+      lastGatewayPaused = paused;
+      if (requestReadiness) {
+        requestReadiness(false);
+      }
+    }
     const pill = root.querySelector("[data-home-status-pill]");
     const label = pill ? pill.querySelector(".status-pill__label") : null;
     if (!pill || !label) {
@@ -253,8 +310,13 @@ export function initDashboard() {
       pill.dataset.state = snapshot.pillState || "checking";
       label.textContent = snapshot.pillLabel;
       const note = root.querySelector("[data-home-status-note]");
-      if (note && snapshot.detail && note.textContent !== snapshot.detail) {
-        note.textContent = snapshot.detail;
+      if (note && snapshot.detail) {
+        if (note.textContent !== snapshot.detail) {
+          note.textContent = snapshot.detail;
+        }
+        if (note.title !== snapshot.detail) {
+          note.title = snapshot.detail;
+        }
       }
       if (snapshot.status !== "ok" && snapshot.status !== "paused") {
         return;
@@ -265,7 +327,6 @@ export function initDashboard() {
       label.textContent = "Нет связи";
       return;
     }
-    const paused = Boolean(snapshot && snapshot.paused);
     pill.dataset.state = paused ? "warn" : "ok";
     label.textContent = paused ? "На паузе" : "Работает";
     if (isDesktopRuntime() && snapshot && snapshot.pillLabel) {
@@ -290,6 +351,71 @@ export function initDashboard() {
     const homePill = statusPill(paused ? "warn" : "ok", paused ? "На паузе" : "Работает");
     homePill.setAttribute("data-home-status-pill", "");
 
+    const readinessState = el("span", {
+      className: "home-readiness__state",
+      text: "Проверяем готовность…",
+      attrs: { "data-readiness-state": "loading", "aria-live": "polite" },
+    });
+    const readinessButton = makeButton({
+      label: "Проверить",
+      className: "button button--secondary button--sm",
+      spinner: true,
+      attrs: { "data-readiness-check": true },
+    });
+    const readinessLine = el("div", {
+      className: "home-readiness",
+      attrs: { "data-readiness-line": true, "data-state": "loading" },
+    }, [readinessState, readinessButton]);
+    let readinessBusy = false;
+    let readinessPending = false;
+    let readinessSeq = 0;
+    const setReadiness = (state, text) => {
+      readinessLine.dataset.state = state;
+      readinessState.dataset.readinessState = state;
+      readinessState.textContent = text;
+      readinessState.title = text;
+    };
+    const loadReadiness = async (force = false) => {
+      if (readinessBusy) {
+        if (!force) {
+          readinessPending = true;
+        }
+        return;
+      }
+      readinessBusy = true;
+      readinessPending = false;
+      const seq = ++readinessSeq;
+      setBusy(readinessButton, true);
+      setReadiness("loading", "Проверяем готовность…");
+      try {
+        const path = force ? "/ui/api/readiness?force=1" : "/ui/api/readiness";
+        const data = await apiGet(path);
+        if (!readinessLine.isConnected || seq !== readinessSeq) {
+          return;
+        }
+        const summary = readinessSummary(data);
+        setReadiness(summary.state, summary.text);
+      } catch (error) {
+        if (!readinessLine.isConnected || seq !== readinessSeq) {
+          return;
+        }
+        setReadiness("error", "/health: нет данных · /readyz: ошибка проверки");
+      } finally {
+        if (seq === readinessSeq) {
+          readinessBusy = false;
+          if (readinessButton.isConnected) {
+            setBusy(readinessButton, false);
+          }
+          if (readinessPending && readinessLine.isConnected) {
+            readinessPending = false;
+            loadReadiness(false);
+          }
+        }
+      }
+    };
+    requestReadiness = loadReadiness;
+    readinessButton.addEventListener("click", () => loadReadiness(true));
+
     const statusBlock = el("section", {
       className: "panel home-status",
       attrs: { "aria-label": "Состояние шлюза" },
@@ -299,7 +425,10 @@ export function initDashboard() {
         el("p", {
           className: "home-status__note",
           text: "Работает в фоне, окно можно закрыть.",
-          attrs: { "data-home-status-note": true },
+          attrs: {
+            "data-home-status-note": true,
+            title: "Работает в фоне, окно можно закрыть.",
+          },
         }),
       ]),
       el("div", { className: "home-api" }, [
@@ -307,6 +436,7 @@ export function initDashboard() {
         el("code", { text: apiUrl }),
         apiCopy.wrapper,
       ]),
+      readinessLine,
     ]);
 
     const flow = el("section", { className: "section", attrs: { "aria-labelledby": "home-flow-title" } }, [
@@ -365,12 +495,15 @@ export function initDashboard() {
       ]),
     );
     ready = true;
+    lastGatewayStatus = paused ? "paused" : "ok";
+    lastGatewayPaused = paused;
     updateGateway({
       online: true,
       paused,
       status: paused ? "paused" : "ok",
       overview,
     });
+    loadReadiness();
   };
 
   subscribeGateway(applyGateway);

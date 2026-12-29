@@ -23,6 +23,13 @@ before, during and after:
 - legacy chat storage keys are cleared on reload without a session marker;
 - 401 session expiry redirects to /ui/login, clears chat storage and keeps the
   gateway pill online;
+- dashboard readiness line: loading, ready, not-ready, paused, error and
+  recheck states keep their reserved height and button position;
+- desktop /ui sidebar gateway block (including restart and sidebar menu
+  geometry) across running/stopping/stopped/starting/error/restarting/running
+  and desktop /ui OpenCode launch fallback states (opened=false and
+  opencode_launch_failed with no fallback command) without moving the launch
+  button or status pill;
 - desktop /ui settings browser panel: a found browser hides the tool-deps
   warning and skips `browser_deps_check`; missing browsers show packages, a
   manual command or a check error, clear stale manual fallback on errors and
@@ -167,6 +174,46 @@ MODEL_RECTS = {
     "list": ".sheet-list",
 }
 
+READINESS_RECTS = {
+    "line": "[data-readiness-line]",
+    "state": "[data-readiness-state]",
+    "button": "[data-readiness-check]",
+}
+
+DESKTOP_GATEWAY_RECTS = {
+    "sidebar": "[data-sidebar]",
+    "brand": ".brand",
+    "nav": ".nav",
+    "nav_link": ".nav__link",
+    "nav_settings": ".nav__bottom .nav__link",
+    "dot": "[data-gateway-dot]",
+    "block": "[data-gateway-block]",
+    "pill": "[data-gateway-pill]",
+    "detail": "[data-gateway-detail]",
+    "actions": ".gateway-block__actions",
+    "start": '[data-gateway-action="start"]',
+    "stop": '[data-gateway-action="stop"]',
+    "restart": '[data-gateway-action="restart"]',
+}
+
+DESKTOP_HOME_RECTS = {
+    "head": ".home-status__head",
+    "note": "[data-home-status-note]",
+    "api": ".home-api",
+    "readiness": "[data-readiness-line]",
+    "check": "[data-readiness-check]",
+    "flow": ".home-flow",
+}
+
+DESKTOP_OPENCODE_RECTS = {
+    "pill": "[data-opencode-desktop-pill]",
+    "launch": "[data-opencode-primary] .button",
+    "fallback": "[data-desktop-opencode-fallback]",
+    "facts": ".opencode-facts",
+    "status_region": "[data-opencode-status-region]",
+    "page_head": ".page-head",
+}
+
 
 class Report:
     def __init__(self) -> None:
@@ -175,6 +222,14 @@ class Report:
     def fail(self, message: str) -> None:
         self.failures.append(message)
         print(f"  FAIL {message}")
+
+    def ok(self, condition: bool, label: str, detail: Any = None) -> bool:
+        if condition:
+            print(f"  ok   {label}")
+            return True
+        suffix = f" -> {detail}" if detail is not None else ""
+        self.fail(f"{label}{suffix}")
+        return False
 
     def stable(
         self,
@@ -188,12 +243,14 @@ class Report:
         if len(states) < 2:
             self.fail(f"{label}: not enough states to compare")
             return
+        passed = True
         max_delta = {axis: 0.0 for axis in axes}
         problems: list[str] = []
         for key in keys:
             missing = [name for name, state in states.items() if not state.get(key)]
             if missing:
                 self.fail(f"{label}: {key} missing in {', '.join(missing)}")
+                passed = False
                 continue
             for axis in axes:
                 values = [state[key][axis] for state in states.values()]
@@ -206,13 +263,40 @@ class Report:
                     problems.append(f"{key}.{axis}: {rendered}")
         if problems:
             self.fail(f"{label}: " + "; ".join(problems))
-        else:
+            passed = False
+        if passed:
             parts = " ".join(f"d{axis[:1]}={max_delta[axis]:.2f}" for axis in axes)
             print(f"  ok   {label}: {parts}")
 
 
 def measure(page: Any, rects: dict[str, str]) -> dict[str, Any]:
     return page.evaluate(RECT_JS, rects)
+
+
+def click_and_measure(
+    page: Any,
+    selector: str,
+    rects: dict[str, str],
+    *,
+    text_selector: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    text_expr = f"document.querySelector({json.dumps(text_selector)})" if text_selector else "null"
+    result = page.evaluate(
+        f"""() => {{
+          const node = document.querySelector({json.dumps(selector)});
+          if (!node) return null;
+          node.click();
+          const measure = {RECT_JS};
+          const textNode = {text_expr};
+          return {{
+            layout: measure({json.dumps(rects)}),
+            text: textNode ? (textNode.textContent || "").trim() : "",
+          }};
+        }}"""
+    )
+    if not isinstance(result, dict):
+        return {}, ""
+    return result.get("layout") or {}, str(result.get("text") or "")
 
 
 def wait_pending(page: Any, bucket: list[Any], *, label: str) -> Any:
@@ -931,6 +1015,317 @@ def check_logs_stalled_poll_abort(page: Any, base: str, report: Report) -> None:
         page.unroute("**/ui/api/logs*")
 
 
+def check_dashboard_readiness(page: Any, base: str, report: Report) -> None:
+    ready_payload = {
+        "health": {"status": "ok", "paused": False},
+        "readyz": {
+            "status": "ready",
+            "rate_limit_profile": "balanced",
+            "providers": {"glm": {"ok": True}},
+            "status_code": 200,
+        },
+        "ready": True,
+    }
+    not_ready_payload = {
+        "health": {"status": "ok", "paused": False},
+        "readyz": {
+            "status": "not_ready",
+            "rate_limit_profile": "balanced",
+            "providers": {"glm": {"ok": False}},
+            "status_code": 503,
+        },
+        "ready": False,
+    }
+    missing_providers_payload = {
+        "health": {"status": "ok", "paused": False},
+        "readyz": {
+            "status": "not_ready",
+            "rate_limit_profile": "balanced",
+            "status_code": 503,
+        },
+        "ready": False,
+    }
+    empty_providers_payload = {
+        "health": {"status": "ok", "paused": False},
+        "readyz": {
+            "status": "not_ready",
+            "rate_limit_profile": "balanced",
+            "providers": {},
+            "status_code": 503,
+        },
+        "ready": False,
+    }
+    paused_payload = {
+        "health": {"status": "ok", "paused": True},
+        "readyz": {
+            "status": "paused",
+            "paused": True,
+            "rate_limit_profile": "balanced",
+            "status_code": 503,
+        },
+        "ready": False,
+    }
+    bucket: list[Any] = []
+    page.route("**/ui/api/readiness*", lambda route: bucket.append(route))
+    try:
+        page.goto(f"{base}/ui", wait_until="load")
+        page.wait_for_selector("[data-readiness-line]")
+        wait_fonts(page)
+        route = wait_pending(page, bucket, label="dashboard readiness")
+        states = {"loading": measure(page, READINESS_RECTS)}
+        report.ok(
+            "force=1" not in route.request.url,
+            "dashboard readiness initial load is cached",
+            route.request.url,
+        )
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'loading'"
+            " && document.querySelector('[data-readiness-state]')?.textContent === 'Проверяем готовность…'",
+            label="dashboard readiness loading state",
+            report=report,
+        )
+        fulfill_json(route, ready_payload)
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'ready'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('/readyz: готов')",
+            label="dashboard readiness ready state",
+            report=report,
+        )
+        states["ready"] = measure(page, READINESS_RECTS)
+        bucket.clear()
+        page.click("[data-readiness-check]")
+        route = wait_pending(page, bucket, label="dashboard readiness recheck")
+        report.ok(
+            "force=1" in route.request.url,
+            "dashboard readiness recheck forces a fresh probe",
+            route.request.url,
+        )
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'loading'",
+            label="dashboard readiness recheck loading",
+            report=report,
+        )
+        states["recheck_loading"] = measure(page, READINESS_RECTS)
+        fulfill_json(route, not_ready_payload)
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'not_ready'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('не готов — сервисы недоступны')",
+            label="dashboard readiness not-ready state",
+            report=report,
+        )
+        states["not_ready"] = measure(page, READINESS_RECTS)
+        bucket.clear()
+        page.click("[data-readiness-check]")
+        route = wait_pending(page, bucket, label="dashboard readiness missing providers")
+        fulfill_json(route, missing_providers_payload)
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'not_ready'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('не готов — нет данных')",
+            label="dashboard readiness not-ready without providers field",
+            report=report,
+        )
+        states["not_ready_missing"] = measure(page, READINESS_RECTS)
+        bucket.clear()
+        page.click("[data-readiness-check]")
+        route = wait_pending(page, bucket, label="dashboard readiness empty providers")
+        fulfill_json(route, empty_providers_payload)
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'not_ready'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('не готов — нет включённых сервисов')",
+            label="dashboard readiness not-ready with empty providers",
+            report=report,
+        )
+        states["not_ready_empty"] = measure(page, READINESS_RECTS)
+        bucket.clear()
+        page.click("[data-readiness-check]")
+        route = wait_pending(page, bucket, label="dashboard readiness paused")
+        fulfill_json(route, paused_payload)
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'paused'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('не готов — шлюз на паузе')",
+            label="dashboard readiness paused state",
+            report=report,
+        )
+        states["paused"] = measure(page, READINESS_RECTS)
+        bucket.clear()
+        page.click("[data-readiness-check]")
+        route = wait_pending(page, bucket, label="dashboard readiness error")
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'loading'",
+            label="dashboard readiness error loading",
+            report=report,
+        )
+        expect_console_error("status of 500")
+        route.fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({"error": {"message": "readiness failed"}}),
+        )
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'error'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('ошибка проверки')",
+            label="dashboard readiness error state",
+            report=report,
+        )
+        states["error"] = measure(page, READINESS_RECTS)
+        page.unroute("**/ui/api/readiness*")
+        report.stable(
+            "dashboard readiness line horizontal",
+            states,
+            ("line", "state", "button"),
+            axes=("x", "width"),
+        )
+        report.stable(
+            "dashboard readiness line height",
+            states,
+            ("line", "button"),
+            axes=("height",),
+        )
+    finally:
+        page.unroute("**/ui/api/readiness*")
+
+
+def check_dashboard_readiness_pause_sync(page: Any, base: str, report: Report) -> None:
+    ready_payload = {
+        "health": {"status": "ok", "paused": False},
+        "readyz": {
+            "status": "ready",
+            "rate_limit_profile": "balanced",
+            "providers": {"glm": {"ok": True}},
+            "status_code": 200,
+        },
+        "ready": True,
+    }
+    paused_payload = {
+        "health": {"status": "ok", "paused": True},
+        "readyz": {
+            "status": "paused",
+            "paused": True,
+            "rate_limit_profile": "balanced",
+            "status_code": 503,
+        },
+        "ready": False,
+    }
+    state = {"paused": False}
+    requests: list[str] = []
+
+    def overview_route(route: Any) -> None:
+        fulfill_json(
+            route,
+            {
+                "service": "FreeProxyAPI",
+                "version": "0.1.0",
+                "environment": "local",
+                "uptime_seconds": 12.0,
+                "default_alias": "auto",
+                "gateway_paused": state["paused"],
+                "browser": {"available": True, "channel": "chrome"},
+                "providers": {
+                    "total": 3,
+                    "enabled": 3,
+                    "healthy": 0,
+                    "checked": 0,
+                    "unchecked": 3,
+                    "auth_required": 2,
+                    "breaker_open": 0,
+                },
+                "auth": {"configured": 2, "giga": "MISSING"},
+                "chat_sessions": {},
+                "metrics": {},
+            },
+        )
+
+    def readiness_route(route: Any) -> None:
+        requests.append(route.request.url)
+        fulfill_json(route, paused_payload if state["paused"] else ready_payload)
+
+    def pause_route(route: Any) -> None:
+        try:
+            payload = json.loads(route.request.post_data or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        state["paused"] = bool(payload.get("paused"))
+        fulfill_json(route, {"paused": state["paused"]})
+
+    page.route("**/ui/api/overview", overview_route)
+    page.route("**/ui/api/readiness*", readiness_route)
+    page.route("**/ui/api/gateway-pause", pause_route)
+    try:
+        page.goto(f"{base}/ui", wait_until="load")
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'ready'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('/readyz: готов')",
+            label="readiness pause sync: initial ready state",
+            report=report,
+        )
+        if not page.locator("[data-gateway-pause-toggle]").is_visible():
+            nav_toggle = page.locator("[data-nav-toggle]")
+            if nav_toggle.is_visible():
+                nav_toggle.click()
+        page.wait_for_selector("[data-gateway-pause-toggle]:not([disabled])")
+
+        requests.clear()
+        page.click("[data-gateway-pause-toggle]")
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'paused'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('не готов — шлюз на паузе')",
+            label="readiness pause sync: pause refreshes line to paused",
+            report=report,
+        )
+        report.ok(
+            bool(requests) and all("force=1" not in url for url in requests),
+            "readiness pause sync: pause uses cached readiness",
+            requests,
+        )
+
+        page.wait_for_selector("[data-gateway-pause-toggle]:not([disabled])")
+        requests.clear()
+        page.click("[data-gateway-pause-toggle]")
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'ready'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('/readyz: готов')",
+            label="readiness pause sync: resume refreshes line to ready",
+            report=report,
+        )
+        report.ok(
+            bool(requests) and all("force=1" not in url for url in requests),
+            "readiness pause sync: resume uses cached readiness",
+            requests,
+        )
+
+        state["paused"] = True
+        requests.clear()
+        page.goto(f"{base}/ui", wait_until="load")
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-readiness-line]')?.dataset.state === 'paused'"
+            " && (document.querySelector('[data-readiness-state]')?.textContent || '').includes('не готов — шлюз на паузе')",
+            label="readiness pause sync: starting from paused renders paused line",
+            report=report,
+        )
+        report.ok(
+            bool(requests) and all("force=1" not in url for url in requests),
+            "readiness pause sync: paused initial load uses cached readiness",
+            requests,
+        )
+    finally:
+        page.unroute("**/ui/api/overview")
+        page.unroute("**/ui/api/readiness*")
+        page.unroute("**/ui/api/gateway-pause")
+
+
 def check_dashboard_checked_states(page: Any, base: str, report: Report) -> None:
     state = {
         "checked": 0,
@@ -1457,6 +1852,8 @@ def run_viewport(
         check_shell_theme(page, base, report)
         check_gateway_pause(page, base, report)
         check_dashboard_checked_states(page, base, report)
+        check_dashboard_readiness(page, base, report)
+        check_dashboard_readiness_pause_sync(page, base, report)
         check_settings_pause_sync(page, base, report)
         check_rate_limit(page, base, report)
         runtime = app.state.runtimes.get("deepseek")
@@ -1492,12 +1889,17 @@ def _desktop_browser_envelope(command: str, data: dict[str, Any]) -> dict[str, A
     return {"schema_version": 1, "ok": True, "command": command, "data": data, "warnings": []}
 
 
-def _desktop_browser_error(command: str, code: str, message: str) -> dict[str, Any]:
+def _desktop_browser_error(
+    command: str,
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "ok": False,
         "command": command,
-        "error": {"code": code, "message": message, "hint": None, "details": {}},
+        "error": {"code": code, "message": message, "hint": None, "details": details or {}},
     }
 
 
@@ -2177,6 +2579,435 @@ def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> N
             page.close()
 
 
+def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> None:
+    """Desktop /ui sidebar gateway block keeps its geometry across lifecycle states."""
+    print("[desktop-/ui/gateway]")
+    state: dict[str, Any] = {
+        "gateway": {"url": "http://127.0.0.1:8080", "up": True, "paused": False},
+        "start_calls": 0,
+        "status_error": None,
+    }
+
+    def invoke(command: str, args: dict[str, Any]) -> dict[str, Any]:
+        if command == "gateway_status":
+            if state["status_error"]:
+                details = {"port": 8080} if state["status_error"] == "port_in_use" else {}
+                return _desktop_browser_error(
+                    command, state["status_error"], "raw status failure", details
+                )
+            return _desktop_browser_envelope(command, {"gateway": dict(state["gateway"])})
+        if command == "gateway_stop":
+            state["gateway"] = {**state["gateway"], "up": False}
+            return _desktop_browser_envelope(command, {"stopped": True})
+        if command == "gateway_start":
+            state["start_calls"] += 1
+            if state["start_calls"] == 1:
+                return _desktop_browser_error(command, "start_failed", "raw start failure")
+            state["gateway"] = {**state["gateway"], "up": True}
+            return _desktop_browser_envelope(
+                command,
+                {"pid": 2, "origin": "http://127.0.0.1:8080", "action": "started"},
+            )
+        if command == "gateway_restart":
+            state["gateway"] = {**state["gateway"], "up": True}
+            return _desktop_browser_envelope(
+                command,
+                {"pid": 3, "origin": "http://127.0.0.1:8080", "action": "restarted"},
+            )
+        if command == "show_launcher":
+            return _desktop_browser_envelope(command, {})
+        return _desktop_browser_envelope(command, {})
+
+    page = browser.new_page(viewport={"width": 1180, "height": 780})
+    errors = watch_runtime_errors(page, page.context, base)
+    readiness_requests: list[str] = []
+
+    def on_request(request: Any) -> None:
+        if "/ui/api/readiness" in request.url:
+            readiness_requests.append(request.url)
+
+    page.on("request", on_request)
+    try:
+        _login(page, base)
+        readiness_requests.clear()
+        page.expose_function("fakeInvoke", invoke)
+        page.add_init_script(
+            "window.setInterval = () => 0; window.isTauri = true; "
+            "window.__TAURI__ = { core: { invoke: (c, a) => "
+            "window.fakeInvoke(c, a || {}) } };"
+        )
+        page.goto(f"{base}/ui", wait_until="load")
+        wait_fonts(page)
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-gateway-pill]')?.textContent?.includes('Работает')",
+            label="desktop gateway initial running state",
+            report=report,
+        )
+        states: dict[str, dict[str, Any]] = {}
+        home_states: dict[str, dict[str, Any]] = {}
+        note_metrics: dict[str, dict[str, Any] | None] = {}
+
+        def capture_home(name: str) -> None:
+            expect_condition(
+                page,
+                "() => { const line = document.querySelector('[data-readiness-line]');"
+                " return Boolean(line && line.dataset.state !== 'loading'); }",
+                label=f"desktop home readiness settled ({name})",
+                report=report,
+            )
+            home_states[name] = measure(page, DESKTOP_HOME_RECTS)
+            note_metrics[name] = page.evaluate(
+                """() => {
+                  const n = document.querySelector('[data-home-status-note]');
+                  if (!n) return null;
+                  const style = getComputedStyle(n);
+                  const box = n.getBoundingClientRect();
+                  const range = document.createRange();
+                  range.selectNodeContents(n);
+                  const rects = Array.from(range.getClientRects()).filter(
+                    (r) => r.width > 0 && r.height > 0
+                  );
+                  const lines = new Set(rects.map((r) => Math.round(r.top))).size;
+                  const outside = rects.some(
+                    (r) =>
+                      r.left < box.left - 1 ||
+                      r.right > box.right + 1 ||
+                      r.top < box.top - 1 ||
+                      r.bottom > box.bottom + 1
+                  );
+                  const visible =
+                    n.getClientRects().length > 0 &&
+                    style.display !== 'none' &&
+                    style.visibility !== 'hidden' &&
+                    box.width > 0 &&
+                    box.height > 0;
+                  return {
+                    scrollWidth: n.scrollWidth,
+                    clientWidth: n.clientWidth,
+                    scrollHeight: n.scrollHeight,
+                    clientHeight: n.clientHeight,
+                    lines,
+                    outside,
+                    visible,
+                    text: n.textContent || '',
+                    title: n.title || '',
+                  };
+                }"""
+            )
+
+        states["running"] = measure(page, DESKTOP_GATEWAY_RECTS)
+        capture_home("running")
+        report.ok(
+            len(readiness_requests) == 1,
+            "desktop initial load issues one readiness request",
+            readiness_requests,
+        )
+        stopping, stopping_label = click_and_measure(
+            page,
+            '[data-gateway-action="stop"]',
+            DESKTOP_GATEWAY_RECTS,
+            text_selector="[data-gateway-pill]",
+        )
+        report.ok(
+            "Останавливается" in stopping_label,
+            "desktop gateway stopping state captured",
+            stopping_label,
+        )
+        states["stopping"] = stopping
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-gateway-pill]')?.textContent?.includes('Остановлен')",
+            label="desktop gateway stopped state",
+            report=report,
+        )
+        states["stopped"] = measure(page, DESKTOP_GATEWAY_RECTS)
+        capture_home("stopped")
+        starting, starting_label = click_and_measure(
+            page,
+            '[data-gateway-action="start"]',
+            DESKTOP_GATEWAY_RECTS,
+            text_selector="[data-gateway-pill]",
+        )
+        report.ok(
+            "Запускается" in starting_label,
+            "desktop gateway starting state captured",
+            starting_label,
+        )
+        states["starting"] = starting
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-gateway-pill]')?.textContent?.includes('Ошибка запуска')"
+            " && (document.querySelector('[data-gateway-detail]')?.textContent || '').includes('не запустился')",
+            label="desktop gateway start error state",
+            report=report,
+        )
+        states["error"] = measure(page, DESKTOP_GATEWAY_RECTS)
+        page.locator('[data-gateway-action="start"]').click()
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-gateway-pill]')?.textContent?.includes('Работает')",
+            label="desktop gateway running state after retry",
+            report=report,
+        )
+        states["running_after_error"] = measure(page, DESKTOP_GATEWAY_RECTS)
+        restarting, restarting_label = click_and_measure(
+            page,
+            '[data-gateway-action="restart"]',
+            DESKTOP_GATEWAY_RECTS,
+            text_selector="[data-gateway-pill]",
+        )
+        report.ok(
+            "Перезапускается" in restarting_label,
+            "desktop gateway restarting state captured",
+            restarting_label,
+        )
+        states["restarting"] = restarting
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-gateway-pill]')?.textContent?.includes('Работает')",
+            label="desktop gateway running state after restart",
+            report=report,
+        )
+        states["running_after_restart"] = measure(page, DESKTOP_GATEWAY_RECTS)
+        report.stable(
+            "desktop /ui gateway horizontal layout",
+            states,
+            tuple(DESKTOP_GATEWAY_RECTS),
+            axes=("x", "width"),
+        )
+        report.stable(
+            "desktop /ui gateway vertical layout",
+            states,
+            tuple(DESKTOP_GATEWAY_RECTS),
+            axes=("y", "height"),
+        )
+
+        state["gateway"] = {**state["gateway"], "paused": True}
+        page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+        expect_condition(
+            page,
+            "() => (document.querySelector('[data-dashboard-primary]')?.textContent || '')"
+            ".includes('Продолжить работу')",
+            label="desktop gateway paused home state",
+            report=report,
+        )
+        capture_home("paused")
+
+        state["gateway"] = {**state["gateway"], "paused": False}
+        error_states = (
+            ("init_failed", "Ошибка запуска", "Не удалось подготовить настройки"),
+            ("port_in_use", "Порт занят", "Порт 8080 занят"),
+            ("gateway_missing", "Не найден", "Шлюз не установлен"),
+            ("backend_unavailable", "Нет связи", "Нет связи с приложением"),
+        )
+        for code, pill_label, detail_fragment in error_states:
+            state["status_error"] = code
+            page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+            expect_condition(
+                page,
+                "(expected) => { const label = document.querySelector('[data-gateway-pill]')?.textContent || '';"
+                " const detail = document.querySelector('[data-gateway-detail]')?.textContent || '';"
+                " return label.includes(expected[0]) && detail.includes(expected[1]); }",
+                label=f"desktop gateway {code} state",
+                report=report,
+                arg=[pill_label, detail_fragment],
+            )
+            capture_home(code)
+        note = page.evaluate(
+            "() => { const n = document.querySelector('[data-home-status-note]');"
+            " return n ? { text: n.textContent || '', title: n.title || '' } : null; }"
+        )
+        report.ok(
+            isinstance(note, dict)
+            and note["text"] == "Нет связи с приложением. Перезапустите окно."
+            and note["title"] == note["text"],
+            "desktop home status note exposes full text via title",
+            note,
+        )
+        truncated = [
+            name
+            for name, metrics in note_metrics.items()
+            if not isinstance(metrics, dict)
+            or not metrics["visible"]
+            or metrics["text"] != metrics["title"]
+            or metrics["scrollWidth"] > metrics["clientWidth"] + 1
+            or metrics["scrollHeight"] > metrics["clientHeight"] + 1
+            or metrics["outside"]
+            or metrics["lines"] > 2
+        ]
+        report.ok(
+            not truncated,
+            "desktop home status note fits reserved two lines without truncation",
+            {name: note_metrics.get(name) for name in truncated},
+        )
+        report.stable(
+            "desktop /ui home layout across gateway states",
+            home_states,
+            tuple(key for key in DESKTOP_HOME_RECTS if key != "note"),
+            axes=("x", "y", "width", "height"),
+            tolerance=0.01,
+        )
+        report.stable(
+            "desktop /ui home status note horizontal",
+            home_states,
+            ("note",),
+            axes=("x", "width"),
+            tolerance=0.01,
+        )
+        if errors:
+            report.fail("desktop /ui gateway runtime errors: " + "; ".join(errors[:5]))
+        else:
+            print("  ok   desktop /ui gateway: no console/page errors")
+    finally:
+        page.close()
+
+
+def check_desktop_opencode_layout(browser: Any, base: str, report: Report) -> None:
+    """Desktop /ui OpenCode launch fallback appears below controls without moving them."""
+    print("[desktop-/ui/opencode]")
+    state: dict[str, Any] = {"launches": 0}
+
+    def invoke(command: str, args: dict[str, Any]) -> dict[str, Any]:
+        if command == "opencode_status":
+            return _desktop_browser_envelope(
+                command,
+                {
+                    "found": True,
+                    "binary": "opencode",
+                    "version": "1.0.0",
+                    "config": {"path": "opencode.jsonc", "exists": True},
+                    "plugin": {
+                        "path": ".opencode/plugins/freeproxy-sticky/index.ts",
+                        "exists": True,
+                    },
+                    "base_url": "http://127.0.0.1:8080/v1",
+                    "client_key_configured": True,
+                    "anonymous": False,
+                    "settings_error": None,
+                },
+            )
+        if command == "job_state":
+            return _desktop_browser_envelope(command, {"running": False, "result": None})
+        if command == "opencode_launch":
+            state["launches"] += 1
+            if state["launches"] == 1:
+                return _desktop_browser_envelope(
+                    command,
+                    {
+                        "opened": False,
+                        "fallback_command": "opencode --model freeproxy/auto",
+                    },
+                )
+            return _desktop_browser_error(
+                command,
+                "opencode_launch_failed",
+                "raw launch failure",
+            )
+        return _desktop_browser_envelope(command, {})
+
+    page = browser.new_page(viewport={"width": 1180, "height": 780})
+    errors = watch_runtime_errors(page, page.context, base)
+    try:
+        _login(page, base)
+        page.expose_function("fakeInvoke", invoke)
+        page.add_init_script(
+            "window.isTauri = true; window.__TAURI__ = { core: { invoke: (c, a) => "
+            "window.fakeInvoke(c, a || {}) } };"
+        )
+        page.goto(f"{base}/ui/opencode", wait_until="load")
+        expect_condition(
+            page,
+            "() => (document.querySelector('[data-opencode-primary] .button')?.textContent || '')"
+            ".includes('Открыть в терминале')"
+            " && Boolean(document.querySelector('[data-opencode-desktop-pill]'))",
+            label="desktop opencode launch controls rendered",
+            report=report,
+        )
+        wait_fonts(page)
+        before = measure(page, DESKTOP_OPENCODE_RECTS)
+        report.ok(
+            before["fallback"]["display"] == "none",
+            "desktop opencode fallback hidden before launch",
+            before["fallback"],
+        )
+        page.locator("[data-opencode-primary] .button").click()
+        expect_condition(
+            page,
+            "() => { const el = document.querySelector('[data-desktop-opencode-fallback]'); "
+            "return Boolean(el && !el.hidden && "
+            "(el.textContent || '').includes('opencode --model freeproxy/auto')); }",
+            label="desktop opencode fallback shown after opened=false",
+            report=report,
+        )
+        fallback_state = measure(page, DESKTOP_OPENCODE_RECTS)
+        report.ok(
+            fallback_state["fallback"]["height"] > 0 and fallback_state["fallback"]["width"] > 0,
+            "desktop opencode fallback block visible",
+            fallback_state["fallback"],
+        )
+        report.ok(
+            fallback_state["fallback"]["y"] >= before["pill"]["y"] + before["pill"]["height"] - 1,
+            "desktop opencode fallback starts below status pill",
+        )
+        report.ok(
+            fallback_state["facts"]["y"] > before["facts"]["y"],
+            "desktop opencode fallback grows downward and pushes facts",
+            f"before={before['facts']['y']:.2f} after={fallback_state['facts']['y']:.2f}",
+        )
+        page.locator("[data-opencode-primary] .button").click()
+        expect_condition(
+            page,
+            "() => { const el = document.querySelector('[data-desktop-opencode-fallback]'); "
+            "return Boolean(el && !el.hidden && "
+            "(el.textContent || '').includes('Не удалось открыть терминал') && "
+            "!el.querySelector('.desktop-fallback-command') && "
+            "!(el.textContent || '').includes('opencode --model')); }",
+            label="desktop opencode empty fallback shown after opencode_launch_failed",
+            report=report,
+        )
+        error_state = measure(page, DESKTOP_OPENCODE_RECTS)
+        report.ok(
+            error_state["fallback"]["height"] > 0 and error_state["fallback"]["width"] > 0,
+            "desktop opencode empty-fallback block is visible",
+            error_state["fallback"],
+        )
+        fallback_text = page.locator("[data-desktop-opencode-fallback]").inner_text().strip()
+        report.ok(
+            "Запустите OpenCode в терминале вручную." in fallback_text,
+            "desktop opencode empty fallback explains manual launch",
+            fallback_text,
+        )
+        report.ok(
+            error_state["facts"]["y"] > before["facts"]["y"],
+            "desktop opencode empty fallback still pushes facts downward",
+            f"before={before['facts']['y']:.2f} after={error_state['facts']['y']:.2f}",
+        )
+        report.ok(
+            error_state["facts"]["y"]
+            >= error_state["fallback"]["y"] + error_state["fallback"]["height"] - 1,
+            "desktop opencode empty fallback stays above facts",
+        )
+        states = {
+            "before": before,
+            "fallback_data": fallback_state,
+            "launch_failed": error_state,
+        }
+        report.stable("desktop opencode launch controls", states, ("pill", "launch"))
+        report.stable(
+            "desktop opencode fallback top anchor",
+            {"fallback_data": fallback_state, "launch_failed": error_state},
+            ("fallback",),
+            axes=("x", "y", "width"),
+        )
+        if errors:
+            report.fail("desktop /ui opencode runtime errors: " + "; ".join(errors[:5]))
+        else:
+            print("  ok   desktop /ui opencode: no console/page errors")
+    finally:
+        page.close()
+
+
 def _parse_viewport(value: str) -> tuple[int, int]:
     """Parse ``WIDTH`` or ``WIDTHxHEIGHT`` into a viewport pair."""
     text = value.strip().lower().replace("×", "x")
@@ -2242,6 +3073,8 @@ def main() -> int:
                         for scheme in schemes:
                             run_viewport(browser, app, base, width, height, scheme, report)
                     check_desktop_browser_settings(browser, base, report)
+                    check_desktop_gateway_layout(browser, base, report)
+                    check_desktop_opencode_layout(browser, base, report)
                 finally:
                     browser.close()
         finally:

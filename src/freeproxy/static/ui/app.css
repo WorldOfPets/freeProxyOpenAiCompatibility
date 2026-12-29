@@ -1514,15 +1514,26 @@ time,
 
 .home-status__head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
+  min-height: 36px;
+}
+
+.home-status__head > .status-pill {
+  flex: none;
 }
 
 .home-status__note {
+  flex: 1 1 0;
+  min-width: 0;
   color: var(--muted);
   font-size: 13px;
   line-height: 18px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
 
 .home-api {
@@ -1547,6 +1558,32 @@ time,
   border-radius: var(--radius-control);
   background: var(--surface-2);
   min-width: 0;
+}
+
+.home-readiness {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.home-readiness__state {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 18px;
+  max-height: 36px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.home-readiness .button {
+  flex: none;
+  min-width: 112px;
 }
 
 .home-flow {
@@ -2570,6 +2607,11 @@ body[data-page="playground"] .main {
     align-items: flex-start;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .home-status__note {
+    flex: none;
+    width: 100%;
   }
 
   .home-api {

@@ -188,6 +188,18 @@ const els = {
 
 const slotHandlers = { back: null, secondary: null, primary: null };
 const spinTimers = new WeakMap();
+const buttonVersions = new WeakMap();
+
+function buttonVersion(button) {
+  return buttonVersions.get(button) || 0;
+}
+
+function bumpButtonVersion(button) {
+  if (!button) {
+    return;
+  }
+  buttonVersions.set(button, buttonVersion(button) + 1);
+}
 
 function clearSpinTimer(button) {
   const timer = spinTimers.get(button);
@@ -223,6 +235,7 @@ function setSlot(name, config) {
   slotHandlers[name] = config && typeof config.action === "function" ? config.action : null;
   if (!config) {
     button.hidden = true;
+    bumpButtonVersion(button);
     return;
   }
   button.hidden = false;
@@ -235,6 +248,7 @@ function setSlot(name, config) {
   } else if (config.disabled) {
     button.setAttribute("aria-disabled", "true");
   }
+  bumpButtonVersion(button);
 }
 
 function setSlotBusy(name, busy) {
@@ -244,6 +258,7 @@ function setSlotBusy(name, busy) {
   } else {
     clearSpin(button);
   }
+  bumpButtonVersion(button);
 }
 
 function setButtonBusy(button, busy) {
@@ -255,6 +270,7 @@ function setButtonBusy(button, busy) {
   } else {
     clearSpin(button);
   }
+  bumpButtonVersion(button);
 }
 
 for (const name of ["back", "secondary", "primary"]) {
@@ -535,6 +551,87 @@ function downloadFailureText(result) {
 let mainToken = 0;
 let cleanupFns = [];
 let transitionLock = false;
+let transitionSnapshot = null;
+let step4SkipButton = null;
+
+function restoreButtonAttribute(button, name, value) {
+  if (value === null) {
+    button.removeAttribute(name);
+  } else {
+    button.setAttribute(name, value);
+  }
+}
+
+function restoreButtonData(button, name, value) {
+  if (value === null) {
+    delete button.dataset[name];
+  } else {
+    button.dataset[name] = value;
+  }
+}
+
+function snapshotTransitionButton(button) {
+  return {
+    button,
+    version: buttonVersion(button),
+    hidden: button.hidden,
+    ariaBusy: button.getAttribute("aria-busy"),
+    ariaDisabled: button.getAttribute("aria-disabled"),
+    dataBusy: Object.prototype.hasOwnProperty.call(button.dataset, "busy")
+      ? button.dataset.busy
+      : null,
+    dataSpin: Object.prototype.hasOwnProperty.call(button.dataset, "spin")
+      ? button.dataset.spin
+      : null,
+  };
+}
+
+function setTransitionLock(locked) {
+  if (locked) {
+    if (!transitionLock) {
+      const targets = [];
+      for (const name of ["back", "secondary", "primary"]) {
+        const button = els.slots[name];
+        if (button) {
+          targets.push(snapshotTransitionButton(button));
+        }
+      }
+      if (step4SkipButton && !step4SkipButton.closest(".skip-row")?.hidden) {
+        targets.push(snapshotTransitionButton(step4SkipButton));
+      }
+      transitionSnapshot = targets;
+    }
+    transitionLock = true;
+    for (const record of transitionSnapshot || []) {
+      if (record.hidden) {
+        continue;
+      }
+      record.button.setAttribute("aria-disabled", "true");
+      record.button.setAttribute("aria-busy", "true");
+    }
+    return;
+  }
+  transitionLock = false;
+  const snapshot = transitionSnapshot;
+  transitionSnapshot = null;
+  if (!snapshot) {
+    return;
+  }
+  for (const record of snapshot) {
+    const button = record.button;
+    if (buttonVersion(button) !== record.version) {
+      // A newer setSlot/setSlotBusy render owns this button; keep its state.
+      continue;
+    }
+    button.hidden = record.hidden;
+    restoreButtonAttribute(button, "aria-busy", record.ariaBusy);
+    restoreButtonAttribute(button, "aria-disabled", record.ariaDisabled);
+    restoreButtonData(button, "busy", record.dataBusy);
+    const keepSpin =
+      record.ariaBusy === "true" && button.dataset.spin === "true";
+    restoreButtonData(button, "spin", keepSpin ? "true" : record.dataSpin);
+  }
+}
 
 let wizardInfo = {
   completed: false,
@@ -827,11 +924,11 @@ async function transitionFrom(body, slotName, target, patch) {
   if (transitionLock) {
     return;
   }
-  transitionLock = true;
+  setTransitionLock(true);
   clearTransitionError(body);
   setSlotBusy(slotName, true);
   const result = await invoke("settings_set", { patch });
-  transitionLock = false;
+  setTransitionLock(false);
   if (result.ok) {
     showStep(target);
     return;
@@ -843,7 +940,7 @@ async function transitionFrom(body, slotName, target, patch) {
 function showStep(stepNumber) {
   const step = clampStep(stepNumber);
   wizardStepNumber = step;
-  transitionLock = false;
+  setTransitionLock(false);
   const token = beginScreen();
   if (step === 1) {
     renderStep1(token);
@@ -897,20 +994,28 @@ function renderStep2(token) {
   setSheet([frame.frame]);
   setSlot("back", {
     label: "Назад",
-    action: () => transitionFrom(frame.body, "back", 1, { wizard_step: 1 }),
+    action: async () => {
+      await transitionFrom(frame.body, "back", 1, { wizard_step: 1 });
+      if (token === mainToken) {
+        updatePrimary();
+      }
+    },
   });
   setSlot("secondary", null);
   setSlot("primary", {
     label: "Продолжить",
     disabled: true,
-    action: () => {
+    action: async () => {
       if (!chosenProvider) {
         return;
       }
-      transitionFrom(frame.body, "primary", 3, {
+      await transitionFrom(frame.body, "primary", 3, {
         wizard_step: 3,
         default_provider: chosenProvider,
       });
+      if (token === mainToken) {
+        updatePrimary();
+      }
     },
   });
   focusHeading();
@@ -1070,20 +1175,49 @@ function renderStep2(token) {
 
 function renderStep3(token) {
   const provider = resolveProvider();
+  const hasBrowser = wizardInfo.browser_ready === true;
+  const configured =
+    Array.isArray(wizardInfo.auth_configured) && wizardInfo.auth_configured.includes(provider);
+  const showMissingBrowser = !configured && !hasBrowser;
+  const configuredNoBrowser = configured && !hasBrowser;
   const frame = buildWizardFrame(3, `Войдите в ${providerLabel(provider)} в браузере`);
   const pill = statusPill("checking", "Проверяем…");
   const statusText = h("p", { class: "status-row__text", text: LOGIN_LINES.checking });
   const body = frame.body;
-  body.append(
-    h("p", {
-      text: "Откроется окно браузера. Войдите в аккаунт и пройдите проверку, если она появится. Капчу нужно проходить вручную: приложение её не обходит.",
-    }),
-    h("div", { class: "status-row" }, [pill, statusText]),
-    h("p", {
-      class: "hint",
-      text: "Ключ подставится в программы автоматически. Ничего копировать не нужно.",
-    }),
-  );
+  if (!showMissingBrowser && !configuredNoBrowser) {
+    body.append(
+      h("p", {
+        text: "Откроется окно браузера. Войдите в аккаунт и пройдите проверку, если она появится. Капчу нужно проходить вручную: приложение её не обходит.",
+      }),
+      h("div", { class: "status-row" }, [pill, statusText]),
+      h("p", {
+        class: "hint",
+        text: "Ключ подставится в программы автоматически. Ничего копировать не нужно.",
+      }),
+    );
+  } else if (configuredNoBrowser) {
+    body.append(
+      h("p", {
+        text: `Вход в ${providerLabel(provider)} уже выполнен. Браузер не найден: можно продолжить к следующему шагу или сначала настроить браузер.`,
+      }),
+      h("div", { class: "status-row" }, [pill, statusText]),
+      h("p", {
+        class: "hint",
+        text: "Без браузера Qwen и другие входы работать не будут. Настройка браузера не меняет системные пакеты без вашего подтверждения.",
+      }),
+    );
+  } else {
+    body.append(
+      h("p", {
+        text: `Для входа в ${providerLabel(provider)} нужен Chrome или Chromium: окно входа открывается в браузере. Сначала настройте браузер на шаге 4, затем вернитесь сюда и войдите в сервис.`,
+      }),
+      h("div", { class: "status-row" }, [pill, statusText]),
+      h("p", {
+        class: "hint",
+        text: "Без браузера войти в сервис не получится. Установка браузера не меняет системные пакеты без вашего подтверждения.",
+      }),
+    );
+  }
   setSheet([frame.frame]);
   focusHeading();
 
@@ -1094,6 +1228,7 @@ function renderStep3(token) {
   let polling = false;
   let manualBusy = false;
   let restartBusy = false;
+  let authStarted = false;
 
   const stopPolling = () => {
     stopped = true;
@@ -1260,6 +1395,7 @@ function renderStep3(token) {
     if (manualBusy || polling) {
       return;
     }
+    clearTransitionError(body);
     const gen = pollGen;
     await pollOnce(true, gen);
   }
@@ -1275,6 +1411,8 @@ function renderStep3(token) {
       restartBusy = true;
       setSlotBusy("secondary", true);
     }
+    clearTransitionError(body);
+    authStarted = true;
     pollGen += 1;
     const gen = pollGen;
     if (pollTimer) {
@@ -1325,14 +1463,49 @@ function renderStep3(token) {
   };
 
   const onBack = async () => {
+    const shouldResume = authStarted;
     stopPolling();
     await transitionFrom(body, "back", 2, { wizard_step: 2 });
     if (token === mainToken) {
-      resumePolling();
+      if (shouldResume) {
+        resumePolling();
+      } else {
+        stopped = false;
+      }
     }
   };
 
   setSlot("back", { label: "Назад", action: onBack });
+  if (configured) {
+    if (configuredNoBrowser) {
+      setSlot("secondary", {
+        label: "Настроить браузер",
+        action: () => transitionFrom(body, "secondary", 4, { wizard_step: 4 }),
+      });
+    } else {
+      setSlot("secondary", {
+        label: "Открыть браузер ещё раз",
+        action: () => {
+          startAuth(true);
+        },
+      });
+    }
+    setCheckMode();
+    setStage("success", LOGIN_LINES.success);
+    setNextMode();
+    return;
+  }
+  if (showMissingBrowser) {
+    setPill(pill, "warn", "Нужен браузер");
+    statusText.textContent = "Браузер не найден. Настройте браузер, чтобы войти в сервис.";
+    announce(statusText.textContent);
+    setSlot("secondary", null);
+    setSlot("primary", {
+      label: "Настроить браузер",
+      action: () => transitionFrom(body, "primary", 4, { wizard_step: 4 }),
+    });
+    return;
+  }
   setSlot("secondary", {
     label: "Открыть браузер ещё раз",
     action: () => {
@@ -1340,15 +1513,7 @@ function renderStep3(token) {
     },
   });
   setCheckMode();
-
-  const configured =
-    Array.isArray(wizardInfo.auth_configured) && wizardInfo.auth_configured.includes(provider);
-  if (configured) {
-    setStage("success", LOGIN_LINES.success);
-    setNextMode();
-  } else {
-    startAuth(false);
-  }
+  startAuth(false);
 }
 
 /* ---------- Step 4: browser ---------- */
@@ -1417,6 +1582,17 @@ function renderStep4(token) {
   const warningRegion = h("div", { class: "warning-region" });
   const errorRegion = h("div", { class: "error-region" });
   const slot = h("div", { class: "progress-slot", dataset: { progressSlot: "true" } });
+  const skipButton = h(
+    "button",
+    {
+      class: "link-button",
+      type: "button",
+      "data-skip-browser": "true",
+    },
+    [h("span", { text: "Пропустить настройку браузера" })],
+  );
+  const skipRow = h("div", { class: "skip-row", hidden: true }, [skipButton]);
+  step4SkipButton = skipButton;
 
   const depsList = h("ul", {});
   const depsState = h("p", { class: "deps-state", hidden: true });
@@ -1476,7 +1652,7 @@ function renderStep4(token) {
     }
   });
 
-  frame.body.append(statusRow, warningRegion, errorRegion, slot);
+  frame.body.append(statusRow, warningRegion, errorRegion, slot, skipRow);
   setSheet([frame.frame]);
   focusHeading();
 
@@ -1504,6 +1680,7 @@ function renderStep4(token) {
   let depsStarting = false;
   let depsCancelBusy = false;
   let reloading = false;
+  let attaching = false;
   let idlePolls = 0;
   let depsIdlePolls = 0;
   let lastDepsKey = "";
@@ -1513,10 +1690,47 @@ function renderStep4(token) {
 
   const alive = () => !stopped && token === mainToken;
 
+  const rememberBrowser = (browser) => {
+    s4.browser =
+      browser.data && typeof browser.data === "object"
+        ? browser.data
+        : { available: false, channel: null, version: null };
+    wizardInfo.browser_ready = s4.browser.available === true;
+  };
+
+  let skipBusy = false;
+  skipButton.addEventListener("click", async () => {
+    if (skipBusy || transitionLock) {
+      return;
+    }
+    skipBusy = true;
+    setTransitionLock(true);
+    clearTransitionError(frame.body);
+    skipButton.setAttribute("aria-disabled", "true");
+    const result = await invoke("settings_set", { patch: { wizard_step: 5 } });
+    setTransitionLock(false);
+    skipBusy = false;
+    if (!alive()) {
+      return;
+    }
+    if (result.ok) {
+      showStep(5);
+      return;
+    }
+    skipButton.removeAttribute("aria-disabled");
+    showTransitionError(
+      frame.body,
+      "Не удалось сохранить настройки. Проверьте приложение и повторите.",
+    );
+  });
+
   cleanupFns.push(() => {
     stopped = true;
     downloadToken += 1;
     depsToken += 1;
+    if (step4SkipButton === skipButton) {
+      step4SkipButton = null;
+    }
     if (downloadTimer) {
       window.clearTimeout(downloadTimer);
       downloadTimer = null;
@@ -1883,10 +2097,7 @@ function renderStep4(token) {
       updateAll();
       return;
     }
-    s4.browser =
-      browser.data && typeof browser.data === "object"
-        ? browser.data
-        : { available: false, channel: null, version: null };
+    rememberBrowser(browser);
     if (s4.browser.available === true) {
       s4.status = "found";
       resetDepsState();
@@ -2016,10 +2227,7 @@ function renderStep4(token) {
           updateAll();
           return;
         }
-        s4.browser =
-          browser.data && typeof browser.data === "object"
-            ? browser.data
-            : { available: false, channel: null, version: null };
+        rememberBrowser(browser);
         if (s4.browser.available === true) {
           s4.status = "found";
           resetDepsState();
@@ -2069,9 +2277,15 @@ function renderStep4(token) {
   };
 
   const startDownload = async () => {
-    if (downloadStarting || s4.download === "starting" || s4.download === "downloading") {
+    if (
+      transitionLock ||
+      downloadStarting ||
+      s4.download === "starting" ||
+      s4.download === "downloading"
+    ) {
       return;
     }
+    clearTransitionError(frame.body);
     downloadStarting = true;
     s4.download = "starting";
     s4.downloadFailure = null;
@@ -2130,9 +2344,10 @@ function renderStep4(token) {
   };
 
   const startDepsInstall = async () => {
-    if (depsStarting) {
+    if (transitionLock || depsStarting) {
       return;
     }
+    clearTransitionError(frame.body);
     depsStarting = true;
     s4.depsInstall = "installing";
     s4.depsErrorText = null;
@@ -2197,6 +2412,7 @@ function renderStep4(token) {
     if (!alive() || tokenArg !== mainToken) {
       return;
     }
+    clearTransitionError(frame.body);
     if (!browser.ok) {
       s4.browser = null;
       s4.status = "error";
@@ -2204,10 +2420,7 @@ function renderStep4(token) {
       updateAll();
       return;
     }
-    s4.browser =
-      browser.data && typeof browser.data === "object"
-        ? browser.data
-        : { available: false, channel: null, version: null };
+    rememberBrowser(browser);
     if (s4.browser.available === true) {
       s4.status = "found";
       resetDepsState();
@@ -2260,8 +2473,23 @@ function renderStep4(token) {
     }
   };
 
+  const reloadBrowserAndAttach = async () => {
+    attaching = true;
+    try {
+      await loadBrowserState(token);
+      if (alive()) {
+        await attachRunningJobs();
+      }
+    } finally {
+      attaching = false;
+      if (alive()) {
+        updateAll();
+      }
+    }
+  };
+
   const onReload = async () => {
-    if (reloading) {
+    if (transitionLock || reloading) {
       return;
     }
     if (
@@ -2272,7 +2500,7 @@ function renderStep4(token) {
       return;
     }
     reloading = true;
-    await loadBrowserState(token);
+    await reloadBrowserAndAttach();
     reloading = false;
   };
 
@@ -2283,7 +2511,24 @@ function renderStep4(token) {
     startDepsInstall();
   };
 
+  const updateSkipUI = () => {
+    const busy =
+      attaching ||
+      s4.download === "starting" ||
+      s4.download === "downloading" ||
+      s4.download === "busy" ||
+      s4.depsInstall === "installing";
+    skipRow.hidden = !(s4.status === "missing" && !busy);
+  };
+
   const updateFooter4 = () => {
+    updateSkipUI();
+    if (attaching) {
+      setSlot("back", { label: "Назад", disabled: true });
+      setSlot("primary", { label: "Проверяем браузер…", busy: true });
+      setSlot("secondary", null);
+      return;
+    }
     setSlot("back", {
       label: "Назад",
       action: () => transitionFrom(frame.body, "back", 3, { wizard_step: 3 }),
@@ -2341,10 +2586,7 @@ function renderStep4(token) {
   };
 
   (async () => {
-    await loadBrowserState(token);
-    if (alive()) {
-      await attachRunningJobs();
-    }
+    await reloadBrowserAndAttach();
   })();
 }
 
@@ -2407,6 +2649,7 @@ function renderStep5(token) {
 
   let checkGen = 0;
   let checking = false;
+  let continuing = false;
   let opening = false;
   let copyTimer = null;
 
@@ -2491,20 +2734,28 @@ function renderStep5(token) {
     showLoading("Открываем…");
   };
 
-  const showSuccess = async (gateway, gen) => {
-    const genAlive = () => alive() && gen === checkGen;
+  const renderCompleted = (gateway, { savedOk, browserSkipped = false }) => {
     titleEl.textContent = "Готово! Шлюз работает";
     successText.hidden = false;
     const apiUrl = normalizeApiUrl(gateway.url);
     apiCode.textContent = apiUrl || "";
     apiBlock.hidden = false;
     errorRegion.replaceChildren();
-    const saved = await invoke("settings_set", { patch: { wizard_completed: true } });
-    if (!genAlive()) {
-      return;
-    }
     warningRegion.replaceChildren();
-    if (!saved.ok) {
+    if (browserSkipped) {
+      warningRegion.append(
+        h(
+          "div",
+          { class: "inline-warning", role: "status", "data-browser-skipped": "true" },
+          [
+            h("p", {
+              text: "Мастер завершён без браузера. Qwen и вход в сервисы не будут работать, пока не установите Chrome или Chromium.",
+            }),
+          ],
+        ),
+      );
+    }
+    if (!savedOk) {
       warningRegion.append(
         h("div", { class: "inline-warning", role: "status" }, [
           h("p", { text: "Не удалось сохранить настройки. При следующем запуске мастер откроется снова." }),
@@ -2523,7 +2774,43 @@ function renderStep5(token) {
     announce("Готово! Шлюз работает");
   };
 
-  const showIncomplete = (serviceOk, browserOk) => {
+  const showSuccess = async (gateway, gen) => {
+    const genAlive = () => alive() && gen === checkGen;
+    titleEl.textContent = "Готово! Шлюз работает";
+    successText.hidden = false;
+    const apiUrl = normalizeApiUrl(gateway.url);
+    apiCode.textContent = apiUrl || "";
+    apiBlock.hidden = false;
+    errorRegion.replaceChildren();
+    const saved = await invoke("settings_set", { patch: { wizard_completed: true } });
+    if (!genAlive()) {
+      return;
+    }
+    renderCompleted(gateway, { savedOk: saved.ok, browserSkipped: false });
+  };
+
+  const continueWithoutBrowser = async (gateway, gen) => {
+    if (continuing || transitionLock) {
+      return;
+    }
+    continuing = true;
+    setTransitionLock(true);
+    setSlotBusy("primary", true);
+    const saved = await invoke("settings_set", { patch: { wizard_completed: true } });
+    setTransitionLock(false);
+    continuing = false;
+    if (!alive() || gen !== checkGen) {
+      return;
+    }
+    if (!saved.ok) {
+      setSlotBusy("primary", false);
+      showStep5Error("Не удалось сохранить настройки. Проверьте приложение и повторите.");
+      return;
+    }
+    renderCompleted(gateway, { savedOk: true, browserSkipped: true });
+  };
+
+  const showIncomplete = (serviceOk, browserOk, gateway, gen) => {
     titleEl.textContent = "Проверка не завершена";
     successText.hidden = true;
     apiBlock.hidden = true;
@@ -2533,7 +2820,7 @@ function renderStep5(token) {
     } else if (!serviceOk) {
       text = `Вход в ${providerLabel(provider)} не выполнен. Вернитесь к шагу 3 и войдите в сервис.`;
     } else {
-      text = "Браузер не готов. Вернитесь к шагу 4 и завершите настройку.";
+      text = "Браузер не готов. Qwen и вход в сервисы требуют Chrome или Chromium. Вернитесь к шагу 4 или продолжите без браузера.";
     }
     errorRegion.replaceChildren(
       h("div", { class: "inline-error", role: "alert" }, [h("p", { text })]),
@@ -2543,10 +2830,17 @@ function renderStep5(token) {
       label: "Назад",
       action: () => backToStep4(),
     });
-    setSlot("primary", {
-      label: "Проверить снова",
-      action: () => runCheck(),
-    });
+    if (serviceOk && !browserOk) {
+      setSlot("primary", {
+        label: "Продолжить без браузера",
+        action: () => continueWithoutBrowser(gateway, gen),
+      });
+    } else {
+      setSlot("primary", {
+        label: "Проверить снова",
+        action: () => runCheck(),
+      });
+    }
     announce(text);
   };
 
@@ -2574,10 +2868,10 @@ function renderStep5(token) {
     if (transitionLock) {
       return;
     }
-    transitionLock = true;
+    setTransitionLock(true);
     setSlotBusy("secondary", true);
     const result = await invoke("settings_set", { patch: { wizard_step: 4 } });
-    transitionLock = false;
+    setTransitionLock(false);
     if (!alive()) {
       return;
     }
@@ -2594,6 +2888,7 @@ function renderStep5(token) {
       return;
     }
     checking = true;
+    continuing = false;
     checkGen += 1;
     const gen = checkGen;
     const genAlive = () => alive() && gen === checkGen;
@@ -2682,7 +2977,7 @@ function renderStep5(token) {
     if (serviceOk && browserOk) {
       await showSuccess(gatewayResult.gateway, gen);
     } else {
-      showIncomplete(serviceOk, browserOk);
+      showIncomplete(serviceOk, browserOk, gatewayResult.gateway, gen);
     }
   };
 
