@@ -75,8 +75,9 @@ Windows: нужен PowerShell; `FP_HOME` только NTFS (exFAT/FAT32 без 
 ## Безопасность
 
 - В архивах нет `.env`, токенов, ключей; `secrets/` при первом логине; `config/providers.json` с пустыми `api_key`.
-- `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), state `0700`, `gateway.log` `0600`, symlink/не-каталог/не-обычный файл отклоняются. Windows mode bits игнорирует; portable launcher защищает и нормализует ACL `FP_HOME`/детей: reparse points отклоняются до корня тома, владелец проверяется/чинится,
-  нужны абсолютные `%SystemRoot%` powershell/icacls; `.freeproxy-acl-v2` - быстрый повтор и одноразовый ремонт после обновления.
+- `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), state `0700`, `gateway.log` `0600`, symlink/не-каталог/не-обычный файл отклоняются. Windows mode bits игнорирует;
+  portable launcher при каждом запуске проверяет и нормализует ACL `FP_HOME`/детей через handle: reparse points/алиасы/subst отклоняются до корня тома,
+  владелец проверяется/чинится, нужен абсолютный `%SystemRoot%` PowerShell; `.freeproxy-acl-v2` - fingerprint, не пропуск проверки.
 - Завершение процессов сверяет командную строку (`/proc/<pid>/cmdline`, `Win32_Process`, `ps`); на macOS - `ps -o comm=` (`python*`/`freeproxy`), чтобы `tail`/`git`/`cat` с `freeproxy` не считались шлюзом.
 
 ## CI и релизы

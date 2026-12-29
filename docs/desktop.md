@@ -84,9 +84,9 @@ restart/cancel/выход останавливают его и ждут reap. PO
 - Нет shell/fs-плагинов: файлы/терминал открывает Rust.
 - `pick_executable` - только файл; капча/вход вручную.
 - Windows: до распаковки runtime `FP_HOME` создаётся и получает приватный ACL (`packaging/portable/restrict-acl.ps1` как
-  resource, `-Path <FP_HOME>`; reparse points отклоняются по всему пути до корня тома, владелец проверяется/чинится,
-  DACL меняется атомарно, `icacls`/`powershell` - только абсолютные из `%SystemRoot%`; `.freeproxy-acl-v2` - быстрый
-  повтор и одноразовый ремонт после обновления); ошибка - экран ошибки без запуска (`data-dir-error.html`), fail closed.
+  resource, `-Path <FP_HOME>`; handle-based проверка/запись DACL, reparse points/алиасы/subst отклоняются, владелец
+  проверяется/чинится; каждый запуск чинит root и всех потомков; `.freeproxy-acl-v2` - fingerprint, не пропуск;
+  ошибка - экран ошибки без запуска (`data-dir-error.html`), fail closed).
 
 ## Сборка и проверки
 
@@ -95,7 +95,9 @@ Windows NSIS (`tauri.windows.conf.json`: `nsis`, `currentUser`, hook `windows/in
 bootstrapper - скачивает Evergreen, нужен интернет; сбой - сообщение и прерывание) ставится без администратора в
 `%LOCALAPPDATA%\FreeProxyAPI` (`/S` - тихо), не подписан: SmartScreen «Неизвестный издатель»; деинсталляция удаляет
 программу; `%LOCALAPPDATA%\FreeProxyAPI\data` сохраняется, если не выбран чекбокс «Удалить данные приложения» или
-`/S /DELETEAPPDATA` (родительский каталог portable и обновление данные не трогают).
+`/S /DELETEAPPDATA` (helper `delete-app-data.ps1` после проверки запущенного приложения останавливает процессы под
+`data/`, включая gateway, и удаляет с повторами; ошибка - код 2; родительский каталог portable и обновление данные не
+трогают).
 
 ```bash
 uv run python packaging/desktop/build_runtime.py --force
@@ -109,8 +111,8 @@ CLI -- `@tauri-apps/cli` 2.13.1 в `src-tauri/package-lock.json`; runtime.zip, `
 CI `desktop-nsis` (`windows-latest`) и `desktop-appimage` (`ubuntu-22.04`): Rust 1.100.1, runtime, `npm ci`,
 `cargo test --locked`, `npm run tauri build`, SHA-256 `runtime.zip`; AppImage `--appimage-extract`; NSIS - `/S`, staging
 smoke, запуск exe, ACL owner/SID check (`Get-Acl`), деинсталляция `/S` (данные сохранены) и `/S /DELETEAPPDATA` (удалён
-только `data/`). `release.yml` публикует AppImage/NSIS с portable, `SHA256SUMS`, attestations; CycloneDX SBOM - только
-у portable-архивов.
+`data/`, фейковый процесс остановлен). `release.yml` публикует AppImage/NSIS с portable, `SHA256SUMS`, attestations;
+CycloneDX SBOM - только у portable-архивов.
 
 Реальное окно: job `desktop-window` (`ui-layout.yml`, `ubuntu-22.04`, `xvfb`, также `pull_request` по paths) собирает
 debug-бинарник, запускает `xvfb-run` с `WEBKIT_DISABLE_COMPOSITING_MODE=1`, проверяет pid/`_NET_WM_NAME`/`xdotool`/

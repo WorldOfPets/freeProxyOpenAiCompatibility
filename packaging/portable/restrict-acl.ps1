@@ -7,8 +7,9 @@
     Administrators. No files are removed or rewritten. Reparse points anywhere
     in the data path or below it are rejected so an ACL walk cannot escape
     FP_HOME. Owners outside the current user, SYSTEM and Administrators are
-    repaired to the current user or rejected. Root and child DACLs are updated
-    atomically in memory through .NET and then persisted once.
+    repaired to the current user or rejected. Every invocation repairs the root
+    and all existing descendants through verified file handles; the v2 marker
+    records the script/path fingerprint and is rewritten on every run.
 #>
 [CmdletBinding()]
 param(
@@ -18,14 +19,949 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if (-not ('FreeproxyLongPathNative' -as [type])) {
+if (-not ('FreeproxyFsNative' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
-public static class FreeproxyLongPathNative {
+using Microsoft.Win32.SafeHandles;
+
+public sealed class FreeproxyVerifiedHandle : IDisposable
+{
+    private SafeFileHandle handle;
+
+    public string FinalPath { get; private set; }
+    public bool IsDirectory { get; private set; }
+
+    private FreeproxyVerifiedHandle(SafeFileHandle h, string finalPath, bool isDirectory)
+    {
+        handle = h;
+        FinalPath = finalPath;
+        IsDirectory = isDirectory;
+    }
+
+    public void Dispose()
+    {
+        if (handle != null)
+        {
+            handle.Dispose();
+            handle = null;
+        }
+    }
+
+    public byte[] ReadSecurityDescriptor()
+    {
+        IntPtr owner;
+        IntPtr group;
+        IntPtr dacl;
+        IntPtr sacl;
+        IntPtr sd;
+        uint flags = FreeproxyFsNative.OWNER_SECURITY_INFORMATION |
+            FreeproxyFsNative.GROUP_SECURITY_INFORMATION |
+            FreeproxyFsNative.DACL_SECURITY_INFORMATION;
+        uint err = FreeproxyFsNative.GetSecurityInfo(
+            handle,
+            FreeproxyFsNative.SE_FILE_OBJECT,
+            flags,
+            out owner,
+            out group,
+            out dacl,
+            out sacl,
+            out sd
+        );
+        if (err != 0)
+        {
+            throw new IOException("GetSecurityInfo failed (Win32 error " + err + ").");
+        }
+        try
+        {
+            uint length = FreeproxyFsNative.GetSecurityDescriptorLength(sd);
+            byte[] bytes = new byte[length];
+            Marshal.Copy(sd, bytes, 0, (int)length);
+            return bytes;
+        }
+        finally
+        {
+            FreeproxyFsNative.LocalFree(sd);
+        }
+    }
+
+    public void WriteSecurityDescriptor(byte[] descriptor, bool includeOwner)
+    {
+        if (descriptor == null || descriptor.Length == 0)
+        {
+            throw new IOException("Empty security descriptor.");
+        }
+        GCHandle pin = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        IntPtr emptyAcl = IntPtr.Zero;
+        try
+        {
+            IntPtr sd = pin.AddrOfPinnedObject();
+            ushort control;
+            uint revision;
+            if (!FreeproxyFsNative.GetSecurityDescriptorControl(sd, out control, out revision))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("GetSecurityDescriptorControl failed (Win32 error " + err + ").");
+            }
+            uint info = FreeproxyFsNative.DACL_SECURITY_INFORMATION;
+            if ((control & FreeproxyFsNative.SE_DACL_PROTECTED) != 0)
+            {
+                info |= FreeproxyFsNative.PROTECTED_DACL_SECURITY_INFORMATION;
+            }
+            else
+            {
+                info |= FreeproxyFsNative.UNPROTECTED_DACL_SECURITY_INFORMATION;
+            }
+            IntPtr pOwner = IntPtr.Zero;
+            if (includeOwner)
+            {
+                bool ownerDefaulted;
+                if (!FreeproxyFsNative.GetSecurityDescriptorOwner(sd, out pOwner, out ownerDefaulted) ||
+                    pOwner == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new IOException("GetSecurityDescriptorOwner failed (Win32 error " + err + ").");
+                }
+                info |= FreeproxyFsNative.OWNER_SECURITY_INFORMATION;
+            }
+            bool daclPresent;
+            IntPtr pDacl;
+            bool daclDefaulted;
+            if (!FreeproxyFsNative.GetSecurityDescriptorDacl(
+                sd,
+                out daclPresent,
+                out pDacl,
+                out daclDefaulted
+            ))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("GetSecurityDescriptorDacl failed (Win32 error " + err + ").");
+            }
+            if (!daclPresent || pDacl == IntPtr.Zero)
+            {
+                const int emptyAclSize = 16;
+                emptyAcl = Marshal.AllocHGlobal(emptyAclSize);
+                if (!FreeproxyFsNative.InitializeAcl(emptyAcl, (uint)emptyAclSize, 2))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new IOException("InitializeAcl failed (Win32 error " + err + ").");
+                }
+                pDacl = emptyAcl;
+            }
+            uint setError = FreeproxyFsNative.SetSecurityInfo(
+                handle,
+                FreeproxyFsNative.SE_FILE_OBJECT,
+                info,
+                pOwner,
+                IntPtr.Zero,
+                pDacl,
+                IntPtr.Zero
+            );
+            if (setError != 0)
+            {
+                throw new IOException("SetSecurityInfo failed (Win32 error " + setError + ").");
+            }
+        }
+        finally
+        {
+            if (emptyAcl != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(emptyAcl);
+            }
+            pin.Free();
+        }
+    }
+
+    public void WriteOwner(string sid)
+    {
+        IntPtr pSid;
+        if (!FreeproxyFsNative.ConvertStringSidToSidW(sid, out pSid))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("ConvertStringSidToSidW failed (Win32 error " + err + ").");
+        }
+        try
+        {
+            uint setError = FreeproxyFsNative.SetSecurityInfo(
+                handle,
+                FreeproxyFsNative.SE_FILE_OBJECT,
+                FreeproxyFsNative.OWNER_SECURITY_INFORMATION,
+                pSid,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                IntPtr.Zero
+            );
+            if (setError != 0)
+            {
+                throw new IOException("SetSecurityInfo owner failed (Win32 error " + setError + ").");
+            }
+        }
+        finally
+        {
+            FreeproxyFsNative.LocalFree(pSid);
+        }
+    }
+
+    public byte[] ReadAllBytes()
+    {
+        long position;
+        if (!FreeproxyFsNative.SetFilePointerEx(handle, 0L, out position, 0))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("SetFilePointerEx failed (Win32 error " + err + ").");
+        }
+        MemoryStream memory = new MemoryStream();
+        byte[] buffer = new byte[4096];
+        while (true)
+        {
+            uint read;
+            if (!FreeproxyFsNative.ReadFile(handle, buffer, (uint)buffer.Length, out read, IntPtr.Zero))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("ReadFile failed (Win32 error " + err + ").");
+            }
+            if (read == 0)
+            {
+                break;
+            }
+            memory.Write(buffer, 0, (int)read);
+        }
+        return memory.ToArray();
+    }
+
+    public void WriteAllBytes(byte[] data)
+    {
+        if (data == null)
+        {
+            data = new byte[0];
+        }
+        long position;
+        if (!FreeproxyFsNative.SetFilePointerEx(handle, 0L, out position, 0))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("SetFilePointerEx failed (Win32 error " + err + ").");
+        }
+        if (!FreeproxyFsNative.SetEndOfFile(handle))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("SetEndOfFile failed (Win32 error " + err + ").");
+        }
+        if (data.Length > 0)
+        {
+            uint written;
+            if (!FreeproxyFsNative.WriteFile(
+                handle,
+                data,
+                (uint)data.Length,
+                out written,
+                IntPtr.Zero
+            ))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("WriteFile failed (Win32 error " + err + ").");
+            }
+            if (written != (uint)data.Length)
+            {
+                throw new IOException("WriteFile wrote only " + written + " of " + data.Length + " bytes.");
+            }
+        }
+        if (!FreeproxyFsNative.FlushFileBuffers(handle))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("FlushFileBuffers failed (Win32 error " + err + ").");
+        }
+    }
+
+    public void DeleteOnClose()
+    {
+        if (IsDirectory)
+        {
+            throw new IOException("Cannot delete a directory on close.");
+        }
+        byte[] disposition = new byte[] { 1 };
+        if (!FreeproxyFsNative.SetFileInformationByHandle(handle, 4, disposition, 1))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("SetFileInformationByHandle failed (Win32 error " + err + ").");
+        }
+    }
+
+    internal static FreeproxyVerifiedHandle Open(
+        string path,
+        string expectedParentFinal,
+        string expectedName,
+        uint desiredAccess,
+        uint creationDisposition,
+        bool requireDirectory,
+        bool requireFile,
+        bool allowMissing
+    )
+    {
+        SafeFileHandle h = FreeproxyFsNative.CreateFileW(
+            path,
+            desiredAccess,
+            FreeproxyFsNative.FILE_SHARE_READ |
+                FreeproxyFsNative.FILE_SHARE_WRITE |
+                FreeproxyFsNative.FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            creationDisposition,
+            FreeproxyFsNative.FILE_FLAG_BACKUP_SEMANTICS |
+                FreeproxyFsNative.FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero
+        );
+        if (h.IsInvalid)
+        {
+            int err = Marshal.GetLastWin32Error();
+            h.Dispose();
+            if (allowMissing && (err == FreeproxyFsNative.ERROR_FILE_NOT_FOUND ||
+                err == FreeproxyFsNative.ERROR_PATH_NOT_FOUND))
+            {
+                return null;
+            }
+            throw new IOException("Cannot open '" + path + "' (Win32 error " + err + ").");
+        }
+        try
+        {
+            FreeproxyFsNative.BY_HANDLE_FILE_INFORMATION info;
+            if (!FreeproxyFsNative.GetFileInformationByHandle(h, out info))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("GetFileInformationByHandle failed (Win32 error " + err + ").");
+            }
+            bool isDirectory = (info.FileAttributes & FreeproxyFsNative.FILE_ATTRIBUTE_DIRECTORY) != 0;
+            bool isReparse = (info.FileAttributes & FreeproxyFsNative.FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if (isReparse)
+            {
+                throw new IOException(
+                    "Refusing reparse point (symbolic link or junction): " + path
+                );
+            }
+            if (requireDirectory && !isDirectory)
+            {
+                throw new IOException("Expected a directory: " + path);
+            }
+            if (requireFile && isDirectory)
+            {
+                throw new IOException("Expected a file: " + path);
+            }
+            string finalPath = FreeproxyFsNative.GetFinalPath(h, path);
+            if (!String.IsNullOrEmpty(expectedParentFinal))
+            {
+                if (String.IsNullOrEmpty(expectedName) ||
+                    expectedName.IndexOf('\\') >= 0 ||
+                    expectedName.IndexOf('/') >= 0)
+                {
+                    throw new IOException("Invalid child name for '" + path + "'.");
+                }
+                string expected = FreeproxyFsNative.NormalizePath(
+                    Path.Combine(expectedParentFinal, expectedName)
+                );
+                if (!String.Equals(finalPath, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new IOException(
+                        "Child path resolves elsewhere (reparse point, symbolic link or junction, " +
+                        "or alias): " + path + " -> " + finalPath
+                    );
+                }
+            }
+            FreeproxyVerifiedHandle result = new FreeproxyVerifiedHandle(h, finalPath, isDirectory);
+            h = null;
+            return result;
+        }
+        catch
+        {
+            if (h != null)
+            {
+                h.Dispose();
+            }
+            throw;
+        }
+    }
+}
+
+public static class FreeproxyFsNative
+{
+    public const uint GENERIC_READ = 0x80000000;
+    public const uint GENERIC_WRITE = 0x40000000;
+    public const uint FILE_READ_ATTRIBUTES = 0x0080;
+    public const uint READ_CONTROL = 0x00020000;
+    public const uint WRITE_DAC = 0x00040000;
+    public const uint WRITE_OWNER = 0x00080000;
+    public const uint DELETE = 0x00010000;
+    public const uint FILE_SHARE_READ = 0x1;
+    public const uint FILE_SHARE_WRITE = 0x2;
+    public const uint FILE_SHARE_DELETE = 0x4;
+    public const uint CREATE_NEW = 1;
+    public const uint OPEN_EXISTING = 3;
+    public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    public const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+    public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+    public const int ERROR_FILE_NOT_FOUND = 2;
+    public const int ERROR_PATH_NOT_FOUND = 3;
+    public const int SE_FILE_OBJECT = 1;
+    public const uint OWNER_SECURITY_INFORMATION = 0x1;
+    public const uint GROUP_SECURITY_INFORMATION = 0x2;
+    public const uint DACL_SECURITY_INFORMATION = 0x4;
+    public const uint UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000;
+    public const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
+    public const ushort SE_DACL_PROTECTED = 0x1000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILETIME
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BY_HANDLE_FILE_INFORMATION
+    {
+        public uint FileAttributes;
+        public FILETIME CreationTime;
+        public FILETIME LastAccessTime;
+        public FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetFileInformationByHandle(
+        SafeFileHandle hFile,
+        out BY_HANDLE_FILE_INFORMATION lpFileInformation
+    );
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile,
+        StringBuilder lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags
+    );
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern uint GetSecurityInfo(
+        SafeFileHandle handle,
+        int ObjectType,
+        uint SecurityInfo,
+        out IntPtr ppsidOwner,
+        out IntPtr ppsidGroup,
+        out IntPtr ppDacl,
+        out IntPtr ppSacl,
+        out IntPtr ppSecurityDescriptor
+    );
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern uint SetSecurityInfo(
+        SafeFileHandle handle,
+        int ObjectType,
+        uint SecurityInfo,
+        IntPtr psidOwner,
+        IntPtr psidGroup,
+        IntPtr pDacl,
+        IntPtr pSacl
+    );
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool GetSecurityDescriptorControl(
+        IntPtr pSecurityDescriptor,
+        out ushort pControl,
+        out uint lpdwRevision
+    );
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool GetSecurityDescriptorOwner(
+        IntPtr pSecurityDescriptor,
+        out IntPtr pOwner,
+        out bool bOwnerDefaulted
+    );
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool GetSecurityDescriptorDacl(
+        IntPtr pSecurityDescriptor,
+        out bool bDaclPresent,
+        out IntPtr pDacl,
+        out bool bDaclDefaulted
+    );
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool ConvertStringSidToSidW(string StringSid, out IntPtr Sid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool InitializeAcl(IntPtr pAcl, uint nAclLength, uint dwAclRevision);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern uint GetSecurityDescriptorLength(IntPtr pSecurityDescriptor);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadFile(
+        SafeFileHandle hFile,
+        byte[] lpBuffer,
+        uint nNumberOfBytesToRead,
+        out uint lpNumberOfBytesRead,
+        IntPtr lpOverlapped
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool WriteFile(
+        SafeFileHandle hFile,
+        byte[] lpBuffer,
+        uint nNumberOfBytesToWrite,
+        out uint lpNumberOfBytesWritten,
+        IntPtr lpOverlapped
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetFilePointerEx(
+        SafeFileHandle hFile,
+        long liDistanceToMove,
+        out long lpNewFilePointer,
+        uint dwMoveMethod
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetEndOfFile(SafeFileHandle hFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool FlushFileBuffers(SafeFileHandle hFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetFileInformationByHandle(
+        SafeFileHandle hFile,
+        int FileInformationClass,
+        byte[] lpFileInformation,
+        uint dwBufferSize
+    );
+
+    public static string NormalizePath(string value)
+    {
+        if (value == null)
+        {
+            return null;
+        }
+        string path = value.Trim();
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            path = @"\\" + path.Substring(8);
+        }
+        else if (path.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            path = path.Substring(4);
+        }
+        try
+        {
+            path = Path.GetFullPath(path);
+        }
+        catch
+        {
+        }
+        string root = null;
+        try
+        {
+            root = Path.GetPathRoot(path);
+        }
+        catch
+        {
+        }
+        if (root != null && path.Length <= root.Length)
+        {
+            return root;
+        }
+        string trimmed = path.TrimEnd(new char[] { '\\', '/' });
+        if (root != null && trimmed.Length < root.Length)
+        {
+            return root;
+        }
+        if (trimmed.Length == 0)
+        {
+            return path;
+        }
+        return trimmed;
+    }
+
+    public static string GetFinalPath(SafeFileHandle handle, string label)
+    {
+        int capacity = 32768;
+        StringBuilder buffer = new StringBuilder(capacity);
+        uint length = GetFinalPathNameByHandleW(handle, buffer, (uint)capacity, 0);
+        if (length == 0)
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException(
+                "GetFinalPathNameByHandleW failed for '" + label + "' (Win32 error " + err + ")."
+            );
+        }
+        if (length >= (uint)capacity)
+        {
+            capacity = (int)length + 1;
+            buffer = new StringBuilder(capacity);
+            length = GetFinalPathNameByHandleW(handle, buffer, (uint)capacity, 0);
+            if (length == 0 || length >= (uint)capacity)
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException(
+                    "GetFinalPathNameByHandleW failed for '" + label + "' (Win32 error " + err + ")."
+                );
+            }
+        }
+        return NormalizePath(buffer.ToString(0, (int)length));
+    }
+
+    public static string GetRealPathOrNull(string path)
+    {
+        SafeFileHandle h = CreateFileW(
+            path,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero
+        );
+        if (h.IsInvalid)
+        {
+            h.Dispose();
+            return null;
+        }
+        try
+        {
+            return GetFinalPath(h, path);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            h.Dispose();
+        }
+    }
+
+    public static FreeproxyVerifiedHandle OpenAcl(
+        string path,
+        string expectedParentFinal,
+        string expectedName,
+        bool requireDirectory,
+        bool requireFile
+    )
+    {
+        return FreeproxyVerifiedHandle.Open(
+            path,
+            expectedParentFinal,
+            expectedName,
+            READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+            OPEN_EXISTING,
+            requireDirectory,
+            requireFile,
+            false
+        );
+    }
+
+    public static FreeproxyVerifiedHandle TryOpenMarker(
+        string path,
+        string expectedParentFinal,
+        string expectedName
+    )
+    {
+        return FreeproxyVerifiedHandle.Open(
+            path,
+            expectedParentFinal,
+            expectedName,
+            GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER |
+                DELETE | FILE_READ_ATTRIBUTES,
+            OPEN_EXISTING,
+            false,
+            true,
+            true
+        );
+    }
+
+    public static FreeproxyVerifiedHandle CreateMarker(
+        string path,
+        string expectedParentFinal,
+        string expectedName
+    )
+    {
+        return FreeproxyVerifiedHandle.Open(
+            path,
+            expectedParentFinal,
+            expectedName,
+            GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER |
+                DELETE | FILE_READ_ATTRIBUTES,
+            CREATE_NEW,
+            false,
+            true,
+            false
+        );
+    }
+
+    public static void NormalizeTree(FreeproxyVerifiedHandle rootHandle, string currentUserSid)
+    {
+        if (rootHandle == null)
+        {
+            throw new IOException("Root handle is missing.");
+        }
+        if (String.IsNullOrEmpty(currentUserSid))
+        {
+            throw new IOException("Current user SID is missing.");
+        }
+        NormalizeDirectory(rootHandle, currentUserSid);
+    }
+
+    private static void NormalizeDirectory(
+        FreeproxyVerifiedHandle directoryHandle,
+        string currentUserSid
+    )
+    {
+        string directoryPath = directoryHandle.FinalPath;
+        string[] entries = Directory.GetFileSystemEntries(directoryPath);
+        foreach (string entryPath in entries)
+        {
+            string name = Path.GetFileName(entryPath);
+            FreeproxyVerifiedHandle child = FreeproxyVerifiedHandle.Open(
+                entryPath,
+                directoryPath,
+                name,
+                READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+                OPEN_EXISTING,
+                false,
+                false,
+                false
+            );
+            try
+            {
+                NormalizeChildAcl(child, currentUserSid);
+                if (child.IsDirectory)
+                {
+                    NormalizeDirectory(child, currentUserSid);
+                }
+            }
+            finally
+            {
+                child.Dispose();
+            }
+        }
+    }
+
+    private static FileSystemSecurity CreateFileSystemSecurity(byte[] descriptor, bool isDirectory)
+    {
+        FileSystemSecurity security = isDirectory
+            ? (FileSystemSecurity)new DirectorySecurity()
+            : (FileSystemSecurity)new FileSecurity();
+        security.SetSecurityDescriptorBinaryForm(descriptor);
+        return security;
+    }
+
+    private static string GetOwnerSidValue(FileSystemSecurity security)
+    {
+        IdentityReference owner = security.GetOwner(typeof(SecurityIdentifier));
+        SecurityIdentifier sid = owner as SecurityIdentifier;
+        if (sid == null)
+        {
+            throw new IOException("Owner SID is missing.");
+        }
+        return sid.Value;
+    }
+
+    private static bool IsAllowedSid(string sid, string currentUserSid)
+    {
+        return String.Equals(sid, currentUserSid, StringComparison.OrdinalIgnoreCase) ||
+            sid == "S-1-5-18" ||
+            sid == "S-1-5-32-544";
+    }
+
+    private static bool HasPresentDacl(byte[] descriptor)
+    {
+        GCHandle pin = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        try
+        {
+            IntPtr sd = pin.AddrOfPinnedObject();
+            bool present;
+            IntPtr pDacl;
+            bool defaulted;
+            if (!GetSecurityDescriptorDacl(sd, out present, out pDacl, out defaulted))
+            {
+                return false;
+            }
+            return present && pDacl != IntPtr.Zero;
+        }
+        finally
+        {
+            pin.Free();
+        }
+    }
+
+    private static bool IsPrivateChild(
+        byte[] descriptor,
+        FileSystemSecurity security,
+        string currentUserSid
+    )
+    {
+        if (!HasPresentDacl(descriptor))
+        {
+            return false;
+        }
+        if (security.AreAccessRulesProtected)
+        {
+            return false;
+        }
+        string owner = GetOwnerSidValue(security);
+        if (!IsAllowedSid(owner, currentUserSid))
+        {
+            return false;
+        }
+        bool currentUserFullControl = false;
+        int ruleCount = 0;
+        foreach (AuthorizationRule rule in security.GetAccessRules(
+            true,
+            true,
+            typeof(SecurityIdentifier)
+        ))
+        {
+            ruleCount += 1;
+            FileSystemAccessRule fsRule = rule as FileSystemAccessRule;
+            if (fsRule == null)
+            {
+                return false;
+            }
+            SecurityIdentifier sid = fsRule.IdentityReference as SecurityIdentifier;
+            if (sid == null || !IsAllowedSid(sid.Value, currentUserSid))
+            {
+                return false;
+            }
+            if (!fsRule.IsInherited)
+            {
+                return false;
+            }
+            if (fsRule.AccessControlType != AccessControlType.Allow)
+            {
+                return false;
+            }
+            if (String.Equals(sid.Value, currentUserSid, StringComparison.OrdinalIgnoreCase) &&
+                (fsRule.FileSystemRights & FileSystemRights.FullControl) == FileSystemRights.FullControl)
+            {
+                currentUserFullControl = true;
+            }
+        }
+        return ruleCount > 0 && currentUserFullControl;
+    }
+
+    private static void AssertPrivateChild(
+        FreeproxyVerifiedHandle handle,
+        string currentUserSid
+    )
+    {
+        byte[] descriptor = handle.ReadSecurityDescriptor();
+        FileSystemSecurity security = CreateFileSystemSecurity(descriptor, handle.IsDirectory);
+        if (!HasPresentDacl(descriptor))
+        {
+            throw new IOException("DACL is missing on " + handle.FinalPath);
+        }
+        string owner = GetOwnerSidValue(security);
+        if (!IsAllowedSid(owner, currentUserSid))
+        {
+            throw new IOException("Owner SID " + owner + " is not allowed on " + handle.FinalPath);
+        }
+        bool currentUserFullControl = false;
+        foreach (AuthorizationRule rule in security.GetAccessRules(
+            true,
+            true,
+            typeof(SecurityIdentifier)
+        ))
+        {
+            FileSystemAccessRule fsRule = rule as FileSystemAccessRule;
+            if (fsRule == null)
+            {
+                throw new IOException("Unexpected ACL rule on " + handle.FinalPath);
+            }
+            if (!fsRule.IsInherited)
+            {
+                throw new IOException("Explicit ACL rule on " + handle.FinalPath);
+            }
+            if (fsRule.AccessControlType != AccessControlType.Allow)
+            {
+                throw new IOException("Non-allow ACL rule on " + handle.FinalPath);
+            }
+            SecurityIdentifier sid = fsRule.IdentityReference as SecurityIdentifier;
+            if (sid == null || !IsAllowedSid(sid.Value, currentUserSid))
+            {
+                throw new IOException("Unexpected ACL SID on " + handle.FinalPath);
+            }
+            if (String.Equals(sid.Value, currentUserSid, StringComparison.OrdinalIgnoreCase) &&
+                (fsRule.FileSystemRights & FileSystemRights.FullControl) == FileSystemRights.FullControl)
+            {
+                currentUserFullControl = true;
+            }
+        }
+        if (!currentUserFullControl)
+        {
+            throw new IOException("Current user FullControl is missing on " + handle.FinalPath);
+        }
+    }
+
+    private static void NormalizeChildAcl(
+        FreeproxyVerifiedHandle handle,
+        string currentUserSid
+    )
+    {
+        byte[] descriptor = handle.ReadSecurityDescriptor();
+        FileSystemSecurity security = CreateFileSystemSecurity(descriptor, handle.IsDirectory);
+        if (IsPrivateChild(descriptor, security, currentUserSid))
+        {
+            return;
+        }
+        string owner = GetOwnerSidValue(security);
+        if (!IsAllowedSid(owner, currentUserSid))
+        {
+            handle.WriteOwner(currentUserSid);
+        }
+        security.SetAccessRuleProtection(false, false);
+        List<FileSystemAccessRule> explicitRules = new List<FileSystemAccessRule>();
+        foreach (AuthorizationRule rule in security.GetAccessRules(
+            true,
+            false,
+            typeof(SecurityIdentifier)
+        ))
+        {
+            FileSystemAccessRule fsRule = rule as FileSystemAccessRule;
+            if (fsRule != null)
+            {
+                explicitRules.Add(fsRule);
+            }
+        }
+        foreach (FileSystemAccessRule rule in explicitRules)
+        {
+            security.RemoveAccessRuleSpecific(rule);
+        }
+        handle.WriteSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), false);
+        AssertPrivateChild(handle, currentUserSid);
+    }
 }
 '@
 }
@@ -55,7 +991,16 @@ function Get-NormalizedFullPath {
     if ([string]::IsNullOrWhiteSpace($Value)) {
         return $null
     }
-    $full = [System.IO.Path]::GetFullPath($Value)
+    $text = $Value.Trim()
+    if ($text.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $text = '\\' + $text.Substring(8)
+    } elseif ($text.StartsWith('\\?\', [System.StringComparison]::Ordinal)) {
+        $text = $text.Substring(4)
+    }
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        return $null
+    }
+    $full = [System.IO.Path]::GetFullPath($text)
     $root = [System.IO.Path]::GetPathRoot($full)
     if ([string]::IsNullOrEmpty($root)) {
         return $full.TrimEnd([char[]]@('\', '/'))
@@ -93,7 +1038,7 @@ function Get-CanonicalLongPath {
     }
     $root = $existing
     $buffer = New-Object System.Text.StringBuilder 32768
-    $length = [FreeproxyLongPathNative]::GetLongPathNameW(
+    $length = [FreeproxyFsNative]::GetLongPathNameW(
         $existing,
         $buffer,
         [uint32]$buffer.Capacity
@@ -108,6 +1053,24 @@ function Get-CanonicalLongPath {
         $root = Join-Path $root $part
     }
     return Get-NormalizedFullPath -Value $root
+}
+
+function Test-SamePath {
+    param(
+        [string]$Left,
+        [string]$Right
+    )
+
+    $leftPath = Get-NormalizedFullPath -Value $Left
+    $rightPath = Get-NormalizedFullPath -Value $Right
+    if ($null -eq $leftPath -or $null -eq $rightPath) {
+        return $false
+    }
+    return [string]::Equals(
+        $leftPath,
+        $rightPath,
+        [System.StringComparison]::OrdinalIgnoreCase
+    )
 }
 
 function Test-SameOrAncestorPath {
@@ -168,18 +1131,6 @@ function Get-MarkerContent {
     return "private-acl-v2|$OwnerSidValue|$FullPath`n"
 }
 
-function Read-PrivateMarkerText {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$LiteralPath
-    )
-
-    return [System.IO.File]::ReadAllText(
-        $LiteralPath,
-        [System.Text.UTF8Encoding]::new($false)
-    )
-}
-
 function New-PrivateRootSecurity {
     param(
         [Parameter(Mandatory = $true)]
@@ -238,328 +1189,263 @@ if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
-$root = Get-Item -LiteralPath $Path -Force
-if (-not $root.PSIsContainer) {
-    throw "FP_HOME is not a directory: $Path"
-}
-if ($root.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-    throw "FP_HOME must not be a symbolic link or junction: $Path"
-}
+$rootHandle = $null
+try {
+    $normalizedInput = Get-NormalizedFullPath -Value $Path
+    if ([string]::IsNullOrWhiteSpace($normalizedInput)) {
+        throw "FP_HOME path is invalid: $Path"
+    }
+    $lexicalLongPath = Get-CanonicalLongPath -Value $normalizedInput
+    if ([string]::IsNullOrWhiteSpace($lexicalLongPath)) {
+        throw "Cannot resolve the canonical path for FP_HOME: $Path"
+    }
+    $volumeRoot = [System.IO.Path]::GetPathRoot($lexicalLongPath)
+    $trimChars = [char[]]@('\', '/')
+    if ($lexicalLongPath.TrimEnd($trimChars) -eq $volumeRoot.TrimEnd($trimChars)) {
+        throw 'FP_HOME must not be a drive or share root.'
+    }
 
-$fullPath = Get-CanonicalLongPath -Value $root.FullName
-if ([string]::IsNullOrWhiteSpace($fullPath)) {
-    throw "Cannot resolve the canonical path for FP_HOME: $Path"
-}
-$volumeRoot = [System.IO.Path]::GetPathRoot($fullPath)
-$trimChars = [char[]]@('\', '/')
-if ($fullPath.TrimEnd($trimChars) -eq $volumeRoot.TrimEnd($trimChars)) {
-    throw 'FP_HOME must not be a drive or share root.'
-}
+    $rootHandle = [FreeproxyFsNative]::OpenAcl(
+        $lexicalLongPath,
+        $null,
+        $null,
+        $true,
+        $false
+    )
+    $fullPath = [FreeproxyFsNative]::NormalizePath($rootHandle.FinalPath)
+    if (-not (Test-SamePath -Left $lexicalLongPath -Right $fullPath)) {
+        throw ("FP_HOME resolves through a reparse point, symbolic link or junction, " +
+            "or an alias (subst/mapped drive): $Path -> $fullPath")
+    }
+    $finalVolumeRoot = [System.IO.Path]::GetPathRoot($fullPath)
+    if ($fullPath.TrimEnd($trimChars) -eq $finalVolumeRoot.TrimEnd($trimChars)) {
+        throw 'FP_HOME must not be a drive or share root.'
+    }
 
-$protectedPaths = @()
-foreach ($envName in @('USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP')) {
-    $value = [System.Environment]::GetEnvironmentVariable($envName)
-    if (-not [string]::IsNullOrWhiteSpace($value)) {
+    $protectedPaths = @()
+    foreach ($envName in @('USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP')) {
+        $value = [System.Environment]::GetEnvironmentVariable($envName)
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            continue
+        }
         $canonical = Get-CanonicalLongPath -Value $value
+        $realPath = $null
         if (-not [string]::IsNullOrWhiteSpace($canonical)) {
+            $realPath = [FreeproxyFsNative]::GetRealPathOrNull($canonical)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($realPath)) {
+            $protectedPaths += $realPath
+        } elseif (-not [string]::IsNullOrWhiteSpace($canonical)) {
             $protectedPaths += $canonical
         } else {
             $protectedPaths += $value
         }
     }
-}
-if (Test-DangerousRootPath -Candidate $fullPath -ProtectedPaths $protectedPaths) {
-    throw "Refusing to change ACLs on a profile/app-data directory or its ancestor: $fullPath"
-}
-
-$systemRoot = $env:SystemRoot
-if ([string]::IsNullOrWhiteSpace($systemRoot)) {
-    throw 'SystemRoot is not set; refusing to run icacls without an absolute path.'
-}
-$icaclsPath = Join-Path $systemRoot 'System32\icacls.exe'
-if (-not (Test-Path -LiteralPath $icaclsPath -PathType Leaf)) {
-    throw "icacls.exe was not found at $icaclsPath"
-}
-
-$marker = Join-Path $fullPath '.freeproxy-acl-v2'
-$ownerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$allowedSidValues = @($ownerSid.Value, 'S-1-5-18', 'S-1-5-32-544')
-
-function Assert-NoReparsePointsInPath {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$LiteralPath
-    )
-
-    $current = [System.IO.Path]::GetFullPath($LiteralPath)
-    while ($true) {
-        $item = Get-Item -LiteralPath $current -Force
-        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing path containing a symbolic link or junction: $current"
-        }
-        $parent = [System.IO.Path]::GetDirectoryName($current)
-        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $current) {
-            break
-        }
-        $current = $parent
+    if (Test-DangerousRootPath -Candidate $fullPath -ProtectedPaths $protectedPaths) {
+        throw "Refusing to change ACLs on a profile/app-data directory or its ancestor: $fullPath"
     }
-}
 
-Assert-NoReparsePointsInPath -LiteralPath $fullPath
+    $marker = Join-Path $fullPath '.freeproxy-acl-v2'
+    $ownerSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+    $allowedSidValues = @($ownerSid.Value, 'S-1-5-18', 'S-1-5-32-544')
 
-function Invoke-Icacls {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string[]]$Arguments
-    )
+    function ConvertTo-FileSystemSecurity {
+        param(
+            [Parameter(Mandatory = $true)]
+            [byte[]]$Descriptor,
+            [bool]$IsDirectory
+        )
 
-    if (-not (Test-Path -LiteralPath $icaclsPath -PathType Leaf)) {
-        throw "icacls.exe is missing: $icaclsPath"
-    }
-    & $icaclsPath @Arguments | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls failed for $($Arguments[0]) (exit code $LASTEXITCODE)"
-    }
-}
-
-function Get-FileSystemAcl {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$LiteralPath
-    )
-
-    $item = Get-Item -LiteralPath $LiteralPath -Force
-    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-        throw "Refusing reparse-point ACL target: $LiteralPath"
-    }
-    if ($item.PSIsContainer) {
-        return [System.IO.Directory]::GetAccessControl($LiteralPath)
-    }
-    return [System.IO.File]::GetAccessControl($LiteralPath)
-}
-
-function Get-OwnerSidValue {
-    param(
-        [Parameter(Mandatory = $true)]
-        [System.Security.AccessControl.FileSystemSecurity]$Acl
-    )
-
-    return $Acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-}
-
-function Assert-PrivateOwner {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$LiteralPath,
-        [Parameter(Mandatory = $true)]
-        [System.Security.AccessControl.FileSystemSecurity]$Acl
-    )
-
-    $owner = Get-OwnerSidValue -Acl $Acl
-    if (-not (Test-PrivateOwnerSid -Sid $owner)) {
-        throw "Owner SID $owner of $LiteralPath is not allowed (expected current user, SYSTEM or Administrators)."
-    }
-}
-
-function Repair-PrivateOwner {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$LiteralPath
-    )
-
-    $acl = Get-FileSystemAcl -LiteralPath $LiteralPath
-    $owner = Get-OwnerSidValue -Acl $acl
-    if (Test-PrivateOwnerSid -Sid $owner) {
-        return
-    }
-    Invoke-Icacls @($LiteralPath, '/setowner', "*$($ownerSid.Value)")
-    $updated = Get-FileSystemAcl -LiteralPath $LiteralPath
-    $newOwner = Get-OwnerSidValue -Acl $updated
-    if (-not (Test-PrivateOwnerSid -Sid $newOwner)) {
-        throw "Could not repair owner of ${LiteralPath}: owner SID $newOwner is not allowed."
-    }
-}
-
-function Assert-PrivateAcl {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$LiteralPath
-    )
-
-    $acl = Get-FileSystemAcl -LiteralPath $LiteralPath
-    Assert-PrivateOwner -LiteralPath $LiteralPath -Acl $acl
-    $rules = $acl.GetAccessRules(
-        $true,
-        $true,
-        [System.Security.Principal.SecurityIdentifier]
-    )
-    foreach ($rule in $rules) {
-        $ruleSid = $rule.IdentityReference.Value
-        if ($ruleSid -notin $allowedSidValues) {
-            throw "Unexpected ACL SID $ruleSid on $LiteralPath."
-        }
-    }
-}
-
-function Set-PrivateRootAcl {
-    Repair-PrivateOwner -LiteralPath $fullPath
-    $existing = Get-FileSystemAcl -LiteralPath $fullPath
-    Assert-PrivateOwner -LiteralPath $fullPath -Acl $existing
-    $owner = $existing.GetOwner([System.Security.Principal.SecurityIdentifier])
-    $security = New-PrivateRootSecurity -OwnerSid $owner
-    # Persist once: the old DACL stays intact if building or applying fails.
-    [System.IO.Directory]::SetAccessControl($fullPath, $security)
-    Assert-PrivateAcl -LiteralPath $fullPath
-}
-
-function Set-InheritedPrivateAcl {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$LiteralPath
-    )
-
-    $item = Get-Item -LiteralPath $LiteralPath -Force
-    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-        throw "Refusing reparse-point ACL target: $LiteralPath"
-    }
-    $isDirectory = $item.PSIsContainer
-    $acl = if ($isDirectory) {
-        [System.IO.Directory]::GetAccessControl($LiteralPath)
-    } else {
-        [System.IO.File]::GetAccessControl($LiteralPath)
-    }
-    $owner = Get-OwnerSidValue -Acl $acl
-    if (-not (Test-PrivateOwnerSid -Sid $owner)) {
-        Repair-PrivateOwner -LiteralPath $LiteralPath
-        $acl = if ($isDirectory) {
-            [System.IO.Directory]::GetAccessControl($LiteralPath)
+        $security = if ($IsDirectory) {
+            New-Object System.Security.AccessControl.DirectorySecurity
         } else {
-            [System.IO.File]::GetAccessControl($LiteralPath)
+            New-Object System.Security.AccessControl.FileSecurity
         }
+        $security.SetSecurityDescriptorBinaryForm($Descriptor)
+        return $security
     }
-    Assert-PrivateOwner -LiteralPath $LiteralPath -Acl $acl
-    # Enable inheritance and drop explicit rules in memory, then persist once.
-    $acl.SetAccessRuleProtection($false, $false)
-    $explicitRules = @(
-        $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])
-    )
-    foreach ($rule in $explicitRules) {
-        $acl.RemoveAccessRuleSpecific($rule)
-    }
-    if ($isDirectory) {
-        [System.IO.Directory]::SetAccessControl($LiteralPath, $acl)
-    } else {
-        [System.IO.File]::SetAccessControl($LiteralPath, $acl)
-    }
-    Assert-PrivateAcl -LiteralPath $LiteralPath
-}
 
-function Remove-LegacyMarker {
-    $legacyMarker = Join-Path $fullPath '.freeproxy-acl-v1'
-    if (Test-Path -LiteralPath $legacyMarker) {
-        $legacyItem = Get-Item -LiteralPath $legacyMarker -Force
-        if (-not $legacyItem.PSIsContainer -and
-            -not ($legacyItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-            Remove-Item -LiteralPath $legacyMarker -Force -ErrorAction Stop
+    function Get-OwnerSidValue {
+        param(
+            [Parameter(Mandatory = $true)]
+            [System.Security.AccessControl.FileSystemSecurity]$Acl
+        )
+
+        return $Acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    }
+
+    function Assert-PrivateSecurity {
+        param(
+            [Parameter(Mandatory = $true)]
+            [string]$Label,
+            [Parameter(Mandatory = $true)]
+            [System.Security.AccessControl.FileSystemSecurity]$Security,
+            [bool]$RequireCurrentUserFullControl = $true
+        )
+
+        $owner = Get-OwnerSidValue -Acl $Security
+        if (-not (Test-PrivateOwnerSid -Sid $owner)) {
+            throw "Owner SID $owner of $Label is not allowed (expected current user, SYSTEM or Administrators)."
         }
+        $currentFullControl = $false
+        $fullRights = [System.Security.AccessControl.FileSystemRights]::FullControl
+        $rules = $Security.GetAccessRules(
+            $true,
+            $true,
+            [System.Security.Principal.SecurityIdentifier]
+        )
+        foreach ($rule in $rules) {
+            $ruleSid = $rule.IdentityReference.Value
+            if ($ruleSid -notin $allowedSidValues) {
+                throw "Unexpected ACL SID $ruleSid on $Label."
+            }
+            if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+                $ruleSid -eq $ownerSid.Value -and
+                $rule.FileSystemRights -eq $fullRights) {
+                $currentFullControl = $true
+            }
+        }
+        if ($RequireCurrentUserFullControl -and -not $currentFullControl) {
+            throw "Current user FullControl is missing on $Label."
+        }
+    }
+
+    function Set-HandlePrivateAcl {
+        param(
+            [Parameter(Mandatory = $true)]
+            $Handle,
+            [bool]$IsRoot
+        )
+
+        $descriptor = $Handle.ReadSecurityDescriptor()
+        $security = ConvertTo-FileSystemSecurity -Descriptor $descriptor -IsDirectory $Handle.IsDirectory
+        $owner = Get-OwnerSidValue -Acl $security
+        if ($IsRoot) {
+            if (Test-PrivateOwnerSid -Sid $owner) {
+                $ownerObject = $security.GetOwner([System.Security.Principal.SecurityIdentifier])
+            } else {
+                $Handle.WriteOwner($ownerSid.Value)
+                $ownerObject = [System.Security.Principal.SecurityIdentifier]::new($ownerSid.Value)
+            }
+            $newSecurity = New-PrivateRootSecurity -OwnerSid $ownerObject
+            $Handle.WriteSecurityDescriptor($newSecurity.GetSecurityDescriptorBinaryForm(), $false)
+            $verified = ConvertTo-FileSystemSecurity -Descriptor $Handle.ReadSecurityDescriptor() -IsDirectory $Handle.IsDirectory
+            if (-not $verified.AreAccessRulesProtected) {
+                throw "Root DACL is not protected: $($Handle.FinalPath)"
+            }
+        } else {
+            if (-not (Test-PrivateOwnerSid -Sid $owner)) {
+                $Handle.WriteOwner($ownerSid.Value)
+            }
+            $security.SetAccessRuleProtection($false, $false)
+            $explicitRules = @(
+                $security.GetAccessRules(
+                    $true,
+                    $false,
+                    [System.Security.Principal.SecurityIdentifier]
+                )
+            )
+            foreach ($rule in $explicitRules) {
+                $security.RemoveAccessRuleSpecific($rule)
+            }
+            $Handle.WriteSecurityDescriptor($security.GetSecurityDescriptorBinaryForm(), $false)
+            $verified = ConvertTo-FileSystemSecurity -Descriptor $Handle.ReadSecurityDescriptor() -IsDirectory $Handle.IsDirectory
+        }
+        Assert-PrivateSecurity -Label $Handle.FinalPath -Security $verified -RequireCurrentUserFullControl $true
+    }
+
+    function Set-PrivateMarker {
+        param(
+            [Parameter(Mandatory = $true)]
+            [string]$MarkerPath,
+            [Parameter(Mandatory = $true)]
+            [string]$ExpectedParentFinal,
+            [Parameter(Mandatory = $true)]
+            [string]$MarkerName
+        )
+
+        $existing = $null
+        $handle = $null
+        try {
+            $existing = [FreeproxyFsNative]::TryOpenMarker(
+                $MarkerPath,
+                $ExpectedParentFinal,
+                $MarkerName
+            )
+            if ($null -ne $existing) {
+                $existingSecurity = ConvertTo-FileSystemSecurity -Descriptor $existing.ReadSecurityDescriptor() -IsDirectory $false
+                $existingOwner = Get-OwnerSidValue -Acl $existingSecurity
+                if (-not (Test-MarkerOwnerAllowed -Sid $existingOwner)) {
+                    $existing.DeleteOnClose()
+                    $existing.Dispose()
+                    $existing = $null
+                } else {
+                    $handle = $existing
+                    $existing = $null
+                }
+            }
+            if ($null -eq $handle) {
+                $handle = [FreeproxyFsNative]::CreateMarker(
+                    $MarkerPath,
+                    $ExpectedParentFinal,
+                    $MarkerName
+                )
+            }
+            $content = Get-MarkerContent -OwnerSidValue $ownerSid.Value -FullPath $fullPath
+            $encoding = [System.Text.UTF8Encoding]::new($false)
+            $bytes = $encoding.GetBytes($content)
+            $handle.WriteAllBytes($bytes)
+            Set-HandlePrivateAcl -Handle $handle -IsRoot $false
+            $stored = $encoding.GetString($handle.ReadAllBytes())
+            if ($stored -cne $content) {
+                throw 'ACL marker content verification failed.'
+            }
+            $verified = ConvertTo-FileSystemSecurity -Descriptor $handle.ReadSecurityDescriptor() -IsDirectory $false
+            $markerOwner = Get-OwnerSidValue -Acl $verified
+            if (-not (Test-MarkerOwnerAllowed -Sid $markerOwner)) {
+                throw "ACL marker owner is not allowed: $markerOwner"
+            }
+            Assert-PrivateSecurity -Label $MarkerPath -Security $verified -RequireCurrentUserFullControl $true
+        } finally {
+            if ($null -ne $existing) {
+                $existing.Dispose()
+            }
+            if ($null -ne $handle) {
+                $handle.Dispose()
+            }
+        }
+    }
+
+    function Remove-LegacyMarker {
+        param(
+            [Parameter(Mandatory = $true)]
+            [string]$ExpectedParentFinal
+        )
+
+        $legacyPath = Join-Path $ExpectedParentFinal '.freeproxy-acl-v1'
+        $legacyHandle = $null
+        try {
+            $legacyHandle = [FreeproxyFsNative]::TryOpenMarker(
+                $legacyPath,
+                $ExpectedParentFinal,
+                '.freeproxy-acl-v1'
+            )
+            if ($null -ne $legacyHandle) {
+                $legacyHandle.DeleteOnClose()
+            }
+        } finally {
+            if ($null -ne $legacyHandle) {
+                $legacyHandle.Dispose()
+            }
+        }
+    }
+
+    Set-HandlePrivateAcl -Handle $rootHandle -IsRoot $true
+    [FreeproxyFsNative]::NormalizeTree($rootHandle, $ownerSid.Value)
+    Set-PrivateMarker -MarkerPath $marker -ExpectedParentFinal $fullPath -MarkerName '.freeproxy-acl-v2'
+    Remove-LegacyMarker -ExpectedParentFinal $fullPath
+} finally {
+    if ($null -ne $rootHandle) {
+        $rootHandle.Dispose()
     }
 }
-
-# A marker is trusted only when its owner is the current user, SYSTEM or
-# Administrators, its content binds the current user SID, and it has no
-# permissive ACEs. This prevents another writer in a shared FP_HOME from
-# planting a marker to bypass the first-run recursive ACL repair.
-if (Test-Path -LiteralPath $marker) {
-    $markerItem = Get-Item -LiteralPath $marker -Force
-    if ($markerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-        throw "Refusing reparse-point ACL marker: $marker"
-    }
-    if ($markerItem.PSIsContainer) {
-        throw "ACL marker is not a file: $marker"
-    }
-    $markerAcl = Get-FileSystemAcl -LiteralPath $marker
-    $markerOwner = Get-OwnerSidValue -Acl $markerAcl
-    $markerContent = Read-PrivateMarkerText -LiteralPath $marker
-    $markerRulesArePrivate = $true
-    $markerRules = $markerAcl.GetAccessRules(
-        $true,
-        $true,
-        [System.Security.Principal.SecurityIdentifier]
-    )
-    foreach ($rule in $markerRules) {
-        $ruleSid = $rule.IdentityReference.Value
-        if ($ruleSid -notin $allowedSidValues) {
-            $markerRulesArePrivate = $false
-            break
-        }
-    }
-    $expectedMarker = Get-MarkerContent -OwnerSidValue $ownerSid.Value -FullPath $fullPath
-    $markerIsTrusted = (Test-MarkerOwnerAllowed -Sid $markerOwner) -and $markerRulesArePrivate
-    $markerIsTrusted = $markerIsTrusted -and ($markerContent -ceq $expectedMarker)
-    if ($markerIsTrusted) {
-        # Ensure the root and marker stay private on every invocation. Existing
-        # descendants were normalized before this marker was written.
-        Set-PrivateRootAcl
-        Assert-PrivateAcl -LiteralPath $marker
-        Remove-LegacyMarker
-        exit 0
-    }
-}
-
-Set-PrivateRootAcl
-
-$pending = New-Object System.Collections.Stack
-$pending.Push($fullPath)
-while ($pending.Count -gt 0) {
-    $directoryPath = [string]$pending.Pop()
-    $directoryItem = Get-Item -LiteralPath $directoryPath -Force
-    if ($directoryItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-        throw "Refusing to change ACLs below FP_HOME containing reparse points: $directoryPath"
-    }
-    $entries = @(Get-ChildItem -LiteralPath $directoryItem.FullName -Force -ErrorAction Stop)
-    foreach ($entry in $entries) {
-        if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to change ACLs below FP_HOME containing reparse points: $($entry.FullName)"
-        }
-        $entryItem = Get-Item -LiteralPath $entry.FullName -Force
-        if ($entryItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to change ACLs below FP_HOME containing reparse points: $($entry.FullName)"
-        }
-        $entryPath = Get-CanonicalLongPath -Value $entryItem.FullName
-        if ([string]::IsNullOrWhiteSpace($entryPath)) {
-            throw "Cannot resolve the canonical child path below FP_HOME: $($entry.FullName)"
-        }
-        Set-InheritedPrivateAcl -LiteralPath $entryPath
-        if ($entryItem.PSIsContainer) {
-            $pending.Push($entryPath)
-        }
-    }
-}
-
-if (Test-Path -LiteralPath $marker) {
-    $markerItem = Get-Item -LiteralPath $marker -Force
-    if ($markerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-        throw "Refusing reparse-point ACL marker: $marker"
-    }
-    if ($markerItem.PSIsContainer) {
-        throw "ACL marker is not a file: $marker"
-    }
-    $markerOwner = Get-OwnerSidValue -Acl (Get-FileSystemAcl -LiteralPath $marker)
-    if (-not (Test-MarkerOwnerAllowed -Sid $markerOwner)) {
-        Remove-Item -LiteralPath $marker -Force
-    }
-}
-[System.IO.File]::WriteAllText(
-    $marker,
-    (Get-MarkerContent -OwnerSidValue $ownerSid.Value -FullPath $fullPath),
-    [System.Text.UTF8Encoding]::new($false)
-)
-Set-InheritedPrivateAcl -LiteralPath $marker
-$markerAcl = Get-FileSystemAcl -LiteralPath $marker
-$markerOwner = Get-OwnerSidValue -Acl $markerAcl
-if (-not (Test-MarkerOwnerAllowed -Sid $markerOwner)) {
-    throw "ACL marker owner is not allowed: $markerOwner"
-}
-Assert-PrivateAcl -LiteralPath $marker
-
-Remove-LegacyMarker

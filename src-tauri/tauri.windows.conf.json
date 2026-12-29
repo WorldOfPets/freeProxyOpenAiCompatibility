@@ -15,7 +15,8 @@
     },
     "resources": {
       "runtime/runtime.zip": "runtime.zip",
-      "../packaging/portable/restrict-acl.ps1": "restrict-acl.ps1"
+      "../packaging/portable/restrict-acl.ps1": "restrict-acl.ps1",
+      "../packaging/portable/delete-app-data.ps1": "delete-app-data.ps1"
     }
   }
 }

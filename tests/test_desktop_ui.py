@@ -340,11 +340,25 @@ def test_windows_tauri_config_targets_nsis_current_user_and_acl_resource() -> No
     assert hooks_path == (TAURI_DIR / "windows" / "installer-hooks.nsh").resolve()
     assert hooks_path.is_file()
     hooks_text = _read(hooks_path)
-    assert "!macro NSIS_HOOK_POSTUNINSTALL" in hooks_text
+    assert "!macro NSIS_HOOK_PREUNINSTALL" in hooks_text
+    assert "NSIS_HOOK_POSTUNINSTALL" not in hooks_text
     assert "$DeleteAppDataCheckboxState = 1" in hooks_text
     assert "$UpdateMode <> 1" in hooks_text
-    assert r"$LOCALAPPDATA\FreeProxyAPI\data" in hooks_text
-    assert "RmDir /r" in hooks_text
+    assert r"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" in hooks_text
+    assert r'"$INSTDIR\delete-app-data.ps1"' in hooks_text
+    assert r'-DataDir "$LOCALAPPDATA\FreeProxyAPI\data"' in hooks_text
+    check_index = hooks_text.index("CheckIfAppIsRunning")
+    delete_index = hooks_text.index("delete-app-data.ps1")
+    assert check_index < delete_index
+    assert (
+        '!insertmacro CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"'
+        in hooks_text
+    )
+    assert "nsExec::ExecToStack" in hooks_text
+    assert "SetErrorLevel 2" in hooks_text
+    assert "${Silent}" in hooks_text
+    assert "Abort" in hooks_text
+    assert "RmDir /r" not in hooks_text
     webview = windows["webviewInstallMode"]
     assert webview == {"type": "embedBootstrapper", "silent": True}
     resources = bundle["resources"]
@@ -354,6 +368,24 @@ def test_windows_tauri_config_targets_nsis_current_user_and_acl_resource() -> No
     acl_path = (TAURI_DIR / acl_source).resolve()
     assert acl_path == (ROOT / "packaging" / "portable" / "restrict-acl.ps1").resolve()
     assert acl_path.is_file()
+    delete_source = "../packaging/portable/delete-app-data.ps1"
+    assert resources[delete_source] == "delete-app-data.ps1"
+    delete_path = (TAURI_DIR / delete_source).resolve()
+    assert delete_path == (ROOT / "packaging" / "portable" / "delete-app-data.ps1").resolve()
+    assert delete_path.is_file()
+    delete_text = _read(delete_path)
+    for needle in (
+        "Win32_Process",
+        "Get-CimInstance",
+        "taskkill",
+        "Assert-NoReparseAncestors",
+        "Assert-NoReparseTree",
+        "LOCALAPPDATA",
+        r"FreeProxyAPI\data",
+        "DataDir",
+        "AddSeconds(15)",
+    ):
+        assert needle in delete_text, needle
     platform_src = _read(TAURI_SRC / "platform.rs")
     match = re.search(r'ACL_SCRIPT_RESOURCE:\s*&str\s*=\s*"([^"]+)"', platform_src)
     assert match is not None and match.group(1) == resources[acl_source]

@@ -732,6 +732,16 @@ def _windows_short_path(path: Path) -> str:
     return buffer.value[:length]
 
 
+def _free_drive_letter() -> str | None:
+    import ctypes
+
+    mask = ctypes.windll.kernel32.GetLogicalDrives()
+    for index in range(3, 26):  # D: through Z:
+        if not (mask & (1 << index)):
+            return chr(ord("A") + index)
+    return None
+
+
 def _powershell_acl_command(acl_script: Path, path: Path) -> list[str]:
     return [
         "powershell",
@@ -825,14 +835,25 @@ def test_windows_acl_normalizes_preexisting_protected_children() -> None:
         )
 
         acl_command = _powershell_acl_command(acl_script, home)
-        # First invocation repairs ACLs; the second validates the v2 marker fast path.
-        for _ in range(2):
-            subprocess.run(
-                acl_command,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+        # Both invocations repair ACLs; the v2 marker is a fingerprint, not a skip.
+        subprocess.run(
+            acl_command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [icacls, str(env_file), "/grant", f"{everyone}:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            acl_command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
         check_acl = r"""
 $ErrorActionPreference = 'Stop'
@@ -889,26 +910,31 @@ def test_portable_bootstrap_uses_absolute_powershell_and_no_bare_fallback() -> N
     assert "\npowershell " not in text.replace("\r\n", "\n").lower()
 
 
-def test_restrict_acl_script_uses_atomic_acl_marker_v2_and_absolute_icacls() -> None:
+def test_restrict_acl_script_uses_handle_based_acl_marker_v2() -> None:
     text = (ROOT / "packaging/portable/restrict-acl.ps1").read_text(encoding="utf-8")
-    assert "$env:SystemRoot" in text
-    assert "Join-Path $systemRoot 'System32\\icacls.exe'" in text
-    assert "& $icaclsPath @Arguments" in text
-    assert "'/setowner'" in text
-    assert "'/reset'" not in text
-    assert "'/T'" not in text
+    assert "icacls" not in text.lower()
+    assert "CreateFileW" in text
+    assert "GetSecurityInfo" in text
+    assert "SetSecurityInfo" in text
+    assert "GetFinalPathNameByHandleW" in text
+    assert "FILE_FLAG_OPEN_REPARSE_POINT" in text
+    assert "SetAccessRuleProtection" in text
+    assert "NormalizeTree" in text
+    assert "InitializeAcl" in text
+    assert "WriteOwner" in text
+    assert "WriteSecurityDescriptor" in text
     assert "Test-PrivateOwnerSid" in text
     assert "Test-MarkerOwnerAllowed" in text
-    assert "Assert-NoReparsePointsInPath" in text
+    assert "Test-DangerousRootPath" in text
+    assert "Test-SamePath" in text
     assert "Get-CanonicalLongPath" in text
     assert "GetLongPathNameW" in text
     assert "Remove-LegacyMarker" in text
     assert "New-PrivateRootSecurity" in text
-    assert "SetAccessControl" in text
-    assert "Test-DangerousRootPath" in text
-    assert "Read-PrivateMarkerText" in text
     assert ".freeproxy-acl-v2" in text
     assert "private-acl-v2" in text
+    assert "fast path" not in text.lower()
+    assert "markerIsTrusted" not in text
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL dot-source helper test")
@@ -973,11 +999,8 @@ def test_windows_acl_dot_source_helpers() -> None:
             'if ($expected -ne "private-acl-v2|$me|$cyrillicPath`n") {\n'
             "  throw 'marker content mismatch'\n"
             "}\n"
-            "$markerProbe = Join-Path $env:FP_ACL_TEST_ROOT 'данные-маркер.txt'\n"
-            "[System.IO.File]::WriteAllText($markerProbe, $expected, "
-            "[System.Text.UTF8Encoding]::new($false))\n"
-            "if ((Read-PrivateMarkerText -LiteralPath $markerProbe) -cne $expected) {\n"
-            "  throw 'UTF-8 marker read mismatch'\n"
+            "if (-not (Test-SamePath -Left '\\\\?\\C:\\Temp\\data' -Right 'c:\\temp\\data')) {\n"
+            "  throw 'extended prefix normalization mismatch'\n"
             "}\n"
             "Write-Output 'acl helpers ok'\n",
             encoding="utf-8-sig",
@@ -1167,7 +1190,7 @@ def test_windows_acl_rejects_junction_child() -> None:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL v2 marker test")
-def test_windows_acl_cyrillic_marker_v2_and_fast_path() -> None:
+def test_windows_acl_cyrillic_marker_v2_always_repairs() -> None:
     acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
     base = _acl_test_dir()
     try:
@@ -1233,12 +1256,404 @@ def test_windows_acl_cyrillic_marker_v2_and_fast_path() -> None:
         )
         second_seconds = time.monotonic() - started
         assert second.returncode == 0, second.stdout + second.stderr
-        # A full walk would strip the explicit Everyone ACE; the v2 marker fast
-        # path must leave it alone, finish quickly, and clean up legacy v1.
-        assert "S-1-1-0" in _acl_sids(child)
+        # Every invocation walks all descendants: the weakened child is fixed
+        # and the marker is rewritten (never used as a skip).
+        assert "S-1-1-0" not in _acl_sids(child)
         assert not legacy.exists()
-        assert second_seconds < 5.0, (first_seconds, second_seconds)
+        assert marker.read_bytes().decode("utf-8") == marker_text
         print(f"acl timings: first={first_seconds:.2f}s second={second_seconds:.2f}s")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL extended-prefix test")
+def test_windows_acl_accepts_extended_prefix_and_rejects_protected_extended() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        extended_home = Path("\\\\?\\" + str(home))
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, extended_home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        marker = home / ".freeproxy-acl-v2"
+        assert marker.is_file()
+        marker_text = marker.read_text(encoding="utf-8")
+        parts = marker_text.rstrip("\n").split("|", 2)
+        assert parts[0] == "private-acl-v2"
+        assert os.path.samefile(parts[2], home)
+        assert "\\\\?\\" not in parts[2]
+
+        profile = base / "profile"
+        local = profile / "AppData" / "Local"
+        roaming = profile / "AppData" / "Roaming"
+        temp_root = local / "Temp"
+        for directory in (local, roaming, temp_root):
+            directory.mkdir(parents=True, exist_ok=True)
+        environment = dict(os.environ)
+        environment["USERPROFILE"] = str(profile)
+        environment["LOCALAPPDATA"] = str(local)
+        environment["APPDATA"] = str(roaming)
+        environment["TEMP"] = str(temp_root)
+        environment["TMP"] = str(temp_root)
+        protected_extended = Path("\\\\?\\" + str(profile))
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, protected_extended),
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        output = (completed.stdout + completed.stderr).lower()
+        assert "refusing to change acls" in output, output
+        assert not (profile / ".freeproxy-acl-v2").exists()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL subst alias test")
+def test_windows_acl_rejects_subst_aliases() -> None:
+    letter = _free_drive_letter()
+    if letter is None:
+        pytest.skip("no free drive letter for subst alias test")
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    subst_root = f"{letter}:"
+    try:
+        data = base / "data"
+        profile = base / "profile"
+        (profile / "AppData" / "Local").mkdir(parents=True)
+        (profile / "AppData" / "Roaming").mkdir(parents=True)
+        data.mkdir()
+        created = subprocess.run(
+            ["subst", subst_root, str(base)],
+            capture_output=True,
+            text=True,
+        )
+        assert created.returncode == 0, created.stdout + created.stderr
+        try:
+            completed = subprocess.run(
+                _powershell_acl_command(acl_script, Path(f"{letter}:\\data")),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode != 0, completed.stdout + completed.stderr
+            output = (completed.stdout + completed.stderr).lower()
+            assert "reparse" in output or "symbolic link or junction" in output
+            assert not (data / ".freeproxy-acl-v2").exists()
+
+            environment = dict(os.environ)
+            environment["USERPROFILE"] = str(profile)
+            environment["LOCALAPPDATA"] = str(profile / "AppData" / "Local")
+            environment["APPDATA"] = str(profile / "AppData" / "Roaming")
+            environment["TEMP"] = str(profile / "AppData" / "Local" / "Temp")
+            environment["TMP"] = str(profile / "AppData" / "Local" / "Temp")
+            completed = subprocess.run(
+                _powershell_acl_command(acl_script, Path(f"{letter}:\\profile")),
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode != 0, completed.stdout + completed.stderr
+            output = (completed.stdout + completed.stderr).lower()
+            assert "reparse" in output or "symbolic link or junction" in output
+            assert not (profile / ".freeproxy-acl-v2").exists()
+        finally:
+            cleanup = subprocess.run(
+                ["subst", subst_root, "/D"],
+                capture_output=True,
+                text=True,
+            )
+            assert cleanup.returncode == 0, cleanup.stdout + cleanup.stderr
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows delete-data helper test")
+def test_windows_delete_app_data_stops_fake_process_and_removes_dir() -> None:
+    helper = ROOT / "packaging/portable/delete-app-data.ps1"
+    base = _acl_test_dir()
+    process = None
+    try:
+        data = base / "FreeProxyAPI" / "data"
+        fake_dir = data / "runtime" / "python"
+        fake_dir.mkdir(parents=True)
+        fake_exe = fake_dir / "fake-gateway.exe"
+        shutil.copy2(Path(os.environ["SYSTEMROOT"]) / "System32" / "ping.exe", fake_exe)
+        short_base = _windows_short_path(base)
+        short_exe = _windows_short_path(fake_exe)
+        environment = dict(os.environ)
+        environment["LOCALAPPDATA"] = (
+            short_base if short_base.lower() != str(base).lower() else str(base)
+        )
+        launch_exe = short_exe if short_exe.lower() != str(fake_exe).lower() else str(fake_exe)
+        process = subprocess.Popen(
+            [launch_exe, "-n", "60", "127.0.0.1"],
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        time.sleep(0.7)
+        assert process.poll() is None
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(helper),
+                "-DataDir",
+                str(data),
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        process.wait(timeout=10)
+        assert process.returncode is not None and process.returncode != 0
+        assert not data.exists()
+        assert (base / "FreeProxyAPI").is_dir()
+
+        wrong = base / "wrong"
+        wrong.mkdir()
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(helper),
+                "-DataDir",
+                str(wrong),
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert completed.returncode != 0
+        assert "Refusing to delete unexpected data directory" in (
+            completed.stdout + completed.stderr
+        )
+        assert wrong.is_dir()
+
+        linked_data = base / "FreeProxyAPI" / "data"
+        linked_data.mkdir(parents=True)
+        outside = base / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep\n", encoding="utf-8")
+        link = linked_data / "linked"
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+            capture_output=True,
+            text=True,
+        )
+        assert created.returncode == 0, created.stdout + created.stderr
+        try:
+            completed = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(helper),
+                    "-DataDir",
+                    str(linked_data),
+                ],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert completed.returncode != 0
+            output = (completed.stdout + completed.stderr).lower()
+            assert "reparse" in output or "symbolic link or junction" in output
+            assert linked_data.exists()
+            assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+        finally:
+            subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True, text=True)
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows delete-data junction test")
+def test_windows_delete_app_data_rejects_junction_data_dir() -> None:
+    helper = ROOT / "packaging/portable/delete-app-data.ps1"
+    base = _acl_test_dir()
+    try:
+        local = base / "local"
+        local.mkdir()
+        outside = base / "outside"
+        outside.mkdir()
+        sentinel = outside / "sentinel.txt"
+        sentinel.write_text("keep\n", encoding="utf-8")
+        install = local / "FreeProxyAPI"
+        install.mkdir()
+        data_link = install / "data"
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(data_link), str(outside)],
+            capture_output=True,
+            text=True,
+        )
+        assert created.returncode == 0, created.stdout + created.stderr
+        try:
+            environment = dict(os.environ)
+            environment["LOCALAPPDATA"] = str(local)
+            completed = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(helper),
+                    "-DataDir",
+                    str(data_link),
+                ],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert completed.returncode != 0, completed.stdout + completed.stderr
+            output = (completed.stdout + completed.stderr).lower()
+            assert "reparse" in output or "junction" in output or "symbolic link" in output
+            assert outside.is_dir()
+            assert sentinel.read_text(encoding="utf-8") == "keep\n"
+        finally:
+            subprocess.run(["cmd", "/c", "rmdir", str(data_link)], capture_output=True, text=True)
+
+        local2 = base / "local2"
+        local2.mkdir()
+        outside_parent = base / "outside-parent"
+        (outside_parent / "data").mkdir(parents=True)
+        sentinel2 = outside_parent / "data" / "sentinel.txt"
+        sentinel2.write_text("keep\n", encoding="utf-8")
+        parent_link = local2 / "FreeProxyAPI"
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(parent_link), str(outside_parent)],
+            capture_output=True,
+            text=True,
+        )
+        assert created.returncode == 0, created.stdout + created.stderr
+        try:
+            environment = dict(os.environ)
+            environment["LOCALAPPDATA"] = str(local2)
+            completed = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(helper),
+                    "-DataDir",
+                    str(parent_link / "data"),
+                ],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert completed.returncode != 0, completed.stdout + completed.stderr
+            output = (completed.stdout + completed.stderr).lower()
+            assert "reparse" in output or "junction" in output or "symbolic link" in output
+            assert (outside_parent / "data").is_dir()
+            assert sentinel2.read_text(encoding="utf-8") == "keep\n"
+        finally:
+            subprocess.run(["cmd", "/c", "rmdir", str(parent_link)], capture_output=True, text=True)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL null DACL test")
+def test_windows_acl_repairs_null_dacl_child() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        child_dir = home / "child"
+        child_dir.mkdir(parents=True)
+        child_file = child_dir / "file.txt"
+        child_file.write_text("keep\n", encoding="utf-8")
+        probe = base / "set_null_dacl.ps1"
+        probe.write_text(
+            "param([string]$Path)\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            "Add-Type -TypeDefinition @'\n"
+            "using System;\n"
+            "using System.Runtime.InteropServices;\n"
+            "public static class NullDaclNative {\n"
+            '  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]\n'
+            "  static extern uint SetNamedSecurityInfoW(string pObjectName, int ObjectType,"
+            " uint SecurityInfo, IntPtr psidOwner, IntPtr psidGroup, IntPtr pDacl, IntPtr pSacl);\n"
+            "  public static void SetNull(string path) {\n"
+            "    uint err = SetNamedSecurityInfoW(path, 1, 0x4, IntPtr.Zero, IntPtr.Zero,"
+            " IntPtr.Zero, IntPtr.Zero);\n"
+            "    if (err != 0) throw new System.ComponentModel.Win32Exception((int)err);\n"
+            "  }\n"
+            "}\n"
+            "'@\n"
+            "[NullDaclNative]::SetNull($Path)\n",
+            encoding="utf-8",
+        )
+        for target in (child_dir, child_file):
+            nulled = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(probe),
+                    "-Path",
+                    str(target),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert nulled.returncode == 0, nulled.stdout + nulled.stderr
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        me = _powershell_acl_target_query(
+            home,
+            "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+        ).strip()
+        allowed = {me, "S-1-5-18", "S-1-5-32-544"}
+        for target in (child_dir, child_file):
+            assert _acl_owner(target) in allowed
+            sids = _acl_sids(target)
+            assert sids and sids <= allowed, sids
+        assert child_file.read_text(encoding="utf-8") == "keep\n"
     finally:
         shutil.rmtree(base, ignore_errors=True)
 

@@ -394,19 +394,38 @@ jobs:
           Assert-True ($null -ne $installer) "installer exists"
           $installDir = Join-Path $env:LOCALAPPDATA 'FreeProxyAPI'
           $dataDir = Join-Path $installDir 'data'
-          $install = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
-          Assert-True ($install.ExitCode -eq 0) "reinstall exit code $($install.ExitCode)"
-          Assert-True (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) "FreeProxyAPI.exe reinstalled"
-          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
-          Set-Content -Path (Join-Path $dataDir 'delete-me.txt') -Value 'data'
-          $uninstaller = Join-Path $installDir 'uninstall.exe'
-          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S', '/DELETEAPPDATA' -Wait -PassThru
-          Assert-True ($uninstall.ExitCode -eq 0) "silent delete-data uninstall exit code $($uninstall.ExitCode)"
-          $deadline = (Get-Date).AddSeconds(60)
-          while (((Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) -or (Test-Path $uninstaller) -or (Test-Path $dataDir)) -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 500
+          $fakeProcess = $null
+          try {
+            $install = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+            Assert-True ($install.ExitCode -eq 0) "reinstall exit code $($install.ExitCode)"
+            Assert-True (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) "FreeProxyAPI.exe reinstalled"
+            Assert-True (Test-Path (Join-Path $installDir 'delete-app-data.ps1')) "delete-app-data.ps1 resource installed"
+            New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+            Set-Content -Path (Join-Path $dataDir 'delete-me.txt') -Value 'data'
+            $fakeDir = Join-Path $dataDir 'runtime\python'
+            New-Item -ItemType Directory -Force -Path $fakeDir | Out-Null
+            $fakeExe = Join-Path $fakeDir 'fake-gateway.exe'
+            Copy-Item (Join-Path $env:SystemRoot 'System32\ping.exe') $fakeExe -Force
+            $fakeProcess = Start-Process -FilePath $fakeExe -ArgumentList '-n', '60', '127.0.0.1' -PassThru -WindowStyle Hidden
+            Start-Sleep -Milliseconds 700
+            Assert-True (-not $fakeProcess.HasExited) "fake process running from data directory"
+            $uninstaller = Join-Path $installDir 'uninstall.exe'
+            $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S', '/DELETEAPPDATA' -Wait -PassThru
+            Assert-True ($uninstall.ExitCode -eq 0) "silent delete-data uninstall exit code $($uninstall.ExitCode)"
+            $deadline = (Get-Date).AddSeconds(60)
+            while (((Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) -or (Test-Path $uninstaller) -or (Test-Path $dataDir)) -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Milliseconds 500
+            }
+            Assert-True ($null -eq (Get-Process -Id $fakeProcess.Id -ErrorAction SilentlyContinue)) "fake process stopped by delete-data helper"
+            Assert-True (-not (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe'))) "FreeProxyAPI.exe removed after delete-data uninstall"
+            Assert-True (-not (Test-Path $dataDir)) "data directory removed by /DELETEAPPDATA"
+            Assert-True (Test-Path $installDir) "parent install directory kept for portable data"
+            Assert-True (Test-Path (Join-Path $installDir 'portable-sentinel.txt')) "portable sentinel preserved by /DELETEAPPDATA"
+          } finally {
+            if ($null -ne $fakeProcess -and $null -ne (Get-Process -Id $fakeProcess.Id -ErrorAction SilentlyContinue)) {
+              & taskkill.exe /PID $fakeProcess.Id /T /F | Out-Null
+            }
+            if (Test-Path -LiteralPath $dataDir) {
+              Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
           }
-          Assert-True (-not (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe'))) "FreeProxyAPI.exe removed after delete-data uninstall"
-          Assert-True (-not (Test-Path $dataDir)) "data directory removed by /DELETEAPPDATA"
-          Assert-True (Test-Path $installDir) "parent install directory kept for portable data"
-          Assert-True (Test-Path (Join-Path $installDir 'portable-sentinel.txt')) "portable sentinel preserved by /DELETEAPPDATA"
