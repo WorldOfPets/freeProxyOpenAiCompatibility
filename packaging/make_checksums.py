@@ -1,7 +1,11 @@
-"""Write a SHA256SUMS file for the portable release artefacts.
+"""Write a SHA256SUMS file for release artefacts.
+
+Covers the ``release`` directory (portable archives, desktop AppImage/NSIS
+installers and SBOMs) as well as the portable archive directory.
 
 Usage::
 
+    uv run python packaging/make_checksums.py release
     uv run python packaging/make_checksums.py dist/portable
 
 The output uses the standard ``<sha256>  <filename>`` format understood by

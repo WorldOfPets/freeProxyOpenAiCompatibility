@@ -38,3 +38,66 @@ jobs:
 
       - name: Check desktop launcher UI
         run: uv run python scripts/check_desktop_ui.py
+
+  desktop-window:
+    name: Desktop real window (Xvfb)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install Rust 1.100.1
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - name: Install desktop, Xvfb and window tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2 \
+            xvfb xdotool x11-utils imagemagick
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build desktop runtime
+        run: uv run python packaging/desktop/build_runtime.py --force
+
+      - name: Stage desktop runtime resource
+        run: |
+          mkdir -p src-tauri/runtime
+          cp packaging/desktop/dist/linux-x64/runtime.zip src-tauri/runtime/runtime.zip
+
+      - name: Install Tauri CLI dependencies
+        working-directory: src-tauri
+        run: npm ci
+
+      - name: Build debug desktop app
+        working-directory: src-tauri
+        run: npm run tauri build -- --debug
+
+      - name: Real window geometry and screenshot
+        env:
+          WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+        run: |
+          xvfb-run -a -s "-screen 0 1440x900x24" \
+            bash scripts/check_desktop_window.sh \
+              src-tauri/target/debug/freeproxy-desktop \
+              desktop-window.png
+
+      - name: Upload desktop window screenshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-window-screenshot
+          path: desktop-window.png
+          if-no-files-found: error

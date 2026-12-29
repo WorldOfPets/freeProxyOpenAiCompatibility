@@ -217,6 +217,15 @@ SemVer `MAJOR.MINOR.PATCH`: `MAJOR` incompatible API/behavior; `MINOR` feature/p
 8. `.github/workflows/release.yml`: core/browser archives, core smoke, `SHA256SUMS`, CycloneDX SBOM, GitHub Release.
 9. Verify assets/`SHA256SUMS`; open new `[Unreleased]` for next cycle.
 
+### Desktop artifacts and manual smoke
+
+`release.yml` publishes unsigned Linux AppImage and Windows NSIS (`*-setup.exe`, per-user `%LOCALAPPDATA%\FreeProxyAPI`,
+data `%LOCALAPPDATA%\FreeProxyAPI\data`) with `SHA256SUMS` and attestations; `ci.yml` `desktop-nsis` runs the
+silent-install smoke.
+
+Clean-machine manual part: install, sign in to a provider through the browser with captcha done by hand, start the
+gateway, send a message in the chat, launch OpenCode in a terminal, uninstall and confirm `data/` remains.
+
 ### Portable snapshot
 
 Portable snapshot: core/browser archives, `SHA256SUMS`, SBOM in GitHub Release; built only by tag (`vX.Y.Z`) via

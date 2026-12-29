@@ -201,6 +201,25 @@ pub fn run() {
         .setup(|app| {
             let app_home = platform::current_app_home();
             let runtime_zip = app.path().resolve("runtime.zip", BaseDirectory::Resource).ok();
+            #[cfg(windows)]
+            {
+                let acl_script = app
+                    .path()
+                    .resolve(platform::ACL_SCRIPT_RESOURCE, BaseDirectory::Resource)
+                    .ok();
+                if platform::prepare_windows_data_dir(&app_home, acl_script.as_deref()).is_err() {
+                    let state = AppState::new(app_home, runtime_zip);
+                    app.manage(state.clone());
+                    build_window(
+                        app.handle(),
+                        &state,
+                        "main",
+                        WebviewUrl::App("data-dir-error.html".into()),
+                        true,
+                    )?;
+                    return Ok(());
+                }
+            }
             let state = AppState::new(app_home, runtime_zip);
             app.manage(state.clone());
             build_window(

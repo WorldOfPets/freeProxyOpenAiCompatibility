@@ -81,7 +81,7 @@ Windows: нужен PowerShell; `FP_HOME` только NTFS (exFAT/FAT32 без 
 ## CI и релизы
 
 `.github/workflows/release.yml` (тег `v*`, Windows + Linux): lint/format/тесты, core/browser-архивы, smoke core, публикация, `SHA256SUMS`, CycloneDX SBOM. `ci.yml`: тесты `ubuntu-latest`, `windows-latest`, `macos-15-intel` (`test-macos`); POSIX-тесты помечены `requires_posix`
-(skip на Windows); macOS только тестами; `desktop-runtime`: build+smoke (Ubuntu/Windows).
+(skip на Windows); macOS только тестами; `desktop-runtime`: build+smoke (Ubuntu/Windows); `desktop-nsis`: NSIS build и silent-install smoke (Windows); `ui-layout.yml` `desktop-window`: xvfb-проверка окна.
 Версионирование, CHANGELOG, пересборка snapshot: [CONTRIBUTING.md](../CONTRIBUTING.md#releases).
 
 ## Desktop runtime (офлайн)

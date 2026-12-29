@@ -12,6 +12,12 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Added
 
+- Desktop Windows release packaging (#213): NSIS current-user installer under
+  `%LOCALAPPDATA%\FreeProxyAPI`, desktop data moved to `%LOCALAPPDATA%\FreeProxyAPI\data`
+  (no migration; Windows desktop never shipped), fail-closed `restrict-acl.ps1` ACL
+  setup, CI silent-install smoke, release AppImage/NSIS assets with unsigned
+  SmartScreen note and `SHA256SUMS`, xvfb real-window geometry check, launcher
+  screenshots and docs.
 - Sticky chat for OpenCode sessions: shipped `config/providers.json` and
   `config/providers.docker.json` enable `chat_reuse` for native `deepseek`,
   `freeproxy-opencode` installs a managed `.opencode/plugins/freeproxy-sticky/index.ts`

@@ -85,9 +85,164 @@ jobs:
             dist/portable/*.cdx.json
           if-no-files-found: error
 
+  desktop-linux:
+    name: Desktop AppImage (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install Rust 1.100.1
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - name: Install Linux webview and bundling dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build desktop runtime
+        run: uv run python packaging/desktop/build_runtime.py --force
+
+      - name: Stage desktop runtime resource
+        run: |
+          mkdir -p src-tauri/runtime
+          cp packaging/desktop/dist/linux-x64/runtime.zip src-tauri/runtime/runtime.zip
+          ls -l src-tauri/runtime/runtime.zip
+
+      - name: Install Tauri CLI dependencies
+        working-directory: src-tauri
+        run: npm ci
+
+      - name: Run desktop Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build AppImage
+        working-directory: src-tauri
+        run: npm run tauri build
+
+      - name: Verify AppImage artifact
+        run: |
+          appimage=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -type f | head -n 1)
+          if [ -z "$appimage" ]; then
+            echo "AppImage was not produced" >&2
+            find src-tauri/target/release/bundle -maxdepth 3 -type f || true
+            exit 1
+          fi
+          ls -lh "$appimage"
+          sha256sum "$appimage"
+          appimage="$(realpath "$appimage")"
+          extract_dir="$(mktemp -d)"
+          trap 'rm -rf "$extract_dir"' EXIT
+          (cd "$extract_dir" && "$appimage" --appimage-extract >/dev/null)
+          runtime_zips=()
+          while IFS= read -r -d '' zip; do
+            runtime_zips+=("$zip")
+          done < <(find "$extract_dir/squashfs-root" -type f -name runtime.zip -print0)
+          if [ "${#runtime_zips[@]}" -ne 1 ]; then
+            echo "expected exactly one runtime.zip in AppImage, found ${#runtime_zips[@]}" >&2
+            find "$extract_dir/squashfs-root" -name runtime.zip -type f >&2 || true
+            exit 1
+          fi
+          runtime_zip="${runtime_zips[0]}"
+          expected="$(sha256sum src-tauri/runtime/runtime.zip | awk '{print $1}')"
+          actual="$(sha256sum "$runtime_zip" | awk '{print $1}')"
+          if [ "$expected" != "$actual" ]; then
+            echo "runtime.zip checksum mismatch: staged $expected, AppImage $actual" >&2
+            exit 1
+          fi
+          echo "runtime.zip checksum matches staged archive: $actual"
+          uv run python packaging/desktop/smoke_runtime.py "$runtime_zip" --relocate
+
+      - name: Upload desktop AppImage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-linux
+          path: src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+
+  desktop-windows:
+    name: Desktop NSIS (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install Rust 1.100.1
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build desktop runtime
+        run: uv run python packaging/desktop/build_runtime.py --force
+
+      - name: Stage desktop runtime resource
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/runtime | Out-Null
+          Copy-Item packaging/desktop/dist/windows-x64/runtime.zip src-tauri/runtime/runtime.zip -Force
+          Get-Item src-tauri/runtime/runtime.zip | Select-Object FullName, Length
+
+      - name: Install Tauri CLI dependencies
+        working-directory: src-tauri
+        run: npm ci
+
+      - name: Run desktop Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build NSIS installer
+        working-directory: src-tauri
+        run: npm run tauri build
+
+      - name: Verify NSIS artifact
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe -File | Select-Object -First 1
+          if (-not $installer) {
+            Write-Error "NSIS installer was not produced"
+            Get-ChildItem src-tauri/target/release/bundle -Recurse -File | Select-Object FullName
+            exit 1
+          }
+          Get-Item $installer.FullName | Select-Object FullName, Length
+          Get-FileHash -Algorithm SHA256 $installer.FullName | Format-List
+
+      - name: Upload desktop NSIS installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-windows
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: build
+    needs: [build, desktop-linux, desktop-windows]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -101,6 +256,13 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: portable-*
+          merge-multiple: true
+          path: release
+
+      - name: Download desktop artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-*
           merge-multiple: true
           path: release
 
@@ -118,9 +280,17 @@ jobs:
           files: release/*
           generate_release_notes: true
           body: |
-            Portable FreeProxyAPI builds for Windows and Linux.
+            Portable FreeProxyAPI builds and desktop builds for Windows and Linux.
 
-            **No administrator or sudo rights are required.** Download the
+            **Desktop builds (unsigned):** Windows NSIS installer
+            (`*_x64-setup.exe`) installs per user into
+            `%LOCALAPPDATA%\FreeProxyAPI` (silent: `/S`, data in
+            `%LOCALAPPDATA%\FreeProxyAPI\data`); Windows SmartScreen shows
+            «Неизвестный издатель» until the installer is code-signed. Linux
+            AppImage (`*.AppImage`) needs `libwebkit2gtk-4.1` and `libfuse2`
+            (or `--appimage-extract-and-run`).
+
+            **Portable builds need no administrator or sudo rights.** Download the
             archive for your platform, extract it, verify `SHA256SUMS`, then run
             the launcher:
 
@@ -134,8 +304,9 @@ jobs:
             goes to `$XDG_DATA_HOME/freeproxy`), optionally followed by
             `./install-systemd.sh` for a `systemd --user` unit.
 
-            Each archive has a matching CycloneDX SBOM inventorying its
-            hash-locked Python dependencies and bundled files. Verify downloads
-            with `sha256sum -c SHA256SUMS` or the PowerShell
+            Each portable archive has a matching CycloneDX SBOM inventorying its
+            hash-locked Python dependencies and bundled files. `SHA256SUMS`
+            covers every portable and desktop asset. Verify downloads with
+            `sha256sum -c SHA256SUMS` or the PowerShell
             `Get-FileHash -Algorithm SHA256` command. The archive contains no API keys or provider
             tokens; `secrets/` is created on first run.

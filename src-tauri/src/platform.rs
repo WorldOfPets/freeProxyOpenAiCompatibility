@@ -6,8 +6,12 @@ use serde_json::{json, Value};
 use tauri::Url;
 
 const APP_DIR_NAME: &str = "FreeProxyAPI";
+const WINDOWS_DATA_DIR_NAME: &str = "data";
 const POSIX_APP_NAME: &str = "freeproxy";
 const HOME_ENV: &str = "FP_HOME";
+#[cfg(windows)]
+pub const ACL_SCRIPT_RESOURCE: &str = "restrict-acl.ps1";
+const POWERSHELL_PROGRAM: &str = "powershell";
 const DOWNLOAD_STATE_LIMIT: u64 = 64 * 1024;
 const DOWNLOAD_STATES: &[&str] = &[
     "idle",
@@ -49,22 +53,18 @@ fn expand_tilde(value: &str, get: &dyn Fn(&str) -> Option<String>, windows: bool
     PathBuf::from(value)
 }
 
-/// Mirror ``freeproxy.paths.app_home`` for the active platform.
+/// Resolve the desktop launcher ``FP_HOME``. On Windows the launcher overrides
+/// ``FP_HOME`` to ``%LOCALAPPDATA%\FreeProxyAPI\data``; the Python/portable
+/// default in ``freeproxy.paths.app_home`` stays ``%LOCALAPPDATA%\FreeProxyAPI``.
+/// POSIX mirrors ``freeproxy.paths.app_home``.
 pub fn app_home_from(get: &dyn Fn(&str) -> Option<String>, windows: bool) -> PathBuf {
     if let Some(explicit) = env_trimmed(get, HOME_ENV) {
         return expand_tilde(&explicit, get, windows);
     }
     if windows {
-        let root = match env_trimmed(get, "LOCALAPPDATA") {
-            Some(local) => expand_tilde(&local, get, windows),
-            None => {
-                let home = env_trimmed(get, "USERPROFILE").unwrap_or_else(|| ".".to_string());
-                expand_tilde(&home, get, windows)
-                    .join("AppData")
-                    .join("Local")
-            }
-        };
-        root.join(APP_DIR_NAME)
+        windows_local_app_data(get, windows)
+            .join(APP_DIR_NAME)
+            .join(WINDOWS_DATA_DIR_NAME)
     } else {
         let root = match env_trimmed(get, "XDG_DATA_HOME") {
             Some(data) => expand_tilde(&data, get, windows),
@@ -76,6 +76,18 @@ pub fn app_home_from(get: &dyn Fn(&str) -> Option<String>, windows: bool) -> Pat
             }
         };
         root.join(POSIX_APP_NAME)
+    }
+}
+
+fn windows_local_app_data(get: &dyn Fn(&str) -> Option<String>, windows: bool) -> PathBuf {
+    match env_trimmed(get, "LOCALAPPDATA") {
+        Some(local) => expand_tilde(&local, get, windows),
+        None => {
+            let home = env_trimmed(get, "USERPROFILE").unwrap_or_else(|| ".".to_string());
+            expand_tilde(&home, get, windows)
+                .join("AppData")
+                .join("Local")
+        }
     }
 }
 
@@ -133,13 +145,17 @@ fn user_home() -> Option<PathBuf> {
     value.map(PathBuf::from)
 }
 
-fn walk_link_like(path: &Path, stop: Option<&Path>) -> Option<PathBuf> {
+fn walk_link_like_with(
+    path: &Path,
+    stop: Option<&Path>,
+    is_link: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let mut current = lexical_absolute(path)?;
     loop {
         if stop.is_some_and(|stop| current == stop) {
             break;
         }
-        if is_link_like(&current) {
+        if is_link(&current) {
             return Some(current);
         }
         let parent = current.parent()?;
@@ -149,6 +165,10 @@ fn walk_link_like(path: &Path, stop: Option<&Path>) -> Option<PathBuf> {
         current = parent.to_path_buf();
     }
     None
+}
+
+fn walk_link_like(path: &Path, stop: Option<&Path>) -> Option<PathBuf> {
+    walk_link_like_with(path, stop, &is_link_like)
 }
 
 /// Return the first link-like component strictly below the deepest trusted
@@ -195,8 +215,131 @@ pub(crate) fn first_link_like_below(path: &Path, boundary: &Path) -> Option<Path
     walk_link_like(&target, Some(&boundary))
 }
 
+/// Return the first link-like component of *path* down to but excluding
+/// *boundary*. A path equal to or outside *boundary* is checked only itself.
+fn first_link_like_below_boundary_with(
+    path: &Path,
+    boundary: &Path,
+    is_link: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let target = lexical_absolute(path)?;
+    let boundary = lexical_absolute(boundary)?;
+    if target != boundary && target.starts_with(&boundary) {
+        return walk_link_like_with(&target, Some(&boundary), is_link);
+    }
+    is_link(&target).then_some(target)
+}
+
 pub fn current_app_home() -> PathBuf {
     app_home_from(&|name| std::env::var(name).ok(), cfg!(windows))
+}
+
+fn powershell_program(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    let Some(root) = env_trimmed(get, "SystemRoot") else {
+        return PathBuf::from(POWERSHELL_PROGRAM);
+    };
+    PathBuf::from(root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+/// Deepest trusted user directory above *app_home* on Windows.
+fn windows_acl_boundary(
+    get: &dyn Fn(&str) -> Option<String>,
+    app_home: &Path,
+) -> Option<PathBuf> {
+    let mut candidates = vec![windows_local_app_data(get, true)];
+    if let Some(home) = env_trimmed(get, "USERPROFILE") {
+        candidates.push(expand_tilde(&home, get, true));
+    }
+    if let Some(temp) = env_trimmed(get, "TEMP").or_else(|| env_trimmed(get, "TMP")) {
+        candidates.push(expand_tilde(&temp, get, true));
+    }
+    let target = lexical_absolute(app_home)?;
+    let mut boundary: Option<PathBuf> = None;
+    for candidate in candidates {
+        let Some(root) = lexical_absolute(&candidate) else {
+            continue;
+        };
+        if target != root && target.starts_with(&root) {
+            let deeper = boundary
+                .as_ref()
+                .map(|current| root.components().count() > current.components().count())
+                .unwrap_or(true);
+            if deeper {
+                boundary = Some(root);
+            }
+        }
+    }
+    boundary
+}
+
+/// Reject a link-like data directory or ancestor strictly below *boundary*.
+fn validate_no_link_like_below(app_home: &Path, boundary: Option<&Path>) -> Result<(), String> {
+    let boundary = boundary.unwrap_or(app_home);
+    match first_link_like_below_boundary_with(app_home, boundary, &is_link_like) {
+        Some(link) => Err(format!(
+            "the data directory path contains a link or junction: {}",
+            link.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Build the PowerShell invocation that restricts the Windows data directory ACL.
+pub fn restrict_acl_command(script: &Path, data_dir: &Path) -> std::process::Command {
+    let program = powershell_program(&|name| std::env::var(name).ok());
+    let mut command = std::process::Command::new(program);
+    command
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(script)
+        .arg("-Path")
+        .arg(data_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Create the Windows data directory and lock its ACL before runtime extraction.
+#[cfg(windows)]
+pub fn prepare_windows_data_dir(app_home: &Path, acl_script: Option<&Path>) -> Result<(), String> {
+    let boundary = windows_acl_boundary(&|name| std::env::var(name).ok(), app_home);
+    prepare_windows_data_dir_with_boundary(app_home, acl_script, boundary.as_deref())
+}
+
+#[cfg(windows)]
+fn prepare_windows_data_dir_with_boundary(
+    app_home: &Path,
+    acl_script: Option<&Path>,
+    boundary: Option<&Path>,
+) -> Result<(), String> {
+    let script = acl_script.ok_or_else(|| "the ACL helper script is missing".to_string())?;
+    if !script.is_file() {
+        return Err("the ACL helper script is missing".to_string());
+    }
+    validate_no_link_like_below(app_home, boundary)?;
+    fs::create_dir_all(app_home)
+        .map_err(|_| "cannot create the application data directory".to_string())?;
+    let status = restrict_acl_command(script, app_home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|_| "cannot run the ACL helper script".to_string())?;
+    if !status.success() {
+        return Err("the ACL helper script failed".to_string());
+    }
+    Ok(())
 }
 
 /// Parse the loopback gateway origin and port from ``data.gateway.url``.
@@ -394,25 +537,205 @@ mod tests {
     }
 
     #[test]
-    fn app_home_matches_python_windows_defaults() {
+    fn windows_desktop_app_home_uses_data_subdirectory_under_localappdata() {
         let map = env_map(&[("LOCALAPPDATA", r"C:\Users\me\AppData\Local")]);
         assert_eq!(
             home_from(&map, true),
-            PathBuf::from(r"C:\Users\me\AppData\Local").join("FreeProxyAPI")
+            PathBuf::from(r"C:\Users\me\AppData\Local")
+                .join("FreeProxyAPI")
+                .join("data")
         );
         let fallback = env_map(&[("USERPROFILE", r"C:\Users\me")]);
         assert_eq!(
             home_from(&fallback, true),
-            PathBuf::from(r"C:\Users\me").join("AppData").join("Local").join("FreeProxyAPI")
+            PathBuf::from(r"C:\Users\me")
+                .join("AppData")
+                .join("Local")
+                .join("FreeProxyAPI")
+                .join("data")
         );
-        // Python Path.home() on Windows uses USERPROFILE, never HOME.
+        // The fallback uses USERPROFILE like Python Path.home(), never HOME.
         let home_ignored = env_map(&[("USERPROFILE", r"C:\Users\me"), ("HOME", r"C:\other")]);
         assert_eq!(
             home_from(&home_ignored, true),
-            PathBuf::from(r"C:\Users\me").join("AppData").join("Local").join("FreeProxyAPI")
+            PathBuf::from(r"C:\Users\me")
+                .join("AppData")
+                .join("Local")
+                .join("FreeProxyAPI")
+                .join("data")
         );
         let explicit_tilde = env_map(&[("FP_HOME", r"~\data"), ("USERPROFILE", r"C:\Users\me")]);
         assert_eq!(home_from(&explicit_tilde, true), PathBuf::from(r"C:\Users\me").join("data"));
+    }
+
+    #[test]
+    fn powershell_program_uses_system_root_with_fallback() {
+        let expected = PathBuf::from("sysroot")
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let map = env_map(&[("SystemRoot", "sysroot")]);
+        assert_eq!(
+            powershell_program(&|name| map.get(name).cloned()),
+            expected
+        );
+        let blank = env_map(&[("SystemRoot", "  ")]);
+        assert_eq!(
+            powershell_program(&|name| blank.get(name).cloned()),
+            PathBuf::from("powershell")
+        );
+    }
+
+    #[test]
+    fn restrict_acl_command_uses_expected_powershell_argv() {
+        let script = Path::new(r"C:\Apps\FreeProxyAPI\restrict-acl.ps1");
+        let data = Path::new(r"C:\Users\me\AppData\Local\FreeProxyAPI\data");
+        let command = restrict_acl_command(script, data);
+        let expected_program = powershell_program(&|name| std::env::var(name).ok());
+        assert_eq!(PathBuf::from(command.get_program()), expected_program);
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                r"C:\Apps\FreeProxyAPI\restrict-acl.ps1",
+                "-Path",
+                r"C:\Users\me\AppData\Local\FreeProxyAPI\data",
+            ]
+        );
+    }
+
+    #[test]
+    fn link_like_predicate_checks_path_and_ancestors_below_boundary() {
+        let boundary = lexical_absolute(Path::new("trusted")).unwrap();
+        let parent = boundary.join("FreeProxyAPI");
+        let data = parent.join("data");
+        let data_abs = lexical_absolute(&data).unwrap();
+        let link = lexical_absolute(&parent).unwrap();
+        assert_eq!(
+            first_link_like_below_boundary_with(&data, &boundary, &|path| path == link.as_path()),
+            Some(link)
+        );
+        assert!(first_link_like_below_boundary_with(&data, &boundary, &|path| {
+            path == boundary.as_path()
+        })
+        .is_none());
+        assert_eq!(
+            first_link_like_below_boundary_with(&data, &data, &|path| path == data_abs.as_path()),
+            Some(data_abs.clone())
+        );
+        let outside = boundary.parent().unwrap().join("elsewhere").join("data");
+        let outside_parent = outside.parent().unwrap();
+        assert!(first_link_like_below_boundary_with(&outside, &boundary, &|path| {
+            path == outside_parent
+        })
+        .is_none());
+        let outside_abs = lexical_absolute(&outside).unwrap();
+        assert_eq!(
+            first_link_like_below_boundary_with(&outside, &boundary, &|path| {
+                path == outside_abs.as_path()
+            }),
+            Some(outside_abs)
+        );
+    }
+
+    #[test]
+    fn windows_acl_boundary_picks_deepest_trusted_directory() {
+        let base = lexical_absolute(Path::new("home")).unwrap();
+        let local = base.join("AppData").join("Local");
+        let temp = local.join("Temp");
+        let target = local.join("FreeProxyAPI").join("data");
+        let local_text = local.to_string_lossy().into_owned();
+        let base_text = base.to_string_lossy().into_owned();
+        let temp_text = temp.to_string_lossy().into_owned();
+        let get = |name: &str| match name {
+            "LOCALAPPDATA" => Some(local_text.clone()),
+            "USERPROFILE" => Some(base_text.clone()),
+            "TEMP" => Some(temp_text.clone()),
+            _ => None,
+        };
+        assert_eq!(windows_acl_boundary(&get, &target), Some(local));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_windows_data_dir_rejects_junction_ancestor() {
+        let dir = std::env::temp_dir().join(format!(
+            "freeproxy-rust-test-acl-junction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let boundary = dir.join("boundary");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&boundary).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let parent = boundary.join("FreeProxyAPI");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&parent)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "create directory junction");
+        let home = parent.join("data");
+        let script = dir.join("restrict-acl.ps1");
+        fs::write(&script, "exit 0\n").unwrap();
+        let error = prepare_windows_data_dir_with_boundary(&home, Some(&script), Some(&boundary))
+            .expect_err("junction ancestor must fail closed");
+        assert!(
+            error.contains("link") || error.contains("junction"),
+            "{error}"
+        );
+        assert!(!home.exists());
+        assert!(!outside.join("data").exists());
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir"])
+            .arg(&parent)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_windows_data_dir_fails_closed_when_acl_script_missing_or_failing() {
+        let dir = std::env::temp_dir().join(format!(
+            "freeproxy-rust-test-acl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = dir.join("data");
+        let error = prepare_windows_data_dir(&home, None).unwrap_err();
+        assert!(error.contains("ACL"));
+        assert!(!home.exists());
+
+        let failing = dir.join("restrict-acl.ps1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&failing, "exit 7\n").unwrap();
+        let error = prepare_windows_data_dir(&home, Some(&failing)).unwrap_err();
+        assert!(error.contains("ACL"));
+        assert!(home.is_dir());
+
+        fs::write(&failing, "exit 0\n").unwrap();
+        prepare_windows_data_dir(&home, Some(&failing)).expect("ACL helper succeeds");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

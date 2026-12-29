@@ -309,7 +309,7 @@ def test_tauri_config_and_window_contract() -> None:
 
     bundle = config["bundle"]
     assert bundle["active"] is True
-    assert "appimage" in bundle["targets"]
+    assert bundle["targets"] == ["appimage"]
     assert bundle["resources"] == {"runtime/runtime.zip": "runtime.zip"}
 
     lib = re.sub(r"\s+", " ", _rust_source_without_tests(TAURI_SRC / "lib.rs"))
@@ -325,6 +325,33 @@ def test_tauri_config_and_window_contract() -> None:
     assert 'format!("main-{id}")' in lib
     assert "get_webview_window(&label)" in lib
     assert ".navigate(" not in lib
+
+
+def test_windows_tauri_config_targets_nsis_current_user_and_acl_resource() -> None:
+    config = json.loads(_read(TAURI_DIR / "tauri.windows.conf.json"))
+    assert config["mainBinaryName"] == "FreeProxyAPI"
+    bundle = config["bundle"]
+    assert bundle["targets"] == ["nsis"]
+    assert bundle["windows"]["nsis"]["installMode"] == "currentUser"
+    resources = bundle["resources"]
+    assert resources["runtime/runtime.zip"] == "runtime.zip"
+    acl_source = "../packaging/portable/restrict-acl.ps1"
+    assert resources[acl_source] == "restrict-acl.ps1"
+    acl_path = (TAURI_DIR / acl_source).resolve()
+    assert acl_path == (ROOT / "packaging" / "portable" / "restrict-acl.ps1").resolve()
+    assert acl_path.is_file()
+    platform_src = _read(TAURI_SRC / "platform.rs")
+    match = re.search(r'ACL_SCRIPT_RESOURCE:\s*&str\s*=\s*"([^"]+)"', platform_src)
+    assert match is not None and match.group(1) == resources[acl_source]
+
+    error_page = DESKTOP_UI / "data-dir-error.html"
+    assert error_page.is_file()
+    text = _read(error_page)
+    assert "styles.css" in text
+    assert not re.search(r"<script\b", text, re.I)
+    assert not re.search(r"\bstyle\s*=", text, re.I)
+    lib = _rust_source_without_tests(TAURI_SRC / "lib.rs")
+    assert '"data-dir-error.html"' in lib
 
 
 def test_browser_deps_manual_storage_constants_match() -> None:
