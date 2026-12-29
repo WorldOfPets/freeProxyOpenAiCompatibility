@@ -89,6 +89,10 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Fixed
 
+- `LogBuffer` no longer deadlocks or runs user finalizers under its lock when
+  log formatting, GC finalizers, or eviction finalizers re-enter logging
+  (`add`/`page`/`snapshot`), keeps `seq`/ring order and gap-free cursors, and
+  caps recursive `LogBufferHandler` emits (#260).
 - Desktop launcher browser step and Settings no longer block a found
   Chrome/Chromium with Playwright-only system packages and call
   `browser_deps_check` only when no browser is available (including
