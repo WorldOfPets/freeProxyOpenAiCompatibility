@@ -1,22 +1,34 @@
 """Regression tests for issue #260: reentrant ``LogBuffer.add`` deadlock.
 
+The original deadlock path was::
+
+    LogBuffer.add
+      -> _record_payload
+      -> _redacted_message
+      -> logging.LogRecord.getMessage
+      -> user message __str__ (or a GC finalizer during formatting)
+      -> logger.warning(...)
+      -> LogBufferHandler.emit
+      -> LogBuffer.add (same thread, non-reentrant Lock held)
+
 ``LogBuffer.add`` formats and redacts a record.  That calls ``str()`` on
 message objects/arguments and allocates, so CPython may run arbitrary Python
-code in the logging thread: a garbage-collection finalizer (for example a
-pending asyncio Task's ``__del__``) can log through ``LogBufferHandler`` again
-before the outer entry is appended.  With a non-reentrant lock held across
-formatting the second ``add`` deadlocked forever.
+code in the logging thread: a user ``__str__`` or a garbage-collection
+finalizer (for example a pending asyncio Task's ``__del__``) can log through
+``LogBufferHandler`` again before the outer entry is appended.  With a
+non-reentrant lock held across formatting the second ``add`` deadlocked
+forever.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import io
 import logging
 import threading
 import weakref
-from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -27,8 +39,13 @@ from freeproxy.logging import JsonFormatter, LogBuffer, LogBufferHandler
 _THREAD_TIMEOUT = 5.0
 
 
-def _run_in_thread(target: Callable[[], None], *, timeout: float = _THREAD_TIMEOUT) -> None:
-    """Run ``target`` in a daemon thread and fail (not hang) on deadlock."""
+def _run_in_thread(
+    target: Callable[[], None],
+    *,
+    operation: str,
+    timeout: float = _THREAD_TIMEOUT,
+) -> None:
+    """Run ``target`` in a daemon thread and fail (not hang) on timeout."""
     errors: list[BaseException] = []
 
     def runner() -> None:
@@ -41,7 +58,7 @@ def _run_in_thread(target: Callable[[], None], *, timeout: float = _THREAD_TIMEO
     thread.start()
     thread.join(timeout=timeout)
     if thread.is_alive():
-        pytest.fail("LogBuffer.add deadlocked re-entrant logging in the same thread")
+        pytest.fail(f"{operation} did not finish within {timeout:g}s (possible deadlock)")
     if errors:
         raise errors[0]
 
@@ -138,7 +155,10 @@ class _ProbeLock:
             self._held.set()
             if not self._proceed.wait(timeout=_THREAD_TIMEOUT):
                 self._real.release()
-                raise TimeoutError("logging thread never reached the nested log")
+                raise TimeoutError(
+                    f"{self._block_thread_name} did not receive permission from the logging "
+                    f"thread within {_THREAD_TIMEOUT:g}s"
+                )
         return self
 
     def __exit__(self, *_exc_info: object) -> None:
@@ -159,7 +179,7 @@ def test_log_buffer_add_is_reentrant_from_same_thread() -> None:
         assert entry["message"] == "outer"
         assert entry["seq"] == 2
 
-    _run_in_thread(work)
+    _run_in_thread(work, operation="LogBuffer.add with reentrant message __str__")
 
     entries = buffer.snapshot()
     assert [entry["message"] for entry in entries] == ["inner", "outer"]
@@ -187,16 +207,21 @@ def test_log_buffer_formatting_runs_outside_lock() -> None:
     outer = threading.Thread(target=outer_worker, name="logbuffer-blocked-format", daemon=True)
     outer.start()
     try:
-        assert started.wait(timeout=_THREAD_TIMEOUT)
+        assert started.wait(timeout=_THREAD_TIMEOUT), (
+            "outer message __str__ did not start within timeout"
+        )
         # With formatting under LogBuffer._lock this add would block behind
         # the outer record; _run_in_thread bounds a regression to a timeout.
-        _run_in_thread(lambda: buffer.add(_record("inner while outer formats")))
+        _run_in_thread(
+            lambda: buffer.add(_record("inner while outer formats")),
+            operation="concurrent LogBuffer.add while outer message __str__ is formatting",
+        )
         assert [entry["message"] for entry in buffer.snapshot()] == ["inner while outer formats"]
     finally:
         release.set()
         outer.join(timeout=_THREAD_TIMEOUT)
 
-    assert not outer.is_alive()
+    assert not outer.is_alive(), "outer message formatter did not finish within timeout"
     assert errors == []
     entries = buffer.snapshot()
     assert [entry["message"] for entry in entries] == [
@@ -207,6 +232,14 @@ def test_log_buffer_formatting_runs_outside_lock() -> None:
 
 
 def test_log_buffer_handler_survives_reentrant_logging() -> None:
+    """Exercise the real #260 chain via logger -> handler -> message __str__.
+
+    ``LogBuffer.add`` calls ``_record_payload``/``getMessage`` while building
+    the outer record.  ``__str__`` logs the inner record synchronously through
+    the real ``LogBufferHandler``; with formatting inside a non-reentrant lock
+    that nested ``add`` deadlocks.  The formatted message must be built before
+    the lock and the inner record must commit first.
+    """
     buffer = LogBuffer(maxlen=10)
     handler = LogBufferHandler(buffer)
 
@@ -217,7 +250,10 @@ def test_log_buffer_handler_survives_reentrant_logging() -> None:
                 logger.warning("inner from message __str__")
                 return "outer handler message"
 
-        _run_in_thread(lambda: logger.warning(_Message()))
+        _run_in_thread(
+            lambda: logger.warning(_Message()),
+            operation="logger.warning with reentrant __str__ through LogBufferHandler",
+        )
 
     entries = buffer.snapshot()
     assert [entry["message"] for entry in entries] == [
@@ -250,7 +286,10 @@ def test_log_buffer_add_survives_finalizer_logging_during_formatting() -> None:
                 weakref.finalize(_Target(), _on_finalize)
                 return "outer after finalizer"
 
-        _run_in_thread(lambda: logger.warning(_Message()))
+        _run_in_thread(
+            lambda: logger.warning(_Message()),
+            operation="logger.warning with finalizer logging during message formatting",
+        )
 
     assert finalized.is_set()
     entries = buffer.snapshot()
@@ -283,7 +322,10 @@ def test_log_buffer_survives_pending_task_finalizer_during_formatting() -> None:
                     task.__del__()
                     return "outer after task finalizer"
 
-            _run_in_thread(lambda: asyncio_logger.warning(_Message()))
+            _run_in_thread(
+                lambda: asyncio_logger.warning(_Message()),
+                operation="asyncio logger warning with pending Task.__del__",
+            )
         finally:
             if not task.done():
                 task.cancel()
@@ -367,7 +409,7 @@ def test_log_buffer_handler_bounds_recursive_logging() -> None:
             # worker after the recursive storm.
             logger.warning("after recursive logging")
 
-        _run_in_thread(work)
+        _run_in_thread(work, operation="logger.warning recursive LogBufferHandler test")
 
     entries = buffer.snapshot()
     # Bounded by the handler's re-entrancy limit (16) instead of recursing to
@@ -385,12 +427,16 @@ def test_log_buffer_handler_does_not_block_on_handler_lock() -> None:
     handler = LogBufferHandler(buffer)
 
     with _isolated_logger("freeproxy.test.log_reentrancy.lock", handler) as logger:
-        # A reentrant finalizer during page()/snapshot() logging would deadlock
-        # if Handler.handle held handler.lock while another thread waited for
-        # LogBuffer._lock (or for the root stdout handler lock).
+        # LogBufferHandler.handle does not take the stdlib handler lock:
+        # holding it across emit() would invert with the root stdout handler's
+        # lock when formatting re-enters logging.  Logging must make progress
+        # even while another caller holds handler.lock.
         handler.acquire()
         try:
-            _run_in_thread(lambda: logger.warning("while handler lock is held"))
+            _run_in_thread(
+                lambda: logger.warning("while handler lock is held"),
+                operation="logger.warning while LogBufferHandler.lock is held",
+            )
         finally:
             handler.release()
 
@@ -403,11 +449,11 @@ def test_log_buffer_read_does_not_log_under_lock(read_method: str) -> None:
     """A read holding the buffer lock must not wait on the stdout handler lock.
 
     Thread A holds the root stdout handler lock while formatting its message
-    and performs a nested log (the same shape as a ``__str__`` hook or GC
-    finalizer logging during stdout formatting).  Thread B holds the buffer
-    lock during a page/snapshot.  If the read logged while holding that lock
-    (as the legacy ``deque.copy()`` allocation could), A waits for the buffer
-    lock while B waits for the stdout lock: a permanent deadlock.
+    and performs a nested log (the shape of a ``__str__`` hook or GC finalizer
+    logging during stdout formatting).  Thread B is forced to hold the buffer
+    lock during a page/snapshot.  The read critical section contains only slot
+    copying/counter reads, so it never logs or waits for the stdout lock; A
+    waits briefly for the buffer lock, then B releases it and both finish.
     """
     buffer = LogBuffer(maxlen=5)
     buffer.add(_record("existing"))
@@ -418,18 +464,6 @@ def test_log_buffer_read_does_not_log_under_lock(read_method: str) -> None:
     logger.setLevel(logging.DEBUG)
     logger.propagate = True
     logger.disabled = False
-
-    legacy_entries = getattr(buffer, "_entries", None)
-    if legacy_entries is not None:
-
-        class _LoggingCopyDeque(deque[dict[str, Any]]):
-            def copy(self) -> deque[dict[str, Any]]:
-                # Deterministically simulate the GC finalizer log that the
-                # pre-fix code could run inside deque.copy() under the lock.
-                logger.warning("B finalizer log during page copy")
-                return super().copy()
-
-        buffer._entries = _LoggingCopyDeque(legacy_entries, maxlen=5)  # noqa: SLF001
 
     lock_held = threading.Event()
     proceed = threading.Event()
@@ -470,7 +504,9 @@ def test_log_buffer_read_does_not_log_under_lock(read_method: str) -> None:
         try:
             a = threading.Thread(target=run_a, name="logbuffer-stdout-holder", daemon=True)
             a.start()
-            assert a_in_str.wait(timeout=_THREAD_TIMEOUT)
+            assert a_in_str.wait(timeout=_THREAD_TIMEOUT), (
+                "stdout-holder message __str__ did not start within timeout"
+            )
             b = threading.Thread(target=run_b, name="logbuffer-page-holder", daemon=True)
             b.start()
             a.join(timeout=_THREAD_TIMEOUT)
@@ -486,6 +522,100 @@ def test_log_buffer_read_does_not_log_under_lock(read_method: str) -> None:
     assert entries[0]["message"] == "existing"
     assert "A nested log while root stdout lock is held" in [entry["message"] for entry in entries]
     assert entries[-1]["message"] == "A outer formatted"
+
+
+def test_log_buffer_handler_filters_run_safely_concurrently() -> None:
+    buffer = LogBuffer(maxlen=100)
+    handler = LogBufferHandler(buffer)
+
+    def _only_keep(record: logging.LogRecord) -> bool:
+        return bool(getattr(record, "keep", False))
+
+    handler.addFilter(_only_keep)
+    workers = 4
+    per_worker = 25
+    barrier = threading.Barrier(workers)
+    errors: list[BaseException] = []
+    logger_name = "freeproxy.test.log_reentrancy.filters"
+
+    with _isolated_logger(logger_name, handler) as logger:
+
+        def work(worker: int) -> None:
+            try:
+                barrier.wait(timeout=_THREAD_TIMEOUT)
+                for index in range(per_worker):
+                    logger.info("keep-%d-%d", worker, index, extra={"keep": True})
+                    logger.info("drop-%d-%d", worker, index, extra={"keep": False})
+            except BaseException as exc:  # noqa: BLE001 - re-raised in test thread
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=work, args=(worker,), name=f"filter-{worker}", daemon=True)
+            for worker in range(workers)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=_THREAD_TIMEOUT)
+
+    assert not any(thread.is_alive() for thread in threads), (
+        "concurrent filtered logging did not finish within timeout"
+    )
+    assert errors == []
+    entries = buffer.snapshot()
+    assert len(entries) == workers * per_worker
+    assert {entry["message"] for entry in entries} == {
+        f"keep-{worker}-{index}" for worker in range(workers) for index in range(per_worker)
+    }
+
+
+def test_log_buffer_releases_evicted_values_outside_lock() -> None:
+    buffer = LogBuffer(maxlen=1)
+    real_lock = buffer._lock  # noqa: SLF001
+    deleted_under_lock: list[bool] = []
+    released = threading.Event()
+
+    class _TrackingLock:
+        def __init__(self, real: Any) -> None:
+            self._real = real
+            self.depth = 0
+
+        def __enter__(self) -> _TrackingLock:
+            self._real.acquire()
+            self.depth += 1
+            return self
+
+        def __exit__(self, *_exc_info: object) -> None:
+            self.depth -= 1
+            self._real.release()
+
+    tracking_lock = _TrackingLock(real_lock)
+    buffer._lock = tracking_lock  # noqa: SLF001
+
+    class _FinalizingInt(int):
+        def __del__(self) -> None:
+            deleted_under_lock.append(tracking_lock.depth > 0)
+            released.set()
+
+    class _FinalizingStr(str):
+        def __del__(self) -> None:
+            deleted_under_lock.append(tracking_lock.depth > 0)
+            released.set()
+
+    record = _record("first", attempt=_FinalizingInt(1))
+    record.name = _FinalizingStr("freeproxy.test.finalizing")
+    try:
+        buffer.add(record)
+        del record
+        assert not released.is_set()
+        buffer.add(_record("second"))
+        gc.collect()
+    finally:
+        buffer._lock = real_lock  # noqa: SLF001
+
+    assert released.is_set()
+    assert len(deleted_under_lock) == 2
+    assert deleted_under_lock == [False, False]
 
 
 def test_log_buffer_handler_restores_depth_after_base_exception() -> None:
@@ -554,7 +684,9 @@ def test_log_buffer_concurrent_writers_keep_every_entry() -> None:
     for thread in threads:
         thread.join(timeout=15.0)
 
-    assert not any(thread.is_alive() for thread in threads)
+    assert not any(thread.is_alive() for thread in threads), (
+        "concurrent LogBuffer writers did not finish within 15s"
+    )
     assert errors == []
     entries = buffer.snapshot()
     assert len(entries) == total
@@ -593,7 +725,9 @@ def test_log_buffer_concurrent_writers_and_ring_eviction() -> None:
     for thread in threads:
         thread.join(timeout=15.0)
 
-    assert not any(thread.is_alive() for thread in threads)
+    assert not any(thread.is_alive() for thread in threads), (
+        "ring-eviction writers did not finish within 15s"
+    )
     assert errors == []
     total = writers * per_writer
     entries = buffer.snapshot()
@@ -665,7 +799,9 @@ def test_log_buffer_concurrent_readers_and_writers() -> None:
     ]
     for thread in reader_threads:
         thread.start()
-    assert readers_started.wait(timeout=_THREAD_TIMEOUT)
+    assert readers_started.wait(timeout=_THREAD_TIMEOUT), (
+        "LogBuffer readers did not start within timeout"
+    )
     for thread in writer_threads:
         thread.start()
     for thread in writer_threads:
@@ -674,7 +810,9 @@ def test_log_buffer_concurrent_readers_and_writers() -> None:
     for thread in reader_threads:
         thread.join(timeout=5.0)
 
-    assert not any(thread.is_alive() for thread in writer_threads + reader_threads)
+    assert not any(thread.is_alive() for thread in writer_threads + reader_threads), (
+        "concurrent LogBuffer readers/writers did not finish within timeout"
+    )
     assert errors == []
     entries = buffer.snapshot()
     assert len(entries) == maxlen

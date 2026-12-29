@@ -80,8 +80,8 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Fixed
 
-- `LogBuffer` no longer deadlocks when log formatting or GC finalizers
-  re-enter logging from the same thread or while readers copy the ring
+- `LogBuffer` no longer deadlocks or runs user finalizers under its lock when
+  log formatting, GC finalizers, or eviction finalizers re-enter logging
   (`add`/`page`/`snapshot`), keeps `seq`/ring order and gap-free cursors, and
   caps recursive `LogBufferHandler` emits (#260).
 - Desktop launcher browser step and Settings no longer block a found

@@ -177,10 +177,11 @@ class LogBuffer:
 
     Storage is a fixed-size slot list.  Critical sections only touch integers,
     slots and a preallocated list, so they never allocate GC-tracked objects or
-    invoke user code.  That invariant matters: a GC finalizer running while
-    this lock is held can log through the root handlers, and the stdout
-    handler's lock has the opposite order with logging that waits for this
-    lock.
+    invoke user code.  An evicted payload is kept alive until after the lock is
+    released, so custom ``__del__`` methods on stored values cannot run under
+    the lock either.  That invariant matters: a GC finalizer running while this
+    lock is held can log through the root handlers, and the stdout handler's
+    lock has the opposite order with logging that waits for this lock.
     """
 
     def __init__(self, maxlen: int = _LOG_BUFFER_SIZE) -> None:
@@ -208,6 +209,7 @@ class LogBuffer:
         # with the real number under the lock; a record that fails to format
         # must not consume a sequence number or leave a gap.
         payload = _record_payload(record, 0)
+        evicted: dict[str, Any] | None = None
         with self._lock:
             # Keep this commit block free of user code and GC-tracked
             # allocations: nothing may run a finalizer between taking a
@@ -217,6 +219,11 @@ class LogBuffer:
             self._seq = seq
             payload["seq"] = seq
             index = self._next
+            # Hold the old payload until after release: extras can preserve
+            # int/float subclasses (and record fields can be str subclasses),
+            # whose __del__ may log.  Dropping the last slot reference under
+            # the lock would run that user code inside the critical section.
+            evicted = self._slots[index]
             self._slots[index] = payload
             index += 1
             if index == self._maxlen:
@@ -224,6 +231,7 @@ class LogBuffer:
             self._next = index
             if self._count < self._maxlen:
                 self._count += 1
+        del evicted
         return dict(payload)
 
     def _snapshot_entries(self) -> list[dict[str, Any]]:
@@ -323,14 +331,15 @@ class LogBufferHandler(logging.Handler):
     def handle(  # type: ignore[override]  # typeshed says bool; 3.12 may return the filtered record
         self, record: logging.LogRecord
     ) -> bool | logging.LogRecord:
-        # ``logging.Handler.handle`` holds ``self.lock`` across ``emit``.
-        # This handler only writes to the self-locking LogBuffer, but emit
-        # formats user message objects (which may log again) and can run GC
-        # finalizers.  Holding a handler lock would invert lock order with
-        # ``LogBuffer._lock`` on a reader thread (``page``/``snapshot`` copy
-        # while a finalizer logs) and with the root stdout handler.  The
-        # buffer lock and the thread-local depth guard provide the needed
-        # serialization without a handler-level lock.
+        # Match logging.Handler.handle: filters run outside self.lock and may
+        # be invoked concurrently by logging threads, so any filter attached
+        # to this handler must be thread-safe (configure_logging adds none).
+        # Unlike the stdlib implementation we deliberately do not hold
+        # self.lock across emit(): emit can format user message objects (which
+        # may log again) or run GC finalizers, and a handler lock would invert
+        # with the root stdout handler's lock across threads.  LogBuffer
+        # serializes its own commits and the thread-local depth guard bounds
+        # recursive emits instead.
         rv = self.filter(record)
         if isinstance(rv, logging.LogRecord):
             record = rv
