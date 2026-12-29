@@ -276,7 +276,8 @@ DeepSeek — `deepseek/deepseek-chat`, не `auto`. История/настро�
 
 ## Логи
 
-`LogBuffer` в памяти: `deque(maxlen=500)`, монотонный `seq`; запись — `ts,level,logger,message,seq`, allowlisted
+`LogBuffer` в памяти: кольцевой буфер на фиксированном списке из 500 слотов (fixed-slot ring buffer), монотонный `seq`;
+запись — `ts,level,logger,message,seq`, allowlisted
 extras (`request_id,provider,status_code,route,duration_ms,event,verification_id,reason,action,status,actor,attempt,rate_limit_profile`),
 `exception_type` без traceback; тела/промпты/`exc_info` не хранятся. UI: фильтр ошибок, автообновление,
 «Обновить», «Скопировать»; self-poll `GET /ui/api/logs` в ring buffer не пишется, но в stdout.

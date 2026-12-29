@@ -147,8 +147,8 @@ JWT/HTTP-подпись, Arena: cookies `arena-auth-prod-v1.*`. GigaChat: OAuth 
 CSP/security-заголовками только `/ui*`, без буферизации. Сессии/CSRF/throttling: в памяти; cookie `fp_ui_session`
 (`HttpOnly`/`SameSite=Lax`/`Path=/ui`/`Secure` на HTTPS): случайный ID, авторизация/CSRF-токен: на сервере. «Чат» (бывший
 Playground): `POST /v1/chat/completions` через `StreamingASGITransport` с первым клиентским ключом, SSE→`meta/delta/reasoning/usage/done/error`,
-upstream/client закрыты в `finally`; ключи в браузер не попадают. `configure_logging`: ring buffer (`deque(maxlen=500)`),
-записи через `sanitize.redact_text`, только `exception_type` без traceback, тела не сохранены. Stdout
+upstream/client закрыты в `finally`; ключи в браузер не попадают. `configure_logging`: ring buffer на фиксированном списке
+слотов (500 записей), записи через `sanitize.redact_text`, только `exception_type` без traceback, тела не сохранены. Stdout
 `JsonFormatter`/`TextFormatter` редактируют message/extras/traceback (`stack_info`: `TextFormatter`) через `redact_text`;
 `request_id`/`verification_id` сохранены. [ui.md](ui.md).
 
