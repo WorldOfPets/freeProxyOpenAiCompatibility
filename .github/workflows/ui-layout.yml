@@ -5,6 +5,20 @@ on:
   schedule:
     # Weekly on Monday, away from the main CI peak.
     - cron: "17 4 * * 1"
+  pull_request:
+    paths:
+      - "src-tauri/**"
+      - "desktop-ui/**"
+      - "src/freeproxy/static/ui/**"
+      - "src/freeproxy/ui/**"
+      - "scripts/check_desktop_ui.py"
+      - "scripts/check_ui_layout.py"
+      - "scripts/check_desktop_window.sh"
+      - "packaging/desktop/**"
+      - "packaging/portable/restrict-acl.ps1"
+      - "tests/test_desktop_ui.py"
+      - "tests/test_ui_redesign_api.py"
+      - ".github/workflows/ui-layout.yml"
 
 permissions:
   contents: read

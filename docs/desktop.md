@@ -83,16 +83,19 @@ restart/cancel/выход останавливают его и ждут reap. PO
 - CSP лаунчера/`/ui`: `connect-src 'self' ipc: http://ipc.localhost`; без `unsafe-inline`/`unsafe-eval`.
 - Нет shell/fs-плагинов: файлы/терминал открывает Rust.
 - `pick_executable` - только файл; капча/вход вручную.
-- Windows: перед распаковкой runtime каталог данных создаётся и получает приватный ACL (`packaging/portable/restrict-acl.ps1`
-  как resource, `-Path <FP_HOME>`; link-like предки до `LOCALAPPDATA`/профиля отклоняются); ошибка PowerShell/ACL - экран
-  ошибки без запуска (`data-dir-error.html`), fail closed.
+- Windows: до распаковки runtime `FP_HOME` создаётся и получает приватный ACL (`packaging/portable/restrict-acl.ps1` как
+  resource, `-Path <FP_HOME>`; reparse points отклоняются по всему пути до корня тома, владелец проверяется/чинится,
+  DACL меняется атомарно, `icacls`/`powershell` - только абсолютные из `%SystemRoot%`; `.freeproxy-acl-v2` - быстрый
+  повтор и одноразовый ремонт после обновления); ошибка - экран ошибки без запуска (`data-dir-error.html`), fail closed.
 
 ## Сборка и проверки
 
 Чистая машина: AppImage требует `libwebkit2gtk-4.1-0`, `libgtk-3-0`, FUSE2 (`libfuse2`) или `--appimage-extract-and-run`;
-Windows NSIS (`src-tauri/tauri.windows.conf.json`: `nsis`, `currentUser`) ставится без прав администратора в
-`%LOCALAPPDATA%\FreeProxyAPI` (`/S` - тихо), не подписан: SmartScreen показывает «Неизвестный издатель»; деинсталляция
-удаляет программу, но сохраняет данные в `%LOCALAPPDATA%\FreeProxyAPI\data`.
+Windows NSIS (`tauri.windows.conf.json`: `nsis`, `currentUser`, hook `windows/installer-hooks.nsh`, встроенный WebView2
+bootstrapper - скачивает Evergreen, нужен интернет; сбой - сообщение и прерывание) ставится без администратора в
+`%LOCALAPPDATA%\FreeProxyAPI` (`/S` - тихо), не подписан: SmartScreen «Неизвестный издатель»; деинсталляция удаляет
+программу; `%LOCALAPPDATA%\FreeProxyAPI\data` сохраняется, если не выбран чекбокс «Удалить данные приложения» или
+`/S /DELETEAPPDATA` (родительский каталог portable и обновление данные не трогают).
 
 ```bash
 uv run python packaging/desktop/build_runtime.py --force
@@ -103,15 +106,16 @@ uv run pytest -q tests/test_desktop_ui.py tests/test_runtime_layout.py
 ```
 
 CLI -- `@tauri-apps/cli` 2.13.1 в `src-tauri/package-lock.json`; runtime.zip, `target/`, `node_modules/` gitignored.
-CI: `desktop-appimage` (`ubuntu-22.04`) и `desktop-nsis` (`windows-latest`) - Rust 1.100.1, runtime, `npm ci`,
-`cargo test --locked`, `npm run tauri build`, проверка SHA-256 `runtime.zip`; AppImage `--appimage-extract`, NSIS - тихая
-установка `/S`, `runtime.zip` = staged, `smoke_runtime.py --relocate`, запуск exe (жив, создан `data/` и ACL-маркер),
-тихая деинсталляция (exe удалён, `data/` сохранён). `release.yml` публикует AppImage/NSIS вместе с portable,
-`SHA256SUMS` и attestations; CycloneDX SBOM - только у portable-архивов.
+CI `desktop-nsis` (`windows-latest`) и `desktop-appimage` (`ubuntu-22.04`): Rust 1.100.1, runtime, `npm ci`,
+`cargo test --locked`, `npm run tauri build`, SHA-256 `runtime.zip`; AppImage `--appimage-extract`; NSIS - `/S`, staging
+smoke, запуск exe, ACL owner/SID check (`Get-Acl`), деинсталляция `/S` (данные сохранены) и `/S /DELETEAPPDATA` (удалён
+только `data/`). `release.yml` публикует AppImage/NSIS с portable, `SHA256SUMS`, attestations; CycloneDX SBOM - только
+у portable-архивов.
 
-Реальное окно: job `desktop-window` (`ui-layout.yml`, `ubuntu-22.04`, `xvfb`) собирает debug-бинарник, запускает
-`xvfb-run` с `WEBKIT_DISABLE_COMPOSITING_MODE=1`, проверяет `xdotool`/`xprop` (1180x780, минимум 960x640) и сохраняет
-скриншот корневого окна артефактом `desktop-window-screenshot`. Локально:
+Реальное окно: job `desktop-window` (`ui-layout.yml`, `ubuntu-22.04`, `xvfb`, также `pull_request` по paths) собирает
+debug-бинарник, запускает `xvfb-run` с `WEBKIT_DISABLE_COMPOSITING_MODE=1`, проверяет pid/`_NET_WM_NAME`/`xdotool`/
+`xprop` (1180x780, минимум 960x640) и сохраняет оконный скриншот 1180x780 артефактом `desktop-window-screenshot`.
+Локально:
 
 ```bash
 xvfb-run -a -s "-screen 0 1440x900x24" env WEBKIT_DISABLE_COMPOSITING_MODE=1 \
@@ -135,5 +139,7 @@ uv run python scripts/desktop_ui_screenshots.py
 ## Известные ограничения
 
 - Windows NSIS и AppImage не подписаны; MSI/macOS нет.
-- В CI реальное окно проверяется только по размеру/скриншоту под xvfb; сценарии - `check_desktop_ui.py` (fake bridge).
+- CI не проверяет чистую VM, интерактивный чекбокс удаления, обновление поверх и машину без WebView2: вручную - вход/
+  капча, сообщение, OpenCode, чекбокс, `/S /DELETEAPPDATA`, update, без WebView2 - см. CONTRIBUTING.
+- CI-окно под xvfb проверяет только pid/размер/скриншот; сценарии - `check_desktop_ui.py` (fake bridge).
 - Трея нет; закрытие окна завершает приложение, шлюз остаётся.

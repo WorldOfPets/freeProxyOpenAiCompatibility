@@ -17,7 +17,10 @@ for %%I in ("%FP_HOME%") do set "FP_HOME=%%~fI"
 set "UV_CACHE_DIR=%FP_HOME%\uv-cache"
 set "UV_PYTHON_INSTALL_DIR=%FP_HOME%\python"
 rem Restrict mutable portable data to this user (plus SYSTEM/Administrators).
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%ROOT%\restrict-acl.ps1" -Path "%FP_HOME%"
+if not defined SystemRoot goto :acl_error
+set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%PS_EXE%" goto :acl_error
+"%PS_EXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%ROOT%\restrict-acl.ps1" -Path "%FP_HOME%"
 if errorlevel 1 goto :acl_error
 if not exist "%FP_HOME%\secrets" mkdir "%FP_HOME%\secrets" >nul 2>nul
 
@@ -94,7 +97,7 @@ exit /b 1
 echo FreeProxyAPI: bundled uv is missing or unusable. Re-extract the archive, or set FP_UV to a trusted uv executable.
 exit /b 1
 :acl_error
-echo FreeProxyAPI: could not restrict permissions on "%FP_HOME%". Choose a writable NTFS directory and allow the PowerShell ACL script.
+echo FreeProxyAPI: could not restrict permissions on "%FP_HOME%". Choose a writable NTFS directory, set SystemRoot and allow the PowerShell ACL script.
 exit /b 1
 :wheel_error
 echo FreeProxyAPI: the wheel is missing next to the launcher. Re-extract the archive.

@@ -284,8 +284,11 @@ jobs:
 
             **Desktop builds (unsigned):** Windows NSIS installer
             (`*_x64-setup.exe`) installs per user into
-            `%LOCALAPPDATA%\FreeProxyAPI` (silent: `/S`, data in
-            `%LOCALAPPDATA%\FreeProxyAPI\data`); Windows SmartScreen shows
+            `%LOCALAPPDATA%\FreeProxyAPI` (silent: `/S`; data in
+            `%LOCALAPPDATA%\FreeProxyAPI\data`, removed only by the
+            "Delete app data" uninstall checkbox or `/S /DELETEAPPDATA`; the
+            installer embeds the WebView2 bootstrapper, which needs internet and
+            shows an error and aborts if setup fails); Windows SmartScreen shows
             «Неизвестный издатель» until the installer is code-signed. Linux
             AppImage (`*.AppImage`) needs `libwebkit2gtk-4.1` and `libfuse2`
             (or `--appimage-extract-and-run`).

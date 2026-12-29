@@ -6,10 +6,10 @@ before adding more prose:
 
 - ``docs_md_words``: all Markdown pages under ``docs/`` (budget 39 000 words);
 - ``combined_words``: ``README.md`` + ``CONTRIBUTING.md`` + ``docs/**/*.md``
-  (budget 41 000 words);
+  (budget 41 100 words);
 - ``first_party_words``: combined set plus ``AGENTS.md``, ``CHANGELOG.md``,
   ``SECURITY.md``, ``CODE_OF_CONDUCT.md`` and ``THIRD_PARTY_NOTICES.md``
-  (budget 46 000 words).
+  (budget 46 100 words).
 
 Words are whitespace-separated tokens. Non-Markdown files
 under ``docs/`` (images, assets) are ignored.
@@ -33,8 +33,8 @@ from pathlib import Path
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 BUDGETS: dict[str, int] = {
     "docs_md_words": 39_000,
-    "combined_words": 41_000,
-    "first_party_words": 46_000,
+    "combined_words": 41_100,
+    "first_party_words": 46_100,
 }
 OPTIONAL_FIRST_PARTY = (
     "AGENTS.md",

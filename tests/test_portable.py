@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 import tomllib
 import zipfile
 from pathlib import Path
@@ -691,41 +693,21 @@ def test_systemd_installer_escapes_values_by_directive(tmp_path: Path) -> None:
         )
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows ACL integration test")
-def test_windows_acl_normalizes_preexisting_protected_children(
-    tmp_path: Path,
-) -> None:
-    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
-    home = tmp_path / "private-home"
-    secrets = home / "secrets"
-    nested = secrets / "legacy"
-    nested.mkdir(parents=True)
-    env_file = home / ".env"
-    token_file = nested / "tokens.json"
-    env_file.write_text("FP_API_KEYS=keep-this\n", encoding="utf-8")
-    token_file.write_text('{"token":"keep-this"}\n', encoding="utf-8")
+def _acl_test_dir(prefix: str = "acl-test-") -> Path:
+    """Create a fresh ACL test dir only under %TEMP%/opencode/acl-test-*."""
+    temp_root = Path(os.environ.get("TEMP") or tempfile.gettempdir()) / "opencode"
+    temp_root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=temp_root))
 
-    everyone = "*S-1-1-0"
-    subprocess.run(
-        ["icacls.exe", str(home), "/grant", f"{everyone}:(OI)(CI)F", "/T", "/C"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ["icacls.exe", str(env_file), "/inheritance:r", "/grant", f"{everyone}:F"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ["icacls.exe", str(token_file), "/inheritance:r", "/grant", f"{everyone}:F"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
 
-    acl_command = [
+def _icacls_exe() -> str:
+    executable = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
+    assert executable.is_file()
+    return str(executable)
+
+
+def _powershell_acl_command(acl_script: Path, path: Path) -> list[str]:
+    return [
         "powershell",
         "-NoProfile",
         "-NonInteractive",
@@ -734,21 +716,106 @@ def test_windows_acl_normalizes_preexisting_protected_children(
         "-File",
         str(acl_script),
         "-Path",
-        str(home),
+        str(path),
     ]
-    # First invocation recursively repairs ACLs; the second validates the
-    # trusted-marker fast path without relying on the PowerShell Get-Acl module.
-    for _ in range(2):
+
+
+def _powershell_acl_target_query(path: Path, expression: str) -> str:
+    environment = dict(os.environ)
+    environment["FP_ACL_TARGET"] = str(path)
+    completed = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            (
+                "$target = $env:FP_ACL_TARGET; "
+                "$item = Get-Item -LiteralPath $target -Force; "
+                "$acl = if ($item.PSIsContainer) { "
+                "[System.IO.Directory]::GetAccessControl($target) } else { "
+                "[System.IO.File]::GetAccessControl($target) }; " + expression
+            ),
+        ],
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return completed.stdout.strip()
+
+
+def _acl_sids(path: Path) -> set[str]:
+    output = _powershell_acl_target_query(
+        path,
+        "$acl.GetAccessRules($true, $true, "
+        "[System.Security.Principal.SecurityIdentifier]) | "
+        "ForEach-Object { $_.IdentityReference.Value }",
+    )
+    return {line.strip() for line in output.splitlines() if line.strip()}
+
+
+def _acl_owner(path: Path) -> str:
+    return _powershell_acl_target_query(
+        path,
+        "$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL integration test")
+def test_windows_acl_normalizes_preexisting_protected_children() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "private-home"
+        secrets = home / "secrets"
+        nested = secrets / "legacy"
+        nested.mkdir(parents=True)
+        env_file = home / ".env"
+        token_file = nested / "tokens.json"
+        env_file.write_text("FP_API_KEYS=keep-this\n", encoding="utf-8")
+        token_file.write_text('{"token":"keep-this"}\n', encoding="utf-8")
+
+        everyone = "*S-1-1-0"
+        icacls = _icacls_exe()
         subprocess.run(
-            acl_command,
+            [icacls, str(home), "/grant", f"{everyone}:(OI)(CI)F", "/T", "/C"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [icacls, str(env_file), "/inheritance:r", "/grant", f"{everyone}:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [icacls, str(token_file), "/inheritance:r", "/grant", f"{everyone}:F"],
             check=True,
             capture_output=True,
             text=True,
         )
 
-    check_acl = r"""
+        acl_command = _powershell_acl_command(acl_script, home)
+        # First invocation repairs ACLs; the second validates the v2 marker fast path.
+        for _ in range(2):
+            subprocess.run(
+                acl_command,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        check_acl = r"""
 $ErrorActionPreference = 'Stop'
 $blocked = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')
+$allowedOwners = @(
+    ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value,
+    'S-1-5-18',
+    'S-1-5-32-544'
+)
 $root = $env:FP_ACL_TEST_ROOT
 $paths = @($root, (Join-Path $root '.env'), (Join-Path $root 'secrets'),
            (Join-Path $root 'secrets/legacy'),
@@ -760,6 +827,8 @@ foreach ($path in $paths) {
     } else {
         $acl = [System.IO.File]::GetAccessControl($path)
     }
+    $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin $allowedOwners) { throw "unexpected owner $owner on $path" }
     $rules = $acl.GetAccessRules(
         $true,
         $true,
@@ -771,15 +840,338 @@ foreach ($path in $paths) {
     }
 }
 """
-    environment = dict(os.environ)
-    environment["FP_ACL_TEST_ROOT"] = str(home)
-    subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", check_acl],
-        env=environment,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert env_file.read_text(encoding="utf-8") == "FP_API_KEYS=keep-this\n"
-    assert token_file.read_text(encoding="utf-8") == '{"token":"keep-this"}\n'
-    assert (home / ".freeproxy-acl-v1").is_file()
+        environment = dict(os.environ)
+        environment["FP_ACL_TEST_ROOT"] = str(home)
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", check_acl],
+            env=environment,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert env_file.read_text(encoding="utf-8") == "FP_API_KEYS=keep-this\n"
+        assert token_file.read_text(encoding="utf-8") == '{"token":"keep-this"}\n'
+        assert (home / ".freeproxy-acl-v2").is_file()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_portable_bootstrap_uses_absolute_powershell_and_no_bare_fallback() -> None:
+    text = (ROOT / "packaging/portable/_bootstrap.cmd").read_text(encoding="utf-8")
+    assert r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" in text
+    assert '"%PS_EXE%" -NoProfile' in text
+    assert "\npowershell " not in text.replace("\r\n", "\n").lower()
+
+
+def test_restrict_acl_script_uses_atomic_acl_marker_v2_and_absolute_icacls() -> None:
+    text = (ROOT / "packaging/portable/restrict-acl.ps1").read_text(encoding="utf-8")
+    assert "$env:SystemRoot" in text
+    assert "Join-Path $systemRoot 'System32\\icacls.exe'" in text
+    assert "& $icaclsPath @Arguments" in text
+    assert "'/setowner'" in text
+    assert "'/reset'" not in text
+    assert "'/T'" not in text
+    assert "Test-PrivateOwnerSid" in text
+    assert "Assert-NoReparsePointsInPath" in text
+    assert "New-PrivateRootSecurity" in text
+    assert "SetAccessControl" in text
+    assert "Test-DangerousRootPath" in text
+    assert "Read-PrivateMarkerText" in text
+    assert ".freeproxy-acl-v2" in text
+    assert "private-acl-v2" in text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL dot-source helper test")
+def test_windows_acl_dot_source_helpers() -> None:
+    acl_script = str(ROOT / "packaging/portable/restrict-acl.ps1").replace("'", "''")
+    base = _acl_test_dir()
+    try:
+        probe = base / "helpers_probe.ps1"
+        probe.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f". '{acl_script}' -Path 'unused'\n"
+            "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value\n"
+            "if (-not (Test-PrivateOwnerSid -Sid $me)) { throw 'current user must be allowed' }\n"
+            "if (-not (Test-PrivateOwnerSid -Sid 'S-1-5-18')) { throw 'SYSTEM must be allowed' }\n"
+            "if (-not (Test-PrivateOwnerSid -Sid 'S-1-5-32-544')) { throw 'Administrators must be allowed' }\n"
+            "foreach ($sid in @('S-1-5-11', 'S-1-5-32-545', 'S-1-1-0')) {\n"
+            '  if (Test-PrivateOwnerSid -Sid $sid) { throw "disallowed owner accepted: $sid" }\n'
+            "}\n"
+            "$protected = @('C:\\Users\\alice', 'C:\\Users\\alice\\AppData\\Local', "
+            "'C:\\Users\\alice\\AppData\\Roaming')\n"
+            "foreach ($danger in @('C:\\Users\\alice', 'c:\\users\\ALICE', 'C:\\Users', "
+            "'C:\\Users\\alice\\AppData', 'C:\\Users\\alice\\AppData\\Local', "
+            "'C:\\Users\\alice\\AppData\\Roaming')) {\n"
+            "  if (-not (Test-DangerousRootPath -Candidate $danger -ProtectedPaths $protected)) {\n"
+            '    throw "dangerous root not rejected: $danger"\n'
+            "  }\n"
+            "}\n"
+            "foreach ($safe in @('C:\\Users\\alice\\AppData\\Local\\FreeProxyAPI\\data', "
+            "'C:\\Users\\alice\\data', 'C:\\Users\\alice2', 'C:\\Users\\alice2\\data', "
+            "'D:\\data\\FreeProxyAPI\\data')) {\n"
+            "  if (Test-DangerousRootPath -Candidate $safe -ProtectedPaths $protected) {\n"
+            '    throw "safe path rejected: $safe"\n'
+            "  }\n"
+            "}\n"
+            "$ownerSid = [System.Security.Principal.SecurityIdentifier]::new($me)\n"
+            "$security = New-PrivateRootSecurity -OwnerSid $ownerSid\n"
+            "$rules = @($security.GetAccessRules($true, $true, "
+            "[System.Security.Principal.SecurityIdentifier]))\n"
+            "$currentFull = @($rules | Where-Object {\n"
+            "  $_.IdentityReference.Value -eq $me -and "
+            "$_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and "
+            "$_.FileSystemRights -eq [System.Security.AccessControl.FileSystemRights]::FullControl\n"
+            "})\n"
+            "if ($currentFull.Count -ne 1) { throw 'root DACL missing current user FullControl' }\n"
+            "if (-not $security.AreAccessRulesProtected) { throw 'root DACL must be protected' }\n"
+            'if ($rules.Count -ne 3) { throw "expected 3 root DACL rules, got $($rules.Count)" }\n'
+            "if ($security.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $me) {\n"
+            "  throw 'root DACL owner mismatch'\n"
+            "}\n"
+            "$cyrillicPath = 'C:\\Temp\\данные-тест\\FreeProxyAPI\\data'\n"
+            "$expected = Get-MarkerContent -OwnerSidValue $me -FullPath $cyrillicPath\n"
+            'if ($expected -ne "private-acl-v2|$me|$cyrillicPath`n") {\n'
+            "  throw 'marker content mismatch'\n"
+            "}\n"
+            "$markerProbe = Join-Path $env:FP_ACL_TEST_ROOT 'данные-маркер.txt'\n"
+            "[System.IO.File]::WriteAllText($markerProbe, $expected, "
+            "[System.Text.UTF8Encoding]::new($false))\n"
+            "if ((Read-PrivateMarkerText -LiteralPath $markerProbe) -cne $expected) {\n"
+            "  throw 'UTF-8 marker read mismatch'\n"
+            "}\n"
+            "Write-Output 'acl helpers ok'\n",
+            encoding="utf-8-sig",
+        )
+        environment = dict(os.environ)
+        environment["FP_ACL_TEST_ROOT"] = str(base)
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(probe),
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert "acl helpers ok" in completed.stdout
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL dangerous-root test")
+def test_windows_acl_rejects_dangerous_profile_roots_with_synthetic_env() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        profile = base / "profile"
+        local = profile / "AppData" / "Local"
+        roaming = profile / "AppData" / "Roaming"
+        safe_target = local / "FreeProxyAPI" / "data"
+        for directory in (safe_target, roaming):
+            directory.mkdir(parents=True, exist_ok=True)
+        environment = dict(os.environ)
+        environment["USERPROFILE"] = str(profile)
+        environment["LOCALAPPDATA"] = str(local)
+        environment["APPDATA"] = str(roaming)
+        for dangerous in (profile, local, roaming, profile / "AppData", base):
+            completed = subprocess.run(
+                _powershell_acl_command(acl_script, dangerous),
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode != 0, f"{dangerous}: {completed.stdout}{completed.stderr}"
+            output = (completed.stdout + completed.stderr).lower()
+            assert "refusing to change acls" in output, output
+            assert not (dangerous / ".freeproxy-acl-v2").exists()
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, safe_target),
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert (safe_target / ".freeproxy-acl-v2").is_file()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL junction test")
+def test_windows_acl_rejects_junction_ancestor() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        outside = base / "outside"
+        target_data = outside / "data"
+        target_data.mkdir(parents=True)
+        link = base / "link"
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+            capture_output=True,
+            text=True,
+        )
+        assert created.returncode == 0, created.stdout + created.stderr
+        try:
+            completed = subprocess.run(
+                _powershell_acl_command(acl_script, link / "data"),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode != 0, completed.stdout + completed.stderr
+            output = (completed.stdout + completed.stderr).lower()
+            assert "reparse" in output or "symbolic link or junction" in output
+            assert not (target_data / ".freeproxy-acl-v2").exists()
+        finally:
+            subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True, text=True)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL junction test")
+def test_windows_acl_rejects_junction_child() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "home"
+        outside = base / "outside"
+        home.mkdir()
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep\n", encoding="utf-8")
+        link = home / "linked"
+        created = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+            capture_output=True,
+            text=True,
+        )
+        assert created.returncode == 0, created.stdout + created.stderr
+        try:
+            completed = subprocess.run(
+                _powershell_acl_command(acl_script, home),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode != 0, completed.stdout + completed.stderr
+            output = (completed.stdout + completed.stderr).lower()
+            assert "reparse" in output
+            assert not (outside / ".freeproxy-acl-v2").exists()
+            assert not (home / ".freeproxy-acl-v2").exists()
+        finally:
+            subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True, text=True)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL v2 marker test")
+def test_windows_acl_cyrillic_marker_v2_and_fast_path() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "данные-кириллица"
+        home.mkdir()
+        files: list[Path] = []
+        for index in range(100):
+            folder = home / f"папка-{index % 10}"
+            folder.mkdir(exist_ok=True)
+            item = folder / f"file-{index}.txt"
+            item.write_text("x\n", encoding="utf-8")
+            files.append(item)
+        icacls = _icacls_exe()
+        child = files[0]
+        subprocess.run(
+            [icacls, str(child), "/inheritance:r", "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        started = time.monotonic()
+        first = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        first_seconds = time.monotonic() - started
+        assert first.returncode == 0, first.stdout + first.stderr
+        marker = home / ".freeproxy-acl-v2"
+        assert marker.is_file()
+        raw_marker = marker.read_bytes()
+        assert not raw_marker.startswith(b"\xef\xbb\xbf")
+        marker_text = raw_marker.decode("utf-8")
+        parts = marker_text.rstrip("\n").split("|", 2)
+        assert parts[0] == "private-acl-v2"
+        assert parts[2].lower() == str(home).lower()
+        me = _powershell_acl_target_query(
+            home,
+            "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+        ).strip()
+        assert parts[1] == me
+        assert _acl_owner(marker) == me
+        assert _acl_owner(home) in {me, "S-1-5-18", "S-1-5-32-544"}
+        assert "S-1-1-0" not in _acl_sids(child)
+
+        subprocess.run(
+            [icacls, str(child), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert "S-1-1-0" in _acl_sids(child)
+        started = time.monotonic()
+        second = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        second_seconds = time.monotonic() - started
+        assert second.returncode == 0, second.stdout + second.stderr
+        # A full walk would strip the explicit Everyone ACE; the v2 marker fast
+        # path must leave it alone and finish quickly.
+        assert "S-1-1-0" in _acl_sids(child)
+        assert second_seconds < 5.0, (first_seconds, second_seconds)
+        print(f"acl timings: first={first_seconds:.2f}s second={second_seconds:.2f}s")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL legacy marker test")
+def test_windows_acl_old_v1_marker_forces_full_repair_and_is_removed() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "legacy-home"
+        child = home / "secrets" / "tokens.txt"
+        child.parent.mkdir(parents=True)
+        child.write_text("keep\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(child), "/inheritance:r", "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        old_marker = home / ".freeproxy-acl-v1"
+        old_marker.write_text("private-acl-v1|legacy|old\n", encoding="utf-8")
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert (home / ".freeproxy-acl-v2").is_file()
+        assert not old_marker.exists()
+        assert "S-1-1-0" not in _acl_sids(child)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)

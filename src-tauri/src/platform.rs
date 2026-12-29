@@ -11,7 +11,6 @@ const POSIX_APP_NAME: &str = "freeproxy";
 const HOME_ENV: &str = "FP_HOME";
 #[cfg(windows)]
 pub const ACL_SCRIPT_RESOURCE: &str = "restrict-acl.ps1";
-const POWERSHELL_PROGRAM: &str = "powershell";
 const DOWNLOAD_STATE_LIMIT: u64 = 64 * 1024;
 const DOWNLOAD_STATES: &[&str] = &[
     "idle",
@@ -145,6 +144,38 @@ fn user_home() -> Option<PathBuf> {
     value.map(PathBuf::from)
 }
 
+#[cfg(windows)]
+fn path_key(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+fn path_is_below(target: &Path, boundary: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let target_key = path_key(target);
+        let boundary_key = path_key(boundary);
+        boundary_key.len() <= target_key.len()
+            && target_key[..boundary_key.len()] == boundary_key[..]
+    }
+    #[cfg(not(windows))]
+    {
+        target.starts_with(boundary)
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path_key(left) == path_key(right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 fn walk_link_like_with(
     path: &Path,
     stop: Option<&Path>,
@@ -152,7 +183,7 @@ fn walk_link_like_with(
 ) -> Option<PathBuf> {
     let mut current = lexical_absolute(path)?;
     loop {
-        if stop.is_some_and(|stop| current == stop) {
+        if stop.is_some_and(|stop| same_path(&current, stop)) {
             break;
         }
         if is_link(&current) {
@@ -171,6 +202,25 @@ fn walk_link_like(path: &Path, stop: Option<&Path>) -> Option<PathBuf> {
     walk_link_like_with(path, stop, &is_link_like)
 }
 
+fn deepest_boundary(target: &Path, candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut stop: Option<PathBuf> = None;
+    for candidate in candidates {
+        let Some(root) = lexical_absolute(candidate) else {
+            continue;
+        };
+        if path_is_below(target, &root) {
+            let deeper = stop
+                .as_ref()
+                .map(|current| root.components().count() > current.components().count())
+                .unwrap_or(true);
+            if deeper {
+                stop = Some(root);
+            }
+        }
+    }
+    stop
+}
+
 /// Return the first link-like component strictly below the deepest trusted
 /// boundary (cwd, app home, user home or temp dir), mirroring Python
 /// ``state.first_link_like_ancestor``.
@@ -185,21 +235,7 @@ pub(crate) fn first_link_like_ancestor(path: &Path) -> Option<PathBuf> {
         candidates.push(home);
     }
     candidates.push(std::env::temp_dir());
-    let mut stop: Option<PathBuf> = None;
-    for candidate in candidates {
-        let Some(root) = lexical_absolute(&candidate) else {
-            continue;
-        };
-        if target.starts_with(&root) {
-            let deeper = stop
-                .as_ref()
-                .map(|current| root.components().count() > current.components().count())
-                .unwrap_or(true);
-            if deeper {
-                stop = Some(root);
-            }
-        }
-    }
+    let stop = deepest_boundary(&target, &candidates);
     walk_link_like(&target, stop.as_deref())
 }
 
@@ -209,7 +245,7 @@ pub(crate) fn first_link_like_below(path: &Path, boundary: &Path) -> Option<Path
     let Some(boundary) = lexical_absolute(boundary) else {
         return first_link_like_ancestor(path);
     };
-    if !target.starts_with(&boundary) {
+    if !path_is_below(&target, &boundary) {
         return first_link_like_ancestor(path);
     }
     walk_link_like(&target, Some(&boundary))
@@ -224,7 +260,7 @@ fn first_link_like_below_boundary_with(
 ) -> Option<PathBuf> {
     let target = lexical_absolute(path)?;
     let boundary = lexical_absolute(boundary)?;
-    if target != boundary && target.starts_with(&boundary) {
+    if !same_path(&target, &boundary) && path_is_below(&target, &boundary) {
         return walk_link_like_with(&target, Some(&boundary), is_link);
     }
     is_link(&target).then_some(target)
@@ -234,15 +270,14 @@ pub fn current_app_home() -> PathBuf {
     app_home_from(&|name| std::env::var(name).ok(), cfg!(windows))
 }
 
-fn powershell_program(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
-    let Some(root) = env_trimmed(get, "SystemRoot") else {
-        return PathBuf::from(POWERSHELL_PROGRAM);
-    };
-    PathBuf::from(root)
+fn powershell_program(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    let root = env_trimmed(get, "SystemRoot")
+        .ok_or_else(|| "SystemRoot is not set; cannot locate Windows PowerShell".to_string())?;
+    Ok(PathBuf::from(root)
         .join("System32")
         .join("WindowsPowerShell")
         .join("v1.0")
-        .join("powershell.exe")
+        .join("powershell.exe"))
 }
 
 /// Deepest trusted user directory above *app_home* on Windows.
@@ -263,7 +298,7 @@ fn windows_acl_boundary(
         let Some(root) = lexical_absolute(&candidate) else {
             continue;
         };
-        if target != root && target.starts_with(&root) {
+        if !same_path(&target, &root) && path_is_below(&target, &root) {
             let deeper = boundary
                 .as_ref()
                 .map(|current| root.components().count() > current.components().count())
@@ -277,9 +312,14 @@ fn windows_acl_boundary(
 }
 
 /// Reject a link-like data directory or ancestor strictly below *boundary*.
+/// With no trusted boundary, walk every ancestor up to the volume/share root.
+#[cfg(windows)]
 fn validate_no_link_like_below(app_home: &Path, boundary: Option<&Path>) -> Result<(), String> {
-    let boundary = boundary.unwrap_or(app_home);
-    match first_link_like_below_boundary_with(app_home, boundary, &is_link_like) {
+    let found = match boundary {
+        Some(boundary) => first_link_like_below_boundary_with(app_home, boundary, &is_link_like),
+        None => walk_link_like(app_home, None),
+    };
+    match found {
         Some(link) => Err(format!(
             "the data directory path contains a link or junction: {}",
             link.display()
@@ -289,8 +329,11 @@ fn validate_no_link_like_below(app_home: &Path, boundary: Option<&Path>) -> Resu
 }
 
 /// Build the PowerShell invocation that restricts the Windows data directory ACL.
-pub fn restrict_acl_command(script: &Path, data_dir: &Path) -> std::process::Command {
-    let program = powershell_program(&|name| std::env::var(name).ok());
+fn restrict_acl_command_from(
+    program: &Path,
+    script: &Path,
+    data_dir: &Path,
+) -> std::process::Command {
     let mut command = std::process::Command::new(program);
     command
         .arg("-NoProfile")
@@ -308,6 +351,14 @@ pub fn restrict_acl_command(script: &Path, data_dir: &Path) -> std::process::Com
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+pub fn restrict_acl_command(
+    script: &Path,
+    data_dir: &Path,
+) -> Result<std::process::Command, String> {
+    let program = powershell_program(&|name| std::env::var(name).ok())?;
+    Ok(restrict_acl_command_from(&program, script, data_dir))
 }
 
 /// Create the Windows data directory and lock its ACL before runtime extraction.
@@ -330,7 +381,7 @@ fn prepare_windows_data_dir_with_boundary(
     validate_no_link_like_below(app_home, boundary)?;
     fs::create_dir_all(app_home)
         .map_err(|_| "cannot create the application data directory".to_string())?;
-    let status = restrict_acl_command(script, app_home)
+    let status = restrict_acl_command(script, app_home)?
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -569,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn powershell_program_uses_system_root_with_fallback() {
+    fn powershell_program_requires_system_root() {
         let expected = PathBuf::from("sysroot")
             .join("System32")
             .join("WindowsPowerShell")
@@ -578,22 +629,21 @@ mod tests {
         let map = env_map(&[("SystemRoot", "sysroot")]);
         assert_eq!(
             powershell_program(&|name| map.get(name).cloned()),
-            expected
+            Ok(expected)
         );
         let blank = env_map(&[("SystemRoot", "  ")]);
-        assert_eq!(
-            powershell_program(&|name| blank.get(name).cloned()),
-            PathBuf::from("powershell")
-        );
+        assert!(powershell_program(&|name| blank.get(name).cloned()).is_err());
+        let missing = env_map(&[]);
+        assert!(powershell_program(&|name| missing.get(name).cloned()).is_err());
     }
 
     #[test]
     fn restrict_acl_command_uses_expected_powershell_argv() {
+        let program = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
         let script = Path::new(r"C:\Apps\FreeProxyAPI\restrict-acl.ps1");
         let data = Path::new(r"C:\Users\me\AppData\Local\FreeProxyAPI\data");
-        let command = restrict_acl_command(script, data);
-        let expected_program = powershell_program(&|name| std::env::var(name).ok());
-        assert_eq!(PathBuf::from(command.get_program()), expected_program);
+        let command = restrict_acl_command_from(program, script, data);
+        assert_eq!(PathBuf::from(command.get_program()), program.to_path_buf());
         let args: Vec<String> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -610,6 +660,32 @@ mod tests {
                 "-Path",
                 r"C:\Users\me\AppData\Local\FreeProxyAPI\data",
             ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn boundary_containment_is_case_insensitive_on_windows() {
+        let boundary = Path::new(r"C:\Users\Me\AppData\Local");
+        let target = Path::new(r"c:\users\me\appdata\local\FreeProxyAPI\data");
+        assert!(path_is_below(target, boundary));
+        assert!(same_path(
+            Path::new(r"C:\Users\Me"),
+            Path::new(r"c:\users\me")
+        ));
+        let found = first_link_like_below_boundary_with(target, boundary, &|path| {
+            path.to_string_lossy()
+                .eq_ignore_ascii_case(r"c:\users\me\appdata\local\FreeProxyAPI")
+        });
+        assert!(found.is_some());
+        let target = lexical_absolute(target).unwrap();
+        let candidates = vec![
+            PathBuf::from(r"C:\Users\Me\AppData\Local"),
+            PathBuf::from(r"C:\Users\Me"),
+        ];
+        assert_eq!(
+            deepest_boundary(&target, &candidates),
+            Some(lexical_absolute(Path::new(r"C:\Users\Me\AppData\Local")).unwrap())
         );
     }
 
@@ -695,6 +771,51 @@ mod tests {
         fs::write(&script, "exit 0\n").unwrap();
         let error = prepare_windows_data_dir_with_boundary(&home, Some(&script), Some(&boundary))
             .expect_err("junction ancestor must fail closed");
+        assert!(
+            error.contains("link") || error.contains("junction"),
+            "{error}"
+        );
+        assert!(!home.exists());
+        assert!(!outside.join("data").exists());
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir"])
+            .arg(&parent)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_windows_data_dir_rejects_junction_ancestor_without_trusted_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "freeproxy-rust-test-acl-junction-untrusted-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shared = dir.join("shared");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let parent = shared.join("fp");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&parent)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "create directory junction");
+        let home = parent.join("data");
+        let script = dir.join("restrict-acl.ps1");
+        fs::write(&script, "exit 0\n").unwrap();
+        let error = prepare_windows_data_dir_with_boundary(&home, Some(&script), None)
+            .expect_err("junction ancestor outside trusted boundary must fail closed");
         assert!(
             error.contains("link") || error.contains("junction"),
             "{error}"

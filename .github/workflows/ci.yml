@@ -347,13 +347,13 @@ jobs:
           Start-Sleep -Seconds 10
           Assert-True (-not $proc.HasExited) "desktop process alive after 10s"
           Assert-True (Test-Path $dataDir) "data directory created at $dataDir"
-          Assert-True (Test-Path (Join-Path $dataDir '.freeproxy-acl-v1')) "ACL marker created in data directory"
+          Assert-True (Test-Path (Join-Path $dataDir '.freeproxy-acl-v2')) "ACL marker created in data directory"
           $allowedSids = @(
             ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value,
             'S-1-5-18',
             'S-1-5-32-544'
           )
-          $aclTargets = @($dataDir, (Join-Path $dataDir '.freeproxy-acl-v1'))
+          $aclTargets = @($dataDir, (Join-Path $dataDir '.freeproxy-acl-v2'))
           $runtimeDir = Join-Path $dataDir 'runtime'
           if (Test-Path $runtimeDir) { $aclTargets += $runtimeDir }
           foreach ($target in $aclTargets) {
@@ -379,3 +379,34 @@ jobs:
           }
           Assert-True (-not (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe'))) "FreeProxyAPI.exe removed after uninstall"
           Assert-True (Test-Path $dataDir) "data directory preserved after uninstall"
+          $sentinel = Join-Path $installDir 'portable-sentinel.txt'
+          Set-Content -Path $sentinel -Value 'portable-data'
+          Assert-True (Test-Path $sentinel) "portable sentinel created"
+
+      - name: Smoke-test NSIS silent delete-data uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-True($condition, [string]$message) {
+            if (-not $condition) { throw "Assertion failed: $message" }
+          }
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe -File | Select-Object -First 1
+          Assert-True ($null -ne $installer) "installer exists"
+          $installDir = Join-Path $env:LOCALAPPDATA 'FreeProxyAPI'
+          $dataDir = Join-Path $installDir 'data'
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          Assert-True ($install.ExitCode -eq 0) "reinstall exit code $($install.ExitCode)"
+          Assert-True (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) "FreeProxyAPI.exe reinstalled"
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+          Set-Content -Path (Join-Path $dataDir 'delete-me.txt') -Value 'data'
+          $uninstaller = Join-Path $installDir 'uninstall.exe'
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S', '/DELETEAPPDATA' -Wait -PassThru
+          Assert-True ($uninstall.ExitCode -eq 0) "silent delete-data uninstall exit code $($uninstall.ExitCode)"
+          $deadline = (Get-Date).AddSeconds(60)
+          while (((Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) -or (Test-Path $uninstaller) -or (Test-Path $dataDir)) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+          }
+          Assert-True (-not (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe'))) "FreeProxyAPI.exe removed after delete-data uninstall"
+          Assert-True (-not (Test-Path $dataDir)) "data directory removed by /DELETEAPPDATA"
+          Assert-True (Test-Path $installDir) "parent install directory kept for portable data"
+          Assert-True (Test-Path (Join-Path $installDir 'portable-sentinel.txt')) "portable sentinel preserved by /DELETEAPPDATA"

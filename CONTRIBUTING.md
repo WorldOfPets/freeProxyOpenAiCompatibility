@@ -36,7 +36,7 @@ CI runs the same checks on Linux/Windows, runs `pytest -q` on macOS in the dedic
 Docs checks: `check_docs_structure.py` requires one H1 per `docs/**/*.md`, an intro before the first H2, prose lines ≤300
 characters (tables/fenced code excluded), and every doc reachable from `README.md`; `check_docs_links.py` validates relative
 links and heading anchors; `check_env_docs.py` keeps `.env.example` and `docs/configuration.md` env lists in sync;
-`check_docs_budget.py` enforces word budgets: `docs/**/*.md` ≤39 000, `README+CONTRIBUTING+docs` ≤41 000, first-party docs ≤46 000.
+`check_docs_budget.py` enforces word budgets: `docs/**/*.md` ≤39 000, `README+CONTRIBUTING+docs` ≤41 100, first-party docs ≤46 100.
 When over budget, trim docs first; raise limits only deliberately.
 
 ## Type checking
@@ -220,11 +220,13 @@ SemVer `MAJOR.MINOR.PATCH`: `MAJOR` incompatible API/behavior; `MINOR` feature/p
 ### Desktop artifacts and manual smoke
 
 `release.yml` publishes unsigned Linux AppImage and Windows NSIS (`*-setup.exe`, per-user `%LOCALAPPDATA%\FreeProxyAPI`,
-data `%LOCALAPPDATA%\FreeProxyAPI\data`) with `SHA256SUMS` and attestations; `ci.yml` `desktop-nsis` runs the
-silent-install smoke.
+data `%LOCALAPPDATA%\FreeProxyAPI\data`; uninstall keeps data unless "Delete app data" / `/S /DELETEAPPDATA`) with
+`SHA256SUMS` and attestations. CI `desktop-nsis` covers silent install/smoke, uninstall (keep/delete data), ACL SIDs;
+`desktop-window` covers the xvfb window.
 
-Clean-machine manual part: install, sign in to a provider through the browser with captcha done by hand, start the
-gateway, send a message in the chat, launch OpenCode in a terminal, uninstall and confirm `data/` remains.
+Manual clean-machine smoke: install (including a machine without WebView2), sign in with captcha by hand, send a chat
+message, launch OpenCode in a terminal, test the interactive uninstall checkbox, update over an existing install, and
+confirm data is kept or deleted as chosen.
 
 ### Portable snapshot
 

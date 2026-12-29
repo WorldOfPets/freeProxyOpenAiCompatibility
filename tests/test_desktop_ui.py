@@ -332,7 +332,21 @@ def test_windows_tauri_config_targets_nsis_current_user_and_acl_resource() -> No
     assert config["mainBinaryName"] == "FreeProxyAPI"
     bundle = config["bundle"]
     assert bundle["targets"] == ["nsis"]
-    assert bundle["windows"]["nsis"]["installMode"] == "currentUser"
+    windows = bundle["windows"]
+    assert windows["nsis"]["installMode"] == "currentUser"
+    hooks = windows["nsis"]["installerHooks"]
+    assert hooks == "windows/installer-hooks.nsh"
+    hooks_path = (TAURI_DIR / hooks).resolve()
+    assert hooks_path == (TAURI_DIR / "windows" / "installer-hooks.nsh").resolve()
+    assert hooks_path.is_file()
+    hooks_text = _read(hooks_path)
+    assert "!macro NSIS_HOOK_POSTUNINSTALL" in hooks_text
+    assert "$DeleteAppDataCheckboxState = 1" in hooks_text
+    assert "$UpdateMode <> 1" in hooks_text
+    assert r"$LOCALAPPDATA\FreeProxyAPI\data" in hooks_text
+    assert "RmDir /r" in hooks_text
+    webview = windows["webviewInstallMode"]
+    assert webview == {"type": "embedBootstrapper", "silent": True}
     resources = bundle["resources"]
     assert resources["runtime/runtime.zip"] == "runtime.zip"
     acl_source = "../packaging/portable/restrict-acl.ps1"
