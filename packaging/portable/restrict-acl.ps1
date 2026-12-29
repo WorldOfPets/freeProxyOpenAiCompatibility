@@ -28,6 +28,15 @@ function Test-PrivateOwnerSid {
     return ($Sid -eq $current) -or ($Sid -in @('S-1-5-18', 'S-1-5-32-544'))
 }
 
+function Test-MarkerOwnerAllowed {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Sid
+    )
+
+    return Test-PrivateOwnerSid -Sid $Sid
+}
+
 function Get-NormalizedFullPath {
     param([string]$Value)
 
@@ -385,7 +394,8 @@ function Set-InheritedPrivateAcl {
     Assert-PrivateAcl -LiteralPath $LiteralPath
 }
 
-# A marker is trusted only if it was created by this account and has no
+# A marker is trusted only when its owner is the current user, SYSTEM or
+# Administrators, its content binds the current user SID, and it has no
 # permissive ACEs. This prevents another writer in a shared FP_HOME from
 # planting a marker to bypass the first-run recursive ACL repair.
 if (Test-Path -LiteralPath $marker) {
@@ -413,7 +423,7 @@ if (Test-Path -LiteralPath $marker) {
         }
     }
     $expectedMarker = Get-MarkerContent -OwnerSidValue $ownerSid.Value -FullPath $fullPath
-    $markerIsTrusted = ($markerOwner -eq $ownerSid.Value) -and $markerRulesArePrivate
+    $markerIsTrusted = (Test-MarkerOwnerAllowed -Sid $markerOwner) -and $markerRulesArePrivate
     $markerIsTrusted = $markerIsTrusted -and ($markerContent -ceq $expectedMarker)
     if ($markerIsTrusted) {
         # Ensure the root and marker stay private on every invocation. Existing
@@ -459,7 +469,7 @@ if (Test-Path -LiteralPath $marker) {
         throw "ACL marker is not a file: $marker"
     }
     $markerOwner = Get-OwnerSidValue -Acl (Get-FileSystemAcl -LiteralPath $marker)
-    if ($markerOwner -ne $ownerSid.Value) {
+    if (-not (Test-MarkerOwnerAllowed -Sid $markerOwner)) {
         Remove-Item -LiteralPath $marker -Force
     }
 }
@@ -471,8 +481,8 @@ if (Test-Path -LiteralPath $marker) {
 Set-InheritedPrivateAcl -LiteralPath $marker
 $markerAcl = Get-FileSystemAcl -LiteralPath $marker
 $markerOwner = Get-OwnerSidValue -Acl $markerAcl
-if ($markerOwner -ne $ownerSid.Value) {
-    throw "ACL marker owner is not the current user: $markerOwner"
+if (-not (Test-MarkerOwnerAllowed -Sid $markerOwner)) {
+    throw "ACL marker owner is not allowed: $markerOwner"
 }
 Assert-PrivateAcl -LiteralPath $marker
 

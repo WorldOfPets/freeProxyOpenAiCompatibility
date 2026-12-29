@@ -872,6 +872,7 @@ def test_restrict_acl_script_uses_atomic_acl_marker_v2_and_absolute_icacls() -> 
     assert "'/reset'" not in text
     assert "'/T'" not in text
     assert "Test-PrivateOwnerSid" in text
+    assert "Test-MarkerOwnerAllowed" in text
     assert "Assert-NoReparsePointsInPath" in text
     assert "New-PrivateRootSecurity" in text
     assert "SetAccessControl" in text
@@ -896,6 +897,14 @@ def test_windows_acl_dot_source_helpers() -> None:
             "if (-not (Test-PrivateOwnerSid -Sid 'S-1-5-32-544')) { throw 'Administrators must be allowed' }\n"
             "foreach ($sid in @('S-1-5-11', 'S-1-5-32-545', 'S-1-1-0')) {\n"
             '  if (Test-PrivateOwnerSid -Sid $sid) { throw "disallowed owner accepted: $sid" }\n'
+            "}\n"
+            "foreach ($sid in @($me, 'S-1-5-18', 'S-1-5-32-544')) {\n"
+            "  if (-not (Test-MarkerOwnerAllowed -Sid $sid)) {\n"
+            '    throw "allowed marker owner rejected: $sid"\n'
+            "  }\n"
+            "}\n"
+            "foreach ($sid in @('S-1-5-11', 'S-1-5-32-545', 'S-1-1-0')) {\n"
+            '  if (Test-MarkerOwnerAllowed -Sid $sid) { throw "disallowed marker owner accepted: $sid" }\n'
             "}\n"
             "$protected = @('C:\\Users\\alice', 'C:\\Users\\alice\\AppData\\Local', "
             "'C:\\Users\\alice\\AppData\\Roaming')\n"
@@ -1116,7 +1125,7 @@ def test_windows_acl_cyrillic_marker_v2_and_fast_path() -> None:
             "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
         ).strip()
         assert parts[1] == me
-        assert _acl_owner(marker) == me
+        assert _acl_owner(marker) in {me, "S-1-5-18", "S-1-5-32-544"}
         assert _acl_owner(home) in {me, "S-1-5-18", "S-1-5-32-544"}
         assert "S-1-1-0" not in _acl_sids(child)
 
