@@ -192,10 +192,12 @@ class LogBuffer:
         self._next = 0
         self._count = 0
         self._seq = 0
-        # Reentrant as a defensive guard for same-thread reentry.  Formatting
-        # and all GC-tracked allocations stay outside this lock; the critical
-        # sections below only update fixed slots/counters or copy the fixed
-        # slot list into a buffer allocated by the caller/reader beforehand.
+        # Reentrant only as a defensive guard for unexpected same-thread
+        # reentry; it is not a substitute for keeping user code out of the
+        # critical section.  Formatting and GC-tracked allocations stay
+        # outside this lock; the sections below only update fixed
+        # slots/counters or copy the fixed slot list into a buffer allocated
+        # by the caller/reader beforehand.
         self._lock = threading.RLock()
 
     @property
@@ -214,7 +216,9 @@ class LogBuffer:
             # Keep this commit block free of user code and GC-tracked
             # allocations: nothing may run a finalizer between taking a
             # sequence number and publishing the entry.  The reentrant lock
-            # keeps same-thread reentry safe if that invariant is ever broken.
+            # is only a defensive fallback for unexpected same-thread
+            # reentry; safety depends on this no-user-code invariant, not on
+            # RLock.
             seq = self._seq + 1
             self._seq = seq
             payload["seq"] = seq
