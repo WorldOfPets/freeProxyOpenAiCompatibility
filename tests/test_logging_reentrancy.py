@@ -107,6 +107,46 @@ def test_log_buffer_add_is_reentrant_from_same_thread() -> None:
     assert [entry["seq"] for entry in entries] == [1, 2]
 
 
+def test_log_buffer_formatting_runs_outside_lock() -> None:
+    buffer = LogBuffer(maxlen=10)
+    started = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    class _BlockingMessage:
+        def __str__(self) -> str:
+            started.set()
+            assert release.wait(timeout=_THREAD_TIMEOUT)
+            return "outer blocked in __str__"
+
+    def outer_worker() -> None:
+        try:
+            buffer.add(_record(_BlockingMessage()))
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
+            errors.append(exc)
+
+    outer = threading.Thread(target=outer_worker, name="logbuffer-blocked-format", daemon=True)
+    outer.start()
+    try:
+        assert started.wait(timeout=_THREAD_TIMEOUT)
+        # With formatting under LogBuffer._lock this add would block behind
+        # the outer record; _run_in_thread bounds a regression to a timeout.
+        _run_in_thread(lambda: buffer.add(_record("inner while outer formats")))
+        assert [entry["message"] for entry in buffer.snapshot()] == ["inner while outer formats"]
+    finally:
+        release.set()
+        outer.join(timeout=_THREAD_TIMEOUT)
+
+    assert not outer.is_alive()
+    assert errors == []
+    entries = buffer.snapshot()
+    assert [entry["message"] for entry in entries] == [
+        "inner while outer formats",
+        "outer blocked in __str__",
+    ]
+    assert [entry["seq"] for entry in entries] == [1, 2]
+
+
 def test_log_buffer_handler_survives_reentrant_logging() -> None:
     buffer = LogBuffer(maxlen=10)
     handler = LogBufferHandler(buffer)
@@ -261,15 +301,19 @@ def test_log_buffer_handler_bounds_recursive_logging() -> None:
                 return f"recursive {call}"
 
         message = _RecursiveMessage()
-        _run_in_thread(lambda: logger.warning(message))
-        # The depth guard must restore its state after the recursive storm.
-        logger.warning("after recursive logging")
+
+        def work() -> None:
+            logger.warning(message)
+            # The depth guard must restore its thread-local state in this
+            # worker after the recursive storm.
+            logger.warning("after recursive logging")
+
+        _run_in_thread(work)
 
     entries = buffer.snapshot()
-    # Bounded by the handler's re-entrancy limit instead of recursing to
+    # Bounded by the handler's re-entrancy limit (16) instead of recursing to
     # RecursionError; each nested record is still stored in completion order.
-    assert message.calls == len(entries) - 1
-    assert 0 < message.calls <= 32
+    assert message.calls == len(entries) - 1 == 16
     assert [entry["seq"] for entry in entries] == list(range(1, len(entries) + 1))
     assert entries[-1]["message"] == "after recursive logging"
     assert {entry["message"] for entry in entries[:-1]} == {
@@ -341,9 +385,12 @@ def test_log_buffer_handler_restores_depth_after_base_exception() -> None:
 
     buffer = LogBuffer()
     handler = LogBufferHandler(buffer)
-    with pytest.raises(_Boom):
-        handler.emit(_record(_Message()))
+    for _ in range(16):
+        with pytest.raises(_Boom):
+            handler.emit(_record(_Message()))
 
+    # Without restoring the thread-local depth in finally, these failed emits
+    # would exhaust the recursion budget and silently drop the next record.
     handler.emit(_record("after base exception"))
 
     entries = buffer.snapshot()
@@ -373,12 +420,15 @@ def test_log_buffer_concurrent_writers_keep_every_entry() -> None:
     buffer = LogBuffer(maxlen=total)
     barrier = threading.Barrier(writers)
     errors: list[BaseException] = []
+    results: list[list[dict[str, Any]]] = [[] for _ in range(writers)]
 
     def writer(worker: int) -> None:
         try:
             barrier.wait(timeout=_THREAD_TIMEOUT)
             for index in range(per_writer):
-                buffer.add(_record(f"worker-{worker}-{index}", level=logging.INFO))
+                results[worker].append(
+                    buffer.add(_record(f"worker-{worker}-{index}", level=logging.INFO))
+                )
         except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
             errors.append(exc)
 
@@ -399,6 +449,10 @@ def test_log_buffer_concurrent_writers_keep_every_entry() -> None:
     assert {entry["message"] for entry in entries} == {
         f"worker-{worker}-{index}" for worker in range(writers) for index in range(per_writer)
     }
+    returned = [entry for chunk in results for entry in chunk]
+    by_seq = {entry["seq"]: entry for entry in returned}
+    assert set(by_seq) == set(range(1, total + 1))
+    assert entries == [by_seq[seq] for seq in range(1, total + 1)]
 
 
 def test_log_buffer_concurrent_writers_and_ring_eviction() -> None:
@@ -444,6 +498,7 @@ def test_log_buffer_concurrent_readers_and_writers() -> None:
     maxlen = 64
     buffer = LogBuffer(maxlen=maxlen)
     writers_done = threading.Event()
+    readers_started = threading.Event()
     errors: list[BaseException] = []
 
     def writer(worker: int) -> None:
@@ -455,6 +510,7 @@ def test_log_buffer_concurrent_readers_and_writers() -> None:
 
     def reader() -> None:
         try:
+            first = True
             while not writers_done.is_set():
                 snapshot = buffer.snapshot()
                 seqs = [entry["seq"] for entry in snapshot]
@@ -480,6 +536,9 @@ def test_log_buffer_concurrent_readers_and_writers() -> None:
                 if tail:
                     assert tail_after >= tail[-1]["seq"]
                 writers_done.wait(0.001)
+                if first:
+                    readers_started.set()
+                    first = False
         except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread
             errors.append(exc)
 
@@ -493,6 +552,7 @@ def test_log_buffer_concurrent_readers_and_writers() -> None:
     ]
     for thread in reader_threads:
         thread.start()
+    assert readers_started.wait(timeout=_THREAD_TIMEOUT)
     for thread in writer_threads:
         thread.start()
     for thread in writer_threads:
