@@ -349,11 +349,11 @@ jobs:
           while (-not (Test-Path $marker) -and -not $proc.HasExited -and (Get-Date) -lt $markerDeadline) {
             Start-Sleep -Milliseconds 500
           }
-          Assert-True (-not $proc.HasExited) "desktop process alive after 10s"
-          Assert-True (Test-Path $dataDir) "data directory created at $dataDir"
-          if (-not (Test-Path $marker)) {
-            Write-Host "ACL diagnostic: process exited=$($proc.HasExited)"
-            if ($proc.HasExited) {
+          $appExited = $proc.HasExited
+          $appMarkerMissing = -not (Test-Path $marker)
+          if ($appExited -or $appMarkerMissing) {
+            Write-Host "ACL diagnostic: process exited=$appExited"
+            if ($appExited) {
               Write-Host "ACL diagnostic: exit code=$($proc.ExitCode)"
             }
             Write-Host "ACL diagnostic: data directory contents:"
@@ -374,7 +374,9 @@ jobs:
               Write-Host 'ACL marker still missing after manual run'
             }
           }
-          Assert-True (Test-Path $marker) "ACL marker created in data directory"
+          Assert-True (-not $appExited) "desktop process alive after 60s"
+          Assert-True (Test-Path $dataDir) "data directory created at $dataDir"
+          Assert-True (-not $appMarkerMissing) "ACL marker created by the application in data directory"
           $allowedSids = @(
             ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value,
             'S-1-5-18',
@@ -398,8 +400,8 @@ jobs:
           $proc.WaitForExit(15000) | Out-Null
           Start-Sleep -Seconds 2
           $uninstaller = Join-Path $installDir 'uninstall.exe'
+          # The NSIS outer stub always exits 0; verify removal through state below.
           $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
-          Assert-True ($uninstall.ExitCode -eq 0) "silent uninstall exit code $($uninstall.ExitCode)"
           $deadline = (Get-Date).AddSeconds(60)
           while (((Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) -or (Test-Path $uninstaller)) -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 500
@@ -437,8 +439,8 @@ jobs:
             Start-Sleep -Milliseconds 700
             Assert-True (-not $fakeProcess.HasExited) "fake process running from data directory"
             $uninstaller = Join-Path $installDir 'uninstall.exe'
+            # The NSIS outer stub always exits 0; the polling loop and state asserts below verify removal.
             $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S', '/DELETEAPPDATA' -Wait -PassThru
-            Assert-True ($uninstall.ExitCode -eq 0) "silent delete-data uninstall exit code $($uninstall.ExitCode)"
             $deadline = (Get-Date).AddSeconds(60)
             while (((Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) -or (Test-Path $uninstaller) -or (Test-Path $dataDir)) -and (Get-Date) -lt $deadline) {
               Start-Sleep -Milliseconds 500
@@ -454,5 +456,64 @@ jobs:
             }
             if (Test-Path -LiteralPath $dataDir) {
               Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Smoke-test NSIS delete-data failure aborts uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-True($condition, [string]$message) {
+            if (-not $condition) { throw "Assertion failed: $message" }
+          }
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe -File | Select-Object -First 1
+          Assert-True ($null -ne $installer) "installer exists"
+          $installDir = Join-Path $env:LOCALAPPDATA 'FreeProxyAPI'
+          $dataDir = Join-Path $installDir 'data'
+          $junction = Join-Path $dataDir 'link'
+          $tempRoot = [System.IO.Path]::GetTempPath()
+          $copyDir = Join-Path $tempRoot ("freeproxy-uninstall-" + [guid]::NewGuid().ToString('N'))
+          $targetDir = Join-Path $tempRoot ("freeproxy-junction-" + [guid]::NewGuid().ToString('N'))
+          try {
+            $install = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+            Assert-True ($install.ExitCode -eq 0) "install exit code $($install.ExitCode)"
+            Assert-True (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) "FreeProxyAPI.exe installed"
+            New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+            New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+            Set-Content -Path (Join-Path $targetDir 'outside.txt') -Value 'outside'
+            Set-Content -Path (Join-Path $dataDir 'keep.txt') -Value 'keep'
+            & cmd.exe /c "mklink /J `"$junction`" `"$targetDir`"" | Out-Null
+            Assert-True ($LASTEXITCODE -eq 0) "junction created inside data directory"
+            New-Item -ItemType Directory -Force -Path $copyDir | Out-Null
+            $uninstallerCopy = Join-Path $copyDir 'uninstall.exe'
+            Copy-Item (Join-Path $installDir 'uninstall.exe') $uninstallerCopy -Force
+            # NSIS expects _?= last and unquoted; it takes the rest of the command line as the install dir.
+            $failed = Start-Process -FilePath $uninstallerCopy -ArgumentList "/S /DELETEAPPDATA _?=$installDir" -Wait -PassThru
+            Assert-True ($failed.ExitCode -eq 2) "delete-data failure exit code $($failed.ExitCode)"
+            Assert-True (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) "FreeProxyAPI.exe kept after failed delete-data uninstall"
+            Assert-True (Test-Path (Join-Path $dataDir 'keep.txt')) "data kept after failed delete-data uninstall"
+            Assert-True (Test-Path (Join-Path $targetDir 'outside.txt')) "junction target kept after failed delete-data uninstall"
+            & cmd.exe /c "rmdir `"$junction`"" | Out-Null
+            Assert-True ($LASTEXITCODE -eq 0) "junction removed"
+            $retry = Start-Process -FilePath $uninstallerCopy -ArgumentList "/S /DELETEAPPDATA _?=$installDir" -Wait -PassThru
+            Assert-True ($retry.ExitCode -eq 0) "delete-data uninstall copy exit code $($retry.ExitCode)"
+            $deadline = (Get-Date).AddSeconds(60)
+            while (((Test-Path (Join-Path $installDir 'FreeProxyAPI.exe')) -or (Test-Path $dataDir)) -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Milliseconds 500
+            }
+            Assert-True (-not (Test-Path (Join-Path $installDir 'FreeProxyAPI.exe'))) "FreeProxyAPI.exe removed after delete-data uninstall"
+            Assert-True (-not (Test-Path $dataDir)) "data directory removed by /DELETEAPPDATA"
+          } finally {
+            if (Test-Path -LiteralPath $junction) {
+              & cmd.exe /c "rmdir `"$junction`"" | Out-Null
+            }
+            if ((Test-Path -LiteralPath $dataDir) -and -not (Test-Path -LiteralPath $junction)) {
+              Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $copyDir) {
+              Remove-Item -LiteralPath $copyDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $targetDir) {
+              Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction SilentlyContinue
             }
           }

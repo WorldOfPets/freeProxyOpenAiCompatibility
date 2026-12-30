@@ -361,9 +361,123 @@ pub fn restrict_acl_command(
     Ok(restrict_acl_command_from(&program, script, data_dir))
 }
 
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x1;
+#[cfg(windows)]
+const FILE_SHARE_WRITE: u32 = 0x2;
+#[cfg(windows)]
+const FILE_SHARE_DELETE: u32 = 0x4;
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirIdentity {
+    volume_serial_number: u32,
+    file_index: u64,
+}
+
+/// Handle pinning the application data directory for the process lifetime.
+/// On Windows it keeps the directory open without delete sharing, so the ACL
+/// helper cannot swap the directory underneath the running application.
+#[derive(Debug)]
+pub struct AppHomeGuard {
+    // Holding the handle pins the directory; the identity records what was verified.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    handle: fs::File,
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    identity: DirIdentity,
+}
+
+#[cfg(windows)]
+fn open_directory_handle(path: &Path, share_delete: bool) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let share_mode = if share_delete {
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    } else {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    };
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share_mode)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| "cannot open the application data directory".to_string())
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: [u32; 2],
+    last_access_time: [u32; 2],
+    last_write_time: [u32; 2],
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandle(
+        file: *mut std::ffi::c_void,
+        information: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn verify_directory_handle(
+    handle: &fs::File,
+    expected: Option<DirIdentity>,
+) -> Result<DirIdentity, String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    let metadata = handle
+        .metadata()
+        .map_err(|_| "cannot inspect the application data directory".to_string())?;
+    let attributes = metadata.file_attributes();
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("the application data directory is a link or junction".to_string());
+    }
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err("the application data directory is not a directory".to_string());
+    }
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `info` is a valid, writable BY_HANDLE_FILE_INFORMATION buffer
+    // and `handle` stays open for the duration of the call.
+    let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err("cannot read the application data directory identity".to_string());
+    }
+    let identity = DirIdentity {
+        volume_serial_number: info.volume_serial_number,
+        file_index: (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+    };
+    if expected.is_some_and(|expected| expected != identity) {
+        return Err("the application data directory changed during ACL setup".to_string());
+    }
+    Ok(identity)
+}
+
 /// Create the Windows data directory and lock its ACL before runtime extraction.
 #[cfg(windows)]
-pub fn prepare_windows_data_dir(app_home: &Path, acl_script: Option<&Path>) -> Result<(), String> {
+pub fn prepare_windows_data_dir(
+    app_home: &Path,
+    acl_script: Option<&Path>,
+) -> Result<AppHomeGuard, String> {
     let boundary = windows_acl_boundary(&|name| std::env::var(name).ok(), app_home);
     prepare_windows_data_dir_with_boundary(app_home, acl_script, boundary.as_deref())
 }
@@ -373,7 +487,7 @@ fn prepare_windows_data_dir_with_boundary(
     app_home: &Path,
     acl_script: Option<&Path>,
     boundary: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<AppHomeGuard, String> {
     let script = acl_script.ok_or_else(|| "the ACL helper script is missing".to_string())?;
     if !script.is_file() {
         return Err("the ACL helper script is missing".to_string());
@@ -381,6 +495,8 @@ fn prepare_windows_data_dir_with_boundary(
     validate_no_link_like_below(app_home, boundary)?;
     fs::create_dir_all(app_home)
         .map_err(|_| "cannot create the application data directory".to_string())?;
+    let handle = open_directory_handle(app_home, false)?;
+    let identity = verify_directory_handle(&handle, None)?;
     let status = restrict_acl_command(script, app_home)?
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -390,7 +506,9 @@ fn prepare_windows_data_dir_with_boundary(
     if !status.success() {
         return Err("the ACL helper script failed".to_string());
     }
-    Ok(())
+    let reopened = open_directory_handle(app_home, true)?;
+    verify_directory_handle(&reopened, Some(identity))?;
+    Ok(AppHomeGuard { handle, identity })
 }
 
 /// Parse the loopback gateway origin and port from ``data.gateway.url``.
@@ -855,7 +973,65 @@ mod tests {
         assert!(home.is_dir());
 
         fs::write(&failing, "exit 0\n").unwrap();
-        prepare_windows_data_dir(&home, Some(&failing)).expect("ACL helper succeeds");
+        let guard = prepare_windows_data_dir(&home, Some(&failing)).expect("ACL helper succeeds");
+        drop(guard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_windows_data_dir_guard_blocks_rename_until_dropped() {
+        let dir = std::env::temp_dir().join(format!(
+            "freeproxy-rust-test-acl-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let boundary = dir.join("boundary");
+        let home = boundary.join("data");
+        fs::create_dir_all(&boundary).unwrap();
+        let script = dir.join("restrict-acl.ps1");
+        fs::write(&script, "exit 0\n").unwrap();
+        let guard = prepare_windows_data_dir_with_boundary(&home, Some(&script), Some(&boundary))
+            .expect("prepare data directory");
+        let moved = boundary.join("moved");
+        assert!(
+            fs::rename(&home, &moved).is_err(),
+            "guard must block renaming app_home"
+        );
+        drop(guard);
+        assert!(
+            fs::rename(&home, &moved).is_ok(),
+            "rename succeeds after guard drop"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_identity_check_rejects_a_different_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "freeproxy-rust-test-acl-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first_dir = dir.join("first");
+        let second_dir = dir.join("second");
+        fs::create_dir_all(&first_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        let first = open_directory_handle(&first_dir, false).unwrap();
+        let identity = verify_directory_handle(&first, None).unwrap();
+        let second = open_directory_handle(&second_dir, false).unwrap();
+        let error = verify_directory_handle(&second, Some(identity))
+            .expect_err("different directory must not match the recorded identity");
+        assert!(error.contains("changed during ACL setup"), "{error}");
+        drop(first);
+        drop(second);
         let _ = fs::remove_dir_all(&dir);
     }
 

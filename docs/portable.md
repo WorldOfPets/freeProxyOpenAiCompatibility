@@ -5,13 +5,13 @@ Portable-архив: `uv`, лаунчер и wheel FreeProxyAPI без адми�
 ## Запуск
 
 1. Скачайте `freeproxyapi-<version>-{windows-x64-core.zip,linux-x64-core.tar.gz}` и `SHA256SUMS`; проверьте SHA-256 (`Get-FileHash`/`sha256sum -c`).
-2. Распакуйте в записываемый каталог; запустите `freeproxy-up.cmd`/`./freeproxy-up`. Данные: `%LOCALAPPDATA%\FreeProxyAPI`/`~/.local/share/freeproxy`; `secrets/` пуст до логина; `/health` - чек-лист ниже; стоп/логи - `freeproxy-down`, `freeproxy-logs`.
+2. Распакуйте в записываемый каталог; запустите `freeproxy-up.cmd`/`./freeproxy-up`. Данные: `%LOCALAPPDATA%\FreeProxyAPI`/`~/.local/share/freeproxy`; `secrets/` пуст до логина; `/health`: чек-лист ниже; стоп/логи: `freeproxy-down`, `freeproxy-logs`.
 
 `core` без Chromium: `install-browser` ставит в `$FP_HOME/ms-playwright`/системный Chrome. `browser`: Chromium в `$ROOT/ms-playwright` для офлайна; лаунчеры предпочитают его.
 
 ## Почему uv-bootstrap + wheel
 
-PyInstaller/Nuitka/Briefcase отклонены: uv-bootstrap + wheel: один код Windows/Linux, hash-locked зависимости. Первый запуск берёт `uv` из архива (или `FP_UV`), создаёт venv/Python/зависимости в `FP_HOME`; повторно - без сети.
+PyInstaller/Nuitka/Briefcase отклонены: uv-bootstrap + wheel: один код Windows/Linux, hash-locked зависимости. Первый запуск берёт `uv` из архива (или `FP_UV`), создаёт venv/Python/зависимости в `FP_HOME`; повторно без сети.
 
 ## Где лежат данные
 
@@ -39,7 +39,7 @@ ms-playwright/           Chromium для Qwen (core: ./install-browser)
 
 `FP_STATE_DIR` меняет только `state/`; `XDG_STATE_HOME` на Linux работает.
 
-Лаунчер берёт пути из `$FP_HOME/.env`/дефолтов, не экспортируя `FP_PROVIDERS_FILE`, `FP_AUTH_STORE_PATH`, `FP_AUTH_BROWSER_DIR`. `PLAYWRIGHT_BROWSERS_PATH`: непустая process env; иначе непустая из `$FP_HOME/.env`; иначе встроенный `ms-playwright`/`$FP_HOME/ms-playwright`.
+Лаунчер берёт пути из `$FP_HOME/.env`/дефолтов, не экспортируя `FP_PROVIDERS_FILE`, `FP_AUTH_STORE_PATH`, `FP_AUTH_BROWSER_DIR`. `PLAYWRIGHT_BROWSERS_PATH`: непустая из process env, затем `$FP_HOME/.env`; иначе встроенный `ms-playwright`/`$FP_HOME/ms-playwright`.
 
 ## Сборка
 
@@ -64,9 +64,9 @@ uv run python packaging/smoke_portable.py dist/portable/*-core.tar.gz
 1. VM без Python/uv/Node.js и прав администратора.
 2. Скачать `*-core.zip`/`*-core.tar.gz` и `SHA256SUMS`, сверить checksum, распаковать в записываемый каталог, запустить `freeproxy-up.cmd` / `./freeproxy-up`.
 3. Проверить `%LOCALAPPDATA%\FreeProxyAPI`/`~/.local/share/freeproxy`; `secrets/` пуст до `freeproxy-auth login <provider>`; `/health` и `/v1/chat/completions` (Bearer-ключ).
-4. `freeproxy-down`, `freeproxy-logs`; Linux - `./install-systemd.sh`, `systemctl --user status freeproxy.service`.
+4. `freeproxy-down`, `freeproxy-logs`; Linux: `./install-systemd.sh`, `systemctl --user status freeproxy.service`.
 
-Windows: нужен PowerShell; `FP_HOME` только NTFS (exFAT/FAT32 без ACL). Блокировка PowerShell/ACL останавливает лаунчер, а не запускает приложение без защиты.
+Windows: нужен PowerShell; `FP_HOME` только NTFS (exFAT/FAT32 без ACL). Блокировка PowerShell/ACL останавливает лаунчер, не запускает приложение без защиты.
 
 ## Systemd --user (Linux)
 
@@ -76,9 +76,10 @@ Windows: нужен PowerShell; `FP_HOME` только NTFS (exFAT/FAT32 без 
 
 - В архивах нет `.env`, токенов, ключей; `secrets/` при первом логине; `config/providers.json` с пустыми `api_key`.
 - `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), state `0700`, `gateway.log` `0600`, symlink/не-каталог/не-обычный файл отклоняются. Windows mode bits игнорирует;
-  portable launcher при каждом запуске проверяет и нормализует ACL `FP_HOME`/детей через handle: reparse points/алиасы/subst отклоняются до корня тома,
-  владелец проверяется/чинится, нужен абсолютный `%SystemRoot%` PowerShell; `.freeproxy-acl-v2` - fingerprint, не пропуск проверки.
-- Завершение процессов сверяет командную строку (`/proc/<pid>/cmdline`, `Win32_Process`, `ps`); на macOS - `ps -o comm=` (`python*`/`freeproxy`), чтобы `tail`/`git`/`cat` с `freeproxy` не считались шлюзом.
+  portable-лаунчер при запуске нормализует ACL `FP_HOME` и доступных детей через handle: reparse/алиасы/subst отклоняются до корня тома,
+  неоткрываемый файл/каталог до записи DACL: fail closed (без нового маркера, root ACL не меняется); предсуществующие hard links: не-маркеры отклоняются, маркеры пересоздаются; подмена при запуске вне гарантии,
+  владелец проверяется/чинится, нужен абсолютный `%SystemRoot%` PowerShell; `.freeproxy-acl-v2`: fingerprint, не пропуск проверки.
+- Завершение процессов сверяет командную строку (`/proc/<pid>/cmdline`, `Win32_Process`, `ps`); на macOS: `ps -o comm=` (`python*`/`freeproxy`), чтобы `tail`/`git`/`cat` с `freeproxy` не считались шлюзом.
 
 ## CI и релизы
 

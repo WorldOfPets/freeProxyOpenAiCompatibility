@@ -7,7 +7,11 @@
     Pop $1
     ${If} $0 != 0
       DetailPrint "delete-app-data failed: $1"
+      ${If} ${Silent}
+        !insertmacro WriteErrorToConsole "Could not delete application data: $1$\r$\n"
+      ${EndIf}
       ${IfNot} ${Silent}
+      ${AndIf} $PassiveMode <> 1
         MessageBox MB_ICONSTOP "Could not delete application data. $1"
       ${EndIf}
       SetErrorLevel 2

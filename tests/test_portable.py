@@ -756,6 +756,38 @@ def _powershell_acl_command(acl_script: Path, path: Path) -> list[str]:
     ]
 
 
+def _run_acl_dot_source_probe(body: str) -> subprocess.CompletedProcess[str]:
+    acl_script = str(ROOT / "packaging/portable/restrict-acl.ps1").replace("'", "''")
+    base = _acl_test_dir()
+    try:
+        probe = base / "probe.ps1"
+        probe.write_text(
+            f"$ErrorActionPreference = 'Stop'\n. '{acl_script}' -Path 'unused'\n" + body,
+            encoding="utf-8-sig",
+        )
+        environment = dict(os.environ)
+        environment["FP_ACL_TEST_ROOT"] = str(base)
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(probe),
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        return completed
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def _powershell_acl_target_query(path: Path, expression: str) -> str:
     environment = dict(os.environ)
     environment["FP_ACL_TARGET"] = str(path)
@@ -797,6 +829,86 @@ def _acl_owner(path: Path) -> str:
         path,
         "$acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
     )
+
+
+def _acl_sddl(path: Path) -> str:
+    return _powershell_acl_target_query(
+        path,
+        "$acl.GetSecurityDescriptorSddlForm("
+        "[System.Security.AccessControl.AccessControlSections]::All)",
+    )
+
+
+def _grant_current_user_full_control(path: Path) -> None:
+    environment = dict(os.environ)
+    environment["FP_ACL_GRANT_TARGET"] = str(path)
+    command = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$path = $env:FP_ACL_GRANT_TARGET\n"
+        "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User\n"
+        "$isDir = Test-Path -LiteralPath $path -PathType Container\n"
+        "$security = if ($isDir) {\n"
+        "  New-Object System.Security.AccessControl.DirectorySecurity\n"
+        "} else {\n"
+        "  New-Object System.Security.AccessControl.FileSecurity\n"
+        "}\n"
+        "$security.SetAccessRuleProtection($true, $false)\n"
+        "$inherit = if ($isDir) {\n"
+        "  [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor\n"
+        "    [System.Security.AccessControl.InheritanceFlags]::ObjectInherit\n"
+        "} else { [System.Security.AccessControl.InheritanceFlags]::None }\n"
+        "$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(\n"
+        "  $me,\n"
+        "  [System.Security.AccessControl.FileSystemRights]::FullControl,\n"
+        "  $inherit,\n"
+        "  [System.Security.AccessControl.PropagationFlags]::None,\n"
+        "  [System.Security.AccessControl.AccessControlType]::Allow\n"
+        ")\n"
+        "$security.AddAccessRule($rule)\n"
+        "if ($isDir) {\n"
+        "  [System.IO.Directory]::SetAccessControl($path, $security)\n"
+        "} else {\n"
+        "  [System.IO.File]::SetAccessControl($path, $security)\n"
+        "}\n"
+    )
+    completed = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            command,
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def _run_powershell_acl_setup(base: Path, script_text: str, **paths: Path) -> None:
+    script = base / "setup_access.ps1"
+    script.write_text(script_text, encoding="utf-8-sig")
+    environment = dict(os.environ)
+    for key, value in paths.items():
+        environment[key] = str(value)
+    completed = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL integration test")
@@ -931,6 +1043,10 @@ def test_restrict_acl_script_uses_handle_based_acl_marker_v2() -> None:
     assert "GetLongPathNameW" in text
     assert "Remove-LegacyMarker" in text
     assert "New-PrivateRootSecurity" in text
+    assert "AssertIdentity" in text
+    assert "PrepareTree" in text
+    assert "OpenPinnedDirectory" in text
+    assert "NumberOfLinks" in text
     assert ".freeproxy-acl-v2" in text
     assert "private-acl-v2" in text
     assert "fast path" not in text.lower()
@@ -1024,6 +1140,394 @@ def test_windows_acl_dot_source_helpers() -> None:
         )
         assert completed.returncode == 0, completed.stdout + completed.stderr
         assert "acl helpers ok" in completed.stdout
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL root handle lock test")
+def test_windows_acl_root_handle_blocks_rename_and_allows_rw_share() -> None:
+    completed = _run_acl_dot_source_probe(
+        "$parent = Join-Path $env:FP_ACL_TEST_ROOT 'P'\n"
+        "$data = Join-Path $parent 'data'\n"
+        "New-Item -ItemType Directory -Path $data -Force | Out-Null\n"
+        "$flags = [FreeproxyFsNative]::FILE_FLAG_BACKUP_SEMANTICS -bor "
+        "[FreeproxyFsNative]::FILE_FLAG_OPEN_REPARSE_POINT\n"
+        "$share = [FreeproxyFsNative]::FILE_SHARE_READ -bor "
+        "[FreeproxyFsNative]::FILE_SHARE_WRITE -bor "
+        "[FreeproxyFsNative]::FILE_SHARE_DELETE\n"
+        "$reader = [FreeproxyFsNative]::CreateFileW($data, "
+        "[FreeproxyFsNative]::GENERIC_READ -bor [FreeproxyFsNative]::GENERIC_WRITE, "
+        "$share, [IntPtr]::Zero, [FreeproxyFsNative]::OPEN_EXISTING, "
+        "$flags, [IntPtr]::Zero)\n"
+        "if ($reader.IsInvalid) { throw 'r/w share holder open failed' }\n"
+        "try {\n"
+        "  $handle = [FreeproxyFsNative]::OpenAcl($data, $null, $null, $true, $false)\n"
+        "  try {\n"
+        "    $movedPath = $data + '-moved'\n"
+        "    $moveBlocked = $false\n"
+        "    try { [System.IO.Directory]::Move($data, $movedPath) } catch { $moveBlocked = $true }\n"
+        "    if (-not $moveBlocked) { throw 'root rename succeeded while handle was open' }\n"
+        "    $deleteBlocked = $false\n"
+        "    try { [System.IO.Directory]::Delete($data) } catch { $deleteBlocked = $true }\n"
+        "    if (-not $deleteBlocked) { throw 'root delete succeeded while handle was open' }\n"
+        "  } finally { $handle.Dispose() }\n"
+        "  [System.IO.Directory]::Move($data, ($data + '-moved'))\n"
+        "} finally { $reader.Dispose() }\n"
+        "Write-Output 'root handle lock ok'\n"
+    )
+    assert "root handle lock ok" in completed.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL pinned child directory test")
+def test_windows_acl_pinned_child_directory_blocks_rename() -> None:
+    completed = _run_acl_dot_source_probe(
+        "$parent = Join-Path $env:FP_ACL_TEST_ROOT 'P'\n"
+        "$child = Join-Path $parent 'child'\n"
+        "New-Item -ItemType Directory -Path $child -Force | Out-Null\n"
+        "$handle = [FreeproxyFsNative]::OpenPinnedDirectory($child, $parent, 'child')\n"
+        "try {\n"
+        "  $blocked = $false\n"
+        "  try { [System.IO.Directory]::Move($child, ($child + '-moved')) } "
+        "catch { $blocked = $true }\n"
+        "  if (-not $blocked) { throw 'child rename succeeded while pinned handle was open' }\n"
+        "} finally { $handle.Dispose() }\n"
+        "[System.IO.Directory]::Move($child, ($child + '-moved'))\n"
+        "Write-Output 'pinned child ok'\n"
+    )
+    assert "pinned child ok" in completed.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL identity check test")
+def test_windows_acl_identity_check_detects_path_swap() -> None:
+    completed = _run_acl_dot_source_probe(
+        "$parent = Join-Path $env:FP_ACL_TEST_ROOT 'P'\n"
+        "$data = Join-Path $parent 'data'\n"
+        "$other = Join-Path $parent 'other-data'\n"
+        "$file = Join-Path $parent 'plain.txt'\n"
+        "New-Item -ItemType Directory -Path $data -Force | Out-Null\n"
+        "New-Item -ItemType Directory -Path $other -Force | Out-Null\n"
+        "Set-Content -LiteralPath $file -Value 'x' -Encoding ASCII\n"
+        "$handle = [FreeproxyFsNative]::OpenAcl($data, $null, $null, $true, $false)\n"
+        "try {\n"
+        "  [FreeproxyFsNative]::AssertIdentity($handle, $data)\n"
+        "  # The no-DELETE-share root handle also blocks parent/root renames.\n"
+        "  $parentMoveBlocked = $false\n"
+        "  try { [System.IO.Directory]::Move($parent, ($parent + '-old')) } "
+        "catch { $parentMoveBlocked = $true }\n"
+        "  if (-not $parentMoveBlocked) { throw 'parent rename succeeded while root handle was open' }\n"
+        "  $missing = $data + '-missing'\n"
+        "  foreach ($candidate in @($other, $missing, $file)) {\n"
+        "    $detected = $false\n"
+        "    try { [FreeproxyFsNative]::AssertIdentity($handle, $candidate) } "
+        "catch { $detected = $true }\n"
+        '    if (-not $detected) { throw "identity mismatch was not rejected: $candidate" }\n'
+        "  }\n"
+        "} finally { $handle.Dispose() }\n"
+        "Write-Output 'identity check ok'\n"
+    )
+    assert "identity check ok" in completed.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL marker hard link test")
+def test_windows_acl_hardlinked_marker_replaced_without_touching_victim() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        victim_v2 = base / "victim-v2.txt"
+        victim_v1 = base / "victim-v1.txt"
+        victim_v2.write_text("victim v2\n", encoding="utf-8")
+        victim_v1.write_text("victim v1\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        for victim in (victim_v1, victim_v2):
+            subprocess.run(
+                [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        victim_v2_sids = _acl_sids(victim_v2)
+        victim_v1_sids = _acl_sids(victim_v1)
+        assert "S-1-1-0" in victim_v2_sids
+        assert "S-1-1-0" in victim_v1_sids
+        os.link(victim_v2, home / ".freeproxy-acl-v2")
+        os.link(victim_v1, home / ".freeproxy-acl-v1")
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert victim_v2.read_text(encoding="utf-8") == "victim v2\n"
+        assert victim_v1.read_text(encoding="utf-8") == "victim v1\n"
+        assert _acl_sids(victim_v2) == victim_v2_sids
+        assert _acl_sids(victim_v1) == victim_v1_sids
+        assert victim_v2.stat().st_nlink == 1
+        assert victim_v1.stat().st_nlink == 1
+        marker = home / ".freeproxy-acl-v2"
+        assert marker.is_file()
+        assert os.stat(marker).st_nlink == 1
+        assert marker.read_text(encoding="utf-8").startswith("private-acl-v2|")
+        assert not (home / ".freeproxy-acl-v1").exists()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL hardlinked child rejection test")
+def test_windows_acl_rejects_hardlinked_child_without_touching_victim() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        victim = base / "victim.txt"
+        victim.write_text("victim\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        victim_sids = _acl_sids(victim)
+        assert "S-1-1-0" in victim_sids
+        os.link(victim, home / "linked.txt")
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        assert "hard-linked" in (completed.stdout + completed.stderr).lower()
+        assert victim.read_text(encoding="utf-8") == "victim\n"
+        assert _acl_sids(victim) == victim_sids
+        assert victim.stat().st_nlink == 2
+        assert not (home / ".freeproxy-acl-v2").exists()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL inaccessible child fail-closed test")
+def test_windows_acl_fails_closed_on_inaccessible_child_before_root_acl_write() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        _run_powershell_acl_setup(
+            base,
+            "$ErrorActionPreference = 'Stop'\n"
+            "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User\n"
+            "$homePath = $env:FP_ACL_SETUP_HOME\n"
+            "$homeSecurity = New-Object System.Security.AccessControl.DirectorySecurity\n"
+            "$homeSecurity.SetAccessRuleProtection($true, $false)\n"
+            "$homeRule = New-Object System.Security.AccessControl.FileSystemAccessRule(\n"
+            "  $me,\n"
+            "  [System.Security.AccessControl.FileSystemRights]::FullControl,\n"
+            "  [System.Security.AccessControl.InheritanceFlags]::None,\n"
+            "  [System.Security.AccessControl.PropagationFlags]::None,\n"
+            "  [System.Security.AccessControl.AccessControlType]::Allow\n"
+            ")\n"
+            "$homeSecurity.AddAccessRule($homeRule)\n"
+            "[System.IO.Directory]::SetAccessControl($homePath, $homeSecurity)\n"
+            "$childPath = Join-Path $homePath 'child.txt'\n"
+            "[System.IO.File]::WriteAllText("
+            '$childPath, "keep`n", [System.Text.UTF8Encoding]::new($false))\n'
+            "$childSecurity = New-Object System.Security.AccessControl.FileSecurity\n"
+            "$childSecurity.SetAccessRuleProtection($false, $false)\n"
+            "$systemRule = New-Object System.Security.AccessControl.FileSystemAccessRule(\n"
+            "  [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'),\n"
+            "  [System.Security.AccessControl.FileSystemRights]::FullControl,\n"
+            "  [System.Security.AccessControl.InheritanceFlags]::None,\n"
+            "  [System.Security.AccessControl.PropagationFlags]::None,\n"
+            "  [System.Security.AccessControl.AccessControlType]::Allow\n"
+            ")\n"
+            "$childSecurity.AddAccessRule($systemRule)\n"
+            "[System.IO.File]::SetAccessControl($childPath, $childSecurity)\n",
+            FP_ACL_SETUP_HOME=home,
+        )
+        child = home / "child.txt"
+        me = _powershell_acl_target_query(
+            home,
+            "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+        ).strip()
+        assert _acl_owner(child) == me
+        assert _acl_sids(child) == {"S-1-5-18"}
+        assert _powershell_acl_target_query(child, "$acl.AreAccessRulesProtected") == "False"
+        root_sddl = _acl_sddl(home)
+        child_sddl = _acl_sddl(child)
+
+        try:
+            completed = subprocess.run(
+                _powershell_acl_command(acl_script, home),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode != 0, completed.stdout + completed.stderr
+            output = (completed.stdout + completed.stderr).lower()
+            assert "cannot open" in output or "access denied" in output, output
+            assert _acl_sddl(home) == root_sddl
+            assert _acl_sddl(child) == child_sddl
+            assert not (home / ".freeproxy-acl-v2").exists()
+        finally:
+            if child.exists():
+                _grant_current_user_full_control(child)
+        assert child.read_text(encoding="utf-8") == "keep\n"
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL inaccessible directory fail-closed test")
+def test_windows_acl_rejects_inaccessible_directory_with_hardlink_before_acl_write() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        locked = home / "locked"
+        locked.mkdir()
+        victim = base / "victim-dir.txt"
+        victim.write_text("victim dir link\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        os.link(victim, locked / "linked.txt")
+        _run_powershell_acl_setup(
+            base,
+            "$ErrorActionPreference = 'Stop'\n"
+            "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User\n"
+            "$homePath = $env:FP_ACL_SETUP_HOME\n"
+            "$lockedPath = $env:FP_ACL_SETUP_LOCKED\n"
+            "$lockedSecurity = New-Object System.Security.AccessControl.DirectorySecurity\n"
+            "$lockedSecurity.SetAccessRuleProtection($false, $false)\n"
+            "$lockedRule = New-Object System.Security.AccessControl.FileSystemAccessRule(\n"
+            "  [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'),\n"
+            "  [System.Security.AccessControl.FileSystemRights]::FullControl,\n"
+            "  [System.Security.AccessControl.InheritanceFlags]::ContainerInherit,\n"
+            "  [System.Security.AccessControl.PropagationFlags]::None,\n"
+            "  [System.Security.AccessControl.AccessControlType]::Allow\n"
+            ")\n"
+            "$lockedSecurity.AddAccessRule($lockedRule)\n"
+            "[System.IO.Directory]::SetAccessControl($lockedPath, $lockedSecurity)\n"
+            "$homeSecurity = New-Object System.Security.AccessControl.DirectorySecurity\n"
+            "$homeSecurity.SetAccessRuleProtection($true, $false)\n"
+            "$homeRule = New-Object System.Security.AccessControl.FileSystemAccessRule(\n"
+            "  $me,\n"
+            "  [System.Security.AccessControl.FileSystemRights]::FullControl,\n"
+            "  [System.Security.AccessControl.InheritanceFlags]::None,\n"
+            "  [System.Security.AccessControl.PropagationFlags]::None,\n"
+            "  [System.Security.AccessControl.AccessControlType]::Allow\n"
+            ")\n"
+            "$homeSecurity.AddAccessRule($homeRule)\n"
+            "[System.IO.Directory]::SetAccessControl($homePath, $homeSecurity)\n",
+            FP_ACL_SETUP_HOME=home,
+            FP_ACL_SETUP_LOCKED=locked,
+        )
+        assert "S-1-1-0" in _acl_sids(victim)
+        assert _acl_sids(locked) == {"S-1-5-18"}
+        assert _powershell_acl_target_query(locked, "$acl.AreAccessRulesProtected") == "False"
+        root_sddl = _acl_sddl(home)
+        locked_sddl = _acl_sddl(locked)
+        victim_sddl = _acl_sddl(victim)
+        victim_content = victim.read_text(encoding="utf-8")
+
+        try:
+            completed = subprocess.run(
+                _powershell_acl_command(acl_script, home),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode != 0, completed.stdout + completed.stderr
+            output = (completed.stdout + completed.stderr).lower()
+            assert "cannot open" in output or "access denied" in output, output
+            assert _acl_sddl(home) == root_sddl
+            assert _acl_sddl(locked) == locked_sddl
+            assert _acl_sddl(victim) == victim_sddl
+            assert victim.read_text(encoding="utf-8") == victim_content
+            assert not (home / ".freeproxy-acl-v2").exists()
+        finally:
+            if locked.exists():
+                _grant_current_user_full_control(locked)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL inaccessible hardlinked file test")
+def test_windows_acl_rejects_inaccessible_hardlinked_file_before_acl_write() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        victim = base / "victim-file.txt"
+        victim.write_text("victim file link\n", encoding="utf-8")
+        hardlink = home / "hard.txt"
+        os.link(victim, hardlink)
+        _run_powershell_acl_setup(
+            base,
+            "$ErrorActionPreference = 'Stop'\n"
+            "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User\n"
+            "$homePath = $env:FP_ACL_SETUP_HOME\n"
+            "$hardPath = $env:FP_ACL_SETUP_HARDLINK\n"
+            "$hardSecurity = New-Object System.Security.AccessControl.FileSecurity\n"
+            "$hardSecurity.SetAccessRuleProtection($false, $false)\n"
+            "$hardRule = New-Object System.Security.AccessControl.FileSystemAccessRule(\n"
+            "  [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'),\n"
+            "  [System.Security.AccessControl.FileSystemRights]::FullControl,\n"
+            "  [System.Security.AccessControl.InheritanceFlags]::None,\n"
+            "  [System.Security.AccessControl.PropagationFlags]::None,\n"
+            "  [System.Security.AccessControl.AccessControlType]::Allow\n"
+            ")\n"
+            "$hardSecurity.AddAccessRule($hardRule)\n"
+            "[System.IO.File]::SetAccessControl($hardPath, $hardSecurity)\n"
+            "$homeSecurity = New-Object System.Security.AccessControl.DirectorySecurity\n"
+            "$homeSecurity.SetAccessRuleProtection($true, $false)\n"
+            "$homeRule = New-Object System.Security.AccessControl.FileSystemAccessRule(\n"
+            "  $me,\n"
+            "  [System.Security.AccessControl.FileSystemRights]::FullControl,\n"
+            "  [System.Security.AccessControl.InheritanceFlags]::None,\n"
+            "  [System.Security.AccessControl.PropagationFlags]::None,\n"
+            "  [System.Security.AccessControl.AccessControlType]::Allow\n"
+            ")\n"
+            "$homeSecurity.AddAccessRule($homeRule)\n"
+            "[System.IO.Directory]::SetAccessControl($homePath, $homeSecurity)\n",
+            FP_ACL_SETUP_HOME=home,
+            FP_ACL_SETUP_HARDLINK=hardlink,
+        )
+        assert _acl_sids(hardlink) == {"S-1-5-18"}
+        assert _acl_sids(victim) == {"S-1-5-18"}
+        root_sddl = _acl_sddl(home)
+        victim_sddl = _acl_sddl(victim)
+
+        try:
+            completed = subprocess.run(
+                _powershell_acl_command(acl_script, home),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode != 0, completed.stdout + completed.stderr
+            output = (completed.stdout + completed.stderr).lower()
+            assert "cannot open" in output or "access denied" in output, output
+            assert _acl_sddl(home) == root_sddl
+            assert _acl_sddl(victim) == victim_sddl
+            assert not (home / ".freeproxy-acl-v2").exists()
+        finally:
+            if victim.exists():
+                _grant_current_user_full_control(victim)
+        assert victim.read_text(encoding="utf-8") == "victim file link\n"
+        assert hardlink.stat().st_nlink == 2
     finally:
         shutil.rmtree(base, ignore_errors=True)
 

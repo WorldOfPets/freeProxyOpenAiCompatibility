@@ -4,12 +4,17 @@
 
 .DESCRIPTION
     Existing protected child ACLs are reset to the current user, SYSTEM, and
-    Administrators. No files are removed or rewritten. Reparse points anywhere
-    in the data path or below it are rejected so an ACL walk cannot escape
-    FP_HOME. Owners outside the current user, SYSTEM and Administrators are
-    repaired to the current user or rejected. Every invocation repairs the root
-    and all existing descendants through verified file handles; the v2 marker
-    records the script/path fingerprint and is rewritten on every run.
+    Administrators. Pre-existing hard links are checked and handled: hard-linked
+    ACL marker entries are unlinked and the v2 marker is recreated, while other
+    hard-linked files fail closed. Unreadable or unopenable children fail closed
+    before any root ACL write; concurrent replacement during a run is outside
+    this script's guarantee. No regular data file content is rewritten.
+    Reparse points anywhere in the data path or below it are rejected so an ACL
+    walk cannot escape FP_HOME. Owners outside the current user, SYSTEM and
+    Administrators are repaired to the current user or rejected. Every
+    invocation repairs the root and all existing descendants through verified
+    file handles; the v2 marker records the script/path fingerprint and is
+    rewritten on every run.
 #>
 [CmdletBinding()]
 param(
@@ -36,12 +41,28 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
 
     public string FinalPath { get; private set; }
     public bool IsDirectory { get; private set; }
+    public uint VolumeSerialNumber { get; private set; }
+    public uint FileIndexHigh { get; private set; }
+    public uint FileIndexLow { get; private set; }
+    public uint NumberOfLinks { get; private set; }
 
-    private FreeproxyVerifiedHandle(SafeFileHandle h, string finalPath, bool isDirectory)
+    private FreeproxyVerifiedHandle(
+        SafeFileHandle h,
+        string finalPath,
+        bool isDirectory,
+        uint volumeSerialNumber,
+        uint fileIndexHigh,
+        uint fileIndexLow,
+        uint numberOfLinks
+    )
     {
         handle = h;
         FinalPath = finalPath;
         IsDirectory = isDirectory;
+        VolumeSerialNumber = volumeSerialNumber;
+        FileIndexHigh = fileIndexHigh;
+        FileIndexLow = fileIndexLow;
+        NumberOfLinks = numberOfLinks;
     }
 
     public void Dispose()
@@ -299,15 +320,19 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
         uint creationDisposition,
         bool requireDirectory,
         bool requireFile,
-        bool allowMissing
+        bool allowMissing,
+        bool shareDelete
     )
     {
+        uint shareMode = FreeproxyFsNative.FILE_SHARE_READ | FreeproxyFsNative.FILE_SHARE_WRITE;
+        if (shareDelete)
+        {
+            shareMode |= FreeproxyFsNative.FILE_SHARE_DELETE;
+        }
         SafeFileHandle h = FreeproxyFsNative.CreateFileW(
             path,
             desiredAccess,
-            FreeproxyFsNative.FILE_SHARE_READ |
-                FreeproxyFsNative.FILE_SHARE_WRITE |
-                FreeproxyFsNative.FILE_SHARE_DELETE,
+            shareMode,
             IntPtr.Zero,
             creationDisposition,
             FreeproxyFsNative.FILE_FLAG_BACKUP_SEMANTICS |
@@ -369,7 +394,15 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
                     );
                 }
             }
-            FreeproxyVerifiedHandle result = new FreeproxyVerifiedHandle(h, finalPath, isDirectory);
+            FreeproxyVerifiedHandle result = new FreeproxyVerifiedHandle(
+                h,
+                finalPath,
+                isDirectory,
+                info.VolumeSerialNumber,
+                info.FileIndexHigh,
+                info.FileIndexLow,
+                info.NumberOfLinks
+            );
             h = null;
             return result;
         }
@@ -671,16 +704,87 @@ public static class FreeproxyFsNative
         bool requireFile
     )
     {
+        // A GENERIC_READ request without DELETE and without FILE_SHARE_DELETE
+        // pins the directory: rename/delete opens need DELETE and conflict with
+        // this share mode. A concurrent Rust guard holding GENERIC_READ with
+        // FILE_SHARE_READ|FILE_SHARE_WRITE remains compatible.
         return FreeproxyVerifiedHandle.Open(
             path,
             expectedParentFinal,
             expectedName,
-            READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+            GENERIC_READ | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
             OPEN_EXISTING,
             requireDirectory,
             requireFile,
+            false,
             false
         );
+    }
+
+    public static FreeproxyVerifiedHandle OpenPinnedDirectory(
+        string path,
+        string expectedParentFinal,
+        string expectedName
+    )
+    {
+        return OpenPinnedDirectory(path, expectedParentFinal, expectedName, false);
+    }
+
+    private static FreeproxyVerifiedHandle OpenPinnedDirectory(
+        string path,
+        string expectedParentFinal,
+        string expectedName,
+        bool includeWriteAccess
+    )
+    {
+        uint access = GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES;
+        if (includeWriteAccess)
+        {
+            access |= WRITE_DAC | WRITE_OWNER;
+        }
+        return FreeproxyVerifiedHandle.Open(
+            path,
+            expectedParentFinal,
+            expectedName,
+            access,
+            OPEN_EXISTING,
+            true,
+            false,
+            false,
+            false
+        );
+    }
+
+    private static FreeproxyVerifiedHandle OpenPinnedChild(
+        FreeproxyVerifiedHandle probe,
+        string path,
+        string expectedParentFinal,
+        string expectedName,
+        bool includeWriteAccess
+    )
+    {
+        FreeproxyVerifiedHandle pinned = OpenPinnedDirectory(
+            path,
+            expectedParentFinal,
+            expectedName,
+            includeWriteAccess
+        );
+        try
+        {
+            if (pinned.IsDirectory != probe.IsDirectory ||
+                pinned.VolumeSerialNumber != probe.VolumeSerialNumber ||
+                pinned.FileIndexHigh != probe.FileIndexHigh ||
+                pinned.FileIndexLow != probe.FileIndexLow)
+            {
+                throw new IOException("Child changed while scanning: " + path);
+            }
+            return pinned;
+        }
+        catch
+        {
+            pinned.Dispose();
+            throw;
+        }
     }
 
     public static FreeproxyVerifiedHandle TryOpenMarker(
@@ -697,6 +801,7 @@ public static class FreeproxyFsNative
                 DELETE | FILE_READ_ATTRIBUTES,
             OPEN_EXISTING,
             false,
+            true,
             true,
             true
         );
@@ -717,8 +822,188 @@ public static class FreeproxyFsNative
             CREATE_NEW,
             false,
             true,
-            false
+            false,
+            true
         );
+    }
+
+    public static void AssertIdentity(FreeproxyVerifiedHandle expected, string expectedPath)
+    {
+        if (expected == null)
+        {
+            throw new IOException("Expected handle is missing.");
+        }
+        if (String.IsNullOrEmpty(expectedPath))
+        {
+            throw new IOException("Expected path is missing.");
+        }
+        SafeFileHandle h = CreateFileW(
+            expectedPath,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero
+        );
+        if (h.IsInvalid)
+        {
+            int err = Marshal.GetLastWin32Error();
+            h.Dispose();
+            throw new IOException(
+                "Identity check cannot open '" + expectedPath + "' (Win32 error " + err + ")."
+            );
+        }
+        try
+        {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(h, out info))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException(
+                    "Identity check GetFileInformationByHandle failed on '" +
+                    expectedPath + "' (Win32 error " + err + ")."
+                );
+            }
+            if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                throw new IOException(
+                    "Identity check found a reparse point at: " + expectedPath
+                );
+            }
+            bool isDirectory = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (isDirectory != expected.IsDirectory)
+            {
+                throw new IOException(
+                    "Identity check found a different object type at: " + expectedPath
+                );
+            }
+            if (info.VolumeSerialNumber != expected.VolumeSerialNumber ||
+                info.FileIndexHigh != expected.FileIndexHigh ||
+                info.FileIndexLow != expected.FileIndexLow)
+            {
+                throw new IOException(
+                    "Identity check failed: '" + expectedPath +
+                    "' no longer refers to the verified object."
+                );
+            }
+        }
+        finally
+        {
+            h.Dispose();
+        }
+    }
+
+    private static bool IsMarkerName(string name)
+    {
+        return String.Equals(name, ".freeproxy-acl-v2", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(name, ".freeproxy-acl-v1", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void DeleteEntryOnly(
+        string path,
+        string expectedParentFinal,
+        string expectedName
+    )
+    {
+        FreeproxyVerifiedHandle entry = FreeproxyVerifiedHandle.Open(
+            path,
+            expectedParentFinal,
+            expectedName,
+            DELETE | FILE_READ_ATTRIBUTES,
+            OPEN_EXISTING,
+            false,
+            true,
+            false,
+            true
+        );
+        try
+        {
+            entry.DeleteOnClose();
+        }
+        finally
+        {
+            entry.Dispose();
+        }
+    }
+
+    // Pre-ACL scan: pre-existing hard links are checked and handled (marker
+    // entries unlinked/recreated, other hard-linked files fail closed), and
+    // unopenable children fail closed before any root ACL write. Concurrent
+    // replacement during the run is outside this script's guarantee.
+    public static void PrepareTree(FreeproxyVerifiedHandle rootHandle)
+    {
+        if (rootHandle == null)
+        {
+            throw new IOException("Root handle is missing.");
+        }
+        PrepareDirectory(rootHandle);
+    }
+
+    private static void PrepareDirectory(FreeproxyVerifiedHandle directoryHandle)
+    {
+        string directoryPath = directoryHandle.FinalPath;
+        AssertIdentity(directoryHandle, directoryPath);
+        string[] entries = Directory.GetFileSystemEntries(directoryPath);
+        foreach (string entryPath in entries)
+        {
+            string name = Path.GetFileName(entryPath);
+            FreeproxyVerifiedHandle child = FreeproxyVerifiedHandle.Open(
+                entryPath,
+                directoryPath,
+                name,
+                FILE_READ_ATTRIBUTES,
+                OPEN_EXISTING,
+                false,
+                false,
+                false,
+                true
+            );
+            try
+            {
+                if (!child.IsDirectory && child.NumberOfLinks != 1)
+                {
+                    if (IsMarkerName(name))
+                    {
+                        child.Dispose();
+                        child = null;
+                        DeleteEntryOnly(entryPath, directoryPath, name);
+                        continue;
+                    }
+                    throw new IOException(
+                        "Refusing hard-linked file in protected tree: " + entryPath
+                    );
+                }
+                if (child.IsDirectory)
+                {
+                    FreeproxyVerifiedHandle probe = child;
+                    child = null;
+                    probe.Dispose();
+                    FreeproxyVerifiedHandle pinned = OpenPinnedChild(
+                        probe,
+                        entryPath,
+                        directoryPath,
+                        name,
+                        false
+                    );
+                    try
+                    {
+                        PrepareDirectory(pinned);
+                    }
+                    finally
+                    {
+                        pinned.Dispose();
+                    }
+                }
+            }
+            finally
+            {
+                if (child != null)
+                {
+                    child.Dispose();
+                }
+            }
+        }
     }
 
     public static void NormalizeTree(FreeproxyVerifiedHandle rootHandle, string currentUserSid)
@@ -740,6 +1025,7 @@ public static class FreeproxyFsNative
     )
     {
         string directoryPath = directoryHandle.FinalPath;
+        AssertIdentity(directoryHandle, directoryPath);
         string[] entries = Directory.GetFileSystemEntries(directoryPath);
         foreach (string entryPath in entries)
         {
@@ -752,19 +1038,57 @@ public static class FreeproxyFsNative
                 OPEN_EXISTING,
                 false,
                 false,
-                false
+                false,
+                true
             );
             try
             {
-                NormalizeChildAcl(child, currentUserSid);
+                if (!child.IsDirectory && child.NumberOfLinks != 1)
+                {
+                    if (IsMarkerName(name))
+                    {
+                        child.Dispose();
+                        child = null;
+                        DeleteEntryOnly(entryPath, directoryPath, name);
+                        continue;
+                    }
+                    throw new IOException(
+                        "Refusing hard-linked file in protected tree: " + entryPath
+                    );
+                }
                 if (child.IsDirectory)
                 {
-                    NormalizeDirectory(child, currentUserSid);
+                    FreeproxyVerifiedHandle probe = child;
+                    child = null;
+                    probe.Dispose();
+                    FreeproxyVerifiedHandle pinned = OpenPinnedChild(
+                        probe,
+                        entryPath,
+                        directoryPath,
+                        name,
+                        true
+                    );
+                    try
+                    {
+                        NormalizeChildAcl(pinned, currentUserSid);
+                        NormalizeDirectory(pinned, currentUserSid);
+                    }
+                    finally
+                    {
+                        pinned.Dispose();
+                    }
+                }
+                else
+                {
+                    NormalizeChildAcl(child, currentUserSid);
                 }
             }
             finally
             {
-                child.Dispose();
+                if (child != null)
+                {
+                    child.Dispose();
+                }
             }
         }
     }
@@ -1373,15 +1697,22 @@ try {
                 $MarkerName
             )
             if ($null -ne $existing) {
-                $existingSecurity = ConvertTo-FileSystemSecurity -Descriptor $existing.ReadSecurityDescriptor() -IsDirectory $false
-                $existingOwner = Get-OwnerSidValue -Acl $existingSecurity
-                if (-not (Test-MarkerOwnerAllowed -Sid $existingOwner)) {
+                if ($existing.NumberOfLinks -ne 1) {
+                    # Never write through or relabel a hard-linked marker; unlink it.
                     $existing.DeleteOnClose()
                     $existing.Dispose()
                     $existing = $null
                 } else {
-                    $handle = $existing
-                    $existing = $null
+                    $existingSecurity = ConvertTo-FileSystemSecurity -Descriptor $existing.ReadSecurityDescriptor() -IsDirectory $false
+                    $existingOwner = Get-OwnerSidValue -Acl $existingSecurity
+                    if (-not (Test-MarkerOwnerAllowed -Sid $existingOwner)) {
+                        $existing.DeleteOnClose()
+                        $existing.Dispose()
+                        $existing = $null
+                    } else {
+                        $handle = $existing
+                        $existing = $null
+                    }
                 }
             }
             if ($null -eq $handle) {
@@ -1390,6 +1721,9 @@ try {
                     $ExpectedParentFinal,
                     $MarkerName
                 )
+            }
+            if ($handle.NumberOfLinks -ne 1) {
+                throw "Refusing to write ACL marker with $($handle.NumberOfLinks) hard links."
             }
             $content = Get-MarkerContent -OwnerSidValue $ownerSid.Value -FullPath $fullPath
             $encoding = [System.Text.UTF8Encoding]::new($false)
@@ -1440,10 +1774,22 @@ try {
         }
     }
 
+    [FreeproxyFsNative]::AssertIdentity($rootHandle, $fullPath)
+    # Pre-ACL scan of pre-existing hard links and unopenable children before
+    # any ACL write: marker hard links are unlinked so changing a
+    # directory DACL cannot propagate inherited ACEs to a victim through them,
+    # and any other hard link or unopenable entry fails closed before the root
+    # DACL write. Concurrent replacement during the run is outside the
+    # guarantee of this script.
+    [FreeproxyFsNative]::PrepareTree($rootHandle)
+    [FreeproxyFsNative]::AssertIdentity($rootHandle, $fullPath)
     Set-HandlePrivateAcl -Handle $rootHandle -IsRoot $true
+    [FreeproxyFsNative]::AssertIdentity($rootHandle, $fullPath)
     [FreeproxyFsNative]::NormalizeTree($rootHandle, $ownerSid.Value)
+    [FreeproxyFsNative]::AssertIdentity($rootHandle, $fullPath)
     Set-PrivateMarker -MarkerPath $marker -ExpectedParentFinal $fullPath -MarkerName '.freeproxy-acl-v2'
     Remove-LegacyMarker -ExpectedParentFinal $fullPath
+    [FreeproxyFsNative]::AssertIdentity($rootHandle, $fullPath)
 } finally {
     if ($null -ne $rootHandle) {
         $rootHandle.Dispose()

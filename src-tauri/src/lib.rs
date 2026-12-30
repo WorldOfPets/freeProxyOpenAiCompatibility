@@ -46,6 +46,7 @@ pub struct AppState {
     lifecycle_busy: Arc<AtomicBool>,
     pub(crate) init_lock: Mutex<()>,
     gateway_origin: Mutex<Option<platform::GatewayOrigin>>,
+    home_guard: Mutex<Option<platform::AppHomeGuard>>,
     window_flow: Mutex<WindowState>,
 }
 
@@ -73,6 +74,7 @@ impl AppState {
             lifecycle_busy: Arc::new(AtomicBool::new(false)),
             init_lock: Mutex::new(()),
             gateway_origin: Mutex::new(None),
+            home_guard: Mutex::new(None),
             window_flow: Mutex::new(WindowState {
                 current_label: "main".to_string(),
                 kind: WindowKind::Launcher,
@@ -81,10 +83,16 @@ impl AppState {
         })
     }
 
+    /// Keep the pinned application data directory handle alive for the whole
+    /// process lifetime (Windows ACL guard).
+    pub fn hold_home_guard(&self, guard: platform::AppHomeGuard) {
+        *lock(&self.home_guard) = Some(guard);
+    }
+
     pub fn runtime(&self) -> Result<RuntimeInfo, String> {
         let mut guard = lock(&self.runtime);
         if let Some(info) = guard.as_ref() {
-            if info.entrypoint.is_file() {
+            if info.entrypoint.is_file() && !platform::is_link_like(&info.entrypoint) {
                 return Ok(info.clone());
             }
         }
@@ -201,26 +209,28 @@ pub fn run() {
         .setup(|app| {
             let app_home = platform::current_app_home();
             let runtime_zip = app.path().resolve("runtime.zip", BaseDirectory::Resource).ok();
+            let state = AppState::new(app_home, runtime_zip);
             #[cfg(windows)]
             {
                 let acl_script = app
                     .path()
                     .resolve(platform::ACL_SCRIPT_RESOURCE, BaseDirectory::Resource)
                     .ok();
-                if platform::prepare_windows_data_dir(&app_home, acl_script.as_deref()).is_err() {
-                    let state = AppState::new(app_home, runtime_zip);
-                    app.manage(state.clone());
-                    build_window(
-                        app.handle(),
-                        &state,
-                        "main",
-                        WebviewUrl::App("data-dir-error.html".into()),
-                        true,
-                    )?;
-                    return Ok(());
+                match platform::prepare_windows_data_dir(&state.app_home, acl_script.as_deref()) {
+                    Ok(guard) => state.hold_home_guard(guard),
+                    Err(_) => {
+                        app.manage(state.clone());
+                        build_window(
+                            app.handle(),
+                            &state,
+                            "main",
+                            WebviewUrl::App("data-dir-error.html".into()),
+                            true,
+                        )?;
+                        return Ok(());
+                    }
                 }
             }
-            let state = AppState::new(app_home, runtime_zip);
             app.manage(state.clone());
             build_window(
                 app.handle(),

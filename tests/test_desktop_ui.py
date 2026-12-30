@@ -357,6 +357,11 @@ def test_windows_tauri_config_targets_nsis_current_user_and_acl_resource() -> No
     assert "nsExec::ExecToStack" in hooks_text
     assert "SetErrorLevel 2" in hooks_text
     assert "${Silent}" in hooks_text
+    assert (
+        '!insertmacro WriteErrorToConsole "Could not delete application data: $1$\\r$\\n"'
+        in hooks_text
+    )
+    assert "$PassiveMode <> 1" in hooks_text
     assert "Abort" in hooks_text
     assert "RmDir /r" not in hooks_text
     webview = windows["webviewInstallMode"]

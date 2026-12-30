@@ -432,6 +432,15 @@ fn ensure_runtime_parent(app_home: &Path) -> Result<PathBuf, String> {
             link.display()
         ));
     }
+    #[cfg(windows)]
+    {
+        let meta = fs::symlink_metadata(app_home).map_err(|_| {
+            "the application data directory is missing or inaccessible".to_string()
+        })?;
+        if platform::is_link_like(app_home) || !meta.file_type().is_dir() {
+            return Err("the application data directory is not a regular directory".to_string());
+        }
+    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -439,6 +448,7 @@ fn ensure_runtime_parent(app_home: &Path) -> Result<PathBuf, String> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
+    #[cfg(not(windows))]
     builder
         .create(app_home)
         .map_err(|_| "cannot create the application data directory".to_string())?;
@@ -451,6 +461,14 @@ fn ensure_runtime_parent(app_home: &Path) -> Result<PathBuf, String> {
     builder
         .create(&runtime_parent)
         .map_err(|_| "cannot create the runtime directory".to_string())?;
+    #[cfg(windows)]
+    {
+        let meta = fs::symlink_metadata(app_home)
+            .map_err(|_| "cannot inspect the application data directory".to_string())?;
+        if platform::is_link_like(app_home) || !meta.file_type().is_dir() {
+            return Err("the application data directory is not a regular directory".to_string());
+        }
+    }
     if let Some(link) = platform::first_link_like_below(&runtime_parent, app_home) {
         return Err(format!(
             "the runtime directory or a component below it is a link or junction: {}",
@@ -611,6 +629,7 @@ mod tests {
         let zip_path = dir.join("runtime.zip");
         write_zip(&zip_path, &valid_entries(entry, &manifest));
         let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
 
         let first = ensure_runtime(&home, &zip_path).expect("extract");
         assert_eq!(first.version, format!("0.1.0-py3.12.16-{BUILD_ID}"));
@@ -649,6 +668,7 @@ mod tests {
         let dir = temp_dir("runtime-rebuild");
         let entry = expected_entrypoint();
         let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
         let zip_a = dir.join("runtime-a.zip");
         let zip_b = dir.join("runtime-b.zip");
         write_zip(
@@ -688,6 +708,7 @@ mod tests {
         let entry = expected_entrypoint();
         let manifest = manifest_json(entry);
         let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
 
         let duplicate = dir.join("duplicate.zip");
         write_zip(
@@ -733,6 +754,7 @@ mod tests {
         let entry = expected_entrypoint();
         let manifest = manifest_json(entry);
         let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
 
         for (label, bad_path) in [
             ("manifest", "x/../runtime_manifest.json"),
@@ -810,6 +832,7 @@ mod tests {
         let entry = expected_entrypoint();
         let manifest = manifest_json(entry);
         let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
 
         let traversal = dir.join("traversal.zip");
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
@@ -832,6 +855,57 @@ mod tests {
             .map(|iter| iter.flatten().map(|entry| entry.file_name()).collect())
             .unwrap_or_default();
         assert!(leftovers.is_empty(), "staging must be cleaned: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_runtime_rejects_missing_app_home_on_windows() {
+        let dir = temp_dir("runtime-missing-home");
+        let entry = expected_entrypoint();
+        let zip_path = dir.join("runtime.zip");
+        write_zip(&zip_path, &valid_entries(entry, &manifest_json(entry)));
+        let home = dir.join("home");
+        let error = ensure_runtime(&home, &zip_path).expect_err("missing app_home must fail");
+        assert!(error.contains("application data directory"), "{error}");
+        assert!(
+            !home.exists(),
+            "Windows must not create the missing application data directory"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_runtime_rejects_junction_app_home_on_windows() {
+        let dir = temp_dir("runtime-junction-home");
+        let entry = expected_entrypoint();
+        let zip_path = dir.join("runtime.zip");
+        write_zip(&zip_path, &valid_entries(entry, &manifest_json(entry)));
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let home = dir.join("home");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&home)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "create directory junction");
+        let error = ensure_runtime(&home, &zip_path).expect_err("junction app_home must fail");
+        assert!(
+            error.contains("link") || error.contains("junction") || error.contains("directory"),
+            "{error}"
+        );
+        assert!(!outside.join("runtime").exists());
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "rmdir"])
+            .arg(&home)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
         let _ = fs::remove_dir_all(&dir);
     }
 
