@@ -31,7 +31,8 @@ Rust: лаунчер задаёт `FP_HOME` (Windows desktop: `%LOCALAPPDATA%\Fr
 `gateway_missing`.
 
 Команды: `<entrypoint> -I -m freeproxy.contract.cli <args>`, cwd, `FP_HOME`, `FP_STATE_DIR=<FP_HOME>/state`; stdout: JSON-envelope (`backend_unavailable` при сбое запуска/разбора; ctl-envelope: как есть), секреты не логируются;
-stdout/stderr ≤4 MiB (`backend_unavailable` при переполнении, у задач). Таймауты: start/restart/stop 240/180 с (`start_timeout` + `timeout_seconds`), status 30 с, settings 15 с, deps-check 60 с, release-info 30 с, остальные 60 с (`backend_timeout`);
+stdout/stderr ≤4 MiB (`backend_unavailable` при переполнении, у задач). Таймауты: start/restart 240 с по умолчанию (health 1–120 с, внешний бюджет растёт до 360 с), stop 180 с (`start_timeout` + `timeout_seconds`),
+status 30 с, settings 15 с, deps-check 60 с, release-info 30 с, остальные 60 с (`backend_timeout`);
 процесс убивается, ожидание.
 
 ## Пользовательские сценарии
@@ -69,7 +70,7 @@ stdout/stderr ≤4 MiB (`backend_unavailable` при переполнении, �
 Lifecycle сериализован; наблюдение `remote_gateway_status` не инициализирует, не меняет origin и не чистит runtime.
 `auth`/`browser_download`/`browser_deps`/`opencode_install`: отдельные деревья процессов; cancel/выход останавливают и ждут reap. Root `pkexec`/`apt-get` могут пережить отмену.
 
-`launcher` (28 команд, `main*`, local) отделён от HTTP (11 ограниченных команд, точный origin и уникальная метка).
+`launcher` (28 команд, `main*`, local) отделён от HTTP (10 ограниченных команд, точный origin и уникальная метка).
 HTTP-запрос `request_desktop_action` не исполняет операции без отдельного системного согласия; один диалог, проверка метки после ответа, отказ без изменений.
 OpenCode: проверка версии — явная, доверенный результат кешируется; после установки пользователь нажимает «Настроить».
 

@@ -44,7 +44,6 @@ pub const REMOTE_COMMAND_NAMES: &[&str] = &[
     "download_progress",
     "job_state",
     "opencode_release_info",
-    "settings_get",
     "wizard_state",
     "remote_gateway_status",
     "remote_opencode_status",

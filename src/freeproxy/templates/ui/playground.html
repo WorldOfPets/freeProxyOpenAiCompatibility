@@ -48,7 +48,7 @@
         <p data-chat-error-text></p>
         <button type="button" class="button button--secondary button--sm" data-chat-retry hidden>
           <span class="button__spinner" aria-hidden="true"></span>
-          <span>Повторить</span>
+          <span data-chat-retry-label>Повторить</span>
         </button>
       </div>
     </div>
@@ -80,7 +80,7 @@
 
   <dialog class="dialog" data-chat-dialog aria-labelledby="chat-dialog-title">
     <h2 id="chat-dialog-title">Начать новый диалог?</h2>
-    <p>История и черновик будут очищены.</p>
+    <p>История будет очищена. Неотправленный черновик сохранится.</p>
     <p class="field__hint" data-chat-dialog-note hidden></p>
     <div class="dialog__actions">
       <button type="button" class="button button--secondary" data-chat-dialog-cancel>Отмена</button>

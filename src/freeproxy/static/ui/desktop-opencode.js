@@ -277,7 +277,8 @@ export function initDesktopOpencode() {
         view.fallbackCommand = "";
         view.launchFailed = false;
         view.launchNote = "";
-        manualInput.value = path;
+        manualInput.value = "";
+        manualInput.placeholder = "Путь сохранён в приложении";
         clearButton.hidden = !(view.status && view.status.source === "manual");
         clearManualError();
         setManualStatus("Путь сохранён. OpenCode найден.");
@@ -348,6 +349,7 @@ export function initDesktopOpencode() {
       try {
         await call("opencode_clear_path");
         manualInput.value = "";
+        manualInput.placeholder = "Файл не выбран";
         clearButton.hidden = true;
         setManualStatus("Путь сброшен.");
         await refreshStatus({ silent: true, skipResume: true });
@@ -1380,15 +1382,11 @@ export function initDesktopOpencode() {
         manualApi
       ) {
         manualPathLoaded = true;
-        call("settings_get")
-          .then((data) => {
-            const path = data && data.settings ? data.settings.opencode_path : null;
-            if (typeof path === "string" && path) {
-              manualApi.manualInput.value = path;
-              manualApi.clearButton.hidden = false;
-            }
-          })
-          .catch(() => {});
+        // The HTTP renderer must not receive the private absolute path.
+        // The status already tells us that a manually selected file is in use.
+        manualApi.manualInput.value = "";
+        manualApi.manualInput.placeholder = "Путь сохранён в приложении";
+        manualApi.clearButton.hidden = false;
       }
       if (!options.skipResume && !view.downloading && !view.configuring) {
         resumeInstallIfRunning();

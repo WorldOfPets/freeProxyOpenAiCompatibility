@@ -167,10 +167,17 @@ def test_http_ui_has_no_direct_privileged_desktop_permissions() -> None:
         "opencode_set_path",
         "opencode_status",
         "pick_executable",
+        "settings_get",
         "settings_set",
         "show_launcher",
     }
     assert not denied & remote
+    # The bundled launcher still needs its local settings command; it must
+    # never be granted to the HTTP renderer, which could read the full path.
+    assert re.search(r'COMMAND_NAMES\s*:\s*&\[&str\]\s*=\s*&\[.*?"settings_get"', source, re.S)
+    ui = (ROOT / "src/freeproxy/static/ui/desktop-opencode.js").read_text(encoding="utf-8")
+    assert 'call("settings_get")' not in ui
+    assert 'manualApi.manualInput.placeholder = "Путь сохранён в приложении"' in ui
     assert {"request_desktop_action", "remote_gateway_status", "remote_opencode_status"} <= remote
     capability = json.loads(
         (ROOT / "src-tauri" / "capabilities" / "launcher.json").read_text(encoding="utf-8")

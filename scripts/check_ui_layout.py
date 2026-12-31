@@ -1734,6 +1734,105 @@ def check_settings_pause_sync(page: Any, base: str, report: Report) -> None:
         page.unroute("**/ui/api/gateway-pause")
 
 
+def check_chat_stop_preserves_draft(page: Any, base: str, report: Report) -> None:
+    page.goto(f"{base}/ui/playground")
+    page.wait_for_selector("#chat-model:not([disabled])")
+    # Keep a synthetic response open until the user stops it. No provider or
+    # real account is involved in this regression.
+    page.evaluate(
+        """() => {
+          const original = window.fetch;
+          window.fetch = (input, options) => {
+            if (String(input).endsWith('/ui/api/test-chat')) {
+              const stream = new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode(
+                    'event: delta\\ndata: {"content":"Тестовый ответ"}\\n\\n'
+                  ));
+                }
+              });
+              return Promise.resolve(new Response(stream, {
+                headers: { 'Content-Type': 'text/event-stream' }
+              }));
+            }
+            return original.call(window, input, options);
+          };
+        }"""
+    )
+    page.fill("#chat-message", "Первый вопрос")
+    page.press("#chat-message", "Enter")
+    page.wait_for_selector("[data-chat-send].button--stop")
+    page.fill("#chat-message", "Новый черновик")
+    page.click("[data-chat-send]")
+    page.wait_for_selector("[data-chat-send].button--primary")
+    state = page.evaluate(
+        """() => ({
+          input: document.querySelector('#chat-message').value,
+          draft: sessionStorage.getItem('freeproxy.playground.draft'),
+          transcript: document.querySelector('[data-chat-transcript]').textContent
+        })"""
+    )
+    report.ok(
+        state["input"] == "Новый черновик"
+        and state["draft"] == "Новый черновик"
+        and "Первый вопрос" in state["transcript"],
+        "stopping chat preserves the question and a newer draft",
+        state,
+    )
+    page.reload()
+
+
+def check_chat_history_limits(page: Any, base: str, report: Report) -> None:
+    page.goto(f"{base}/ui/playground")
+    page.wait_for_selector("#chat-model:not([disabled])")
+    boundaries = page.evaluate(
+        """async () => {
+          const {chatHistoryLimitError: check} = await import('/ui/static/chat.js');
+          const m = (content) => ({role: 'user', content});
+          return [
+            check(Array.from({length: 100}, () => m('x'))),
+            check(Array.from({length: 101}, () => m('x'))),
+            check(Array.from({length: 8}, () => m('x'.repeat(32000)))),
+            check([...Array.from({length: 8}, () => m('x'.repeat(32000))), m('x')]),
+            check([m('😀'.repeat(32000))]),
+            check([m('😀'.repeat(32001))])
+          ];
+        }"""
+    )
+    report.ok(
+        boundaries == [None, "history", None, "history", None, "message"],
+        "chat history limits match server boundaries",
+        boundaries,
+    )
+    page.evaluate(
+        """() => {
+          const history = Array.from({length: 100}, (_, i) => ({
+            role: i % 2 ? 'assistant' : 'user', content: 'Сообщение ' + i
+          }));
+          sessionStorage.setItem('freeproxy.playground.history', JSON.stringify(history));
+        }"""
+    )
+    page.reload()
+    page.wait_for_selector("#chat-model:not([disabled])")
+    page.fill("#chat-message", "Черновик после лимита")
+    page.press("#chat-message", "Enter")
+    page.wait_for_selector("[data-chat-error]:not([hidden])")
+    report.ok(
+        page.input_value("#chat-message") == "Черновик после лимита",
+        "history limit preserves unsent input",
+    )
+    page.click("[data-chat-retry]")
+    page.wait_for_selector("[data-chat-dialog][open]")
+    page.click("[data-chat-dialog-confirm]")
+    page.wait_for_selector("[data-chat-dialog][open]", state="hidden")
+    report.ok(
+        page.input_value("#chat-message") == "Черновик после лимита"
+        and page.evaluate("sessionStorage.getItem('freeproxy.playground.draft')")
+        == "Черновик после лимита",
+        "new chat preserves the draft after reaching the history limit",
+    )
+
+
 def check_chat_confirm_focus(page: Any, base: str, report: Report) -> None:
     page.goto(f"{base}/ui/playground", wait_until="load")
     page.wait_for_selector("#chat-model:not([disabled])")
@@ -1867,6 +1966,8 @@ def run_viewport(
         check_logs_tail_and_catchup(page, base, report)
         check_logs_stalled_poll_abort(page, base, report)
         check_models(page, base, report)
+        check_chat_stop_preserves_draft(page, base, report)
+        check_chat_history_limits(page, base, report)
         check_chat_confirm_focus(page, base, report)
     finally:
         context.close()
@@ -1914,7 +2015,6 @@ _DESKTOP_READ_IPC = frozenset(
         "download_progress",
         "job_state",
         "opencode_release_info",
-        "settings_get",
         "wizard_state",
     }
 )

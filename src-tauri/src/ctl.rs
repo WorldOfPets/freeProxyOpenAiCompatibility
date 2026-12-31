@@ -16,11 +16,7 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 pub fn ctl_argv(args: &[String]) -> Vec<String> {
-    let mut argv = vec![
-        "-I".to_string(),
-        "-m".to_string(),
-        CLI_MODULE.to_string(),
-    ];
+    let mut argv = vec!["-I".to_string(), "-m".to_string(), CLI_MODULE.to_string()];
     argv.extend(args.iter().cloned());
     argv
 }
@@ -31,7 +27,10 @@ pub fn ctl_command(entrypoint: &Path, app_home: &Path, args: &[String]) -> Comma
     // setting. Remove them before pinning the desktop-only values.
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
-        if matches!(upper.as_str(), "FP_HOST" | "FP_TRUST_PROXY_HEADERS" | "FREEPROXY_DESKTOP") {
+        if matches!(
+            upper.as_str(),
+            "FP_HOST" | "FP_TRUST_PROXY_HEADERS" | "FREEPROXY_DESKTOP"
+        ) {
             command.env_remove(name);
         }
     }
@@ -113,10 +112,41 @@ pub fn map_ctl_output(stdout: &[u8], command_name: &str) -> Value {
     }
 }
 
+// Match Python's default health timeout and gateway-lock budget. Desktop
+// callers may not request unbounded waits.
+pub const DEFAULT_HEALTH_TIMEOUT: u64 = 30;
+pub const MAX_HEALTH_TIMEOUT: u64 = 120;
+
+pub fn valid_lifecycle_timeout(timeout: i64) -> bool {
+    (1..=MAX_HEALTH_TIMEOUT as i64).contains(&timeout)
+}
+
+/// The lock can wait max(120, health + 30) seconds. Reserve another 90
+/// seconds for preflight, restart's stop, health probe overrun and cleanup.
+/// The timeout is a watchdog, not the normal health deadline.
+pub fn lifecycle_timeout(health: u64) -> Duration {
+    let health = health.min(MAX_HEALTH_TIMEOUT);
+    Duration::from_secs(120_u64.max(health + 30) + health + 90)
+}
+
+fn timeout_for_args(command_name: &str, args: &[String]) -> Duration {
+    if matches!(command_name, "gateway_start" | "gateway_restart") {
+        let health = args
+            .windows(2)
+            .find(|pair| pair[0] == "--timeout")
+            .and_then(|pair| pair[1].parse::<u64>().ok())
+            .filter(|value| (1..=MAX_HEALTH_TIMEOUT).contains(value))
+            .unwrap_or(DEFAULT_HEALTH_TIMEOUT);
+        lifecycle_timeout(health)
+    } else {
+        timeout_for_command(command_name)
+    }
+}
+
 /// Outer timeout for one `freeproxy-ctl` invocation.
 pub fn timeout_for_command(command_name: &str) -> Duration {
     match command_name {
-        "gateway_start" | "gateway_restart" => Duration::from_secs(240),
+        "gateway_start" | "gateway_restart" => lifecycle_timeout(DEFAULT_HEALTH_TIMEOUT),
         "gateway_status" => Duration::from_secs(30),
         "gateway_stop" => Duration::from_secs(180),
         "settings_get" | "settings_set" => Duration::from_secs(15),
@@ -153,10 +183,18 @@ pub fn run_ctl(state: &AppState, args: &[String], command_name: &str) -> Value {
         Ok(runtime) => runtime,
         Err(message) => return gateway_missing(command_name, &message),
     };
-    let timeout = timeout_for_command(command_name);
+    let timeout = timeout_for_args(command_name, args);
     let mut command = ctl_command(&runtime.entrypoint, &state.app_home, args);
     hide_console(&mut command);
-    match process::run_command_bounded(&mut command, timeout, MAX_OUTPUT_BYTES) {
+    let outcome = if matches!(
+        command_name,
+        "gateway_start" | "gateway_restart" | "gateway_stop"
+    ) {
+        process::run_command_bounded_graceful(&mut command, timeout, MAX_OUTPUT_BYTES)
+    } else {
+        process::run_command_bounded(&mut command, timeout, MAX_OUTPUT_BYTES)
+    };
+    match outcome {
         BoundedOutcome::Completed(output) => {
             let _ = (&output.stderr, output.success);
             map_ctl_output(&output.stdout, command_name)
@@ -229,7 +267,12 @@ mod tests {
         assert_eq!(forwarded["command"], "start");
         assert_eq!(forwarded["error"]["code"], "port_in_use");
 
-        for bad in [&b""[..], b"not json", b"{}", b"{\"schema_version\":1,\"ok\":true}"] {
+        for bad in [
+            &b""[..],
+            b"not json",
+            b"{}",
+            b"{\"schema_version\":1,\"ok\":true}",
+        ] {
             let mapped = map_ctl_output(bad, "gateway_status");
             assert_eq!(mapped["schema_version"], 1);
             assert_eq!(mapped["ok"], false);
@@ -256,11 +299,54 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_watchdog_covers_lock_health_and_cleanup() {
+        assert_eq!(
+            lifecycle_timeout(DEFAULT_HEALTH_TIMEOUT),
+            Duration::from_secs(240)
+        );
+        assert_eq!(lifecycle_timeout(90), Duration::from_secs(300));
+        assert_eq!(
+            lifecycle_timeout(MAX_HEALTH_TIMEOUT),
+            Duration::from_secs(360)
+        );
+        assert!(valid_lifecycle_timeout(1));
+        assert!(valid_lifecycle_timeout(MAX_HEALTH_TIMEOUT as i64));
+        for invalid in [i64::MIN, -1, 0, MAX_HEALTH_TIMEOUT as i64 + 1, i64::MAX] {
+            assert!(!valid_lifecycle_timeout(invalid));
+        }
+        let args = vec![
+            "restart".to_string(),
+            "--timeout".to_string(),
+            "120".to_string(),
+        ];
+        assert_eq!(
+            timeout_for_args("gateway_restart", &args),
+            Duration::from_secs(360)
+        );
+        assert_eq!(
+            timeout_for_args("gateway_start", &[]),
+            Duration::from_secs(240)
+        );
+    }
+
+    #[test]
     fn timeouts_match_the_contract() {
-        assert_eq!(timeout_for_command("gateway_start"), Duration::from_secs(240));
-        assert_eq!(timeout_for_command("gateway_restart"), Duration::from_secs(240));
-        assert_eq!(timeout_for_command("gateway_stop"), Duration::from_secs(180));
-        assert_eq!(timeout_for_command("gateway_status"), Duration::from_secs(30));
+        assert_eq!(
+            timeout_for_command("gateway_start"),
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            timeout_for_command("gateway_restart"),
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            timeout_for_command("gateway_stop"),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            timeout_for_command("gateway_status"),
+            Duration::from_secs(30)
+        );
         assert_eq!(timeout_for_command("settings_get"), Duration::from_secs(15));
         assert_eq!(timeout_for_command("settings_set"), Duration::from_secs(15));
         assert_eq!(
@@ -271,7 +357,10 @@ mod tests {
             timeout_for_command("opencode_release_info"),
             Duration::from_secs(30)
         );
-        assert_eq!(timeout_for_command("opencode_status"), Duration::from_secs(60));
+        assert_eq!(
+            timeout_for_command("opencode_status"),
+            Duration::from_secs(60)
+        );
 
         let start = timeout_error("gateway_start", Duration::from_secs(240));
         assert_eq!(start["ok"], false);

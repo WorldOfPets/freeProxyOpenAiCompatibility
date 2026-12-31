@@ -29,6 +29,9 @@ pub enum BoundedOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillMode {
     Direct,
+    /// Ask only the controller to unwind on POSIX; never signal a detached
+    /// gateway or its process tree. Windows can only terminate it directly.
+    GracefulDirect,
     Tree,
 }
 
@@ -130,7 +133,10 @@ fn run_taskkill(program: &std::path::Path, args: &[String]) -> bool {
         .stderr(Stdio::null());
     use std::os::windows::process::CommandExt;
     command.creation_flags(0x0800_0000);
-    command.status().map(|status| status.success()).unwrap_or(false)
+    command
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 #[cfg(windows)]
@@ -148,7 +154,7 @@ fn kill_process_tree_unix(pid: u32, force: bool) {
 }
 
 fn kill_child(child: &mut Child, pid: u32, mode: KillMode, force: bool) {
-    if mode == KillMode::Direct {
+    if matches!(mode, KillMode::Direct | KillMode::GracefulDirect) {
         let _ = child.kill();
         return;
     }
@@ -169,6 +175,27 @@ fn kill_child(child: &mut Child, pid: u32, mode: KillMode, force: bool) {
     }
 }
 
+fn terminate_failed_child(child: &mut Child, pid: u32, mode: KillMode) {
+    #[cfg(unix)]
+    if mode == KillMode::GracefulDirect {
+        // freeproxy-ctl handles SIGTERM as KeyboardInterrupt. Its start
+        // flow can then clean up a gateway it spawned before this deadline.
+        // Do not signal a process group: a successful gateway is independent.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+                _ => break,
+            }
+        }
+    }
+    kill_child(child, pid, mode, true);
+}
+
 /// Run a child with bounded stdout/stderr capture, an optional timeout and an
 /// optional stop flag. The child is always reaped here.
 pub fn wait_child_bounded(
@@ -179,8 +206,14 @@ pub fn wait_child_bounded(
     kill_mode: KillMode,
 ) -> BoundedOutcome {
     let pid = child.id();
-    let stdout_collector = child.stdout.take().map(|reader| OutputCollector::spawn(reader, cap));
-    let stderr_collector = child.stderr.take().map(|reader| OutputCollector::spawn(reader, cap));
+    let stdout_collector = child
+        .stdout
+        .take()
+        .map(|reader| OutputCollector::spawn(reader, cap));
+    let stderr_collector = child
+        .stderr
+        .take()
+        .map(|reader| OutputCollector::spawn(reader, cap));
     let start = Instant::now();
     let mut stop_started: Option<Instant> = None;
     let mut stop_force_sent = false;
@@ -189,7 +222,7 @@ pub fn wait_child_bounded(
     let status: Option<ExitStatus> = loop {
         if let Some(limit) = timeout {
             if start.elapsed() >= limit {
-                kill_child(child, pid, kill_mode, true);
+                terminate_failed_child(child, pid, kill_mode);
                 let _ = child.wait();
                 failure = Some(BoundedOutcome::TimedOut);
                 break None;
@@ -204,7 +237,7 @@ pub fn wait_child_bounded(
                 .map(OutputCollector::overflowed)
                 .unwrap_or(false);
         if overflowed {
-            kill_child(child, pid, kill_mode, true);
+            terminate_failed_child(child, pid, kill_mode);
             let _ = child.wait();
             failure = Some(BoundedOutcome::OutputLimitExceeded);
             break None;
@@ -232,7 +265,7 @@ pub fn wait_child_bounded(
             Ok(Some(status)) => break Some(status),
             Ok(None) => thread::sleep(POLL_INTERVAL),
             Err(_) => {
-                kill_child(child, pid, kill_mode, true);
+                terminate_failed_child(child, pid, kill_mode);
                 let _ = child.wait();
                 failure = Some(BoundedOutcome::WaitFailed);
                 break None;
@@ -270,6 +303,26 @@ pub fn run_command_bounded(command: &mut Command, timeout: Duration, cap: usize)
         Err(_) => return BoundedOutcome::SpawnFailed,
     };
     wait_child_bounded(&mut child, Some(timeout), cap, None, KillMode::Direct)
+}
+
+/// Lifecycle controllers may have started a detached gateway. On Unix allow
+/// their SIGTERM handler to unwind before forcing termination of the controller.
+pub fn run_command_bounded_graceful(
+    command: &mut Command,
+    timeout: Duration,
+    cap: usize,
+) -> BoundedOutcome {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return BoundedOutcome::SpawnFailed,
+    };
+    wait_child_bounded(
+        &mut child,
+        Some(timeout),
+        cap,
+        None,
+        KillMode::GracefulDirect,
+    )
 }
 
 #[cfg(test)]
@@ -340,6 +393,31 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_timeout_allows_controller_cleanup() {
+        let marker = std::env::temp_dir().join(format!(
+            "freeproxy-controller-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "trap 'echo cleaned > \"$1\"; exit 0' TERM; while :; do :; done",
+                "sh",
+            ])
+            .arg(&marker);
+        let outcome = run_command_bounded_graceful(&mut command, Duration::from_millis(300), 4096);
+        assert!(matches!(outcome, BoundedOutcome::TimedOut));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "cleaned");
+        let _ = std::fs::remove_file(marker);
+    }
+
     #[test]
     fn stop_flag_terminates_child_tree() {
         let mut command = sleep_command();
@@ -356,13 +434,7 @@ mod tests {
         let mut child = command.spawn().expect("spawn sleep");
         let stop = AtomicBool::new(true);
         let started = Instant::now();
-        let outcome = wait_child_bounded(
-            &mut child,
-            None,
-            4096,
-            Some(&stop),
-            KillMode::Tree,
-        );
+        let outcome = wait_child_bounded(&mut child, None, 4096, Some(&stop), KillMode::Tree);
         assert!(matches!(outcome, BoundedOutcome::Completed(_)));
         assert!(started.elapsed() < Duration::from_secs(4));
     }

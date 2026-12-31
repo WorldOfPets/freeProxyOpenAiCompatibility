@@ -331,16 +331,19 @@ fn init_args() -> Vec<String> {
     vec!["init".to_string()]
 }
 
-fn apply_status_origin(state: &AppState, value: &Value, full_status: bool) {
+fn status_origin(value: &Value, full_status: bool) -> Option<Option<platform::GatewayOrigin>> {
     let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
     if ok && value.pointer("/data/gateway/up").and_then(Value::as_bool) == Some(true) {
-        let parsed = value
-            .pointer("/data/gateway/url")
-            .and_then(Value::as_str)
-            .and_then(platform::parse_gateway_origin);
-        state.set_gateway_origin(parsed);
+        Some(
+            value
+                .pointer("/data/gateway/url")
+                .and_then(Value::as_str)
+                .and_then(platform::parse_gateway_origin),
+        )
     } else if full_status {
-        state.set_gateway_origin(None);
+        Some(None)
+    } else {
+        None
     }
 }
 
@@ -385,18 +388,18 @@ where
     S: FnOnce(&[String]) -> Value,
 {
     let full_status = options.map(|options| !options.no_network).unwrap_or(true);
+    let epoch = state.status_epoch();
     if let Err(value) = ensure_initialized_with(state, run_init) {
-        if full_status {
-            state.set_gateway_origin(None);
-        }
+        state.apply_status_if_current(epoch, full_status.then_some(None), false);
         return value;
     }
     let args = gateway_status_args(options);
     let value = run_status(&args);
-    apply_status_origin(state, &value, full_status);
-    if status_confirms_gateway_down(&value) {
-        let _ = state.cleanup_stale_runtime();
-    }
+    state.apply_status_if_current(
+        epoch,
+        status_origin(&value, full_status),
+        status_confirms_gateway_down(&value),
+    );
     value
 }
 
@@ -412,6 +415,18 @@ where
     F: FnOnce() -> Value,
     S: FnOnce(&[String]) -> Value,
 {
+    if options
+        .and_then(|options| options.timeout)
+        .is_some_and(|timeout| !ctl::valid_lifecycle_timeout(timeout))
+    {
+        return envelope::error(
+            busy_command,
+            "usage_error",
+            "gateway timeout must be between 1 and 120 seconds.",
+            None,
+            json!({}),
+        );
+    }
     let Some(_guard) = state.acquire_lifecycle() else {
         return state_busy(busy_command);
     };
@@ -1642,7 +1657,6 @@ mod tests {
         "download_progress",
         "job_state",
         "opencode_release_info",
-        "settings_get",
         "wizard_state",
         "remote_gateway_status",
         "remote_opencode_status",
@@ -2171,6 +2185,112 @@ mod tests {
         assert!(other_base.is_dir());
         drop(state);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn lifecycle_rejects_invalid_timeout_before_initialization() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        for timeout in [i64::MIN, -1, 0, 121, i64::MAX] {
+            let options = GatewayOptions {
+                force: false,
+                timeout: Some(timeout),
+            };
+            let result = gateway_lifecycle_flow(
+                &state,
+                "gateway_start",
+                Some(&options),
+                gateway_start_args,
+                || panic!("invalid timeout must not initialize"),
+                |_| panic!("invalid timeout must not start"),
+            );
+            assert_eq!(result["error"]["code"], "usage_error");
+        }
+    }
+
+    #[test]
+    fn delayed_status_cannot_restore_origin_after_stop() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-status-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::new(home, None);
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        state.set_gateway_origin(Some(origin));
+        let result = gateway_status_flow(
+            &state,
+            None,
+            || envelope::success("init", json!({})),
+            |_| {
+                // A query observed the old live gateway; stop completes before
+                // the query's response is delivered to the desktop.
+                let _guard = state.acquire_lifecycle().unwrap();
+                stop_result(&state, envelope::success("stop", json!({"running": false})));
+                envelope::success(
+                    "status",
+                    json!({"gateway": {
+                        "up": true, "url": "http://127.0.0.1:8080"
+                    }}),
+                )
+            },
+        );
+        assert_eq!(result["ok"], true);
+        assert!(state.gateway_origin().is_none());
+    }
+
+    #[test]
+    fn delayed_down_status_cannot_clear_new_start_origin() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-status-start-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::new(home, None);
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8081").unwrap();
+        let _result = gateway_status_flow(
+            &state,
+            None,
+            || envelope::success("init", json!({})),
+            |_| {
+                let _guard = state.acquire_lifecycle().unwrap();
+                apply_start_origin(
+                    &state,
+                    &envelope::success("start", json!({"origin": "http://127.0.0.1:8081"})),
+                );
+                envelope::success("status", json!({"gateway": {"up": false, "pid": null}}))
+            },
+        );
+        assert_eq!(state.gateway_origin(), Some(origin));
+    }
+
+    #[test]
+    fn older_status_cannot_overwrite_newer_status() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        let old = state.status_epoch();
+        let new = state.status_epoch();
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        state.apply_status_if_current(new, Some(Some(origin.clone())), false);
+        state.apply_status_if_current(old, Some(None), false);
+        assert_eq!(state.gateway_origin(), Some(origin));
+    }
+
+    #[test]
+    fn status_started_during_mutation_cannot_commit_after_it_ends() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        let guard = state.acquire_lifecycle().unwrap();
+        let epoch = state.status_epoch();
+        assert!(epoch.is_none());
+        state.set_gateway_origin(Some(origin.clone()));
+        drop(guard);
+        state.apply_status_if_current(epoch, Some(None), false);
+        assert_eq!(state.gateway_origin(), Some(origin));
     }
 
     #[test]

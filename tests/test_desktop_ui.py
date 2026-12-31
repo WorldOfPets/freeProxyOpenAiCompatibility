@@ -21,7 +21,6 @@ REMOTE_COMMANDS = {
     "download_progress",
     "job_state",
     "opencode_release_info",
-    "settings_get",
     "wizard_state",
     "remote_gateway_status",
     "remote_opencode_status",
@@ -203,7 +202,6 @@ def test_desktop_ipc_calls_match_rust_commands_and_capabilities() -> None:
         "gateway_restart",
         "open_ui",
         "wizard_state",
-        "settings_get",
         "settings_set",
         "auth_login_start",
         "job_state",
@@ -242,7 +240,7 @@ def test_desktop_ipc_calls_match_rust_commands_and_capabilities() -> None:
     remote = set(_rust_names("REMOTE_COMMAND_NAMES"))
     assert remote == REMOTE_COMMANDS
     assert remote < name_set
-    assert {"settings_set", "open_ui", "auth_login_state"}.isdisjoint(remote)
+    assert {"settings_get", "settings_set", "open_ui", "auth_login_state"}.isdisjoint(remote)
 
 
 def test_rust_handler_and_remote_capability_cover_only_remote_commands() -> None:

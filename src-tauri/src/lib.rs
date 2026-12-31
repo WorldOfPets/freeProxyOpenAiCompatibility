@@ -8,7 +8,7 @@ mod process;
 mod runtime;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use jobs::Jobs;
@@ -58,6 +58,7 @@ pub struct AppState {
     pub jobs: Jobs,
     runtime: Mutex<Option<RuntimeInfo>>,
     lifecycle_busy: Arc<AtomicBool>,
+    lifecycle_epoch: Arc<AtomicU64>,
     preparing: AtomicBool,
     remote_action_busy: Arc<AtomicBool>,
     opencode_version: Mutex<Option<(String, serde_json::Value)>>,
@@ -69,10 +70,14 @@ pub struct AppState {
 
 pub struct LifecycleGuard {
     flag: Arc<AtomicBool>,
+    epoch: Option<Arc<AtomicU64>>,
 }
 
 impl Drop for LifecycleGuard {
     fn drop(&mut self) {
+        if let Some(epoch) = &self.epoch {
+            epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.flag.store(false, Ordering::SeqCst);
     }
 }
@@ -91,6 +96,7 @@ impl AppState {
             jobs: Jobs::new(),
             runtime: Mutex::new(None),
             lifecycle_busy: Arc::new(AtomicBool::new(false)),
+            lifecycle_epoch: Arc::new(AtomicU64::new(0)),
             preparing: AtomicBool::new(false),
             remote_action_busy: Arc::new(AtomicBool::new(false)),
             opencode_version: Mutex::new(None),
@@ -156,11 +162,17 @@ impl AppState {
     }
 
     pub fn acquire_lifecycle(&self) -> Option<LifecycleGuard> {
+        // Serialize the beginning of a mutation with status commits and window creation.
+        let _flow = lock(&self.window_flow);
         self.lifecycle_busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
-            .map(|_| LifecycleGuard {
-                flag: self.lifecycle_busy.clone(),
+            .map(|_| {
+                self.lifecycle_epoch.fetch_add(1, Ordering::SeqCst);
+                LifecycleGuard {
+                    flag: self.lifecycle_busy.clone(),
+                    epoch: Some(self.lifecycle_epoch.clone()),
+                }
             })
     }
 
@@ -170,6 +182,7 @@ impl AppState {
             .ok()
             .map(|_| LifecycleGuard {
                 flag: self.remote_action_busy.clone(),
+                epoch: None,
             })
     }
 
@@ -213,6 +226,43 @@ impl AppState {
     pub fn set_gateway_origin(&self, origin: Option<platform::GatewayOrigin>) {
         let _flow = lock(&self.window_flow);
         *lock(&self.gateway_origin) = origin;
+    }
+
+    /// Reserve a generation before querying the gateway. Older queries and
+    /// queries during a mutation cannot commit a stale origin or cleanup.
+    pub fn status_epoch(&self) -> Option<u64> {
+        let _flow = lock(&self.window_flow);
+        if self.lifecycle_busy.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(
+                self.lifecycle_epoch
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1),
+            )
+        }
+    }
+
+    /// Commit only if no newer query or lifecycle operation intervened.
+    /// The flow lock also prevents a new mutation from starting during cleanup.
+    pub fn apply_status_if_current(
+        &self,
+        epoch: Option<u64>,
+        origin: Option<Option<platform::GatewayOrigin>>,
+        cleanup: bool,
+    ) {
+        let _flow = lock(&self.window_flow);
+        if self.lifecycle_busy.load(Ordering::SeqCst)
+            || epoch != Some(self.lifecycle_epoch.load(Ordering::SeqCst))
+        {
+            return;
+        }
+        if let Some(origin) = origin {
+            *lock(&self.gateway_origin) = origin;
+        }
+        if cleanup {
+            let _ = self.cleanup_stale_runtime();
+        }
     }
 
     pub fn lock_window_flow(&self) -> MutexGuard<'_, WindowState> {
