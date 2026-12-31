@@ -11,8 +11,8 @@ Tauri v2 поверх шлюза и `/ui`.
   `window.isTauri === true` и `window.__TAURI__.core.invoke` ставится `html[data-runtime="desktop"]` и
   `window.freeProxy.invoke`; веб не меняется, десктопные `desktop-*.js`/CSS скрыты.
 
-Одно видимое окно: `main` при старте, `main-<n>` на переходах лаунчер ↔ `/ui` (скрытое, фокус, закрытие старого). 1180x780, минимум 960x640, центр.
-Навигация: только локальный origin (`tauri://localhost` POSIX, `http://tauri.localhost` Windows) и loopback-origin `/ui`/`/ui/*`; внешние ссылки: opener, новые окна запрещены.
+Одно окно: `main`/`main-<n>` (bundled), `remote-ui-<n>` (loopback `/ui/*`). 1180x780, минимум 960x640.
+Роли не меняются навигацией; внешние переходы/popups запрещены. Вход открывает браузер явно.
 
 ## Встроенный runtime
 
@@ -66,19 +66,16 @@ stdout/stderr ≤4 MiB (`backend_unavailable` при переполнении, �
 Контракт и коды ошибок: [desktop-contract.md](desktop-contract.md). Envelope
 `{schema_version:1, ok, command, data|error, warnings}`.
 
-`gateway_status` без lifecycle-lock/`state_busy`; start/stop/restart сериализуются. Origin подтверждает только `status.up == true` или успешный start/restart; сброс: stop, не-up/ошибка status, сбой разбора.
-Фоновые задачи (`auth`/`browser_download`/`browser_deps`/`opencode_install`): дерево процессов;
-restart/cancel/выход останавливают и ждут reap. POSIX SIGTERM в ctl -> `KeyboardInterrupt`: `browser download` сразу force-kill группы и `cancelled`; root `pkexec`/`apt-get` переживают остановку. `download_progress` читает `state/download.json` без ctl;
-`pick_executable`: диалог Rust (`.exe` фильтр Windows); `open_ui` создаёт `main-<n>` с capability метки, `show_launcher`: новое локальное окно.
+Lifecycle сериализован; наблюдение `remote_gateway_status` не инициализирует, не меняет origin и не чистит runtime.
+`auth`/`browser_download`/`browser_deps`/`opencode_install`: отдельные деревья процессов; cancel/выход останавливают и ждут reap. Root `pkexec`/`apt-get` могут пережить отмену.
 
-Права: capability `launcher` (`local: true`, `windows: ["main*"]`) даёт `allow-*` 28 команд
-`main*`; JS-прав shell/fs/dialog/opener нет. Удалённое окно получает capability с 25 командами `/ui` (без
-`settings_set`, `open_ui`, `auth_login_state`) для точного `http://127.0.0.1:<port>`/`localhost:<port>` и уникальной
-метки; старое закрывается. Capability привязана к метке до перезапуска.
+`launcher` (28 команд, `main*`, local) отделён от HTTP (11 ограниченных команд, точный origin и уникальная метка).
+HTTP-запрос `request_desktop_action` не исполняет операции без отдельного системного согласия; один диалог, проверка метки после ответа, отказ без изменений.
+OpenCode: проверка версии — явная, доверенный результат кешируется; после установки пользователь нажимает «Настроить».
 
 ## Безопасность
 
-- Только loopback; ключи/токены/cookies не выводятся/логируются и не попадают в команды/диалоги.
+- Loopback не удостоверяет содержимое HTTP: возможна подмена интерфейса. Нативное согласие ограничивает IPC, но не фишинг или DoS; секреты не выводятся.
 - CSP лаунчера/`/ui`: `connect-src 'self' ipc: http://ipc.localhost`; без `unsafe-inline`/`unsafe-eval`.
 - Нет shell/fs-плагинов: файлы/терминал открывает Rust.
 - `pick_executable`: только файл; капча/вход вручную.

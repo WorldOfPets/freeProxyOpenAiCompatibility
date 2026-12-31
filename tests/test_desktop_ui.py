@@ -16,31 +16,18 @@ TAURI_SRC = TAURI_DIR / "src"
 
 REMOTE_COMMANDS = {
     "app_info",
-    "auth_login_start",
-    "browser_deps_cancel",
     "browser_deps_check",
-    "browser_deps_install_start",
-    "browser_download_start",
     "browser_status",
-    "download_cancel",
     "download_progress",
-    "gateway_restart",
-    "gateway_start",
-    "gateway_status",
-    "gateway_stop",
     "job_state",
-    "opencode_clear_path",
-    "opencode_configure",
-    "opencode_install_start",
-    "opencode_launch",
     "opencode_release_info",
-    "opencode_set_path",
-    "opencode_status",
-    "pick_executable",
     "settings_get",
-    "show_launcher",
     "wizard_state",
+    "remote_gateway_status",
+    "remote_opencode_status",
+    "request_desktop_action",
 }
+REMOTE_ONLY = {"remote_gateway_status", "remote_opencode_status", "request_desktop_action"}
 
 DATA_DIR_ERROR_CODES = (
     "acl_script_missing",
@@ -215,7 +202,6 @@ def test_desktop_ipc_calls_match_rust_commands_and_capabilities() -> None:
         "gateway_stop",
         "gateway_restart",
         "open_ui",
-        "show_launcher",
         "wizard_state",
         "settings_get",
         "settings_set",
@@ -246,7 +232,10 @@ def test_desktop_ipc_calls_match_rust_commands_and_capabilities() -> None:
     assert windows and "*" not in windows
     for label in ("main", "main-1", "main-2"):
         assert any(fnmatch.fnmatchcase(label, pattern) for pattern in windows), label
-    expected_permissions = {f"allow-{name.replace('_', '-')}" for name in names}
+    expected_permissions = {
+        f"allow-{name.replace('_', '-')}" for name in names if name not in REMOTE_ONLY
+    }
+    assert not any(fnmatch.fnmatchcase("remote-ui-1", pattern) for pattern in windows)
     assert set(capability["permissions"]) == expected_permissions
     assert all(":" not in permission for permission in capability["permissions"])
 
@@ -286,6 +275,7 @@ def test_rust_handler_and_remote_capability_cover_only_remote_commands() -> None
     commands_src = _rust_source_without_tests(TAURI_SRC / "commands.rs")
     assert "ensure_initialized_with" in commands_src
     assert "init_args" in commands_src
+    assert "next_remote_label" in commands_src
     assert "next_label" in commands_src
     assert "build_window" in commands_src
     assert "WindowKind::Remote" in commands_src

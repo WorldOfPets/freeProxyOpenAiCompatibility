@@ -82,7 +82,10 @@ fn expand_tilde(value: &str, get: &dyn Fn(&str) -> Option<String>, windows: bool
     if value == "~" {
         return PathBuf::from(home());
     }
-    if let Some(rest) = value.strip_prefix("~/").or_else(|| value.strip_prefix("~\\")) {
+    if let Some(rest) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
         return PathBuf::from(home()).join(rest);
     }
     PathBuf::from(value)
@@ -321,10 +324,7 @@ fn powershell_program(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, P
 }
 
 /// Deepest trusted user directory above *app_home* on Windows.
-fn windows_acl_boundary(
-    get: &dyn Fn(&str) -> Option<String>,
-    app_home: &Path,
-) -> Option<PathBuf> {
+fn windows_acl_boundary(get: &dyn Fn(&str) -> Option<String>, app_home: &Path) -> Option<PathBuf> {
     let mut candidates = vec![windows_local_app_data(get, true)];
     if let Some(home) = env_trimmed(get, "USERPROFILE") {
         candidates.push(expand_tilde(&home, get, true));
@@ -354,7 +354,10 @@ fn windows_acl_boundary(
 /// Reject a link-like data directory or ancestor strictly below *boundary*.
 /// With no trusted boundary, walk every ancestor up to the volume/share root.
 #[cfg(windows)]
-fn validate_no_link_like_below(app_home: &Path, boundary: Option<&Path>) -> Result<(), PrepareError> {
+fn validate_no_link_like_below(
+    app_home: &Path,
+    boundary: Option<&Path>,
+) -> Result<(), PrepareError> {
     let found = match boundary {
         Some(boundary) => first_link_like_below_boundary_with(app_home, boundary, &is_link_like),
         None => walk_link_like(app_home, None),
@@ -668,6 +671,9 @@ pub fn open_ui_url(origin: &str, screen: Option<&str>) -> Result<String, ()> {
 }
 
 fn is_local_app_url(url: &Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return false;
+    }
     // Matches Tauri's own `protocol::origin(_, use_https_scheme=false)`:
     // Windows serves bundled assets over http://tauri.localhost, POSIX over
     // tauri://localhost. The https variant is not configured for this app.
@@ -682,10 +688,14 @@ fn is_local_app_url(url: &Url) -> bool {
     }
 }
 
-/// Allow only the bundled launcher origin and the exact gateway origin's /ui.
-pub fn navigation_allowed(url: &Url, gateway: Option<&GatewayOrigin>) -> bool {
-    if is_local_app_url(url) {
-        return true;
+/// Window roles are immutable: the local launcher cannot navigate to HTTP,
+/// and a remote window cannot navigate into the privileged bundled origin.
+pub fn navigation_allowed(url: &Url, gateway: Option<&GatewayOrigin>, remote: bool) -> bool {
+    if !remote {
+        return is_local_app_url(url);
+    }
+    if is_local_app_url(url) || !url.username().is_empty() || url.password().is_some() {
+        return false;
     }
     let Some(gateway) = gateway else {
         return false;
@@ -695,18 +705,6 @@ pub fn navigation_allowed(url: &Url, gateway: Option<&GatewayOrigin>) -> bool {
     }
     let path = url.path();
     path == "/ui" || path.starts_with("/ui/")
-}
-
-/// Return an http(s) URL that should be opened in the system browser.
-pub fn external_browser_url(url: &Url) -> Option<String> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    let host = url.host_str()?.to_ascii_lowercase();
-    if matches!(host.as_str(), "ipc.localhost" | "tauri.localhost" | "asset.localhost") {
-        return None;
-    }
-    Some(url.as_str().to_string())
 }
 
 pub fn launcher_url() -> Url {
@@ -874,7 +872,10 @@ mod tests {
                 .join("data")
         );
         let explicit_tilde = env_map(&[("FP_HOME", r"~\data"), ("USERPROFILE", r"C:\Users\me")]);
-        assert_eq!(home_from(&explicit_tilde, true), PathBuf::from(r"C:\Users\me").join("data"));
+        assert_eq!(
+            home_from(&explicit_tilde, true),
+            PathBuf::from(r"C:\Users\me").join("data")
+        );
     }
 
     #[test]
@@ -960,20 +961,24 @@ mod tests {
             first_link_like_below_boundary_with(&data, &boundary, &|path| path == link.as_path()),
             Some(link)
         );
-        assert!(first_link_like_below_boundary_with(&data, &boundary, &|path| {
-            path == boundary.as_path()
-        })
-        .is_none());
+        assert!(
+            first_link_like_below_boundary_with(&data, &boundary, &|path| {
+                path == boundary.as_path()
+            })
+            .is_none()
+        );
         assert_eq!(
             first_link_like_below_boundary_with(&data, &data, &|path| path == data_abs.as_path()),
             Some(data_abs.clone())
         );
         let outside = boundary.parent().unwrap().join("elsewhere").join("data");
         let outside_parent = outside.parent().unwrap();
-        assert!(first_link_like_below_boundary_with(&outside, &boundary, &|path| {
-            path == outside_parent
-        })
-        .is_none());
+        assert!(
+            first_link_like_below_boundary_with(&outside, &boundary, &|path| {
+                path == outside_parent
+            })
+            .is_none()
+        );
         let outside_abs = lexical_absolute(&outside).unwrap();
         assert_eq!(
             first_link_like_below_boundary_with(&outside, &boundary, &|path| {
@@ -1202,9 +1207,13 @@ mod tests {
         let script = dir.join("restrict-acl.ps1");
         fs::write(&script, "Start-Sleep -Seconds 60\n").unwrap();
         let started = std::time::Instant::now();
-        let error =
-            prepare_windows_data_dir_bounded(&home, Some(&script), Some(&boundary), Duration::from_secs(2))
-                .expect_err("hanging ACL helper must time out");
+        let error = prepare_windows_data_dir_bounded(
+            &home,
+            Some(&script),
+            Some(&boundary),
+            Duration::from_secs(2),
+        )
+        .expect_err("hanging ACL helper must time out");
         assert_eq!(error.code(), "acl_script_timeout");
         assert_eq!(error.message(), "the ACL helper script timed out");
         assert!(
@@ -1341,15 +1350,25 @@ mod tests {
         let ui_root = Url::parse("http://127.0.0.1:8080/ui").unwrap();
 
         if cfg!(windows) {
-            assert!(navigation_allowed(&local_windows, None));
-            assert!(!navigation_allowed(&local_posix, None));
+            assert!(navigation_allowed(&local_windows, None, false));
+            assert!(!navigation_allowed(&local_posix, None, false));
         } else {
-            assert!(navigation_allowed(&local_posix, None));
-            assert!(!navigation_allowed(&local_windows, None));
+            assert!(navigation_allowed(&local_posix, None, false));
+            assert!(!navigation_allowed(&local_windows, None, false));
         }
-        assert!(navigation_allowed(&ui, Some(&gateway)));
-        assert!(navigation_allowed(&ui_root, Some(&gateway)));
-        assert!(!navigation_allowed(&ui, None));
+        assert!(navigation_allowed(&ui, Some(&gateway), true));
+        assert!(navigation_allowed(&ui_root, Some(&gateway), true));
+        assert!(!navigation_allowed(&ui, None, true));
+        assert!(!navigation_allowed(&ui, Some(&gateway), false));
+        assert!(!navigation_allowed(&local_posix, Some(&gateway), true));
+        assert!(!navigation_allowed(&local_windows, Some(&gateway), true));
+        for raw in [
+            "tauri://localhost:9000/index.html",
+            "http://tauri.localhost:9000/index.html",
+            "http://user@tauri.localhost/index.html",
+        ] {
+            assert!(!navigation_allowed(&Url::parse(raw).unwrap(), None, false));
+        }
         for raw in [
             "http://127.0.0.1:8080/v1/models",
             "http://127.0.0.1:8080/health",
@@ -1361,30 +1380,10 @@ mod tests {
             "file:///etc/passwd",
         ] {
             let url = Url::parse(raw).unwrap();
-            assert!(!navigation_allowed(&url, Some(&gateway)), "must deny {raw}");
-        }
-    }
-
-    #[test]
-    fn external_browser_links_are_http_only_and_skip_internal_hosts() {
-        for raw in [
-            "https://example.com/docs",
-            "http://example.com/",
-            "http://127.0.0.1:9000/v1/models",
-        ] {
-            let url = Url::parse(raw).unwrap();
-            assert_eq!(external_browser_url(&url).as_deref(), Some(raw));
-        }
-        for raw in [
-            "http://ipc.localhost/ipc",
-            "http://tauri.localhost/index.html",
-            "file:///tmp/x",
-            "tauri://localhost/index.html",
-            "about:blank",
-            "javascript:alert(1)",
-        ] {
-            let url = Url::parse(raw).unwrap();
-            assert_eq!(external_browser_url(&url), None, "must not open {raw}");
+            assert!(
+                !navigation_allowed(&url, Some(&gateway), true),
+                "must deny {raw}"
+            );
         }
     }
 

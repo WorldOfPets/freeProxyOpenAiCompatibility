@@ -3008,4 +3008,10 @@ function renderStep5(token) {
 
 /* ---------- Boot ---------- */
 
-runStartup();
+// A confirmed native stop returns to a trusted, explicitly stopped screen.
+// Opening this screen must not automatically resume login or the wizard.
+if (window.location.hash === "#gateway-stopped") {
+  renderStoppedScreen({ up: false });
+} else {
+  runStartup();
+}

@@ -672,30 +672,35 @@ def _install_error(exc: opencode_install.OpenCodeInstallError) -> ContractError:
     return ContractError(exc.code, exc.message, hint=exc.hint)
 
 
-def _opencode_status_data(root: Path, warnings: list[str]) -> dict[str, Any]:
+def _opencode_status_data(
+    root: Path, warnings: list[str], *, no_probe: bool = False, native_path: bool = False
+) -> dict[str, Any]:
     resolution = opencode.resolve_binary()
     if resolution.warning:
         warnings.append(resolution.warning)
     binary = resolution.path
     version: str | None = None
-    if binary is not None:
+    if binary is not None and not no_probe:
         version, version_warning = _probe_opencode_version(binary)
         if version_warning is not None:
             warnings.append(version_warning)
-    return opencode.status_snapshot(
-        root,
-        binary=binary,
-        version=version,
-        source=resolution.source,
-    )
+    data = opencode.status_snapshot(root, binary=binary, version=version, source=resolution.source)
+    if native_path:
+        data["binary_path"] = ExecutablePath(str(Path(binary).resolve())) if binary else None
+    return data
 
 
 def opencode_status_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
-    del args
+    no_probe = bool(getattr(args, "no_probe", False))
+    native_path = bool(getattr(args, "native_path", False))
+    if native_path and not no_probe:
+        raise ContractError(
+            "usage_error", "--native-path requires --no-probe", exit_code=EXIT_USAGE
+        )
     warnings: list[str] = []
     root = paths.working_dir().resolve()
     with capture_streams() as (_out, err):
-        data = _opencode_status_data(root, warnings)
+        data = _opencode_status_data(root, warnings, no_probe=no_probe, native_path=native_path)
     secrets = secret_values()
     safe_warnings = [redact_message(item, secrets, limit=1000) for item in warnings]
     safe_warnings.extend(captured_warnings(err, secrets=secrets))
@@ -744,7 +749,7 @@ def opencode_set_path_command(args: argparse.Namespace) -> tuple[dict[str, Any],
 
 
 def opencode_clear_path_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
-    del args
+    no_probe = bool(getattr(args, "no_probe", False))
     try:
         desktop.update_settings({"opencode_path": None})
     except desktop.SettingsError as exc:
@@ -752,7 +757,7 @@ def opencode_clear_path_command(args: argparse.Namespace) -> tuple[dict[str, Any
     warnings: list[str] = []
     root = paths.working_dir().resolve()
     with capture_streams() as (_out, err):
-        data = _opencode_status_data(root, warnings)
+        data = _opencode_status_data(root, warnings, no_probe=no_probe)
     secrets = secret_values()
     safe_warnings = [redact_message(item, secrets, limit=1000) for item in warnings]
     safe_warnings.extend(captured_warnings(err, secrets=secrets))

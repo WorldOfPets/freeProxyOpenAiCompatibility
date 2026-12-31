@@ -54,7 +54,11 @@ export function initDesktopProviders() {
     let pillState = "warn";
     let pillLabel = "Ожидание";
     let statusText = "Ждём, пока вы войдёте…";
-    if (state.status === "checking") {
+    if (state.status === "cancelled") {
+      pillState = "idle";
+      pillLabel = "Отменено";
+      statusText = "Вход отменён. Нажмите «Открыть браузер ещё раз», когда будете готовы.";
+    } else if (state.status === "checking") {
       pillState = "checking";
       pillLabel = "Проверка…";
       statusText = "Проверяем вход…";
@@ -352,7 +356,10 @@ export function initDesktopProviders() {
     } catch (error) {
       state.busy = false;
       const failure = asDesktopError(error);
-      if (failure.code === "backend_unavailable") {
+      if (failure.code === "user_cancelled") {
+        state.status = "cancelled";
+        state.startedAt = 0;
+      } else if (failure.code === "backend_unavailable") {
         state.status = "offline";
       } else if (failure.code === "backend_timeout") {
         state.status = "timeout";

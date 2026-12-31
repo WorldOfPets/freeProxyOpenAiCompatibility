@@ -287,7 +287,9 @@ export function initDesktopOpencode() {
         renderAll();
       } catch (error) {
         const failure = asDesktopError(error);
-        if (failure.code === "opencode_invalid_binary") {
+        if (failure.code === "user_cancelled") {
+          setManualStatus("Действие отменено.");
+        } else if (failure.code === "opencode_invalid_binary") {
           showManualError("Этот файл не запускается. Выберите исполняемый файл OpenCode.");
         } else if (failure.code === "backend_unavailable") {
           showManualError("Нет связи с приложением. Перезапустите окно.");
@@ -351,7 +353,9 @@ export function initDesktopOpencode() {
         await refreshStatus({ silent: true, skipResume: true });
       } catch (error) {
         const failure = asDesktopError(error);
-        if (failure.code === "backend_unavailable") {
+        if (failure.code === "user_cancelled") {
+          setManualStatus("Действие отменено.");
+        } else if (failure.code === "backend_unavailable") {
           showManualError("Нет связи с приложением. Перезапустите окно.");
         } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
           showManualError(DESKTOP_ERROR_COPY[failure.code]);
@@ -1086,8 +1090,8 @@ export function initDesktopOpencode() {
       config: current.config || { path: "opencode.jsonc", exists: false },
       plugin: current.plugin || { path: ".opencode/plugins/freeproxy-sticky/index.ts", exists: false },
     };
+    view.statusMessage = "OpenCode установлен. Нажмите «Настроить».";
     renderAll();
-    await configure(false);
   };
 
   const startInstallPolling = (resumed = false) => {
@@ -1160,7 +1164,17 @@ export function initDesktopOpencode() {
     } catch (error) {
       const failure = asDesktopError(error);
       view.downloading = false;
-      if (failure.code === "download_busy") {
+      if (failure.code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+      } else if (failure.code === "opencode_release_changed") {
+        view.release = null;
+        view.installError = {
+          heading: "Релиз OpenCode изменился",
+          text: "Обновите сведения о релизе и подтвердите новую загрузку.",
+          retryLabel: "Обновить сведения",
+          refreshRelease: true,
+        };
+      } else if (failure.code === "download_busy") {
         view.installError = {
           heading: COPY.downloadFailedHeading,
           text: "Другая загрузка уже идёт. Дождитесь её окончания и повторите.",
@@ -1201,7 +1215,10 @@ export function initDesktopOpencode() {
       await call("download_cancel");
     } catch (error) {
       const failure = asDesktopError(error);
-      if (failure.code === "backend_unavailable") {
+      if (failure.code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+        renderStatusContent();
+      } else if (failure.code === "backend_unavailable") {
         view.statusMessage = "Нет связи с приложением. Перезапустите окно.";
         renderStatusContent();
       } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
@@ -1233,6 +1250,11 @@ export function initDesktopOpencode() {
     } catch (error) {
       const failure = asDesktopError(error);
       view.configuring = false;
+      if (failure.code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+        renderAll();
+        return;
+      }
       view.installJustFinished = false;
       view.configureError =
         failure.code === "backend_timeout" || failure.code === "init_failed"
@@ -1291,6 +1313,11 @@ export function initDesktopOpencode() {
     } catch (error) {
       view.actionBusy = null;
       const failure = asDesktopError(error);
+      if (failure.code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+        renderAll();
+        return;
+      }
       if (failure.code === "backend_timeout" || failure.code === "init_failed") {
         view.fallbackCommand = "";
         view.launchFailed = false;
@@ -1323,7 +1350,7 @@ export function initDesktopOpencode() {
       renderAll();
     }
     try {
-      const status = await call("opencode_status");
+      const status = await call("opencode_status", options.probe ? { probe: true } : undefined);
       view.status = status && typeof status === "object" ? status : {};
       view.loading = false;
       view.loadError = false;
@@ -1368,6 +1395,11 @@ export function initDesktopOpencode() {
       }
     } catch (error) {
       view.loading = false;
+      if (asDesktopError(error).code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+        renderAll();
+        return;
+      }
       view.loadError = true;
       structureBuilt = false;
       renderAll();
@@ -1378,7 +1410,8 @@ export function initDesktopOpencode() {
     if (button) {
       setBusy(button, true);
     }
-    await refreshStatus();
+    // Only the explicit check button can request a native version probe.
+    await refreshStatus({ probe: Boolean(view.status && view.status.found) });
     if (button && button.isConnected) {
       setBusy(button, false);
     }

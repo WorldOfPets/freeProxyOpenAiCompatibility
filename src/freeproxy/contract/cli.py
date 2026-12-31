@@ -206,7 +206,9 @@ def build_parser(json_help: bool = False) -> argparse.ArgumentParser:
     opencode_sub = opencode_parser.add_subparsers(
         dest="opencode_command", required=True, parser_class=parser_class
     )
-    opencode_sub.add_parser("status", help="show OpenCode config/plugin status")
+    opencode_status = opencode_sub.add_parser("status", help="show OpenCode config/plugin status")
+    opencode_status.add_argument("--no-probe", action="store_true", help="do not execute OpenCode")
+    opencode_status.add_argument("--native-path", action="store_true", help=argparse.SUPPRESS)
     opencode_sub.add_parser("release-info", help="show latest OpenCode release metadata")
     opencode_install_parser = opencode_sub.add_parser(
         "install", help="download and verify a managed OpenCode binary"
@@ -218,7 +220,10 @@ def build_parser(json_help: bool = False) -> argparse.ArgumentParser:
     opencode_install_parser.add_argument("--expected-size", type=int)
     opencode_set_path = opencode_sub.add_parser("set-path", help="use a manual OpenCode binary")
     opencode_set_path.add_argument("path", metavar="PATH")
-    opencode_sub.add_parser("clear-path", help="clear the manual OpenCode binary path")
+    opencode_clear_path = opencode_sub.add_parser(
+        "clear-path", help="clear the manual OpenCode binary path"
+    )
+    opencode_clear_path.add_argument("--no-probe", action="store_true", help=argparse.SUPPRESS)
     opencode_configure = opencode_sub.add_parser(
         "configure", help="write opencode.jsonc and the sticky-chat plugin"
     )

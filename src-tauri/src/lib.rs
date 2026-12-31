@@ -1,4 +1,4 @@
-﻿mod command_names;
+mod command_names;
 mod commands;
 mod ctl;
 mod envelope;
@@ -44,6 +44,12 @@ impl WindowState {
         self.next_id += 1;
         format!("main-{id}")
     }
+
+    pub(crate) fn next_remote_label(&mut self) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("remote-ui-{id}")
+    }
 }
 
 pub struct AppState {
@@ -53,6 +59,8 @@ pub struct AppState {
     runtime: Mutex<Option<RuntimeInfo>>,
     lifecycle_busy: Arc<AtomicBool>,
     preparing: AtomicBool,
+    remote_action_busy: Arc<AtomicBool>,
+    opencode_version: Mutex<Option<(String, serde_json::Value)>>,
     pub(crate) init_lock: Mutex<()>,
     gateway_origin: Mutex<Option<platform::GatewayOrigin>>,
     home_guard: Mutex<Option<platform::AppHomeGuard>>,
@@ -70,7 +78,9 @@ impl Drop for LifecycleGuard {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl AppState {
@@ -82,6 +92,8 @@ impl AppState {
             runtime: Mutex::new(None),
             lifecycle_busy: Arc::new(AtomicBool::new(false)),
             preparing: AtomicBool::new(false),
+            remote_action_busy: Arc::new(AtomicBool::new(false)),
+            opencode_version: Mutex::new(None),
             init_lock: Mutex::new(()),
             gateway_origin: Mutex::new(None),
             home_guard: Mutex::new(None),
@@ -150,6 +162,46 @@ impl AppState {
             .map(|_| LifecycleGuard {
                 flag: self.lifecycle_busy.clone(),
             })
+    }
+
+    pub fn acquire_remote_action(&self) -> Option<LifecycleGuard> {
+        self.remote_action_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| LifecycleGuard {
+                flag: self.remote_action_busy.clone(),
+            })
+    }
+
+    // Only the native, user-approved version probe or path selection writes this cache.
+    pub fn remember_opencode_version(
+        &self,
+        binary_path: Option<String>,
+        value: &serde_json::Value,
+    ) {
+        let data = value.get("data");
+        let entry = data.and_then(|data| {
+            let binary = binary_path?;
+            let version = data.get("version")?;
+            version.as_str()?;
+            Some((binary, version.clone()))
+        });
+        *lock(&self.opencode_version) = entry;
+    }
+
+    pub fn apply_cached_opencode_version(
+        &self,
+        binary_path: Option<String>,
+        value: &mut serde_json::Value,
+    ) {
+        let cached = lock(&self.opencode_version);
+        if let Some((binary, version)) = cached.as_ref() {
+            if let Some(data) = value.get_mut("data") {
+                if binary_path.as_deref() == Some(binary.as_str()) {
+                    data["version"] = version.clone();
+                }
+            }
+        }
     }
 
     pub fn gateway_origin(&self) -> Option<platform::GatewayOrigin> {
@@ -261,8 +313,7 @@ pub(crate) fn build_window(
     visible: bool,
 ) -> tauri::Result<WebviewWindow> {
     let state_for_nav = state.clone();
-    let app_for_nav = app.clone();
-    let app_for_new_window = app.clone();
+    let remote = matches!(&url, WebviewUrl::External(_));
     WebviewWindowBuilder::new(app, label, url)
         .title("FreeProxyAPI")
         .inner_size(1180.0, 780.0)
@@ -275,28 +326,12 @@ pub(crate) fn build_window(
             }
         })
         .on_navigation(move |url| {
-            if platform::navigation_allowed(url, state_for_nav.gateway_origin().as_ref()) {
-                return true;
-            }
-            if let Some(external) = platform::external_browser_url(url) {
-                let handle = app_for_nav.clone();
-                tauri::async_runtime::spawn(async move {
-                    use tauri_plugin_opener::OpenerExt;
-                    let _ = handle.opener().open_url(external, None::<&str>);
-                });
-            }
-            false
+            // HTTP and bundled pages are never allowed to reuse each other's window role.
+            platform::navigation_allowed(url, state_for_nav.gateway_origin().as_ref(), remote)
         })
-        .on_new_window(move |url, _features| {
-            if let Some(external) = platform::external_browser_url(&url) {
-                let handle = app_for_new_window.clone();
-                tauri::async_runtime::spawn(async move {
-                    use tauri_plugin_opener::OpenerExt;
-                    let _ = handle.opener().open_url(external, None::<&str>);
-                });
-            }
-            NewWindowResponse::Deny
-        })
+        // A remote document must not be able to launch the system browser merely
+        // by navigating or opening a popup. Login uses the explicit auth command.
+        .on_new_window(|_url, _features| NewWindowResponse::Deny)
         .build()
 }
 
@@ -416,7 +451,10 @@ pub fn run() {
         })
         .setup(|app| {
             let app_home = platform::current_app_home();
-            let runtime_zip = app.path().resolve("runtime.zip", BaseDirectory::Resource).ok();
+            let runtime_zip = app
+                .path()
+                .resolve("runtime.zip", BaseDirectory::Resource)
+                .ok();
             let state = AppState::new(app_home, runtime_zip);
             #[cfg(windows)]
             {
@@ -503,6 +541,9 @@ pub fn run() {
             commands::app_info,
             commands::open_ui,
             commands::show_launcher,
+            commands::remote_gateway_status,
+            commands::remote_opencode_status,
+            commands::request_desktop_action,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the FreeProxyAPI desktop application")
@@ -666,6 +707,7 @@ mod tests {
         );
         assert_eq!(flow.kind, WindowKind::Launcher);
         assert_eq!(flow.next_label(), "main-1");
-        assert_eq!(flow.next_label(), "main-2");
+        assert_eq!(flow.next_remote_label(), "remote-ui-2");
+        assert_eq!(flow.next_label(), "main-3");
     }
 }

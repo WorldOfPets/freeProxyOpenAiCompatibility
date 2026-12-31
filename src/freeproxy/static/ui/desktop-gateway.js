@@ -2,7 +2,6 @@ import {
   isDesktopRuntime,
   call,
   asDesktopError,
-  fireAndForget,
   DESKTOP_ERROR_COPY,
 } from "./desktop-ipc.js";
 import { updateGateway } from "./state.js";
@@ -337,6 +336,11 @@ export function initDesktopGateway() {
 
   const mapActionError = async (kind, error) => {
     const code = error.code;
+    if (code === "user_cancelled") {
+      await refreshStatus({ force: true });
+      showTransient("Действие отменено.");
+      return;
+    }
     if (code === "gateway_missing") {
       setPhase("missing", DETAILS.missing);
       render();
@@ -430,7 +434,6 @@ export function initDesktopGateway() {
         if (data && data.stopped === false) {
           showTransient(DETAILS.already_stopped);
         }
-        fireAndForget("show_launcher");
         return;
       }
       setPhase("running", DETAILS.running);

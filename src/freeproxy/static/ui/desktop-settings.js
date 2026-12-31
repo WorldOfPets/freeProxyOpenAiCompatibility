@@ -634,7 +634,9 @@ export function initDesktopSettings() {
     } catch (error) {
       const failure = asDesktopError(error);
       browserState.downloading = false;
-      if (failure.code === "download_busy") {
+      if (failure.code === "user_cancelled") {
+        browserState.message = "Действие отменено.";
+      } else if (failure.code === "download_busy") {
         browserState.error = {
           heading: "Не удалось скачать Chromium",
           text: "Другая загрузка уже идёт. Дождитесь её окончания и повторите.",
@@ -665,7 +667,9 @@ export function initDesktopSettings() {
     try {
       await call("download_cancel");
     } catch (error) {
-      browserState.message = "Не удалось отменить загрузку. Попробуйте ещё раз.";
+      browserState.message = asDesktopError(error).code === "user_cancelled"
+        ? "Действие отменено."
+        : "Не удалось отменить загрузку. Попробуйте ещё раз.";
       renderBrowserPanel();
     } finally {
       browserState.cancelBusy = false;
@@ -769,6 +773,11 @@ export function initDesktopSettings() {
     } catch (error) {
       const failure = asDesktopError(error);
       browserState.depsInstalling = false;
+      if (failure.code === "user_cancelled") {
+        browserState.message = "Действие отменено.";
+        renderBrowserPanel();
+        return;
+      }
       browserState.error = {
         heading: "Не удалось установить библиотеки",
         text:
@@ -793,6 +802,11 @@ export function initDesktopSettings() {
     } catch (error) {
       const failure = asDesktopError(error);
       browserState.depsCancelBusy = false;
+      if (failure.code === "user_cancelled") {
+        browserState.message = "Действие отменено.";
+        renderBrowserPanel();
+        return;
+      }
       browserState.error = {
         heading: "Не удалось установить библиотеки",
         text:
