@@ -1637,3 +1637,72 @@ def test_probe_opencode_version_output_is_capped(
     assert payload["data"]["version"] is None
     assert payload["warnings"] == ["opencode --version output exceeded limit"]
     assert created and created[0].killed >= 1
+
+
+def _confirmed_install_args(metadata: dict[str, Any], asset: str) -> list[str]:
+    entry = metadata["assets"][asset]
+    return [
+        "opencode",
+        "install",
+        "--expected-version",
+        str(metadata["version"]),
+        "--expected-asset",
+        asset,
+        "--expected-url",
+        str(entry["url"]),
+        "--expected-sha256",
+        str(entry["sha256"]),
+        "--expected-size",
+        str(entry["size"]),
+    ]
+
+
+@pytest.mark.parametrize("changed", ["version", "asset", "url", "sha256", "size"])
+def test_install_refuses_changed_preview_before_asset_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    changed: str,
+) -> None:
+    asset = opencode_install.LINUX_X64_ASSET
+    payload = _tar_bytes([("package/bin/opencode", b"fixture", "file")])
+    metadata = _metadata(asset, payload, version="2.3.4")
+    argv = _confirmed_install_args(metadata, asset)
+    index = argv.index(f"--expected-{changed}") + 1
+    argv[index] = "1" if changed == "size" else "different"
+    transport = _install_transport(metadata, payload=payload)
+
+    def metadata_only(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) != metadata["assets"][asset]["url"]
+        return transport(request)
+
+    monkeypatch.setattr(opencode_install, "select_asset_name", lambda: asset)
+    _mock_http(monkeypatch, metadata_only)
+    code, envelope, _out = _run_ctl(capsys, *argv)
+    assert code == 1
+    assert envelope["error"]["code"] == "opencode_release_changed"
+    assert not opencode_install.current_path().exists()
+
+
+def test_install_accepts_unchanged_preview(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asset = opencode_install.LINUX_X64_ASSET
+    payload = _tar_bytes([("package/bin/opencode", b"fixture", "file")])
+    metadata = _metadata(asset, payload, version="2.3.4")
+    monkeypatch.setattr(opencode_install, "select_asset_name", lambda: asset)
+    _mock_http(monkeypatch, _install_transport(metadata, payload=payload))
+    code, envelope, _out = _run_ctl(capsys, *_confirmed_install_args(metadata, asset))
+    assert code == 0
+    assert envelope["data"]["installed"] is True
+
+
+def test_install_refuses_partial_preview_before_fetch(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        opencode_install, "install_opencode", lambda **_kwargs: pytest.fail("unexpected fetch")
+    )
+    code, envelope, _out = _run_ctl(capsys, "opencode", "install", "--expected-version", "1.2.3")
+    assert code == 2
+    assert envelope["error"]["code"] == "usage_error"

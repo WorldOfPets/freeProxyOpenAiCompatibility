@@ -1421,7 +1421,11 @@ def _remove_download_file(path: Path | None) -> Path | None:
     return path
 
 
-def install_opencode(transport: httpx.BaseTransport | None = None) -> dict[str, Any]:
+def install_opencode(
+    transport: httpx.BaseTransport | None = None,
+    *,
+    expected: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     state_dir = paths.state_dir()
     lock = _acquire_download_lock(state_dir)
     download_path: Path | None = None
@@ -1448,6 +1452,20 @@ def install_opencode(transport: httpx.BaseTransport | None = None) -> dict[str, 
             _write_progress_quiet(state_dir, "failed", 0, 0)
             raise
         total = int(entry["size"])
+        if expected is not None and dict(expected) != {
+            "version": version,
+            "asset": asset_name,
+            "url": str(entry["url"]),
+            "sha256": str(entry["sha256"]),
+            "size": total,
+        }:
+            # Refetched metadata must match what the user confirmed, before
+            # any binary bytes are requested. Never silently update a preview.
+            raise OpenCodeInstallError(
+                "opencode_release_changed",
+                "OpenCode release metadata differs from the confirmed preview.",
+                "Refresh release info and confirm the new preview.",
+            )
         if total > MAX_OPENCODE_ASSET_BYTES:
             _write_progress_quiet(state_dir, "failed", 0, total)
             raise OpenCodeInstallError(

@@ -4,6 +4,7 @@ import {
   call,
   asDesktopError,
   formatVersion,
+  formatBytes,
   DESKTOP_ERROR_COPY,
 } from "./desktop-ipc.js";
 import { createProgressSlot } from "./desktop-progress.js";
@@ -48,7 +49,10 @@ function hasDownloadSource(info) {
     return false;
   }
   return Boolean(
-    typeof info.url === "string" &&
+    typeof info.version === "string" &&
+      info.version.trim() &&
+      Number.isSafeInteger(info.size) && info.size > 0 &&
+      typeof info.url === "string" &&
       info.url.trim() &&
       typeof info.sha256 === "string" &&
       info.sha256.trim() &&
@@ -586,7 +590,13 @@ export function initDesktopOpencode() {
         className: "button button--secondary button--sm",
         spinner: true,
       });
-      retry.addEventListener("click", () => openConfirmDialog());
+      retry.addEventListener("click", () => {
+        if (installError.refreshRelease) {
+          refreshStatus();
+        } else {
+          openConfirmDialog();
+        }
+      });
       const manual = makeButton({
         label: "Указать путь вручную",
         className: "button button--secondary button--sm",
@@ -940,6 +950,8 @@ export function initDesktopOpencode() {
         text: `OpenCode будет скачан с ${String(info.url)} и установлен в папку пользователя.`,
       }),
       el("dl", { className: "facts desktop-dialog-facts" }, [
+        factRow("Версия", el("code", { text: String(info.version) })),
+        factRow("Размер", el("code", { text: formatBytes(info.size) })),
         factRow("Источник", el("code", { text: String(info.url) })),
         factRow("Файл", el("code", { text: String(info.asset) })),
         factRow("Контрольная сумма SHA-256", el("code", { text: String(info.sha256) })),
@@ -977,7 +989,13 @@ export function initDesktopOpencode() {
     confirmButton.addEventListener("click", () => {
       closeDialog(dialog);
       cleanup();
-      startInstall();
+      startInstall({
+        version: String(info.version),
+        sha256: String(info.sha256),
+        url: String(info.url),
+        asset: String(info.asset),
+        size: info.size,
+      });
     });
     dialog.addEventListener("cancel", (event) => {
       event.preventDefault();
@@ -1016,6 +1034,14 @@ export function initDesktopOpencode() {
       if (code === "download_cancelled") {
         view.installError = null;
         view.statusMessage = "Загрузка отменена. Ничего не установлено.";
+      } else if (code === "opencode_release_changed") {
+        view.release = null;
+        view.installError = {
+          heading: "Релиз OpenCode изменился",
+          text: "Обновите сведения о релизе и подтвердите новую загрузку.",
+          retryLabel: "Обновить сведения",
+          refreshRelease: true,
+        };
       } else if (code === "opencode_checksum_failed") {
         view.installError = {
           heading: COPY.checksumHeading,
@@ -1115,7 +1141,7 @@ export function initDesktopOpencode() {
     installTimer = window.setTimeout(tick, 0);
   };
 
-  async function startInstall() {
+  async function startInstall(confirmation) {
     if (view.downloading || view.configuring) {
       return;
     }
@@ -1130,7 +1156,7 @@ export function initDesktopOpencode() {
     view.launchNote = "";
     renderAll();
     try {
-      await call("opencode_install_start");
+      await call("opencode_install_start", { confirmation });
     } catch (error) {
       const failure = asDesktopError(error);
       view.downloading = false;

@@ -74,6 +74,11 @@ function readStoredHistory() {
   }
 }
 
+export function resolveChatModel(ids, saved, preferred, defaultAlias, firstAlias) {
+  return [saved, preferred, "deepseek/deepseek-chat", defaultAlias, firstAlias]
+    .find((candidate) => ids.has(candidate)) || ids.values().next().value || "";
+}
+
 export function initChat() {
   const screen = qs("[data-chat-screen]");
   if (!screen) {
@@ -118,6 +123,7 @@ export function initChat() {
   const endpoint = screen.dataset.endpoint || "/ui/api/test-chat";
   const defaultMaxTokens = Number(screen.dataset.defaultMaxTokens || 0);
   const maxTokensCap = Number(screen.dataset.maxTokens || 0);
+  let preferredModel = "";
   let defaultAlias = screen.dataset.defaultAlias || "";
 
   let models = [];
@@ -520,20 +526,11 @@ export function initChat() {
       }
     }
     const ids = new Set(models.map((model) => model.id));
-    let initial = sessionGet(KEYS.model) || "";
-    if (!ids.has(initial)) {
-      if (ids.has("deepseek/deepseek-chat")) {
-        initial = "deepseek/deepseek-chat";
-      } else if (defaultAlias && ids.has(defaultAlias)) {
-        initial = defaultAlias;
-      } else if (aliases.length && ids.has(aliases[0].name)) {
-        initial = aliases[0].name;
-      } else {
-        initial = models[0].id;
-      }
-      sessionSet(KEYS.model, initial);
+    const saved = sessionGet(KEYS.model) || "";
+    selectedModel = resolveChatModel(ids, saved, preferredModel, defaultAlias, aliases[0]?.name);
+    if (saved && !ids.has(saved)) {
+      sessionRemove(KEYS.model);
     }
-    selectedModel = initial;
     select.value = selectedModel;
     updateStickyHint();
   };
@@ -557,6 +554,7 @@ export function initChat() {
     updateComposerState();
     try {
       const data = await apiGet("/ui/api/models");
+      preferredModel = typeof data?.preferred_model === "string" ? data.preferred_model : "";
       if (data && data.default_alias) {
         defaultAlias = String(data.default_alias);
       }
@@ -654,6 +652,7 @@ export function initChat() {
         return;
       }
       hideError();
+      sessionSet(KEYS.model, selectedModel);
       history.push({ role: "user", content: text });
       saveHistory();
       input.value = "";

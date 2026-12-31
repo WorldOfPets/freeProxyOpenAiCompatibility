@@ -58,6 +58,8 @@ export function initDesktopProviders() {
       pillState = "checking";
       pillLabel = "Проверка…";
       statusText = "Проверяем вход…";
+    } else if (state.status === "confirm") {
+      statusText = "Подтвердите, что вы вошли в нужный аккаунт в браузере.";
     } else if (state.status === "success") {
       pillState = "ok";
       pillLabel = "Готово";
@@ -83,6 +85,10 @@ export function initDesktopProviders() {
     }
     if (view.statusText.textContent !== statusText) {
       view.statusText.textContent = statusText;
+    }
+    const checkLabel = state.status === "confirm" ? "Я вошёл" : "Проверить снова";
+    if (view.checkButton.textContent !== checkLabel) {
+      view.checkButton.textContent = checkLabel;
     }
     const busy = Boolean(state.busy || state.pollBusy);
     if (busy) {
@@ -167,9 +173,14 @@ export function initDesktopProviders() {
       startAuth(state, true);
     });
     checkButton.addEventListener("click", () => {
+      if (state.busy || state.pollBusy) {
+        return;
+      }
       const explicit = async () => {
-        await checkAuthOnce(state, { explicit: true, checking: true });
-        if (state.status !== "success") {
+        await checkAuthOnce(state, {
+          explicit: true, checking: true, confirmed: state.status === "confirm",
+        });
+        if (state.status !== "success" && state.status !== "confirm") {
           startPolling(state);
         }
       };
@@ -199,7 +210,7 @@ export function initDesktopProviders() {
   };
 
   const checkAuthOnce = async (state, options = {}) => {
-    if (state.pollBusy) {
+    if (state.busy || state.pollBusy) {
       return;
     }
     state.pollBusy = true;
@@ -212,11 +223,29 @@ export function initDesktopProviders() {
       try {
         job = await call("job_state", { job: "auth" });
       } catch (error) {
-        job = null;
+        if (state.startedAt) {
+          throw error;
+        }
       }
       const running = Boolean(job && job.running);
       if (running) {
         state.sawRunning = true;
+      }
+      // A readiness check may use a saved session. A new login must also
+      // complete for this provider before an existing session counts.
+      if (state.startedAt) {
+        if (state.accepted && running) {
+          state.status = "waiting";
+          return;
+        }
+        const result = job?.result;
+        if (!state.accepted || job?.running !== false || result?.ok !== true ||
+            !Array.isArray(result.data?.providers) ||
+            !result.data.providers.some((entry) => entry?.provider === state.id)) {
+          state.status = "error";
+          stopPolling(state);
+          return;
+        }
       }
       const wizard = await call("wizard_state");
       const configured =
@@ -224,6 +253,11 @@ export function initDesktopProviders() {
         Array.isArray(wizard.auth_configured) &&
         wizard.auth_configured.map((item) => String(item)).includes(state.id);
       if (configured) {
+        if (state.requiresConfirmation && !options.confirmed) {
+          state.status = "confirm";
+          stopPolling(state);
+          return;
+        }
         state.status = "success";
         state.busy = false;
         state.pollBusy = false;
@@ -290,9 +324,12 @@ export function initDesktopProviders() {
   };
 
   const startAuth = async (state, restart) => {
-    if (state.busy) {
+    if (state.busy || state.pollBusy) {
       return;
     }
+    stopPolling(state);
+    state.accepted = false;
+    state.requiresConfirmation = Boolean(restart);
     state.busy = true;
     state.sawRunning = false;
     state.startedAt = Date.now();
@@ -300,10 +337,16 @@ export function initDesktopProviders() {
     state.status = "waiting";
     renderPanelFor(state);
     try {
-      await call("auth_login_start", {
+      const job = await call("auth_login_start", {
         request: { provider: state.id, restart: Boolean(restart) },
       });
       state.busy = false;
+      state.accepted = job?.running === true && job.provider === state.id;
+      if (!state.accepted) {
+        state.status = "error";
+        renderPanelFor(state);
+        return;
+      }
       renderPanelFor(state);
       startPolling(state);
     } catch (error) {
@@ -333,6 +376,8 @@ export function initDesktopProviders() {
         pollGeneration: 0,
         sawRunning: false,
         startedAt: 0,
+        accepted: false,
+        requiresConfirmation: false,
         refreshed: false,
         view: null,
       };

@@ -45,6 +45,15 @@ pub struct AuthLoginRequest {
     pub restart: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct OpencodeInstallConfirmation {
+    pub version: String,
+    pub sha256: String,
+    pub url: String,
+    pub asset: String,
+    pub size: u64,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct OpencodeConfigureOptions {
@@ -167,8 +176,16 @@ pub fn opencode_release_info_args() -> Vec<String> {
     vec!["opencode".to_string(), "release-info".to_string()]
 }
 
-pub fn opencode_install_args() -> Vec<String> {
-    vec!["opencode".to_string(), "install".to_string()]
+pub fn opencode_install_args(confirmation: &OpencodeInstallConfirmation) -> Vec<String> {
+    vec![
+        "opencode".to_string(),
+        "install".to_string(),
+        format!("--expected-version={}", confirmation.version),
+        format!("--expected-sha256={}", confirmation.sha256),
+        format!("--expected-url={}", confirmation.url),
+        format!("--expected-asset={}", confirmation.asset),
+        format!("--expected-size={}", confirmation.size),
+    ]
 }
 
 pub fn opencode_configure_args(options: Option<&OpencodeConfigureOptions>) -> Vec<String> {
@@ -652,14 +669,14 @@ pub async fn browser_download_start(app: AppHandle) -> Value {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn opencode_install_start(app: AppHandle) -> Value {
+pub async fn opencode_install_start(app: AppHandle, confirmation: OpencodeInstallConfirmation) -> Value {
     let state = state_from_app(&app);
     run_blocking("opencode_install_start", move || {
         let runtime = match state.runtime() {
             Ok(runtime) => runtime,
             Err(message) => return gateway_missing("opencode_install_start", &message),
         };
-        let args = opencode_install_args();
+        let args = opencode_install_args(&confirmation);
         match state.jobs.start(
             JobKind::OpencodeInstall,
             &runtime.entrypoint,
@@ -1106,7 +1123,19 @@ mod tests {
             opencode_release_info_args(),
             vec!["opencode", "release-info"]
         );
-        assert_eq!(opencode_install_args(), vec!["opencode", "install"]);
+        let confirmation = OpencodeInstallConfirmation {
+            version: "1.2.3".to_string(),
+            sha256: "abc".to_string(),
+            url: "https://example.invalid/archive".to_string(),
+            asset: "archive".to_string(),
+            size: 10,
+        };
+        assert_eq!(
+            opencode_install_args(&confirmation),
+            vec!["opencode", "install", "--expected-version=1.2.3",
+                 "--expected-sha256=abc", "--expected-url=https://example.invalid/archive",
+                 "--expected-asset=archive", "--expected-size=10"]
+        );
         assert_eq!(opencode_configure_args(None), vec!["opencode", "configure"]);
         assert_eq!(
             opencode_configure_args(Some(&OpencodeConfigureOptions { force: true })),
@@ -1504,6 +1533,10 @@ mod tests {
         let no_network_stopped =
             envelope::success("status", json!({"gateway": {"up": null, "pid": null}}));
         let missing_pid = envelope::success("status", json!({"gateway": {"up": false}}));
+        let unverified = envelope::success(
+            "status",
+            json!({"gateway": {"up": null, "pid": null, "status": "unverified"}}),
+        );
 
         assert!(!status_confirms_gateway_down(&live));
         assert!(status_confirms_gateway_down(&stopped));
@@ -1511,6 +1544,7 @@ mod tests {
         assert!(!status_confirms_gateway_down(&no_network_running));
         assert!(!status_confirms_gateway_down(&no_network_stopped));
         assert!(!status_confirms_gateway_down(&missing_pid));
+        assert!(!status_confirms_gateway_down(&unverified));
 
         assert!(stop_confirms_gateway_down(&envelope::success(
             "stop",

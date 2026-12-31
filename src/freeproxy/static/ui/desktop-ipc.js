@@ -13,6 +13,7 @@ export class DesktopError extends Error {
 
 export const DESKTOP_ERROR_COPY = Object.freeze({
   init_failed: "Не удалось подготовить настройки. Проверьте папку данных и повторите.",
+  desktop_loopback_required: "Проверьте .env в папке данных: приложению нужен локальный адрес FP_HOST=127.0.0.1.",
   backend_timeout: "Шлюз не ответил вовремя. Попробуйте ещё раз.",
 });
 

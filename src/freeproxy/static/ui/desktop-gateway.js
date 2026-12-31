@@ -42,6 +42,7 @@ const DETAILS = {
   already_running: "Шлюз уже работает.",
   already_stopped: "Шлюз уже остановлен.",
   init_failed: DESKTOP_ERROR_COPY.init_failed,
+  desktop_loopback_required: DESKTOP_ERROR_COPY.desktop_loopback_required,
   backend_timeout: DESKTOP_ERROR_COPY.backend_timeout,
 };
 
@@ -279,6 +280,8 @@ export function initDesktopGateway() {
     state.paused = data.paused === true;
     if (data.up === true) {
       setPhase("running", DETAILS.running);
+    } else if (data.status === "unverified") {
+      setPhase("port_busy", "Не удалось подтвердить, что запущен шлюз приложения. Освободите порт и повторите.");
     } else if (data.checked === false) {
       setPhase("checking", DETAILS.checking);
     } else {
@@ -293,8 +296,8 @@ export function initDesktopGateway() {
       const port = parsePort(error.details, state.url);
       state.port = port;
       setPhase("port_busy", `Порт ${port} занят. Освободите его и нажмите «Запустить».`);
-    } else if (error.code === "init_failed") {
-      setPhase("error", DETAILS.init_failed);
+    } else if (error.code === "init_failed" || error.code === "desktop_loopback_required") {
+      setPhase("error", DETAILS[error.code]);
     } else if (error.code === "backend_timeout") {
       setPhase("error", DETAILS.backend_timeout);
     } else if (error.code === "state_busy") {
@@ -344,8 +347,8 @@ export function initDesktopGateway() {
       render();
       return;
     }
-    if (code === "init_failed") {
-      setPhase("error", DETAILS.init_failed);
+    if (code === "init_failed" || code === "desktop_loopback_required") {
+      setPhase("error", DETAILS[code]);
       render();
       return;
     }

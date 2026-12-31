@@ -27,11 +27,23 @@ pub fn ctl_argv(args: &[String]) -> Vec<String> {
 
 pub fn ctl_command(entrypoint: &Path, app_home: &Path, args: &[String]) -> Command {
     let mut command = Command::new(entrypoint);
+    // Unix allows differently-cased aliases that pydantic treats as the same
+    // setting. Remove them before pinning the desktop-only values.
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if matches!(upper.as_str(), "FP_HOST" | "FP_TRUST_PROXY_HEADERS" | "FREEPROXY_DESKTOP") {
+            command.env_remove(name);
+        }
+    }
     command
         .args(ctl_argv(args))
         .current_dir(app_home)
         .env("FP_HOME", app_home)
         .env("FP_STATE_DIR", app_home.join("state"))
+        // The desktop UI is local-only; process settings override .env.
+        .env("FP_HOST", "127.0.0.1")
+        .env("FP_TRUST_PROXY_HEADERS", "false")
+        .env("FREEPROXY_DESKTOP", "1")
         .env("PYTHONNOUSERSITE", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::null())
@@ -195,6 +207,15 @@ mod tests {
         let state_dir = home.join("state");
         assert!(envs.iter().any(|(key, value)| {
             *key == "FP_STATE_DIR" && *value == Some(state_dir.as_os_str())
+        }));
+        assert!(envs.iter().any(|(key, value)| {
+            *key == "FP_HOST" && *value == Some(std::ffi::OsStr::new("127.0.0.1"))
+        }));
+        assert!(envs.iter().any(|(key, value)| {
+            *key == "FP_TRUST_PROXY_HEADERS" && *value == Some(std::ffi::OsStr::new("false"))
+        }));
+        assert!(envs.iter().any(|(key, value)| {
+            *key == "FREEPROXY_DESKTOP" && *value == Some(std::ffi::OsStr::new("1"))
         }));
         assert_eq!(command.get_current_dir(), Some(home.as_path()));
         let args: Vec<_> = command.get_args().collect();

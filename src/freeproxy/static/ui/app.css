@@ -377,6 +377,11 @@ time,
   text-decoration: none;
 }
 
+.brand:focus-visible {
+  /* The brand touches the sidebar's clipping edges. Keep its outline inside. */
+  outline-offset: -4px;
+}
+
 .brand__mark {
   display: inline-flex;
   align-items: center;
@@ -2813,15 +2818,13 @@ body[data-page="playground"] .main {
   *,
   *::before,
   *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    animation: none !important;
+    transition: none !important;
     scroll-behavior: auto !important;
   }
 
   .button[data-spin="true"] .button__spinner,
   .icon-button[data-spin="true"] .button__spinner {
-    animation: none;
     border-top-color: currentColor;
   }
 }
@@ -3260,7 +3263,6 @@ html[data-runtime="desktop"] .desktop-auth-actions {
 
 @media (prefers-reduced-motion: reduce) {
   .desktop-progress__spinner {
-    animation: none;
     border-top-color: currentColor;
   }
 }

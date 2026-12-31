@@ -433,7 +433,11 @@ def wizard_state(cwd: Path | None = None) -> dict[str, Any]:
     auth_configured: list[str] = []
     if isinstance(providers, dict):
         for provider_id, info in providers.items():
-            if isinstance(info, dict) and info.get("configured") is True:
+            if (
+                isinstance(info, dict)
+                and info.get("configured") is True
+                and info.get("expired") is not True
+            ):
                 auth_configured.append(str(provider_id))
     auth_configured.sort()
 

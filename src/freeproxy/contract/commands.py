@@ -769,9 +769,23 @@ def opencode_release_info_command(args: argparse.Namespace) -> tuple[dict[str, A
 
 
 def opencode_install_command(args: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
-    del args
+    expected = {
+        key: getattr(args, f"expected_{key}", None)
+        for key in ("version", "sha256", "url", "asset", "size")
+    }
+    supplied = any(value is not None for value in expected.values())
+    if supplied and any(value is None for value in expected.values()):
+        raise ContractError(
+            "usage_error",
+            "install confirmation requires the complete release preview.",
+            exit_code=EXIT_USAGE,
+        )
     try:
-        data = opencode_install.install_opencode()
+        data = (
+            opencode_install.install_opencode(expected=expected)
+            if supplied
+            else opencode_install.install_opencode()
+        )
     except opencode_install.OpenCodeInstallError as exc:
         raise _install_error(exc) from None
     return data, []
@@ -928,7 +942,11 @@ def _opencode_launch_plan_data(
     launcher_args: list[str] = []
     if model_arg:
         launcher_args.extend(["--model", str(model_arg)])
-    if base_url_arg:
+    if os.environ.get("FREEPROXY_DESKTOP") == "1":
+        # The terminal starts a fresh Python process with a filtered environment.
+        # Carry the desktop preflight policy explicitly, never a secret.
+        launcher_args.extend(["--desktop-loopback", "--base-url", plan.base_url])
+    elif base_url_arg:
         launcher_args.extend(["--base-url", str(base_url_arg)])
     if no_standalone:
         launcher_args.append("--no-standalone")

@@ -6,6 +6,7 @@ const PROVIDER_LABELS = { deepseek: "DeepSeek", qwen: "Qwen", glm: "GLM" };
 const WIZARD_PROVIDERS = ["deepseek", "qwen", "glm"];
 const DOWNLOAD_BUSY_TEXT = "Другая загрузка уже идёт. Дождитесь её окончания и повторите.";
 const DEFAULT_PORT = "8080";
+const LOOPBACK_REQUIRED_TEXT = "Проверьте .env в папке данных: приложению нужен локальный адрес FP_HOST=127.0.0.1.";
 const DEPS_MANUAL_STORAGE_KEY = "freeproxy.desktop.browserDepsManual";
 const DEPS_MANUAL_TTL_MS = 10 * 60 * 1000;
 const MAX_DEPS_MANUAL_CHARS = 32768;
@@ -15,6 +16,7 @@ const LOGIN_LINES = {
   checking: "Проверяем вход…",
   waiting: "Ждём, пока вы войдёте…",
   success: "Вход выполнен.",
+  confirm: "Подтвердите, что вы вошли в нужный аккаунт в браузере.",
   error:
     "Вход пока не завершён. Пройдите проверку в браузере и нажмите «Проверить снова». Если окно закрылось, нажмите «Открыть браузер ещё раз».",
   offline: "Нет связи с сервисом. Проверьте интернет и нажмите «Проверить снова».",
@@ -389,6 +391,9 @@ function resolvePort(result, gateway) {
 
 function startupErrorInfo(result, context) {
   const code = errCode(result);
+  if (code === "desktop_loopback_required") {
+    return { pillState: "bad", pillLabel: "Настройки", detail: LOOPBACK_REQUIRED_TEXT };
+  }
   if (code === "gateway_missing") {
     return {
       pillState: "bad",
@@ -429,6 +434,9 @@ function startupErrorInfo(result, context) {
 
 function mapGatewayStartError(result, gateway) {
   const code = errCode(result);
+  if (code === "desktop_loopback_required") {
+    return { pillState: "bad", pillLabel: "Настройки", detail: LOOPBACK_REQUIRED_TEXT };
+  }
   if (code === "port_in_use") {
     const port = resolvePort(result, gateway);
     return {
@@ -495,6 +503,8 @@ function step5ErrorText(result, gateway) {
   const code = errCode(result);
   const port = resolvePort(result, gateway);
   switch (code) {
+    case "desktop_loopback_required":
+      return LOOPBACK_REQUIRED_TEXT;
     case "port_in_use":
       return `Шлюз не запустился. Проверьте, что порт ${port} свободен, и нажмите «Проверить снова».`;
     case "start_timeout":
@@ -717,10 +727,13 @@ function renderErrorScreen(info) {
 function renderStoppedScreen(gateway) {
   const token = beginScreen();
   setTop({ titleVisible: false, stepText: "" });
-  const pill = statusPill("idle", "Остановлен");
+  const unverified = gateway?.status === "unverified";
+  const pill = unverified ? statusPill("bad", "Порт занят") : statusPill("idle", "Остановлен");
   const detail = h("p", {
     class: "status-row__text",
-    text: "Шлюз выключен. Нажмите «Запустить».",
+    text: unverified
+      ? "Не удалось подтвердить, что запущен шлюз приложения. Освободите порт и повторите."
+      : "Шлюз выключен. Нажмите «Запустить».",
   });
   const heading = h("h1", { class: "sheet__title", tabindex: "-1", text: "FreeProxyAPI" });
   setSheet([h("div", { class: "sheet__plain" }, [heading, h("div", { class: "status-row" }, [pill, detail])])]);
@@ -1225,10 +1238,13 @@ function renderStep3(token) {
   let stageState = "checking";
   let pollGen = 0;
   let pollTimer = null;
-  let polling = false;
+  let polling = null;
+  let startingGen = null;
   let manualBusy = false;
   let restartBusy = false;
   let authStarted = false;
+  let accepted = false;
+  let requiresConfirmation = false;
 
   const stopPolling = () => {
     stopped = true;
@@ -1240,11 +1256,9 @@ function renderStep3(token) {
   };
   cleanupFns.push(stopPolling);
 
-  const alive = () => !stopped && token === mainToken;
-
   const setStage = (stage, line) => {
     stageState = stage;
-    if (stage === "waiting") {
+    if (stage === "waiting" || stage === "confirm") {
       setPill(pill, "warn", "Ожидание");
     } else if (stage === "success") {
       setPill(pill, "ok", "Готово");
@@ -1268,7 +1282,7 @@ function renderStep3(token) {
   };
 
   const startRunning = (result) =>
-    Boolean(result && result.ok && result.data && result.data.running === true);
+    result?.ok === true && result.data?.running === true && result.data.provider === provider;
 
   const schedulePoll = (delay, gen) => {
     if (stopped || gen !== pollGen) {
@@ -1305,41 +1319,56 @@ function renderStep3(token) {
     }
   };
 
-  async function pollOnce(manual, gen) {
-    if (stopped || gen !== pollGen) {
+  async function pollOnce(manual, gen, confirmed = false) {
+    if (stopped || gen !== pollGen || polling === gen || startingGen === gen) {
       return;
     }
-    if (polling) {
-      return;
-    }
-    polling = true;
+    polling = gen;
     if (manual) {
       manualBusy = true;
       setSlotBusy("primary", true);
       setStage("checking", LOGIN_LINES.checking);
     }
-    const [wizard, job] = await Promise.all([
-      invoke("wizard_state", {}),
-      invoke("job_state", { job: "auth" }),
-    ]);
-    polling = false;
+    const job = await invoke("job_state", { job: "auth" });
     if (stopped || gen !== pollGen) {
-      if (manual) {
-        manualBusy = false;
-      }
       return;
     }
+    // A previous valid session is not evidence that this attempt finished.
+    // Read readiness *after* observing a completed job for this provider.
+    const jobData = job.data || {};
+    const result = jobData.result;
+    const matched = result?.ok === true &&
+      Array.isArray(result.data?.providers) &&
+      result.data.providers.some((entry) => entry?.provider === provider);
+    let wizard = null;
+    if (accepted && job.ok && jobData.running === false && matched) {
+      wizard = await invoke("wizard_state", {});
+    }
+    if (stopped || gen !== pollGen) {
+      return;
+    }
+    polling = null;
     if (manual) {
       manualBusy = false;
       setSlotBusy("primary", false);
     }
-    if (!wizard.ok) {
+    if (!job.ok || (wizard && !wizard.ok)) {
       setStage("offline", LOGIN_LINES.offline);
       schedulePoll(2000, gen);
       return;
     }
-    const wizardData = wizard.data || {};
-    if (Array.isArray(wizardData.auth_configured) && wizardData.auth_configured.includes(provider)) {
+    if (jobData.running === true) {
+      setStage("waiting", LOGIN_LINES.waiting);
+      schedulePoll(1000, gen);
+      return;
+    }
+    const configuredProviders = wizard?.data?.auth_configured;
+    if (Array.isArray(configuredProviders) && configuredProviders.includes(provider)) {
+      if (requiresConfirmation && !confirmed) {
+        setStage("confirm", LOGIN_LINES.confirm);
+        setSlot("primary", { label: "Я вошёл", action: () => pollOnce(true, pollGen, true) });
+        return;
+      }
       markConfigured();
       setStage("success", LOGIN_LINES.success);
       if (pollTimer) {
@@ -1349,24 +1378,7 @@ function renderStep3(token) {
       setNextMode();
       return;
     }
-    if (!job.ok) {
-      setStage("offline", LOGIN_LINES.offline);
-      schedulePoll(2000, gen);
-      return;
-    }
-    const jobData = job.data || {};
-    const result = jobData.result;
-    if (result && typeof result === "object" && result.ok === false) {
-      setStage("error", LOGIN_LINES.error);
-      return;
-    }
-    if (jobData.running === true) {
-      setStage("waiting", LOGIN_LINES.waiting);
-      schedulePoll(1000, gen);
-      return;
-    }
     if (result) {
-      // The login job ended without the provider becoming configured.
       setStage("error", LOGIN_LINES.error);
       return;
     }
@@ -1392,10 +1404,14 @@ function renderStep3(token) {
   }
 
   async function onManual() {
-    if (manualBusy || polling) {
+    if (manualBusy || polling === pollGen || startingGen === pollGen) {
       return;
     }
     clearTransitionError(body);
+    if (!accepted) {
+      await startAuth(requiresConfirmation);
+      return;
+    }
     const gen = pollGen;
     await pollOnce(true, gen);
   }
@@ -1413,8 +1429,12 @@ function renderStep3(token) {
     }
     clearTransitionError(body);
     authStarted = true;
+    accepted = false;
+    requiresConfirmation = restart;
     pollGen += 1;
     const gen = pollGen;
+    startingGen = gen;
+    manualBusy = false;
     if (pollTimer) {
       window.clearTimeout(pollTimer);
       pollTimer = null;
@@ -1432,6 +1452,7 @@ function renderStep3(token) {
       }
       return;
     }
+    startingGen = null;
     if (restart) {
       restartBusy = false;
       setSlotBusy("secondary", false);
@@ -1444,6 +1465,7 @@ function renderStep3(token) {
       setStage("error", LOGIN_LINES.error);
       return;
     }
+    accepted = true;
     setStage("waiting", LOGIN_LINES.waiting);
     schedulePoll(1000, gen);
   }

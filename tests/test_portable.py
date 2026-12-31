@@ -1391,8 +1391,14 @@ def test_windows_acl_unlinks_readonly_hardlinked_marker(location: str) -> None:
         assert _acl_sddl(victim) == victim_sddl
         assert _windows_file_attributes(victim) == victim_attributes
         assert victim.stat().st_nlink == 1
-        if location != "root":
+        if location == "v1-root":
             assert not linked_marker.exists()
+        elif location == "venv":
+            # Only root markers are special; a nested marker is an ordinary
+            # venv file and must be copied, not unlinked.
+            assert linked_marker.read_text(encoding="utf-8") == "readonly marker victim\n"
+            assert linked_marker.stat().st_nlink == 1
+            assert _windows_file_attributes(linked_marker) == victim_attributes
         marker = home / ".freeproxy-acl-v2"
         assert marker.is_file()
         assert os.stat(marker).st_nlink == 1
@@ -1550,23 +1556,34 @@ def test_windows_acl_repair_temp_created_with_protected_private_dacl() -> None:
         "[System.Security.AccessControl.AccessControlType]::Allow) {\n"
         "    throw 'temp DACL has a deny rule'\n"
         "  }\n"
-        "  if ($sid -eq $me -and $rule.FileSystemRights -eq "
+        "  if ($rule.FileSystemRights -ne "
         "[System.Security.AccessControl.FileSystemRights]::FullControl) {\n"
-        "    $currentFull = $true\n"
+        '    throw "temp DACL lacks FullControl for $sid"\n'
         "  }\n"
+        "  if ($rule.FileSystemRights -ne "
+        "[System.Security.AccessControl.FileSystemRights]::FullControl) {\n"
+        '    throw "temp DACL lacks FullControl for $sid"\n'
+        "  }\n"
+        "  if ($sid -eq $me) { $currentFull = $true }\n"
         "}\n"
         "if (-not $currentFull) { throw 'temp DACL is missing current user FullControl' }\n"
         "$sddl = $acl.GetSecurityDescriptorSddlForm('All')\n"
         "if (-not $sddl.Contains('D:P(')) { throw \"temp SDDL is not protected: $sddl\" }\n"
-        "$tokens = @{ $me = $me; 'S-1-5-18' = 'SY'; 'S-1-5-32-544' = 'BA' }\n"
-        "foreach ($sid in $allowed) {\n"
-        '  if (-not $sddl.Contains("(A;;FA;;;$($tokens[$sid]))")) {\n'
-        '    throw "temp SDDL misses $sid"\n'
+        # SDDL may abbreviate a machine's built-in administrator SID (LA).
+        # Parse it instead of comparing its textual spelling.
+        "$descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new($sddl)\n"
+        "$seen = @($descriptor.DiscretionaryAcl | ForEach-Object {\n"
+        "  if ($_.AceQualifier -ne "
+        "[System.Security.AccessControl.AceQualifier]::AccessAllowed -or "
+        "$_.AccessMask -ne [int][System.Security.AccessControl.FileSystemRights]::FullControl) {\n"
+        "    throw 'temp SDDL has an ACE without FullControl allow rights'\n"
         "  }\n"
+        "  $_.SecurityIdentifier.Value\n"
+        "})\n"
+        "foreach ($sid in $allowed) {\n"
+        '  if ($seen -notcontains $sid) { throw "temp SDDL misses $sid" }\n'
         "}\n"
-        "if ($sddl.Contains('S-1-1-0') -or $sddl.Contains(';WD)')) {\n"
-        "  throw 'temp SDDL inherited Everyone'\n"
-        "}\n"
+        "if ($seen -contains 'S-1-1-0') { throw 'temp SDDL inherited Everyone' }\n"
         "$temp.Handle.Dispose()\n"
         "Remove-Item -LiteralPath $temp.Path -Force\n"
         "Write-Output 'private temp ok'\n"

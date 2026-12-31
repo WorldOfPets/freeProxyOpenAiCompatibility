@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import ipaddress
 import json
 import os
 import shlex
@@ -32,9 +33,11 @@ from pydantic import ValidationError
 
 from . import opencode_install, paths
 from .cli_io import make_output_robust
-from .config import Settings, validation_errors
+from .config import Settings, load_env_values, load_proxy_config, validation_errors
+from .errors import ConfigurationError
 from .fslinks import is_link_like
 from .http_safety import InsecureHTTPError, check_http_key_safety
+from .model_preference import preferred_provider_id, preferred_route, select_opencode_default
 from .opencode_plugin import PLUGIN_RELATIVE_PATH
 from .opencode_plugin import ensure_plugin as _ensure_plugin
 from .sanitize import safe_path
@@ -344,7 +347,7 @@ def _new_client() -> httpx.Client:
     )
 
 
-def _gateway_problem(base_url: str, api_key: str) -> tuple[str, str] | None:
+def _gateway_problem(base_url: str, api_key: str | None) -> tuple[str, str] | None:
     """Probe the gateway; return (message, hint) when it is not usable."""
     parts = urlsplit(base_url)
     origin = f"{parts.scheme}://{parts.netloc}"
@@ -362,6 +365,8 @@ def _gateway_problem(base_url: str, api_key: str) -> tuple[str, str] | None:
                     down_hint,
                 )
 
+            if api_key is None:
+                return None
             try:
                 models = client.get(
                     f"{base_url}/models",
@@ -875,6 +880,34 @@ def _config_gateway_url(cwd: Path | None = None) -> str | None:
         return None
 
 
+def _apply_desktop_model_preference(payload: bytes, root: Path) -> bytes:
+    # A preference from the desktop must not change an unrelated project's config.
+    if not paths.is_portable() or root.resolve() != paths.app_home().resolve():
+        return payload
+    provider_id = preferred_provider_id()
+    if not provider_id:
+        return payload
+    try:
+        settings = load_settings(root)
+        registry = load_proxy_config(
+            root / settings.providers_file,
+            env=load_env_values(root / ".env"),
+            auth_store=root / settings.auth_store_path,
+        )
+        provider = registry.provider_map.get(provider_id)
+        if provider is None:
+            return payload
+        route = preferred_route(provider, provider.models)
+        if route is None:
+            return payload
+        config = _parse_jsonc(payload.decode("utf-8-sig"))
+        if not isinstance(config, dict) or not select_opencode_default(config, provider, route):
+            return payload
+    except (ConfigurationError, OpenCodeError, OSError, ValueError):
+        return payload
+    return (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
 def ensure_config(
     *,
     force: bool,
@@ -903,6 +936,7 @@ def ensure_config(
         resolved_gateway = gateway_base_url or _config_gateway_url(cwd)
         if resolved_gateway:
             payload = _rewrite_example_payload(payload, resolved_gateway)
+        payload = _apply_desktop_model_preference(payload, root)
         if target.exists():
             backup = _write_backup(target)
             notes.append(f"Backed up {target} -> {backup}")
@@ -989,6 +1023,7 @@ def prepare(
     cwd: Path | None = None,
     allow_insecure_http: bool = False,
     on_warning: Callable[[str], None] | None = None,
+    desktop_loopback: bool = False,
 ) -> tuple[LaunchPlan, list[str]]:
     """Validate settings/gateway/binary and return a launch plan plus notes.
 
@@ -1029,6 +1064,14 @@ def prepare(
             force_config=force_config,
             dry_run=dry_run,
         )
+    desktop_loopback = desktop_loopback or os.environ.get("FREEPROXY_DESKTOP") == "1"
+    if desktop_loopback:
+        try:
+            address = ipaddress.ip_address(urlsplit(resolved).hostname or "")
+            if not address.is_loopback:
+                raise ValueError
+        except ValueError:
+            raise OpenCodeError("Desktop requires a numeric loopback gateway URL.") from None
     resolved_origin = _url_origin(resolved)
     if resolved_origin is None:
         raise OpenCodeError("invalid gateway URL: malformed base URL") from None
@@ -1089,7 +1132,7 @@ def prepare(
         for item in warnings:
             on_warning(item)
 
-    problem = _gateway_problem(resolved, api_key)
+    problem = _gateway_problem(resolved, None if desktop_loopback else api_key)
     if problem is not None:
         raise OpenCodeError(*problem)
 
@@ -1194,6 +1237,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow sending the client API key over plaintext HTTP to a non-loopback host",
     )
+    parser.add_argument("--desktop-loopback", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--allow-non-tty",
         action="store_true",
@@ -1230,6 +1274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=args.dry_run,
             allow_insecure_http=args.allow_insecure_http,
             on_warning=_print_warning,
+            desktop_loopback=args.desktop_loopback,
         )
         for note in notes:
             print(note)
