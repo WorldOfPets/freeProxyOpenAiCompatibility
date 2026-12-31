@@ -1533,8 +1533,9 @@ def test_windows_acl_repair_temp_created_with_protected_private_dacl() -> None:
         "$acl = [System.IO.File]::GetAccessControl($temp.Path)\n"
         "if (-not $acl.AreAccessRulesProtected) { throw 'temp DACL is not protected' }\n"
         "$owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value\n"
-        'if ($owner -ne $me) { throw "unexpected temp owner: $owner" }\n'
+        "# Elevated tokens make Administrators the default owner of new objects.\n"
         "$allowed = @($me, 'S-1-5-18', 'S-1-5-32-544')\n"
+        'if ($allowed -notcontains $owner) { throw "unexpected temp owner: $owner" }\n'
         "$rules = @($acl.GetAccessRules($true, $true, "
         "[System.Security.Principal.SecurityIdentifier]))\n"
         "if ($rules.Count -ne 3) {\n"
