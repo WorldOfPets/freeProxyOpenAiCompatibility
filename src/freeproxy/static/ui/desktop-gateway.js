@@ -114,6 +114,7 @@ export function initDesktopGateway() {
   let transientTimer = null;
   let pollTimer = null;
   let polling = false;
+  let statusRequest = 0;
   let disposed = false;
   const spinTimers = new WeakMap();
 
@@ -309,28 +310,31 @@ export function initDesktopGateway() {
   };
 
   const refreshStatus = async (options = {}) => {
-    if (disposed || polling) {
+    if (disposed || (polling && !options.force)) {
       return;
     }
     if (state.transition && !options.force) {
       return;
     }
+    const request = ++statusRequest;
     polling = true;
     try {
       const data = await call("gateway_status");
-      if (state.transition && !options.force) {
+      if (disposed || request !== statusRequest || (state.transition && !options.force)) {
         return;
       }
       applyGatewayPayload(data && data.gateway);
       render();
     } catch (error) {
-      if (state.transition && !options.force) {
+      if (disposed || request !== statusRequest || (state.transition && !options.force)) {
         return;
       }
       applyGatewayError(asDesktopError(error));
       render();
     } finally {
-      polling = false;
+      if (request === statusRequest) {
+        polling = false;
+      }
     }
   };
 
@@ -414,6 +418,10 @@ export function initDesktopGateway() {
     if (state.transition) {
       return;
     }
+    // A poll started before this action describes the old gateway state.
+    // Ignore its result even if it arrives after the action has finished.
+    statusRequest += 1;
+    polling = false;
     clearTransient();
     state.transition = kind;
     setPhase(TRANSITION_PHASE[kind], DETAILS[TRANSITION_PHASE[kind]]);

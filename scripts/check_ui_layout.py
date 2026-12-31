@@ -2816,6 +2816,25 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
             "denied native stop leaves the fake gateway untouched",
         )
         states["stop_cancelled"] = measure(page, DESKTOP_GATEWAY_RECTS)
+        # A status poll can finish after a lifecycle action. Hold the old
+        # running snapshot until the stop has completed, then deliver it.
+        page.evaluate(
+            """() => {
+              const core = window.__TAURI__.core;
+              const original = core.invoke;
+              core.invoke = (command, args) => {
+                if (command !== 'remote_gateway_status') return original(command, args);
+                core.invoke = original;
+                return Promise.resolve(original(command, args)).then(snapshot =>
+                  new Promise(resolve => {
+                    window.__releaseStaleGatewayStatus = () => resolve(snapshot);
+                  })
+                );
+              };
+              window.dispatchEvent(new Event('focus'));
+            }"""
+        )
+        page.wait_for_function("() => typeof window.__releaseStaleGatewayStatus === 'function'")
         stopping, stopping_label = click_and_measure(
             page,
             '[data-gateway-action="stop"]',
@@ -2834,6 +2853,16 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
             label="desktop gateway stopped state",
             report=report,
         )
+        page.evaluate(
+            """async () => {
+              window.__releaseStaleGatewayStatus();
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            }"""
+        )
+        stopped_after_stale = "Остановлен" in page.locator("[data-gateway-pill]").inner_text()
+        report.ok(stopped_after_stale, "stale status cannot overwrite completed stop")
+        if not stopped_after_stale:
+            return
         states["stopped"] = measure(page, DESKTOP_GATEWAY_RECTS)
         capture_home("stopped")
         starting, starting_label = click_and_measure(
