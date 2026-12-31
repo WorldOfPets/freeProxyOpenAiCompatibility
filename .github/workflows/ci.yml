@@ -324,6 +324,10 @@ jobs:
           function Assert-True($condition, [string]$message) {
             if (-not $condition) { throw "Assertion failed: $message" }
           }
+          function Get-PageMarker([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path)) { return 'missing' }
+            try { return (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop).Trim() } catch { return 'unreadable' }
+          }
           $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe -File | Select-Object -First 1
           Assert-True ($null -ne $installer) "installer exists"
           $installDir = Join-Path $env:LOCALAPPDATA 'FreeProxyAPI'
@@ -343,62 +347,159 @@ jobs:
           uv run python packaging/desktop/smoke_runtime.py $installedZip --relocate
           Assert-True ($LASTEXITCODE -eq 0) "runtime smoke test passed"
           Remove-Item Env:FP_HOME -ErrorAction SilentlyContinue
-          $proc = Start-Process -FilePath (Join-Path $installDir 'FreeProxyAPI.exe') -PassThru
-          $marker = Join-Path $dataDir '.freeproxy-acl-v2'
-          $markerDeadline = (Get-Date).AddSeconds(60)
-          while (-not (Test-Path $marker) -and -not $proc.HasExited -and (Get-Date) -lt $markerDeadline) {
-            Start-Sleep -Milliseconds 500
+          $pageMarker = Join-Path ([System.IO.Path]::GetTempPath()) ("freeproxy-page-" + [guid]::NewGuid().ToString('N') + '.txt')
+          $env:FREEPROXY_TEST_PAGE_MARKER = $pageMarker
+          $proc = $null
+          $relaunch = $null
+          try {
+            $proc = Start-Process -FilePath (Join-Path $installDir 'FreeProxyAPI.exe') -PassThru
+            $marker = Join-Path $dataDir '.freeproxy-acl-v2'
+            $markerDeadline = (Get-Date).AddSeconds(90)
+            $pageState = 'missing'
+            while (-not $proc.HasExited -and (Get-Date) -lt $markerDeadline) {
+              $pageState = Get-PageMarker $pageMarker
+              if ((Test-Path -LiteralPath $marker) -and ($pageState -eq 'launcher')) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            $proc.Refresh()
+            $appExited = $proc.HasExited
+            $appMarkerMissing = -not (Test-Path -LiteralPath $marker)
+            $pageState = Get-PageMarker $pageMarker
+            if ($appExited -or $appMarkerMissing -or ($pageState -ne 'launcher')) {
+              Write-Host "startup diagnostic: process exited=$appExited"
+              Write-Host "startup diagnostic: page marker=$pageState"
+              if ($appExited) {
+                Write-Host "startup diagnostic: exit code=$($proc.ExitCode)"
+              }
+              Write-Host "ACL diagnostic: data directory contents:"
+              if (Test-Path $dataDir) {
+                Get-ChildItem -Force $dataDir | ForEach-Object { Write-Host "ACL: $($_.Name) [$($_.Attributes)]" }
+              } else {
+                Write-Host "ACL: data directory missing: $dataDir"
+              }
+              $aclScript = Join-Path $installDir 'restrict-acl.ps1'
+              $aclPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+              $aclOutput = & $aclPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $aclScript -Path $dataDir 2>&1
+              $aclExit = $LASTEXITCODE
+              Write-Host "ACL manual run exit code: $aclExit"
+              foreach ($line in @($aclOutput)) { Write-Host "ACL: $line" }
+              if (Test-Path $marker) {
+                Write-Host 'ACL marker appeared after manual run'
+              } else {
+                Write-Host 'ACL marker still missing after manual run'
+              }
+            }
+            Assert-True (-not $appExited) "desktop process exited before launcher was ready (90s)"
+            Assert-True (Test-Path $dataDir) "data directory created at $dataDir"
+            Assert-True (-not $appMarkerMissing) "ACL marker created by the application in data directory"
+            Assert-True ($pageState -eq 'launcher') "launcher page ready within 90s (page marker: $pageState)"
+            $titleDeadline = (Get-Date).AddSeconds(15)
+            $title = ''
+            while ((Get-Date) -lt $titleDeadline) {
+              $proc.Refresh()
+              $title = $proc.MainWindowTitle
+              if ($title -eq 'FreeProxyAPI') { break }
+              Start-Sleep -Milliseconds 250
+            }
+            Assert-True ($title -eq 'FreeProxyAPI') "main window title is FreeProxyAPI (got '$title')"
+            $allowedSids = @(
+              ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value,
+              'S-1-5-18',
+              'S-1-5-32-544'
+            )
+            $aclTargets = @($dataDir, (Join-Path $dataDir '.freeproxy-acl-v2'))
+            $runtimeDir = Join-Path $dataDir 'runtime'
+            if (Test-Path $runtimeDir) { $aclTargets += $runtimeDir }
+            foreach ($target in $aclTargets) {
+              $acl = Get-Acl -LiteralPath $target
+              $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+              Assert-True ($allowedSids -contains $owner) "ACL owner not allowed on $target ($owner)"
+              $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+              foreach ($rule in $rules) {
+                $sid = $rule.IdentityReference.Value
+                Assert-True ($allowedSids -contains $sid) "unexpected ACL SID $sid on $target"
+              }
+            }
+            Write-Host 'ACL owner and access SIDs verified'
+            & taskkill.exe /PID $proc.Id /T /F | Out-Null
+            Assert-True ($proc.WaitForExit(15000)) "first launch process exited after taskkill"
+            Start-Sleep -Seconds 2
+            Remove-Item -LiteralPath $pageMarker -Force -ErrorAction SilentlyContinue
+            $relaunch = Start-Process -FilePath (Join-Path $installDir 'FreeProxyAPI.exe') -PassThru
+            $relaunchDeadline = (Get-Date).AddSeconds(60)
+            $relaunchState = 'missing'
+            while (-not $relaunch.HasExited -and (Get-Date) -lt $relaunchDeadline) {
+              $relaunchState = Get-PageMarker $pageMarker
+              if ($relaunchState -eq 'launcher') { break }
+              Start-Sleep -Milliseconds 500
+            }
+            $relaunchExited = $relaunch.HasExited
+            $relaunchState = Get-PageMarker $pageMarker
+            Assert-True (-not $relaunchExited) "relaunch process exited before launcher was ready (60s)"
+            Assert-True ($relaunchState -eq 'launcher') "relaunch with existing ACL marker reaches launcher within 60s (page marker: $relaunchState)"
+            & taskkill.exe /PID $relaunch.Id /T /F | Out-Null
+            Assert-True ($relaunch.WaitForExit(15000)) "relaunch process exited after taskkill"
+          } finally {
+            foreach ($started in @($proc, $relaunch)) {
+              if ($null -ne $started -and -not $started.HasExited) {
+                & taskkill.exe /PID $started.Id /T /F | Out-Null
+                $started.WaitForExit(15000) | Out-Null
+              }
+            }
+            Remove-Item -LiteralPath $pageMarker -Force -ErrorAction SilentlyContinue
+            Remove-Item Env:FREEPROXY_TEST_PAGE_MARKER -ErrorAction SilentlyContinue
           }
-          $appExited = $proc.HasExited
-          $appMarkerMissing = -not (Test-Path $marker)
-          if ($appExited -or $appMarkerMissing) {
-            Write-Host "ACL diagnostic: process exited=$appExited"
-            if ($appExited) {
-              Write-Host "ACL diagnostic: exit code=$($proc.ExitCode)"
+          $junctionRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("freeproxy-startup-" + [guid]::NewGuid().ToString('N'))
+          $junctionLink = Join-Path $junctionRoot 'link'
+          $junctionTarget = Join-Path $junctionRoot 'target'
+          $negProc = $null
+          $negMarker = $null
+          $negExited = $true
+          try {
+            New-Item -ItemType Directory -Force -Path $junctionTarget | Out-Null
+            & cmd.exe /c "mklink /J `"$junctionLink`" `"$junctionTarget`"" | Out-Null
+            Assert-True ($LASTEXITCODE -eq 0) "junction created for FP_HOME"
+            $negMarker = Join-Path ([System.IO.Path]::GetTempPath()) ("freeproxy-page-neg-" + [guid]::NewGuid().ToString('N') + '.txt')
+            $env:FREEPROXY_TEST_PAGE_MARKER = $negMarker
+            $env:FP_HOME = Join-Path $junctionLink 'data'
+            $negProc = Start-Process -FilePath (Join-Path $installDir 'FreeProxyAPI.exe') -PassThru
+            $negDeadline = (Get-Date).AddSeconds(60)
+            $negPage = 'missing'
+            $negTitle = ''
+            while (-not $negProc.HasExited -and (Get-Date) -lt $negDeadline) {
+              $negPage = Get-PageMarker $negMarker
+              $negProc.Refresh()
+              $negTitle = $negProc.MainWindowTitle
+              if (($negPage -eq 'error') -and ($negTitle -like '*data_dir_link*')) { break }
+              Start-Sleep -Milliseconds 500
             }
-            Write-Host "ACL diagnostic: data directory contents:"
-            if (Test-Path $dataDir) {
-              Get-ChildItem -Force $dataDir | ForEach-Object { Write-Host "ACL: $($_.Name) [$($_.Attributes)]" }
-            } else {
-              Write-Host "ACL: data directory missing: $dataDir"
+            $negPage = Get-PageMarker $negMarker
+            $negProc.Refresh()
+            $negTitle = $negProc.MainWindowTitle
+            Assert-True (-not $negProc.HasExited) "junction startup process alive on error page"
+            Assert-True ($negPage -eq 'error') "junction startup shows data-dir-error page (page marker: $negPage)"
+            Assert-True ($negTitle -like '*data_dir_link*') "junction startup window title names data_dir_link (got '$negTitle')"
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $junctionTarget 'data'))) "junction target data directory was not created"
+          } finally {
+            if ($null -ne $negProc) {
+              if (-not $negProc.HasExited) {
+                & taskkill.exe /PID $negProc.Id /T /F | Out-Null
+              }
+              $negExited = $negProc.WaitForExit(15000)
             }
-            $aclScript = Join-Path $installDir 'restrict-acl.ps1'
-            $aclPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            $aclOutput = & $aclPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $aclScript -Path $dataDir 2>&1
-            $aclExit = $LASTEXITCODE
-            Write-Host "ACL manual run exit code: $aclExit"
-            foreach ($line in @($aclOutput)) { Write-Host "ACL: $line" }
-            if (Test-Path $marker) {
-              Write-Host 'ACL marker appeared after manual run'
-            } else {
-              Write-Host 'ACL marker still missing after manual run'
+            if (Test-Path -LiteralPath $junctionLink) {
+              & cmd.exe /c "rmdir `"$junctionLink`"" | Out-Null
+            }
+            Remove-Item Env:FP_HOME -ErrorAction SilentlyContinue
+            Remove-Item Env:FREEPROXY_TEST_PAGE_MARKER -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $junctionRoot) {
+              Remove-Item -LiteralPath $junctionRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if ($negMarker -and (Test-Path -LiteralPath $negMarker)) {
+              Remove-Item -LiteralPath $negMarker -Force -ErrorAction SilentlyContinue
             }
           }
-          Assert-True (-not $appExited) "desktop process alive after 60s"
-          Assert-True (Test-Path $dataDir) "data directory created at $dataDir"
-          Assert-True (-not $appMarkerMissing) "ACL marker created by the application in data directory"
-          $allowedSids = @(
-            ([System.Security.Principal.WindowsIdentity]::GetCurrent()).User.Value,
-            'S-1-5-18',
-            'S-1-5-32-544'
-          )
-          $aclTargets = @($dataDir, (Join-Path $dataDir '.freeproxy-acl-v2'))
-          $runtimeDir = Join-Path $dataDir 'runtime'
-          if (Test-Path $runtimeDir) { $aclTargets += $runtimeDir }
-          foreach ($target in $aclTargets) {
-            $acl = Get-Acl -LiteralPath $target
-            $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-            Assert-True ($allowedSids -contains $owner) "ACL owner not allowed on $target ($owner)"
-            $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-            foreach ($rule in $rules) {
-              $sid = $rule.IdentityReference.Value
-              Assert-True ($allowedSids -contains $sid) "unexpected ACL SID $sid on $target"
-            }
-          }
-          Write-Host 'ACL owner and access SIDs verified'
-          & taskkill.exe /PID $proc.Id /T /F | Out-Null
-          $proc.WaitForExit(15000) | Out-Null
-          Start-Sleep -Seconds 2
+          Assert-True $negExited "junction startup process exited after taskkill"
           $uninstaller = Join-Path $installDir 'uninstall.exe'
           # The NSIS outer stub always exits 0; verify removal through state below.
           $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru

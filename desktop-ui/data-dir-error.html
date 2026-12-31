@@ -37,6 +37,31 @@
               Выберите доступную папку NTFS, разрешите скрипт ACL PowerShell или задайте FP_HOME
               и запустите приложение снова.</p>
           </div>
+          <p class="status-row__text data-dir-hint" id="acl_script_missing">Не найден скрипт
+            ограничения прав restrict-acl.ps1. Переустановите FreeProxyAPI и запустите его снова.</p>
+          <p class="status-row__text data-dir-hint" id="powershell_missing">Не удалось найти Windows
+            PowerShell. Проверьте переменную SystemRoot и запустите приложение снова.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_link">Папка данных или её родитель
+            является ссылкой или junction. Задайте FP_HOME в обычной папке NTFS.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_create_failed">Не удалось создать
+            папку данных. Проверьте права на запись или задайте FP_HOME в другой папке.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_open_failed">Не удалось открыть
+            папку данных. Закройте программы, которые её используют, или задайте другой FP_HOME.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_not_directory">По пути папки
+            данных находится не каталог. Укажите FP_HOME на папку.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_changed">Папка данных изменилась
+            во время настройки прав. Закройте другие программы и запустите приложение снова.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_verify_failed">Не удалось проверить
+            папку данных. Задайте FP_HOME в обычной папке NTFS.</p>
+          <p class="status-row__text data-dir-hint" id="acl_script_spawn_failed">Не удалось запустить
+            скрипт ограничения прав. Проверьте Windows PowerShell и запустите приложение снова.</p>
+          <p class="status-row__text data-dir-hint" id="acl_script_wait_failed">Не удалось дождаться
+            скрипта ограничения прав. Запустите приложение снова.</p>
+          <p class="status-row__text data-dir-hint" id="acl_script_timeout">Скрипт ограничения прав
+            не завершился за 120 секунд. Проверьте антивирус и повторите запуск.</p>
+          <p class="status-row__text data-dir-hint" id="acl_script_failed">Скрипт ограничения прав
+            завершился с ошибкой. Выберите доступную папку NTFS или задайте FP_HOME и запустите
+            приложение снова.</p>
         </div>
       </section>
     </main>

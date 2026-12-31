@@ -16,6 +16,7 @@ if not exist "%FP_HOME%" goto :home_error
 for %%I in ("%FP_HOME%") do set "FP_HOME=%%~fI"
 set "UV_CACHE_DIR=%FP_HOME%\uv-cache"
 set "UV_PYTHON_INSTALL_DIR=%FP_HOME%\python"
+set "UV_LINK_MODE=copy"
 rem Restrict mutable portable data to this user (plus SYSTEM/Administrators).
 if not defined SystemRoot goto :acl_error
 set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -62,7 +63,7 @@ set "VENV=%FP_HOME%\venv"
 set "PYTHON=%VENV%\Scripts\python.exe"
 if not exist "%PYTHON%" (
   echo FreeProxyAPI: creating the portable Python environment ...
-  "%UV_EXE%" venv "%VENV%" --python 3.12
+  "%UV_EXE%" venv "%VENV%" --python 3.12 --link-mode copy
   if errorlevel 1 goto :setup_error
 )
 
@@ -72,7 +73,7 @@ if not defined WHEEL goto :wheel_error
 
 echo FreeProxyAPI: checking the locked gateway dependencies ...
 pushd "%ROOT%"
-"%UV_EXE%" pip sync --require-hashes --only-binary=:all: --python "%PYTHON%" requirements.txt
+"%UV_EXE%" pip sync --require-hashes --only-binary=:all: --link-mode copy --python "%PYTHON%" requirements.txt
 set "SETUP_ERROR=%ERRORLEVEL%"
 popd
 if not "%SETUP_ERROR%"=="0" goto :setup_error

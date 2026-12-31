@@ -42,6 +42,21 @@ REMOTE_COMMANDS = {
     "wizard_state",
 }
 
+DATA_DIR_ERROR_CODES = (
+    "acl_script_missing",
+    "powershell_missing",
+    "data_dir_link",
+    "data_dir_create_failed",
+    "data_dir_open_failed",
+    "data_dir_not_directory",
+    "data_dir_changed",
+    "data_dir_verify_failed",
+    "acl_script_spawn_failed",
+    "acl_script_wait_failed",
+    "acl_script_timeout",
+    "acl_script_failed",
+)
+
 DESKTOP_STATIC_FILES = (
     "runtime.js",
     "desktop-ipc.js",
@@ -319,6 +334,10 @@ def test_tauri_config_and_window_contract() -> None:
     assert ".center()" in lib
     assert ".on_navigation(" in lib
     assert ".on_new_window(" in lib
+    assert ".on_window_event(" in lib
+    assert "WindowEvent::CloseRequested" in lib
+    assert "api.prevent_close()" in lib
+    assert "prepare_in_progress()" in lib
     assert "NewWindowResponse::Deny" in lib
     assert re.search(r'WebviewUrl::App\(\s*"index\.html"', lib)
     assert "tauri_plugin_single_instance::init" in lib
@@ -403,6 +422,31 @@ def test_windows_tauri_config_targets_nsis_current_user_and_acl_resource() -> No
     assert not re.search(r"\bstyle\s*=", text, re.I)
     lib = _rust_source_without_tests(TAURI_SRC / "lib.rs")
     assert '"data-dir-error.html"' in lib
+
+
+def test_data_dir_error_page_has_hint_for_every_code() -> None:
+    text = _read(DESKTOP_UI / "data-dir-error.html")
+    assert "styles.css" in text
+    assert not re.search(r"<script\b", text, re.I)
+    assert not re.search(r"\bstyle\s*=", text, re.I)
+    for code in DATA_DIR_ERROR_CODES:
+        assert f'id="{code}"' in text, code
+    platform_src = _read(TAURI_SRC / "platform.rs")
+    for code in DATA_DIR_ERROR_CODES:
+        assert f'"{code}"' in platform_src, code
+    styles = _read(DESKTOP_UI / "styles.css")
+    assert ".data-dir-hint" in styles
+    assert ".data-dir-hint:target" in styles
+
+
+def test_preparing_page_is_script_free_and_uses_desktop_stylesheet() -> None:
+    page = DESKTOP_UI / "preparing.html"
+    assert page.is_file()
+    text = _read(page)
+    assert "styles.css" in text
+    assert not re.search(r"<script\b", text, re.I)
+    assert not re.search(r"\bstyle\s*=", text, re.I)
+    assert "preparing.html" in _rust_source_without_tests(TAURI_SRC / "lib.rs")
 
 
 def test_browser_deps_manual_storage_constants_match() -> None:

@@ -1,14 +1,18 @@
-<#
+﻿<#
 .SYNOPSIS
     Protect the portable data directory and all existing descendants.
 
 .DESCRIPTION
     Existing protected child ACLs are reset to the current user, SYSTEM, and
     Administrators. Pre-existing hard links are checked and handled: hard-linked
-    ACL marker entries are unlinked and the v2 marker is recreated, while other
-    hard-linked files fail closed. Unreadable or unopenable children fail closed
-    before any root ACL write; concurrent replacement during a run is outside
-    this script's guarantee. No regular data file content is rewritten.
+    ACL marker entries are unlinked and the v2 marker is recreated, hard-linked
+    regular files strictly inside venv/ or uv-cache/ are replaced by independent
+    copies with the original attributes and timestamps while the shared object
+    and outside links stay untouched, and all other hard-linked files fail
+    closed. Unreadable or
+    unopenable children fail closed before any root ACL write; concurrent
+    replacement during a run is outside this script's guarantee. Regular data
+    files are copied, never rewritten in place.
     Reparse points anywhere in the data path or below it are rejected so an ACL
     walk cannot escape FP_HOME. Owners outside the current user, SYSTEM and
     Administrators are repaired to the current user or rejected. Every
@@ -35,34 +39,64 @@ using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
+public sealed class FreeproxyWin32Exception : IOException
+{
+    public int Win32Error { get; private set; }
+
+    public FreeproxyWin32Exception(string message, int win32Error) : base(message)
+    {
+        Win32Error = win32Error;
+    }
+}
+
+public sealed class FreeproxyTempFile
+{
+    public FreeproxyVerifiedHandle Handle;
+    public string Name;
+    public string Path;
+    public bool Created;
+}
+
 public sealed class FreeproxyVerifiedHandle : IDisposable
 {
     private SafeFileHandle handle;
 
     public string FinalPath { get; private set; }
     public bool IsDirectory { get; private set; }
+    public uint FileAttributes { get; private set; }
     public uint VolumeSerialNumber { get; private set; }
     public uint FileIndexHigh { get; private set; }
     public uint FileIndexLow { get; private set; }
     public uint NumberOfLinks { get; private set; }
+    public long CreationTime { get; private set; }
+    public long LastAccessTime { get; private set; }
+    public long LastWriteTime { get; private set; }
 
     private FreeproxyVerifiedHandle(
         SafeFileHandle h,
         string finalPath,
         bool isDirectory,
+        uint fileAttributes,
         uint volumeSerialNumber,
         uint fileIndexHigh,
         uint fileIndexLow,
-        uint numberOfLinks
+        uint numberOfLinks,
+        long creationTime,
+        long lastAccessTime,
+        long lastWriteTime
     )
     {
         handle = h;
         FinalPath = finalPath;
         IsDirectory = isDirectory;
+        FileAttributes = fileAttributes;
         VolumeSerialNumber = volumeSerialNumber;
         FileIndexHigh = fileIndexHigh;
         FileIndexLow = fileIndexLow;
         NumberOfLinks = numberOfLinks;
+        CreationTime = creationTime;
+        LastAccessTime = lastAccessTime;
+        LastWriteTime = lastWriteTime;
     }
 
     public void Dispose()
@@ -298,17 +332,168 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
         }
     }
 
-    public void DeleteOnClose()
+    // Rename only this directory entry in place with FILE_RENAME_INFO. The
+    // file object and its attributes stay untouched. The target is a full
+    // path because FileRenameInfo treats relative names as process-relative.
+    public void RenameEntry(string newFullPath)
+    {
+        if (IsDirectory)
+        {
+            throw new IOException("Cannot rename a directory entry here.");
+        }
+        if (String.IsNullOrEmpty(newFullPath) ||
+            newFullPath.IndexOf('\\') < 0 ||
+            newFullPath.IndexOf('/') >= 0)
+        {
+            throw new IOException("Invalid rename target path.");
+        }
+        byte[] nameBytes = Encoding.Unicode.GetBytes(newFullPath);
+        int header = IntPtr.Size == 8 ? 20 : 12;
+        int lengthOffset = IntPtr.Size == 8 ? 16 : 8;
+        byte[] buffer = new byte[header + nameBytes.Length + 2];
+        Buffer.BlockCopy(
+            BitConverter.GetBytes((uint)nameBytes.Length),
+            0,
+            buffer,
+            lengthOffset,
+            4
+        );
+        Buffer.BlockCopy(nameBytes, 0, buffer, header, nameBytes.Length);
+        if (!FreeproxyFsNative.SetFileInformationByHandle(
+            handle,
+            FreeproxyFsNative.FILE_RENAME_INFO,
+            buffer,
+            (uint)buffer.Length
+        ))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new FreeproxyWin32Exception(
+                "SetFileInformationByHandle (FileRenameInfo) failed (Win32 error " +
+                err + ").",
+                err
+            );
+        }
+    }
+
+    // Remove only this directory entry with FILE_DISPOSITION_INFO_EX. The
+    // shared file object (attributes, timestamps, content, SDDL) is untouched;
+    // the ignore-read-only flag avoids clearing ReadOnly on outside links.
+    public void UnlinkEntryOnCloseIgnoringReadOnly()
     {
         if (IsDirectory)
         {
             throw new IOException("Cannot delete a directory on close.");
         }
-        byte[] disposition = new byte[] { 1 };
-        if (!FreeproxyFsNative.SetFileInformationByHandle(handle, 4, disposition, 1))
+        byte[] disposition = BitConverter.GetBytes(
+            FreeproxyFsNative.FILE_DISPOSITION_FLAG_DELETE |
+                FreeproxyFsNative.FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+        );
+        if (!FreeproxyFsNative.SetFileInformationByHandle(
+            handle,
+            FreeproxyFsNative.FILE_DISPOSITION_INFO_EX,
+            disposition,
+            (uint)disposition.Length
+        ))
         {
             int err = Marshal.GetLastWin32Error();
-            throw new IOException("SetFileInformationByHandle failed (Win32 error " + err + ").");
+            throw new IOException(
+                "SetFileInformationByHandle (FileDispositionInfoEx) failed (Win32 error " +
+                err + ")."
+            );
+        }
+    }
+
+    public void ApplyBasicInfo(
+        uint attributes,
+        long creationTime,
+        long lastAccessTime,
+        long lastWriteTime
+    )
+    {
+        byte[] buffer = new byte[40];
+        Buffer.BlockCopy(BitConverter.GetBytes(creationTime), 0, buffer, 0, 8);
+        Buffer.BlockCopy(BitConverter.GetBytes(lastAccessTime), 0, buffer, 8, 8);
+        Buffer.BlockCopy(BitConverter.GetBytes(lastWriteTime), 0, buffer, 16, 8);
+        Buffer.BlockCopy(BitConverter.GetBytes(attributes), 0, buffer, 32, 4);
+        if (!FreeproxyFsNative.SetFileInformationByHandle(
+            handle,
+            FreeproxyFsNative.FILE_BASIC_INFO,
+            buffer,
+            (uint)buffer.Length
+        ))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException(
+                "SetFileInformationByHandle (FileBasicInfo) failed (Win32 error " + err + ")."
+            );
+        }
+    }
+
+    public void CopyTo(FreeproxyVerifiedHandle destination)
+    {
+        if (destination == null)
+        {
+            throw new IOException("Copy destination is missing.");
+        }
+        long position;
+        if (!FreeproxyFsNative.SetFilePointerEx(handle, 0L, out position, 0))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("SetFilePointerEx failed (Win32 error " + err + ").");
+        }
+        if (!FreeproxyFsNative.SetFilePointerEx(destination.handle, 0L, out position, 0))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("SetFilePointerEx failed (Win32 error " + err + ").");
+        }
+        if (!FreeproxyFsNative.SetEndOfFile(destination.handle))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("SetEndOfFile failed (Win32 error " + err + ").");
+        }
+        byte[] buffer = new byte[1048576];
+        while (true)
+        {
+            uint read;
+            if (!FreeproxyFsNative.ReadFile(handle, buffer, (uint)buffer.Length, out read, IntPtr.Zero))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("ReadFile failed (Win32 error " + err + ").");
+            }
+            if (read == 0)
+            {
+                break;
+            }
+            int remaining = (int)read;
+            while (remaining > 0)
+            {
+                uint written;
+                if (!FreeproxyFsNative.WriteFile(
+                    destination.handle,
+                    buffer,
+                    (uint)remaining,
+                    out written,
+                    IntPtr.Zero
+                ))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw new IOException("WriteFile failed (Win32 error " + err + ").");
+                }
+                if (written == 0)
+                {
+                    throw new IOException("WriteFile wrote 0 bytes.");
+                }
+                remaining -= (int)written;
+                if (remaining > 0)
+                {
+                    Buffer.BlockCopy(buffer, (int)written, buffer, 0, remaining);
+                }
+            }
+        }
+        if (!FreeproxyFsNative.FlushFileBuffers(destination.handle))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("FlushFileBuffers failed (Win32 error " + err + ").");
         }
     }
 
@@ -324,6 +509,37 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
         bool shareDelete
     )
     {
+        bool created;
+        return Open(
+            path,
+            expectedParentFinal,
+            expectedName,
+            desiredAccess,
+            creationDisposition,
+            requireDirectory,
+            requireFile,
+            allowMissing,
+            shareDelete,
+            IntPtr.Zero,
+            out created
+        );
+    }
+
+    internal static FreeproxyVerifiedHandle Open(
+        string path,
+        string expectedParentFinal,
+        string expectedName,
+        uint desiredAccess,
+        uint creationDisposition,
+        bool requireDirectory,
+        bool requireFile,
+        bool allowMissing,
+        bool shareDelete,
+        IntPtr lpSecurityAttributes,
+        out bool created
+    )
+    {
+        created = false;
         uint shareMode = FreeproxyFsNative.FILE_SHARE_READ | FreeproxyFsNative.FILE_SHARE_WRITE;
         if (shareDelete)
         {
@@ -333,7 +549,7 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
             path,
             desiredAccess,
             shareMode,
-            IntPtr.Zero,
+            lpSecurityAttributes,
             creationDisposition,
             FreeproxyFsNative.FILE_FLAG_BACKUP_SEMANTICS |
                 FreeproxyFsNative.FILE_FLAG_OPEN_REPARSE_POINT,
@@ -348,8 +564,12 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
             {
                 return null;
             }
-            throw new IOException("Cannot open '" + path + "' (Win32 error " + err + ").");
+            throw new FreeproxyWin32Exception(
+                "Cannot open '" + path + "' (Win32 error " + err + ").",
+                err
+            );
         }
+        created = creationDisposition == FreeproxyFsNative.CREATE_NEW;
         try
         {
             FreeproxyFsNative.BY_HANDLE_FILE_INFORMATION info;
@@ -394,14 +614,24 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
                     );
                 }
             }
+            long creationTime = ((long)info.CreationTime.dwHighDateTime << 32) |
+                info.CreationTime.dwLowDateTime;
+            long lastAccessTime = ((long)info.LastAccessTime.dwHighDateTime << 32) |
+                info.LastAccessTime.dwLowDateTime;
+            long lastWriteTime = ((long)info.LastWriteTime.dwHighDateTime << 32) |
+                info.LastWriteTime.dwLowDateTime;
             FreeproxyVerifiedHandle result = new FreeproxyVerifiedHandle(
                 h,
                 finalPath,
                 isDirectory,
+                info.FileAttributes,
                 info.VolumeSerialNumber,
                 info.FileIndexHigh,
                 info.FileIndexLow,
-                info.NumberOfLinks
+                info.NumberOfLinks,
+                creationTime,
+                lastAccessTime,
+                lastWriteTime
             );
             h = null;
             return result;
@@ -435,8 +665,16 @@ public static class FreeproxyFsNative
     public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
     public const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
     public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+    public const int FILE_BASIC_INFO = 0;
+    public const int FILE_RENAME_INFO = 3;
+    public const int FILE_DISPOSITION_INFO_EX = 21;
+    public const uint FILE_DISPOSITION_FLAG_DELETE = 0x1;
+    public const uint FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE = 0x10;
+    public const uint MOVEFILE_WRITE_THROUGH = 0x8;
     public const int ERROR_FILE_NOT_FOUND = 2;
     public const int ERROR_PATH_NOT_FOUND = 3;
+    public const int ERROR_FILE_EXISTS = 80;
+    public const int ERROR_ALREADY_EXISTS = 183;
     public const int SE_FILE_OBJECT = 1;
     public const uint OWNER_SECURITY_INFORMATION = 0x1;
     public const uint GROUP_SECURITY_INFORMATION = 0x2;
@@ -450,6 +688,15 @@ public static class FreeproxyFsNative
     {
         public uint dwLowDateTime;
         public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SECURITY_ATTRIBUTES
+    {
+        public uint nLength;
+        public IntPtr lpSecurityDescriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool bInheritHandle;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -543,6 +790,14 @@ public static class FreeproxyFsNative
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern bool ConvertStringSidToSidW(string StringSid, out IntPtr Sid);
 
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string StringSecurityDescriptor,
+        uint StringSDRevision,
+        out IntPtr SecurityDescriptor,
+        out uint SecurityDescriptorSize
+    );
+
     [DllImport("advapi32.dll", SetLastError = true)]
     public static extern bool InitializeAcl(IntPtr pAcl, uint nAclLength, uint dwAclRevision);
 
@@ -590,6 +845,13 @@ public static class FreeproxyFsNative
         int FileInformationClass,
         byte[] lpFileInformation,
         uint dwBufferSize
+    );
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool MoveFileExW(
+        string lpExistingFileName,
+        string lpNewFileName,
+        uint dwFlags
     );
 
     public static string NormalizePath(string value)
@@ -827,6 +1089,119 @@ public static class FreeproxyFsNative
         );
     }
 
+    // Create a new sibling file with a protected DACL (current user, SYSTEM,
+    // Administrators FullControl) supplied through SECURITY_ATTRIBUTES at
+    // creation time, so a broad parent directory cannot leak access before any
+    // later ACL write. A CREATE_NEW collision retries a fresh random name so
+    // cleanup never touches a pre-existing file.
+    public static FreeproxyTempFile CreatePrivateTemp(string expectedParentFinal)
+    {
+        if (String.IsNullOrEmpty(expectedParentFinal))
+        {
+            throw new IOException("Temporary repair parent path is missing.");
+        }
+        string currentUserSid = WindowsIdentity.GetCurrent().User.Value;
+        string sddl = "D:P(A;;FA;;;" + currentUserSid + ")(A;;FA;;;SY)(A;;FA;;;BA)";
+        IntPtr sd = IntPtr.Zero;
+        uint sdSize;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sd, out sdSize) ||
+            sd == IntPtr.Zero)
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException(
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW failed (Win32 error " +
+                err + ")."
+            );
+        }
+        IntPtr saPtr = IntPtr.Zero;
+        try
+        {
+            SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+            sa.nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+            sa.lpSecurityDescriptor = sd;
+            sa.bInheritHandle = false;
+            saPtr = Marshal.AllocHGlobal((int)sa.nLength);
+            Marshal.StructureToPtr(sa, saPtr, false);
+            for (int attempt = 0; attempt < 64; attempt++)
+            {
+                string name = ".fp-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+                string path = NormalizePath(Path.Combine(expectedParentFinal, name));
+                FreeproxyTempFile temp = new FreeproxyTempFile();
+                temp.Name = name;
+                temp.Path = path;
+                try
+                {
+                    temp.Handle = FreeproxyVerifiedHandle.Open(
+                        path,
+                        expectedParentFinal,
+                        name,
+                        GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+                        CREATE_NEW,
+                        false,
+                        true,
+                        false,
+                        true,
+                        saPtr,
+                        out temp.Created
+                    );
+                    if (!temp.Created)
+                    {
+                        throw new IOException("Temporary repair file was not created: " + path);
+                    }
+                    if (temp.Handle.NumberOfLinks != 1)
+                    {
+                        throw new IOException("Temporary repair file is hard-linked: " + path);
+                    }
+                    return temp;
+                }
+                catch (FreeproxyWin32Exception ex)
+                {
+                    if (!temp.Created &&
+                        (ex.Win32Error == ERROR_FILE_EXISTS ||
+                            ex.Win32Error == ERROR_ALREADY_EXISTS) &&
+                        attempt < 63)
+                    {
+                        continue;
+                    }
+                    throw;
+                }
+                catch
+                {
+                    if (temp.Handle != null)
+                    {
+                        temp.Handle.Dispose();
+                        temp.Handle = null;
+                    }
+                    if (temp.Created)
+                    {
+                        try
+                        {
+                            RemoveVerifiedEntry(path, expectedParentFinal, name, null);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    throw;
+                }
+            }
+            throw new IOException(
+                "Cannot create a unique temporary repair file in '" + expectedParentFinal + "'."
+            );
+        }
+        finally
+        {
+            if (saPtr != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(saPtr);
+            }
+            if (sd != IntPtr.Zero)
+            {
+                LocalFree(sd);
+            }
+        }
+    }
+
     public static void AssertIdentity(FreeproxyVerifiedHandle expected, string expectedPath)
     {
         if (expected == null)
@@ -900,6 +1275,7 @@ public static class FreeproxyFsNative
             String.Equals(name, ".freeproxy-acl-v1", StringComparison.OrdinalIgnoreCase);
     }
 
+    // Missing entries throw: callers only unlink entries they just observed.
     private static void DeleteEntryOnly(
         string path,
         string expectedParentFinal,
@@ -919,7 +1295,7 @@ public static class FreeproxyFsNative
         );
         try
         {
-            entry.DeleteOnClose();
+            entry.UnlinkEntryOnCloseIgnoringReadOnly();
         }
         finally
         {
@@ -927,9 +1303,427 @@ public static class FreeproxyFsNative
         }
     }
 
+    private static void RemoveVerifiedEntry(
+        string path,
+        string expectedParentFinal,
+        string expectedName,
+        FreeproxyVerifiedHandle expected
+    )
+    {
+        RemoveEntry(
+            path,
+            expectedParentFinal,
+            expectedName,
+            expected != null ? expected.VolumeSerialNumber : 0,
+            expected != null ? expected.FileIndexHigh : 0,
+            expected != null ? expected.FileIndexLow : 0,
+            expected != null
+        );
+    }
+
+    private static void RemoveEntryByIdentity(
+        string path,
+        string expectedParentFinal,
+        string expectedName,
+        uint volumeSerialNumber,
+        uint fileIndexHigh,
+        uint fileIndexLow
+    )
+    {
+        RemoveEntry(
+            path,
+            expectedParentFinal,
+            expectedName,
+            volumeSerialNumber,
+            fileIndexHigh,
+            fileIndexLow,
+            true
+        );
+    }
+
+    private static void RemoveEntry(
+        string path,
+        string expectedParentFinal,
+        string expectedName,
+        uint volumeSerialNumber,
+        uint fileIndexHigh,
+        uint fileIndexLow,
+        bool verifyIdentity
+    )
+    {
+        FreeproxyVerifiedHandle entry = FreeproxyVerifiedHandle.Open(
+            path,
+            expectedParentFinal,
+            expectedName,
+            DELETE | FILE_READ_ATTRIBUTES,
+            OPEN_EXISTING,
+            false,
+            true,
+            false,
+            true
+        );
+        try
+        {
+            if (verifyIdentity &&
+                (entry.VolumeSerialNumber != volumeSerialNumber ||
+                 entry.FileIndexHigh != fileIndexHigh ||
+                 entry.FileIndexLow != fileIndexLow))
+            {
+                throw new IOException("Entry changed identity before removal: " + path);
+            }
+            entry.UnlinkEntryOnCloseIgnoringReadOnly();
+        }
+        finally
+        {
+            entry.Dispose();
+        }
+    }
+
+    private static bool IsRepairableHardLinkPath(string fileFinalPath, string rootFinal)
+    {
+        if (String.IsNullOrEmpty(fileFinalPath) || String.IsNullOrEmpty(rootFinal))
+        {
+            return false;
+        }
+        string normalizedRoot = NormalizePath(rootFinal);
+        string separator = Path.DirectorySeparatorChar.ToString();
+        string venvPrefix = normalizedRoot + separator + "venv" + separator;
+        string cachePrefix = normalizedRoot + separator + "uv-cache" + separator;
+        if (fileFinalPath.Length > venvPrefix.Length &&
+            fileFinalPath.StartsWith(venvPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return fileFinalPath.Length > cachePrefix.Length &&
+            fileFinalPath.StartsWith(cachePrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Rename the verified original entry aside to a unique backup name so the
+    // target name is free without unlinking the original first.
+    private static string RenameEntryToUniqueBackup(
+        string path,
+        string expectedParentFinal,
+        string expectedName,
+        FreeproxyVerifiedHandle expected
+    )
+    {
+        FreeproxyVerifiedHandle entry = FreeproxyVerifiedHandle.Open(
+            path,
+            expectedParentFinal,
+            expectedName,
+            DELETE | FILE_READ_ATTRIBUTES,
+            OPEN_EXISTING,
+            false,
+            true,
+            false,
+            true
+        );
+        try
+        {
+            if (expected != null &&
+                (entry.VolumeSerialNumber != expected.VolumeSerialNumber ||
+                 entry.FileIndexHigh != expected.FileIndexHigh ||
+                 entry.FileIndexLow != expected.FileIndexLow))
+            {
+                throw new IOException("Entry changed identity before rename: " + path);
+            }
+            for (int attempt = 0; attempt < 64; attempt++)
+            {
+                string backupName =
+                    ".fp-bak-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+                string backupPath = NormalizePath(Path.Combine(expectedParentFinal, backupName));
+                try
+                {
+                    entry.RenameEntry(backupPath);
+                    return backupName;
+                }
+                catch (FreeproxyWin32Exception ex)
+                {
+                    if (ex.Win32Error != ERROR_ALREADY_EXISTS &&
+                        ex.Win32Error != ERROR_FILE_EXISTS)
+                    {
+                        throw;
+                    }
+                }
+            }
+            throw new IOException("Cannot choose a unique backup name for '" + path + "'.");
+        }
+        finally
+        {
+            entry.Dispose();
+        }
+    }
+
+    // Replace one hard-linked directory entry with an independent copy. The
+    // original file object is only opened for reading with a verified identity
+    // and is never modified. The copy is created under a unique sibling name
+    // with a protected private DACL at creation time, receives the original
+    // attributes and timestamps, then the original directory entry is renamed
+    // aside, the copy is moved into place without replacing anything, the
+    // installed copy is verified, and the backup entry is unlinked with
+    // FileDispositionInfoEx (delete + ignore-read-only). A failed move or
+    // failed post-install verification unlinks the unverified copy and
+    // restores the backup; the shared object stays untouched and any failure
+    // leaves the tree fail-closed before the root ACL write.
+    private static void RepairHardLinkedFile(
+        FreeproxyVerifiedHandle probe,
+        string expectedParentFinal,
+        string expectedName
+    )
+    {
+        if (probe == null)
+        {
+            throw new IOException("Hard-linked file probe is missing.");
+        }
+        if (probe.IsDirectory)
+        {
+            throw new IOException("Expected a file for hard link repair: " + probe.FinalPath);
+        }
+        string targetPath = probe.FinalPath;
+        string expectedPath = NormalizePath(Path.Combine(expectedParentFinal, expectedName));
+        if (!String.Equals(targetPath, expectedPath, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new IOException(
+                "Hard-linked file path mismatch before repair: " + targetPath
+            );
+        }
+        uint originalAttributes;
+        long creationTime;
+        long lastAccessTime;
+        long lastWriteTime;
+        FreeproxyVerifiedHandle source = FreeproxyVerifiedHandle.Open(
+            targetPath,
+            expectedParentFinal,
+            expectedName,
+            GENERIC_READ | FILE_READ_ATTRIBUTES,
+            OPEN_EXISTING,
+            false,
+            true,
+            false,
+            true
+        );
+        FreeproxyTempFile tempFile = null;
+        string backupName = null;
+        bool backupActive = false;
+        bool keepBackup = false;
+        bool tempMoved = false;
+        bool targetInstalled = false;
+        bool tempIdentityCaptured = false;
+        uint tempVolumeSerialNumber = 0;
+        uint tempFileIndexHigh = 0;
+        uint tempFileIndexLow = 0;
+        try
+        {
+            try
+            {
+                if (source.VolumeSerialNumber != probe.VolumeSerialNumber ||
+                    source.FileIndexHigh != probe.FileIndexHigh ||
+                    source.FileIndexLow != probe.FileIndexLow)
+                {
+                    throw new IOException(
+                        "Hard-linked file changed identity while repairing: " + targetPath
+                    );
+                }
+                if (source.NumberOfLinks <= 1)
+                {
+                    return;
+                }
+                originalAttributes = source.FileAttributes;
+                creationTime = source.CreationTime;
+                lastAccessTime = source.LastAccessTime;
+                lastWriteTime = source.LastWriteTime;
+                tempFile = CreatePrivateTemp(expectedParentFinal);
+                try
+                {
+                    source.CopyTo(tempFile.Handle);
+                    tempFile.Handle.ApplyBasicInfo(
+                        originalAttributes,
+                        creationTime,
+                        lastAccessTime,
+                        lastWriteTime
+                    );
+                    tempVolumeSerialNumber = tempFile.Handle.VolumeSerialNumber;
+                    tempFileIndexHigh = tempFile.Handle.FileIndexHigh;
+                    tempFileIndexLow = tempFile.Handle.FileIndexLow;
+                    tempIdentityCaptured = true;
+                }
+                finally
+                {
+                    tempFile.Handle.Dispose();
+                    tempFile.Handle = null;
+                }
+            }
+            finally
+            {
+                source.Dispose();
+                source = null;
+            }
+            // Every handle on the entry is closed; rename only its directory
+            // entry aside, leaving the shared object untouched.
+            probe.Dispose();
+            backupName = RenameEntryToUniqueBackup(
+                targetPath,
+                expectedParentFinal,
+                expectedName,
+                probe
+            );
+            backupActive = true;
+            string backupPath = NormalizePath(Path.Combine(expectedParentFinal, backupName));
+            if (!MoveFileExW(tempFile.Path, targetPath, MOVEFILE_WRITE_THROUGH))
+            {
+                int moveError = Marshal.GetLastWin32Error();
+                if (!MoveFileExW(backupPath, targetPath, MOVEFILE_WRITE_THROUGH))
+                {
+                    int restoreError = Marshal.GetLastWin32Error();
+                    keepBackup = true;
+                    throw new IOException(
+                        "Cannot install repaired file '" + targetPath +
+                        "' (Win32 error " + moveError + "); original left at '" +
+                        backupPath + "' (restore error " + restoreError + ")."
+                    );
+                }
+                backupActive = false;
+                throw new IOException(
+                    "Cannot install repaired file '" + targetPath +
+                    "' (Win32 error " + moveError + ")."
+                );
+            }
+            tempMoved = true;
+            FreeproxyVerifiedHandle verified = FreeproxyVerifiedHandle.Open(
+                targetPath,
+                expectedParentFinal,
+                expectedName,
+                FILE_READ_ATTRIBUTES,
+                OPEN_EXISTING,
+                false,
+                true,
+                false,
+                true
+            );
+            try
+            {
+                if (!String.Equals(
+                    verified.FinalPath,
+                    expectedPath,
+                    StringComparison.OrdinalIgnoreCase
+                ))
+                {
+                    throw new IOException(
+                        "Repaired file path mismatch: " + targetPath + " -> " +
+                        verified.FinalPath
+                    );
+                }
+                if (verified.NumberOfLinks != 1)
+                {
+                    throw new IOException(
+                        "Repaired file still has " + verified.NumberOfLinks +
+                        " hard links: " + targetPath
+                    );
+                }
+                if (verified.FileAttributes != originalAttributes)
+                {
+                    throw new IOException(
+                        "Repaired file attributes differ: " + targetPath
+                    );
+                }
+            }
+            finally
+            {
+                verified.Dispose();
+            }
+            targetInstalled = true;
+            RemoveVerifiedEntry(backupPath, expectedParentFinal, backupName, probe);
+            backupActive = false;
+            backupName = null;
+        }
+        catch
+        {
+            if (tempFile != null && tempFile.Handle != null)
+            {
+                tempFile.Handle.Dispose();
+                tempFile.Handle = null;
+            }
+            if (tempFile != null && !tempMoved && tempFile.Created)
+            {
+                try
+                {
+                    RemoveVerifiedEntry(
+                        tempFile.Path,
+                        expectedParentFinal,
+                        tempFile.Name,
+                        null
+                    );
+                }
+                catch
+                {
+                }
+            }
+            if (backupActive && !keepBackup)
+            {
+                string backupPath = NormalizePath(Path.Combine(expectedParentFinal, backupName));
+                if (!targetInstalled)
+                {
+                    if (tempMoved && tempIdentityCaptured)
+                    {
+                        // The installed copy did not pass verification:
+                        // unlink only that copy (best effort, ignoring
+                        // failures) before restoring the original entry.
+                        try
+                        {
+                            RemoveEntryByIdentity(
+                                targetPath,
+                                expectedParentFinal,
+                                expectedName,
+                                tempVolumeSerialNumber,
+                                tempFileIndexHigh,
+                                tempFileIndexLow
+                            );
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (MoveFileExW(backupPath, targetPath, MOVEFILE_WRITE_THROUGH))
+                    {
+                        backupActive = false;
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        RemoveVerifiedEntry(
+                            backupPath,
+                            expectedParentFinal,
+                            backupName,
+                            probe
+                        );
+                        backupActive = false;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            throw;
+        }
+        finally
+        {
+            if (source != null)
+            {
+                source.Dispose();
+            }
+            if (tempFile != null && tempFile.Handle != null)
+            {
+                tempFile.Handle.Dispose();
+            }
+        }
+    }
+
     // Pre-ACL scan: pre-existing hard links are checked and handled (marker
-    // entries unlinked/recreated, other hard-linked files fail closed), and
-    // unopenable children fail closed before any root ACL write. Concurrent
+    // entries unlinked/recreated; hard-linked files strictly inside venv/ or
+    // uv-cache/ replaced by copies; all other hard-linked files fail closed),
+    // and unopenable children fail closed before any root ACL write. Concurrent
     // replacement during the run is outside this script's guarantee.
     public static void PrepareTree(FreeproxyVerifiedHandle rootHandle)
     {
@@ -937,10 +1731,18 @@ public static class FreeproxyFsNative
         {
             throw new IOException("Root handle is missing.");
         }
-        PrepareDirectory(rootHandle);
+        string rootFinal = NormalizePath(rootHandle.FinalPath);
+        if (String.IsNullOrEmpty(rootFinal))
+        {
+            throw new IOException("Root path is missing.");
+        }
+        PrepareDirectory(rootHandle, rootFinal);
     }
 
-    private static void PrepareDirectory(FreeproxyVerifiedHandle directoryHandle)
+    private static void PrepareDirectory(
+        FreeproxyVerifiedHandle directoryHandle,
+        string rootFinal
+    )
     {
         string directoryPath = directoryHandle.FinalPath;
         AssertIdentity(directoryHandle, directoryPath);
@@ -970,6 +1772,11 @@ public static class FreeproxyFsNative
                         DeleteEntryOnly(entryPath, directoryPath, name);
                         continue;
                     }
+                    if (IsRepairableHardLinkPath(child.FinalPath, rootFinal))
+                    {
+                        RepairHardLinkedFile(child, directoryPath, name);
+                        continue;
+                    }
                     throw new IOException(
                         "Refusing hard-linked file in protected tree: " + entryPath
                     );
@@ -988,7 +1795,7 @@ public static class FreeproxyFsNative
                     );
                     try
                     {
-                        PrepareDirectory(pinned);
+                        PrepareDirectory(pinned, rootFinal);
                     }
                     finally
                     {
@@ -1508,6 +2315,15 @@ function New-PrivateRootSecurity {
     return $security
 }
 
+function New-PrivateRepairTemp {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ParentFinal
+    )
+
+    return [FreeproxyFsNative]::CreatePrivateTemp($ParentFinal)
+}
+
 # Allow dot-sourcing in tests without touching the filesystem.
 if ($MyInvocation.InvocationName -eq '.') {
     return
@@ -1699,14 +2515,14 @@ try {
             if ($null -ne $existing) {
                 if ($existing.NumberOfLinks -ne 1) {
                     # Never write through or relabel a hard-linked marker; unlink it.
-                    $existing.DeleteOnClose()
+                    $existing.UnlinkEntryOnCloseIgnoringReadOnly()
                     $existing.Dispose()
                     $existing = $null
                 } else {
                     $existingSecurity = ConvertTo-FileSystemSecurity -Descriptor $existing.ReadSecurityDescriptor() -IsDirectory $false
                     $existingOwner = Get-OwnerSidValue -Acl $existingSecurity
                     if (-not (Test-MarkerOwnerAllowed -Sid $existingOwner)) {
-                        $existing.DeleteOnClose()
+                        $existing.UnlinkEntryOnCloseIgnoringReadOnly()
                         $existing.Dispose()
                         $existing = $null
                     } else {
@@ -1765,7 +2581,7 @@ try {
                 '.freeproxy-acl-v1'
             )
             if ($null -ne $legacyHandle) {
-                $legacyHandle.DeleteOnClose()
+                $legacyHandle.UnlinkEntryOnCloseIgnoringReadOnly()
             }
         } finally {
             if ($null -ne $legacyHandle) {
@@ -1778,9 +2594,10 @@ try {
     # Pre-ACL scan of pre-existing hard links and unopenable children before
     # any ACL write: marker hard links are unlinked so changing a
     # directory DACL cannot propagate inherited ACEs to a victim through them,
-    # and any other hard link or unopenable entry fails closed before the root
-    # DACL write. Concurrent replacement during the run is outside the
-    # guarantee of this script.
+    # hard-linked files strictly inside venv/ or uv-cache/ are replaced by
+    # independent copies, and any other hard link or unopenable entry fails
+    # closed before the root DACL write. Concurrent replacement during the run
+    # is outside the guarantee of this script.
     [FreeproxyFsNative]::PrepareTree($rootHandle)
     [FreeproxyFsNative]::AssertIdentity($rootHandle, $fullPath)
     Set-HandlePrivateAcl -Handle $rootHandle -IsRoot $true

@@ -663,6 +663,16 @@ a:hover {
   line-height: 22px;
 }
 
+.data-dir-hint {
+  display: none;
+  flex: none;
+  min-height: 0;
+}
+
+.data-dir-hint:target {
+  display: block;
+}
+
 .tag {
   display: inline-flex;
   align-items: center;

@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::Url;
@@ -11,6 +13,40 @@ const POSIX_APP_NAME: &str = "freeproxy";
 const HOME_ENV: &str = "FP_HOME";
 #[cfg(windows)]
 pub const ACL_SCRIPT_RESOURCE: &str = "restrict-acl.ps1";
+#[cfg(windows)]
+pub const ACL_SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Startup data-directory failure with a stable, safe code for the error page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrepareError {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl PrepareError {
+    const fn new(code: &'static str, message: &'static str) -> Self {
+        Self { code, message }
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    #[allow(dead_code)]
+    pub fn message(&self) -> &'static str {
+        self.message
+    }
+
+    /// Fallback for an unexpected panic in the preparation helper; maps onto a
+    /// stable existing code so the preparing window is always released.
+    #[cfg(windows)]
+    pub const fn preparation_panicked() -> Self {
+        Self::new(
+            "acl_script_wait_failed",
+            "cannot wait for the ACL helper script",
+        )
+    }
+}
 const DOWNLOAD_STATE_LIMIT: u64 = 64 * 1024;
 const DOWNLOAD_STATES: &[&str] = &[
     "idle",
@@ -270,9 +306,13 @@ pub fn current_app_home() -> PathBuf {
     app_home_from(&|name| std::env::var(name).ok(), cfg!(windows))
 }
 
-fn powershell_program(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
-    let root = env_trimmed(get, "SystemRoot")
-        .ok_or_else(|| "SystemRoot is not set; cannot locate Windows PowerShell".to_string())?;
+fn powershell_program(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, PrepareError> {
+    let root = env_trimmed(get, "SystemRoot").ok_or_else(|| {
+        PrepareError::new(
+            "powershell_missing",
+            "SystemRoot is not set; cannot locate Windows PowerShell",
+        )
+    })?;
     Ok(PathBuf::from(root)
         .join("System32")
         .join("WindowsPowerShell")
@@ -314,15 +354,15 @@ fn windows_acl_boundary(
 /// Reject a link-like data directory or ancestor strictly below *boundary*.
 /// With no trusted boundary, walk every ancestor up to the volume/share root.
 #[cfg(windows)]
-fn validate_no_link_like_below(app_home: &Path, boundary: Option<&Path>) -> Result<(), String> {
+fn validate_no_link_like_below(app_home: &Path, boundary: Option<&Path>) -> Result<(), PrepareError> {
     let found = match boundary {
         Some(boundary) => first_link_like_below_boundary_with(app_home, boundary, &is_link_like),
         None => walk_link_like(app_home, None),
     };
     match found {
-        Some(link) => Err(format!(
-            "the data directory path contains a link or junction: {}",
-            link.display()
+        Some(_) => Err(PrepareError::new(
+            "data_dir_link",
+            "the data directory path contains a link or junction",
         )),
         None => Ok(()),
     }
@@ -356,7 +396,7 @@ fn restrict_acl_command_from(
 pub fn restrict_acl_command(
     script: &Path,
     data_dir: &Path,
-) -> Result<std::process::Command, String> {
+) -> Result<std::process::Command, PrepareError> {
     let program = powershell_program(&|name| std::env::var(name).ok())?;
     Ok(restrict_acl_command_from(&program, script, data_dir))
 }
@@ -398,7 +438,7 @@ pub struct AppHomeGuard {
 }
 
 #[cfg(windows)]
-fn open_directory_handle(path: &Path, share_delete: bool) -> Result<fs::File, String> {
+fn open_directory_handle(path: &Path, share_delete: bool) -> Result<fs::File, PrepareError> {
     use std::os::windows::fs::OpenOptionsExt;
     let share_mode = if share_delete {
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
@@ -410,7 +450,12 @@ fn open_directory_handle(path: &Path, share_delete: bool) -> Result<fs::File, St
         .share_mode(share_mode)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .map_err(|_| "cannot open the application data directory".to_string())
+        .map_err(|_| {
+            PrepareError::new(
+                "data_dir_open_failed",
+                "cannot open the application data directory",
+            )
+        })
 }
 
 #[cfg(windows)]
@@ -442,32 +487,47 @@ extern "system" {
 fn verify_directory_handle(
     handle: &fs::File,
     expected: Option<DirIdentity>,
-) -> Result<DirIdentity, String> {
+) -> Result<DirIdentity, PrepareError> {
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::AsRawHandle;
-    let metadata = handle
-        .metadata()
-        .map_err(|_| "cannot inspect the application data directory".to_string())?;
+    let metadata = handle.metadata().map_err(|_| {
+        PrepareError::new(
+            "data_dir_verify_failed",
+            "cannot inspect the application data directory",
+        )
+    })?;
     let attributes = metadata.file_attributes();
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err("the application data directory is a link or junction".to_string());
+        return Err(PrepareError::new(
+            "data_dir_link",
+            "the application data directory is a link or junction",
+        ));
     }
     if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-        return Err("the application data directory is not a directory".to_string());
+        return Err(PrepareError::new(
+            "data_dir_not_directory",
+            "the application data directory is not a directory",
+        ));
     }
     let mut info = ByHandleFileInformation::default();
     // SAFETY: `info` is a valid, writable BY_HANDLE_FILE_INFORMATION buffer
     // and `handle` stays open for the duration of the call.
     let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) };
     if ok == 0 {
-        return Err("cannot read the application data directory identity".to_string());
+        return Err(PrepareError::new(
+            "data_dir_verify_failed",
+            "cannot read the application data directory identity",
+        ));
     }
     let identity = DirIdentity {
         volume_serial_number: info.volume_serial_number,
         file_index: (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
     };
     if expected.is_some_and(|expected| expected != identity) {
-        return Err("the application data directory changed during ACL setup".to_string());
+        return Err(PrepareError::new(
+            "data_dir_changed",
+            "the application data directory changed during ACL setup",
+        ));
     }
     Ok(identity)
 }
@@ -477,7 +537,7 @@ fn verify_directory_handle(
 pub fn prepare_windows_data_dir(
     app_home: &Path,
     acl_script: Option<&Path>,
-) -> Result<AppHomeGuard, String> {
+) -> Result<AppHomeGuard, PrepareError> {
     let boundary = windows_acl_boundary(&|name| std::env::var(name).ok(), app_home);
     prepare_windows_data_dir_with_boundary(app_home, acl_script, boundary.as_deref())
 }
@@ -487,24 +547,80 @@ fn prepare_windows_data_dir_with_boundary(
     app_home: &Path,
     acl_script: Option<&Path>,
     boundary: Option<&Path>,
-) -> Result<AppHomeGuard, String> {
-    let script = acl_script.ok_or_else(|| "the ACL helper script is missing".to_string())?;
+) -> Result<AppHomeGuard, PrepareError> {
+    prepare_windows_data_dir_bounded(app_home, acl_script, boundary, ACL_SCRIPT_TIMEOUT)
+}
+
+#[cfg(windows)]
+fn prepare_windows_data_dir_bounded(
+    app_home: &Path,
+    acl_script: Option<&Path>,
+    boundary: Option<&Path>,
+    timeout: Duration,
+) -> Result<AppHomeGuard, PrepareError> {
+    use crate::process::{wait_child_bounded, BoundedOutcome, KillMode, MAX_OUTPUT_BYTES};
+
+    let script = acl_script.ok_or_else(|| {
+        PrepareError::new("acl_script_missing", "the ACL helper script is missing")
+    })?;
     if !script.is_file() {
-        return Err("the ACL helper script is missing".to_string());
+        return Err(PrepareError::new(
+            "acl_script_missing",
+            "the ACL helper script is missing",
+        ));
     }
     validate_no_link_like_below(app_home, boundary)?;
-    fs::create_dir_all(app_home)
-        .map_err(|_| "cannot create the application data directory".to_string())?;
+    fs::create_dir_all(app_home).map_err(|_| {
+        PrepareError::new(
+            "data_dir_create_failed",
+            "cannot create the application data directory",
+        )
+    })?;
     let handle = open_directory_handle(app_home, false)?;
     let identity = verify_directory_handle(&handle, None)?;
-    let status = restrict_acl_command(script, app_home)?
+    let mut child = restrict_acl_command(script, app_home)?
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|_| "cannot run the ACL helper script".to_string())?;
-    if !status.success() {
-        return Err("the ACL helper script failed".to_string());
+        .spawn()
+        .map_err(|_| {
+            PrepareError::new(
+                "acl_script_spawn_failed",
+                "cannot run the ACL helper script",
+            )
+        })?;
+    match wait_child_bounded(
+        &mut child,
+        Some(timeout),
+        MAX_OUTPUT_BYTES,
+        None,
+        KillMode::Tree,
+    ) {
+        BoundedOutcome::Completed(output) if output.success => {}
+        BoundedOutcome::Completed(_) | BoundedOutcome::OutputLimitExceeded => {
+            return Err(PrepareError::new(
+                "acl_script_failed",
+                "the ACL helper script failed",
+            ));
+        }
+        BoundedOutcome::TimedOut => {
+            return Err(PrepareError::new(
+                "acl_script_timeout",
+                "the ACL helper script timed out",
+            ));
+        }
+        BoundedOutcome::SpawnFailed => {
+            return Err(PrepareError::new(
+                "acl_script_spawn_failed",
+                "cannot run the ACL helper script",
+            ));
+        }
+        BoundedOutcome::WaitFailed => {
+            return Err(PrepareError::new(
+                "acl_script_wait_failed",
+                "cannot wait for the ACL helper script",
+            ));
+        }
     }
     let reopened = open_directory_handle(app_home, true)?;
     verify_directory_handle(&reopened, Some(identity))?;
@@ -592,6 +708,22 @@ pub fn launcher_url() -> Url {
         "tauri://localhost/index.html"
     };
     Url::parse(raw).expect("static launcher URL")
+}
+
+/// Classify a bundled app page URL for the CI readiness marker.
+pub fn page_marker_value(url: &Url) -> &'static str {
+    match url.path() {
+        "/" | "/index.html" => "launcher",
+        "/data-dir-error.html" => "error",
+        "/preparing.html" => "preparing",
+        _ => "other",
+    }
+}
+
+/// Only terminal page markers may overwrite the CI readiness marker file so a
+/// late `preparing` or foreign page load cannot replace `launcher`/`error`.
+pub fn page_marker_writable(value: &str) -> bool {
+    matches!(value, "launcher" | "error")
 }
 
 fn optional_bytes(map: &serde_json::Map<String, Value>, key: &str) -> Result<Value, ()> {
@@ -750,9 +882,11 @@ mod tests {
             Ok(expected)
         );
         let blank = env_map(&[("SystemRoot", "  ")]);
-        assert!(powershell_program(&|name| blank.get(name).cloned()).is_err());
+        let blank_error = powershell_program(&|name| blank.get(name).cloned()).unwrap_err();
+        assert_eq!(blank_error.code(), "powershell_missing");
         let missing = env_map(&[]);
-        assert!(powershell_program(&|name| missing.get(name).cloned()).is_err());
+        let missing_error = powershell_program(&|name| missing.get(name).cloned()).unwrap_err();
+        assert_eq!(missing_error.code(), "powershell_missing");
     }
 
     #[test]
@@ -889,9 +1023,10 @@ mod tests {
         fs::write(&script, "exit 0\n").unwrap();
         let error = prepare_windows_data_dir_with_boundary(&home, Some(&script), Some(&boundary))
             .expect_err("junction ancestor must fail closed");
+        assert_eq!(error.code(), "data_dir_link");
         assert!(
-            error.contains("link") || error.contains("junction"),
-            "{error}"
+            error.message().contains("link") || error.message().contains("junction"),
+            "{error:?}"
         );
         assert!(!home.exists());
         assert!(!outside.join("data").exists());
@@ -934,9 +1069,10 @@ mod tests {
         fs::write(&script, "exit 0\n").unwrap();
         let error = prepare_windows_data_dir_with_boundary(&home, Some(&script), None)
             .expect_err("junction ancestor outside trusted boundary must fail closed");
+        assert_eq!(error.code(), "data_dir_link");
         assert!(
-            error.contains("link") || error.contains("junction"),
-            "{error}"
+            error.message().contains("link") || error.message().contains("junction"),
+            "{error:?}"
         );
         assert!(!home.exists());
         assert!(!outside.join("data").exists());
@@ -962,14 +1098,16 @@ mod tests {
         ));
         let home = dir.join("data");
         let error = prepare_windows_data_dir(&home, None).unwrap_err();
-        assert!(error.contains("ACL"));
+        assert_eq!(error.code(), "acl_script_missing");
+        assert!(error.message().contains("ACL"));
         assert!(!home.exists());
 
         let failing = dir.join("restrict-acl.ps1");
         fs::create_dir_all(&dir).unwrap();
         fs::write(&failing, "exit 7\n").unwrap();
         let error = prepare_windows_data_dir(&home, Some(&failing)).unwrap_err();
-        assert!(error.contains("ACL"));
+        assert_eq!(error.code(), "acl_script_failed");
+        assert!(error.message().contains("ACL"));
         assert!(home.is_dir());
 
         fs::write(&failing, "exit 0\n").unwrap();
@@ -1029,10 +1167,79 @@ mod tests {
         let second = open_directory_handle(&second_dir, false).unwrap();
         let error = verify_directory_handle(&second, Some(identity))
             .expect_err("different directory must not match the recorded identity");
-        assert!(error.contains("changed during ACL setup"), "{error}");
+        assert_eq!(error.code(), "data_dir_changed");
+        assert!(
+            error.message().contains("changed during ACL setup"),
+            "{error:?}"
+        );
         drop(first);
         drop(second);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_windows_data_dir_times_out_on_hanging_acl_script() {
+        let dir = std::env::temp_dir().join(format!(
+            "freeproxy-rust-test-acl-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let boundary = dir.join("boundary");
+        let home = boundary.join("data");
+        fs::create_dir_all(&boundary).unwrap();
+        let script = dir.join("restrict-acl.ps1");
+        fs::write(&script, "Start-Sleep -Seconds 60\n").unwrap();
+        let started = std::time::Instant::now();
+        let error =
+            prepare_windows_data_dir_bounded(&home, Some(&script), Some(&boundary), Duration::from_secs(2))
+                .expect_err("hanging ACL helper must time out");
+        assert_eq!(error.code(), "acl_script_timeout");
+        assert_eq!(error.message(), "the ACL helper script timed out");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "bounded ACL wait took {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn acl_script_timeout_is_two_minutes() {
+        assert_eq!(ACL_SCRIPT_TIMEOUT, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn page_marker_value_maps_bundled_pages() {
+        for (raw, expected) in [
+            ("http://tauri.localhost/", "launcher"),
+            ("http://tauri.localhost/index.html", "launcher"),
+            ("tauri://localhost/", "launcher"),
+            ("tauri://localhost/index.html", "launcher"),
+            (
+                "http://tauri.localhost/data-dir-error.html#data_dir_link",
+                "error",
+            ),
+            ("tauri://localhost/preparing.html", "preparing"),
+            ("http://tauri.localhost/other.html", "other"),
+            ("http://127.0.0.1:8080/ui", "other"),
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(page_marker_value(&url), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn page_marker_only_records_terminal_pages() {
+        assert!(page_marker_writable("launcher"));
+        assert!(page_marker_writable("error"));
+        for value in ["preparing", "other", "", "Launcher"] {
+            assert!(!page_marker_writable(value), "{value:?}");
+        }
     }
 
     #[test]

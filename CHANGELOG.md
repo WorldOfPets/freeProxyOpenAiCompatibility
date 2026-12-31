@@ -12,18 +12,19 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 
 ### Added
 
-- Desktop Windows release packaging (#213): NSIS current-user installer under
-  `%LOCALAPPDATA%\FreeProxyAPI` with embedded WebView2 bootstrapper and a
-  delete-data uninstall hook, desktop data moved to `%LOCALAPPDATA%\FreeProxyAPI\data`
-  (no migration; Windows desktop never shipped), handle-based
-  `restrict-acl.ps1` ACL setup (reparse/alias checks; each run repairs root and
-  accessible descendants; pre-existing hard-linked non-markers and unopenable
-  children fail closed before root ACL write; hard-linked markers recreated;
-  concurrent replacement outside guarantee), `delete-app-data.ps1` stopping
-  processes before retried deletion, CI silent-install/delete-data smoke and
-  ACL SID checks, release AppImage/NSIS with unsigned SmartScreen note and
-  `SHA256SUMS`, xvfb real-window
-  geometry check, launcher screenshots and docs.
+- Desktop Windows release (#213): NSIS per-user installer in
+  `%LOCALAPPDATA%\FreeProxyAPI` (WebView2 bootstrapper, delete-data uninstall
+  hook), desktop data in `%LOCALAPPDATA%\FreeProxyAPI\data` (no migration;
+  never shipped), handle-based `restrict-acl.ps1` ACL setup (reparse/alias
+  checks; each run repairs root and children; markers (read-only too) recreated;
+  temp copies get private DACL; `venv`/`uv-cache` hard links copied (attributes,
+  creation/mtime; last access may change on read), outside links untouched;
+  other hard links/unopenable
+  children fail closed before root ACL write; uv copy link mode; concurrent
+  replacement outside guarantee),
+  `delete-app-data.ps1` stops processes (timeout after first kill), retried
+  deletion, CI silent-install/delete-data, ACL SID checks, AppImage/NSIS,
+  SmartScreen note, `SHA256SUMS`, xvfb check, screenshots, docs.
 - Sticky chat for OpenCode sessions: shipped `config/providers.json` and
   `config/providers.docker.json` enable `chat_reuse` for native `deepseek`,
   `freeproxy-opencode` installs a managed `.opencode/plugins/freeproxy-sticky/index.ts`

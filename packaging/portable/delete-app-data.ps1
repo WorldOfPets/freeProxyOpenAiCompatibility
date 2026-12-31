@@ -12,7 +12,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [string]$DataDir
+    [string]$DataDir,
+    [ValidateRange(1, 2147483647)]
+    [int]$StopTimeoutSeconds = 10
 )
 
 $ErrorActionPreference = 'Stop'
@@ -319,13 +321,15 @@ try {
         $taskkill = Join-Path $systemRoot 'System32\taskkill.exe'
     }
 
-    $killDeadline = (Get-Date).AddSeconds(10)
+    # Start the stop timeout only after the first kill attempt so CIM/WMI
+    # snapshot latency is not charged against the wait.
+    $killDeadline = $null
     while ($true) {
         $processes = @(Get-ProcessesUnderPath -Prefix $prefix)
         if ($processes.Count -eq 0) {
             break
         }
-        if ((Get-Date) -ge $killDeadline) {
+        if ($null -ne $killDeadline -and (Get-Date) -ge $killDeadline) {
             $pids = @($processes | ForEach-Object { $_.ProcessId }) -join ','
             throw "Processes still running from data directory (PIDs $pids)."
         }
@@ -339,6 +343,9 @@ try {
                     # Re-checked on the next loop iteration.
                 }
             }
+        }
+        if ($null -eq $killDeadline) {
+            $killDeadline = (Get-Date).AddSeconds($StopTimeoutSeconds)
         }
         Start-Sleep -Milliseconds 300
     }

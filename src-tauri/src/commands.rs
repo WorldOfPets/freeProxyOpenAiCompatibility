@@ -403,7 +403,7 @@ fn stop_result(state: &AppState, value: Value) -> Value {
     value
 }
 
-fn close_old_window(app: &AppHandle, label: &str) {
+pub(crate) fn close_old_window(app: &AppHandle, label: &str) {
     if let Some(old) = app.get_webview_window(label) {
         if old.close().is_err() {
             let _ = old.destroy();

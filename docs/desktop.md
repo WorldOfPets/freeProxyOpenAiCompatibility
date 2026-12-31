@@ -1,6 +1,6 @@
 # Desktop-приложение FreeProxyAPI
 
-Tauri v2 поверх шлюза и `/ui`: лаунчер, мастер, шлюз, входы, браузер, OpenCode.
+Tauri v2 поверх шлюза и `/ui`.
 
 ## Архитектура
 
@@ -11,12 +11,12 @@ Tauri v2 поверх шлюза и `/ui`: лаунчер, мастер, шлю�
   `window.isTauri === true` и `window.__TAURI__.core.invoke` ставится `html[data-runtime="desktop"]` и
   `window.freeProxy.invoke`; веб не меняется, десктопные `desktop-*.js`/CSS скрыты.
 
-Одно видимое окно: `main` при старте, `main-<n>` на переходах лаунчер ↔ `/ui` (скрытое, фокус, закрытие старого; метки уникальны). 1180x780, минимум 960x640, центр.
+Одно видимое окно: `main` при старте, `main-<n>` на переходах лаунчер ↔ `/ui` (скрытое, фокус, закрытие старого). 1180x780, минимум 960x640, центр.
 Навигация: только локальный origin (`tauri://localhost` POSIX, `http://tauri.localhost` Windows) и loopback-origin `/ui`/`/ui/*`; внешние ссылки: opener, новые окна запрещены.
 
 ## Встроенный runtime
 
-`runtime.zip` (`runtime_pins.json`: CPython 3.12.16 `install_only_stripped`) содержит Python/зависимости/wheel, `runtime_manifest.json`, `.env.example`, `config/providers.json`, `examples/opencode*.jsonc`;
+`runtime.zip` (`runtime_pins.json`: CPython 3.12.16 `install_only_stripped`): Python/зависимости/wheel, `runtime_manifest.json`, `.env.example`, `config/providers.json`, `examples/opencode*.jsonc`;
 entrypoint `<runtime>/python/python.exe` (Windows) или `<runtime>/python/bin/python3` (Linux).
 
 Python: `paths.runtime_root()` требует рядом с `sys.prefix` обычный `runtime_manifest.json` ≤64 KiB (`schema_version:1`, строки `platform`/`entrypoint`/версий); `paths.runtime_asset()` отклоняет ссылки/выход за resolved-root.
@@ -32,7 +32,7 @@ Rust: лаунчер задаёт `FP_HOME` (Windows desktop: `%LOCALAPPDATA%\Fr
 
 Команды: `<entrypoint> -I -m freeproxy.contract.cli <args>`, cwd, `FP_HOME`, `FP_STATE_DIR=<FP_HOME>/state`; stdout: JSON-envelope (`backend_unavailable` при сбое запуска/разбора; ctl-envelope: как есть), секреты не логируются;
 stdout/stderr ≤4 MiB (`backend_unavailable` при переполнении, у задач). Таймауты: start/restart/stop 240/180 с (`start_timeout` + `timeout_seconds`), status 30 с, settings 15 с, deps-check 60 с, release-info 30 с, остальные 60 с (`backend_timeout`);
-процесс убивается и дожидается.
+процесс убивается, ожидание.
 
 ## Пользовательские сценарии
 
@@ -53,7 +53,7 @@ stdout/stderr ≤4 MiB (`backend_unavailable` при переполнении, �
   `init` сохраняет админ-ключ без `FP_LOCAL_UI=1` при явном `FP_LOCAL_UI=false` или непустом `FP_ADMIN_API_KEY` (небезопасные `FP_HOST`/proxy).
 - Блок шлюза: статус, запуск/стоп/перезапуск, ошибки (`port_in_use`, `start_timeout`,
   `state_busy`, `gateway_missing`, `backend_unavailable`); пауза: «Настройки -> Дополнительно».
-- OpenCode: статус/версия, подтверждение (URL/файл/SHA-256/каталог), проверка суммы/установка, `opencode.jsonc`/плагин без ключа, терминал/fallback-команда, ручной путь. IPC `opencode_launch` игнорирует `base_url`/`allow_insecure_http`.
+- OpenCode: статус/версия, подтверждение (URL/файл/SHA-256/каталог), сумма/установка, `opencode.jsonc`/плагин без ключа, терминал/fallback-команда, ручной путь. IPC `opencode_launch` игнорирует `base_url`/`allow_insecure_http`.
 - Настройки: «Браузер», «Данные приложения» (`fp_home`, предупреждение о токенах), диагностика; «Сервисы»: фоновая `auth` с ручной проверкой.
 
 Данные (`FP_HOME`): `.env`, `secrets/`, `state/`, runtime; не пересылать. Windows desktop `data/` вложен в portable-дефолт
@@ -82,25 +82,27 @@ restart/cancel/выход останавливают и ждут reap. POSIX SIG
 - CSP лаунчера/`/ui`: `connect-src 'self' ipc: http://ipc.localhost`; без `unsafe-inline`/`unsafe-eval`.
 - Нет shell/fs-плагинов: файлы/терминал открывает Rust.
 - `pick_executable`: только файл; капча/вход вручную.
-- Windows: до распаковки runtime `FP_HOME` создаётся и получает приватный ACL (`packaging/portable/restrict-acl.ps1` resource,
-  `-Path <FP_HOME>`; handle-based DACL, reparse/алиасы/subst отклоняются, владелец проверяется/чинится; каждый запуск
-  чинит доступных root и потомков; неоткрываемый файл/каталог до записи DACL прерывает запуск (без нового маркера,
-  root ACL прежний) до исправления/удаления; предсуществующие hard links: не-маркеры отклоняются, маркеры
-  пересоздаются; подмена при запуске вне гарантии; `.freeproxy-acl-v2`: fingerprint, не пропуск; после скрипта
-  каталог переоткрывается со сверкой identity; handle `data` удерживается при работе приложения
-  (переименование/удаление невозможно); ошибка: `data-dir-error.html`, fail closed).
+- Windows: до распаковки runtime `FP_HOME` получает приватный ACL (`restrict-acl.ps1`, `-Path <FP_HOME>`;
+  handle-based DACL, reparse/алиасы/subst отклоняются, владелец проверяется/чинится; запуск чинит доступных
+  root/потомков; неоткрываемый файл/каталог прерывает запуск без маркера/смены root ACL; hard links: read-only
+  маркеры отвязываются/пересоздаются, файлы в `venv/`/`uv-cache/` заменяются независимыми копиями (приватный
+  защищённый DACL; атрибуты/Creation/LastWrite; LastAccess может обновиться; внешняя ссылка цела; сбой возвращает
+  бэкап), остальные отклоняются; `_bootstrap.cmd` форсирует `UV_LINK_MODE=copy`/`--link-mode copy`; подмена при
+  запуске вне гарантии; `.freeproxy-acl-v2`: fingerprint, не пропуск; скрипт ≤120 с (kill дерева); каталог
+  переоткрывается со сверкой identity; handle `data` удерживается; старт: `preparing.html`, окно нельзя закрыть
+  до конца подготовки; ошибка: `data-dir-error.html#<code>` с подсказкой, fail closed).
 
 ## Сборка и проверки
 
-Чистая машина: AppImage требует `libwebkit2gtk-4.1-0`, `libgtk-3-0`, FUSE2/`libfuse2` или `--appimage-extract-and-run`;
-Windows NSIS (`tauri.windows.conf.json`: `nsis`, `currentUser`, hook `windows/installer-hooks.nsh`, встроенный WebView2
-bootstrapper (качает Evergreen, нужен интернет; сбой: сообщение/прерывание) ставится без администратора в
+AppImage требует `libwebkit2gtk-4.1-0`, `libgtk-3-0`, FUSE2/`libfuse2` или `--appimage-extract-and-run`;
+Windows NSIS (`tauri.windows.conf.json`: `nsis`, `currentUser`, hook `windows/installer-hooks.nsh`, WebView2
+bootstrapper (качает Evergreen; сбой: сообщение/прерывание) ставится без администратора в
 `%LOCALAPPDATA%\FreeProxyAPI` (`/S` тихо), не подписан: SmartScreen «Неизвестный издатель»; деинсталляция удаляет
 программу; `%LOCALAPPDATA%\FreeProxyAPI\data` сохраняется, если не выбран чекбокс «Удалить данные приложения» или
 `/S /DELETEAPPDATA` (helper `delete-app-data.ps1` проверяет приложение, останавливает процессы под `data/`
-(включая gateway), удаляет с повторами; ошибка удаления прерывает деинсталляцию (программа/реестр/ярлыки
-остаются; данные могут удалиться частично); ошибка: тихо - в консоль (если есть), интерактивно: сообщение,
-`/P` молча; обычный `uninstall.exe /S` (NSIS-обёртка) всё равно даёт код 0; код 2 при неэкранированном
+(включая gateway), удаляет с повторами; ошибка прерывает деинсталляцию (программа/реестр/ярлыки
+остаются; данные могут удалиться частично); ошибка: тихо - в консоль, интерактивно: сообщение,
+`/P` молча; обычный `uninstall.exe /S` (NSIS-обёртка) даёт код 0; код 2 при неэкранированном
 `_?=<каталог установки>` последним аргументом (копия нужна, чтобы удалить каталог установки);
 родительский каталог portable и обновление данные не трогают).
 
@@ -114,14 +116,14 @@ uv run pytest -q tests/test_desktop_ui.py tests/test_runtime_layout.py
 
 CLI: `@tauri-apps/cli` 2.13.1 в `src-tauri/package-lock.json`; runtime.zip, `target/`, `node_modules/` gitignored.
 CI `desktop-nsis` (`windows-latest`) и `desktop-appimage` (`ubuntu-22.04`): Rust 1.100.1, runtime, `npm ci`,
-`cargo test --locked`, `npm run tauri build`, SHA-256 `runtime.zip`; AppImage `--appimage-extract`; NSIS: `/S`, staging
-smoke, запуск exe, ACL owner/SID (`Get-Acl`), деинсталляция `/S` (данные сохранены), `/S /DELETEAPPDATA` (удалён
-`data/`, фейковый процесс остановлен) и отказ `/DELETEAPPDATA` на junction в `data` (код 2, программа/данные целы).
-`release.yml` публикует AppImage/NSIS с portable, `SHA256SUMS`, attestations; CycloneDX SBOM: только у portable-архивов.
+`cargo test --locked`, `npm run tauri build`, SHA-256 `runtime.zip`; AppImage `--appimage-extract`; NSIS `/S`, staging
+smoke, запуск exe, ACL owner/SID (`Get-Acl`), деинсталляция `/S` (данные целы), `/S /DELETEAPPDATA` (удалён
+`data/`, фейковый процесс убит) и отказ `/DELETEAPPDATA` на junction в `data` (код 2, программа/данные целы).
+`release.yml`: AppImage/NSIS с portable, `SHA256SUMS`, attestations; CycloneDX SBOM только у portable-архивов.
 
 Реальное окно: job `desktop-window` (`ui-layout.yml`, `ubuntu-22.04`, `xvfb`, `pull_request` по paths) собирает
 debug-бинарник, запускает `xvfb-run` с `WEBKIT_DISABLE_COMPOSITING_MODE=1`, проверяет pid/`_NET_WM_NAME`/`xdotool`/
-`xprop` (1180x780, минимум 960x640) и сохраняет скриншот артефактом `desktop-window-screenshot`.
+`xprop` (1180x780, минимум 960x640), сохраняет скриншот артефактом `desktop-window-screenshot`.
 Локально:
 
 ```bash
@@ -148,5 +150,5 @@ uv run python scripts/desktop_ui_screenshots.py
 - Windows NSIS и AppImage не подписаны; MSI/macOS нет.
 - CI не проверяет чистую VM, чекбокс удаления, обновление поверх; вручную: вход/
   капча, сообщение, OpenCode, чекбокс, `/S /DELETEAPPDATA`, без WebView2: см. CONTRIBUTING.
-- CI-окно под xvfb проверяет pid/размер/скриншот; сценарии: `check_desktop_ui.py` (fake bridge).
-- Трея нет; закрытие окна завершает приложение, шлюз остаётся.
+- xvfb-окно проверяет pid/размер/скриншот; сценарии: `check_desktop_ui.py` (fake bridge).
+- Трея нет; закрытие окна завершает приложение, шлюз живёт.

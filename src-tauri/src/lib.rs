@@ -7,15 +7,21 @@ mod platform;
 mod process;
 mod runtime;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use jobs::Jobs;
 use runtime::RuntimeInfo;
 use tauri::path::BaseDirectory;
-use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
+use tauri::{
+    AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+
+#[cfg(windows)]
+const DATA_DIR_ERROR_PAGE: &str = "data-dir-error.html";
+const PREPARING_WINDOW_LABEL: &str = "main";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowKind {
@@ -44,6 +50,7 @@ pub struct AppState {
     pub jobs: Jobs,
     runtime: Mutex<Option<RuntimeInfo>>,
     lifecycle_busy: Arc<AtomicBool>,
+    preparing: AtomicBool,
     pub(crate) init_lock: Mutex<()>,
     gateway_origin: Mutex<Option<platform::GatewayOrigin>>,
     home_guard: Mutex<Option<platform::AppHomeGuard>>,
@@ -72,6 +79,7 @@ impl AppState {
             jobs: Jobs::new(),
             runtime: Mutex::new(None),
             lifecycle_busy: Arc::new(AtomicBool::new(false)),
+            preparing: AtomicBool::new(false),
             init_lock: Mutex::new(()),
             gateway_origin: Mutex::new(None),
             home_guard: Mutex::new(None),
@@ -145,6 +153,89 @@ impl AppState {
     pub fn current_window_label(&self) -> String {
         lock(&self.window_flow).current_label.clone()
     }
+
+    /// True while the Windows ACL preparation runs and the preparing window
+    /// must stay open so the blocking helper is never orphaned.
+    pub fn prepare_in_progress(&self) -> bool {
+        self.preparing.load(Ordering::SeqCst)
+    }
+
+    fn set_prepare_in_progress(&self, value: bool) {
+        self.preparing.store(value, Ordering::SeqCst);
+    }
+}
+
+fn marker_path_in_temp_dir(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(temp) = std::env::temp_dir().canonicalize() else {
+        return false;
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return false;
+    };
+    parent == temp
+}
+
+/// Write `value` to an existing regular marker file or create a new one.
+/// Non-regular entries (symlinks, junctions, directories) are refused so the
+/// marker cannot redirect the write outside the checked temp directory.
+/// Failures stay silent for the caller.
+fn write_marker_value(path: &Path, value: &str) -> bool {
+    use std::fs::{self, OpenOptions};
+    use std::io::{ErrorKind, Write};
+
+    fn open_existing_regular(path: &Path) -> Option<std::fs::File> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.is_file() || platform::is_link_like(path) {
+            return None;
+        }
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .ok()
+    }
+
+    let mut file = match fs::symlink_metadata(path) {
+        Ok(_) => match open_existing_regular(path) {
+            Some(file) => file,
+            None => return false,
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    match open_existing_regular(path) {
+                        Some(file) => file,
+                        None => return false,
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+    file.write_all(value.as_bytes()).is_ok()
+}
+
+fn write_test_page_marker(url: &tauri::Url) {
+    let value = platform::page_marker_value(url);
+    if !platform::page_marker_writable(value) {
+        return;
+    }
+    let Some(path) = std::env::var_os("FREEPROXY_TEST_PAGE_MARKER") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    let path = PathBuf::from(path);
+    if !marker_path_in_temp_dir(&path) {
+        return;
+    }
+    let _ = write_marker_value(&path, value);
 }
 
 /// Build one shell window. Every transition uses a fresh, never-reused label.
@@ -164,6 +255,11 @@ pub(crate) fn build_window(
         .min_inner_size(960.0, 640.0)
         .center()
         .visible(visible)
+        .on_page_load(move |_webview, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                write_test_page_marker(payload.url());
+            }
+        })
         .on_navigation(move |url| {
             if platform::navigation_allowed(url, state_for_nav.gateway_origin().as_ref()) {
                 return true;
@@ -190,6 +286,88 @@ pub(crate) fn build_window(
         .build()
 }
 
+#[cfg(windows)]
+fn data_dir_error_url(error: platform::PrepareError) -> WebviewUrl {
+    WebviewUrl::App(format!("{DATA_DIR_ERROR_PAGE}#{}", error.code()).into())
+}
+
+#[cfg(windows)]
+fn data_dir_error_title(code: &str) -> String {
+    format!("FreeProxyAPI - ошибка папки данных ({code})")
+}
+
+/// Release the preparing-window close guard and close that window. The flag is
+/// cleared first so the programmatic close is not blocked by the close handler.
+#[cfg(windows)]
+fn close_preparing_window(app: &AppHandle, state: &Arc<AppState>, label: &str) {
+    state.set_prepare_in_progress(false);
+    commands::close_old_window(app, label);
+}
+
+#[cfg(windows)]
+fn finish_windows_prepare(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    result: Result<platform::AppHomeGuard, platform::PrepareError>,
+) {
+    let mut flow = state.lock_window_flow();
+    let preparing_label = flow.current_label.clone();
+    let label = flow.next_label();
+    match result {
+        Ok(guard) => {
+            state.hold_home_guard(guard);
+            match build_window(
+                app,
+                state,
+                &label,
+                WebviewUrl::App("index.html".into()),
+                false,
+            ) {
+                Ok(window) => match window.show() {
+                    Ok(()) => {
+                        let _ = window.set_focus();
+                        close_preparing_window(app, state, &preparing_label);
+                        flow.current_label = label;
+                        flow.kind = WindowKind::Launcher;
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = window.close();
+                    }
+                },
+                Err(_) => {}
+            }
+            let fallback_label = flow.next_label();
+            if let Ok(window) = build_window(
+                app,
+                state,
+                &fallback_label,
+                WebviewUrl::App(DATA_DIR_ERROR_PAGE.into()),
+                true,
+            ) {
+                let _ = window.set_title("FreeProxyAPI - ошибка запуска");
+                let _ = window.set_focus();
+                close_preparing_window(app, state, &preparing_label);
+                flow.current_label = fallback_label;
+                flow.kind = WindowKind::Launcher;
+            } else {
+                close_preparing_window(app, state, &preparing_label);
+            }
+        }
+        Err(error) => {
+            if let Ok(window) = build_window(app, state, &label, data_dir_error_url(error), true) {
+                let _ = window.set_title(&data_dir_error_title(error.code()));
+                let _ = window.set_focus();
+                close_preparing_window(app, state, &preparing_label);
+                flow.current_label = label;
+                flow.kind = WindowKind::Launcher;
+            } else {
+                close_preparing_window(app, state, &preparing_label);
+            }
+        }
+    }
+}
+
 /// Tauri application entry point.
 pub fn run() {
     tauri::Builder::default()
@@ -206,40 +384,76 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == PREPARING_WINDOW_LABEL
+                    && window
+                        .try_state::<Arc<AppState>>()
+                        .is_some_and(|state| state.prepare_in_progress())
+                {
+                    api.prevent_close();
+                }
+            }
+        })
         .setup(|app| {
             let app_home = platform::current_app_home();
             let runtime_zip = app.path().resolve("runtime.zip", BaseDirectory::Resource).ok();
             let state = AppState::new(app_home, runtime_zip);
             #[cfg(windows)]
             {
+                app.manage(state.clone());
                 let acl_script = app
                     .path()
                     .resolve(platform::ACL_SCRIPT_RESOURCE, BaseDirectory::Resource)
                     .ok();
-                match platform::prepare_windows_data_dir(&state.app_home, acl_script.as_deref()) {
-                    Ok(guard) => state.hold_home_guard(guard),
-                    Err(_) => {
-                        app.manage(state.clone());
-                        build_window(
-                            app.handle(),
-                            &state,
-                            "main",
-                            WebviewUrl::App("data-dir-error.html".into()),
-                            true,
-                        )?;
-                        return Ok(());
+                state.set_prepare_in_progress(true);
+                let preparing = match build_window(
+                    app.handle(),
+                    &state,
+                    PREPARING_WINDOW_LABEL,
+                    WebviewUrl::App("preparing.html".into()),
+                    true,
+                ) {
+                    Ok(window) => window,
+                    Err(error) => {
+                        state.set_prepare_in_progress(false);
+                        return Err(error.into());
                     }
-                }
+                };
+                let _ = preparing.set_focus();
+                let app_home = state.app_home.clone();
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        platform::prepare_windows_data_dir(&app_home, acl_script.as_deref())
+                    }))
+                    .unwrap_or_else(|_| Err(platform::PrepareError::preparation_panicked()));
+                    let finish_handle = app_handle.clone();
+                    let state_for_finish = state.clone();
+                    let state_for_fail = state;
+                    if app_handle
+                        .run_on_main_thread(move || {
+                            finish_windows_prepare(&finish_handle, &state_for_finish, result);
+                        })
+                        .is_err()
+                    {
+                        state_for_fail.set_prepare_in_progress(false);
+                    }
+                });
+                Ok(())
             }
-            app.manage(state.clone());
-            build_window(
-                app.handle(),
-                &state,
-                "main",
-                WebviewUrl::App("index.html".into()),
-                true,
-            )?;
-            Ok(())
+            #[cfg(not(windows))]
+            {
+                app.manage(state.clone());
+                build_window(
+                    app.handle(),
+                    &state,
+                    "main",
+                    WebviewUrl::App("index.html".into()),
+                    true,
+                )?;
+                Ok(())
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::gateway_status,
@@ -293,6 +507,88 @@ mod tests {
         let state = AppState::new(std::env::temp_dir().join("freeproxy-missing-home"), None);
         let error = state.runtime().expect_err("missing runtime");
         assert!(error.contains("missing"));
+    }
+
+    #[test]
+    fn page_marker_value_matches_platform_pages() {
+        for (raw, expected) in [
+            ("http://tauri.localhost/", "launcher"),
+            ("http://tauri.localhost/index.html", "launcher"),
+            (
+                "http://tauri.localhost/data-dir-error.html#data_dir_link",
+                "error",
+            ),
+            ("http://tauri.localhost/preparing.html", "preparing"),
+            ("http://tauri.localhost/elsewhere.html", "other"),
+        ] {
+            let url = tauri::Url::parse(raw).unwrap();
+            assert_eq!(platform::page_marker_value(&url), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn marker_writes_only_into_the_process_temp_dir() {
+        let inside = std::env::temp_dir().join("freeproxy-marker-test.txt");
+        assert!(marker_path_in_temp_dir(&inside));
+        if let Some(parent) = std::env::temp_dir().parent() {
+            let outside = parent.join("freeproxy-marker-test.txt");
+            assert!(!marker_path_in_temp_dir(&outside));
+        }
+    }
+
+    fn unique_temp_marker_path(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "freeproxy-marker-{label}-{}-{nanos}.txt",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn marker_writer_creates_and_overwrites_regular_file() {
+        let path = unique_temp_marker_path("regular");
+        assert!(marker_path_in_temp_dir(&path));
+        assert!(write_marker_value(&path, "launcher"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "launcher");
+        assert!(write_marker_value(&path, "error"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "error");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn marker_writer_skips_existing_non_regular_path() {
+        let dir_path = unique_temp_marker_path("dir");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert!(!write_marker_value(&dir_path, "launcher"));
+        assert!(dir_path.is_dir());
+        let _ = std::fs::remove_dir(&dir_path);
+
+        let target = unique_temp_marker_path("target");
+        std::fs::write(&target, "original").unwrap();
+        let link = unique_temp_marker_path("link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        if linked {
+            assert!(!write_marker_value(&link, "launcher"));
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+            let _ = std::fs::remove_file(&link);
+        }
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn prepare_flag_guards_the_preparing_window() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        assert!(!state.prepare_in_progress());
+        state.set_prepare_in_progress(true);
+        assert!(state.prepare_in_progress());
+        state.set_prepare_in_progress(false);
+        assert!(!state.prepare_in_progress());
     }
 
     #[test]

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -700,6 +701,36 @@ def _acl_test_dir(prefix: str = "acl-test-") -> Path:
     return Path(tempfile.mkdtemp(prefix=prefix, dir=temp_root))
 
 
+def _force_remove_tree(path: Path) -> None:
+    """Remove a test tree even when fixtures carry ReadOnly/Hidden/System."""
+    if not path.exists():
+        return
+    if os.name == "nt":
+        clear_flags = (
+            stat.FILE_ATTRIBUTE_READONLY | stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM
+        )
+        for root, dirs, files in os.walk(path, topdown=False):
+            for name in files:
+                entry = Path(root) / name
+                try:
+                    attributes = _windows_file_attributes(entry)
+                    if attributes & clear_flags:
+                        _windows_set_file_attributes(entry, attributes & ~clear_flags)
+                except OSError:
+                    pass
+            for name in dirs:
+                entry = Path(root) / name
+                try:
+                    attributes = _windows_file_attributes(entry)
+                    if attributes & stat.FILE_ATTRIBUTE_READONLY:
+                        _windows_set_file_attributes(
+                            entry, attributes & ~stat.FILE_ATTRIBUTE_READONLY
+                        )
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def _icacls_exe() -> str:
     executable = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
     assert executable.is_file()
@@ -785,7 +816,7 @@ def _run_acl_dot_source_probe(body: str) -> subprocess.CompletedProcess[str]:
         assert completed.returncode == 0, completed.stdout + completed.stderr
         return completed
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 def _powershell_acl_target_query(path: Path, expression: str) -> str:
@@ -837,6 +868,36 @@ def _acl_sddl(path: Path) -> str:
         "$acl.GetSecurityDescriptorSddlForm("
         "[System.Security.AccessControl.AccessControlSections]::All)",
     )
+
+
+def _windows_file_attributes(path: Path) -> int:
+    return int(os.stat(path).st_file_attributes)
+
+
+def _windows_set_file_attributes(path: Path, attributes: int) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.SetFileAttributesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.SetFileAttributesW.restype = wintypes.BOOL
+    assert kernel32.SetFileAttributesW(str(path), attributes)
+
+
+def _assert_private_repaired_file(path: Path, home: Path) -> None:
+    me = _powershell_acl_target_query(
+        home,
+        "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    ).strip()
+    allowed = {me, "S-1-5-18", "S-1-5-32-544"}
+    sids = _acl_sids(path)
+    assert sids <= allowed, sids
+    assert me in sids
+    assert _acl_owner(path) in allowed
+    marker = home / ".freeproxy-acl-v2"
+    assert marker.is_file()
+    assert os.stat(marker).st_nlink == 1
+    assert marker.read_text(encoding="utf-8").startswith("private-acl-v2|")
 
 
 def _grant_current_user_full_control(path: Path) -> None:
@@ -1012,7 +1073,7 @@ foreach ($path in $paths) {
         assert token_file.read_text(encoding="utf-8") == '{"token":"keep-this"}\n'
         assert (home / ".freeproxy-acl-v2").is_file()
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 def test_portable_bootstrap_uses_absolute_powershell_and_no_bare_fallback() -> None:
@@ -1020,6 +1081,18 @@ def test_portable_bootstrap_uses_absolute_powershell_and_no_bare_fallback() -> N
     assert r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" in text
     assert '"%PS_EXE%" -NoProfile' in text
     assert "\npowershell " not in text.replace("\r\n", "\n").lower()
+
+
+def test_portable_bootstrap_forces_uv_copy_link_mode() -> None:
+    text = (ROOT / "packaging/portable/_bootstrap.cmd").read_text(encoding="utf-8")
+    normalized = text.replace("\r\n", "\n")
+    assert 'set "UV_LINK_MODE=copy"' in normalized
+    assert normalized.count("--link-mode copy") == 2
+    assert '"%UV_EXE%" venv "%VENV%" --python 3.12 --link-mode copy' in normalized
+    assert (
+        '"%UV_EXE%" pip sync --require-hashes --only-binary=:all: --link-mode copy '
+        '--python "%PYTHON%" requirements.txt'
+    ) in normalized
 
 
 def test_restrict_acl_script_uses_handle_based_acl_marker_v2() -> None:
@@ -1141,7 +1214,7 @@ def test_windows_acl_dot_source_helpers() -> None:
         assert completed.returncode == 0, completed.stdout + completed.stderr
         assert "acl helpers ok" in completed.stdout
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL root handle lock test")
@@ -1273,7 +1346,60 @@ def test_windows_acl_hardlinked_marker_replaced_without_touching_victim() -> Non
         assert marker.read_text(encoding="utf-8").startswith("private-acl-v2|")
         assert not (home / ".freeproxy-acl-v1").exists()
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
+
+
+@pytest.mark.parametrize("location", ["root", "venv", "v1-root"])
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL read-only marker hard link test")
+def test_windows_acl_unlinks_readonly_hardlinked_marker(location: str) -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        if location == "venv":
+            (home / "venv").mkdir()
+        victim = base / "victim-readonly.txt"
+        victim.write_text("readonly marker victim\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        _windows_set_file_attributes(
+            victim,
+            _windows_file_attributes(victim) | stat.FILE_ATTRIBUTE_READONLY,
+        )
+        victim_sddl = _acl_sddl(victim)
+        victim_attributes = _windows_file_attributes(victim)
+        assert victim_attributes & stat.FILE_ATTRIBUTE_READONLY
+        marker_name = ".freeproxy-acl-v1" if location == "v1-root" else ".freeproxy-acl-v2"
+        linked_marker = home / "venv" / marker_name if location == "venv" else home / marker_name
+        os.link(victim, linked_marker)
+        assert victim.stat().st_nlink == 2
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert victim.read_text(encoding="utf-8") == "readonly marker victim\n"
+        assert _acl_sddl(victim) == victim_sddl
+        assert _windows_file_attributes(victim) == victim_attributes
+        assert victim.stat().st_nlink == 1
+        if location != "root":
+            assert not linked_marker.exists()
+        marker = home / ".freeproxy-acl-v2"
+        assert marker.is_file()
+        assert os.stat(marker).st_nlink == 1
+        assert marker.read_text(encoding="utf-8").startswith("private-acl-v2|")
+        assert not list(home.rglob(".fp-*.tmp"))
+    finally:
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL hardlinked child rejection test")
@@ -1309,13 +1435,603 @@ def test_windows_acl_rejects_hardlinked_child_without_touching_victim() -> None:
         assert victim.stat().st_nlink == 2
         assert not (home / ".freeproxy-acl-v2").exists()
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
+
+
+@pytest.mark.parametrize("location", ["venv", "uv-cache"])
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL hard link repair test")
+def test_windows_acl_repairs_hardlinked_dependency_file(location: str) -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        target_dir = home / location / "nested"
+        target_dir.mkdir(parents=True)
+        victim = base / "victim.txt"
+        victim.write_text("victim payload\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        victim_sids = _acl_sids(victim)
+        victim_sddl = _acl_sddl(victim)
+        assert "S-1-1-0" in victim_sids
+        original_mtime = 1_600_000_000
+        os.utime(victim, (original_mtime, original_mtime))
+        if location == "uv-cache":
+            _windows_set_file_attributes(
+                victim,
+                _windows_file_attributes(victim)
+                | stat.FILE_ATTRIBUTE_READONLY
+                | stat.FILE_ATTRIBUTE_HIDDEN
+                | stat.FILE_ATTRIBUTE_SYSTEM,
+            )
+        linked = target_dir / "shared.pyd"
+        os.link(victim, linked)
+        assert linked.stat().st_nlink == 2
+        victim_attributes = _windows_file_attributes(victim)
+        victim_before = victim.stat()
+        # Reading the shared object may refresh LastAccessTime; creation and
+        # last-write times must stay untouched.
+        victim_times = (victim_before.st_mtime_ns, victim_before.st_ctime_ns)
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        victim_after = victim.stat()
+        assert _windows_file_attributes(victim) == victim_attributes
+        assert (victim_after.st_mtime_ns, victim_after.st_ctime_ns) == victim_times
+        assert victim.read_text(encoding="utf-8") == "victim payload\n"
+        assert victim_after.st_nlink == 1
+        assert _acl_sids(victim) == victim_sids
+        assert _acl_sddl(victim) == victim_sddl
+        assert linked.is_file()
+        assert linked.read_text(encoding="utf-8") == "victim payload\n"
+        assert linked.stat().st_nlink == 1
+        assert _windows_file_attributes(linked) == victim_attributes
+        assert int(linked.stat().st_mtime) == original_mtime
+        if location == "uv-cache":
+            assert victim_attributes & stat.FILE_ATTRIBUTE_READONLY
+            assert victim_attributes & stat.FILE_ATTRIBUTE_HIDDEN
+            assert victim_attributes & stat.FILE_ATTRIBUTE_SYSTEM
+            assert _windows_file_attributes(linked) & stat.FILE_ATTRIBUTE_READONLY
+            assert _windows_file_attributes(linked) & stat.FILE_ATTRIBUTE_HIDDEN
+            assert _windows_file_attributes(linked) & stat.FILE_ATTRIBUTE_SYSTEM
+        assert not list(target_dir.glob(".fp-*.tmp"))
+        _assert_private_repaired_file(linked, home)
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL private temp DACL test")
+def test_windows_acl_repair_temp_created_with_protected_private_dacl() -> None:
+    completed = _run_acl_dot_source_probe(
+        "$parent = Join-Path $env:FP_ACL_TEST_ROOT 'broad-parent'\n"
+        "[System.IO.Directory]::CreateDirectory($parent) | Out-Null\n"
+        "$icacls = Join-Path $env:SystemRoot 'System32\\icacls.exe'\n"
+        "& $icacls $parent /grant '*S-1-1-0:(OI)(CI)R' | Out-Null\n"
+        "if ($LASTEXITCODE -ne 0) { throw 'icacls grant failed' }\n"
+        "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value\n"
+        "$parentAcl = [System.IO.Directory]::GetAccessControl($parent)\n"
+        "$parentSids = @($parentAcl.GetAccessRules($true, $true, "
+        "[System.Security.Principal.SecurityIdentifier]) | "
+        "ForEach-Object { $_.IdentityReference.Value })\n"
+        "if ($parentSids -notcontains 'S-1-1-0') { throw 'parent is not broad' }\n"
+        "$temp = New-PrivateRepairTemp -ParentFinal $parent\n"
+        "if (-not $temp.Created) { throw 'temp file was not created by this call' }\n"
+        "$leaf = [System.IO.Path]::GetFileName($temp.Path)\n"
+        "if ($leaf -notmatch '^\\.fp-[0-9a-f]{8}\\.tmp$') {\n"
+        '  throw "unexpected temp name: $leaf"\n'
+        "}\n"
+        "$acl = [System.IO.File]::GetAccessControl($temp.Path)\n"
+        "if (-not $acl.AreAccessRulesProtected) { throw 'temp DACL is not protected' }\n"
+        "$owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value\n"
+        'if ($owner -ne $me) { throw "unexpected temp owner: $owner" }\n'
+        "$allowed = @($me, 'S-1-5-18', 'S-1-5-32-544')\n"
+        "$rules = @($acl.GetAccessRules($true, $true, "
+        "[System.Security.Principal.SecurityIdentifier]))\n"
+        "if ($rules.Count -ne 3) {\n"
+        '  throw "expected 3 explicit temp rules, got $($rules.Count)"\n'
+        "}\n"
+        "$currentFull = $false\n"
+        "foreach ($rule in $rules) {\n"
+        "  $sid = $rule.IdentityReference.Value\n"
+        '  if ($allowed -notcontains $sid) { throw "unexpected temp SID: $sid" }\n'
+        "  if ($rule.IsInherited) { throw 'temp DACL has an inherited rule' }\n"
+        "  if ($rule.AccessControlType -ne "
+        "[System.Security.AccessControl.AccessControlType]::Allow) {\n"
+        "    throw 'temp DACL has a deny rule'\n"
+        "  }\n"
+        "  if ($sid -eq $me -and $rule.FileSystemRights -eq "
+        "[System.Security.AccessControl.FileSystemRights]::FullControl) {\n"
+        "    $currentFull = $true\n"
+        "  }\n"
+        "}\n"
+        "if (-not $currentFull) { throw 'temp DACL is missing current user FullControl' }\n"
+        "$sddl = $acl.GetSecurityDescriptorSddlForm('All')\n"
+        "if (-not $sddl.Contains('D:P(')) { throw \"temp SDDL is not protected: $sddl\" }\n"
+        "$tokens = @{ $me = $me; 'S-1-5-18' = 'SY'; 'S-1-5-32-544' = 'BA' }\n"
+        "foreach ($sid in $allowed) {\n"
+        '  if (-not $sddl.Contains("(A;;FA;;;$($tokens[$sid]))")) {\n'
+        '    throw "temp SDDL misses $sid"\n'
+        "  }\n"
+        "}\n"
+        "if ($sddl.Contains('S-1-1-0') -or $sddl.Contains(';WD)')) {\n"
+        "  throw 'temp SDDL inherited Everyone'\n"
+        "}\n"
+        "$temp.Handle.Dispose()\n"
+        "Remove-Item -LiteralPath $temp.Path -Force\n"
+        "Write-Output 'private temp ok'\n"
+    )
+    assert "private temp ok" in completed.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL broad parent repair test")
+def test_windows_acl_repairs_hardlinked_file_under_broad_parent_directory() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        parent = home / "venv"
+        target_dir = parent / "nested"
+        target_dir.mkdir(parents=True)
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(parent), "/grant", "*S-1-1-0:(OI)(CI)R"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert "S-1-1-0" in _acl_sids(parent)
+        victim = base / "victim.txt"
+        victim.write_text("broad parent payload\n", encoding="utf-8")
+        victim_sddl = _acl_sddl(victim)
+        linked = target_dir / "shared.pyd"
+        os.link(victim, linked)
+        assert victim.stat().st_nlink == 2
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert linked.read_text(encoding="utf-8") == "broad parent payload\n"
+        assert linked.stat().st_nlink == 1
+        assert victim.read_text(encoding="utf-8") == "broad parent payload\n"
+        assert victim.stat().st_nlink == 1
+        assert _acl_sddl(victim) == victim_sddl
+        assert "S-1-1-0" not in _acl_sids(linked)
+        assert not list(target_dir.glob(".fp-*.tmp"))
+        _assert_private_repaired_file(linked, home)
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL repair verification rollback test")
+def test_windows_acl_post_install_verification_failure_restores_original() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        target_dir = home / "venv" / "nested"
+        target_dir.mkdir(parents=True)
+        victim = base / "victim.txt"
+        victim.write_text("rollback payload\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        victim_sddl = _acl_sddl(victim)
+        original_mtime = 1_600_000_000
+        os.utime(victim, (original_mtime, original_mtime))
+        linked = target_dir / "shared.pyd"
+        os.link(victim, linked)
+        assert linked.stat().st_nlink == 2
+        victim_attributes = _windows_file_attributes(victim)
+
+        # Force the post-install verification to fail deterministically by
+        # inverting its attribute comparison in a scratch copy of the script.
+        source = acl_script.read_text(encoding="utf-8-sig")
+        anchor = "if (verified.FileAttributes != originalAttributes)"
+        assert source.count(anchor) == 1
+        scratch_script = base / "restrict-acl-fault.ps1"
+        scratch_script.write_text(
+            source.replace(anchor, "if (verified.FileAttributes == originalAttributes)"),
+            encoding="utf-8-sig",
+        )
+
+        completed = subprocess.run(
+            _powershell_acl_command(scratch_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        output = (completed.stdout + completed.stderr).lower()
+        assert "attributes differ" in output, output
+
+        # The original directory entry and hard link must be restored intact.
+        assert linked.is_file()
+        assert linked.read_text(encoding="utf-8") == "rollback payload\n"
+        assert linked.stat().st_nlink == 2
+        assert _windows_file_attributes(linked) == victim_attributes
+        assert int(linked.stat().st_mtime) == original_mtime
+        assert _acl_sddl(linked) == victim_sddl
+        assert victim.read_text(encoding="utf-8") == "rollback payload\n"
+        assert victim.stat().st_nlink == 2
+        assert _acl_sddl(victim) == victim_sddl
+        assert not list(target_dir.glob(".fp-*"))
+        assert not (home / ".freeproxy-acl-v2").exists()
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL shared hard link repair test")
+def test_windows_acl_repairs_single_object_linked_into_venv_and_uv_cache() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        (home / "venv").mkdir(parents=True)
+        (home / "uv-cache").mkdir(parents=True)
+        victim = base / "victim.bin"
+        payload = b"shared object bytes\n"
+        victim.write_bytes(payload)
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        victim_sddl = _acl_sddl(victim)
+        victim_attributes = _windows_file_attributes(victim)
+        cache_link = home / "uv-cache" / "a.bin"
+        venv_link = home / "venv" / "b.bin"
+        os.link(victim, cache_link)
+        os.link(victim, venv_link)
+        assert victim.stat().st_nlink == 3
+        victim_before = victim.stat()
+        victim_times = (victim_before.st_mtime_ns, victim_before.st_ctime_ns)
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        victim_after = victim.stat()
+        assert _windows_file_attributes(victim) == victim_attributes
+        assert (victim_after.st_mtime_ns, victim_after.st_ctime_ns) == victim_times
+        assert victim.read_bytes() == payload
+        assert _acl_sddl(victim) == victim_sddl
+        assert victim.stat().st_nlink == 1
+        assert cache_link.read_bytes() == payload
+        assert venv_link.read_bytes() == payload
+        assert cache_link.stat().st_nlink == 1
+        assert venv_link.stat().st_nlink == 1
+        cache_link.write_bytes(b"changed\n")
+        assert venv_link.read_bytes() == payload
+        assert victim.read_bytes() == payload
+        _assert_private_repaired_file(cache_link, home)
+        _assert_private_repaired_file(venv_link, home)
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["venv2/nested/link.bin", "xvenv/link.bin"],
+)
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL hard link allow-list boundary test")
+def test_windows_acl_rejects_hardlink_outside_venv_allowlist(relative: str) -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        victim = base / "victim.txt"
+        victim.write_text("outside allow-list\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        victim_sddl = _acl_sddl(victim)
+        victim_attributes = _windows_file_attributes(victim)
+        linked = home / relative
+        linked.parent.mkdir(parents=True, exist_ok=True)
+        os.link(victim, linked)
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        assert "hard-linked" in (completed.stdout + completed.stderr).lower()
+        assert victim.read_text(encoding="utf-8") == "outside allow-list\n"
+        assert _acl_sddl(victim) == victim_sddl
+        assert _windows_file_attributes(victim) == victim_attributes
+        assert victim.stat().st_nlink == 2
+        assert linked.read_text(encoding="utf-8") == "outside allow-list\n"
+        assert linked.stat().st_nlink == 2
+        assert not (home / ".freeproxy-acl-v2").exists()
+        assert not list(linked.parent.glob(".fp-*.tmp"))
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.parametrize("location", ["VENV", "UV-CACHE"])
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL hard link allow-list case test")
+def test_windows_acl_repairs_uppercase_venv_and_cache_paths(location: str) -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        target_dir = home / location / "nested"
+        target_dir.mkdir(parents=True)
+        victim = base / "victim.txt"
+        victim.write_text("uppercase payload\n", encoding="utf-8")
+        linked = target_dir / "shared.pyd"
+        os.link(victim, linked)
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert linked.read_text(encoding="utf-8") == "uppercase payload\n"
+        assert linked.stat().st_nlink == 1
+        assert victim.read_text(encoding="utf-8") == "uppercase payload\n"
+        assert victim.stat().st_nlink == 1
+        assert not list(target_dir.glob(".fp-*.tmp"))
+        _assert_private_repaired_file(linked, home)
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL marker inside venv test")
+def test_windows_acl_marker_hardlink_inside_venv_is_unlinked_not_copied() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        (home / "venv").mkdir(parents=True)
+        victim = base / "victim.txt"
+        victim.write_text("marker victim\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        victim_sddl = _acl_sddl(victim)
+        victim_attributes = _windows_file_attributes(victim)
+        linked_marker = home / "venv" / ".freeproxy-acl-v2"
+        os.link(victim, linked_marker)
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert not linked_marker.exists()
+        assert victim.read_text(encoding="utf-8") == "marker victim\n"
+        assert _acl_sddl(victim) == victim_sddl
+        assert _windows_file_attributes(victim) == victim_attributes
+        assert victim.stat().st_nlink == 1
+        marker = home / ".freeproxy-acl-v2"
+        assert marker.is_file()
+        assert os.stat(marker).st_nlink == 1
+        assert marker.read_text(encoding="utf-8").startswith("private-acl-v2|")
+        assert not list((home / "venv").glob(".fp-*.tmp"))
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["secrets/tokens.json", "config/providers.json", "state/gateway.log", ".env"],
+)
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL user data hard link rejection test")
+def test_windows_acl_still_rejects_hardlinked_user_data(relative: str) -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        linked = home / relative
+        linked.parent.mkdir(parents=True, exist_ok=True)
+        victim = base / "victim.txt"
+        victim.write_text("user data\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        victim_sddl = _acl_sddl(victim)
+        os.link(victim, linked)
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        assert "hard-linked" in (completed.stdout + completed.stderr).lower()
+        assert victim.read_text(encoding="utf-8") == "user data\n"
+        assert _acl_sddl(victim) == victim_sddl
+        assert linked.read_text(encoding="utf-8") == "user data\n"
+        assert linked.stat().st_nlink == 2
+        assert victim.stat().st_nlink == 2
+        assert not (home / ".freeproxy-acl-v2").exists()
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL unreadable hard link repair test")
+def test_windows_acl_unreadable_hardlinked_venv_file_fails_closed_before_root_acl_write() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    linked = base / "data" / "venv" / "locked.pyd"
+    try:
+        home = base / "data"
+        (home / "venv").mkdir(parents=True)
+        victim = base / "victim.txt"
+        victim.write_text("locked payload\n", encoding="utf-8")
+        os.link(victim, linked)
+        _run_powershell_acl_setup(
+            base,
+            "$ErrorActionPreference = 'Stop'\n"
+            "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User\n"
+            "$target = $env:FP_ACL_SETUP_HARDLINK\n"
+            "$security = New-Object System.Security.AccessControl.FileSecurity\n"
+            "$security.SetOwner($me)\n"
+            "$security.SetAccessRuleProtection($true, $false)\n"
+            "$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(\n"
+            "  $me,\n"
+            "  [System.Security.AccessControl.FileSystemRights]::ReadAttributes,\n"
+            "  [System.Security.AccessControl.InheritanceFlags]::None,\n"
+            "  [System.Security.AccessControl.PropagationFlags]::None,\n"
+            "  [System.Security.AccessControl.AccessControlType]::Allow\n"
+            ")\n"
+            "$security.AddAccessRule($rule)\n"
+            "[System.IO.File]::SetAccessControl($target, $security)\n",
+            FP_ACL_SETUP_HARDLINK=linked,
+        )
+        root_sddl = _acl_sddl(home)
+        child_sddl = _acl_sddl(linked)
+
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        output = (completed.stdout + completed.stderr).lower()
+        assert "cannot open" in output or "access denied" in output, output
+        assert _acl_sddl(home) == root_sddl
+        assert _acl_sddl(linked) == child_sddl
+        assert not (home / ".freeproxy-acl-v2").exists()
+    finally:
+        if linked.exists():
+            _grant_current_user_full_control(linked)
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL hard link repair idempotence test")
+def test_windows_acl_repaired_hardlink_tree_passes_second_run() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        target_dir = home / "venv" / "Lib"
+        target_dir.mkdir(parents=True)
+        victim = base / "victim.txt"
+        victim.write_text("second run payload\n", encoding="utf-8")
+        linked = target_dir / "module.py"
+        os.link(victim, linked)
+        acl_command = _powershell_acl_command(acl_script, home)
+        for _ in range(2):
+            completed = subprocess.run(
+                acl_command,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode == 0, completed.stdout + completed.stderr
+            assert linked.read_text(encoding="utf-8") == "second run payload\n"
+            assert linked.stat().st_nlink == 1
+            assert victim.read_text(encoding="utf-8") == "second run payload\n"
+            assert victim.stat().st_nlink == 1
+        _assert_private_repaired_file(linked, home)
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows portable ACL profile upgrade test")
+def test_windows_acl_upgrades_existing_portable_profile_with_hardlinked_venv() -> None:
+    acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        seeded = {
+            ".env": "FP_API_KEYS=dummy-upgrade-key\n",
+            "secrets/tokens.json": '{"token":"dummy"}\n',
+            "config/providers.json": '{"providers":[]}\n',
+            "state/gateway.log": "gateway started\n",
+        }
+        for relative, text in seeded.items():
+            path = home / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        linked = home / "venv" / "Lib" / "module.py"
+        linked.parent.mkdir(parents=True)
+        victim = base / "victim.txt"
+        victim.write_text("upgrade payload\n", encoding="utf-8")
+        icacls = _icacls_exe()
+        subprocess.run(
+            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        victim_sddl = _acl_sddl(victim)
+        os.link(victim, linked)
+        acl_command = _powershell_acl_command(acl_script, home)
+        for _ in range(2):
+            completed = subprocess.run(
+                acl_command,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert completed.returncode == 0, completed.stdout + completed.stderr
+            for relative, text in seeded.items():
+                path = home / relative
+                assert path.is_file()
+                assert path.read_text(encoding="utf-8") == text
+            assert linked.read_text(encoding="utf-8") == "upgrade payload\n"
+            assert linked.stat().st_nlink == 1
+            assert victim.read_text(encoding="utf-8") == "upgrade payload\n"
+            assert _acl_sddl(victim) == victim_sddl
+        _assert_private_repaired_file(linked, home)
+    finally:
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL inaccessible child fail-closed test")
 def test_windows_acl_fails_closed_on_inaccessible_child_before_root_acl_write() -> None:
     acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
     base = _acl_test_dir()
+    child = base / "data" / "child.txt"
+    child_content: str | None = None
     try:
         home = base / "data"
         home.mkdir()
@@ -1339,6 +2055,7 @@ def test_windows_acl_fails_closed_on_inaccessible_child_before_root_acl_write() 
             "[System.IO.File]::WriteAllText("
             '$childPath, "keep`n", [System.Text.UTF8Encoding]::new($false))\n'
             "$childSecurity = New-Object System.Security.AccessControl.FileSecurity\n"
+            "$childSecurity.SetOwner($me)\n"
             "$childSecurity.SetAccessRuleProtection($false, $false)\n"
             "$systemRule = New-Object System.Security.AccessControl.FileSystemAccessRule(\n"
             "  [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'),\n"
@@ -1362,25 +2079,26 @@ def test_windows_acl_fails_closed_on_inaccessible_child_before_root_acl_write() 
         root_sddl = _acl_sddl(home)
         child_sddl = _acl_sddl(child)
 
+        completed = subprocess.run(
+            _powershell_acl_command(acl_script, home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        output = (completed.stdout + completed.stderr).lower()
+        assert "cannot open" in output or "access denied" in output, output
+        assert _acl_sddl(home) == root_sddl
+        assert _acl_sddl(child) == child_sddl
+        assert not (home / ".freeproxy-acl-v2").exists()
+    finally:
         try:
-            completed = subprocess.run(
-                _powershell_acl_command(acl_script, home),
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            assert completed.returncode != 0, completed.stdout + completed.stderr
-            output = (completed.stdout + completed.stderr).lower()
-            assert "cannot open" in output or "access denied" in output, output
-            assert _acl_sddl(home) == root_sddl
-            assert _acl_sddl(child) == child_sddl
-            assert not (home / ".freeproxy-acl-v2").exists()
-        finally:
             if child.exists():
                 _grant_current_user_full_control(child)
-        assert child.read_text(encoding="utf-8") == "keep\n"
-    finally:
-        shutil.rmtree(base, ignore_errors=True)
+                child_content = child.read_text(encoding="utf-8")
+        finally:
+            _force_remove_tree(base)
+    assert child_content == "keep\n"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL inaccessible directory fail-closed test")
@@ -1460,7 +2178,7 @@ def test_windows_acl_rejects_inaccessible_directory_with_hardlink_before_acl_wri
             if locked.exists():
                 _grant_current_user_full_control(locked)
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL inaccessible hardlinked file test")
@@ -1529,7 +2247,7 @@ def test_windows_acl_rejects_inaccessible_hardlinked_file_before_acl_write() -> 
         assert victim.read_text(encoding="utf-8") == "victim file link\n"
         assert hardlink.stat().st_nlink == 2
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL dangerous-root test")
@@ -1574,7 +2292,7 @@ def test_windows_acl_rejects_dangerous_profile_roots_with_synthetic_env() -> Non
             assert completed.returncode == 0, f"{safe}: {completed.stdout}{completed.stderr}"
             assert (safe / ".freeproxy-acl-v2").is_file()
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL 8.3 alias test")
@@ -1623,7 +2341,7 @@ def test_windows_acl_dangerous_root_rejects_8dot3_alias() -> None:
         assert "refusing to change acls" in (completed.stdout + completed.stderr).lower()
         assert not (profile / ".freeproxy-acl-v2").exists()
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL junction test")
@@ -1655,7 +2373,7 @@ def test_windows_acl_rejects_junction_ancestor() -> None:
         finally:
             subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True, text=True)
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL junction test")
@@ -1690,7 +2408,7 @@ def test_windows_acl_rejects_junction_child() -> None:
         finally:
             subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True, text=True)
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL v2 marker test")
@@ -1767,7 +2485,7 @@ def test_windows_acl_cyrillic_marker_v2_always_repairs() -> None:
         assert marker.read_bytes().decode("utf-8") == marker_text
         print(f"acl timings: first={first_seconds:.2f}s second={second_seconds:.2f}s")
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL extended-prefix test")
@@ -1818,7 +2536,7 @@ def test_windows_acl_accepts_extended_prefix_and_rejects_protected_extended() ->
         assert "refusing to change acls" in output, output
         assert not (profile / ".freeproxy-acl-v2").exists()
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL subst alias test")
@@ -1878,7 +2596,7 @@ def test_windows_acl_rejects_subst_aliases() -> None:
             )
             assert cleanup.returncode == 0, cleanup.stdout + cleanup.stderr
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows delete-data helper test")
@@ -1997,7 +2715,177 @@ def test_windows_delete_app_data_stops_fake_process_and_removes_dir() -> None:
         if process is not None and process.poll() is None:
             process.kill()
             process.wait(timeout=10)
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows delete-data slow snapshot test")
+def test_windows_delete_app_data_starts_stop_timeout_after_first_kill() -> None:
+    helper = ROOT / "packaging/portable/delete-app-data.ps1"
+    base = _acl_test_dir()
+    process = None
+    try:
+        data = base / "FreeProxyAPI" / "data"
+        fake_dir = data / "runtime" / "python"
+        fake_dir.mkdir(parents=True)
+        fake_exe = fake_dir / "fake-gateway.exe"
+        shutil.copy2(Path(os.environ["SYSTEMROOT"]) / "System32" / "ping.exe", fake_exe)
+        short_base = _windows_short_path(base)
+        short_exe = _windows_short_path(fake_exe)
+        environment = dict(os.environ)
+        environment["LOCALAPPDATA"] = (
+            short_base if short_base.lower() != str(base).lower() else str(base)
+        )
+        launch_exe = short_exe if short_exe.lower() != str(fake_exe).lower() else str(fake_exe)
+        process = subprocess.Popen(
+            [launch_exe, "-n", "60", "127.0.0.1"],
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        time.sleep(0.7)
+        assert process.poll() is None
+        wrapper = base / "slow-cim-wrapper.ps1"
+        wrapper.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "$script:slept = $false\n"
+            "function Get-CimInstance {\n"
+            "  param([string]$ClassName)\n"
+            "  if (-not $script:slept) {\n"
+            "    $script:slept = $true\n"
+            "    Start-Sleep -Milliseconds 3000\n"
+            "  }\n"
+            "  Microsoft.PowerShell.Management\\Get-CimInstance -ClassName $ClassName @args\n"
+            "}\n"
+            "& $env:FP_DELETE_HELPER -DataDir $env:FP_DELETE_DATA -StopTimeoutSeconds 1\n"
+            "if ($LASTEXITCODE -is [int]) { exit $LASTEXITCODE }\n"
+            "exit 0\n",
+            encoding="utf-8-sig",
+        )
+        environment["FP_DELETE_HELPER"] = str(helper)
+        environment["FP_DELETE_DATA"] = str(data)
+        started = time.monotonic()
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(wrapper),
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        elapsed = time.monotonic() - started
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert elapsed < 12, f"slow snapshot run took {elapsed:.1f}s"
+        process.wait(timeout=10)
+        assert process.returncode is not None and process.returncode != 0
+        assert not data.exists()
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows delete-data timeout test")
+def test_windows_delete_app_data_stop_timeout_uses_configured_seconds() -> None:
+    helper = ROOT / "packaging/portable/delete-app-data.ps1"
+    base = _acl_test_dir()
+    try:
+        data = base / "FreeProxyAPI" / "data"
+        fake_dir = data / "runtime" / "python"
+        fake_dir.mkdir(parents=True)
+        fake_exe = fake_dir / "fake-gateway.exe"
+        fake_exe.write_text("fake process\n", encoding="utf-8")
+        short_base = _windows_short_path(base)
+        environment = dict(os.environ)
+        environment["LOCALAPPDATA"] = (
+            short_base if short_base.lower() != str(base).lower() else str(base)
+        )
+        fake_taskkill = base / "fake-taskkill.ps1"
+        fake_taskkill.write_text(
+            "param([Parameter(ValueFromRemainingArguments = $true)]$Rest)\nexit 0\n",
+            encoding="utf-8-sig",
+        )
+        wrapper = base / "fake-process-wrapper.ps1"
+        wrapper.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "function Get-CimInstance {\n"
+            "  param([string]$ClassName)\n"
+            "  [pscustomobject]@{\n"
+            "    ProcessId = 999999\n"
+            "    ExecutablePath = $env:FP_DELETE_FAKE_EXE\n"
+            "  }\n"
+            "}\n"
+            "function Join-Path {\n"
+            "  param([string]$Path, [string]$ChildPath)\n"
+            "  if ($ChildPath -eq 'System32\\taskkill.exe') {\n"
+            "    return $env:FP_DELETE_FAKE_TASKKILL\n"
+            "  }\n"
+            "  Microsoft.PowerShell.Management\\Join-Path -Path $Path -ChildPath $ChildPath\n"
+            "}\n"
+            "& $env:FP_DELETE_HELPER -DataDir $env:FP_DELETE_DATA -StopTimeoutSeconds 1\n"
+            "if ($LASTEXITCODE -is [int]) { exit $LASTEXITCODE }\n"
+            "exit 0\n",
+            encoding="utf-8-sig",
+        )
+        environment["FP_DELETE_HELPER"] = str(helper)
+        environment["FP_DELETE_DATA"] = str(data)
+        environment["FP_DELETE_FAKE_EXE"] = str(fake_exe)
+        environment["FP_DELETE_FAKE_TASKKILL"] = str(fake_taskkill)
+        started = time.monotonic()
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(wrapper),
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        elapsed = time.monotonic() - started
+        assert completed.returncode != 0, completed.stdout + completed.stderr
+        output = completed.stdout + completed.stderr
+        assert "Processes still running from data directory (PIDs 999999)." in output
+        assert data.is_dir()
+        assert fake_exe.is_file()
+        assert elapsed < 8, f"stop timeout took {elapsed:.1f}s instead of about 1s"
+        rejected = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(helper),
+                "-DataDir",
+                str(data),
+                "-StopTimeoutSeconds",
+                "0",
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert rejected.returncode != 0, rejected.stdout + rejected.stderr
+        assert "StopTimeoutSeconds" in (rejected.stdout + rejected.stderr)
+        assert data.is_dir()
+    finally:
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows delete-data junction test")
@@ -2089,7 +2977,7 @@ def test_windows_delete_app_data_rejects_junction_data_dir() -> None:
         finally:
             subprocess.run(["cmd", "/c", "rmdir", str(parent_link)], capture_output=True, text=True)
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL null DACL test")
@@ -2159,7 +3047,7 @@ def test_windows_acl_repairs_null_dacl_child() -> None:
             assert sids and sids <= allowed, sids
         assert child_file.read_text(encoding="utf-8") == "keep\n"
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL legacy marker test")
@@ -2191,4 +3079,4 @@ def test_windows_acl_old_v1_marker_forces_full_repair_and_is_removed() -> None:
         assert not old_marker.exists()
         assert "S-1-1-0" not in _acl_sids(child)
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        _force_remove_tree(base)
