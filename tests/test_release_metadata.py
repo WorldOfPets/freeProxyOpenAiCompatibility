@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -60,3 +62,34 @@ def test_pyproject_metadata_lists_supported_providers() -> None:
         if aliases.get(provider, provider) not in text
     )
     assert missing == []
+
+
+def test_desktop_release_versions_match() -> None:
+    script = ROOT / "packaging/check_release_version.py"
+    version = str(_project_metadata()["version"])
+    good = subprocess.run(
+        [sys.executable, str(script), "--tag", f"v{version}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert good.returncode == 0, good.stderr
+    bad = subprocess.run(
+        [sys.executable, str(script), "--tag", "v0.0.0-invalid"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+    assert "release tag" in bad.stderr
+
+
+def test_windows_release_smokes_the_installer_before_upload() -> None:
+    script = "./packaging/desktop/smoke_nsis.ps1"
+    for workflow in ("ci.yml", "release.yml"):
+        text = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+        assert text.count(f"run: {script}") == 1
+        assert text.index(f"run: {script}") < text.index(
+            "path: src-tauri/target/release/bundle/nsis/*-setup.exe"
+        )
+    assert (ROOT / script.removeprefix("./")).is_file()

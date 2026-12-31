@@ -335,7 +335,7 @@ try {
         }
         foreach ($process in $processes) {
             if ($null -ne $taskkill -and (Test-Path -LiteralPath $taskkill -PathType Leaf)) {
-                & $taskkill /PID $process.ProcessId /T /F 2>$null | Out-Null
+                & $taskkill /PID $process.ProcessId /F 2>$null | Out-Null
             } else {
                 try {
                     Stop-Process -Id $process.ProcessId -Force -ErrorAction Stop

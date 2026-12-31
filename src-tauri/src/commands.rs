@@ -955,6 +955,12 @@ pub async fn open_ui(app: AppHandle, request: OpenUiRequest) -> Value {
 #[tauri::command(rename_all = "snake_case")]
 pub async fn show_launcher(app: AppHandle) -> Value {
     let state = state_from_app(&app);
+    if !state.home_prepared() {
+        return backend_unavailable(
+            "show_launcher",
+            "the application data directory is not prepared.",
+        );
+    }
     let mut flow = state.lock_window_flow();
     let url = platform::launcher_url();
     if flow.kind == WindowKind::Launcher {
@@ -1560,6 +1566,8 @@ mod tests {
         let zip = home.join("runtime.zip");
         write_runtime_zip(&zip);
         let state = AppState::new(home.clone(), Some(zip));
+        #[cfg(windows)]
+        state.hold_home_guard(platform::pin_home_for_test(&home));
         let current = state.runtime().expect("runtime");
         let old = home
             .join("runtime")
@@ -1590,6 +1598,7 @@ mod tests {
         );
         assert!(current.root.is_dir());
         assert!(other_base.is_dir());
+        drop(state);
         let _ = std::fs::remove_dir_all(&home);
     }
 

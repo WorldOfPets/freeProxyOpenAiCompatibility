@@ -1617,8 +1617,8 @@ def test_windows_acl_repairs_hardlinked_file_under_broad_parent_directory() -> N
         _force_remove_tree(base)
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows ACL repair verification rollback test")
-def test_windows_acl_post_install_verification_failure_restores_original() -> None:
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL interrupted repair test")
+def test_windows_acl_interrupted_repair_preserves_original_name() -> None:
     acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
     base = _acl_test_dir()
     try:
@@ -1626,55 +1626,66 @@ def test_windows_acl_post_install_verification_failure_restores_original() -> No
         target_dir = home / "venv" / "nested"
         target_dir.mkdir(parents=True)
         victim = base / "victim.txt"
-        victim.write_text("rollback payload\n", encoding="utf-8")
-        icacls = _icacls_exe()
-        subprocess.run(
-            [icacls, str(victim), "/grant", "*S-1-1-0:F"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        victim_sddl = _acl_sddl(victim)
-        original_mtime = 1_600_000_000
-        os.utime(victim, (original_mtime, original_mtime))
+        victim.write_text("interruption payload\n", encoding="utf-8")
         linked = target_dir / "shared.pyd"
         os.link(victim, linked)
-        assert linked.stat().st_nlink == 2
-        victim_attributes = _windows_file_attributes(victim)
+        original_sddl = _acl_sddl(victim)
 
-        # Force the post-install verification to fail deterministically by
-        # inverting its attribute comparison in a scratch copy of the script.
+        # Exit the PowerShell host without executing finally blocks, immediately
+        # before the atomic rename. The old name must still be present.
         source = acl_script.read_text(encoding="utf-8-sig")
-        anchor = "if (verified.FileAttributes != originalAttributes)"
+        anchor = "temp.Handle.RenameEntry(targetPath, true);"
         assert source.count(anchor) == 1
-        scratch_script = base / "restrict-acl-fault.ps1"
+        scratch_script = base / "restrict-acl-interrupted.ps1"
         scratch_script.write_text(
-            source.replace(anchor, "if (verified.FileAttributes == originalAttributes)"),
+            source.replace(anchor, "Environment.Exit(73);\n            " + anchor),
             encoding="utf-8-sig",
         )
-
         completed = subprocess.run(
             _powershell_acl_command(scratch_script, home),
             capture_output=True,
             text=True,
             timeout=120,
         )
-        assert completed.returncode != 0, completed.stdout + completed.stderr
-        output = (completed.stdout + completed.stderr).lower()
-        assert "attributes differ" in output, output
-
-        # The original directory entry and hard link must be restored intact.
-        assert linked.is_file()
-        assert linked.read_text(encoding="utf-8") == "rollback payload\n"
+        assert completed.returncode == 73, completed.stdout + completed.stderr
+        assert linked.read_text(encoding="utf-8") == "interruption payload\n"
         assert linked.stat().st_nlink == 2
-        assert _windows_file_attributes(linked) == victim_attributes
-        assert int(linked.stat().st_mtime) == original_mtime
-        assert _acl_sddl(linked) == victim_sddl
-        assert victim.read_text(encoding="utf-8") == "rollback payload\n"
         assert victim.stat().st_nlink == 2
-        assert _acl_sddl(victim) == victim_sddl
-        assert not list(target_dir.glob(".fp-*"))
+        assert _acl_sddl(victim) == original_sddl
+        assert not list(target_dir.glob(".fp-bak-*.tmp"))
+        # A terminated process can leave an unused private temporary copy.
+        assert list(target_dir.glob(".fp-*.tmp"))
         assert not (home / ".freeproxy-acl-v2").exists()
+    finally:
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS alternate stream test")
+def test_windows_acl_rejects_named_streams_before_replacing_hard_link() -> None:
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        target_dir = home / "venv"
+        target_dir.mkdir(parents=True)
+        victim = base / "victim.txt"
+        victim.write_text("payload", encoding="utf-8")
+        stream = str(victim) + ":metadata"
+        with open(stream, "w", encoding="utf-8") as handle:
+            handle.write("metadata")
+        linked = target_dir / "shared.pyd"
+        os.link(victim, linked)
+        completed = subprocess.run(
+            _powershell_acl_command(ROOT / "packaging/portable/restrict-acl.ps1", home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0
+        assert "named streams" in completed.stdout + completed.stderr
+        assert linked.stat().st_nlink == 2
+        with open(str(linked) + ":metadata", encoding="utf-8") as handle:
+            assert handle.read() == "metadata"
+        assert linked.read_text(encoding="utf-8") == "payload"
     finally:
         _force_remove_tree(base)
 
@@ -1811,7 +1822,7 @@ def test_windows_acl_repairs_uppercase_venv_and_cache_paths(location: str) -> No
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL marker inside venv test")
-def test_windows_acl_marker_hardlink_inside_venv_is_unlinked_not_copied() -> None:
+def test_windows_acl_marker_hardlink_inside_venv_is_copied() -> None:
     acl_script = ROOT / "packaging/portable/restrict-acl.ps1"
     base = _acl_test_dir()
     try:
@@ -1838,7 +1849,9 @@ def test_windows_acl_marker_hardlink_inside_venv_is_unlinked_not_copied() -> Non
             timeout=120,
         )
         assert completed.returncode == 0, completed.stdout + completed.stderr
-        assert not linked_marker.exists()
+        assert linked_marker.is_file()
+        assert linked_marker.read_text(encoding="utf-8") == "marker victim\n"
+        assert linked_marker.stat().st_nlink == 1
         assert victim.read_text(encoding="utf-8") == "marker victim\n"
         assert _acl_sddl(victim) == victim_sddl
         assert _windows_file_attributes(victim) == victim_attributes
@@ -2100,6 +2113,44 @@ def test_windows_acl_fails_closed_on_inaccessible_child_before_root_acl_write() 
         finally:
             _force_remove_tree(base)
     assert child_content == "keep\n"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL preflight access test")
+def test_windows_acl_checks_normalization_rights_before_changing_root() -> None:
+    base = _acl_test_dir()
+    try:
+        home = base / "data"
+        home.mkdir()
+        _run_powershell_acl_setup(
+            base,
+            "$ErrorActionPreference = 'Stop'\n"
+            "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User\n"
+            "$child = Join-Path $env:FP_ACL_SETUP_HOME 'child.txt'\n"
+            "[System.IO.File]::WriteAllText($child, 'keep')\n"
+            "$acl = New-Object System.Security.AccessControl.FileSecurity\n"
+            "$acl.SetOwner($me)\n"
+            "$acl.SetAccessRuleProtection($true, $false)\n"
+            "$allow = New-Object System.Security.AccessControl.FileSystemAccessRule("
+            "$me, 'ReadAndExecute,ChangePermissions', 'Allow')\n"
+            "$deny = New-Object System.Security.AccessControl.FileSystemAccessRule("
+            "$me, 'TakeOwnership', 'Deny')\n"
+            "$acl.AddAccessRule($allow)\n"
+            "$acl.AddAccessRule($deny)\n"
+            "[System.IO.File]::SetAccessControl($child, $acl)\n",
+            FP_ACL_SETUP_HOME=home,
+        )
+        root_sddl = _acl_sddl(home)
+        completed = subprocess.run(
+            _powershell_acl_command(ROOT / "packaging/portable/restrict-acl.ps1", home),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert completed.returncode != 0
+        assert _acl_sddl(home) == root_sddl
+        assert not (home / ".freeproxy-acl-v2").exists()
+    finally:
+        _force_remove_tree(base)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL inaccessible directory fail-closed test")
@@ -2716,6 +2767,78 @@ def test_windows_delete_app_data_stops_fake_process_and_removes_dir() -> None:
         if process is not None and process.poll() is None:
             process.kill()
             process.wait(timeout=10)
+        _force_remove_tree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows delete-data process selection test")
+def test_windows_delete_app_data_does_not_kill_external_descendants() -> None:
+    base = _acl_test_dir()
+    try:
+        data = base / "FreeProxyAPI" / "data"
+        data.mkdir(parents=True)
+        inside = data / "gateway.exe"
+        outside = base / "terminal.exe"
+        inside.write_text("test", encoding="utf-8")
+        outside.write_text("test", encoding="utf-8")
+        fake_kill = base / "taskkill.ps1"
+        log = base / "kill-args.txt"
+        fake_kill.write_text(
+            "param([Parameter(ValueFromRemainingArguments = $true)]$Rest)\n"
+            "[System.IO.File]::WriteAllText($env:FP_KILL_LOG, ($Rest -join ' '))\n",
+            encoding="utf-8-sig",
+        )
+        wrapper = base / "process-wrapper.ps1"
+        wrapper.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "$script:listed = $false\n"
+            "function Get-CimInstance {\n"
+            "  param([string]$ClassName)\n"
+            "  if ($script:listed) { return }\n"
+            "  $script:listed = $true\n"
+            "  [pscustomobject]@{ ProcessId = 12345; ExecutablePath = $env:FP_INSIDE }\n"
+            "  [pscustomobject]@{ ProcessId = 12346; ParentProcessId = 12345;"
+            " ExecutablePath = $env:FP_OUTSIDE }\n"
+            "}\n"
+            "function Join-Path {\n"
+            "  param([string]$Path, [string]$ChildPath)\n"
+            "  if ($ChildPath -eq 'System32\\taskkill.exe') { return $env:FP_KILL_SCRIPT }\n"
+            "  Microsoft.PowerShell.Management\\Join-Path -Path $Path -ChildPath $ChildPath\n"
+            "}\n"
+            "& $env:FP_HELPER -DataDir $env:FP_DATA\n"
+            "if ($LASTEXITCODE -is [int]) { exit $LASTEXITCODE }\n"
+            "exit 0\n",
+            encoding="utf-8-sig",
+        )
+        environment = dict(os.environ)
+        environment.update(
+            LOCALAPPDATA=str(base),
+            FP_INSIDE=str(inside),
+            FP_OUTSIDE=str(outside),
+            FP_KILL_LOG=str(log),
+            FP_KILL_SCRIPT=str(fake_kill),
+            FP_HELPER=str(ROOT / "packaging/portable/delete-app-data.ps1"),
+            FP_DATA=str(data),
+        )
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(wrapper),
+            ],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert log.read_text(encoding="utf-8-sig") == "/PID 12345 /F"
+        assert not data.exists()
+        assert outside.is_file()
+    finally:
         _force_remove_tree(base)
 
 

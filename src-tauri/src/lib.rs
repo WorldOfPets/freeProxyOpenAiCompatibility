@@ -21,7 +21,9 @@ use tauri::{
 
 #[cfg(windows)]
 const DATA_DIR_ERROR_PAGE: &str = "data-dir-error.html";
-const PREPARING_WINDOW_LABEL: &str = "main";
+const PREPARING_WINDOW_LABEL: &str = "preparing";
+#[cfg(windows)]
+const DATA_ERROR_WINDOW_LABEL: &str = "data-error";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowKind {
@@ -84,7 +86,7 @@ impl AppState {
             gateway_origin: Mutex::new(None),
             home_guard: Mutex::new(None),
             window_flow: Mutex::new(WindowState {
-                current_label: "main".to_string(),
+                current_label: if cfg!(windows) { "preparing" } else { "main" }.to_string(),
                 kind: WindowKind::Launcher,
                 next_id: 1,
             }),
@@ -97,7 +99,22 @@ impl AppState {
         *lock(&self.home_guard) = Some(guard);
     }
 
+    /// Windows runtime access must never precede successful ACL preparation.
+    pub fn home_prepared(&self) -> bool {
+        #[cfg(windows)]
+        {
+            lock(&self.home_guard).is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
     pub fn runtime(&self) -> Result<RuntimeInfo, String> {
+        if !self.home_prepared() {
+            return Err("application data directory is not prepared".to_string());
+        }
         let mut guard = lock(&self.runtime);
         if let Some(info) = guard.as_ref() {
             if info.entrypoint.is_file() && !platform::is_link_like(&info.entrypoint) {
@@ -178,46 +195,43 @@ fn marker_path_in_temp_dir(path: &Path) -> bool {
     parent == temp
 }
 
-/// Write `value` to an existing regular marker file or create a new one.
-/// Non-regular entries (symlinks, junctions, directories) are refused so the
-/// marker cannot redirect the write outside the checked temp directory.
-/// Failures stay silent for the caller.
+/// Write a fresh file and rename it over the marker. Never truncate an
+/// existing file: it may be a hard link to a different file.
 fn write_marker_value(path: &Path, value: &str) -> bool {
     use std::fs::{self, OpenOptions};
     use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn open_existing_regular(path: &Path) -> Option<std::fs::File> {
-        let metadata = fs::symlink_metadata(path).ok()?;
-        if !metadata.is_file() || platform::is_link_like(path) {
-            return None;
-        }
-        OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .ok()
-    }
-
-    let mut file = match fs::symlink_metadata(path) {
-        Ok(_) => match open_existing_regular(path) {
-            Some(file) => file,
-            None => return false,
-        },
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            match OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    match open_existing_regular(path) {
-                        Some(file) => file,
-                        None => return false,
-                    }
-                }
-                Err(_) => return false,
-            }
-        }
-        Err(_) => return false,
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some(parent) = path.parent() else {
+        return false;
     };
-    file.write_all(value.as_bytes()).is_ok()
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() || platform::is_link_like(path) => return false,
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    for _ in 0..64 {
+        let temp = parent.join(format!(
+            ".freeproxy-marker-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        };
+        let written = file.write_all(value.as_bytes()).is_ok();
+        drop(file);
+        let renamed = written && fs::rename(&temp, path).is_ok();
+        if !renamed {
+            let _ = fs::remove_file(&temp);
+        }
+        return renamed;
+    }
+    false
 }
 
 fn write_test_page_marker(url: &tauri::Url) {
@@ -337,29 +351,34 @@ fn finish_windows_prepare(
                 },
                 Err(_) => {}
             }
-            let fallback_label = flow.next_label();
             if let Ok(window) = build_window(
                 app,
                 state,
-                &fallback_label,
+                DATA_ERROR_WINDOW_LABEL,
                 WebviewUrl::App(DATA_DIR_ERROR_PAGE.into()),
                 true,
             ) {
                 let _ = window.set_title("FreeProxyAPI - ошибка запуска");
                 let _ = window.set_focus();
                 close_preparing_window(app, state, &preparing_label);
-                flow.current_label = fallback_label;
+                flow.current_label = DATA_ERROR_WINDOW_LABEL.to_string();
                 flow.kind = WindowKind::Launcher;
             } else {
                 close_preparing_window(app, state, &preparing_label);
             }
         }
         Err(error) => {
-            if let Ok(window) = build_window(app, state, &label, data_dir_error_url(error), true) {
+            if let Ok(window) = build_window(
+                app,
+                state,
+                DATA_ERROR_WINDOW_LABEL,
+                data_dir_error_url(error),
+                true,
+            ) {
                 let _ = window.set_title(&data_dir_error_title(error.code()));
                 let _ = window.set_focus();
                 close_preparing_window(app, state, &preparing_label);
-                flow.current_label = label;
+                flow.current_label = DATA_ERROR_WINDOW_LABEL.to_string();
                 flow.kind = WindowKind::Launcher;
             } else {
                 close_preparing_window(app, state, &preparing_label);
@@ -506,7 +525,20 @@ mod tests {
     fn missing_runtime_archive_reports_error_not_panic() {
         let state = AppState::new(std::env::temp_dir().join("freeproxy-missing-home"), None);
         let error = state.runtime().expect_err("missing runtime");
-        assert!(error.contains("missing"));
+        assert!(error.contains("missing") || (cfg!(windows) && error.contains("not prepared")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unprepared_home_never_extracts_runtime() {
+        let home = unique_temp_marker_path("unprepared-home");
+        let state = AppState::new(home.clone(), Some(home.join("runtime.zip")));
+        assert!(!state.home_prepared());
+        assert_eq!(
+            state.runtime().unwrap_err(),
+            "application data directory is not prepared"
+        );
+        assert!(!home.exists());
     }
 
     #[test]
@@ -556,6 +588,19 @@ mod tests {
         assert!(write_marker_value(&path, "error"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "error");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn marker_writer_does_not_truncate_a_hard_link_target() {
+        let target = unique_temp_marker_path("hard-target");
+        let link = unique_temp_marker_path("hard-link");
+        std::fs::write(&target, "original").unwrap();
+        std::fs::hard_link(&target, &link).unwrap();
+        assert!(write_marker_value(&link, "launcher"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "launcher");
+        let _ = std::fs::remove_file(link);
+        let _ = std::fs::remove_file(target);
     }
 
     #[test]
@@ -615,7 +660,10 @@ mod tests {
     fn window_state_allocates_never_reused_labels() {
         let state = AppState::new(std::env::temp_dir(), None);
         let mut flow = state.lock_window_flow();
-        assert_eq!(flow.current_label, "main");
+        assert_eq!(
+            flow.current_label,
+            if cfg!(windows) { "preparing" } else { "main" }
+        );
         assert_eq!(flow.kind, WindowKind::Launcher);
         assert_eq!(flow.next_label(), "main-1");
         assert_eq!(flow.next_label(), "main-2");

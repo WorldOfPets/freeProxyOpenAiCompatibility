@@ -82,15 +82,14 @@ restart/cancel/выход останавливают и ждут reap. POSIX SIG
 - CSP лаунчера/`/ui`: `connect-src 'self' ipc: http://ipc.localhost`; без `unsafe-inline`/`unsafe-eval`.
 - Нет shell/fs-плагинов: файлы/терминал открывает Rust.
 - `pick_executable`: только файл; капча/вход вручную.
-- Windows: до распаковки runtime `FP_HOME` получает приватный ACL (`restrict-acl.ps1`, `-Path <FP_HOME>`;
-  handle-based DACL, reparse/алиасы/subst отклоняются, владелец проверяется/чинится; запуск чинит доступных
-  root/потомков; неоткрываемый файл/каталог прерывает запуск без маркера/смены root ACL; hard links: read-only
-  маркеры отвязываются/пересоздаются, файлы в `venv/`/`uv-cache/` заменяются независимыми копиями (приватный
-  защищённый DACL; атрибуты/Creation/LastWrite; LastAccess может обновиться; внешняя ссылка цела; сбой возвращает
-  бэкап), остальные отклоняются; `_bootstrap.cmd` форсирует `UV_LINK_MODE=copy`/`--link-mode copy`; подмена при
-  запуске вне гарантии; `.freeproxy-acl-v2`: fingerprint, не пропуск; скрипт ≤120 с (kill дерева); каталог
-  переоткрывается со сверкой identity; handle `data` удерживается; старт: `preparing.html`, окно нельзя закрыть
-  до конца подготовки; ошибка: `data-dir-error.html#<code>` с подсказкой, fail closed).
+- Windows: runtime требует ACL-guard; окна подготовки/ошибки без IPC (`restrict-acl.ps1`).
+  Проверяются права потомков до смены root ACL. Только корневые hard-link маркеры
+  удаляются; файлы в `venv/`/`uv-cache/` заменяются атомарным переименованием
+  проверенной приватной копии. Именованные NTFS-потоки и прочие hard links
+  отклоняются. При прерывании до переименования исходное имя остаётся; возможен
+  временный файл. Конкурентная подмена вне гарантии. Скрипт ограничен 120 с;
+  handle `data` удерживается. Старт: `preparing.html`, ошибка:
+  `data-dir-error.html#<code>` с подсказкой.
 
 ## Сборка и проверки
 

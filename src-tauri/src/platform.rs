@@ -532,6 +532,14 @@ fn verify_directory_handle(
     Ok(identity)
 }
 
+/// Pin an already-created test directory without invoking PowerShell.
+#[cfg(all(windows, test))]
+pub(crate) fn pin_home_for_test(path: &Path) -> AppHomeGuard {
+    let handle = open_directory_handle(path, false).expect("open test data directory");
+    let identity = verify_directory_handle(&handle, None).expect("verify test data directory");
+    AppHomeGuard { handle, identity }
+}
+
 /// Create the Windows data directory and lock its ACL before runtime extraction.
 #[cfg(windows)]
 pub fn prepare_windows_data_dir(

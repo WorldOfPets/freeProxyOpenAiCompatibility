@@ -185,12 +185,14 @@ Version location, CHANGELOG, portable snapshot. Before release: update [agent su
 
 ### Version source
 
-Canonical: `project.version` in `pyproject.toml`. Update four together:
+Canonical: `project.version` in `pyproject.toml`. Update together:
 
 1. `pyproject.toml`: `[project].version` (`packaging/build_portable.py` archive names);
 2. `src/freeproxy/__init__.py`: `__version__` (CLI `--version`, demo, init, vault metadata);
 3. `src/freeproxy/config.py`: `Settings.version` (`/health`, `/admin/status`, UI payloads);
-4. `uv.lock`: `freeproxyapi` version (after `pyproject.toml` run `uv lock`, commit lockfile).
+4. `uv.lock`: `freeproxyapi` version (after `pyproject.toml` run `uv lock`, commit lockfile);
+5. Desktop: `src-tauri/{Cargo.toml,Cargo.lock,tauri.conf.json,package.json,package-lock.json}`.
+   `python3 packaging/check_release_version.py --tag vX.Y.Z` checks the release tag too.
 
 `tests/test_release_metadata.py` fails on version drift or `description`/`keywords` not listing supported providers.
 
@@ -205,7 +207,7 @@ SemVer `MAJOR.MINOR.PATCH`: `MAJOR` incompatible API/behavior; `MINOR` feature/p
 ### Release checklist
 
 1. `master` green in CI.
-2. Bump version in four places; `uv lock`, commit `uv.lock`.
+2. Update all version sources listed above; run `uv lock` and update desktop lockfiles.
 3. Move `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD`; add comparison links (first release: after tag publish).
 4. [Agent matrix checklist](docs/agents.md#чек-лист-перед-релизом): CLI versions, `auto`/`manual`/`incompatible`
    modes, owner, verification date.
@@ -214,7 +216,9 @@ SemVer `MAJOR.MINOR.PATCH`: `MAJOR` incompatible API/behavior; `MINOR` feature/p
    `uv run python scripts/check_docs_links.py`, `uv run python scripts/check_docs_structure.py`,
    `uv run python scripts/check_env_docs.py`, `uv run python scripts/check_docs_budget.py`, `uv run pytest -q`.
 7. Commit `release: vX.Y.Z` with `uv.lock`, tag `vX.Y.Z`, push tag.
-8. `.github/workflows/release.yml`: core/browser archives, core smoke, `SHA256SUMS`, CycloneDX SBOM, GitHub Release.
+8. `.github/workflows/release.yml`: core/browser archives, core smoke, desktop builds,
+   NSIS install/start/uninstall smoke on the exact release installer, `SHA256SUMS`,
+   CycloneDX SBOM, GitHub Release. The NSIS smoke script is for disposable Windows CI runners only.
 9. Verify assets/`SHA256SUMS`; open new `[Unreleased]` for next cycle.
 
 ### Desktop artifacts and manual smoke

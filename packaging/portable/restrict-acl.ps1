@@ -335,7 +335,7 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
     // Rename only this directory entry in place with FILE_RENAME_INFO. The
     // file object and its attributes stay untouched. The target is a full
     // path because FileRenameInfo treats relative names as process-relative.
-    public void RenameEntry(string newFullPath)
+    public void RenameEntry(string newFullPath, bool replaceExisting)
     {
         if (IsDirectory)
         {
@@ -359,16 +359,23 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
             4
         );
         Buffer.BlockCopy(nameBytes, 0, buffer, header, nameBytes.Length);
+        // FileRenameInfoEx atomically replaces the directory entry without
+        // modifying the other links to the old file. Ignore ReadOnly only
+        // after verifying access to FILE_WRITE_ATTRIBUTES on the target.
+        if (replaceExisting)
+        {
+            Buffer.BlockCopy(BitConverter.GetBytes(0x41u), 0, buffer, 0, 4);
+        }
         if (!FreeproxyFsNative.SetFileInformationByHandle(
             handle,
-            FreeproxyFsNative.FILE_RENAME_INFO,
+            replaceExisting ? FreeproxyFsNative.FILE_RENAME_INFO_EX : FreeproxyFsNative.FILE_RENAME_INFO,
             buffer,
             (uint)buffer.Length
         ))
         {
             int err = Marshal.GetLastWin32Error();
             throw new FreeproxyWin32Exception(
-                "SetFileInformationByHandle (FileRenameInfo) failed (Win32 error " +
+                "SetFileInformationByHandle (rename) failed (Win32 error " +
                 err + ").",
                 err
             );
@@ -426,6 +433,27 @@ public sealed class FreeproxyVerifiedHandle : IDisposable
             throw new IOException(
                 "SetFileInformationByHandle (FileBasicInfo) failed (Win32 error " + err + ")."
             );
+        }
+    }
+
+    // Do not silently drop alternate NTFS streams when copying a hard link.
+    public void RequireUnnamedStreamOnly()
+    {
+        byte[] buffer = new byte[65536];
+        if (!FreeproxyFsNative.GetFileInformationByHandleEx(
+            handle, FreeproxyFsNative.FILE_STREAM_INFO, buffer, (uint)buffer.Length
+        ))
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new IOException("Cannot inspect file streams (Win32 error " + err + ").");
+        }
+        // FILE_STREAM_INFO has a 24-byte fixed header followed by UTF-16.
+        uint next = BitConverter.ToUInt32(buffer, 0);
+        uint nameLength = BitConverter.ToUInt32(buffer, 4);
+        if (next != 0 || nameLength > buffer.Length - 24 || (nameLength & 1) != 0 ||
+            Encoding.Unicode.GetString(buffer, 24, (int)nameLength) != "::$DATA")
+        {
+            throw new IOException("Refusing to repair a file with named streams: " + FinalPath);
         }
     }
 
@@ -652,6 +680,7 @@ public static class FreeproxyFsNative
     public const uint GENERIC_READ = 0x80000000;
     public const uint GENERIC_WRITE = 0x40000000;
     public const uint FILE_READ_ATTRIBUTES = 0x0080;
+    public const uint FILE_WRITE_ATTRIBUTES = 0x0100;
     public const uint READ_CONTROL = 0x00020000;
     public const uint WRITE_DAC = 0x00040000;
     public const uint WRITE_OWNER = 0x00080000;
@@ -667,6 +696,8 @@ public static class FreeproxyFsNative
     public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
     public const int FILE_BASIC_INFO = 0;
     public const int FILE_RENAME_INFO = 3;
+    public const int FILE_STREAM_INFO = 7;
+    public const int FILE_RENAME_INFO_EX = 22;
     public const int FILE_DISPOSITION_INFO_EX = 21;
     public const uint FILE_DISPOSITION_FLAG_DELETE = 0x1;
     public const uint FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE = 0x10;
@@ -838,6 +869,14 @@ public static class FreeproxyFsNative
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool FlushFileBuffers(SafeFileHandle hFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetFileInformationByHandleEx(
+        SafeFileHandle hFile,
+        int FileInformationClass,
+        [Out] byte[] lpFileInformation,
+        uint dwBufferSize
+    );
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool SetFileInformationByHandle(
@@ -1398,332 +1437,138 @@ public static class FreeproxyFsNative
             fileFinalPath.StartsWith(cachePrefix, StringComparison.OrdinalIgnoreCase);
     }
 
-    // Rename the verified original entry aside to a unique backup name so the
-    // target name is free without unlinking the original first.
-    private static string RenameEntryToUniqueBackup(
-        string path,
-        string expectedParentFinal,
-        string expectedName,
-        FreeproxyVerifiedHandle expected
-    )
-    {
-        FreeproxyVerifiedHandle entry = FreeproxyVerifiedHandle.Open(
-            path,
-            expectedParentFinal,
-            expectedName,
-            DELETE | FILE_READ_ATTRIBUTES,
-            OPEN_EXISTING,
-            false,
-            true,
-            false,
-            true
-        );
-        try
-        {
-            if (expected != null &&
-                (entry.VolumeSerialNumber != expected.VolumeSerialNumber ||
-                 entry.FileIndexHigh != expected.FileIndexHigh ||
-                 entry.FileIndexLow != expected.FileIndexLow))
-            {
-                throw new IOException("Entry changed identity before rename: " + path);
-            }
-            for (int attempt = 0; attempt < 64; attempt++)
-            {
-                string backupName =
-                    ".fp-bak-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
-                string backupPath = NormalizePath(Path.Combine(expectedParentFinal, backupName));
-                try
-                {
-                    entry.RenameEntry(backupPath);
-                    return backupName;
-                }
-                catch (FreeproxyWin32Exception ex)
-                {
-                    if (ex.Win32Error != ERROR_ALREADY_EXISTS &&
-                        ex.Win32Error != ERROR_FILE_EXISTS)
-                    {
-                        throw;
-                    }
-                }
-            }
-            throw new IOException("Cannot choose a unique backup name for '" + path + "'.");
-        }
-        finally
-        {
-            entry.Dispose();
-        }
-    }
-
-    // Replace one hard-linked directory entry with an independent copy. The
-    // original file object is only opened for reading with a verified identity
-    // and is never modified. The copy is created under a unique sibling name
-    // with a protected private DACL at creation time, receives the original
-    // attributes and timestamps, then the original directory entry is renamed
-    // aside, the copy is moved into place without replacing anything, the
-    // installed copy is verified, and the backup entry is unlinked with
-    // FileDispositionInfoEx (delete + ignore-read-only). A failed move or
-    // failed post-install verification unlinks the unverified copy and
-    // restores the backup; the shared object stays untouched and any failure
-    // leaves the tree fail-closed before the root ACL write.
+    // Replace a hard-linked entry with a fully written private copy in one
+    // rename. The old file object and its other links are never modified.
+    // If the process stops before the rename, the original name is intact;
+    // after it, the name refers to the complete, flushed copy.
     private static void RepairHardLinkedFile(
         FreeproxyVerifiedHandle probe,
         string expectedParentFinal,
         string expectedName
     )
     {
-        if (probe == null)
+        if (probe == null || probe.IsDirectory)
         {
-            throw new IOException("Hard-linked file probe is missing.");
-        }
-        if (probe.IsDirectory)
-        {
-            throw new IOException("Expected a file for hard link repair: " + probe.FinalPath);
+            throw new IOException("Expected a file for hard link repair.");
         }
         string targetPath = probe.FinalPath;
-        string expectedPath = NormalizePath(Path.Combine(expectedParentFinal, expectedName));
-        if (!String.Equals(targetPath, expectedPath, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new IOException(
-                "Hard-linked file path mismatch before repair: " + targetPath
-            );
-        }
-        uint originalAttributes;
-        long creationTime;
-        long lastAccessTime;
-        long lastWriteTime;
-        FreeproxyVerifiedHandle source = FreeproxyVerifiedHandle.Open(
-            targetPath,
-            expectedParentFinal,
-            expectedName,
-            GENERIC_READ | FILE_READ_ATTRIBUTES,
-            OPEN_EXISTING,
-            false,
-            true,
-            false,
-            true
-        );
-        FreeproxyTempFile tempFile = null;
-        string backupName = null;
-        bool backupActive = false;
-        bool keepBackup = false;
-        bool tempMoved = false;
-        bool targetInstalled = false;
-        bool tempIdentityCaptured = false;
-        uint tempVolumeSerialNumber = 0;
-        uint tempFileIndexHigh = 0;
-        uint tempFileIndexLow = 0;
+        FreeproxyVerifiedHandle source = null;
+        FreeproxyTempFile temp = null;
+        bool installed = false;
+        uint tempVolume = 0, tempHigh = 0, tempLow = 0;
+        bool haveTempIdentity = false;
         try
         {
+            source = FreeproxyVerifiedHandle.Open(
+                targetPath, expectedParentFinal, expectedName,
+                GENERIC_READ | FILE_READ_ATTRIBUTES, OPEN_EXISTING,
+                false, true, false, true
+            );
+            if (source.VolumeSerialNumber != probe.VolumeSerialNumber ||
+                source.FileIndexHigh != probe.FileIndexHigh ||
+                source.FileIndexLow != probe.FileIndexLow)
+            {
+                throw new IOException("Hard-linked file changed identity: " + targetPath);
+            }
+            if (source.NumberOfLinks <= 1)
+            {
+                return;
+            }
+            source.RequireUnnamedStreamOnly();
+            uint attributes = source.FileAttributes;
+            temp = CreatePrivateTemp(expectedParentFinal);
+            tempVolume = temp.Handle.VolumeSerialNumber;
+            tempHigh = temp.Handle.FileIndexHigh;
+            tempLow = temp.Handle.FileIndexLow;
+            haveTempIdentity = true;
+            source.CopyTo(temp.Handle);
+            temp.Handle.ApplyBasicInfo(
+                attributes, source.CreationTime, source.LastAccessTime, source.LastWriteTime
+            );
+            source.Dispose();
+            source = null;
+            // Validate the copy before replacing the original name. Keep the
+            // copy handle open for the rename, so it cannot be substituted.
+            FreeproxyVerifiedHandle copyCheck = FreeproxyVerifiedHandle.Open(
+                temp.Path, expectedParentFinal, temp.Name, FILE_READ_ATTRIBUTES,
+                OPEN_EXISTING, false, true, false, true
+            );
             try
             {
-                if (source.VolumeSerialNumber != probe.VolumeSerialNumber ||
-                    source.FileIndexHigh != probe.FileIndexHigh ||
-                    source.FileIndexLow != probe.FileIndexLow)
+                if (copyCheck.VolumeSerialNumber != tempVolume ||
+                    copyCheck.FileIndexHigh != tempHigh || copyCheck.FileIndexLow != tempLow ||
+                    copyCheck.NumberOfLinks != 1 || copyCheck.FileAttributes != attributes)
                 {
-                    throw new IOException(
-                        "Hard-linked file changed identity while repairing: " + targetPath
-                    );
-                }
-                if (source.NumberOfLinks <= 1)
-                {
-                    return;
-                }
-                originalAttributes = source.FileAttributes;
-                creationTime = source.CreationTime;
-                lastAccessTime = source.LastAccessTime;
-                lastWriteTime = source.LastWriteTime;
-                tempFile = CreatePrivateTemp(expectedParentFinal);
-                try
-                {
-                    source.CopyTo(tempFile.Handle);
-                    tempFile.Handle.ApplyBasicInfo(
-                        originalAttributes,
-                        creationTime,
-                        lastAccessTime,
-                        lastWriteTime
-                    );
-                    tempVolumeSerialNumber = tempFile.Handle.VolumeSerialNumber;
-                    tempFileIndexHigh = tempFile.Handle.FileIndexHigh;
-                    tempFileIndexLow = tempFile.Handle.FileIndexLow;
-                    tempIdentityCaptured = true;
-                }
-                finally
-                {
-                    tempFile.Handle.Dispose();
-                    tempFile.Handle = null;
+                    throw new IOException("Repaired copy failed verification: " + targetPath);
                 }
             }
             finally
             {
-                source.Dispose();
-                source = null;
+                copyCheck.Dispose();
             }
-            // Every handle on the entry is closed; rename only its directory
-            // entry aside, leaving the shared object untouched.
             probe.Dispose();
-            backupName = RenameEntryToUniqueBackup(
-                targetPath,
-                expectedParentFinal,
-                expectedName,
-                probe
-            );
-            backupActive = true;
-            string backupPath = NormalizePath(Path.Combine(expectedParentFinal, backupName));
-            if (!MoveFileExW(tempFile.Path, targetPath, MOVEFILE_WRITE_THROUGH))
-            {
-                int moveError = Marshal.GetLastWin32Error();
-                if (!MoveFileExW(backupPath, targetPath, MOVEFILE_WRITE_THROUGH))
-                {
-                    int restoreError = Marshal.GetLastWin32Error();
-                    keepBackup = true;
-                    throw new IOException(
-                        "Cannot install repaired file '" + targetPath +
-                        "' (Win32 error " + moveError + "); original left at '" +
-                        backupPath + "' (restore error " + restoreError + ")."
-                    );
-                }
-                backupActive = false;
-                throw new IOException(
-                    "Cannot install repaired file '" + targetPath +
-                    "' (Win32 error " + moveError + ")."
-                );
-            }
-            tempMoved = true;
-            FreeproxyVerifiedHandle verified = FreeproxyVerifiedHandle.Open(
-                targetPath,
-                expectedParentFinal,
-                expectedName,
-                FILE_READ_ATTRIBUTES,
-                OPEN_EXISTING,
-                false,
-                true,
-                false,
-                true
+            // The ignore-readonly flag requires WRITE_ATTRIBUTES on the
+            // replaced file. Open without changing it and verify its identity.
+            FreeproxyVerifiedHandle targetCheck = FreeproxyVerifiedHandle.Open(
+                targetPath, expectedParentFinal, expectedName,
+                DELETE | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES, OPEN_EXISTING,
+                false, true, false, true
             );
             try
             {
-                if (!String.Equals(
-                    verified.FinalPath,
-                    expectedPath,
-                    StringComparison.OrdinalIgnoreCase
-                ))
+                if (targetCheck.VolumeSerialNumber != probe.VolumeSerialNumber ||
+                    targetCheck.FileIndexHigh != probe.FileIndexHigh ||
+                    targetCheck.FileIndexLow != probe.FileIndexLow ||
+                    targetCheck.NumberOfLinks <= 1)
                 {
-                    throw new IOException(
-                        "Repaired file path mismatch: " + targetPath + " -> " +
-                        verified.FinalPath
-                    );
-                }
-                if (verified.NumberOfLinks != 1)
-                {
-                    throw new IOException(
-                        "Repaired file still has " + verified.NumberOfLinks +
-                        " hard links: " + targetPath
-                    );
-                }
-                if (verified.FileAttributes != originalAttributes)
-                {
-                    throw new IOException(
-                        "Repaired file attributes differ: " + targetPath
-                    );
+                    throw new IOException("Hard-linked target changed before replacement: " + targetPath);
                 }
             }
             finally
             {
-                verified.Dispose();
+                targetCheck.Dispose();
             }
-            targetInstalled = true;
-            RemoveVerifiedEntry(backupPath, expectedParentFinal, backupName, probe);
-            backupActive = false;
-            backupName = null;
-        }
-        catch
-        {
-            if (tempFile != null && tempFile.Handle != null)
+            temp.Handle.RenameEntry(targetPath, true);
+            installed = true;
+            FreeproxyVerifiedHandle installedCheck = FreeproxyVerifiedHandle.Open(
+                targetPath, expectedParentFinal, expectedName, FILE_READ_ATTRIBUTES,
+                OPEN_EXISTING, false, true, false, true
+            );
+            try
             {
-                tempFile.Handle.Dispose();
-                tempFile.Handle = null;
+                if (installedCheck.VolumeSerialNumber != tempVolume ||
+                    installedCheck.FileIndexHigh != tempHigh ||
+                    installedCheck.FileIndexLow != tempLow ||
+                    installedCheck.NumberOfLinks != 1 || installedCheck.FileAttributes != attributes)
+                {
+                    throw new IOException("Installed copy failed verification: " + targetPath);
+                }
             }
-            if (tempFile != null && !tempMoved && tempFile.Created)
+            finally
             {
-                try
-                {
-                    RemoveVerifiedEntry(
-                        tempFile.Path,
-                        expectedParentFinal,
-                        tempFile.Name,
-                        null
-                    );
-                }
-                catch
-                {
-                }
+                installedCheck.Dispose();
             }
-            if (backupActive && !keepBackup)
-            {
-                string backupPath = NormalizePath(Path.Combine(expectedParentFinal, backupName));
-                if (!targetInstalled)
-                {
-                    if (tempMoved && tempIdentityCaptured)
-                    {
-                        // The installed copy did not pass verification:
-                        // unlink only that copy (best effort, ignoring
-                        // failures) before restoring the original entry.
-                        try
-                        {
-                            RemoveEntryByIdentity(
-                                targetPath,
-                                expectedParentFinal,
-                                expectedName,
-                                tempVolumeSerialNumber,
-                                tempFileIndexHigh,
-                                tempFileIndexLow
-                            );
-                        }
-                        catch
-                        {
-                        }
-                    }
-                    if (MoveFileExW(backupPath, targetPath, MOVEFILE_WRITE_THROUGH))
-                    {
-                        backupActive = false;
-                    }
-                }
-                else
-                {
-                    try
-                    {
-                        RemoveVerifiedEntry(
-                            backupPath,
-                            expectedParentFinal,
-                            backupName,
-                            probe
-                        );
-                        backupActive = false;
-                    }
-                    catch
-                    {
-                    }
-                }
-            }
-            throw;
         }
         finally
         {
-            if (source != null)
+            if (source != null) source.Dispose();
+            if (temp != null && temp.Handle != null)
             {
-                source.Dispose();
+                temp.Handle.Dispose();
+                temp.Handle = null;
             }
-            if (tempFile != null && tempFile.Handle != null)
+            if (temp != null && temp.Created && !installed && haveTempIdentity)
             {
-                tempFile.Handle.Dispose();
+                // Remove only the temp object we created, never an unknown file.
+                RemoveEntryByIdentity(temp.Path, expectedParentFinal, temp.Name,
+                    tempVolume, tempHigh, tempLow);
             }
         }
     }
 
-    // Pre-ACL scan: pre-existing hard links are checked and handled (marker
-    // entries unlinked/recreated; hard-linked files strictly inside venv/ or
-    // uv-cache/ replaced by copies; all other hard-linked files fail closed),
-    // and unopenable children fail closed before any root ACL write. Concurrent
+    // Pre-ACL scan: only root markers may be unlinked; hard links under
+    // venv/ or uv-cache/ are atomically replaced by copies. Check access
+    // needed for normalization before changing the root DACL. Concurrent
     // replacement during the run is outside this script's guarantee.
     public static void PrepareTree(FreeproxyVerifiedHandle rootHandle)
     {
@@ -1765,7 +1610,8 @@ public static class FreeproxyFsNative
             {
                 if (!child.IsDirectory && child.NumberOfLinks != 1)
                 {
-                    if (IsMarkerName(name))
+                    if (IsMarkerName(name) &&
+                        String.Equals(directoryPath, rootFinal, StringComparison.OrdinalIgnoreCase))
                     {
                         child.Dispose();
                         child = null;
@@ -1787,11 +1633,7 @@ public static class FreeproxyFsNative
                     child = null;
                     probe.Dispose();
                     FreeproxyVerifiedHandle pinned = OpenPinnedChild(
-                        probe,
-                        entryPath,
-                        directoryPath,
-                        name,
-                        false
+                        probe, entryPath, directoryPath, name, true
                     );
                     try
                     {
@@ -1800,6 +1642,25 @@ public static class FreeproxyFsNative
                     finally
                     {
                         pinned.Dispose();
+                    }
+                }
+                else
+                {
+                    FreeproxyVerifiedHandle writable = OpenAcl(
+                        entryPath, directoryPath, name, false, true
+                    );
+                    try
+                    {
+                        if (writable.VolumeSerialNumber != child.VolumeSerialNumber ||
+                            writable.FileIndexHigh != child.FileIndexHigh ||
+                            writable.FileIndexLow != child.FileIndexLow)
+                        {
+                            throw new IOException("Child changed while scanning: " + entryPath);
+                        }
+                    }
+                    finally
+                    {
+                        writable.Dispose();
                     }
                 }
             }
@@ -1852,13 +1713,6 @@ public static class FreeproxyFsNative
             {
                 if (!child.IsDirectory && child.NumberOfLinks != 1)
                 {
-                    if (IsMarkerName(name))
-                    {
-                        child.Dispose();
-                        child = null;
-                        DeleteEntryOnly(entryPath, directoryPath, name);
-                        continue;
-                    }
                     throw new IOException(
                         "Refusing hard-linked file in protected tree: " + entryPath
                     );

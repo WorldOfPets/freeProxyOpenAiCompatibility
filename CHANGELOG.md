@@ -17,8 +17,8 @@ The release process is described in [CONTRIBUTING.md](CONTRIBUTING.md#releases).
   hook), desktop data in `%LOCALAPPDATA%\FreeProxyAPI\data` (no migration;
   never shipped), handle-based `restrict-acl.ps1` ACL setup (reparse/alias
   checks; each run repairs root and children; markers (read-only too) recreated;
-  temp copies get private DACL; `venv`/`uv-cache` hard links copied (attributes,
-  creation/mtime; last access may change on read), outside links untouched;
+  temp copies get private DACL; `venv`/`uv-cache` hard links atomically replaced
+  with verified copies (named streams rejected), outside links untouched;
   other hard links/unopenable
   children fail closed before root ACL write; uv copy link mode; concurrent
   replacement outside guarantee),

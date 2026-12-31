@@ -77,8 +77,8 @@ Windows: нужен PowerShell; `FP_HOME` только NTFS (exFAT/FAT32 без 
 - В архивах нет `.env`, токенов, ключей; `secrets/` при первом логине; `config/providers.json` с пустыми `api_key`.
 - `freeproxy-up`: `.env`/бэкапы `0600` (POSIX), state `0700`, `gateway.log` `0600`, symlink/не-каталог/не-обычный файл отклоняются. Windows mode bits игнорирует;
   portable-лаунчер при запуске нормализует ACL `FP_HOME` и доступных детей через handle: reparse/алиасы/subst отклоняются до корня тома,
-  неоткрываемый ребёнок до DACL: fail closed (без маркера, root ACL цел); hard links: read-only маркеры отвязываются, файлы в `venv/`/`uv-cache/` заменяются копиями (приватный DACL при создании;
-  атрибуты, Creation/LastWrite; LastAccess может обновиться; сбой подмены возвращает бэкап), внешние ссылки целы, прочие отклоняются (`UV_LINK_MODE=copy`, `--link-mode copy`); подмена при запуске не гарантируется,
+  права детей проверяются до DACL корня; hard links: корневые маркеры отвязываются, файлы в `venv/`/`uv-cache/` заменяются атомарно
+  (приватная копия, атрибуты и времена); именованные потоки и прочие hard links отклоняются (`UV_LINK_MODE=copy`, `--link-mode copy`); подмена при запуске не гарантируется,
   владелец проверяется/чинится, нужен абсолютный `%SystemRoot%` PowerShell; `.freeproxy-acl-v2`: fingerprint, не пропуск проверки.
 - Завершение процессов сверяет командную строку (`/proc/<pid>/cmdline`, `Win32_Process`, `ps`); macOS: `ps -o comm=` (`python*`/`freeproxy`), чтобы `tail`/`git`/`cat` с `freeproxy` не считались шлюзом.
 
