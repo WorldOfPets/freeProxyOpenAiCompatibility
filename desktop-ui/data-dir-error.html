@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>FreeProxyAPI — ошибка папки данных</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app" data-app>
+    <header class="launcher-top">
+      <div class="launcher-top__inner">
+        <span class="launcher-top__brand">
+          <span class="brand__mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
+              <path d="M12 3 4.5 7.2v9.6L12 21l7.5-4.2V7.2L12 3Z" stroke="currentColor" stroke-width="1.7"
+                    stroke-linejoin="round"/>
+              <path d="M8.5 12h7M12 8.5v7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span>FreeProxyAPI</span>
+        </span>
+      </div>
+    </header>
+
+    <main class="launcher-main" id="main">
+      <section class="sheet" aria-label="FreeProxyAPI">
+        <div class="sheet__plain">
+          <h1 class="sheet__title" tabindex="-1">Не удалось подготовить папку данных</h1>
+          <div class="status-row">
+            <span class="status-pill" data-state="bad">
+              <span class="status-pill__dot" aria-hidden="true"></span>
+              <span class="status-pill__label">Ошибка</span>
+            </span>
+            <p class="status-row__text">FreeProxyAPI не смог ограничить права на папку данных.
+              Выберите доступную папку NTFS, разрешите скрипт ACL PowerShell или задайте FP_HOME
+              и запустите приложение снова.</p>
+          </div>
+          <p class="status-row__text data-dir-hint" id="acl_script_missing">Не найден скрипт
+            ограничения прав restrict-acl.ps1. Переустановите FreeProxyAPI и запустите его снова.</p>
+          <p class="status-row__text data-dir-hint" id="powershell_missing">Не удалось найти Windows
+            PowerShell. Проверьте переменную SystemRoot и запустите приложение снова.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_link">Папка данных или её родитель
+            является ссылкой или junction. Задайте FP_HOME в обычной папке NTFS.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_create_failed">Не удалось создать
+            папку данных. Проверьте права на запись или задайте FP_HOME в другой папке.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_open_failed">Не удалось открыть
+            папку данных. Закройте программы, которые её используют, или задайте другой FP_HOME.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_not_directory">По пути папки
+            данных находится не каталог. Укажите FP_HOME на папку.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_changed">Папка данных изменилась
+            во время настройки прав. Закройте другие программы и запустите приложение снова.</p>
+          <p class="status-row__text data-dir-hint" id="data_dir_verify_failed">Не удалось проверить
+            папку данных. Задайте FP_HOME в обычной папке NTFS.</p>
+          <p class="status-row__text data-dir-hint" id="acl_script_spawn_failed">Не удалось запустить
+            скрипт ограничения прав. Проверьте Windows PowerShell и запустите приложение снова.</p>
+          <p class="status-row__text data-dir-hint" id="acl_script_wait_failed">Не удалось дождаться
+            скрипта ограничения прав. Запустите приложение снова.</p>
+          <p class="status-row__text data-dir-hint" id="acl_script_timeout">Скрипт ограничения прав
+            не завершился за 120 секунд. Проверьте антивирус и повторите запуск.</p>
+          <p class="status-row__text data-dir-hint" id="acl_script_failed">Скрипт ограничения прав
+            завершился с ошибкой. Выберите доступную папку NTFS или задайте FP_HOME и запустите
+            приложение снова.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

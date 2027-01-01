@@ -307,7 +307,7 @@ async def models_page(request: Request) -> Any:
     session = _require_page_auth(request)
     if isinstance(session, RedirectResponse):
         return session
-    data = payloads.models_payload(request.app.state)
+    data = await payloads.models_payload(request.app.state)
     return render(request, "models.html", _page_context(session, "models", **data))
 
 
@@ -337,7 +337,7 @@ async def playground_page(request: Request) -> Any:
     session = _require_page_auth(request)
     if isinstance(session, RedirectResponse):
         return session
-    data = payloads.models_payload(request.app.state)
+    data = await payloads.models_payload(request.app.state)
     settings = request.app.state.settings
     return render(
         request,
@@ -358,7 +358,7 @@ async def opencode_page(request: Request) -> Any:
     session = _require_page_auth(request)
     if isinstance(session, RedirectResponse):
         return session
-    config = payloads.opencode_config_payload(request.app.state)
+    config = await payloads.opencode_config_payload(request.app.state)
     return render(request, "opencode.html", _page_context(session, "opencode", config=config))
 
 
@@ -479,7 +479,7 @@ async def api_models(
     request: Request,
     _session: Annotated[UISession, Depends(require_authenticated)],
 ) -> dict[str, Any]:
-    return payloads.models_payload(request.app.state)
+    return await payloads.models_payload(request.app.state)
 
 
 @router.get("/api/auth")
@@ -714,7 +714,7 @@ async def api_opencode_config(
     request: Request,
     _session: Annotated[UISession, Depends(require_authenticated)],
 ) -> dict[str, Any]:
-    return payloads.opencode_config_payload(request.app.state)
+    return await payloads.opencode_config_payload(request.app.state)
 
 
 @router.get("/api/opencode/status")

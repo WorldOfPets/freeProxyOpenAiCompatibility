@@ -1734,6 +1734,105 @@ def check_settings_pause_sync(page: Any, base: str, report: Report) -> None:
         page.unroute("**/ui/api/gateway-pause")
 
 
+def check_chat_stop_preserves_draft(page: Any, base: str, report: Report) -> None:
+    page.goto(f"{base}/ui/playground")
+    page.wait_for_selector("#chat-model:not([disabled])")
+    # Keep a synthetic response open until the user stops it. No provider or
+    # real account is involved in this regression.
+    page.evaluate(
+        """() => {
+          const original = window.fetch;
+          window.fetch = (input, options) => {
+            if (String(input).endsWith('/ui/api/test-chat')) {
+              const stream = new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode(
+                    'event: delta\\ndata: {"content":"Тестовый ответ"}\\n\\n'
+                  ));
+                }
+              });
+              return Promise.resolve(new Response(stream, {
+                headers: { 'Content-Type': 'text/event-stream' }
+              }));
+            }
+            return original.call(window, input, options);
+          };
+        }"""
+    )
+    page.fill("#chat-message", "Первый вопрос")
+    page.press("#chat-message", "Enter")
+    page.wait_for_selector("[data-chat-send].button--stop")
+    page.fill("#chat-message", "Новый черновик")
+    page.click("[data-chat-send]")
+    page.wait_for_selector("[data-chat-send].button--primary")
+    state = page.evaluate(
+        """() => ({
+          input: document.querySelector('#chat-message').value,
+          draft: sessionStorage.getItem('freeproxy.playground.draft'),
+          transcript: document.querySelector('[data-chat-transcript]').textContent
+        })"""
+    )
+    report.ok(
+        state["input"] == "Новый черновик"
+        and state["draft"] == "Новый черновик"
+        and "Первый вопрос" in state["transcript"],
+        "stopping chat preserves the question and a newer draft",
+        state,
+    )
+    page.reload()
+
+
+def check_chat_history_limits(page: Any, base: str, report: Report) -> None:
+    page.goto(f"{base}/ui/playground")
+    page.wait_for_selector("#chat-model:not([disabled])")
+    boundaries = page.evaluate(
+        """async () => {
+          const {chatHistoryLimitError: check} = await import('/ui/static/chat.js');
+          const m = (content) => ({role: 'user', content});
+          return [
+            check(Array.from({length: 100}, () => m('x'))),
+            check(Array.from({length: 101}, () => m('x'))),
+            check(Array.from({length: 8}, () => m('x'.repeat(32000)))),
+            check([...Array.from({length: 8}, () => m('x'.repeat(32000))), m('x')]),
+            check([m('😀'.repeat(32000))]),
+            check([m('😀'.repeat(32001))])
+          ];
+        }"""
+    )
+    report.ok(
+        boundaries == [None, "history", None, "history", None, "message"],
+        "chat history limits match server boundaries",
+        boundaries,
+    )
+    page.evaluate(
+        """() => {
+          const history = Array.from({length: 100}, (_, i) => ({
+            role: i % 2 ? 'assistant' : 'user', content: 'Сообщение ' + i
+          }));
+          sessionStorage.setItem('freeproxy.playground.history', JSON.stringify(history));
+        }"""
+    )
+    page.reload()
+    page.wait_for_selector("#chat-model:not([disabled])")
+    page.fill("#chat-message", "Черновик после лимита")
+    page.press("#chat-message", "Enter")
+    page.wait_for_selector("[data-chat-error]:not([hidden])")
+    report.ok(
+        page.input_value("#chat-message") == "Черновик после лимита",
+        "history limit preserves unsent input",
+    )
+    page.click("[data-chat-retry]")
+    page.wait_for_selector("[data-chat-dialog][open]")
+    page.click("[data-chat-dialog-confirm]")
+    page.wait_for_selector("[data-chat-dialog][open]", state="hidden")
+    report.ok(
+        page.input_value("#chat-message") == "Черновик после лимита"
+        and page.evaluate("sessionStorage.getItem('freeproxy.playground.draft')")
+        == "Черновик после лимита",
+        "new chat preserves the draft after reaching the history limit",
+    )
+
+
 def check_chat_confirm_focus(page: Any, base: str, report: Report) -> None:
     page.goto(f"{base}/ui/playground", wait_until="load")
     page.wait_for_selector("#chat-model:not([disabled])")
@@ -1867,6 +1966,8 @@ def run_viewport(
         check_logs_tail_and_catchup(page, base, report)
         check_logs_stalled_poll_abort(page, base, report)
         check_models(page, base, report)
+        check_chat_stop_preserves_draft(page, base, report)
+        check_chat_history_limits(page, base, report)
         check_chat_confirm_focus(page, base, report)
     finally:
         context.close()
@@ -1901,6 +2002,97 @@ def _desktop_browser_error(
         "command": command,
         "error": {"code": code, "message": message, "hint": None, "details": details or {}},
     }
+
+
+# Emulate the native IPC boundary, not the pre-broker JavaScript API. The
+# layout tests still model user consent deterministically, but an accidental
+# direct invocation of a privileged IPC command must fail this suite.
+_DESKTOP_READ_IPC = frozenset(
+    {
+        "app_info",
+        "browser_deps_check",
+        "browser_status",
+        "download_progress",
+        "job_state",
+        "opencode_release_info",
+        "wizard_state",
+    }
+)
+_DESKTOP_NO_PARAM_ACTIONS = frozenset(
+    {
+        "browser_deps_cancel",
+        "browser_deps_install_start",
+        "browser_download_start",
+        "download_cancel",
+        "gateway_restart",
+        "gateway_start",
+        "gateway_stop",
+        "opencode_clear_path",
+        "opencode_launch",
+        "opencode_probe",
+        "pick_executable",
+    }
+)
+
+
+def _desktop_fake_ipc(
+    command: str, args: dict[str, Any], report: Report
+) -> tuple[str, dict[str, Any]]:
+    """Strictly decode the current wire protocol for legacy semantic stubs."""
+
+    def reject() -> tuple[str, dict[str, Any]]:
+        report.fail(f"unexpected desktop IPC command/payload: {command}")
+        raise AssertionError("desktop IPC request must use the scoped broker")
+
+    if command in {"remote_gateway_status", "remote_opencode_status"} and not args:
+        return command.removeprefix("remote_"), {}
+    if command in _DESKTOP_READ_IPC:
+        return command, args
+    if command != "request_desktop_action" or set(args) != {"action"}:
+        return reject()
+    action = args["action"]
+    if not isinstance(action, dict):
+        return reject()
+    operation = action.get("operation")
+    if not isinstance(operation, str):
+        return reject()
+    if operation in _DESKTOP_NO_PARAM_ACTIONS and set(action) == {"operation"}:
+        if operation == "opencode_probe":
+            return "opencode_status", {"probe": True}
+        return operation, {}
+    if set(action) != {"operation", "params"} or not isinstance(action["params"], dict):
+        return reject()
+    params = action["params"]
+    if (
+        operation == "auth_login_start"
+        and set(params) == {"provider", "restart"}
+        and isinstance(params["provider"], str)
+        and isinstance(params["restart"], bool)
+    ):
+        return operation, {"request": params}
+    if (
+        operation == "opencode_configure"
+        and set(params) == {"force"}
+        and isinstance(params["force"], bool)
+    ):
+        return operation, {"options": params}
+    if (
+        operation == "opencode_set_path"
+        and set(params) == {"path"}
+        and isinstance(params["path"], str)
+    ):
+        return operation, params
+    if operation == "opencode_install_start" and set(params) == {"confirmation"}:
+        preview = params["confirmation"]
+        if isinstance(preview, dict) and set(preview) == {
+            "version",
+            "sha256",
+            "url",
+            "asset",
+            "size",
+        }:
+            return operation, params
+    return reject()
 
 
 def _desktop_apt_command(packages: list[str]) -> str:
@@ -2055,6 +2247,7 @@ def check_desktop_browser_settings(browser: Any, base: str, report: Report) -> N
             args: dict[str, Any],
             _state: dict[str, Any] = state,
         ) -> dict[str, Any]:
+            command, args = _desktop_fake_ipc(command, args, report)
             if command == "app_info":
                 return _desktop_browser_envelope(
                     command,
@@ -2585,10 +2778,13 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
     state: dict[str, Any] = {
         "gateway": {"url": "http://127.0.0.1:8080", "up": True, "paused": False},
         "start_calls": 0,
+        "stop_calls": 0,
+        "decline_stop": True,
         "status_error": None,
     }
 
     def invoke(command: str, args: dict[str, Any]) -> dict[str, Any]:
+        command, args = _desktop_fake_ipc(command, args, report)
         if command == "gateway_status":
             if state["status_error"]:
                 details = {"port": 8080} if state["status_error"] == "port_in_use" else {}
@@ -2597,6 +2793,10 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
                 )
             return _desktop_browser_envelope(command, {"gateway": dict(state["gateway"])})
         if command == "gateway_stop":
+            if state["decline_stop"]:
+                state["decline_stop"] = False
+                return _desktop_browser_error(command, "user_cancelled", "cancelled")
+            state["stop_calls"] += 1
             state["gateway"] = {**state["gateway"], "up": False}
             return _desktop_browser_envelope(command, {"stopped": True})
         if command == "gateway_start":
@@ -2614,8 +2814,6 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
                 command,
                 {"pid": 3, "origin": "http://127.0.0.1:8080", "action": "restarted"},
             )
-        if command == "show_launcher":
-            return _desktop_browser_envelope(command, {})
         return _desktop_browser_envelope(command, {})
 
     page = browser.new_page(viewport={"width": 1180, "height": 780})
@@ -2703,6 +2901,40 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
             "desktop initial load issues one readiness request",
             readiness_requests,
         )
+        # First reject the native stop request. No gateway lifecycle operation
+        # should have happened and the controls must become available again.
+        page.locator('[data-gateway-action="stop"]').click()
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-gateway-pill]')?.textContent?.includes('Работает')"
+            " && document.querySelector('[data-gateway-detail]')?.textContent?.includes('Действие отменено')",
+            label="desktop denied native stop returns to running",
+            report=report,
+        )
+        report.ok(
+            state["stop_calls"] == 0 and state["gateway"]["up"] is True,
+            "denied native stop leaves the fake gateway untouched",
+        )
+        states["stop_cancelled"] = measure(page, DESKTOP_GATEWAY_RECTS)
+        # A status poll can finish after a lifecycle action. Hold the old
+        # running snapshot until the stop has completed, then deliver it.
+        page.evaluate(
+            """() => {
+              const core = window.__TAURI__.core;
+              const original = core.invoke;
+              core.invoke = (command, args) => {
+                if (command !== 'remote_gateway_status') return original(command, args);
+                core.invoke = original;
+                return Promise.resolve(original(command, args)).then(snapshot =>
+                  new Promise(resolve => {
+                    window.__releaseStaleGatewayStatus = () => resolve(snapshot);
+                  })
+                );
+              };
+              window.dispatchEvent(new Event('focus'));
+            }"""
+        )
+        page.wait_for_function("() => typeof window.__releaseStaleGatewayStatus === 'function'")
         stopping, stopping_label = click_and_measure(
             page,
             '[data-gateway-action="stop"]',
@@ -2721,6 +2953,16 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
             label="desktop gateway stopped state",
             report=report,
         )
+        page.evaluate(
+            """async () => {
+              window.__releaseStaleGatewayStatus();
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            }"""
+        )
+        stopped_after_stale = "Остановлен" in page.locator("[data-gateway-pill]").inner_text()
+        report.ok(stopped_after_stale, "stale status cannot overwrite completed stop")
+        if not stopped_after_stale:
+            return
         states["stopped"] = measure(page, DESKTOP_GATEWAY_RECTS)
         capture_home("stopped")
         starting, starting_label = click_and_measure(
@@ -2866,16 +3108,19 @@ def check_desktop_gateway_layout(browser: Any, base: str, report: Report) -> Non
 def check_desktop_opencode_layout(browser: Any, base: str, report: Report) -> None:
     """Desktop /ui OpenCode launch fallback appears below controls without moving them."""
     print("[desktop-/ui/opencode]")
-    state: dict[str, Any] = {"launches": 0}
+    state: dict[str, Any] = {"launches": 0, "probe_calls": 0, "decline_launch": True}
 
     def invoke(command: str, args: dict[str, Any]) -> dict[str, Any]:
+        command, args = _desktop_fake_ipc(command, args, report)
         if command == "opencode_status":
+            if args.get("probe") is True:
+                state["probe_calls"] += 1
             return _desktop_browser_envelope(
                 command,
                 {
                     "found": True,
                     "binary": "opencode",
-                    "version": "1.0.0",
+                    "version": "1.0.0" if state["probe_calls"] else None,
                     "config": {"path": "opencode.jsonc", "exists": True},
                     "plugin": {
                         "path": ".opencode/plugins/freeproxy-sticky/index.ts",
@@ -2890,6 +3135,9 @@ def check_desktop_opencode_layout(browser: Any, base: str, report: Report) -> No
         if command == "job_state":
             return _desktop_browser_envelope(command, {"running": False, "result": None})
         if command == "opencode_launch":
+            if state["decline_launch"]:
+                state["decline_launch"] = False
+                return _desktop_browser_error(command, "user_cancelled", "cancelled")
             state["launches"] += 1
             if state["launches"] == 1:
                 return _desktop_browser_envelope(
@@ -2925,12 +3173,35 @@ def check_desktop_opencode_layout(browser: Any, base: str, report: Report) -> No
             report=report,
         )
         wait_fonts(page)
+        report.ok(
+            state["probe_calls"] == 0, "desktop OpenCode startup never requests a binary probe"
+        )
+        page.get_by_role("button", name="Проверить снова", exact=True).click()
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-opencode-status-region]')?.textContent?.includes('Версия 1.0.0')",
+            label="desktop explicit native version probe updates the version",
+            report=report,
+        )
+        report.ok(
+            state["probe_calls"] == 1, "exactly one native probe requested by the check button"
+        )
         before = measure(page, DESKTOP_OPENCODE_RECTS)
         report.ok(
             before["fallback"]["display"] == "none",
             "desktop opencode fallback hidden before launch",
             before["fallback"],
         )
+        page.locator("[data-opencode-primary] .button").click()
+        expect_condition(
+            page,
+            "() => document.querySelector('[data-opencode-status-region]')?.textContent?.includes('Действие отменено')"
+            " && document.querySelector('[data-desktop-opencode-fallback]')?.hidden === true",
+            label="desktop denied native OpenCode launch keeps fallback hidden",
+            report=report,
+        )
+        report.ok(state["launches"] == 0, "denied native launch does not start the fake terminal")
+        denied_state = measure(page, DESKTOP_OPENCODE_RECTS)
         page.locator("[data-opencode-primary] .button").click()
         expect_condition(
             page,
@@ -2990,6 +3261,7 @@ def check_desktop_opencode_layout(browser: Any, base: str, report: Report) -> No
         )
         states = {
             "before": before,
+            "launch_denied": denied_state,
             "fallback_data": fallback_state,
             "launch_failed": error_state,
         }

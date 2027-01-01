@@ -54,7 +54,7 @@ from urllib.parse import urlsplit
 import httpx
 from dotenv import dotenv_values
 
-from . import opencode, paths, state
+from . import down, opencode, paths, state
 from .auth.store import AuthStoreError, TokenStore
 from .ca import CAError, resolve_install_dir
 from .ca import install as install_ca
@@ -1623,7 +1623,13 @@ def _resolve_target(
         # ``--port`` wins over the port embedded in ``--base-url``; keep the
         # base URL's scheme/host so the probe and spawned gateway stay aligned.
         return _origin_with_port(args.base_url, port), host, port
-    host = (env_value(raw, "FP_HOST") or "").strip() or DEFAULT_HOST
+    # The desktop child pins a numeric loopback bind. A differently-cased
+    # .env key must not override that value in our merged probe configuration.
+    host = (
+        "127.0.0.1"
+        if os.environ.get("FREEPROXY_DESKTOP") == "1"
+        else (env_value(raw, "FP_HOST") or "").strip() or DEFAULT_HOST
+    )
     return _gateway_origin(host, port), host, port
 
 
@@ -1721,6 +1727,7 @@ def _open_ui(origin: str) -> None:
 def _run(args: argparse.Namespace) -> UpResult:
     cwd = paths.working_dir()
     process_env = dict(os.environ)
+    desktop = process_env.get("FREEPROXY_DESKTOP") == "1"
     no_open = bool(getattr(args, "no_open", False))
     non_interactive = bool(getattr(args, "non_interactive", False))
     try:
@@ -1966,7 +1973,7 @@ def _run(args: argparse.Namespace) -> UpResult:
     # 2. Doctor -------------------------------------------------------------
     print()
     findings = run_checks(
-        include_network=True,
+        include_network=not desktop,
         cwd=cwd,
         allow_insecure_http=args.allow_insecure_http,
     )
@@ -2047,8 +2054,14 @@ def _run(args: argparse.Namespace) -> UpResult:
     client = _new_client()
     try:
         if _health_ok(client, origin):
-            print(f"Gateway already running at {origin}.")
             gateway_pid = _foreign_gateway_pid(pid_path())
+            if desktop and (gateway_pid is None or not down._is_gateway_process(gateway_pid)):
+                raise UpError(
+                    "The listener is not the tracked desktop gateway.",
+                    "Stop the other service or configure a free FP_PORT.",
+                    code="port_in_use",
+                )
+            print(f"Gateway already running at {origin}.")
             gateway_action = "reused"
         else:
             if args.no_start:
@@ -2092,11 +2105,15 @@ def _run(args: argparse.Namespace) -> UpResult:
 
         key = effective_key or env_plan.client_key
         anonymous_mode = not key and anonymous
-        check_models(client, origin, key)
-        if anonymous_mode:
-            print("GET /v1/models -> 200 (anonymous access accepted).")
+        if desktop:
+            # A loopback HTTP listener is not authenticated by its address.
+            print("Desktop gateway health checked; client authentication not probed.")
         else:
-            print("GET /v1/models -> 200 (client key accepted).")
+            check_models(client, origin, key)
+            if anonymous_mode:
+                print("GET /v1/models -> 200 (anonymous access accepted).")
+            else:
+                print("GET /v1/models -> 200 (client key accepted).")
     except BaseException:
         # Never leave a gateway this run started behind when verification fails.
         if spawned is not None:

@@ -4,8 +4,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::ipc::CapabilityBuilder;
-use tauri::{AppHandle, Manager, WebviewUrl};
-use tauri_plugin_dialog::DialogExt;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow};
+use tauri_plugin_dialog::{
+    DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+};
 
 use crate::command_names::REMOTE_COMMAND_NAMES;
 use crate::ctl;
@@ -43,6 +45,16 @@ pub struct AuthLoginRequest {
     pub provider: String,
     #[serde(default)]
     pub restart: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpencodeInstallConfirmation {
+    pub version: String,
+    pub sha256: String,
+    pub url: String,
+    pub asset: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -136,7 +148,11 @@ pub fn settings_set_args(patch: &SettingsPatch) -> Vec<String> {
 }
 
 pub fn auth_login_args(provider: &str) -> Vec<String> {
-    vec!["auth".to_string(), "login".to_string(), provider.to_string()]
+    vec![
+        "auth".to_string(),
+        "login".to_string(),
+        provider.to_string(),
+    ]
 }
 
 pub fn browser_status_args() -> Vec<String> {
@@ -167,8 +183,16 @@ pub fn opencode_release_info_args() -> Vec<String> {
     vec!["opencode".to_string(), "release-info".to_string()]
 }
 
-pub fn opencode_install_args() -> Vec<String> {
-    vec!["opencode".to_string(), "install".to_string()]
+pub fn opencode_install_args(confirmation: &OpencodeInstallConfirmation) -> Vec<String> {
+    vec![
+        "opencode".to_string(),
+        "install".to_string(),
+        format!("--expected-version={}", confirmation.version),
+        format!("--expected-sha256={}", confirmation.sha256),
+        format!("--expected-url={}", confirmation.url),
+        format!("--expected-asset={}", confirmation.asset),
+        format!("--expected-size={}", confirmation.size),
+    ]
 }
 
 pub fn opencode_configure_args(options: Option<&OpencodeConfigureOptions>) -> Vec<String> {
@@ -180,7 +204,11 @@ pub fn opencode_configure_args(options: Option<&OpencodeConfigureOptions>) -> Ve
 }
 
 pub fn opencode_set_path_args(path: &str) -> Vec<String> {
-    vec!["opencode".to_string(), "set-path".to_string(), path.to_string()]
+    vec![
+        "opencode".to_string(),
+        "set-path".to_string(),
+        path.to_string(),
+    ]
 }
 
 pub fn opencode_clear_path_args() -> Vec<String> {
@@ -274,8 +302,7 @@ fn valid_provider_id(value: &str) -> bool {
 }
 
 fn needs_initialization(app_home: &Path) -> bool {
-    !(app_home.join(".env").is_file()
-        && app_home.join("config").join("providers.json").is_file())
+    !(app_home.join(".env").is_file() && app_home.join("config").join("providers.json").is_file())
 }
 
 fn ensure_initialized_with<F>(state: &AppState, run_init: F) -> Result<(), Value>
@@ -304,16 +331,19 @@ fn init_args() -> Vec<String> {
     vec!["init".to_string()]
 }
 
-fn apply_status_origin(state: &AppState, value: &Value, full_status: bool) {
+fn status_origin(value: &Value, full_status: bool) -> Option<Option<platform::GatewayOrigin>> {
     let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
     if ok && value.pointer("/data/gateway/up").and_then(Value::as_bool) == Some(true) {
-        let parsed = value
-            .pointer("/data/gateway/url")
-            .and_then(Value::as_str)
-            .and_then(platform::parse_gateway_origin);
-        state.set_gateway_origin(parsed);
+        Some(
+            value
+                .pointer("/data/gateway/url")
+                .and_then(Value::as_str)
+                .and_then(platform::parse_gateway_origin),
+        )
     } else if full_status {
-        state.set_gateway_origin(None);
+        Some(None)
+    } else {
+        None
     }
 }
 
@@ -358,18 +388,18 @@ where
     S: FnOnce(&[String]) -> Value,
 {
     let full_status = options.map(|options| !options.no_network).unwrap_or(true);
+    let epoch = state.status_epoch();
     if let Err(value) = ensure_initialized_with(state, run_init) {
-        if full_status {
-            state.set_gateway_origin(None);
-        }
+        state.apply_status_if_current(epoch, full_status.then_some(None), false);
         return value;
     }
     let args = gateway_status_args(options);
     let value = run_status(&args);
-    apply_status_origin(state, &value, full_status);
-    if status_confirms_gateway_down(&value) {
-        let _ = state.cleanup_stale_runtime();
-    }
+    state.apply_status_if_current(
+        epoch,
+        status_origin(&value, full_status),
+        status_confirms_gateway_down(&value),
+    );
     value
 }
 
@@ -385,6 +415,18 @@ where
     F: FnOnce() -> Value,
     S: FnOnce(&[String]) -> Value,
 {
+    if options
+        .and_then(|options| options.timeout)
+        .is_some_and(|timeout| !ctl::valid_lifecycle_timeout(timeout))
+    {
+        return envelope::error(
+            busy_command,
+            "usage_error",
+            "gateway timeout must be between 1 and 120 seconds.",
+            None,
+            json!({}),
+        );
+    }
     let Some(_guard) = state.acquire_lifecycle() else {
         return state_busy(busy_command);
     };
@@ -403,7 +445,7 @@ fn stop_result(state: &AppState, value: Value) -> Value {
     value
 }
 
-fn close_old_window(app: &AppHandle, label: &str) {
+pub(crate) fn close_old_window(app: &AppHandle, label: &str) {
     if let Some(old) = app.get_webview_window(label) {
         if old.close().is_err() {
             let _ = old.destroy();
@@ -652,14 +694,17 @@ pub async fn browser_download_start(app: AppHandle) -> Value {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn opencode_install_start(app: AppHandle) -> Value {
+pub async fn opencode_install_start(
+    app: AppHandle,
+    confirmation: OpencodeInstallConfirmation,
+) -> Value {
     let state = state_from_app(&app);
     run_blocking("opencode_install_start", move || {
         let runtime = match state.runtime() {
             Ok(runtime) => runtime,
             Err(message) => return gateway_missing("opencode_install_start", &message),
         };
-        let args = opencode_install_args();
+        let args = opencode_install_args(&confirmation);
         match state.jobs.start(
             JobKind::OpencodeInstall,
             &runtime.entrypoint,
@@ -783,7 +828,10 @@ pub async fn opencode_release_info(app: AppHandle) -> Value {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn opencode_configure(app: AppHandle, options: Option<OpencodeConfigureOptions>) -> Value {
+pub async fn opencode_configure(
+    app: AppHandle,
+    options: Option<OpencodeConfigureOptions>,
+) -> Value {
     let state = state_from_app(&app);
     run_blocking("opencode_configure", move || {
         let args = opencode_configure_args(options.as_ref());
@@ -927,17 +975,11 @@ pub async fn open_ui(app: AppHandle, request: OpenUiRequest) -> Value {
         Err(_) => return backend_unavailable("open_ui", "cannot build the gateway UI URL."),
     };
     let old_label = flow.current_label.clone();
-    let label = flow.next_label();
+    let label = flow.next_remote_label();
     if let Err(message) = ensure_remote_capability(&app, &label, &origin) {
         return backend_unavailable("open_ui", &message);
     }
-    let window = match build_window(
-        &app,
-        &state,
-        &label,
-        WebviewUrl::External(parsed),
-        false,
-    ) {
+    let window = match build_window(&app, &state, &label, WebviewUrl::External(parsed), false) {
         Ok(window) => window,
         Err(_) => return backend_unavailable("open_ui", "cannot create the gateway UI window."),
     };
@@ -954,9 +996,22 @@ pub async fn open_ui(app: AppHandle, request: OpenUiRequest) -> Value {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn show_launcher(app: AppHandle) -> Value {
+    show_launcher_window(app, false).await
+}
+
+async fn show_launcher_window(app: AppHandle, stopped: bool) -> Value {
     let state = state_from_app(&app);
+    if !state.home_prepared() {
+        return backend_unavailable(
+            "show_launcher",
+            "the application data directory is not prepared.",
+        );
+    }
     let mut flow = state.lock_window_flow();
-    let url = platform::launcher_url();
+    let mut url = platform::launcher_url();
+    if stopped {
+        url.set_fragment(Some("gateway-stopped"));
+    }
     if flow.kind == WindowKind::Launcher {
         if let Some(window) = app.get_webview_window(&flow.current_label) {
             let _ = window.unminimize();
@@ -971,11 +1026,20 @@ pub async fn show_launcher(app: AppHandle) -> Value {
         &app,
         &state,
         &label,
-        WebviewUrl::App("index.html".into()),
+        WebviewUrl::App(
+            if stopped {
+                "index.html#gateway-stopped"
+            } else {
+                "index.html"
+            }
+            .into(),
+        ),
         false,
     ) {
         Ok(window) => window,
-        Err(_) => return backend_unavailable("show_launcher", "cannot create the launcher window."),
+        Err(_) => {
+            return backend_unavailable("show_launcher", "cannot create the launcher window.")
+        }
     };
     if window.show().is_err() {
         let _ = window.close();
@@ -986,6 +1050,411 @@ pub async fn show_launcher(app: AppHandle) -> Value {
     flow.current_label = label;
     flow.kind = WindowKind::Launcher;
     success_envelope("show_launcher", json!({"url": url.as_str()}))
+}
+
+// HTTP /ui has no authority to take native actions. This typed request only
+// asks the native application to present its own confirmation; the renderer
+// cannot supply button labels, confirmation status, arbitrary commands or URLs.
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "operation",
+    content = "params",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum RemoteAction {
+    GatewayStart,
+    GatewayStop,
+    GatewayRestart,
+    AuthLoginStart {
+        provider: String,
+        restart: bool,
+    },
+    BrowserDownloadStart,
+    BrowserDepsInstallStart,
+    BrowserDepsCancel,
+    DownloadCancel,
+    OpencodeInstallStart {
+        confirmation: OpencodeInstallConfirmation,
+    },
+    OpencodeConfigure {
+        force: bool,
+    },
+    OpencodeSetPath {
+        path: String,
+    },
+    OpencodeClearPath,
+    OpencodeLaunch,
+    OpencodeProbe,
+    PickExecutable,
+}
+
+fn active_remote_window(state: &AppState, window: &WebviewWindow) -> bool {
+    let Ok(url) = window.url() else {
+        return false;
+    };
+    let flow = state.lock_window_flow();
+    if flow.current_label != window.label() || !window.label().starts_with("remote-ui-") {
+        return false;
+    }
+    let WindowKind::Remote(origin) = &flow.kind else {
+        return false;
+    };
+    if url.origin().ascii_serialization() != *origin {
+        return false;
+    }
+    // Pin the original window generation, including when a failed lifecycle
+    // operation has cleared the current gateway status. Approval is still
+    // mandatory for every action; this origin is not an identity proof.
+    platform::navigation_allowed(&url, platform::parse_gateway_origin(origin).as_ref(), true)
+}
+
+fn remote_error(code: &str, message: &str) -> Value {
+    envelope::error("request_desktop_action", code, message, None, json!({}))
+}
+
+fn cancelled() -> Value {
+    remote_error("user_cancelled", "Действие отменено. Изменения не внесены.")
+}
+
+async fn native_confirmation(window: &WebviewWindow, message: String) -> bool {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    window
+        .dialog()
+        .message(message)
+        .title("FreeProxyAPI — подтверждение действия")
+        .kind(MessageDialogKind::Warning)
+        .parent(window)
+        .buttons(MessageDialogButtons::YesNoCancel)
+        .show_with_result(move |result| {
+            let _ = sender.send(result);
+        });
+    match tauri::async_runtime::spawn_blocking(move || receiver.recv()).await {
+        Ok(Ok(result)) => native_dialog_approved(result),
+        _ => false,
+    }
+}
+
+fn native_dialog_approved(result: MessageDialogResult) -> bool {
+    matches!(result, MessageDialogResult::Yes)
+}
+
+// Rendered as plain native dialog text. Reject controls and bidi overrides
+// so a path or release field cannot visually obscure the approved operation.
+fn safe_dialog_value(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 4096 && !value.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+
+fn local_path_syntax(path: &str) -> bool {
+    if !safe_dialog_value(path)
+        || !Path::new(path).is_absolute()
+        || Path::new(path)
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // No UNC, device or verbatim paths from the HTTP renderer. Do not
+        // touch a user-supplied path before an actual native approval.
+        use std::path::{Component, Prefix};
+        if !matches!(Path::new(path).components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn canonical_dialog_path(path: &str) -> Option<String> {
+    if !local_path_syntax(path) {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+    let canonical = platform::normalize_canonical_path(canonical);
+    let path = canonical.to_str()?;
+    local_path_syntax(path).then(|| path.to_string())
+}
+
+fn confirmation_matches_release(expected: &OpencodeInstallConfirmation, value: &Value) -> bool {
+    value.get("ok").and_then(Value::as_bool) == Some(true)
+        && value.pointer("/data/version").and_then(Value::as_str) == Some(expected.version.as_str())
+        && value.pointer("/data/sha256").and_then(Value::as_str) == Some(expected.sha256.as_str())
+        && value.pointer("/data/url").and_then(Value::as_str) == Some(expected.url.as_str())
+        && value.pointer("/data/asset").and_then(Value::as_str) == Some(expected.asset.as_str())
+        && value.pointer("/data/size").and_then(Value::as_u64) == Some(expected.size)
+        && [
+            &expected.version,
+            &expected.sha256,
+            &expected.url,
+            &expected.asset,
+        ]
+        .iter()
+        .all(|field| safe_dialog_value(field))
+}
+
+async fn native_binary_path(app: &AppHandle) -> Option<String> {
+    let state = state_from_app(app);
+    let value = run_blocking("opencode_status", move || {
+        let mut args = opencode_status_args();
+        args.extend(["--no-probe".into(), "--native-path".into()]);
+        ctl::run_ctl(&state, &args, "opencode_status")
+    })
+    .await;
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    canonical_dialog_path(value.pointer("/data/binary_path")?.as_str()?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn remote_gateway_status(app: AppHandle, window: WebviewWindow) -> Value {
+    let state = state_from_app(&app);
+    if !active_remote_window(&state, &window) {
+        return cancelled();
+    }
+    // Observation only: do not initialize, update native origin, or clean files.
+    run_blocking("gateway_status", move || {
+        ctl::run_ctl(&state, &gateway_status_args(None), "gateway_status")
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn remote_opencode_status(app: AppHandle, window: WebviewWindow) -> Value {
+    let state = state_from_app(&app);
+    if !active_remote_window(&state, &window) {
+        return cancelled();
+    }
+    run_blocking("opencode_status", move || {
+        let mut args = opencode_status_args();
+        args.extend(["--no-probe".into(), "--native-path".into()]);
+        let mut value = ctl::run_ctl(&state, &args, "opencode_status");
+        // Never forward the private path to the HTTP renderer. Cache identity
+        // must be the exact canonical path, not the redacted display path.
+        let path = value
+            .get_mut("data")
+            .and_then(Value::as_object_mut)
+            .and_then(|data| data.remove("binary_path"))
+            .and_then(|path| path.as_str().and_then(canonical_dialog_path));
+        state.apply_cached_opencode_version(path, &mut value);
+        value
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn request_desktop_action(
+    app: AppHandle,
+    window: WebviewWindow,
+    action: RemoteAction,
+) -> Value {
+    let state = state_from_app(&app);
+    let Some(_guard) = state.acquire_remote_action() else {
+        return remote_error("state_busy", "Дождитесь завершения предыдущего действия.");
+    };
+    if !active_remote_window(&state, &window) || !window.is_focused().unwrap_or(false) {
+        return cancelled();
+    }
+
+    let mut approved_binary = None;
+    let message = match &action {
+        RemoteAction::GatewayStart => "Запустить локальный шлюз FreeProxyAPI?".into(),
+        RemoteAction::GatewayStop => {
+            "Остановить локальный шлюз FreeProxyAPI? Запросы к моделям прервутся.".into()
+        }
+        RemoteAction::GatewayRestart => {
+            "Перезапустить локальный шлюз FreeProxyAPI? Запросы к моделям прервутся.".into()
+        }
+        RemoteAction::AuthLoginStart { provider, restart } => {
+            if !matches!(
+                provider.as_str(),
+                "deepseek" | "qwen" | "glm" | "yandex" | "arena"
+            ) {
+                return remote_error("usage_error", "Неизвестный сервис.");
+            }
+            format!(
+                "{} вход в сервис {} в системном браузере?",
+                if *restart {
+                    "Повторить"
+                } else {
+                    "Начать"
+                },
+                provider
+            )
+        }
+        RemoteAction::BrowserDownloadStart => {
+            "Скачать Chromium для FreeProxyAPI в пользовательский каталог?".into()
+        }
+        RemoteAction::BrowserDepsInstallStart => {
+            "Установить системные библиотеки для Chromium? Система может запросить пароль.".into()
+        }
+        RemoteAction::BrowserDepsCancel => "Отменить установку системных библиотек?".into(),
+        RemoteAction::DownloadCancel => "Отменить текущую загрузку FreeProxyAPI?".into(),
+        RemoteAction::OpencodeInstallStart { confirmation } => {
+            // Obtain the release metadata independently of the HTTP renderer.
+            let release = opencode_release_info(app.clone()).await;
+            if !confirmation_matches_release(confirmation, &release) {
+                return remote_error(
+                    "opencode_release_changed",
+                    "Данные выпуска изменились. Проверьте выпуск снова.",
+                );
+            }
+            format!("Скачать, проверить и установить OpenCode в пользовательский каталог?\n\nВерсия: {}\nФайл: {}\nИсточник: {}\nSHA-256: {}\nРазмер: {} байт", confirmation.version, confirmation.asset, confirmation.url, confirmation.sha256, confirmation.size)
+        }
+        RemoteAction::OpencodeConfigure { force } => format!(
+            "{} конфиг OpenCode и плагин интеграции FreeProxyAPI?",
+            if *force {
+                "Перезаписать"
+            } else {
+                "Создать"
+            }
+        ),
+        RemoteAction::OpencodeSetPath { path } => {
+            if !local_path_syntax(path) {
+                return remote_error(
+                    "opencode_invalid_binary",
+                    "Укажите абсолютный локальный путь к OpenCode.",
+                );
+            }
+            // Lexical check only; canonicalizing an untrusted path can access
+            // a filesystem. That is deferred until the user actually approves.
+            format!(
+                "Проверить версию и сохранить путь к исполняемому файлу OpenCode?\n\n{}",
+                path
+            )
+        }
+        RemoteAction::OpencodeClearPath => "Сбросить вручную выбранный путь к OpenCode?".into(),
+        RemoteAction::OpencodeLaunch | RemoteAction::OpencodeProbe => {
+            let Some(path) = native_binary_path(&app).await else {
+                return remote_error(
+                    "opencode_invalid_binary",
+                    "Исполняемый файл OpenCode не найден.",
+                );
+            };
+            let message = if matches!(&action, RemoteAction::OpencodeLaunch) {
+                format!("Открыть OpenCode в системном терминале с настроенным окружением FreeProxyAPI?\n\n{}", path)
+            } else {
+                format!("Проверить версию установленного OpenCode?\n\n{}", path)
+            };
+            approved_binary = Some(path);
+            message
+        }
+        // The native file chooser itself is a voluntary, scoped selection. Its
+        // result does not execute or save the path; SetPath still needs approval.
+        RemoteAction::PickExecutable => {
+            let result = pick_executable(app.clone()).await;
+            return if active_remote_window(&state, &window) {
+                result
+            } else {
+                cancelled()
+            };
+        }
+    };
+    if !active_remote_window(&state, &window) || !native_confirmation(&window, message).await {
+        return cancelled();
+    }
+    if !active_remote_window(&state, &window) {
+        return cancelled();
+    }
+    if let Some(expected) = approved_binary.as_ref() {
+        if native_binary_path(&app).await.as_deref() != Some(expected.as_str()) {
+            return remote_error(
+                "opencode_invalid_binary",
+                "Исполняемый файл изменился. Повторите действие.",
+            );
+        }
+        if !active_remote_window(&state, &window) {
+            return cancelled();
+        }
+    }
+
+    match action {
+        RemoteAction::GatewayStart => gateway_start(app, None).await,
+        RemoteAction::GatewayStop => {
+            let result = gateway_stop(app.clone()).await;
+            if stop_confirms_gateway_down(&result) && active_remote_window(&state, &window) {
+                // The transition comes from the approved native action, not
+                // another HTTP IPC request (which could re-enter the wizard).
+                let _ = show_launcher_window(app, true).await;
+            }
+            result
+        }
+        RemoteAction::GatewayRestart => gateway_restart(app, None).await,
+        RemoteAction::AuthLoginStart { provider, restart } => {
+            auth_login_start(app, AuthLoginRequest { provider, restart }).await
+        }
+        RemoteAction::BrowserDownloadStart => browser_download_start(app).await,
+        RemoteAction::BrowserDepsInstallStart => browser_deps_install_start(app).await,
+        RemoteAction::BrowserDepsCancel => browser_deps_cancel(app).await,
+        RemoteAction::DownloadCancel => download_cancel(app).await,
+        RemoteAction::OpencodeInstallStart { confirmation } => {
+            opencode_install_start(app, confirmation).await
+        }
+        RemoteAction::OpencodeConfigure { force } => {
+            opencode_configure(app, Some(OpencodeConfigureOptions { force })).await
+        }
+        RemoteAction::OpencodeSetPath { path } => {
+            // Preserve the existing manual-path policy: no symlinks/junctions,
+            // including ancestors (checked from root outwards).
+            let ancestors: Vec<_> = Path::new(&path).ancestors().collect();
+            if ancestors.into_iter().rev().any(platform::is_link_like) {
+                return remote_error(
+                    "opencode_invalid_binary",
+                    "Путь OpenCode не должен содержать символические ссылки.",
+                );
+            }
+            let Some(canonical) = canonical_dialog_path(&path) else {
+                return remote_error(
+                    "opencode_invalid_binary",
+                    "Укажите существующий исполняемый файл OpenCode.",
+                );
+            };
+            if canonical != path {
+                let message = format!(
+                    "Путь разрешается в другой файл. Продолжить с этим точным путём?\n\n{}",
+                    canonical
+                );
+                if !active_remote_window(&state, &window)
+                    || !native_confirmation(&window, message).await
+                {
+                    return cancelled();
+                }
+            }
+            if !active_remote_window(&state, &window)
+                || canonical_dialog_path(&path).as_deref() != Some(canonical.as_str())
+            {
+                return cancelled();
+            }
+            let result = opencode_set_path(app, canonical.clone()).await;
+            state.remember_opencode_version(Some(canonical), &result);
+            result
+        }
+        RemoteAction::OpencodeClearPath => {
+            let state_for_ctl = state.clone();
+            let result = run_blocking("opencode_clear_path", move || {
+                let mut args = opencode_clear_path_args();
+                args.push("--no-probe".into());
+                ctl::run_ctl(&state_for_ctl, &args, "opencode_clear_path")
+            })
+            .await;
+            state.remember_opencode_version(None, &result);
+            result
+        }
+        RemoteAction::OpencodeLaunch => opencode_launch(app, None).await,
+        RemoteAction::OpencodeProbe => {
+            let result = opencode_status(app).await;
+            state.remember_opencode_version(approved_binary, &result);
+            result
+        }
+        RemoteAction::PickExecutable => unreachable!("handled by native chooser"),
+    }
 }
 
 #[cfg(test)]
@@ -1031,7 +1500,10 @@ mod tests {
 
     #[test]
     fn settings_arg_builder_sends_only_supplied_options_and_null_clears() {
-        assert_eq!(settings_set_args(&SettingsPatch::default()), vec!["settings", "set"]);
+        assert_eq!(
+            settings_set_args(&SettingsPatch::default()),
+            vec!["settings", "set"]
+        );
         let patch = SettingsPatch {
             wizard_completed: Some(true),
             wizard_step: Some(3),
@@ -1085,10 +1557,7 @@ mod tests {
         assert_eq!(auth_login_args("qwen"), vec!["auth", "login", "qwen"]);
         assert_eq!(browser_status_args(), vec!["browser", "status"]);
         assert_eq!(browser_deps_check_args(), vec!["browser", "deps-check"]);
-        assert_eq!(
-            browser_deps_install_args(),
-            vec!["browser", "deps-install"]
-        );
+        assert_eq!(browser_deps_install_args(), vec!["browser", "deps-install"]);
         assert_eq!(browser_download_args(), vec!["browser", "download"]);
         assert_eq!(download_cancel_args(), vec!["download", "cancel"]);
     }
@@ -1100,7 +1569,25 @@ mod tests {
             opencode_release_info_args(),
             vec!["opencode", "release-info"]
         );
-        assert_eq!(opencode_install_args(), vec!["opencode", "install"]);
+        let confirmation = OpencodeInstallConfirmation {
+            version: "1.2.3".to_string(),
+            sha256: "abc".to_string(),
+            url: "https://example.invalid/archive".to_string(),
+            asset: "archive".to_string(),
+            size: 10,
+        };
+        assert_eq!(
+            opencode_install_args(&confirmation),
+            vec![
+                "opencode",
+                "install",
+                "--expected-version=1.2.3",
+                "--expected-sha256=abc",
+                "--expected-url=https://example.invalid/archive",
+                "--expected-asset=archive",
+                "--expected-size=10"
+            ]
+        );
         assert_eq!(opencode_configure_args(None), vec!["opencode", "configure"]);
         assert_eq!(
             opencode_configure_args(Some(&OpencodeConfigureOptions { force: true })),
@@ -1158,29 +1645,111 @@ mod tests {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'));
     }
 
+    const REMOTE_ONLY: &[&str] = &[
+        "remote_gateway_status",
+        "remote_opencode_status",
+        "request_desktop_action",
+    ];
+    const EXPECTED_REMOTE: &[&str] = &[
+        "app_info",
+        "browser_deps_check",
+        "browser_status",
+        "download_progress",
+        "job_state",
+        "opencode_release_info",
+        "wizard_state",
+        "remote_gateway_status",
+        "remote_opencode_status",
+        "request_desktop_action",
+    ];
+
     #[test]
-    fn remote_command_names_are_an_exact_subset_of_local_commands() {
-        let local: std::collections::HashSet<&str> = COMMAND_NAMES.iter().copied().collect();
+    fn remote_permissions_are_exactly_the_observers_and_confirmation_request() {
+        let manifest: std::collections::HashSet<&str> = COMMAND_NAMES.iter().copied().collect();
         let remote: std::collections::HashSet<&str> =
             REMOTE_COMMAND_NAMES.iter().copied().collect();
+        let expected: std::collections::HashSet<&str> = EXPECTED_REMOTE.iter().copied().collect();
         assert_eq!(remote.len(), REMOTE_COMMAND_NAMES.len());
-        assert!(remote.is_subset(&local));
-        assert_eq!(local.len(), 28);
-        assert_eq!(remote.len(), 25);
-        for excluded in ["settings_set", "open_ui", "auth_login_state"] {
-            assert!(local.contains(excluded));
-            assert!(!remote.contains(excluded), "{excluded}");
-        }
-        for included in [
-            "gateway_status",
-            "gateway_start",
-            "gateway_stop",
-            "gateway_restart",
-            "pick_executable",
-            "show_launcher",
-            "opencode_launch",
+        assert!(remote.is_subset(&manifest));
+        assert_eq!(manifest.len(), 31);
+        assert_eq!(remote, expected);
+    }
+
+    #[test]
+    fn native_confirmation_fails_closed_for_every_non_yes_result() {
+        assert!(native_dialog_approved(MessageDialogResult::Yes));
+        assert!(!native_dialog_approved(MessageDialogResult::No));
+        assert!(!native_dialog_approved(MessageDialogResult::Cancel));
+        assert!(!native_dialog_approved(MessageDialogResult::Ok));
+        assert!(!native_dialog_approved(MessageDialogResult::Custom(
+            "Да".into()
+        )));
+    }
+
+    #[test]
+    fn remote_action_only_accepts_typed_operations_not_confirmation_flags() {
+        assert!(
+            serde_json::from_value::<RemoteAction>(json!({"operation": "gateway_stop"})).is_ok()
+        );
+        assert!(serde_json::from_value::<RemoteAction>(
+            json!({"operation": "opencode_configure", "params": {"force": false}})
+        )
+        .is_ok());
+        for invalid in [
+            json!({"operation": "run_command", "params": {"command": "anything"}}),
+            json!({"operation": "gateway_stop", "confirmed": true}),
+            json!({"operation": "opencode_set_path", "params": {"path": "anything", "confirmed": true}}),
+            json!({"operation": "opencode_launch", "params": {"command": "anything"}}),
         ] {
-            assert!(remote.contains(included), "{included}");
+            assert!(
+                serde_json::from_value::<RemoteAction>(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_action_guard_serializes_native_confirmation() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        let guard = state.acquire_remote_action().expect("first confirmation");
+        assert!(state.acquire_remote_action().is_none());
+        drop(guard);
+        assert!(state.acquire_remote_action().is_some());
+    }
+
+    #[test]
+    fn path_preview_does_not_touch_the_filesystem_or_accept_controls() {
+        #[cfg(not(windows))]
+        assert!(local_path_syntax("/not/created/openCode"));
+        #[cfg(windows)]
+        {
+            assert!(local_path_syntax(r"C:\not-created\opencode.exe"));
+            assert!(!local_path_syntax(r"\\server\share\opencode.exe"));
+            assert!(!local_path_syntax(r"\\?\UNC\server\share\opencode.exe"));
+        }
+        assert!(!local_path_syntax("relative-opencode"));
+        assert!(!safe_dialog_value("two\nlines"));
+        assert!(!safe_dialog_value("override\u{202e}name"));
+    }
+
+    #[test]
+    fn release_confirmation_matches_every_trusted_field() {
+        let confirmation = OpencodeInstallConfirmation {
+            version: "1.2.3".into(),
+            sha256: "digest".into(),
+            url: "https://example.invalid/release".into(),
+            asset: "asset.zip".into(),
+            size: 123,
+        };
+        let value = json!({"ok": true, "data": {"version": "1.2.3", "sha256": "digest", "url": "https://example.invalid/release", "asset": "asset.zip", "size": 123}});
+        assert!(confirmation_matches_release(&confirmation, &value));
+        for field in ["version", "sha256", "url", "asset", "size"] {
+            let mut changed = value.clone();
+            changed["data"][field] = json!(null);
+            assert!(
+                !confirmation_matches_release(&confirmation, &changed),
+                "{field}"
+            );
         }
     }
 
@@ -1250,7 +1819,11 @@ mod tests {
         let window = mock_window(&app, "main", tauri::WebviewUrl::App("index.html".into()));
         let url = platform::launcher_url().to_string();
         for cmd in COMMAND_NAMES {
-            assert_mock_allowed(&window, cmd, &url);
+            if REMOTE_ONLY.contains(cmd) {
+                assert_mock_denied(&window, cmd, &url);
+            } else {
+                assert_mock_allowed(&window, cmd, &url);
+            }
         }
         assert_mock_denied(&window, "not_a_real_command", &url);
     }
@@ -1261,14 +1834,17 @@ mod tests {
         let url = "http://127.0.0.1:8080/ui";
         let window = mock_window(
             &app,
-            "main-1",
+            "remote-ui-1",
             tauri::WebviewUrl::External(url.parse().unwrap()),
         );
         for cmd in COMMAND_NAMES {
             assert_mock_denied(&window, cmd, url);
         }
         for cmd in ["settings_set", "open_ui", "auth_login_state"] {
-            assert!(COMMAND_NAMES.contains(&cmd), "{cmd} must be a local command");
+            assert!(
+                COMMAND_NAMES.contains(&cmd),
+                "{cmd} must be a local command"
+            );
             assert_mock_denied(&window, cmd, url);
         }
     }
@@ -1280,32 +1856,32 @@ mod tests {
         let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
         let main2 = mock_window(
             &app,
-            "main-2",
+            "remote-ui-2",
             tauri::WebviewUrl::External(ui_url.parse().unwrap()),
         );
         let main3 = mock_window(
             &app,
-            "main-3",
+            "remote-ui-3",
             tauri::WebviewUrl::External(ui_url.parse().unwrap()),
         );
-        ensure_remote_capability(app.handle(), "main-2", &origin)
+        ensure_remote_capability(app.handle(), "remote-ui-2", &origin)
             .expect("dynamic remote capability");
 
-        for cmd in REMOTE_COMMAND_NAMES {
-            assert_mock_allowed(&main2, cmd, ui_url);
-        }
-        for cmd in ["settings_set", "open_ui", "auth_login_state"] {
-            assert!(
-                !REMOTE_COMMAND_NAMES.contains(&cmd),
-                "{cmd} must stay remote-excluded"
-            );
-            assert_mock_denied(&main2, cmd, ui_url);
-        }
-        for cmd in REMOTE_COMMAND_NAMES {
+        let local_url = platform::launcher_url().to_string();
+        // Independent expected list: granting a new IPC command cannot silently
+        // turn its test into an assertion of permission.
+        for cmd in COMMAND_NAMES {
+            if EXPECTED_REMOTE.contains(cmd) {
+                assert_mock_allowed(&main2, cmd, ui_url);
+            } else {
+                assert_mock_denied(&main2, cmd, ui_url);
+            }
             assert_mock_denied(&main3, cmd, ui_url);
             assert_mock_denied(&main2, cmd, "http://127.0.0.1:8081/ui");
             assert_mock_denied(&main2, cmd, "http://localhost:8080/ui");
+            assert_mock_denied(&main2, cmd, &local_url);
         }
+        assert_mock_denied(&main2, "not_a_real_command", ui_url);
     }
 
     #[test]
@@ -1320,9 +1896,7 @@ mod tests {
             .iter()
             .map(|entry| entry.as_str().expect("window pattern"))
             .collect();
-        assert!(windows.iter().any(|pattern| {
-            pattern == &"*" || pattern == &"main*"
-        }));
+        assert_eq!(windows, vec!["main*"]);
         let listed: Vec<&str> = value["permissions"]
             .as_array()
             .expect("permissions array")
@@ -1331,13 +1905,16 @@ mod tests {
             .collect();
         let mut expected: Vec<String> = COMMAND_NAMES
             .iter()
+            .filter(|name| !REMOTE_ONLY.contains(name))
             .map(|name| format!("allow-{}", name.replace('_', "-")))
             .collect();
         expected.sort();
         let mut listed_sorted: Vec<String> = listed.iter().map(|s| s.to_string()).collect();
         listed_sorted.sort();
         assert_eq!(listed_sorted, expected);
-        assert!(listed_sorted.iter().all(|permission| !permission.contains(':')));
+        assert!(listed_sorted
+            .iter()
+            .all(|permission| !permission.contains(':')));
     }
 
     #[test]
@@ -1401,7 +1978,10 @@ mod tests {
         assert_eq!(result["ok"], false);
         assert_eq!(result["command"], "init");
         assert_eq!(result["error"]["code"], "init_failed");
-        assert!(state.acquire_lifecycle().is_some(), "lifecycle guard must be released");
+        assert!(
+            state.acquire_lifecycle().is_some(),
+            "lifecycle guard must be released"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1454,7 +2034,10 @@ mod tests {
             |_| envelope::success("status", json!({"gateway": {"up": false}})),
         );
         assert_eq!(full_down["ok"], true);
-        assert!(state.gateway_origin().is_none(), "full status down clears origin");
+        assert!(
+            state.gateway_origin().is_none(),
+            "full status down clears origin"
+        );
 
         // no_network status without a confirmed up does not clear a known origin.
         let home = std::env::temp_dir().join(format!(
@@ -1484,7 +2067,10 @@ mod tests {
             |_| envelope::error("status", "backend_unavailable", "failed", None, json!({})),
         );
         assert_eq!(status["ok"], false);
-        assert!(state.gateway_origin().is_none(), "full status error clears origin");
+        assert!(
+            state.gateway_origin().is_none(),
+            "full status error clears origin"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1498,6 +2084,10 @@ mod tests {
         let no_network_stopped =
             envelope::success("status", json!({"gateway": {"up": null, "pid": null}}));
         let missing_pid = envelope::success("status", json!({"gateway": {"up": false}}));
+        let unverified = envelope::success(
+            "status",
+            json!({"gateway": {"up": null, "pid": null, "status": "unverified"}}),
+        );
 
         assert!(!status_confirms_gateway_down(&live));
         assert!(status_confirms_gateway_down(&stopped));
@@ -1505,6 +2095,7 @@ mod tests {
         assert!(!status_confirms_gateway_down(&no_network_running));
         assert!(!status_confirms_gateway_down(&no_network_stopped));
         assert!(!status_confirms_gateway_down(&missing_pid));
+        assert!(!status_confirms_gateway_down(&unverified));
 
         assert!(stop_confirms_gateway_down(&envelope::success(
             "stop",
@@ -1560,6 +2151,8 @@ mod tests {
         let zip = home.join("runtime.zip");
         write_runtime_zip(&zip);
         let state = AppState::new(home.clone(), Some(zip));
+        #[cfg(windows)]
+        state.hold_home_guard(platform::pin_home_for_test(&home));
         let current = state.runtime().expect("runtime");
         let old = home
             .join("runtime")
@@ -1590,7 +2183,114 @@ mod tests {
         );
         assert!(current.root.is_dir());
         assert!(other_base.is_dir());
+        drop(state);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn lifecycle_rejects_invalid_timeout_before_initialization() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        for timeout in [i64::MIN, -1, 0, 121, i64::MAX] {
+            let options = GatewayOptions {
+                force: false,
+                timeout: Some(timeout),
+            };
+            let result = gateway_lifecycle_flow(
+                &state,
+                "gateway_start",
+                Some(&options),
+                gateway_start_args,
+                || panic!("invalid timeout must not initialize"),
+                |_| panic!("invalid timeout must not start"),
+            );
+            assert_eq!(result["error"]["code"], "usage_error");
+        }
+    }
+
+    #[test]
+    fn delayed_status_cannot_restore_origin_after_stop() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-status-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::new(home, None);
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        state.set_gateway_origin(Some(origin));
+        let result = gateway_status_flow(
+            &state,
+            None,
+            || envelope::success("init", json!({})),
+            |_| {
+                // A query observed the old live gateway; stop completes before
+                // the query's response is delivered to the desktop.
+                let _guard = state.acquire_lifecycle().unwrap();
+                stop_result(&state, envelope::success("stop", json!({"running": false})));
+                envelope::success(
+                    "status",
+                    json!({"gateway": {
+                        "up": true, "url": "http://127.0.0.1:8080"
+                    }}),
+                )
+            },
+        );
+        assert_eq!(result["ok"], true);
+        assert!(state.gateway_origin().is_none());
+    }
+
+    #[test]
+    fn delayed_down_status_cannot_clear_new_start_origin() {
+        let home = std::env::temp_dir().join(format!(
+            "freeproxy-status-start-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::new(home, None);
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8081").unwrap();
+        let _result = gateway_status_flow(
+            &state,
+            None,
+            || envelope::success("init", json!({})),
+            |_| {
+                let _guard = state.acquire_lifecycle().unwrap();
+                apply_start_origin(
+                    &state,
+                    &envelope::success("start", json!({"origin": "http://127.0.0.1:8081"})),
+                );
+                envelope::success("status", json!({"gateway": {"up": false, "pid": null}}))
+            },
+        );
+        assert_eq!(state.gateway_origin(), Some(origin));
+    }
+
+    #[test]
+    fn older_status_cannot_overwrite_newer_status() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        let old = state.status_epoch();
+        let new = state.status_epoch();
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        state.apply_status_if_current(new, Some(Some(origin.clone())), false);
+        state.apply_status_if_current(old, Some(None), false);
+        assert_eq!(state.gateway_origin(), Some(origin));
+    }
+
+    #[test]
+    fn status_started_during_mutation_cannot_commit_after_it_ends() {
+        let state = AppState::new(std::env::temp_dir(), None);
+        let origin = platform::parse_gateway_origin("http://127.0.0.1:8080").unwrap();
+        let guard = state.acquire_lifecycle().unwrap();
+        let epoch = state.status_epoch();
+        assert!(epoch.is_none());
+        state.set_gateway_origin(Some(origin.clone()));
+        drop(guard);
+        state.apply_status_if_current(epoch, Some(None), false);
+        assert_eq!(state.gateway_origin(), Some(origin));
     }
 
     #[test]

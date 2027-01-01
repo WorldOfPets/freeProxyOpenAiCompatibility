@@ -22,6 +22,23 @@ import {
 } from "./ui.js";
 
 const MESSAGE_LIMIT = 32000;
+// Keep these in sync with UI_TEST_CHAT_MAX_* in ui/router.py. Count Unicode
+// code points like Python's len(), rather than UTF-16 code units.
+const HISTORY_MESSAGE_LIMIT = 100;
+const HISTORY_CHAR_LIMIT = 256000;
+
+export function chatHistoryLimitError(messages) {
+  let total = 0;
+  for (const [index, message] of messages.entries()) {
+    const length = Array.from(message.content).length;
+    if (length > MESSAGE_LIMIT) {
+      return index === messages.length - 1 && message.role === "user" ? "message" : "history";
+    }
+    total += length;
+  }
+  return messages.length > HISTORY_MESSAGE_LIMIT || total > HISTORY_CHAR_LIMIT ? "history" : null;
+}
+
 const CONVERSATION_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const KEYS = {
   conversation: `${CHAT_STORAGE_PREFIX}conversation`,
@@ -74,6 +91,11 @@ function readStoredHistory() {
   }
 }
 
+export function resolveChatModel(ids, saved, preferred, defaultAlias, firstAlias) {
+  return [saved, preferred, "deepseek/deepseek-chat", defaultAlias, firstAlias]
+    .find((candidate) => ids.has(candidate)) || ids.values().next().value || "";
+}
+
 export function initChat() {
   const screen = qs("[data-chat-screen]");
   if (!screen) {
@@ -118,6 +140,7 @@ export function initChat() {
   const endpoint = screen.dataset.endpoint || "/ui/api/test-chat";
   const defaultMaxTokens = Number(screen.dataset.defaultMaxTokens || 0);
   const maxTokensCap = Number(screen.dataset.maxTokens || 0);
+  let preferredModel = "";
   let defaultAlias = screen.dataset.defaultAlias || "";
 
   let models = [];
@@ -288,6 +311,10 @@ export function initChat() {
     if (retryButton) {
       retryButton.hidden = !retryKind;
       retryButton.disabled = false;
+      const label = retryButton.querySelector("[data-chat-retry-label]");
+      if (label) {
+        label.textContent = retryKind === "new" ? "Новый диалог" : "Повторить";
+      }
     }
     errorBox.hidden = false;
   };
@@ -450,8 +477,8 @@ export function initChat() {
     hideError();
     history = [];
     sessionRemove(KEYS.history);
-    input.value = "";
-    sessionSet(KEYS.draft, "");
+    // Keep an unsent draft when starting a new conversation.
+    sessionSet(KEYS.draft, input.value);
     conversationId = newConversationId();
     sessionSet(KEYS.conversation, conversationId);
     clear(transcript);
@@ -520,20 +547,11 @@ export function initChat() {
       }
     }
     const ids = new Set(models.map((model) => model.id));
-    let initial = sessionGet(KEYS.model) || "";
-    if (!ids.has(initial)) {
-      if (ids.has("deepseek/deepseek-chat")) {
-        initial = "deepseek/deepseek-chat";
-      } else if (defaultAlias && ids.has(defaultAlias)) {
-        initial = defaultAlias;
-      } else if (aliases.length && ids.has(aliases[0].name)) {
-        initial = aliases[0].name;
-      } else {
-        initial = models[0].id;
-      }
-      sessionSet(KEYS.model, initial);
+    const saved = sessionGet(KEYS.model) || "";
+    selectedModel = resolveChatModel(ids, saved, preferredModel, defaultAlias, aliases[0]?.name);
+    if (saved && !ids.has(saved)) {
+      sessionRemove(KEYS.model);
     }
-    selectedModel = initial;
     select.value = selectedModel;
     updateStickyHint();
   };
@@ -557,6 +575,7 @@ export function initChat() {
     updateComposerState();
     try {
       const data = await apiGet("/ui/api/models");
+      preferredModel = typeof data?.preferred_model === "string" ? data.preferred_model : "";
       if (data && data.default_alias) {
         defaultAlias = String(data.default_alias);
       }
@@ -645,15 +664,27 @@ export function initChat() {
     if (streaming) {
       return;
     }
+    const text = input.value.trim();
+    const candidate = options.retry ? history : [...history, { role: "user", content: text }];
+    const limitError = chatHistoryLimitError(candidate);
+    if (limitError) {
+      showError(
+        limitError === "message"
+          ? "Сообщение слишком длинное. Сократите его перед отправкой."
+          : "История достигла лимита. Начните новый диалог: черновик сохранится.",
+        limitError === "history" ? "new" : null,
+      );
+      return;
+    }
     if (!options.retry) {
       if (modelsState !== "ready" || !selectedModel || isPaused() || isOffline()) {
         return;
       }
-      const text = input.value.trim();
       if (!text) {
         return;
       }
       hideError();
+      sessionSet(KEYS.model, selectedModel);
       history.push({ role: "user", content: text });
       saveHistory();
       input.value = "";
@@ -807,7 +838,10 @@ export function initChat() {
     }
     abortController = null;
     let restored = "";
-    if (history.length && history[history.length - 1].role === "user") {
+    // If the composer already contains a new draft, keep the stopped
+    // question in the transcript instead of losing both ways to recover it.
+    const hasNewDraft = input.value.length > 0;
+    if (!hasNewDraft && history.length && history[history.length - 1].role === "user") {
       const last = history.pop();
       restored = last.content;
       const userTurns = transcript.querySelectorAll(".chat-turn--user");
@@ -825,12 +859,16 @@ export function initChat() {
     currentTurn = null;
     streaming = false;
     saveHistory();
-    if (restored) {
+    // The composer remains editable while a response streams. Never replace a
+    // newer draft with the question that was just stopped.
+    if (restored && !hasNewDraft) {
       input.value = restored;
       sessionSet(KEYS.draft, restored);
     }
     setEmptyVisible(history.length === 0);
-    lastStatusText = "Ответ остановлен. Вопрос вернулся в поле ввода.";
+    lastStatusText = hasNewDraft
+      ? "Ответ остановлен. Новый черновик сохранён."
+      : "Ответ остановлен. Вопрос вернулся в поле ввода.";
     updateComposerState();
     input.focus();
     try {
@@ -858,6 +896,10 @@ export function initChat() {
     }
     if (kind === "models") {
       await loadModels();
+      return;
+    }
+    if (kind === "new") {
+      requestNewDialog();
       return;
     }
     if (kind === "send") {

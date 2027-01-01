@@ -30,34 +30,22 @@ pub const COMMAND_NAMES: &[&str] = &[
     "settings_set",
     "show_launcher",
     "wizard_state",
+    "remote_gateway_status",
+    "remote_opencode_status",
+    "request_desktop_action",
 ];
 
-// Commands callable from the remote /ui window. settings_set, open_ui and
-// auth_login_state stay local-launcher-only.
+// The HTTP renderer may observe state and request a native confirmation. It
+// may never invoke a privileged action or an OpenCode executable directly.
 pub const REMOTE_COMMAND_NAMES: &[&str] = &[
     "app_info",
-    "auth_login_start",
-    "browser_deps_cancel",
     "browser_deps_check",
-    "browser_deps_install_start",
-    "browser_download_start",
     "browser_status",
-    "download_cancel",
     "download_progress",
-    "gateway_restart",
-    "gateway_start",
-    "gateway_status",
-    "gateway_stop",
     "job_state",
-    "opencode_clear_path",
-    "opencode_configure",
-    "opencode_install_start",
-    "opencode_launch",
     "opencode_release_info",
-    "opencode_set_path",
-    "opencode_status",
-    "pick_executable",
-    "settings_get",
-    "show_launcher",
     "wizard_state",
+    "remote_gateway_status",
+    "remote_opencode_status",
+    "request_desktop_action",
 ];

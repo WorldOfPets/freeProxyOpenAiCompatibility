@@ -16,8 +16,12 @@ if not exist "%FP_HOME%" goto :home_error
 for %%I in ("%FP_HOME%") do set "FP_HOME=%%~fI"
 set "UV_CACHE_DIR=%FP_HOME%\uv-cache"
 set "UV_PYTHON_INSTALL_DIR=%FP_HOME%\python"
+set "UV_LINK_MODE=copy"
 rem Restrict mutable portable data to this user (plus SYSTEM/Administrators).
-powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%ROOT%\restrict-acl.ps1" -Path "%FP_HOME%"
+if not defined SystemRoot goto :acl_error
+set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%PS_EXE%" goto :acl_error
+"%PS_EXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%ROOT%\restrict-acl.ps1" -Path "%FP_HOME%"
 if errorlevel 1 goto :acl_error
 if not exist "%FP_HOME%\secrets" mkdir "%FP_HOME%\secrets" >nul 2>nul
 
@@ -59,7 +63,7 @@ set "VENV=%FP_HOME%\venv"
 set "PYTHON=%VENV%\Scripts\python.exe"
 if not exist "%PYTHON%" (
   echo FreeProxyAPI: creating the portable Python environment ...
-  "%UV_EXE%" venv "%VENV%" --python 3.12
+  "%UV_EXE%" venv "%VENV%" --python 3.12 --link-mode copy
   if errorlevel 1 goto :setup_error
 )
 
@@ -69,7 +73,7 @@ if not defined WHEEL goto :wheel_error
 
 echo FreeProxyAPI: checking the locked gateway dependencies ...
 pushd "%ROOT%"
-"%UV_EXE%" pip sync --require-hashes --only-binary=:all: --python "%PYTHON%" requirements.txt
+"%UV_EXE%" pip sync --require-hashes --only-binary=:all: --link-mode copy --python "%PYTHON%" requirements.txt
 set "SETUP_ERROR=%ERRORLEVEL%"
 popd
 if not "%SETUP_ERROR%"=="0" goto :setup_error
@@ -94,7 +98,7 @@ exit /b 1
 echo FreeProxyAPI: bundled uv is missing or unusable. Re-extract the archive, or set FP_UV to a trusted uv executable.
 exit /b 1
 :acl_error
-echo FreeProxyAPI: could not restrict permissions on "%FP_HOME%". Choose a writable NTFS directory and allow the PowerShell ACL script.
+echo FreeProxyAPI: could not restrict permissions on "%FP_HOME%". Choose a writable NTFS directory, set SystemRoot and allow the PowerShell ACL script.
 exit /b 1
 :wheel_error
 echo FreeProxyAPI: the wheel is missing next to the launcher. Re-extract the archive.

@@ -16,7 +16,7 @@ from ..auth.paths import AuthPaths
 from ..cli_io import make_output_robust
 from ..status import base_url_argument as _origin_argument
 from ..verification.browser import VERIFICATION_PROVIDERS
-from . import commands, lifecycle
+from . import commands, desktop_bind, lifecycle
 from .envelope import (
     EXIT_ERROR,
     EXIT_INTERRUPTED,
@@ -206,12 +206,24 @@ def build_parser(json_help: bool = False) -> argparse.ArgumentParser:
     opencode_sub = opencode_parser.add_subparsers(
         dest="opencode_command", required=True, parser_class=parser_class
     )
-    opencode_sub.add_parser("status", help="show OpenCode config/plugin status")
+    opencode_status = opencode_sub.add_parser("status", help="show OpenCode config/plugin status")
+    opencode_status.add_argument("--no-probe", action="store_true", help="do not execute OpenCode")
+    opencode_status.add_argument("--native-path", action="store_true", help=argparse.SUPPRESS)
     opencode_sub.add_parser("release-info", help="show latest OpenCode release metadata")
-    opencode_sub.add_parser("install", help="download and verify a managed OpenCode binary")
+    opencode_install_parser = opencode_sub.add_parser(
+        "install", help="download and verify a managed OpenCode binary"
+    )
+    opencode_install_parser.add_argument("--expected-version")
+    opencode_install_parser.add_argument("--expected-sha256")
+    opencode_install_parser.add_argument("--expected-url")
+    opencode_install_parser.add_argument("--expected-asset")
+    opencode_install_parser.add_argument("--expected-size", type=int)
     opencode_set_path = opencode_sub.add_parser("set-path", help="use a manual OpenCode binary")
     opencode_set_path.add_argument("path", metavar="PATH")
-    opencode_sub.add_parser("clear-path", help="clear the manual OpenCode binary path")
+    opencode_clear_path = opencode_sub.add_parser(
+        "clear-path", help="clear the manual OpenCode binary path"
+    )
+    opencode_clear_path.add_argument("--no-probe", action="store_true", help=argparse.SUPPRESS)
     opencode_configure = opencode_sub.add_parser(
         "configure", help="write opencode.jsonc and the sticky-chat plugin"
     )
@@ -400,8 +412,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
     make_output_robust()
     args_list = list(sys.argv[1:] if argv is None else argv)
     command = _command_label(args_list)
-    secrets = secret_values()
+    secrets: tuple[str, ...] = ()
     try:
+        if os.environ.get("FREEPROXY_DESKTOP") == "1" and command in desktop_bind.GATEWAY_COMMANDS:
+            desktop_bind.checked_host()
+        secrets = secret_values()
         parser = build_parser(json_help=True)
         try:
             args = parser.parse_args(args_list)
@@ -420,6 +435,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
         except UsageError as exc:
             raise ContractError("usage_error", str(exc), exit_code=EXIT_USAGE) from None
         command = _canonical_command(args)
+        if os.environ.get("FREEPROXY_DESKTOP") == "1" and command in desktop_bind.GATEWAY_COMMANDS:
+            desktop_bind.check_url(getattr(args, "base_url", None))
         data, warnings = _dispatch(args)
         envelope = success(command, data, warnings)
         exit_code = EXIT_OK

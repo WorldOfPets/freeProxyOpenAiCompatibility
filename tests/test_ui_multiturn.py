@@ -761,7 +761,10 @@ def test_playground_script_contains_rollback_and_storage_hooks() -> None:
     stop = script[
         script.index("const stopStream = () =>") : script.index("const submitSend = () =>")
     ]
-    assert 'if (history.length && history[history.length - 1].role === "user")' in stop
+    assert "const hasNewDraft = input.value.length > 0;" in stop
+    assert (
+        'if (!hasNewDraft && history.length && history[history.length - 1].role === "user")' in stop
+    )
     assert "restored = last.content;" in stop
     assert "history.pop();" in stop
     assert 'transcript.querySelectorAll(".chat-turn--user")' in stop

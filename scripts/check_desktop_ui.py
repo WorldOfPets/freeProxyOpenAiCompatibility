@@ -142,6 +142,11 @@ def wizard_ok(
     return ok(cmd, data)
 
 
+def auth_job_ok(cmd: str, provider: str) -> Any:
+    result = ok("auth login", {"providers": [{"provider": provider}]})
+    return ok(cmd, {"running": False, "result": result})
+
+
 def browser_ok(cmd: str, ready: bool) -> Any:
     channel = "chromium" if ready else None
     version = "1.0" if ready else None
@@ -360,6 +365,8 @@ def scenario_wizard_flow(browser: Any, base: str, report: Report) -> None:
             return ok(cmd, {"running": True, "provider": args["request"]["provider"]})
         if cmd == "job_state":
             job = args.get("job")
+            if job == "auth" and s["auth"]:
+                return auth_job_ok(cmd, s["auth"][0])
             if job == "browser_deps":
                 if s["deps"] == "installing":
                     s["deps"] = "done"
@@ -517,6 +524,8 @@ def scenario_clean_profile_without_browser(browser: Any, base: str, report: Repo
             return ok(cmd, {"running": True, "provider": args["request"]["provider"]})
         if cmd == "job_state":
             job = args.get("job")
+            if job == "auth" and s["auth"]:
+                return auth_job_ok(cmd, s["auth"][0])
             if job == "browser_deps":
                 if s["deps"] != "installing":
                     return ok(cmd, {"running": False, "result": None})
@@ -746,6 +755,8 @@ def scenario_clean_profile_without_browser(browser: Any, base: str, report: Repo
 
 
 def scenario_step3_auth_clears_transition_error(browser: Any, base: str, report: Report) -> None:
+    s = {"job": "running"}
+
     def handler(cmd: str, args: dict[str, Any]) -> Any:
         if cmd == "wizard_state":
             return wizard_ok(
@@ -764,6 +775,11 @@ def scenario_step3_auth_clears_transition_error(browser: Any, base: str, report:
         if cmd == "auth_login_start":
             return ok(cmd, {"running": True, "provider": args["request"]["provider"]})
         if cmd == "job_state":
+            if s["job"] == "complete":
+                return auth_job_ok(cmd, "deepseek")
+            if s["job"] == "failed":
+                result = err("auth login", "auth_failed", "failed")
+                return ok(cmd, {"running": False, "result": result})
             return ok(cmd, {"running": True, "result": None})
         if cmd == "gateway_status":
             return gateway_ok(cmd, up=True)
@@ -801,6 +817,42 @@ def scenario_step3_auth_clears_transition_error(browser: Any, base: str, report:
             [cmd for cmd, _ in calls if cmd == "auth_login_start"],
             ["auth_login_start"],
             "configured browser: secondary starts login after failed back",
+        )
+        # A saved session is present throughout. It must not be accepted as
+        # evidence that a *new* browser login has completed.
+        page.wait_for_timeout(1200)
+        report.equal(
+            text(page, ".status-row__text"),
+            "Ждём, пока вы войдёте…",
+            "relogin: saved token cannot override a running job",
+        )
+        s["job"] = "failed"
+        wait_for_text(
+            page,
+            ".status-row__text",
+            "Вход пока не завершён. Пройдите проверку в браузере и нажмите «Проверить снова». "
+            "Если окно закрылось, нажмите «Открыть браузер ещё раз».",
+            timeout=6000,
+        )
+        report.equal(
+            text(page, '[data-slot="primary"]'),
+            "Проверить снова",
+            "relogin: failed job does not unlock next step",
+        )
+        s["job"] = "complete"
+        page.locator('[data-slot="secondary"]').click()
+        wait_for_text(page, '[data-slot="primary"]', "Я вошёл")
+        report.equal(
+            text(page, ".status-row__text"),
+            "Подтвердите, что вы вошли в нужный аккаунт в браузере.",
+            "relogin: confirmation after successful job",
+        )
+        page.locator('[data-slot="primary"]').click()
+        wait_for_text(page, '[data-slot="primary"]', "Дальше")
+        report.equal(
+            text(page, ".status-row__text"),
+            "Вход выполнен.",
+            "relogin: confirmation completes login",
         )
 
     run_scenario(browser, base, report, "step3-auth-clears-transition-error", handler, body)

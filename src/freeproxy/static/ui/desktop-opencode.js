@@ -4,6 +4,7 @@ import {
   call,
   asDesktopError,
   formatVersion,
+  formatBytes,
   DESKTOP_ERROR_COPY,
 } from "./desktop-ipc.js";
 import { createProgressSlot } from "./desktop-progress.js";
@@ -48,7 +49,10 @@ function hasDownloadSource(info) {
     return false;
   }
   return Boolean(
-    typeof info.url === "string" &&
+    typeof info.version === "string" &&
+      info.version.trim() &&
+      Number.isSafeInteger(info.size) && info.size > 0 &&
+      typeof info.url === "string" &&
       info.url.trim() &&
       typeof info.sha256 === "string" &&
       info.sha256.trim() &&
@@ -273,7 +277,8 @@ export function initDesktopOpencode() {
         view.fallbackCommand = "";
         view.launchFailed = false;
         view.launchNote = "";
-        manualInput.value = path;
+        manualInput.value = "";
+        manualInput.placeholder = "Путь сохранён в приложении";
         clearButton.hidden = !(view.status && view.status.source === "manual");
         clearManualError();
         setManualStatus("Путь сохранён. OpenCode найден.");
@@ -283,7 +288,9 @@ export function initDesktopOpencode() {
         renderAll();
       } catch (error) {
         const failure = asDesktopError(error);
-        if (failure.code === "opencode_invalid_binary") {
+        if (failure.code === "user_cancelled") {
+          setManualStatus("Действие отменено.");
+        } else if (failure.code === "opencode_invalid_binary") {
           showManualError("Этот файл не запускается. Выберите исполняемый файл OpenCode.");
         } else if (failure.code === "backend_unavailable") {
           showManualError("Нет связи с приложением. Перезапустите окно.");
@@ -342,12 +349,15 @@ export function initDesktopOpencode() {
       try {
         await call("opencode_clear_path");
         manualInput.value = "";
+        manualInput.placeholder = "Файл не выбран";
         clearButton.hidden = true;
         setManualStatus("Путь сброшен.");
         await refreshStatus({ silent: true, skipResume: true });
       } catch (error) {
         const failure = asDesktopError(error);
-        if (failure.code === "backend_unavailable") {
+        if (failure.code === "user_cancelled") {
+          setManualStatus("Действие отменено.");
+        } else if (failure.code === "backend_unavailable") {
           showManualError("Нет связи с приложением. Перезапустите окно.");
         } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
           showManualError(DESKTOP_ERROR_COPY[failure.code]);
@@ -586,7 +596,13 @@ export function initDesktopOpencode() {
         className: "button button--secondary button--sm",
         spinner: true,
       });
-      retry.addEventListener("click", () => openConfirmDialog());
+      retry.addEventListener("click", () => {
+        if (installError.refreshRelease) {
+          refreshStatus();
+        } else {
+          openConfirmDialog();
+        }
+      });
       const manual = makeButton({
         label: "Указать путь вручную",
         className: "button button--secondary button--sm",
@@ -940,6 +956,8 @@ export function initDesktopOpencode() {
         text: `OpenCode будет скачан с ${String(info.url)} и установлен в папку пользователя.`,
       }),
       el("dl", { className: "facts desktop-dialog-facts" }, [
+        factRow("Версия", el("code", { text: String(info.version) })),
+        factRow("Размер", el("code", { text: formatBytes(info.size) })),
         factRow("Источник", el("code", { text: String(info.url) })),
         factRow("Файл", el("code", { text: String(info.asset) })),
         factRow("Контрольная сумма SHA-256", el("code", { text: String(info.sha256) })),
@@ -977,7 +995,13 @@ export function initDesktopOpencode() {
     confirmButton.addEventListener("click", () => {
       closeDialog(dialog);
       cleanup();
-      startInstall();
+      startInstall({
+        version: String(info.version),
+        sha256: String(info.sha256),
+        url: String(info.url),
+        asset: String(info.asset),
+        size: info.size,
+      });
     });
     dialog.addEventListener("cancel", (event) => {
       event.preventDefault();
@@ -1016,6 +1040,14 @@ export function initDesktopOpencode() {
       if (code === "download_cancelled") {
         view.installError = null;
         view.statusMessage = "Загрузка отменена. Ничего не установлено.";
+      } else if (code === "opencode_release_changed") {
+        view.release = null;
+        view.installError = {
+          heading: "Релиз OpenCode изменился",
+          text: "Обновите сведения о релизе и подтвердите новую загрузку.",
+          retryLabel: "Обновить сведения",
+          refreshRelease: true,
+        };
       } else if (code === "opencode_checksum_failed") {
         view.installError = {
           heading: COPY.checksumHeading,
@@ -1060,8 +1092,8 @@ export function initDesktopOpencode() {
       config: current.config || { path: "opencode.jsonc", exists: false },
       plugin: current.plugin || { path: ".opencode/plugins/freeproxy-sticky/index.ts", exists: false },
     };
+    view.statusMessage = "OpenCode установлен. Нажмите «Настроить».";
     renderAll();
-    await configure(false);
   };
 
   const startInstallPolling = (resumed = false) => {
@@ -1115,7 +1147,7 @@ export function initDesktopOpencode() {
     installTimer = window.setTimeout(tick, 0);
   };
 
-  async function startInstall() {
+  async function startInstall(confirmation) {
     if (view.downloading || view.configuring) {
       return;
     }
@@ -1130,11 +1162,21 @@ export function initDesktopOpencode() {
     view.launchNote = "";
     renderAll();
     try {
-      await call("opencode_install_start");
+      await call("opencode_install_start", { confirmation });
     } catch (error) {
       const failure = asDesktopError(error);
       view.downloading = false;
-      if (failure.code === "download_busy") {
+      if (failure.code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+      } else if (failure.code === "opencode_release_changed") {
+        view.release = null;
+        view.installError = {
+          heading: "Релиз OpenCode изменился",
+          text: "Обновите сведения о релизе и подтвердите новую загрузку.",
+          retryLabel: "Обновить сведения",
+          refreshRelease: true,
+        };
+      } else if (failure.code === "download_busy") {
         view.installError = {
           heading: COPY.downloadFailedHeading,
           text: "Другая загрузка уже идёт. Дождитесь её окончания и повторите.",
@@ -1175,7 +1217,10 @@ export function initDesktopOpencode() {
       await call("download_cancel");
     } catch (error) {
       const failure = asDesktopError(error);
-      if (failure.code === "backend_unavailable") {
+      if (failure.code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+        renderStatusContent();
+      } else if (failure.code === "backend_unavailable") {
         view.statusMessage = "Нет связи с приложением. Перезапустите окно.";
         renderStatusContent();
       } else if (failure.code === "backend_timeout" || failure.code === "init_failed") {
@@ -1207,6 +1252,11 @@ export function initDesktopOpencode() {
     } catch (error) {
       const failure = asDesktopError(error);
       view.configuring = false;
+      if (failure.code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+        renderAll();
+        return;
+      }
       view.installJustFinished = false;
       view.configureError =
         failure.code === "backend_timeout" || failure.code === "init_failed"
@@ -1265,6 +1315,11 @@ export function initDesktopOpencode() {
     } catch (error) {
       view.actionBusy = null;
       const failure = asDesktopError(error);
+      if (failure.code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+        renderAll();
+        return;
+      }
       if (failure.code === "backend_timeout" || failure.code === "init_failed") {
         view.fallbackCommand = "";
         view.launchFailed = false;
@@ -1297,7 +1352,7 @@ export function initDesktopOpencode() {
       renderAll();
     }
     try {
-      const status = await call("opencode_status");
+      const status = await call("opencode_status", options.probe ? { probe: true } : undefined);
       view.status = status && typeof status === "object" ? status : {};
       view.loading = false;
       view.loadError = false;
@@ -1327,21 +1382,22 @@ export function initDesktopOpencode() {
         manualApi
       ) {
         manualPathLoaded = true;
-        call("settings_get")
-          .then((data) => {
-            const path = data && data.settings ? data.settings.opencode_path : null;
-            if (typeof path === "string" && path) {
-              manualApi.manualInput.value = path;
-              manualApi.clearButton.hidden = false;
-            }
-          })
-          .catch(() => {});
+        // The HTTP renderer must not receive the private absolute path.
+        // The status already tells us that a manually selected file is in use.
+        manualApi.manualInput.value = "";
+        manualApi.manualInput.placeholder = "Путь сохранён в приложении";
+        manualApi.clearButton.hidden = false;
       }
       if (!options.skipResume && !view.downloading && !view.configuring) {
         resumeInstallIfRunning();
       }
     } catch (error) {
       view.loading = false;
+      if (asDesktopError(error).code === "user_cancelled") {
+        view.statusMessage = "Действие отменено.";
+        renderAll();
+        return;
+      }
       view.loadError = true;
       structureBuilt = false;
       renderAll();
@@ -1352,7 +1408,8 @@ export function initDesktopOpencode() {
     if (button) {
       setBusy(button, true);
     }
-    await refreshStatus();
+    // Only the explicit check button can request a native version probe.
+    await refreshStatus({ probe: Boolean(view.status && view.status.found) });
     if (button && button.isConnected) {
       setBusy(button, false);
     }

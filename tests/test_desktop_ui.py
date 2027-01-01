@@ -16,31 +16,32 @@ TAURI_SRC = TAURI_DIR / "src"
 
 REMOTE_COMMANDS = {
     "app_info",
-    "auth_login_start",
-    "browser_deps_cancel",
     "browser_deps_check",
-    "browser_deps_install_start",
-    "browser_download_start",
     "browser_status",
-    "download_cancel",
     "download_progress",
-    "gateway_restart",
-    "gateway_start",
-    "gateway_status",
-    "gateway_stop",
     "job_state",
-    "opencode_clear_path",
-    "opencode_configure",
-    "opencode_install_start",
-    "opencode_launch",
     "opencode_release_info",
-    "opencode_set_path",
-    "opencode_status",
-    "pick_executable",
-    "settings_get",
-    "show_launcher",
     "wizard_state",
+    "remote_gateway_status",
+    "remote_opencode_status",
+    "request_desktop_action",
 }
+REMOTE_ONLY = {"remote_gateway_status", "remote_opencode_status", "request_desktop_action"}
+
+DATA_DIR_ERROR_CODES = (
+    "acl_script_missing",
+    "powershell_missing",
+    "data_dir_link",
+    "data_dir_create_failed",
+    "data_dir_open_failed",
+    "data_dir_not_directory",
+    "data_dir_changed",
+    "data_dir_verify_failed",
+    "acl_script_spawn_failed",
+    "acl_script_wait_failed",
+    "acl_script_timeout",
+    "acl_script_failed",
+)
 
 DESKTOP_STATIC_FILES = (
     "runtime.js",
@@ -200,9 +201,7 @@ def test_desktop_ipc_calls_match_rust_commands_and_capabilities() -> None:
         "gateway_stop",
         "gateway_restart",
         "open_ui",
-        "show_launcher",
         "wizard_state",
-        "settings_get",
         "settings_set",
         "auth_login_start",
         "job_state",
@@ -231,14 +230,17 @@ def test_desktop_ipc_calls_match_rust_commands_and_capabilities() -> None:
     assert windows and "*" not in windows
     for label in ("main", "main-1", "main-2"):
         assert any(fnmatch.fnmatchcase(label, pattern) for pattern in windows), label
-    expected_permissions = {f"allow-{name.replace('_', '-')}" for name in names}
+    expected_permissions = {
+        f"allow-{name.replace('_', '-')}" for name in names if name not in REMOTE_ONLY
+    }
+    assert not any(fnmatch.fnmatchcase("remote-ui-1", pattern) for pattern in windows)
     assert set(capability["permissions"]) == expected_permissions
     assert all(":" not in permission for permission in capability["permissions"])
 
     remote = set(_rust_names("REMOTE_COMMAND_NAMES"))
     assert remote == REMOTE_COMMANDS
     assert remote < name_set
-    assert {"settings_set", "open_ui", "auth_login_state"}.isdisjoint(remote)
+    assert {"settings_get", "settings_set", "open_ui", "auth_login_state"}.isdisjoint(remote)
 
 
 def test_rust_handler_and_remote_capability_cover_only_remote_commands() -> None:
@@ -271,6 +273,7 @@ def test_rust_handler_and_remote_capability_cover_only_remote_commands() -> None
     commands_src = _rust_source_without_tests(TAURI_SRC / "commands.rs")
     assert "ensure_initialized_with" in commands_src
     assert "init_args" in commands_src
+    assert "next_remote_label" in commands_src
     assert "next_label" in commands_src
     assert "build_window" in commands_src
     assert "WindowKind::Remote" in commands_src
@@ -309,7 +312,7 @@ def test_tauri_config_and_window_contract() -> None:
 
     bundle = config["bundle"]
     assert bundle["active"] is True
-    assert "appimage" in bundle["targets"]
+    assert bundle["targets"] == ["appimage"]
     assert bundle["resources"] == {"runtime/runtime.zip": "runtime.zip"}
 
     lib = re.sub(r"\s+", " ", _rust_source_without_tests(TAURI_SRC / "lib.rs"))
@@ -319,12 +322,119 @@ def test_tauri_config_and_window_contract() -> None:
     assert ".center()" in lib
     assert ".on_navigation(" in lib
     assert ".on_new_window(" in lib
+    assert ".on_window_event(" in lib
+    assert "WindowEvent::CloseRequested" in lib
+    assert "api.prevent_close()" in lib
+    assert "prepare_in_progress()" in lib
     assert "NewWindowResponse::Deny" in lib
     assert re.search(r'WebviewUrl::App\(\s*"index\.html"', lib)
     assert "tauri_plugin_single_instance::init" in lib
     assert 'format!("main-{id}")' in lib
     assert "get_webview_window(&label)" in lib
     assert ".navigate(" not in lib
+
+
+def test_windows_tauri_config_targets_nsis_current_user_and_acl_resource() -> None:
+    config = json.loads(_read(TAURI_DIR / "tauri.windows.conf.json"))
+    assert config["mainBinaryName"] == "FreeProxyAPI"
+    bundle = config["bundle"]
+    assert bundle["targets"] == ["nsis"]
+    windows = bundle["windows"]
+    assert windows["nsis"]["installMode"] == "currentUser"
+    hooks = windows["nsis"]["installerHooks"]
+    assert hooks == "windows/installer-hooks.nsh"
+    hooks_path = (TAURI_DIR / hooks).resolve()
+    assert hooks_path == (TAURI_DIR / "windows" / "installer-hooks.nsh").resolve()
+    assert hooks_path.is_file()
+    hooks_text = _read(hooks_path)
+    assert "!macro NSIS_HOOK_PREUNINSTALL" in hooks_text
+    assert "NSIS_HOOK_POSTUNINSTALL" not in hooks_text
+    assert "$DeleteAppDataCheckboxState = 1" in hooks_text
+    assert "$UpdateMode <> 1" in hooks_text
+    assert r"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" in hooks_text
+    assert r'"$INSTDIR\delete-app-data.ps1"' in hooks_text
+    assert r'-DataDir "$LOCALAPPDATA\FreeProxyAPI\data"' in hooks_text
+    check_index = hooks_text.index("CheckIfAppIsRunning")
+    delete_index = hooks_text.index("delete-app-data.ps1")
+    assert check_index < delete_index
+    assert (
+        '!insertmacro CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"'
+        in hooks_text
+    )
+    assert "nsExec::ExecToStack" in hooks_text
+    assert "SetErrorLevel 2" in hooks_text
+    assert "${Silent}" in hooks_text
+    assert (
+        '!insertmacro WriteErrorToConsole "Could not delete application data: $1$\\r$\\n"'
+        in hooks_text
+    )
+    assert "$PassiveMode <> 1" in hooks_text
+    assert "Abort" in hooks_text
+    assert "RmDir /r" not in hooks_text
+    webview = windows["webviewInstallMode"]
+    assert webview == {"type": "embedBootstrapper", "silent": True}
+    resources = bundle["resources"]
+    assert resources["runtime/runtime.zip"] == "runtime.zip"
+    acl_source = "../packaging/portable/restrict-acl.ps1"
+    assert resources[acl_source] == "restrict-acl.ps1"
+    acl_path = (TAURI_DIR / acl_source).resolve()
+    assert acl_path == (ROOT / "packaging" / "portable" / "restrict-acl.ps1").resolve()
+    assert acl_path.is_file()
+    delete_source = "../packaging/portable/delete-app-data.ps1"
+    assert resources[delete_source] == "delete-app-data.ps1"
+    delete_path = (TAURI_DIR / delete_source).resolve()
+    assert delete_path == (ROOT / "packaging" / "portable" / "delete-app-data.ps1").resolve()
+    assert delete_path.is_file()
+    delete_text = _read(delete_path)
+    for needle in (
+        "Win32_Process",
+        "Get-CimInstance",
+        "taskkill",
+        "Assert-NoReparseAncestors",
+        "Assert-NoReparseTree",
+        "LOCALAPPDATA",
+        r"FreeProxyAPI\data",
+        "DataDir",
+        "AddSeconds(15)",
+    ):
+        assert needle in delete_text, needle
+    platform_src = _read(TAURI_SRC / "platform.rs")
+    match = re.search(r'ACL_SCRIPT_RESOURCE:\s*&str\s*=\s*"([^"]+)"', platform_src)
+    assert match is not None and match.group(1) == resources[acl_source]
+
+    error_page = DESKTOP_UI / "data-dir-error.html"
+    assert error_page.is_file()
+    text = _read(error_page)
+    assert "styles.css" in text
+    assert not re.search(r"<script\b", text, re.I)
+    assert not re.search(r"\bstyle\s*=", text, re.I)
+    lib = _rust_source_without_tests(TAURI_SRC / "lib.rs")
+    assert '"data-dir-error.html"' in lib
+
+
+def test_data_dir_error_page_has_hint_for_every_code() -> None:
+    text = _read(DESKTOP_UI / "data-dir-error.html")
+    assert "styles.css" in text
+    assert not re.search(r"<script\b", text, re.I)
+    assert not re.search(r"\bstyle\s*=", text, re.I)
+    for code in DATA_DIR_ERROR_CODES:
+        assert f'id="{code}"' in text, code
+    platform_src = _read(TAURI_SRC / "platform.rs")
+    for code in DATA_DIR_ERROR_CODES:
+        assert f'"{code}"' in platform_src, code
+    styles = _read(DESKTOP_UI / "styles.css")
+    assert ".data-dir-hint" in styles
+    assert ".data-dir-hint:target" in styles
+
+
+def test_preparing_page_is_script_free_and_uses_desktop_stylesheet() -> None:
+    page = DESKTOP_UI / "preparing.html"
+    assert page.is_file()
+    text = _read(page)
+    assert "styles.css" in text
+    assert not re.search(r"<script\b", text, re.I)
+    assert not re.search(r"\bstyle\s*=", text, re.I)
+    assert "preparing.html" in _rust_source_without_tests(TAURI_SRC / "lib.rs")
 
 
 def test_browser_deps_manual_storage_constants_match() -> None:

@@ -12,8 +12,9 @@ from ..api.health import health_payload, readyz_payload
 from ..auth.paths import AuthPaths
 from ..auth.store import AuthStoreError, TokenStore
 from ..auth.yandex_state import yandex_auth_state
-from ..config import env_value
+from ..config import ProviderConfig, env_value
 from ..doctor import browser_readiness
+from ..model_preference import preferred_provider_id, preferred_route, select_opencode_default
 from ..sanitize import safe_path, safe_url
 from ..services import admin_ops
 
@@ -139,7 +140,19 @@ def providers_payload(state: Any) -> dict[str, Any]:
     }
 
 
-def models_payload(state: Any) -> dict[str, Any]:
+async def _preferred_runtime_model(state: Any) -> tuple[ProviderConfig, str] | None:
+    # Reading desktop.json may retry with sleeps on Windows sharing violations.
+    # Only the file read belongs on a worker; access gateway state on its event loop.
+    provider_id = await asyncio.to_thread(preferred_provider_id)
+    runtime = state.runtimes.get(provider_id)
+    if runtime is None:
+        return None
+    route = preferred_route(runtime.config, runtime.advertised_models)
+    return (runtime.config, route) if route is not None else None
+
+
+async def models_payload(state: Any) -> dict[str, Any]:
+    preference = await _preferred_runtime_model(state)
     aliases = state.proxy_config.aliases
     alias_chat_reuse = {alias: _alias_chat_reuse(state, alias) for alias in aliases}
     models: list[dict[str, Any]] = []
@@ -161,6 +174,7 @@ def models_payload(state: Any) -> dict[str, Any]:
             for alias in sorted(aliases)
         ],
         "models": models,
+        "preferred_model": preference[1] if preference is not None else None,
         "default_alias": state.settings.default_alias,
         "strict_models": state.settings.strict_models,
     }
@@ -571,7 +585,8 @@ def _opencode_models(aliases: dict[str, list[str]], default_alias: str) -> dict[
     return models
 
 
-def opencode_config_payload(state: Any) -> dict[str, Any]:
+async def opencode_config_payload(state: Any) -> dict[str, Any]:
+    preference = await _preferred_runtime_model(state)
     settings = state.settings
     aliases = dict(state.proxy_config.aliases)
     default_alias = settings.default_alias
@@ -598,6 +613,8 @@ def opencode_config_payload(state: Any) -> dict[str, Any]:
             }
         },
     }
+    if preference is not None:
+        select_opencode_default(config, *preference)
     header = [
         "// Конфиг OpenCode для FreeProxyAPI, сгенерирован локальным UI.",
         "// Ключ клиента здесь НЕ хранится: задайте FREEPROXY_API_KEY перед запуском OpenCode.",

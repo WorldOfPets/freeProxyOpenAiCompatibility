@@ -366,6 +366,7 @@ def _probe_gateway(
     *,
     settings: Settings | None,
     raw: dict[str, str],
+    public_only: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Probe the gateway; return (gateway payload, admin provider status)."""
     gateway = _empty_gateway(base_url)
@@ -416,6 +417,8 @@ def _probe_gateway(
             admin_key = _admin_key(settings, raw)
             admin = gateway["admin"]
             admin["configured"] = bool(admin_key)
+            if public_only:
+                return gateway, admin_providers
             if admin_key:
                 try:
                     response = client.get(
@@ -837,13 +840,31 @@ def collect(
     config, providers_file, default_alias, config_error = _local_config(root, settings, raw)
 
     if include_network:
-        gateway, admin_providers = _probe_gateway(url, settings=settings, raw=raw)
+        if os.environ.get("FREEPROXY_DESKTOP") == "1":
+            gateway, admin_providers = _probe_gateway(
+                url, settings=settings, raw=raw, public_only=True
+            )
+        else:
+            gateway, admin_providers = _probe_gateway(url, settings=settings, raw=raw)
     else:
         gateway = _empty_gateway(url)
         admin_providers = {}
     local_origin = _url_origin(_gateway_base(host, port))
     if local_origin is not None and _url_origin(url) == local_origin:
         gateway.update(_gateway_process_fields())
+    if (
+        os.environ.get("FREEPROXY_DESKTOP") == "1"
+        and gateway.get("up") is True
+        and gateway.get("pid") is None
+    ):
+        # A responding listener of unknown ownership is not proof of stop.
+        # Tauri must not clean up a runtime that may still be in use.
+        gateway.update(
+            up=None,
+            ready=None,
+            status="unverified",
+            ready_reason="Gateway process is not tracked by the desktop app.",
+        )
 
     if settings is not None:
         limits = {

@@ -252,3 +252,71 @@ jobs:
           name: freeproxy-desktop-appimage
           path: src-tauri/target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
+
+  desktop-nsis:
+    name: Desktop NSIS (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          version: "0.13.6"
+
+      - name: Install Rust 1.100.1
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build desktop runtime
+        run: uv run python packaging/desktop/build_runtime.py --force
+
+      - name: Stage desktop runtime resource
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/runtime | Out-Null
+          Copy-Item packaging/desktop/dist/windows-x64/runtime.zip src-tauri/runtime/runtime.zip -Force
+          Get-Item src-tauri/runtime/runtime.zip | Select-Object FullName, Length
+
+      - name: Install Tauri CLI dependencies
+        working-directory: src-tauri
+        run: npm ci
+
+      - name: Run desktop Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build NSIS installer
+        working-directory: src-tauri
+        run: npm run tauri build
+
+      - name: Verify NSIS artifact
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe -File | Select-Object -First 1
+          if (-not $installer) {
+            Write-Error "NSIS installer was not produced"
+            Get-ChildItem src-tauri/target/release/bundle -Recurse -File | Select-Object FullName
+            exit 1
+          }
+          Get-Item $installer.FullName | Select-Object FullName, Length
+          Get-FileHash -Algorithm SHA256 $installer.FullName | Format-List
+
+      - name: Smoke-test the built NSIS installer
+        shell: pwsh
+        run: ./packaging/desktop/smoke_nsis.ps1
+
+      - name: Upload NSIS installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freeproxy-desktop-nsis
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error

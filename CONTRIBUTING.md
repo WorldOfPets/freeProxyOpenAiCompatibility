@@ -36,7 +36,7 @@ CI runs the same checks on Linux/Windows, runs `pytest -q` on macOS in the dedic
 Docs checks: `check_docs_structure.py` requires one H1 per `docs/**/*.md`, an intro before the first H2, prose lines ≤300
 characters (tables/fenced code excluded), and every doc reachable from `README.md`; `check_docs_links.py` validates relative
 links and heading anchors; `check_env_docs.py` keeps `.env.example` and `docs/configuration.md` env lists in sync;
-`check_docs_budget.py` enforces word budgets: `docs/**/*.md` ≤39 000, `README+CONTRIBUTING+docs` ≤41 000, first-party docs ≤46 000.
+`check_docs_budget.py` enforces word budgets: `docs/**/*.md` ≤39 000, `README+CONTRIBUTING+docs` ≤41 100, first-party docs ≤46 100.
 When over budget, trim docs first; raise limits only deliberately.
 
 ## Type checking
@@ -185,12 +185,14 @@ Version location, CHANGELOG, portable snapshot. Before release: update [agent su
 
 ### Version source
 
-Canonical: `project.version` in `pyproject.toml`. Update four together:
+Canonical: `project.version` in `pyproject.toml`. Update together:
 
 1. `pyproject.toml`: `[project].version` (`packaging/build_portable.py` archive names);
 2. `src/freeproxy/__init__.py`: `__version__` (CLI `--version`, demo, init, vault metadata);
 3. `src/freeproxy/config.py`: `Settings.version` (`/health`, `/admin/status`, UI payloads);
-4. `uv.lock`: `freeproxyapi` version (after `pyproject.toml` run `uv lock`, commit lockfile).
+4. `uv.lock`: `freeproxyapi` version (after `pyproject.toml` run `uv lock`, commit lockfile);
+5. Desktop: `src-tauri/{Cargo.toml,Cargo.lock,tauri.conf.json,package.json,package-lock.json}`.
+   `python3 packaging/check_release_version.py --tag vX.Y.Z` checks the release tag too.
 
 `tests/test_release_metadata.py` fails on version drift or `description`/`keywords` not listing supported providers.
 
@@ -205,7 +207,7 @@ SemVer `MAJOR.MINOR.PATCH`: `MAJOR` incompatible API/behavior; `MINOR` feature/p
 ### Release checklist
 
 1. `master` green in CI.
-2. Bump version in four places; `uv lock`, commit `uv.lock`.
+2. Update all version sources listed above; run `uv lock` and update desktop lockfiles.
 3. Move `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD`; add comparison links (first release: after tag publish).
 4. [Agent matrix checklist](docs/agents.md#чек-лист-перед-релизом): CLI versions, `auto`/`manual`/`incompatible`
    modes, owner, verification date.
@@ -214,8 +216,21 @@ SemVer `MAJOR.MINOR.PATCH`: `MAJOR` incompatible API/behavior; `MINOR` feature/p
    `uv run python scripts/check_docs_links.py`, `uv run python scripts/check_docs_structure.py`,
    `uv run python scripts/check_env_docs.py`, `uv run python scripts/check_docs_budget.py`, `uv run pytest -q`.
 7. Commit `release: vX.Y.Z` with `uv.lock`, tag `vX.Y.Z`, push tag.
-8. `.github/workflows/release.yml`: core/browser archives, core smoke, `SHA256SUMS`, CycloneDX SBOM, GitHub Release.
+8. `.github/workflows/release.yml`: core/browser archives, core smoke, desktop builds,
+   NSIS install/start/uninstall smoke on the exact release installer, `SHA256SUMS`,
+   CycloneDX SBOM, GitHub Release. The NSIS smoke script is for disposable Windows CI runners only.
 9. Verify assets/`SHA256SUMS`; open new `[Unreleased]` for next cycle.
+
+### Desktop artifacts and manual smoke
+
+`release.yml` publishes unsigned Linux AppImage and Windows NSIS (`*-setup.exe`, per-user `%LOCALAPPDATA%\FreeProxyAPI`,
+data `%LOCALAPPDATA%\FreeProxyAPI\data`; uninstall keeps data unless "Delete app data" / `/S /DELETEAPPDATA`) with
+`SHA256SUMS` and attestations. CI `desktop-nsis` covers silent install/smoke, uninstall (keep/delete data), ACL SIDs;
+`desktop-window` covers the xvfb window.
+
+Manual clean-machine smoke: install (including a machine without WebView2), sign in with captcha by hand, send a chat
+message, launch OpenCode in a terminal, test the interactive uninstall checkbox, update over an existing install, and
+confirm data is kept or deleted as chosen.
 
 ### Portable snapshot
 
